@@ -478,6 +478,28 @@ pub const MetalKvStorage = struct {
         };
     }
 
+    fn adoptedAttentionOwner(storage: *storage_runtime.KvStorageRuntime, runtime: *metal_runtime.RawMetalDecodeRuntime) ?*MetalKvStorage {
+        const hook = storage.device_write_hook orelse return null;
+        if (hook.vtable != &hook_vtable) return null;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (self.runtime != runtime) return null;
+        const bank = self.cold_bank orelse return null;
+        if (!bank.adopted or !bank.published or bank.store != self or bank.adopted_storage_ptr != storage.storage.ptr or bank.adopted_storage_vtable != @as(*const anyopaque, @ptrCast(storage.storage.vtable))) return null;
+        return self;
+    }
+
+    /// Verify the actual writable K/V owner before graph attention borrows
+    /// an independently pooled output. A custom or unpublished slot has no
+    /// comparable backing yet, so its callback keeps its own destination.
+    pub fn allowsAttentionDestination(storage: *storage_runtime.KvStorageRuntime, runtime: *metal_runtime.RawMetalDecodeRuntime, sequence_id: storage_runtime.SequenceId, layer_index: usize, destination: *anyopaque) !bool {
+        const self = adoptedAttentionOwner(storage, runtime) orelse return false;
+        const slot = self.boundSlot(sequence_id, layer_index) orelse return false;
+        const info = try self.slotInfo(slot);
+        const keys = info.encoded_key_handle orelse return false;
+        const values = info.v_handle orelse return false;
+        return keys != destination and values != destination;
+    }
+
     /// Borrowed synchronous recipe from this actual sequence/layer binding.
     /// All offset storage was reserved by ColdKvBank BEFORE numerical entry.
     /// Native setBytes copies <=4096 table bytes while encoding; no host slice
@@ -489,14 +511,8 @@ pub const MetalKvStorage = struct {
         values: *anyopaque,
     };
     pub fn prepareDecodeAttention(storage: *storage_runtime.KvStorageRuntime, expected_runtime: *metal_runtime.RawMetalDecodeRuntime, attention: @import("../graph/backend_contracts.zig").AttentionContext, num_heads: usize, num_kv_heads: usize, head_dim: usize) !?PreparedDecodeAttention {
-        const hook = storage.device_write_hook orelse return null;
-        // Header attestation before opaque context. Custom/copied hooks keep
-        // their original callback and never grant this owned recipe.
-        if (hook.vtable != &hook_vtable) return null;
-        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
-        if (self.runtime != expected_runtime or self.format != .raw_f32 or self.page_size_tokens == 0 or num_heads == 0 or num_kv_heads == 0 or num_heads % num_kv_heads != 0) return null;
-        const bank = self.cold_bank orelse return null;
-        if (!bank.adopted or !bank.published or bank.store != self or bank.adopted_storage_ptr != storage.storage.ptr or bank.adopted_storage_vtable != @as(*const anyopaque, @ptrCast(storage.storage.vtable))) return null;
+        const self = adoptedAttentionOwner(storage, expected_runtime) orelse return null;
+        if (self.format != .raw_f32 or self.page_size_tokens == 0 or num_heads == 0 or num_kv_heads == 0 or num_heads % num_kv_heads != 0) return null;
         if (attention.kv_storage != storage or attention.query_sequence_len != 1 or attention.mode != .paged_decode or attention.kv_batch != null or attention.attn_or_mask != null or attention.attention_sink.hasMetadata() or attention.skip_kv_write or attention.sliding_window != 0 or attention.kv_position_offset != 0 or attention.total_sequence_len == 0 or attention.kv_sequence_len != attention.total_sequence_len) return null;
         const kv = attention.kv_cache orelse return null;
         if (kv.kv_storage != storage or kv.allow_swa_ring or kv.position_offset != 0) return null;
@@ -3097,6 +3113,8 @@ test "Metal cold KV bank prefunds sparse planes failure atomically and reuses ac
             bank.store.?.allocator = failing.allocator();
             defer bank.store.?.allocator = old_allocator;
             const prepared_attention = (try MetalKvStorage.prepareDecodeAttention(&runtime, raw, attention, 1, 1, 64)) orelse return error.MissingPreparedAttention;
+            try std.testing.expect(!try MetalKvStorage.allowsAttentionDestination(&runtime, raw, longest, attention.layer_index, prepared_attention.keys));
+            try std.testing.expect(!try MetalKvStorage.allowsAttentionDestination(&runtime, raw, longest, attention.layer_index, prepared_attention.values));
             var foreign = runtime; // Non-owning metadata copy, never deinitialized.
             foreign.storage.ptr = @ptrFromInt(16);
             var foreign_attention = attention;
@@ -3105,6 +3123,7 @@ test "Metal cold KV bank prefunds sparse planes failure atomically and reuses ac
             // Genuine canonical hook + identical sequence IDs cannot attest an
             // unrelated host owner. Reject before table/host callback access.
             try std.testing.expect((try MetalKvStorage.prepareDecodeAttention(&foreign, raw, foreign_attention, 1, 1, 64)) == null);
+            try std.testing.expect(!try MetalKvStorage.allowsAttentionDestination(&foreign, raw, longest, attention.layer_index, @ptrCast(raw)));
             var wrong_pool = attention;
             wrong_pool.kv_cache.?.pool_id = runtime.poolId() + 1;
             try std.testing.expectError(error.InvalidPoolId, MetalKvStorage.prepareDecodeAttention(&runtime, raw, wrong_pool, 1, 1, 64));
@@ -3136,10 +3155,20 @@ test "Metal cold KV bank prefunds sparse planes failure atomically and reuses ac
             defer backend.free(k);
             const v = try backend.ensureDeviceResidentOwned(try backend.fromFloat32Shape(values[7 * 64 ..], &.{ 1, 64 }));
             defer backend.free(v);
-            const result = try backend.gqaPagedAttention(q, k, v, null, attention, 1, 1, 1, 64);
-            defer backend.free(result);
+            const Compute = @import("../ops/metal_compute.zig").MetalCompute;
+            try std.testing.expect((try Compute.tryPagedAttentionOutput(&backend, q, k, v, null, attention, 1, 1, 1, 64, q)) == null);
+            const ordinary = try backend.gqaPagedAttention(q, k, v, null, attention, 1, 1, 1, 64);
+            defer backend.free(ordinary);
+            const destination = (try backend.allocUninitF32Shape(&.{ 1, 64 })) orelse return error.TestUnexpectedResult;
+            defer backend.free(destination);
+            const result = (try Compute.tryPagedAttentionOutput(&backend, q, k, v, null, attention, 1, 1, 1, 64, destination)) orelse return error.TestUnexpectedResult;
+            defer if (result != destination) backend.free(result);
+            try std.testing.expectEqual(destination, result);
+            const reference = try backend.toFloat32(ordinary, a);
+            defer a.free(reference);
             const actual = try backend.toFloat32(result, a);
             defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, reference, actual);
             for (actual, 0..) |got, column| {
                 var expected: f64 = 0;
                 for (0..8) |row| expected += values[row * 64 + column];

@@ -117,10 +117,15 @@ pub fn hasDispatcher(dispatch: anytype) bool {
     return true;
 }
 
-pub fn stageDispatcher(dispatch: anytype) ?Dispatch {
+pub fn typedDispatcher(dispatch: anytype) ?Dispatch {
     if (comptime @TypeOf(dispatch) == @TypeOf(null)) return null;
     const selected = if (comptime @typeInfo(@TypeOf(dispatch)) == .optional) dispatch orelse return null else dispatch;
     if (comptime @TypeOf(selected) != Dispatch) return null;
+    return selected;
+}
+
+pub fn stageDispatcher(dispatch: anytype) ?Dispatch {
+    const selected = typedDispatcher(dispatch) orelse return null;
     return if (selected.run_stage_fn != null) selected else null;
 }
 

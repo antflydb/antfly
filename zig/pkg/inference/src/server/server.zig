@@ -5435,8 +5435,12 @@ pub const Node = struct {
         const control = self.bindModelSelection(selected, supplied);
         // Managed readers can use the generator's immutable publication during
         // admission. Unmanaged directories may change without a new generation.
-        if (selected.publication != null) return self.generationAdmissionManifest(allocator, selected.path, control);
-        return self.loadBoundManifest(allocator, selected.path, false, control);
+        if (selected.publication != null) {
+            if (try self.model_manager.copyCachedGenerationManifestWithControl(allocator, selected.path, control)) |manifest| return manifest;
+        }
+        const publication = try self.model_manager.publicationForRequest(selected.path, control);
+        const io = control.io orelse self.model_manager.session_manager.io orelse std.Options.debug_io;
+        return manifest_mod.loadBoundMetadata(allocator, io, selected.path, publication, .reader_admission);
     }
 
     fn embeddingManifestSelected(self: *Node, allocator: std.mem.Allocator, selected: ResolvedModel, supplied: ?InferenceExecutionControl) !manifest_mod.ModelManifest {
@@ -7104,13 +7108,12 @@ pub const Node = struct {
         defer if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication.deinit();
         var prepared_ocr: ?*PreparedOcrRequest = null;
         if (comptime build_options.enable_cuda) if (admission_lease.resources) |*primary| {
-            const publication_bytes = if (model.session.backend() == .cuda) generation.nativeCudaVisionPublicationBytes(allocator, model_path, gpt_config, messages, @intCast(@max(max_tokens, 1))) catch 0 else 0;
-            vision_publication = try VisionPublication.prepareVisionPublication(model.session, primary, publication_bytes, 1, budget_limits, execution_control);
-            const upload_bytes = if (backend_kind == .cuda)
-                generation.nativeCudaPinnedPatchUploadBytesAtMost(allocator, model_path, gpt_config, messages, @intCast(@max(max_tokens, 1)), PreparedOcrRequest.pinned_input_upload_capacity) catch 0
+            const storage: qwen3vl_projector.ImageWorkspace = if (backend_kind == .cuda)
+                generation.nativeCudaImageWorkspace(allocator, model_path, gpt_config, messages, @intCast(@max(max_tokens, 1)), true, PreparedOcrRequest.pinned_input_upload_capacity) catch .{}
             else
-                0; // optional metadata-only decline; original validation remains in the pipeline
-            prepared_ocr = try PreparedOcrRequest.acquireAfterAdmissionWithLimits(model.session, primary, upload_bytes, budget_limits, model.nativeGenerationMutex(), null, execution_control);
+                .{};
+            vision_publication = try VisionPublication.prepareVisionPublication(model.session, primary, storage.publication_bytes, 1, budget_limits, execution_control);
+            prepared_ocr = try PreparedOcrRequest.acquireAfterAdmissionWithLimits(model.session, primary, storage.upload_bytes, budget_limits, model.nativeGenerationMutex(), null, execution_control);
         };
         defer if (comptime build_options.enable_cuda) if (prepared_ocr) |prepared| prepared.deinit();
         var publication_cleanup: ?@import("../execution/cleanup_owner.zig").Owner = if (prepared_ocr == null and vision_publication != null) try @import("../execution/cleanup_owner.zig").Owner.beginAdmitted(model.session) else null;
@@ -18898,13 +18901,12 @@ pub const Node = struct {
         defer if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication.deinit();
         var prepared_generation: ?*PreparedGeneration = null;
         if (comptime build_options.enable_cuda) if (admission_lease.resources) |*primary| {
-            const publication_bytes = if (backend_kind == .cuda and !cooperative_cuda and draft_model_for_generation == null) generation.nativeCudaVisionPublicationBytes(ctx.allocator, model_path, gpt_config, effective_messages, @intCast(@max(config.max_tokens, 1))) catch 0 else 0;
-            vision_publication = VisionPublication.prepareVisionPublication(model.session, primary, publication_bytes, 1, budget_limits, execution_control) catch |err| return inferenceFailureResponse(ctx, err);
-            const upload_bytes = if (backend_kind == .cuda)
-                generation.nativeCudaPinnedPatchUploadBytesAtMost(ctx.allocator, model_path, gpt_config, effective_messages, @intCast(@max(config.max_tokens, 1)), PreparedGeneration.pinned_input_upload_capacity) catch 0
+            const storage: qwen3vl_projector.ImageWorkspace = if (backend_kind == .cuda)
+                generation.nativeCudaImageWorkspace(ctx.allocator, model_path, gpt_config, effective_messages, @intCast(@max(config.max_tokens, 1)), !cooperative_cuda and draft_model_for_generation == null, PreparedGeneration.pinned_input_upload_capacity) catch .{}
             else
-                0;
-            prepared_generation = PreparedGeneration.acquireAfterAdmissionWithUploadBytes(model.session, if (draft_model_for_generation) |draft| draft.session else null, primary, upload_bytes, first_locked_model.nativeGenerationMutex(), if (second_locked_model) |second| second.nativeGenerationMutex() else null, execution_control) catch |err| return inferenceFailureResponse(ctx, err);
+                .{};
+            vision_publication = VisionPublication.prepareVisionPublication(model.session, primary, storage.publication_bytes, 1, budget_limits, execution_control) catch |err| return inferenceFailureResponse(ctx, err);
+            prepared_generation = PreparedGeneration.acquireAfterAdmissionWithUploadBytes(model.session, if (draft_model_for_generation) |draft| draft.session else null, primary, storage.upload_bytes, first_locked_model.nativeGenerationMutex(), if (second_locked_model) |second| second.nativeGenerationMutex() else null, execution_control) catch |err| return inferenceFailureResponse(ctx, err);
         };
         defer if (comptime build_options.enable_cuda) if (prepared_generation) |prepared| prepared.deinit();
         var publication_cleanup: ?@import("../execution/cleanup_owner.zig").Owner = if (prepared_generation == null and vision_publication != null) try @import("../execution/cleanup_owner.zig").Owner.beginAdmitted(model.session) else null;

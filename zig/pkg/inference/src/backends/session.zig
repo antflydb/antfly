@@ -3711,13 +3711,13 @@ pub const Session = struct {
     /// Same original resident producer, one Source admission and no numerical
     /// replay. The actual Model/FIFO/B and output retirement shell are ready
     /// before entry; outputs receive that SAME primary lease exactly once.
-    fn runBeforeExecutionResident(self: Session, inputs: invocation.Inputs, declared: RunRequest, allocator: std.mem.Allocator) !?ResidentOutputs {
+    pub fn runBeforeExecutionResident(self: Session, inputs: invocation.Inputs, declared: RunRequest, allocator: std.mem.Allocator, control: ?InferenceExecutionControl) !?ResidentOutputs {
         var source: PreparedSource = .{};
         defer source.deinitOutsideExecution();
         // Keep the original public resident IO envelope, including an admitted
         // input's old charged floor. Source resolves numerical geometry; it
         // does not newly subtract planRun's input-residency credit here.
-        try source.initBeforeExecutionInto(self, self, self.execution_gate, inputs, declared, null, .resident_consumer, allocator, null);
+        try source.initBeforeExecutionInto(self, self, self.execution_gate, inputs, declared, null, .resident_consumer, allocator, control);
         try source.enter();
         var outputs = (try source.runResident(inputs)) orelse return null;
         errdefer outputs.deinitWithBoundary(source.epoch());
@@ -3735,7 +3735,7 @@ pub const Session = struct {
         // A mutable public policy bit cannot restore raw cache production on
         // an actual Model/cache which still owns its admission Domain.
         try @import("../execution/architecture_session.zig").validateNativePanelPreparationReceiver(self);
-        if (self.nativePanelPreparationReceiver() or try invocation.needsBeforeExecution(self)) return self.runBeforeExecutionResident(.{ .host = inputs }, try RunRequest.fromTensors(inputs), allocator);
+        if (self.nativePanelPreparationReceiver() or try invocation.needsBeforeExecution(self)) return self.runBeforeExecutionResident(.{ .host = inputs }, try RunRequest.fromTensors(inputs), allocator, null);
         if (self.preparesInvocation()) {
             var permit: RunPermit = undefined;
             try self.admitInputsInto(inputs, allocator, null, &permit);
@@ -3781,7 +3781,7 @@ pub const Session = struct {
             var request = try self.planShapes(info, if (info.len > 0) positiveDimension(info[0].shape, 0) else 1);
             request.input_bytes = 0;
             for (inputs) |input| request.input_bytes = try addBytes(request.input_bytes, input.estimated_bytes);
-            if (before_execution) return self.runBeforeExecutionResident(.{ .resident = inputs }, request, allocator);
+            if (before_execution) return self.runBeforeExecutionResident(.{ .resident = inputs }, request, allocator, null);
             var permit = try self.admitShapeRequest(.{ .resident_inputs = .{ .info = info, .values = inputs } }, request, allocator, null);
             defer permit.deinit();
             try permit.prepareResidentOutputRetirement();

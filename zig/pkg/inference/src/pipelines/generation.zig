@@ -199,31 +199,24 @@ pub const NativeGenerationMediaAdmission = struct {
     backend_scratch_bytes: usize = 0,
 };
 
-/// Cold optional pinned-input planning only. Reuses the exact resident CUDA
-/// producer's resize geometry and prompt-limited vision policy. The caller may
-/// precommit-decline this optimization on metadata failure; the ordinary image
-/// validation/CPU preprocessing still executes once at its original boundary.
-/// No image payload, SDK object, cache or quota is created here.
-pub fn nativeCudaPinnedPatchUploadBytesAtMost(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize, maximum_upload_bytes: usize) !usize {
-    if (!config.hasQwen35VisionArchitectureContract() or !messagesHaveImages(messages)) return 0;
+/// Plan optional receiver and upload storage before numerical preparation.
+pub fn nativeCudaImageWorkspace(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize, want_publication: bool, upload_limit: ?usize) !qwen3vl_projector.ImageWorkspace {
+    if (!config.hasQwen35VisionArchitectureContract() or !messagesHaveImages(messages)) return .{};
     const images = try collectImagesInPromptOrder(allocator, messages);
     defer allocator.free(images);
+    if (upload_limit == null and (!want_publication or images.len != 1)) return .{};
     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
     const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
     const limits = try qwen3vl_projector.loadPromptPreprocessorLimits(allocator, model_dir, config, expanded_limit, images.len);
-    return qwen3vl_projector.planResidentCudaPatchUploadBytesAtMost(config, images, limits, maximum_upload_bytes);
+    return qwen3vl_projector.planResidentImageWorkspace(config, images, limits, want_publication, upload_limit);
 }
 
-/// Same prompt-limited singleton geometry as the ordinary numerical path.
-/// Outside callers use the returned value only to request fresh optional quota.
+pub fn nativeCudaPinnedPatchUploadBytesAtMost(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize, maximum_upload_bytes: usize) !usize {
+    return (try nativeCudaImageWorkspace(allocator, model_dir, config, messages, requested_output_tokens, false, maximum_upload_bytes)).upload_bytes;
+}
+
 pub fn nativeCudaVisionPublicationBytes(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize) !usize {
-    if (!config.hasQwen35VisionArchitectureContract() or !messagesHaveImages(messages)) return 0;
-    const images = try collectImagesInPromptOrder(allocator, messages);
-    defer allocator.free(images);
-    if (images.len != 1) return 0;
-    const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
-    const limits = try qwen3vl_projector.loadPromptPreprocessorLimits(allocator, model_dir, config, expanded_limit, images.len);
-    return qwen3vl_projector.planResidentFeaturePublicationBytes(config, images, limits);
+    return (try nativeCudaImageWorkspace(allocator, model_dir, config, messages, requested_output_tokens, true, null)).publication_bytes;
 }
 
 /// The fallback owner is selected only without an external projector or the

@@ -3695,7 +3695,8 @@ fn applyAttentionF32(comptime device_only: bool, self: anytype, request: anytype
             if (mask.len > 0) mask.ptr else null
         else
             null;
-        var output = try MetalTensor.deviceAllocate(runtime, request.q_len * request.num_heads * request.head_dim * @sizeOf(f32), .private, &shape);
+        const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "destination")) request.destination else null;
+        var output = try attentionDeviceOutput(runtime, destination, &.{ request.q, request.k, request.v, bias_tensor }, &shape);
         errdefer output.deinit();
         const device_rc = termite_metal_decode_runtime_apply_attention_f32_device(
             runtime,
@@ -3721,11 +3722,17 @@ fn applyAttentionF32(comptime device_only: bool, self: anytype, request: anytype
             output.deviceHandle(),
             output.deviceByteOffset(),
         );
-        if (device_only) {
-            try attentionDeviceCompleted(device_rc);
+        if (device_rc == 0) {
+            if (destination != null) output.noteDeviceWrite();
             return output;
         }
-        if (device_rc == 0) return output;
+        // The dense ABI reports -13 only after a submitted command failed.
+        // A borrowed output may already have changed at that point.
+        if (destination != null and device_rc == -13) {
+            output.noteDeviceWrite();
+            return error.MetalDeviceAttentionFailed;
+        }
+        if (device_only) return error.MetalDeviceAttentionFailed;
         if (traceQuantBlockRequested()) std.debug.print(
             "metal-runtime-attention-f32-device-null rc={d} q_len={d} kv_len={d} heads={d} kv_heads={d} head_dim={d}\n",
             .{ device_rc, request.q_len, request.kv_len, request.num_heads, request.num_kv_heads, request.head_dim },
@@ -4082,17 +4089,17 @@ fn pagedAttentionShape(request: anytype) ?[2]i32 {
     return .{ q.dim(0), q.dim(1) };
 }
 
-fn pagedAttentionOutput(runtime: *RawMetalDecodeRuntime, destination: ?MetalTensor, q: MetalTensor, shape: *const [2]i32) !MetalTensor {
+fn attentionDeviceOutput(runtime: *RawMetalDecodeRuntime, destination: ?MetalTensor, inputs: []const ?MetalTensor, shape: *const [2]i32) !MetalTensor {
     const elements = try std.math.mul(usize, @intCast(shape[0]), @intCast(shape[1]));
     const bytes = try std.math.mul(usize, elements, @sizeOf(f32));
     const target = destination orelse return MetalTensor.deviceAllocate(runtime, bytes, .private, shape);
     if (!PrimitiveDeviceOutput.writableRegion(runtime, target, .f32, bytes) or target.elemCount() != elements or target.deviceByteLen() != bytes)
         return error.InvalidAttentionShape;
-    if (target.deviceHandle() == q.deviceHandle()) {
-        // Q and the output may occupy disjoint spans of the same arena.
-        const q_start = q.deviceByteOffset();
-        const out_start = target.deviceByteOffset();
-        if (if (q_start <= out_start) out_start - q_start < q.deviceByteLen() else q_start - out_start < bytes) return error.InvalidAttentionShape;
+    for (inputs) |maybe_input| {
+        const input = maybe_input orelse continue;
+        if (target.deviceHandle() == input.deviceHandle() and
+            @import("../ops/kernel_geometry.zig").byteRangesOverlap(@intCast(target.deviceByteOffset()), bytes, @intCast(input.deviceByteOffset()), input.deviceByteLen()))
+            return error.InvalidAttentionShape;
     }
     return target.retainedView(0, bytes, shape);
 }
@@ -4153,7 +4160,7 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
     const sink_count: usize = if (sinks) |slice| slice.len else 0;
 
     const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "destination")) request.destination else null;
-    var output = try pagedAttentionOutput(runtime, destination, request.q, &attention_shape);
+    var output = try attentionDeviceOutput(runtime, destination, &.{request.q}, &attention_shape);
 
     const rc = if (key_positions) |positions|
         termite_metal_decode_runtime_attention_paged_slot_device_selected(
@@ -4244,6 +4251,7 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
     {
         if (termite_metal_decode_runtime_flush_active_frame(runtime) != 0) {
             output.deinit();
+            if (destination != null) return error.MetalFrameSyncFailed;
             return null;
         }
     }
@@ -4275,7 +4283,7 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
     if (request.page_size == 0 or request.block_token_offsets.len == 0) return null;
 
     const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "destination")) request.destination else null;
-    var output = try pagedAttentionOutput(frame_runtime, destination, request.q, &attention_shape);
+    var output = try attentionDeviceOutput(frame_runtime, destination, &.{request.q}, &attention_shape);
 
     const rc = termite_metal_decode_runtime_attention_paged_slot_device_on_frame(
         kv_runtime,
@@ -4499,6 +4507,10 @@ pub fn sampleLogitsDevice(self: anytype, request: anytype) !?usize {
 }
 
 pub fn argmaxLogitsDevice(self: anytype, input: MetalTensor, out_dim: usize) !?usize {
+    return argmaxLogitsDeviceWithSeed(self, input, out_dim, null);
+}
+
+pub fn argmaxLogitsDeviceWithSeed(self: anytype, input: MetalTensor, out_dim: usize, first_value_bits: ?*u32) !?usize {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
@@ -4508,14 +4520,18 @@ pub fn argmaxLogitsDevice(self: anytype, input: MetalTensor, out_dim: usize) !?u
     if (@as(usize, @intCast(input.dim(1))) != out_dim) return null;
 
     var token_id: u32 = 0;
-    const rc = termite_metal_decode_runtime_argmax_from_logits_device(
+    const rc = antfly_metal_argmax_row_f32_with_seed_readback(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
         out_dim,
         &token_id,
+        first_value_bits,
     );
-    if (rc != 0) return null;
+    if (rc != 0) {
+        if (first_value_bits != null and rc <= -6) return error.MetalFrameSyncFailed;
+        return null;
+    }
     return token_id;
 }
 
@@ -22557,6 +22573,14 @@ pub extern fn termite_metal_decode_runtime_apply_linear_argmax_device_frame_enco
     input_offset: usize,
     in_dim: usize,
     out_dim: usize,
+) c_int;
+extern fn antfly_metal_argmax_row_f32_with_seed_readback(
+    runtime: ?*RawMetalDecodeRuntime,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
+    out_dim: usize,
+    output_token_id: [*c]u32,
+    first_value_bits: ?*u32,
 ) c_int;
 pub extern fn termite_metal_decode_runtime_argmax_from_logits_device(
     runtime: ?*RawMetalDecodeRuntime,
@@ -44808,7 +44832,14 @@ test "metal native decoder runtime attention device bias mask matches host" {
     var bias_device = try testDeviceTensorFromSlice(runtime, &bias_data, &[_]i32{ 2, 2, 2 });
     defer bias_device.deinit();
 
+    const guard: [10]f32 = @splat(-17.0);
+    var arena = try testDeviceTensorFromSlice(runtime, &guard, &.{10});
+    defer arena.deinit();
+    var destination = try arena.retainedView(@sizeOf(f32), 8 * @sizeOf(f32), &.{ 2, 4 });
+    defer destination.deinit();
+    _ = try arena.toHostSlice();
     var device_out = (try decoderRuntimeApplyAttentionF32(&provider, .{
+        .destination = destination,
         .q = q_device,
         .k = k_device,
         .v = v_device,
@@ -44826,7 +44857,11 @@ test "metal native decoder runtime attention device bias mask matches host" {
     })) orelse return error.UnexpectedNull;
     defer device_out.deinit();
 
-    try std.testing.expect(device_out.isDevice());
+    try std.testing.expectEqual(destination.deviceHandle(), device_out.deviceHandle());
+    try std.testing.expectEqual(destination.deviceByteOffset(), device_out.deviceByteOffset());
+    const refreshed = try arena.toHostSlice();
+    try std.testing.expectEqual(guard[0], refreshed[0]);
+    try std.testing.expectEqual(guard[9], refreshed[9]);
     var host_out_mut = try host_out.readView();
     defer host_out_mut.deinit();
     var device_out_mut = try device_out.readView();
@@ -44834,6 +44869,7 @@ test "metal native decoder runtime attention device bias mask matches host" {
     const host_values = try tensorHostSlice(&host_out_mut);
     const device_values = try tensorHostSlice(&device_out_mut);
     try std.testing.expectEqual(host_values.len, device_values.len);
+    try std.testing.expectEqualSlices(f32, refreshed[1..9], device_values);
     for (host_values, device_values) |expected, actual| {
         try std.testing.expectApproxEqAbs(expected, actual, 1e-4);
     }
@@ -48709,8 +48745,8 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
     try std.testing.expect(pagedAttentionShape(.{ .q = truncated, .kv_tokens = @as(usize, 1), .num_kv_heads = @as(usize, 1), .num_heads = @as(usize, 1), .head_dim = @as(usize, 2) }) == null);
     var indices = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .i32, .private, &.{1});
     defer indices.deinit();
-    try std.testing.expectError(error.InvalidAttentionShape, pagedAttentionOutput(runtime, indices, q, &.{ 1, 1 }));
-    try std.testing.expectError(error.InvalidAttentionShape, pagedAttentionOutput(runtime, q, q, &.{ 1, 1 }));
+    try std.testing.expectError(error.InvalidAttentionShape, attentionDeviceOutput(runtime, indices, &.{q}, &.{ 1, 1 }));
+    try std.testing.expectError(error.InvalidAttentionShape, attentionDeviceOutput(runtime, q, &.{q}, &.{ 1, 1 }));
     try beginFrame(runtime);
     const provider = .{ .raw_decode_runtime = @as(?*RawMetalDecodeRuntime, runtime) };
     var output = (try decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(provider, .{

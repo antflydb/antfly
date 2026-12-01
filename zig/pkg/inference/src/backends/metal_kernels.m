@@ -50464,12 +50464,13 @@ int termite_metal_decode_runtime_apply_linear_argmax_device_frame_encode(
     }
 }
 
-int termite_metal_decode_runtime_argmax_from_logits_device(
+int antfly_metal_argmax_row_f32_with_seed_readback(
     termite_metal_decode_runtime *runtime,
     void *logits_handle,
     size_t logits_offset,
     size_t out_dim,
-    uint32_t *output_token_id
+    uint32_t *output_token_id,
+    uint32_t *first_value_bits
 ) {
     if (runtime == NULL || logits_handle == NULL || output_token_id == NULL) return -1;
     if (runtime->argmax_logits_pipeline == nil) return -2;
@@ -50477,14 +50478,25 @@ int termite_metal_decode_runtime_argmax_from_logits_device(
     @autoreleasepool {
         id<MTLBuffer> logits_buffer = (__bridge id<MTLBuffer>)logits_handle;
         const size_t logits_bytes = out_dim * sizeof(float);
-        if (logits_offset + logits_bytes > logits_buffer.length) return -4;
-        if (runtime->token_capacity < sizeof(uint32_t) || runtime->token_buffer == nil || runtime->token_buffer.storageMode != MTLStorageModeShared) {
-            id<MTLBuffer> token = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+        if (logits_offset > logits_buffer.length || logits_bytes > logits_buffer.length - logits_offset) return -4;
+        // Append to a producing frame only when it retains any scratch
+        // replaced during the reduction. Other frame owners drain first.
+        const bool append_to_frame = first_value_bits != NULL &&
+            termite_metal_active_encoder_runtime == runtime &&
+            runtime->active_frame_cb != nil && runtime->active_frame_cb.retainedReferences &&
+            runtime->submitted_frame_cb == nil;
+        if (first_value_bits != NULL && !append_to_frame &&
+            (runtime->submitted_frame_cb != nil || runtime->active_frame_cb != nil)) {
+            if (termite_metal_decode_runtime_flush_active_frame(runtime) != 0) return -10;
+        }
+        const size_t receipt_bytes = (first_value_bits == NULL ? 1u : 2u) * sizeof(uint32_t);
+        if (runtime->token_capacity < receipt_bytes || runtime->token_buffer == nil || runtime->token_buffer.storageMode != MTLStorageModeShared) {
+            id<MTLBuffer> token = antfly_observe_metal_buffer([runtime->device newBufferWithLength:receipt_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
             if (token == nil) return -5;
             runtime->token_buffer = token;
-            runtime->token_capacity = sizeof(uint32_t);
+            runtime->token_capacity = receipt_bytes;
         }
-        const bool restore_active_frame = (runtime->active_frame_cb != nil);
+        const bool restore_active_frame = runtime->active_frame_cb != nil && !append_to_frame;
         if (restore_active_frame) {
             if (!termite_metal_decode_runtime_active_frame_empty(runtime)) {
                 int flush_rc = termite_metal_decode_runtime_flush_active_frame(runtime);
@@ -50504,6 +50516,14 @@ int termite_metal_decode_runtime_argmax_from_logits_device(
         const int encode_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, logits_buffer, logits_offset, out_dim, -7);
         [encoder endEncoding];
         if (encode_rc != 0) return encode_rc;
+        // Read the seed and winner after the same command-buffer completion.
+        if (first_value_bits != NULL) {
+            termite_metal_record_active_frame_blit_source(command_buffer, TERMITE_METAL_BLIT_SOURCE_BUFFER_COPY);
+            id<MTLBlitCommandEncoder> blit = termite_metal_tracked_blit_command_encoder(command_buffer);
+            if (blit == nil) return -7;
+            [blit copyFromBuffer:logits_buffer sourceOffset:logits_offset toBuffer:runtime->token_buffer destinationOffset:sizeof(uint32_t) size:sizeof(float)];
+            [blit endEncoding];
+        }
         if (!frame_owned) {
             int flush_rc = termite_metal_decode_runtime_flush_active_frame(runtime);
             if (flush_rc != 0) return -10;
@@ -50515,12 +50535,23 @@ int termite_metal_decode_runtime_argmax_from_logits_device(
         uint32_t *result = (uint32_t *)runtime->token_buffer.contents;
         if (result == NULL) return -9;
         output_token_id[0] = result[0];
+        if (first_value_bits != NULL) *first_value_bits = result[1];
         if (restore_active_frame) {
             int begin_rc = termite_metal_decode_runtime_begin_frame(runtime);
             if (begin_rc != 0) return -11;
         }
         return 0;
     }
+}
+
+int termite_metal_decode_runtime_argmax_from_logits_device(
+    termite_metal_decode_runtime *runtime,
+    void *logits_handle,
+    size_t logits_offset,
+    size_t out_dim,
+    uint32_t *output_token_id
+) {
+    return antfly_metal_argmax_row_f32_with_seed_readback(runtime, logits_handle, logits_offset, out_dim, output_token_id, NULL);
 }
 
 int termite_metal_decode_runtime_argmax_from_logits_suppress_device(

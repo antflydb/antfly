@@ -3912,6 +3912,10 @@ pub const ComputeBackend = struct {
         /// Backends may return null when they do not provide a specialized path.
         argmaxLastRow: ?*const fn (ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 = null,
 
+        /// Strict host scan semantics: start at column zero and replace only
+        /// on greater values. A leading NaN wins. Null requests a row readback.
+        argmaxLastRowFirstSeeded: ?*const fn (ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 = null,
+
         /// Return argmax token ids for a contiguous row range of a [rows, dim]
         /// tensor. Backends may return null to use repeated argmaxLastRow calls.
         argmaxRows: ?*const fn (ctx: *anyopaque, tensor: CT, row_start: usize, row_count: usize, dim: usize, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
@@ -6617,6 +6621,11 @@ pub const ComputeBackend = struct {
             return argmax_last_row(self.ptr, tensor, rows, dim);
         }
         return null;
+    }
+
+    pub fn argmaxLastRowFirstSeeded(self: *const ComputeBackend, tensor: CT, rows: usize, dim: usize) !?u32 {
+        const reduce = self.vtable.argmaxLastRowFirstSeeded orelse return null;
+        return reduce(self.ptr, tensor, rows, dim);
     }
 
     pub fn argmaxRows(self: *const ComputeBackend, tensor: CT, row_start: usize, row_count: usize, dim: usize, allocator: std.mem.Allocator) !?[]u32 {

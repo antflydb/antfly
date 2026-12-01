@@ -6300,14 +6300,9 @@ pub const CudaCompute = struct {
             const tensor = tensorFromCt(destination);
             try ensureF32(tensor);
             if (tensor.elem_count != n * width or tensor.buffer.len < n * width * 4) return error.InvalidTensorShape;
-            for (inputs) |input| {
-                const source = tensorFromCt(input).buffer;
-                if (tensor.buffer.ptr < source.ptr + source.len and source.ptr < tensor.buffer.ptr + n * width * 4) return error.InvalidTensorShape;
-            }
-            for (weights) |weight| {
-                const source = tensorFromCt(weight).buffer;
-                if (tensor.buffer.ptr < source.ptr + source.len and source.ptr < tensor.buffer.ptr + n * width * 4) return error.InvalidTensorShape;
-            }
+            const written = try tensor.buffer.borrowRange(0, n * width * 4);
+            for (inputs ++ weights) |input| if (stageBufferOverlap(written, tensorFromCt(input).buffer)) return error.InvalidTensorShape;
+            for (state.history ++ state.weights ++ .{state.recurrent}) |live| if (stageBufferOverlap(written, live)) return error.InvalidTensorShape;
         }
         try self.lighton_recurrent.init(&self.ctx);
         const pre_admitted = if (@hasField(@TypeOf(request), "device_state_admitted")) request.device_state_admitted else false;
@@ -6322,40 +6317,40 @@ pub const CudaCompute = struct {
         const shape = [_]i32{ @intCast(n), @intCast(width) };
         const output = if (request.destination) |destination| try borrowModelConstant(self, tensorFromCt(destination)) else (try allocUninitF32ShapeOp(self, &shape)).?;
         errdefer cb.free(output);
-        const conv_shape = [_]i32{ @intCast(n), @intCast(channels) };
-        const conv = (try allocUninitF32ShapeOp(self, &conv_shape)).?;
-        defer cb.free(conv);
-        // Chunk preparation consumes the cached gates before the scan writes
-        // raw output. The per-head finishing norm reads all its values before
-        // writing them, so these three stages can share the destination.
-        const core = if (glide_chunk) output else (try allocUninitF32ShapeOp(self, &shape)).?;
-        defer if (core != output) cb.free(core);
+        // The normalization reads its whole 128-value head before publishing
+        // to that same head. Only the cached-gate scan needs a separate core
+        // plane, since independent column blocks still read gates from output.
+        const separate_core = self.lighton_cached_recurrent_gates and !glide_chunk;
+        const layout = try @import("gated_delta.zig").PacketScratch.init(n, channels, if (separate_core) width else 0);
+        var scratch = try allocDecoderOperationScratch(self, n, layout.bytes);
+        defer releaseDeviceBuffer(self, &scratch);
+        const core_ptr = if (separate_core) scratch.ptr + layout.core_offset else tensorFromCt(output).buffer.ptr;
         state.failed = true;
         var operation_profile = beginOperationProfile(self, .recurrent_core, .recurrent_core, n);
         defer if (operation_profile) |*scope| scope.end();
         const pointers = [14]driver_mod.CUdeviceptr{
             tensorFromCt(request.mixed).buffer.ptr, state.weights[0].ptr,
             state.history[0].ptr,                   state.history[1].ptr,
-            tensorFromCt(conv).buffer.ptr,          tensorFromCt(request.beta).buffer.ptr,
+            scratch.ptr,                            tensorFromCt(request.beta).buffer.ptr,
             tensorFromCt(request.a).buffer.ptr,     state.weights[1].ptr,
             state.weights[2].ptr,                   state.recurrent.ptr,
-            tensorFromCt(core).buffer.ptr,          tensorFromCt(request.z).buffer.ptr,
+            core_ptr,                               tensorFromCt(request.z).buffer.ptr,
             state.weights[3].ptr,                   tensorFromCt(output).buffer.ptr,
         };
         if (glide_chunk) {
-            const layout = try @import("glide_delta.zig").layout(n, vh);
+            const chunk_layout = try @import("glide_delta.zig").layout(n, vh);
             // Only GLiDE's private caller grants consumption of this projected
             // input. Prefix convolution finishes reading it on ctx.stream
             // before chunk preparation reuses its storage. Other callers keep
             // the ordinary immutable-input contract and separately owned arena.
-            const reuse_mixed = consume_mixed and layout.total <= counts[0] * 4;
+            const reuse_mixed = consume_mixed and chunk_layout.total <= counts[0] * 4;
             var arena = if (reuse_mixed)
-                try tensorFromCt(request.mixed).buffer.borrowRange(0, layout.total)
+                try tensorFromCt(request.mixed).buffer.borrowRange(0, chunk_layout.total)
             else
-                try allocOperationScratch(self, layout.total);
+                try allocOperationScratch(self, chunk_layout.total);
             defer if (!reuse_mixed) releaseDeviceBuffer(self, &arena);
             var regions: [5]buffer_mod.DeviceBuffer = undefined;
-            for (&regions, layout.offsets, layout.sizes) |*region, offset, size| region.* = try arena.borrowRange(offset, size);
+            for (&regions, chunk_layout.offsets, chunk_layout.sizes) |*region, offset, size| region.* = try arena.borrowRange(offset, size);
             try self.lighton_recurrent.prepareGlide(&self.ctx, pointers, n, vh);
             try self.glide_delta.run(&self.ctx, .{
                 .conv = pointers[4],
@@ -28154,19 +28149,38 @@ fn allocTokenTransferScratch(self: *CudaCompute, bytes: usize) !buffer_mod.Devic
 }
 
 fn argmaxLastRow(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 {
+    return argmaxLastRowWithSeed(ctx, tensor, rows, dim, false);
+}
+
+fn argmaxLastRowFirstSeeded(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 {
+    return argmaxLastRowWithSeed(ctx, tensor, rows, dim, true);
+}
+
+fn argmaxLastRowWithSeed(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, comptime first_seeded: bool) anyerror!?u32 {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(tensor);
     try ensureF32(input_tensor);
     if (rows == 0 or dim == 0) return error.InvalidShape;
     try ensureCount(input_tensor, try checkedMul(rows, dim));
 
-    var token_device = try allocTokenTransferScratch(self, @sizeOf(u32));
+    var receipt: [if (first_seeded) 2 else 1]u32 = undefined;
+    var token_device = try allocTokenTransferScratch(self, @sizeOf(@TypeOf(receipt)));
     defer releaseDeviceBuffer(self, &token_device);
     try self.kernels.launchArgmaxLastRowF32(&self.ctx, token_device, input_tensor.buffer, rows, dim);
     self.stats.launch_argmax += 1;
-    var token: u32 = 0;
-    try copyToHostTrackedAndSync(self, token_device, std.mem.asBytes(&token));
-    return token;
+    if (first_seeded) {
+        const offset = try checkedMul(try checkedMul(rows - 1, dim), @sizeOf(f32));
+        try copyFromDeviceTracked(self, try token_device.borrowRange(@sizeOf(u32), @sizeOf(f32)), try input_tensor.buffer.borrowRange(offset, @sizeOf(f32)), @sizeOf(f32));
+    }
+    try copyToHostTrackedAndSync(self, token_device, std.mem.sliceAsBytes(receipt[0..]));
+    if (first_seeded) {
+        const first: f32 = @bitCast(receipt[1]);
+        if (std.math.isNan(first)) return 0;
+        // The kernel seeds its lanes with -FLT_MAX. A zero sentinel cannot
+        // distinguish all -inf from -inf followed by a finite -FLT_MAX.
+        if (receipt[0] == 0 and first == -std.math.inf(f32)) return null;
+    }
+    return receipt[0];
 }
 
 fn argmaxRows(ctx: *anyopaque, tensor: CT, row_start: usize, row_count: usize, dim: usize, allocator: std.mem.Allocator) anyerror!?[]u32 {
@@ -39960,6 +39974,7 @@ const vtable: ops.ComputeBackend.VTable = .{
     .linearNoBiasPlanned = &linearNoBiasPlanned,
     .linearNoBiasPair = &linearNoBiasPair,
     .argmaxLastRow = &argmaxLastRow,
+    .argmaxLastRowFirstSeeded = &argmaxLastRowFirstSeeded,
     .argmaxRows = &argmaxRows,
     .argmaxRowsSuppress = &argmaxRowsSuppress,
     .argmaxLastRowSuppressTensor = &argmaxLastRowSuppressTensor,

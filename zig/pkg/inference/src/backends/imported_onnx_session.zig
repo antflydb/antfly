@@ -426,48 +426,69 @@ fn collectShapeTemplateReferences(allocator: std.mem.Allocator, graph: onnx_grap
 
 const cache_branch_name = "use_cache_branch";
 
-/// After concrete input-shape specialization, Shape reads no payload. Reject
-/// nested captures and direct graph outputs unless their custody is explicit.
+/// The cached selector is bound on the top-level graph. Every other subgraph
+/// can execute, including lexical captures inside a nested If or Loop.
 fn cachedEncoderUsesOnlyShape(graph: *const onnx_graph.GraphProto) bool {
-    const encoder = "encoder_hidden_states";
-    for (graph.outputs) |output| if (std.mem.eql(u8, output.name, encoder)) return false;
     var found_cache_branch = false;
-    for (graph.nodes) |node| {
-        if (!nodeUsesEncoderShapeOnly(node)) return false;
-        const cache = std.mem.eql(u8, node.op_type, "If") and node.domain.len == 0 and
-            node.inputs.len == 1 and std.mem.eql(u8, node.inputs[0], cache_branch_name);
-        if (!cache) {
-            for (node.attributes) |attr| if (attr.g != null or attr.graphs.len != 0) return false;
-            continue;
-        }
-        if (found_cache_branch) return false;
-        var then_branch: ?*const onnx_graph.GraphProto = null;
-        for (node.attributes) |*attr| {
-            if (attr.graphs.len != 0) return false;
-            if (attr.g) |*nested| {
-                if (std.mem.eql(u8, attr.name, "then_branch")) {
-                    if (then_branch != null) return false;
-                    then_branch = nested;
-                } else if (!std.mem.eql(u8, attr.name, "else_branch")) return false;
-            }
-        }
-        const cached = then_branch orelse return false;
-        for (cached.outputs) |output| if (std.mem.eql(u8, output.name, encoder)) return false;
-        for (cached.nodes) |child| {
-            if (!nodeUsesEncoderShapeOnly(child)) return false;
-            for (child.attributes) |attr| if (attr.g != null or attr.graphs.len != 0) return false;
-        }
-        found_cache_branch = true;
-    }
-    return found_cache_branch;
+    return graphUsesOnlyEncoderShape(graph, &found_cache_branch) and found_cache_branch;
 }
 
-fn nodeUsesEncoderShapeOnly(node: onnx_graph.NodeProto) bool {
-    for (node.inputs) |input| {
-        if (!std.mem.eql(u8, input, "encoder_hidden_states")) continue;
-        if (node.inputs.len != 1 or node.domain.len != 0 or !std.mem.eql(u8, node.op_type, "Shape")) return false;
+fn graphUsesOnlyEncoderShape(graph: *const onnx_graph.GraphProto, top_level_cache: ?*bool) bool {
+    const encoder = "encoder_hidden_states";
+    for (graph.outputs) |output| if (std.mem.eql(u8, output.name, encoder)) return false;
+    for (graph.nodes) |node| {
+        for (node.inputs) |input| {
+            if (!std.mem.eql(u8, input, encoder)) continue;
+            // Both operators fold to constants once the input dimensions bind.
+            if (node.inputs.len != 1 or node.domain.len != 0 or
+                !(std.mem.eql(u8, node.op_type, "Shape") or std.mem.eql(u8, node.op_type, "Size"))) return false;
+        }
+        const cached = top_level_cache != null and std.mem.eql(u8, node.op_type, "If") and node.domain.len == 0 and
+            node.inputs.len == 1 and std.mem.eql(u8, node.inputs[0], cache_branch_name);
+        var saw_then = false;
+        for (node.attributes) |*attr| {
+            if (attr.g) |*nested| {
+                if (cached) {
+                    if (std.mem.eql(u8, attr.name, "else_branch")) continue;
+                    if (!std.mem.eql(u8, attr.name, "then_branch") or saw_then) return false;
+                    saw_then = true;
+                }
+                if (!graphUsesOnlyEncoderShape(nested, null)) return false;
+            }
+            for (attr.graphs) |*nested| if (!graphUsesOnlyEncoderShape(nested, null)) return false;
+        }
+        if (cached) {
+            if (!saw_then) return false;
+            top_level_cache.?.* = true;
+        }
     }
     return true;
+}
+
+test "cached ONNX decoder retires shape-only nested captures and retains payload users" {
+    const proto = onnx_graph.proto;
+    var encoder = [_][]const u8{"encoder_hidden_states"};
+    var selector = [_][]const u8{cache_branch_name};
+    var fresh_nodes = [_]proto.NodeProto{.{ .op_type = "Identity", .inputs = &encoder }};
+    var inner_nodes = [_]proto.NodeProto{.{ .op_type = "Size", .inputs = &encoder }};
+    var inner = [_]proto.AttributeProto{.{ .name = "body", .g = .{ .nodes = &inner_nodes } }};
+    var nested = [_]proto.NodeProto{.{ .op_type = "Loop", .attributes = &inner }};
+    var branches = [_]proto.AttributeProto{
+        .{ .name = "then_branch", .g = .{ .nodes = &nested } },
+        .{ .name = "else_branch", .g = .{ .nodes = &fresh_nodes } },
+    };
+    var nodes = [_]proto.NodeProto{.{ .op_type = "If", .inputs = &selector, .attributes = &branches }};
+    const graph = proto.GraphProto{ .nodes = &nodes };
+    try std.testing.expect(cachedEncoderUsesOnlyShape(&graph));
+    inner_nodes[0].op_type = "Identity";
+    try std.testing.expect(!cachedEncoderUsesOnlyShape(&graph));
+    inner_nodes[0].op_type = "Shape";
+    inner_nodes[0].domain = "vendor";
+    try std.testing.expect(!cachedEncoderUsesOnlyShape(&graph));
+    inner_nodes[0].domain = "";
+    var outputs = [_]proto.ValueInfoProto{.{ .name = encoder[0] }};
+    inner[0].g.?.outputs = &outputs;
+    try std.testing.expect(!cachedEncoderUsesOnlyShape(&graph));
 }
 
 /// Only the declared ONNX decoder control is specialized. A runtime data

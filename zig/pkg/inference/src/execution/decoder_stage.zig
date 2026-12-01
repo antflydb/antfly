@@ -309,25 +309,30 @@ pub const Decoder = struct {
         const plan = if (self.route == .full_prefix) &self.route.full_prefix else return error.InvalidDecoderInput;
         const hidden = try stages.decoderHiddenInput(self.encoder, self.encoder_mask.len);
         try plan.bind(&inputs, prefix, self.encoder_mask, hidden);
-        switch (hidden) {
-            .resident => {
+        const selected = switch (hidden) {
+            .resident => resident: {
                 const adapters = @import("tensor_dispatch.zig");
                 const stage = adapters.stageDispatcher(dispatch);
                 if (adapters.hasDispatcher(dispatch) and stage == null) return error.DecoderDispatchChanged;
-                switch (try stages.finalVocabularyResult(self.allocator, self.session, inputs.stageInputs(), prefix.len, self.vocab_size, self.control, stage, token_policy)) {
-                    .row => |logits| {
-                        row.owned_logits = logits;
-                        row.logits = logits;
-                    },
-                    .token => |token| row.token = token,
-                }
+                break :resident try stages.finalVocabularyResult(self.allocator, self.session, inputs.stageInputs(), prefix.len, self.vocab_size, self.control, stage, token_policy);
             },
-            .host => {
+            .host => host: {
                 const host_inputs = try inputs.hostInputs();
+                const rows: stages.VocabularyRows = if (self.output_rows == .full_prefix) .{ .prefix = prefix.len } else .last;
+                if (try stages.hostVocabularyResult(self.allocator, self.session, host_inputs, rows, self.vocab_size, self.control, dispatch, token_policy)) |result|
+                    break :host result;
                 row.host_outputs = try @import("tensor_dispatch.zig").run(self.allocator, self.session, null, null, host_inputs, self.control, dispatch);
                 if (row.host_outputs.len == 0) return error.NoDecoderOutput;
                 try row.selectHostRow(self.session, row.host_outputs[0], if (self.output_rows == .full_prefix) prefix.len else null);
+                return row;
             },
+        };
+        switch (selected) {
+            .row => |logits| {
+                row.owned_logits = logits;
+                row.logits = logits;
+            },
+            .token => |token| row.token = token,
         }
         return row;
     }

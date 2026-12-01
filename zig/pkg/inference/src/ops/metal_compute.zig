@@ -29043,6 +29043,41 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(result orelse return error.PreparedPagedAttentionFailed);
     }
 
+    /// A compatibility pool may lend the result without taking ownership
+    /// of the decoder's state. All capability declines precede the K/V write.
+    pub fn tryPagedAttentionOutput(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, bias: ?CT, attention: ops.AttentionContext, batch: usize, heads: usize, kv_heads: usize, dim: usize, output: CT) !?CT {
+        if (cb.kind() != .metal or batch != 1 or bias != null or attention.attn_or_mask != null or attention.kv_batch != null or
+            attention.skip_kv_write or attention.attention_sink.hasMetadata() or disableRuntimeAttentionF32()) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const target = denseDeviceF32(output) orelse return null;
+        const width = try std.math.mul(usize, heads, dim);
+        const elements = try std.math.mul(usize, attention.query_sequence_len, width);
+        if (target.isReadOnlyPhysical() or target.ndim() != 2 or target.dim(0) != (std.math.cast(i32, attention.query_sequence_len) orelse return null) or
+            target.dim(1) != (std.math.cast(i32, width) orelse return null) or target.deviceByteLen() != try std.math.mul(usize, elements, @sizeOf(f32)) or
+            target.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+        for ([_]CT{ q, k, v }) |value| {
+            const input = denseDeviceF32(value) orelse return null;
+            if (input.device.?.ref.runtime != target.device.?.ref.runtime) return null;
+            if (target.deviceHandle() == input.deviceHandle() and kernel_geometry.byteRangesOverlap(target.deviceByteOffset(), target.deviceByteLen(), input.deviceByteOffset(), input.deviceByteLen())) return null;
+        }
+        if (attention.kv_cache) |cache| {
+            const storage = attention.kv_storage orelse return null;
+            if (attention.kv_manager != null or cache.kv_storage != storage or cache.pool_id != storage.poolId() or !try @import("../backends/metal_kv_storage.zig").MetalKvStorage.allowsAttentionDestination(storage, runtime, cache.sequence_id, attention.layer_index, target.deviceHandle().?)) return null;
+        }
+        metal_runtime.decoderRuntimeForcePlannedComputeBarrier(self.provider_impl);
+        const result = try gqaPagedAttentionIntoOp(cb.ptr, q, k, v, bias, attention, batch, heads, kv_heads, dim, target);
+        // The original callback can select a host or foreign-queue result.
+        // Return that result as-is so stateful dispatch is never retried.
+        if (toBuf(result).metal_tensor) |actual| {
+            if (actual.deviceHandle() == target.deviceHandle() and actual.deviceByteOffset() == target.deviceByteOffset() and actual.deviceByteLen() == target.deviceByteLen()) {
+                cb.free(result);
+                return output;
+            }
+        }
+        return result;
+    }
+
     fn gqaPagedAttentionIntoOp(
         ctx: *anyopaque,
         Q: CT,
@@ -29086,7 +29121,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const h_kv = num_kv_heads * head_dim;
         if (attention.kv_batch) |kv_batch| {
             if (attention.attn_or_mask != null or attn_bias != null) return error.AttentionOrMaskBatchUnsupported;
-            if (kv_batch.len != batch) return error.InvalidPagedKvBatch;
+            if (batch == 0 or kv_batch.len != batch) return error.InvalidPagedKvBatch;
             const max_q_rows = attention.query_sequence_len;
             if (bufElemCount(q_buf) != batch * max_q_rows * h_q) return error.InvalidAttentionShape;
             if (bufElemCount(k_buf) != batch * max_q_rows * h_kv) return error.InvalidAttentionShape;
@@ -29094,8 +29129,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
             const is_mixed = kv_batch[0].per_item_query_len != null;
             const q_span = max_q_rows * h_q;
-            // Device inputs must not be downloaded just to assemble per-page
-            // attention results. Zero padding once, then copy each active row.
+            // Validate every slice before writing any sequence's K/V. Each
+            // Metal command may write its active rows into the batch output.
+            var has_padding = false;
+            for (kv_batch) |view| {
+                const rows = if (is_mixed) view.per_item_query_len orelse max_q_rows else max_q_rows;
+                if (rows == 0 or rows > max_q_rows) return error.InvalidAttentionShape;
+                has_padding = has_padding or rows < max_q_rows;
+            }
             const resident_output: ?CT = if (q_buf.metal_tensor != null and q_buf.metal_tensor.?.isDevice() and
                 k_buf.metal_tensor != null and k_buf.metal_tensor.?.isDevice() and
                 v_buf.metal_tensor != null and v_buf.metal_tensor.?.isDevice())
@@ -29104,10 +29145,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 const shape = [_]i32{ @intCast(batch * max_q_rows), @intCast(h_q) };
                 var tensor = try MetalTensor.deviceAllocate(runtime, batch * q_span * @sizeOf(f32), .shared, &shape);
                 errdefer self.retireTemporaryWorkspaceValue(&tensor);
-                const handle = tensor.deviceHandle() orelse return error.UnsupportedTensorType;
-                const raw = metal_runtime.termite_metal_buffer_contents(handle) orelse return error.UnsupportedTensorType;
-                const zeros: [*]f32 = @ptrCast(@alignCast(raw));
-                @memset(zeros[0 .. batch * q_span], 0);
+                if (has_padding) {
+                    const handle = tensor.deviceHandle() orelse return error.UnsupportedTensorType;
+                    const raw = metal_runtime.termite_metal_buffer_contents(handle) orelse return error.UnsupportedTensorType;
+                    const elements: [*]f32 = @ptrCast(@alignCast(raw));
+                    for (kv_batch, 0..) |view, item| {
+                        const active = (view.per_item_query_len orelse max_q_rows) * h_q;
+                        @memset(elements[item * q_span + active .. (item + 1) * q_span], 0);
+                    }
+                }
                 break :blk try self.ctFromOwnedMetalTensor(tensor);
             } else null;
             errdefer if (resident_output) |tensor| freeOp(ctx, tensor);
@@ -29163,30 +29209,28 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
                 var target: ?MetalTensor = null;
                 defer if (target) |*tensor| tensor.deinit();
-                if (collect_attention) {
-                    const parent = toBuf(resident_output.?).metal_tensor.?;
-                    const shape = [_]i32{ 1, @intCast(h_q) };
-                    target = try parent.retainedView(b * q_span * @sizeOf(f32), q_span * @sizeOf(f32), &shape);
+                if (resident_output) |tensor| {
+                    const parent = toBuf(tensor).metal_tensor.?;
+                    const shape = [_]i32{ @intCast(item_q_len), @intCast(h_q) };
+                    target = try parent.retainedView(b * q_span * @sizeOf(f32), item_q_len * h_q * @sizeOf(f32), &shape);
                 }
                 const item_ct = try gqaPagedAttentionIntoOp(ctx, q_slice, k_slice, v_slice, null, item_attention, 1, num_heads, num_kv_heads, head_dim, target);
                 defer freeOp(ctx, item_ct);
                 if (resident_output) |tensor| {
-                    if (collect_attention) {
-                        // Every collected page must use the supplied destination.
-                        // A canonical fallback may have produced a separate tensor;
-                        // encoding its copy now could race deferred attention.
-                        const actual = toBuf(item_ct).metal_tensor orelse return error.MetalAttentionBatchFailed;
-                        if (actual.deviceHandle() != target.?.deviceHandle() or actual.deviceByteOffset() != target.?.deviceByteOffset()) return error.MetalAttentionBatchFailed;
-                        // The physical projection can span 32 pages while each
-                        // attention argument table and scratch bank stays at 16.
-                        if ((b + 1) % 16 == 0 and b + 1 < batch) {
-                            if (metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_end(self.provider_impl.raw_decode_runtime) != 0 or
-                                metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_begin(self.provider_impl.raw_decode_runtime) != 0)
-                                return error.MetalAttentionBatchFailed;
-                        }
-                        continue;
+                    const actual = toBuf(item_ct).metal_tensor;
+                    const in_place = if (actual) |result| result.deviceHandle() == target.?.deviceHandle() and
+                        result.deviceByteOffset() == target.?.deviceByteOffset() and result.deviceByteLen() == target.?.deviceByteLen() else false;
+                    if (!in_place) {
+                        // A host or donor-runtime result needs one copy. The
+                        // deferred collector must write directly into its row.
+                        if (collect_attention) return error.MetalAttentionBatchFailed;
+                        if (!try copyRows2DOp(ctx, tensor, b * max_q_rows, item_ct, 0, item_q_len, h_q)) return error.UnsupportedTensorType;
                     }
-                    if (!try copyRows2DOp(ctx, tensor, b * max_q_rows, item_ct, 0, item_q_len, h_q)) return error.UnsupportedTensorType;
+                    if (collect_attention and (b + 1) % 16 == 0 and b + 1 < batch) {
+                        if (metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_end(self.provider_impl.raw_decode_runtime) != 0 or
+                            metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_begin(self.provider_impl.raw_decode_runtime) != 0)
+                            return error.MetalAttentionBatchFailed;
+                    }
                     continue;
                 }
                 const item_output = try hostSliceForBuf(toBuf(item_ct));
@@ -29223,6 +29267,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 var v_mt = try self.ownedMetalTensorFromCt(V);
                 defer self.retireTemporaryWorkspaceValue(&v_mt);
                 if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
+                    .destination = destination,
                     .q = q_mt,
                     .k = k_mt,
                     .v = v_mt,
@@ -29406,6 +29451,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 break :blk .{ entry.k, entry.v };
             };
             if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
+                .destination = destination,
                 .q = q_mt,
                 .k = gathered_k,
                 .v = gathered_v,
@@ -29462,6 +29508,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                             @as(*metal_runtime.RawMetalDecodeRuntime, @ptrCast(@alignCast(layer_runtime_ptr))),
                                             self.provider_impl,
                                             .{
+                                                .destination = destination,
                                                 .q = q_mt,
                                                 .slot = paged_layer.slot,
                                                 .format = paged_layer.format,
@@ -29590,6 +29637,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                             if (block_offsets_opt) |block_offsets_result| {
                                 const block_offsets = block_offsets_result.values();
                                 if (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlot(self.provider_impl, .{
+                                    .destination = destination,
                                     .q = q_mt,
                                     .slot = paged_layer.slot,
                                     .format = paged_layer.format,
@@ -29649,6 +29697,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             } else .{ k_mt, v_mt };
 
             if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
+                .destination = destination,
                 .q = q_mt,
                 .k = attention_k,
                 .v = attention_v,
@@ -29737,6 +29786,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (attn_bias) |bias_tensor| bias_mt = try self.ownedMetalTensorFromCt(bias_tensor);
             if (!disableRuntimeAttentionF32()) {
                 if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
+                    .destination = destination,
                     .q = q_mt,
                     .k = k_mt,
                     .v = v_mt,
@@ -29873,6 +29923,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (attn_bias) |bias_tensor| bias_mt = try self.ownedMetalTensorFromCt(bias_tensor);
             if (!disableRuntimeAttentionF32() and !has_attention_sink) {
                 if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
+                    .destination = destination,
                     .q = q_mt,
                     .k = gathered_full.k,
                     .v = gathered_full.v,
@@ -41953,6 +42004,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn argmaxLastRowOp(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 {
+        return argmaxLastRowWithSeed(ctx, tensor, rows, dim, false);
+    }
+
+    fn argmaxLastRowFirstSeeded(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 {
+        return argmaxLastRowWithSeed(ctx, tensor, rows, dim, true);
+    }
+
+    fn argmaxLastRowWithSeed(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, comptime first_seeded: bool) anyerror!?u32 {
         if (rows == 0 or dim == 0) return null;
         const elements = try std.math.mul(usize, rows, dim);
         if (dim > std.math.maxInt(u32)) return error.InvalidTensorShape;
@@ -41968,17 +42027,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 // rows is one. Bind the two-dimensional kernel view directly.
                 var last_row = try metal_tensor.retainedTypedView(byte_offset, &shape, .f32);
                 defer self.retireTemporaryWorkspaceValue(&last_row);
-                // The logits may still be pending in our active frame while
-                // argmaxLogitsDevice runs on its own command buffer — drain
-                // the frame first.
+                // The seeded operation appends its reduction and seed copy to
+                // a compatible producer frame. Ordinary selection owns its
+                // original standalone frame and drain policy.
                 const runtime = self.provider_impl.raw_decode_runtime;
-                if (metal_runtime.activeFrameHasWork(runtime) or metal_runtime.hasSubmittedFrame(runtime)) {
+                if (!first_seeded and (metal_runtime.activeFrameHasWork(runtime) or metal_runtime.hasSubmittedFrame(runtime))) {
                     if (metal_runtime.termite_metal_decode_runtime_flush_active_frame(runtime) != 0) {
                         return error.MetalFrameSyncFailed;
                     }
                 }
-                if (try metal_runtime.argmaxLogitsDevice(self.provider_impl, last_row, dim)) |token_id| {
-                    @import("../execution/transfer_audit.zig").download(@sizeOf(u32));
+                var first_bits: u32 = undefined;
+                if (try metal_runtime.argmaxLogitsDeviceWithSeed(self.provider_impl, last_row, dim, if (first_seeded) &first_bits else null)) |token_id| {
+                    @import("../execution/transfer_audit.zig").download(if (first_seeded) 2 * @sizeOf(u32) else @sizeOf(u32));
+                    if (first_seeded and std.math.isNan(@as(f32, @bitCast(first_bits)))) return 0;
                     return @intCast(token_id);
                 }
                 const row = try last_row.toHostSlice();
@@ -43395,6 +43456,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.residentTrainingEndBatch = residentTrainingEndBatchOp;
         vt.trainingSumSquaresManyF32 = trainingSumSquaresManyF32Op;
         vt.argmaxLastRow = argmaxLastRowOp;
+        vt.argmaxLastRowFirstSeeded = argmaxLastRowFirstSeeded;
         vt.regions.speculative.maskedSelectFromHidden = gemma4MtpMaskedSelectFromHiddenOp;
         vt.linearNoBiasArgmaxLastRow = linearNoBiasArgmaxLastRowOp;
         vt.argmaxRows = argmaxRowsOp;

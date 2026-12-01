@@ -1379,6 +1379,12 @@ test "optional metadata preserves non-missing open failures" {
 
 /// Load a model manifest by inspecting the directory contents and parsing configs.
 pub fn loadFromDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !ModelManifest {
+    return loadDirectory(allocator, model_dir_path, .execution);
+}
+
+pub const MetadataPurpose = enum { execution, listing, reader_admission };
+
+fn loadDirectory(allocator: std.mem.Allocator, model_dir_path: []const u8, purpose: MetadataPurpose) !ModelManifest {
     if (std.mem.endsWith(u8, model_dir_path, ".gguf")) {
         var direct = try DirectGgufArtifact.init(allocator, model_dir_path);
         defer direct.deinit();
@@ -1399,7 +1405,7 @@ pub fn loadFromDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !Mo
 
     var catalog = try ArtifactCatalog.initPublished(allocator, model_dir_path);
     defer catalog.deinit();
-    return loadFromCatalog(allocator, &catalog);
+    return loadFromCatalog(allocator, &catalog, purpose);
 }
 
 /// Discover a directory source with physical IO and logical task hints kept
@@ -1409,17 +1415,25 @@ pub fn loadFromDirectorySource(allocator: std.mem.Allocator, physical_dir: []con
     var catalog = try ArtifactCatalog.initPublished(allocator, physical_dir);
     defer catalog.deinit();
     catalog.model_dir_path = requested_dir;
-    return loadFromCatalog(allocator, &catalog);
+    return loadFromCatalog(allocator, &catalog, .execution);
 }
 
 /// Parse execution/admission metadata under the same construction fence as
 /// weights. A receipt captured before a rename cannot authenticate sidecars
 /// reopened from the replacement installation.
 pub fn loadBoundFromDir(a: std.mem.Allocator, io: std.Io, path: []const u8, expected: ?[32]u8, comptime listing: bool) !ModelManifest {
+    return loadBoundMetadata(a, io, path, expected, if (listing) .listing else .execution);
+}
+
+pub fn loadBoundMetadata(a: std.mem.Allocator, io: std.Io, path: []const u8, expected: ?[32]u8, purpose: MetadataPurpose) !ModelManifest {
     var lease = try @import("../registry/publication_lease.zig").Lease.shared(a, io, path);
     defer lease.deinit(io);
     if (!std.meta.eql(expected, try managed_receipt.publicationGeneration(a, io, path))) return error.ModelArtifactsChanging;
-    var manifest = if (listing) try loadListingFromDir(a, path) else try loadFromDir(a, path);
+    var manifest = switch (purpose) {
+        .listing => try loadListingFromDir(a, path),
+        .execution => try loadDirectory(a, path, .execution),
+        .reader_admission => try loadDirectory(a, path, .reader_admission),
+    };
     errdefer manifest.deinit();
     if (!std.meta.eql(expected, manifest.managed_publication) or !std.meta.eql(expected, try managed_receipt.publicationGeneration(a, io, path))) return error.ModelArtifactsChanging;
     return manifest;
@@ -1462,7 +1476,7 @@ test "declared capability probe does not parse architecture or tokenizer sidecar
 pub fn loadFromManagedPlanDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !ModelManifest {
     var catalog = try ArtifactCatalog.initPlan(allocator, model_dir_path);
     defer catalog.deinit();
-    return loadFromCatalog(allocator, &catalog);
+    return loadFromCatalog(allocator, &catalog, .execution);
 }
 
 fn parseBoundaryConfigFromCatalog(
@@ -1617,7 +1631,7 @@ fn validateGlinerSpecialtySidecars(manifest: *const ModelManifest) !void {
         return error.UnsupportedGlinerSpecialtyArtifact;
 }
 
-fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog) !ModelManifest {
+fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog, purpose: MetadataPurpose) !ModelManifest {
     const model_dir_path = catalog.model_dir_path;
     var manifest = ModelManifest{ .allocator = allocator, .managed_publication = if (catalog.receipt) |value| value.publication_generation else null };
     errdefer manifest.deinit();
@@ -1736,8 +1750,15 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
         }
     }
 
-    // Load special tokens from tokenizer_config.json
-    if (try catalog.readOptional("tokenizer.json")) |tok_bytes| {
+    // The image reader consumes task, MIME and generation limits from fresh
+    // sidecars. Its admission never consumes GLiNER token IDs. Construction
+    // and any checkpoint with a GLiNER contract still inspect the vocabulary.
+    const omit_reader_markers = purpose == .reader_admission and manifest.managed_publication == null and
+        manifest.model_manifest_declarations.model_type and manifest.isGenerativeReader() and
+        manifest.gliner_architecture == .unknown and manifest.gliner_model_type.len == 0 and
+        manifest.gliner_specialty_artifact_hint == null and manifest.gliner_head_gguf_path == null and
+        manifest.gliner_head_safetensors_path == null and !hasGlinerPathHint(model_dir_path);
+    if (if (omit_reader_markers) null else try catalog.readOptional("tokenizer.json")) |tok_bytes| {
         defer allocator.free(tok_bytes);
         try manifest.verifyBoundarySidecar("tokenizer.json", tok_bytes);
         if (manifest.gliner_architecture == .boundary) manifest.gliner_boundary_tokenizer_digest = boundary_bundle.Digest.of(tok_bytes);
@@ -8588,7 +8609,11 @@ test "gliner boundary manifest loading and listing preserve versioned architectu
     defer allocator.free(model_dir);
     const Check = struct {
         fn run(a: std.mem.Allocator, path: []const u8, listing: bool) !void {
-            var manifest = if (listing) try loadListingFromDir(a, path) else try loadFromDir(a, path);
+            var manifest = switch (purpose) {
+                .listing => try loadListingFromDir(a, path),
+                .execution => try loadDirectory(a, path, .execution),
+                .reader_admission => try loadDirectory(a, path, .reader_admission),
+            };
             defer manifest.deinit();
             try std.testing.expectEqual(gliner_boundary.Architecture.boundary, manifest.gliner_architecture);
             try std.testing.expectEqualStrings("gliner2.5", manifest.gliner_model_type);
@@ -8978,6 +9003,36 @@ test "span wrapper manifest rejects unknown and malformed nested encoder contrac
     try std.testing.expectError(error.InvalidGlinerSpanEncoderConfig, loadFromDir(allocator, model_path));
 }
 
+test "reader admission reads current task metadata and leaves tokenizer markers to execution" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    try dir.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("testdata/lightonocr3/config.json") });
+    try dir.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = @import("../readers/lightonocr3.zig").manifest_json });
+    try dir.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data =
+        \\{"added_tokens":[{"id":17,"content":"[L]"}]}
+    });
+    var admission = try loadBoundMetadata(a, io, path, null, .reader_admission);
+    defer admission.deinit();
+    var loaded = try loadBoundMetadata(a, io, path, null, .execution);
+    defer loaded.deinit();
+    try std.testing.expect(admission.isGenerativeReader() and loaded.isGenerativeReader());
+    try std.testing.expect(admission.hasInput("image") and admission.hasCapability("ocr"));
+    try std.testing.expectEqual(@as(i32, 0), admission.gliner_token_l);
+    try std.testing.expectEqual(@as(i32, 17), loaded.gliner_token_l);
+
+    try dir.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data =
+        \\{"type":"generator","tasks":["generate"],"inputs":["text"]}
+    });
+    var changed = try loadBoundMetadata(a, io, path, null, .reader_admission);
+    defer changed.deinit();
+    try std.testing.expect(!changed.isGenerativeReader());
+    try std.testing.expectEqual(@as(i32, 17), changed.gliner_token_l);
+}
+
 test "LightOnOCR3 reader identity requires explicit metadata and the Qwen3.5 architecture" {
     const allocator = std.testing.allocator;
     var manifest = ModelManifest{ .allocator = allocator };
@@ -9307,5 +9362,5 @@ test "model selection catalog pins metadata and graph names before an alias swit
     defer a.free(bytes);
     try std.testing.expectEqualStrings("first", bytes);
     // A switched alias is not allowed to publish the old snapshot as current.
-    try std.testing.expectError(error.ModelArtifactsChanging, loadFromCatalog(a, &catalog));
+    try std.testing.expectError(error.ModelArtifactsChanging, loadFromCatalog(a, &catalog, .execution));
 }

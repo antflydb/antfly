@@ -3997,7 +3997,7 @@ var slot_bound_fallback_total: usize = 0;
 /// current value still materializes that allocation.
 fn opSupportsOutputHint(op: anytype) bool {
     return switch (op) {
-        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_disentangled_attention, .fused_disentangled_attention_backward, .fused_layer_norm_backward, .fused_gelu_backward, .fused_gelu_exact_backward => true,
+        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_disentangled_attention, .fused_disentangled_attention_backward, .fused_layer_norm_backward, .fused_gelu_backward, .fused_gelu_exact_backward, .fused_gqa_causal_attention => true,
         else => false,
     };
 }
@@ -4011,6 +4011,8 @@ fn nodeCanConsumeOutputHint(
     const node = graph.node(node_id);
     const inputs = node.getInputs();
     return switch (node.op) {
+        .fused_gqa_causal_attention => |attrs| attrs.batch == 1 and inputs.len >= 3 and
+            inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and inputIsMetalResident(values, cb, inputs[2]),
         .fused_gelu_backward, .fused_gelu_exact_backward => inputs.len == 2 and inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]),
         .fused_layer_norm_backward => inputs.len == 4 and inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and inputIsMetalResident(values, cb, inputs[3]),
         .fused_disentangled_attention, .fused_disentangled_attention_backward => inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and
@@ -6909,6 +6911,7 @@ fn executeAttentionOutputResidualPattern(
         attention_attrs,
         attention_node.num_inputs,
         exec_state,
+        null,
     )) orelse return false;
     errdefer cb.free(attention_output);
 
@@ -14355,7 +14358,7 @@ fn tryExecuteMetalCommand(
             };
         },
         .fused_sdpa => |attrs| try executeRuntimeSdpa(cb, values, inputs, attrs, op_plan, exec_state),
-        .fused_gqa_causal_attention => |attrs| try executeRuntimeGqaCausalAttention(cb, values, inputs, attrs, n.num_inputs, exec_state),
+        .fused_gqa_causal_attention => |attrs| try executeRuntimeGqaCausalAttention(cb, values, inputs, attrs, n.num_inputs, exec_state, output_hint),
         .dot_general => |attrs| try executeRuntimeDotGeneral(graph, cb, values, inputs, attrs, op_plan, output_hint),
         .conv_general => |attrs| try executeRuntimeConvGeneral(graph, cb, values, inputs, attrs),
         .fused_conv1d => |attrs| try executeRuntimeConv1d(graph, cb, values, inputs, attrs),
@@ -14425,6 +14428,7 @@ fn executeRuntimeGqaCausalAttention(
     attrs: anytype,
     num_inputs: u8,
     exec_state: *interpreter.ExecState,
+    output_hint: ?CT,
 ) !?CT {
     const q = valueFor(values, inputs[0]) orelse return null;
     const k = valueFor(values, inputs[1]) orelse return null;
@@ -14453,19 +14457,24 @@ fn executeRuntimeGqaCausalAttention(
         else
             attrs.layer_index;
         attn.skip_kv_write = attrs.skip_kv_write;
-        const out = cb.gqaPagedAttention(
-            q,
-            k,
-            v,
-            bias,
-            attn,
-            attrs.batch,
-            attrs.num_heads,
-            kv_heads,
-            attrs.head_dim,
-        ) catch |err| switch (err) {
-            error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType, error.InvalidAttentionShape => null,
-            else => return err,
+        const out: ?CT = dispatch: {
+            if (comptime build_options.enable_metal) {
+                if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.tryPagedAttentionOutput(cb, q, k, v, bias, attn, attrs.batch, attrs.num_heads, kv_heads, attrs.head_dim, hint)) |result| break :dispatch result;
+            }
+            break :dispatch cb.gqaPagedAttention(
+                q,
+                k,
+                v,
+                bias,
+                attn,
+                attrs.batch,
+                attrs.num_heads,
+                kv_heads,
+                attrs.head_dim,
+            ) catch |err| switch (err) {
+                error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType, error.InvalidAttentionShape => null,
+                else => return err,
+            };
         };
         if (out != null and !attrs.functional_kv) exec_state.attention_layer += 1;
         return out;
@@ -21799,8 +21808,11 @@ fn qualifyResidentAttention(comptime mode: enum { gqa, suffix, cross }) !void {
             .options = .{ .attention = .{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 } },
         };
         const node = g.node(attn);
-        const fallback = (try executeRuntimeGqaCausalAttention(&cb, values, node.getInputs(), node.op.fused_gqa_causal_attention, node.num_inputs, &state)) orelse return error.TestUnexpectedResult;
-        defer cb.free(fallback);
+        const destination = (try cb.allocUninitF32Shape(&.{ seq_len, dim })) orelse return error.TestUnexpectedResult;
+        defer cb.free(destination);
+        const fallback = (try executeRuntimeGqaCausalAttention(&cb, values, node.getInputs(), node.op.fused_gqa_causal_attention, node.num_inputs, &state, destination)) orelse return error.TestUnexpectedResult;
+        defer if (fallback != destination) cb.free(fallback);
+        try std.testing.expectEqual(destination, fallback);
         const result = try cb.toFloat32(fallback, allocator);
         defer allocator.free(result);
         for ([_]f32{ 4, 5, 4, 5, 6, 7, 6, 7 }, result) |expected, actual| {

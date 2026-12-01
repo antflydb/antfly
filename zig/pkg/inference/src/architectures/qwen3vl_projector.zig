@@ -1086,29 +1086,46 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     }
     var weights = WeightCache.initResident(allocator, cb, cfg);
     defer weights.deinit();
-    var hidden: ?CT = null;
-    defer if (hidden) |value| cb.free(value);
-    var geometry: Geometry = undefined;
-    for (prepared_images, 0..) |prepared, index| {
-        try cb.checkExecutionControl();
-        const current = prepared.geometry;
-        if (index != 0 and (current.width != geometry.width or current.height != geometry.height)) return error.VisionBatchGeometryMismatch;
-        if (index == 0) geometry = current;
-        const embedded = try embedSpatialPatchRows(cb, allocator, &weights, cfg, prepared);
-        defer cb.free(embedded);
-        const positioned = try addInterpolatedPositionsTensor(cb, allocator, &weights, embedded, cfg, current);
-        defer cb.free(positioned);
-        const converted = try cb.ensureDeviceResident(positioned);
-        defer if (converted) |value| cb.free(value);
-        const resident = converted orelse positioned;
-        if (hidden) |old| {
-            const joined = try cb.concatRows2D(allocator, old, resident, index * current.patchCount(), current.patchCount(), cfg.vision_hidden);
-            cb.free(old);
-            hidden = joined;
-        } else hidden = try cb.sliceRows2D(allocator, resident, 0, current.patchCount(), cfg.vision_hidden);
-    }
+    const geometry = prepared_images[0].geometry;
     const per_image = geometry.patchCount();
     const rows = try admissionMul(per_image, prepared_images.len);
+    var hidden: ?CT = null;
+    defer if (hidden) |value| cb.free(value);
+    // Append positioned pages directly into their final row ranges. Each
+    // page stays live only until its copy is submitted on the provider.
+    var destination = if (prepared_images.len > 1 and cb.supportsCopyRows2D())
+        try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(cfg.vision_hidden) })
+    else
+        null;
+    defer if (destination) |value| cb.free(value);
+    for (prepared_images, 0..) |prepared, index| {
+        try cb.checkExecutionControl();
+        const embedded = try embedSpatialPatchRows(cb, allocator, &weights, cfg, prepared);
+        defer cb.free(embedded);
+        const positioned = try addInterpolatedPositionsTensor(cb, allocator, &weights, embedded, cfg, geometry);
+        const resident = try cb.ensureDeviceResidentOwned(positioned);
+        var owns_page = true;
+        defer if (owns_page) cb.free(resident);
+        if (destination) |dst| {
+            if (try cb.copyRows2D(allocator, dst, index * per_image, resident, 0, per_image, cfg.vision_hidden)) continue;
+            // A provider can decline a particular row representation. Keep
+            // any earlier pages and finish through its ordinary concat path.
+            if (index > 0) hidden = try cb.sliceRows2D(allocator, dst, 0, index * per_image, cfg.vision_hidden);
+            cb.free(dst);
+            destination = null;
+        }
+        if (hidden) |old| {
+            hidden = try cb.concatRows2D(allocator, old, resident, index * per_image, per_image, cfg.vision_hidden);
+            cb.free(old);
+        } else {
+            hidden = resident;
+            owns_page = false;
+        }
+    }
+    if (destination) |dst| {
+        hidden = dst;
+        destination = null;
+    }
     const positions_one = try visionPositions(allocator, geometry, cfg.spatial_merge);
     defer allocator.free(positions_one);
     const positions = try allocator.alloc(u32, rows * 2);
@@ -1395,10 +1412,22 @@ pub fn prepareExpandedPromptEmbeddings(
     const embedding_weight = try gpt_arch.getEmbeddingWeight(cb, config);
     defer cb.free(embedding_weight);
     const base = try cb.embeddingLookup(embedding_weight, ids.items, ids.items.len, config.hidden_size);
-    defer cb.free(base);
+    var owns_base = true;
+    defer if (owns_base) cb.free(base);
     const hidden_size: usize = @intCast(config.hidden_size);
     if (projected.device_embeddings == null and projected.embeddings.len != visual_tokens * hidden_size) return error.ImageTokenLengthMismatch;
-    const input_embeddings = if (projected.device_embeddings) |images|
+    // CUDA lookup returns a fresh F32 destination. A unit-scale prompt can
+    // receive its image spans there without staging a concatenation, uploading
+    // row indices or gathering the whole prompt again.
+    const filled_base = if (cb.kind() == .cuda and config.tokenEmbeddingScale() == 1.0 and cb.supportsCopyRows2D()) filled: {
+        const features = projected.device_embeddings orelse try cb.fromFloat32Shape(projected.embeddings, &.{ @intCast(visual_tokens), @intCast(hidden_size) });
+        defer if (projected.device_embeddings == null) cb.free(features);
+        break :filled try copyPromptVisualSpans(cb, allocator, base, features, plan.visual_spans, ids.items.len, visual_tokens, hidden_size);
+    } else false;
+    const input_embeddings = if (filled_base) owned: {
+        owns_base = false;
+        break :owned base;
+    } else if (projected.device_embeddings) |images|
         try assembleVisualPromptTensorDevice(cb, allocator, base, images, visual_tokens, plan.visual_token_mask, hidden_size, config.tokenEmbeddingScale())
     else if (cb.vtable.concatRows2D != null and cb.vtable.takeRows != null and cb.vtable.multiplyScalar != null)
         try assembleVisualPromptTensor(cb, allocator, base, projected.embeddings, plan.visual_token_mask, hidden_size, config.tokenEmbeddingScale())
@@ -1548,33 +1577,45 @@ pub fn planResidentCudaPatchUploadBytes(config: gpt_config.Config, images: []con
 /// Larger actual uploads are excluded, never clamped into fabricated credit.
 /// Pure singleton output span from the original encoder's exact header,
 /// resize and merge geometry. No SDK allocation or model gate is entered.
+pub const ImageWorkspace = struct {
+    publication_bytes: usize = 0,
+    upload_bytes: usize = 0,
+};
+
 pub fn planResidentFeaturePublicationBytes(config: gpt_config.Config, images: []const []const u8, limits: Limits) !usize {
-    if (images.len != 1) return 0;
-    const cfg = try configFromResidentModel(config);
-    if (!cfg.is_qwen35 or cfg.deepstack_len != 0) return 0;
-    try limits.validate();
-    const bytes = images[0];
-    if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
-    const info = try image.inspectEncodedForInference(bytes, null);
-    if (try admissionMul(info.width, info.height) > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
-    const geometry = try targetGeometry(cfg, info.width, info.height, limits);
-    return admissionMul(try admissionMul(geometry.tokenCount(), cfg.text_hidden), @sizeOf(f32));
+    return (try planResidentImageWorkspace(config, images, limits, true, null)).publication_bytes;
 }
 
 pub fn planResidentCudaPatchUploadBytesAtMost(config: gpt_config.Config, images: []const []const u8, limits: Limits, maximum_upload_bytes: usize) !usize {
-    try limits.validate();
-    if (images.len == 0 or images.len > limits.max_images) return error.ImageLimitExceeded;
+    return (try planResidentImageWorkspace(config, images, limits, false, maximum_upload_bytes)).upload_bytes;
+}
+
+/// Both optional banks use the same validated header and resized geometry.
+/// Publication is singleton-only. Serial patch uploads share one peak span.
+pub fn planResidentImageWorkspace(config: gpt_config.Config, images: []const []const u8, limits: Limits, want_publication: bool, upload_limit: ?usize) !ImageWorkspace {
+    if (upload_limit != null) {
+        try limits.validate();
+        if (images.len == 0 or images.len > limits.max_images) return error.ImageLimitExceeded;
+    } else if (!want_publication or images.len != 1) return .{};
     const cfg = try configFromResidentModel(config);
-    var largest: usize = 0;
+    const publish = want_publication and images.len == 1 and cfg.is_qwen35 and cfg.deepstack_len == 0;
+    if (upload_limit == null) {
+        if (!publish) return .{};
+        try limits.validate();
+    }
+    var plan: ImageWorkspace = .{};
     for (images) |bytes| {
         if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
         const info = try image.inspectEncodedForInference(bytes, null);
         if (try admissionMul(info.width, info.height) > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
         const geometry = try targetGeometry(cfg, info.width, info.height, limits);
-        const bytes_needed = try cudaPatchUploadBytesForGeometry(cfg, geometry);
-        if (bytes_needed <= maximum_upload_bytes) largest = @max(largest, bytes_needed);
+        if (publish) plan.publication_bytes = try admissionMul(try admissionMul(geometry.tokenCount(), cfg.text_hidden), @sizeOf(f32));
+        if (upload_limit) |maximum| {
+            const size = try cudaPatchUploadBytesForGeometry(cfg, geometry);
+            if (size <= maximum) plan.upload_bytes = @max(plan.upload_bytes, size);
+        }
     }
-    return largest;
+    return plan;
 }
 
 /// Decode, resize and patchify without accessing a shared ComputeBackend.
@@ -1643,16 +1684,7 @@ fn prepareImageCpu(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const pixels = (image.preprocessDecodedRectScaledWithResample(
-        allocator,
-        decoded,
-        @intCast(geometry.width),
-        @intCast(geometry.height),
-        cfg.image_mean,
-        cfg.image_std,
-        1.0 / 255.0,
-        .pillow_bicubic,
-    ) catch |zig017_err| {
+    const pixels = (image.resizePillowRgb8(allocator, decoded, geometry.width, geometry.height) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -2359,96 +2391,57 @@ fn visionAttention(
     });
     defer if (projected_qkv == null) cb.free(qkv);
     const qkv_ns = profileLap(profile, &stage_started_at);
-    if (comptime build_options.enable_cuda) {
-        if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta)) |attended| {
-            defer cb.free(attended);
-            const attention_ns = profileLap(profile, &stage_started_at);
-            if (cfg.is_qwen35) {
-                const output_weight = try weights.linear(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden);
-                const output_bias = try weights.weight(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.bias", .{layer}));
-                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, output_weight, output_bias, residual, token_count, cfg.vision_hidden)) |output| {
-                    residual_fused.* = true;
-                    return output;
-                }
-            }
-            const out_prefix = try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out", .{layer});
-            const output = try linearNamed(cb, allocator, weights, attended, out_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden);
-            if (profile) std.debug.print("qwen3vl-vision-fused-attention-profile: layer={d} qkv_ms={d:.3} attention_ms={d:.3} out_ms={d:.3}\n", .{ layer, @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(attention_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(profileLap(profile, &stage_started_at))) / std.time.ns_per_ms });
-            return output;
+    var split_rope_ns: u64 = 0;
+    failed_stage = "attention";
+    const attended = attended: {
+        if (comptime build_options.enable_cuda) {
+            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta)) |fused| break :attended fused;
         }
-    }
-
-    failed_stage = "split_q";
-    const q_unrotated = (cb.sliceLastDim(qkv, 0, cfg.vision_hidden) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(q_unrotated);
-    failed_stage = "split_k";
-    const k_unrotated = (cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(k_unrotated);
-    failed_stage = "split_v";
-    const v = (cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(v);
-    failed_stage = "rope_q";
-    const q = ((cb.visionRope(q_unrotated, token_count, cfg.headDim(), cfg.rope_theta, positions) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    })) orelse
-        return zig017_failure: {
-            zig017_return_error = error.UnsupportedVisionRopeBackend;
-            break :zig017_failure error.UnsupportedVisionRopeBackend;
+        const split = if (cb.kind() == .cuda and cb.vtable.splitLastDim3 != null)
+            try cb.splitLastDim3(allocator, qkv, token_count, cfg.vision_hidden)
+        else sliced: {
+            // Preserve resident slices on providers whose generic split can
+            // use host storage. CUDA's three-plane dispatch writes them once.
+            const first = try cb.sliceLastDim(qkv, 0, cfg.vision_hidden);
+            errdefer cb.free(first);
+            const second = try cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2);
+            errdefer cb.free(second);
+            const third = try cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3);
+            break :sliced ops.SplitLastDim3Result{ .first = first, .second = second, .third = third };
         };
-    defer cb.free(q);
-    failed_stage = "rope_k";
-    const k = ((cb.visionRope(k_unrotated, token_count, cfg.headDim(), cfg.rope_theta, positions) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    })) orelse
-        return zig017_failure: {
-            zig017_return_error = error.UnsupportedVisionRopeBackend;
-            break :zig017_failure error.UnsupportedVisionRopeBackend;
-        };
-    defer cb.free(k);
-    const split_rope_ns = profileLap(profile, &stage_started_at);
-    // Every patch is active in the single-image vision tower. An explicit
-    // all-ones mask only adds a device upload and blocks specialized unmasked
-    // SDPA routes without changing the mathematical result.
-    failed_stage = "sdpa";
-    const attended = (cb.scaledDotProductAttentionQwen3VlVision(q, k, v, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim()) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+        defer cb.free(split.first);
+        defer cb.free(split.second);
+        defer cb.free(split.third);
+        const q = (try cb.visionRope(split.first, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+        defer cb.free(q);
+        const k = (try cb.visionRope(split.second, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+        defer cb.free(k);
+        split_rope_ns = profileLap(profile, &stage_started_at);
+        break :attended try cb.scaledDotProductAttentionQwen3VlVision(q, k, split.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
+    };
     defer cb.free(attended);
     const sdpa_ns = profileLap(profile, &stage_started_at);
-    const out_prefix = (std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
     failed_stage = "output_projection";
-    const output = (linearNamed(cb, allocator, weights, attended, out_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
+    const output_weight = try weights.linear(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden);
+    const output_bias = try weights.weight(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.bias", .{layer}));
+    const output = output: {
+        if (comptime build_options.enable_cuda) {
+            if (cfg.is_qwen35) {
+                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, output_weight, output_bias, residual, token_count, cfg.vision_hidden)) |fused| {
+                    residual_fused.* = true;
+                    break :output fused;
+                }
+            }
+        }
+        break :output try cb.linear(attended, output_weight, output_bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
+    };
+    if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
+        layer,
+        @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(split_rope_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(sdpa_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(profileLap(profile, &stage_started_at))) / std.time.ns_per_ms,
     });
-    const out_ns = profileLap(profile, &stage_started_at);
-    if (profile) {
-        std.debug.print(
-            "qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n",
-            .{
-                layer,
-                @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(split_rope_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(sdpa_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(out_ns)) / std.time.ns_per_ms,
-            },
-        );
-    }
     return output;
 }
 
@@ -2612,13 +2605,14 @@ fn loadPatchWeight(
 
 fn extractPatchesMergeMajor(
     allocator: std.mem.Allocator,
-    pixels: []const f32,
+    pixels: []const u8,
     cfg: Config,
     geometry: Geometry,
 ) ![]f32 {
     if (pixels.len != 3 * geometry.height * geometry.width) return error.InvalidPatchEmbeddingShape;
     const patch_dim = cfg.patch_size * cfg.patch_size * 3;
     const out = try allocator.alloc(f32, geometry.patchCount() * patch_dim);
+    const normalization = image.normalizationTable(cfg.image_mean, cfg.image_std, 1.0 / 255.0);
     var token: usize = 0;
     for (0..geometry.merged_y) |group_y| {
         for (0..geometry.merged_x) |group_x| {
@@ -2630,8 +2624,10 @@ fn extractPatchesMergeMajor(
                     for (0..3) |channel| {
                         for (0..cfg.patch_size) |py| {
                             const src_y = patch_y * cfg.patch_size + py;
-                            const src = channel * geometry.height * geometry.width + src_y * geometry.width + patch_x * cfg.patch_size;
-                            @memcpy(out[dst..][0..cfg.patch_size], pixels[src..][0..cfg.patch_size]);
+                            const src = (src_y * geometry.width + patch_x * cfg.patch_size) * 3 + channel;
+                            for (out[dst..][0..cfg.patch_size], 0..) |*value, x| {
+                                value.* = normalization[channel][pixels[src + 3 * x]];
+                            }
                             dst += cfg.patch_size;
                         }
                     }
@@ -2685,6 +2681,26 @@ fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usiz
         }
     }
     return positions;
+}
+
+fn copyPromptVisualSpans(cb: *const ComputeBackend, allocator: std.mem.Allocator, destination: CT, images: CT, spans: []const qwen3vl_plan.VisualSpan, prompt_rows: usize, image_rows: usize, dim: usize) !bool {
+    if (!(try cb.tensorShapeMatches(destination, &.{ @intCast(prompt_rows), @intCast(dim) }) orelse return false) or
+        !(try cb.tensorShapeMatches(images, &.{ @intCast(image_rows), @intCast(dim) }) orelse return false)) return error.InvalidTensorShape;
+    var end: usize = 0;
+    var total: usize = 0;
+    for (spans) |span| {
+        if (span.token_offset < end or span.token_offset > prompt_rows or span.token_count == 0 or
+            span.token_count > prompt_rows - span.token_offset) return error.ImageTokenLengthMismatch;
+        end = span.token_offset + span.token_count;
+        total += span.token_count;
+    }
+    if (total != image_rows) return error.ImageTokenLengthMismatch;
+    var source_row: usize = 0;
+    for (spans) |span| {
+        if (!try cb.copyRows2D(allocator, destination, span.token_offset, images, source_row, span.token_count, dim)) return false;
+        source_row += span.token_count;
+    }
+    return true;
 }
 
 fn assembleVisualPromptTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, base: CT, visual: []const f32, mask: []const bool, dim: usize, scale: f32) !CT {
@@ -3364,13 +3380,32 @@ test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
     var prepared = try prepareProjectedImageResident(a, model, bytes, .{}, .{});
     defer prepared.deinit();
     try prepared.validateFor(try configFromResidentModel(model), .{});
+    // Check every stored patch element against the original normalized CHW
+    // path, including interleaved spatial merge groups on a real page.
+    const decoded = try image.decode(a, bytes);
+    defer decoded.deinit(a);
+    const cfg = prepared.cfg;
+    const g = prepared.geometry;
+    const chw = try image.preprocessDecodedRectScaledWithResample(a, decoded, @intCast(g.width), @intCast(g.height), cfg.image_mean, cfg.image_std, 1.0 / 255.0, .pillow_bicubic);
+    defer a.free(chw);
+    for (0..3) |c| for (0..g.height) |y| for (0..g.width) |x| {
+        const py = y / cfg.patch_size;
+        const px = x / cfg.patch_size;
+        const group = (py / cfg.spatial_merge) * g.merged_x + px / cfg.spatial_merge;
+        const token = (group * cfg.spatial_merge + py % cfg.spatial_merge) * cfg.spatial_merge + px % cfg.spatial_merge;
+        const element = ((token * 3 + c) * cfg.patch_size + y % cfg.patch_size) * cfg.patch_size + x % cfg.patch_size;
+        try std.testing.expectEqual(@as(u32, @bitCast(chw[(c * g.height + y) * g.width + x])), @as(u32, @bitCast(prepared.patch_rows[element])));
+    };
     try std.testing.expect(prepared.patch_rows.len > 0 and prepared.geometry.tokenCount() > 0);
     const planned = try planResidentCudaPatchUploadBytes(model, &.{ bytes, bytes }, .{});
     const actual_upload = try prepared.cudaTemporalPatchRows(a);
     defer a.free(actual_upload);
     try std.testing.expectEqual(std.mem.sliceAsBytes(actual_upload).len, planned); // max single, never image sum
     try std.testing.expectEqual(planned, try prepared.cudaPatchUploadBytes(model, .{}));
-    try std.testing.expectEqual(prepared.geometry.tokenCount() * prepared.cfg.text_hidden * @sizeOf(f32), try planResidentFeaturePublicationBytes(model, &.{bytes}, .{}));
+    const feature_bytes = prepared.geometry.tokenCount() * prepared.cfg.text_hidden * @sizeOf(f32);
+    try std.testing.expectEqual(feature_bytes, try planResidentFeaturePublicationBytes(model, &.{bytes}, .{}));
+    try std.testing.expectEqual(ImageWorkspace{ .publication_bytes = feature_bytes, .upload_bytes = planned }, try planResidentImageWorkspace(model, &.{bytes}, .{}, true, planned));
+    try std.testing.expectEqual(ImageWorkspace{ .publication_bytes = feature_bytes }, try planResidentImageWorkspace(model, &.{bytes}, .{}, true, planned - 1));
     try std.testing.expectEqual(@as(usize, 0), try planResidentFeaturePublicationBytes(model, &.{ bytes, bytes }, .{}));
     try std.testing.expectError(error.VisionAdmissionExceeded, planResidentFeaturePublicationBytes(model, &.{bytes}, .{ .max_decoded_pixels = 1 }));
     var other = prepared.cfg;
@@ -3754,6 +3789,20 @@ test "LightOnOCR3 device feature prompt assembly preserves host bytes source ten
         defer a.free(right);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(left), std.mem.sliceAsBytes(right));
     }
+    const destination = try cb.fromFloat32Shape(&text, &.{ 4, 3 });
+    defer cb.free(destination);
+    const one = qwen3vl_plan.VisionGrid{ .temporal = 1, .height = 2, .width = 2 };
+    const spans = [_]qwen3vl_plan.VisualSpan{
+        .{ .token_offset = 0, .token_count = 1, .grid = one },
+        .{ .token_offset = 2, .token_count = 1, .grid = one },
+    };
+    try std.testing.expectError(error.InvalidTensorShape, copyPromptVisualSpans(&cb, a, destination, features, &spans, 4, 1, 3));
+    try std.testing.expectError(error.ImageTokenLengthMismatch, copyPromptVisualSpans(&cb, a, destination, features, spans[0..1], 4, 2, 3));
+    try std.testing.expect(try copyPromptVisualSpans(&cb, a, destination, features, &spans, 4, 2, 3));
+    const copied = try cb.toFloat32(destination, a);
+    defer a.free(copied);
+    const result = visual[0..3].* ++ text[3..6].* ++ visual[3..6].* ++ text[9..12].*;
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&result), std.mem.sliceAsBytes(copied));
     var counts = [_]usize{2};
     var grids = [_]qwen3vl_plan.VisionGrid{.{ .temporal = 1, .height = 2, .width = 4 }};
     // Borrowed test metadata is never consumed by the failing preflight.

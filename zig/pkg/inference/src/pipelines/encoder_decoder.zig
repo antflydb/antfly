@@ -194,16 +194,27 @@ pub const EncoderDecoderPipeline = struct {
                 try control.update(.executing, @intCast(step), @intCast(max_len));
             const dec_seq_len: usize = output_ids.items.len;
 
-            var row = numerical.step(dec_ids_i64[0..dec_seq_len], step, null, self.batch_dispatch) catch |err| switch (err) {
+            var row = numerical.stepSelecting(dec_ids_i64[0..dec_seq_len], step, null, self.batch_dispatch, .{
+                .context = self,
+                .accepts = struct {
+                    fn any(_: *const anyopaque, _: u32) bool {
+                        return true;
+                    }
+                }.any,
+                .seed_with_first = true,
+            }) catch |err| switch (err) {
                 error.InvalidLogitsShape => return error.LogitsSizeMismatch,
                 else => return err,
             };
             defer row.deinit();
             if (retire_encoder) numerical.retireEncoderAfterPrefill(encoder_outputs);
-            if (self.config.vocab_size == 0 or row.logits.len != self.config.vocab_size) return error.LogitsSizeMismatch;
-            var best: usize = 0;
-            for (row.logits[1..], 1..) |value, index| if (value > row.logits[best]) {
-                best = index;
+            const best: usize = row.token orelse scan: {
+                if (self.config.vocab_size == 0 or row.logits.len != self.config.vocab_size) return error.LogitsSizeMismatch;
+                var index: usize = 0;
+                for (row.logits[1..], 1..) |value, i| if (value > row.logits[index]) {
+                    index = i;
+                };
+                break :scan index;
             };
             const next_token = std.math.cast(i32, best) orelse return error.LogitsSizeMismatch;
             if (next_token == self.config.eos_token_id) break;
