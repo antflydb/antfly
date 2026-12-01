@@ -3652,10 +3652,10 @@ test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
     };
     try std.testing.expect(prepared.patch_rows.len > 0 and prepared.geometry.tokenCount() > 0);
     const inspected = try PromptImages.inspect(&.{bytes}, .{});
-    const full = try inspected.batchGeometry(.cuda, model, 4096);
-    try std.testing.expectEqualDeep(try residentBatchGeometryForShape(.cuda, prepared.geometry), full);
+    const full_geometry = try inspected.batchGeometry(.cuda, model, 4096);
+    try std.testing.expectEqualDeep(try residentBatchGeometryForShape(.cuda, prepared.geometry), full_geometry);
     const bounded = try inspected.batchGeometry(.cuda, model, 128);
-    try std.testing.expect(full.key != bounded.key);
+    try std.testing.expect(full_geometry.key != bounded.key);
     try std.testing.expectEqualDeep(try residentBatchGeometry(.cuda, model, bytes, try inspected.limits.forPrompt(128, 1)), bounded);
     const planned = try planResidentCudaPatchUploadBytes(model, &.{ bytes, bytes }, .{});
     try std.testing.expectEqual(std.mem.sliceAsBytes(prepared.patch_rows).len, planned); // max single, never image sum

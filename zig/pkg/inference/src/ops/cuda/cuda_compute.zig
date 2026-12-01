@@ -4095,14 +4095,14 @@ pub const CudaCompute = struct {
                 word.* = @intCast(id);
                 if (word.* >= vocab) return error.InvalidTokenId;
             }
-            const input = words[0..ids.len];
-            if (reuse and std.mem.eql(u32, owner.last_tokens[0..ids.len], input)) {
+            const token_words = words[0..ids.len];
+            if (reuse and std.mem.eql(u32, owner.last_tokens[0..ids.len], token_words)) {
                 owner.input_receipt_reuses += 1;
                 return;
             }
             // First gather reads the prior second token. Only that plane may
             // need replacing, e.g. initial IDs or a corrected continuation.
-            const bytes = std.mem.sliceAsBytes(input);
+            const bytes = std.mem.sliceAsBytes(token_words);
             try copyFromHostTracked(self.compute, try owner.bank().borrowRange(bytes.len, bytes.len), bytes);
         }
         pub fn embedNext(self: *@This(), burst_value: *LightOnTokenBurst, step: usize, view: *TensorView) !CT {
