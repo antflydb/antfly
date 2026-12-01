@@ -16381,6 +16381,73 @@ pub const DataServer = struct {
         return .{ .vote = vote, .remote_receipt = receipt };
     }
 
+    pub const DagAuthorityVoteRoute = struct {
+        route: DagActivationRoute,
+        vote: antfly.db.types.DagDomainPrepare,
+    };
+
+    /// Submit the terminal source command after the coordinator decision is
+    /// durable and the remote authority participants have resolved it.
+    pub fn resolveDagSourceOnRoutes(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        source_route: DagActivationRoute,
+        transaction: antfly.db.types.TxnId,
+        owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"),
+        commit_version: u64,
+        authorities: []const DagAuthorityVoteRoute,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        if (commit_version == 0 or authorities.len > 64) return error.InvalidBatchRequest;
+        try source_route.validate();
+        if (source_route.fence.route.execution == .native_local) return error.OrderedApplyRequired;
+        try owner.validate();
+        for (authorities, 0..) |entry, index| {
+            if (index != 0 and std.mem.order(u8, &authorities[index - 1].vote.domain, &entry.vote.domain) != .lt)
+                return error.InvalidBatchRequest;
+        }
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var remaining_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
+        const source = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, &remaining_bytes, cancellation);
+        var acceptances: std.ArrayList(antfly.db.types.DagSourceAcceptance) = .empty;
+        var start: usize = 0;
+        for (authorities) |authority_route| {
+            if (start == source.changes.len) break;
+            const vote = authority_route.vote;
+            switch (std.mem.order(u8, &vote.domain, &source.changes[start].domain)) {
+                .lt => continue,
+                .gt => return error.GraphConstraintNotReady,
+                .eq => {},
+            }
+            try authority_route.route.validate();
+            if (!std.mem.eql(u8, &vote.attempt.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
+            var end = start + 1;
+            while (end < source.changes.len and std.mem.eql(u8, &source.changes[end].domain, &vote.domain)) : (end += 1) {}
+            var selected = source;
+            selected.changes = source.changes[start..end];
+            const acceptance: antfly.db.types.DagSourceAcceptance = if (std.mem.eql(u8, &authority_route.route.namespace, &source_route.namespace))
+                .{ .vote = vote }
+            else
+                try self.verifyDagSourceAuthority(scratch, table_name, authority_route.route, selected, vote, cancellation);
+            try acceptances.append(scratch, acceptance);
+            start = end;
+        }
+        if (start != source.changes.len) return error.GraphConstraintNotReady;
+        try localRaftBatchGroupRoutedWithCancellation(self, scratch, source_route.fence, table_name, .{
+            .transaction = .{ .resolve = .{
+                .txn_id = transaction,
+                .status = .committed,
+                .commit_version = commit_version,
+                .external_decision_owner = owner,
+                .dag_source_acceptances = acceptances.items,
+            } },
+        }, cancellation);
+    }
+
     /// Fetch the durable packet through a route-fenced read-index lookup.
     /// The returned replacement slices belong to the caller's arena.
     fn readDagPreparedSource(
@@ -16758,6 +16825,7 @@ pub const DataServer = struct {
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try fence.validate();
+        const carries_dag_acceptance = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_source_acceptances.len != 0 else false;
         if (fence.route.execution == .native_local) {
             try cancellation.check();
             _ = (try (try self.ensureKernelOwnerSource()).writeSource().batchGroupLocalRouted(alloc, fence.route.group_id, table_name, req, fence)) orelse return error.SqlRelationOwnerUnavailable;
@@ -16769,6 +16837,8 @@ pub const DataServer = struct {
         try self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
             .admission_deadline_ns = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io }),
             .discovery = .catalog,
+            .allow_remote_forward = !carries_dag_acceptance,
+            .fail_on_remote_leader = carries_dag_acceptance,
             .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
@@ -52501,6 +52571,16 @@ fn consumerTests() type {
                 .roots = &.{.{ .namespace = @splat(3), .index_name = "g", .edge_type = "R", .generation = 1 }},
             }}, @splat(3), @splat(4));
             var server: DataServer = undefined;
+            try std.testing.expectError(error.InvalidBatchRequest, server.resolveDagSourceOnRoutes(
+                std.testing.allocator,
+                "docs",
+                undefined,
+                @splat(4),
+                undefined,
+                0,
+                &.{},
+                .none,
+            ));
             var planning: DataServer.DagVotePlanning = .{ .server = &server, .table = "docs", .source_routes = &.{} };
             const planner = planning.planner();
             try std.testing.expectError(error.TopologyChanged, planner.plan(planner.ptr, std.testing.allocator, "other", undefined, @splat(4), undefined));
