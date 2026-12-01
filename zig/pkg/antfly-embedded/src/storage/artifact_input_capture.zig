@@ -277,7 +277,7 @@ pub const Capture = struct {
 
     /// Collect the final topology-relevant preimages and afterimages from
     /// the staged writer. Returned keys borrow the capture's storage.
-    pub fn collectDagArtifactChanges(self: *const Capture, alloc: std.mem.Allocator, txn: anytype, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.ArtifactChange {
+    fn collectDagArtifactChanges(self: *const Capture, alloc: std.mem.Allocator, txn: anytype, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.ArtifactChange {
         if (self.poisoned) return error.RetainedEffectsTransactionFailed;
         try budget.consume(.requests, self.dag_graph_preimages.count());
         try budget.consume(.bytes, self.dag_graph_key_bytes);
@@ -293,6 +293,14 @@ pub const Capture = struct {
             change.* = .{ .key = item.key_ptr.*, .before = item.value_ptr.*, .after = try dag_effects.artifactGeneration(raw) };
         }
         return changes;
+    }
+
+    /// Materialize canonical replacements before consulting the authority
+    /// ledger. The caller retains the writer snapshot until voting.
+    pub fn collectDagSourceEffects(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.BoundReplacement {
+        const changes = try self.collectDagArtifactChanges(scratch, txn, budget);
+        defer scratch.free(changes);
+        return dag_effects.collectBoundArtifactChanges(scratch, txn, namespace, changes, budget);
     }
 
     /// Called after retained capture; its native clock advance, if any, is
@@ -317,17 +325,16 @@ pub const Capture = struct {
                 }
             };
             var budget: validation.Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
-            const changes = try self.collectDagArtifactChanges(scratch, txn, &budget);
             self.staging = true;
             defer self.staging = false;
             const Handle = switch (@typeInfo(@TypeOf(txn))) {
                 .pointer => |pointer| pointer.child,
                 else => @TypeOf(txn),
             };
-            if (comptime @hasDecl(Handle, "openCursor"))
-                try dag_effects.stageLocalArtifactChanges(scratch, txn, owner.namespace, changes, self.dag_publication, &budget)
-            else
-                return error.GraphConstraintNotReady;
+            if (comptime @hasDecl(Handle, "openCursor")) {
+                const effects = try self.collectDagSourceEffects(scratch, txn, owner.namespace, &budget);
+                try dag_effects.stageLocalArtifactChanges(scratch, txn, owner.namespace, effects, self.dag_publication, &budget);
+            } else return error.GraphConstraintNotReady;
         }
         // Prepared primary writers freeze the retirement footprint too.
         // Background producers may not expand the old postimage after a yes

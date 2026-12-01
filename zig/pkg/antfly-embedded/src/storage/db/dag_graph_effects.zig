@@ -328,8 +328,7 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
 
 /// Stage all co-located contributions of a physical writer in their final
 /// state. Already staged producer decisions are recognized by their manifest.
-pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, changes: []const ArtifactChange, publication: ?authority.Digest, budget: *validation.Budget) !void {
-    const entries = try collectBoundArtifactChanges(alloc, txn, namespace, changes, budget);
+pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entries: []BoundReplacement, publication: ?authority.Digest, budget: *validation.Budget) !void {
     if (entries.len == 0) return;
     const source_digest = try sourceChangesDigest(namespace, entries);
     var len: usize = 0;
