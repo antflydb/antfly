@@ -272,12 +272,17 @@ test "ordered artifact inventory graph publication validates guards generations 
             const physical_vote = (try result.dagPrepare(command, @splat(2), "links", preview, 1, 0)).?;
             try std.testing.expectEqualDeep(request, physical_vote);
             var writer = try store.beginWriteTxn();
-            defer writer.abort();
+            errdefer writer.abort();
             var altered = preview;
             altered.digest[0] ^= 1;
             try std.testing.expectError(error.GraphConstraintAttemptConflict, result.bindAcceptedDagPublication(&writer, command, altered, &.{}));
             try std.testing.expectError(error.GraphConstraintNotReady, result.bindAcceptedDagPublication(&writer, command, preview, &.{}));
             try std.testing.expect(writer.artifact_inputs.dag_expected_source == null);
+            var witness: validation.Witness = .{};
+            _ = try physical_vote.stagePublication(arena.allocator(), &writer, &budget, &witness);
+            try result.bindAcceptedDagPublication(&writer, command, preview, &.{.{ .vote = physical_vote }});
+            try writer.put(edge_key, edge);
+            try writer.commit();
         }
         {
             var writer = try store.beginWriteTxn();
