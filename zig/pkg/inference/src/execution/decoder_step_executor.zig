@@ -1092,7 +1092,7 @@ pub const Executor = struct {
         const scalar_enabled = scalar and first_context.prepared_lighton_decode and first_context.attention_mode == .paged_decode and
             first_context.kv_cache != null and first_context.kv_batch == null and first_context.selection_query_capture == null and
             self.gpu_token_burst_lighton_decode and C.lightOnScalarGraphPartition(self.context.cb, self.context.gpt_config.num_attention_heads, self.context.gpt_config.effectiveKVHeads(), self.context.gpt_config.headDim(), first_context.kv_sequence_len) != null;
-        if (!C.lightOnDecodeGraphEnabled(self.context.cb) or
+        if (!C.lightOnDecodeGraphEnabled(self.context.cb) or self.context.gpt_config.vocab_size > std.math.maxInt(i32) or
             (!scalar_enabled and !C.supportsBoundedDecodeGraphRows(claimed.len)) or self.context.gpt_config.suppressTokenIds().len != 0) return self.declineLightOnGraph(.unsupported_geometry);
         // The graph requires the same concrete packet route as its numerical
         // attention calls. Generic shapes must decline before weight lookup,
@@ -1214,7 +1214,7 @@ pub const Executor = struct {
         errdefer self.context.allocator.free(first);
         const second = try self.context.allocator.alloc(u32, claimed.len);
         errdefer self.context.allocator.free(second);
-        try graph.embedInput(embedding, input_ids);
+        try graph.stageInputIds(embedding, input_ids);
         const Render = struct {
             pipeline: *Executor,
             items: []MixedBatchDecodeItem,
@@ -1246,7 +1246,7 @@ pub const Executor = struct {
                     context.prepared_lighton_decode = true;
                     claim.beginStep(step);
                     var input_view: C.BoundedDecodeClaim.TensorView = undefined;
-                    const input = if (step == 0) try claim.input(&input_view) else try claim.embedNext(render.burst, 0, &input_view);
+                    const input = try claim.embedNext(render.burst, 1 - step, &input_view);
                     render.state_may_have_advanced.* = true;
                     const hidden = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(pipeline.context.cb, pipeline.context.allocator, pipeline.context.gpt_config.*, input, .{}, if (render.items.len > 64) 1 else render.items.len, if (render.items.len > 64) render.items.len else 1, &context, null);
                     defer pipeline.context.cb.free(hidden.hidden);

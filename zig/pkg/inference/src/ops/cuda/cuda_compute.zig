@@ -3853,6 +3853,7 @@ pub const CudaCompute = struct {
 
     fn resetBoundedGraphInputs(self: *CudaCompute, descriptor: @import("bounded_decode_graph.zig").Descriptor) !void {
         const owner = &self.bounded_decode_graph;
+        owner.input_receipt_valid = false;
         if (descriptor.attention_page_key_start != null) {
             owner.attention_page_tables_staged = false;
             try self.stageBoundedAttentionPages(descriptor, descriptor.attention_page_size);
@@ -3869,7 +3870,6 @@ pub const CudaCompute = struct {
         const zero = [_]u32{0};
         try copyFromHostTracked(self, owner.counter(), std.mem.sliceAsBytes(&zero));
         owner.progress = 0;
-        @memcpy(owner.base_positions[0..positions.len], positions);
         @memcpy(owner.next_positions[0..positions.len], positions);
     }
 
@@ -4080,14 +4080,30 @@ pub const CudaCompute = struct {
             const destination = try bank.borrowRange(0, bytes);
             return cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self.compute, input_ct, weight, rows, owner.hidden, owner.vocab, false, @as(?buffer_mod.DeviceBuffer, destination) });
         }
-        pub fn embedInput(self: *@This(), embedding: CT, ids: []const i64) !void {
+        pub fn stageInputIds(self: *@This(), embedding: CT, ids: []const i64) !void {
             const owner = &self.compute.bounded_decode_graph;
+            const reuse = owner.input_receipt_valid and owner.phase == .replay and !owner.rebind_required;
+            owner.input_receipt_valid = false;
             const weight = tensorFromCt(embedding);
-            const destination = owner.input();
-            const bytes = try checkedMul(try checkedMul(owner.rows, owner.hidden), @sizeOf(f32));
-            try buffer_mod.validateRegions(2, .{ weight.buffer, destination }, .{ weight.buffer.len, bytes }, .{ 1, @alignOf(f32) }, 1);
-            const device_ids = try prepareEmbeddingLookup(self.compute, weight, ids, owner.rows, owner.hidden);
-            try launchEmbeddingLookupInto(self.compute, destination, weight, device_ids, owner.rows, owner.hidden, 1.0);
+            try ensureF32F16Bf16OrQuantized(weight);
+            if (ids.len != owner.rows or ids.len > @import("bounded_decode_graph.zig").max_rows or owner.hidden == 0 or
+                weight.elem_count % owner.hidden != 0) return error.InvalidShape;
+            const vocab = weight.elem_count / owner.hidden;
+            var words: [@import("bounded_decode_graph.zig").max_rows]u32 = undefined;
+            for (ids, words[0..ids.len]) |id, *word| {
+                if (id < 0 or id > std.math.maxInt(i32)) return error.InvalidTokenId;
+                word.* = @intCast(id);
+                if (word.* >= vocab) return error.InvalidTokenId;
+            }
+            const input = words[0..ids.len];
+            if (reuse and std.mem.eql(u32, owner.last_tokens[0..ids.len], input)) {
+                owner.input_receipt_reuses += 1;
+                return;
+            }
+            // First gather reads the prior second token. Only that plane may
+            // need replacing, e.g. initial IDs or a corrected continuation.
+            const bytes = std.mem.sliceAsBytes(input);
+            try copyFromHostTracked(self.compute, try owner.bank().borrowRange(bytes.len, bytes.len), bytes);
         }
         pub fn embedNext(self: *@This(), burst_value: *LightOnTokenBurst, step: usize, view: *TensorView) !CT {
             if (burst_value.owner != self.compute) return error.ForeignComputeBackend;
@@ -4278,6 +4294,8 @@ pub const CudaCompute = struct {
             if (owner.scalar_partition != null) {
                 try layout.publishScalarReadback(readback_words, owner.next_positions[0..3], &owner.progress, &owner.next_scalar_tokens, first, second);
             } else try layout.publishReadback(readback_words, owner.next_positions[0 .. owner.rows * 3], &owner.progress, first, second);
+            @memcpy(owner.last_tokens[0..second.len], second);
+            owner.input_receipt_valid = true;
             const readback_host_ns = if (self.profile) platform.time.monotonicNs() -| readback_start else 0;
             const rebound = self.inputs_rebound and self.launch_route == .replayed;
             if (rebound and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -9635,7 +9653,7 @@ pub const CudaCompute = struct {
             std.debug.print("OCR_CUDA temp_scan_diagnostic_interval=1024 alloc_ops={d} alloc_samples={d} alloc_cpu_samples={d} alloc_cpu_ns={d} alloc_wall_ns={d} alloc_entries={d} release_ops={d} release_samples={d} release_cpu_samples={d} release_cpu_ns={d} release_wall_ns={d} release_entries={d}\n", .{ search.operations, search.samples, search.cpu_samples, search.cpu_ns, search.wall_ns, search.entries, release.operations, release.samples, release.cpu_samples, release.cpu_ns, release.wall_ns, release.entries });
         }
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_model_graph_captures={d} cuda_model_graph_replays={d} cuda_model_graph_admission_denials={d} cuda_model_graph_wide_replays={d} cuda_model_graph_max_replay_rows={d}\n", .{ self.bounded_decode_graph.captures, self.bounded_decode_graph.replays, self.bounded_decode_graph.admission_denials, self.bounded_decode_graph.wide_replays, self.bounded_decode_graph.max_replay_rows });
+            std.debug.print("LIGHTONOCR3 cuda_model_graph_captures={d} cuda_model_graph_replays={d} cuda_model_graph_admission_denials={d} cuda_model_graph_wide_replays={d} cuda_model_graph_max_replay_rows={d} cuda_graph_input_receipt_reuses={d}\n", .{ self.bounded_decode_graph.captures, self.bounded_decode_graph.replays, self.bounded_decode_graph.admission_denials, self.bounded_decode_graph.wide_replays, self.bounded_decode_graph.max_replay_rows, self.bounded_decode_graph.input_receipt_reuses });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_model_graph_enabled={d} state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton_decode_graph_enabled), @intFromBool(self.lighton_state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -50317,6 +50335,86 @@ test "bounded CUDA graph borrows token and embedding tensors without storage cus
     try std.testing.expect(embedding.buffer.borrowed and !embedding.owned_by_tensor);
 }
 
+test "CUDA captured decoder first gather reuses its completed second token plane and uploads changed rows" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Argmax flips the ID. This separates the two token planes on every turn.
+    const embedding = try cb.fromFloat32Shape(&.{ 0, 2, 2, 0 }, &.{ 2, 2 });
+    defer cb.free(embedding);
+    try compute.lighton_attention.init(&compute.ctx);
+
+    const owner = &compute.bounded_decode_graph;
+    const layout = try @import("bounded_decode_graph.zig").StorageLayout.init(3, 2, 2, 1);
+    var metadata = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, layout.metadata_bytes);
+    defer metadata.free(&compute.ctx);
+    owner.rows = 3;
+    owner.hidden = 2;
+    owner.vocab = 2;
+    owner.storage_layout = layout;
+    owner.metadata = metadata;
+    defer {
+        owner.storage_layout = null;
+        owner.metadata = .{};
+    }
+    try owner.positions().copyFromHost(&compute.ctx, std.mem.sliceAsBytes(owner.next_positions[0..9]));
+    try owner.counter().copyFromHost(&compute.ctx, std.mem.asBytes(&owner.progress));
+    var claim = CudaCompute.BoundedDecodeClaim{ .compute = &compute, .head_destination = null };
+    var token_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
+    var burst = try claim.burst(embedding, 2, &token_view);
+    defer burst.deinit();
+    const seed = [3]i64{ 1, 1, 0 };
+    try claim.stageInputIds(embedding, &seed);
+    var recorded = captured: {
+        try graph_mod.beginCapture(&compute.ctx);
+        {
+            errdefer graph_mod.discardRecording(&compute.ctx);
+            for (0..2) |step| {
+                var input_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
+                const input = try claim.embedNext(&burst, 1 - step, &input_view);
+                defer cb.free(input);
+                try burst.argmax(input, step);
+                try claim.advance();
+            }
+        }
+        break :captured try graph_mod.endCapture(&compute.ctx);
+    };
+    defer recorded.deinit(&compute.ctx);
+    owner.phase = .replay;
+    const cases = [_]struct { ids: [3]i64, upload: bool, rebind: bool = false }{
+        .{ .ids = seed, .upload = true }, // no receipt yet
+        .{ .ids = seed, .upload = false },
+        .{ .ids = .{ 1, 0, 0 }, .upload = true },
+        .{ .ids = .{ 1, 0, 0 }, .upload = false },
+        .{ .ids = .{ 1, 0, 0 }, .upload = true, .rebind = true },
+    };
+    for (cases) |case| {
+        const before = compute.stats.h2d_bytes;
+        owner.rebind_required = case.rebind;
+        try claim.stageInputIds(embedding, &case.ids);
+        owner.rebind_required = false;
+        try std.testing.expectEqual(before + @as(usize, if (case.upload) 3 * @sizeOf(u32) else 0), compute.stats.h2d_bytes);
+        try std.testing.expect(!owner.input_receipt_valid);
+        try recorded.launch(&compute.ctx);
+        var first: [3]u32 = undefined;
+        var second: [3]u32 = undefined;
+        try claim.read(&burst, &first, &second);
+        for (case.ids, first, second) |id, one, two| {
+            try std.testing.expectEqual(@as(u32, @intCast(1 - id)), one);
+            try std.testing.expectEqual(@as(u32, @intCast(id)), two);
+        }
+    }
+    const before = compute.stats.h2d_bytes;
+    try std.testing.expectError(error.InvalidTokenId, claim.stageInputIds(embedding, &.{ 1, -1, 0 }));
+    try std.testing.expect(!owner.input_receipt_valid);
+    try std.testing.expectEqual(before, compute.stats.h2d_bytes);
+    try claim.stageInputIds(embedding, &cases[cases.len - 1].ids);
+    try std.testing.expectEqual(before + 3 * @sizeOf(u32), compute.stats.h2d_bytes);
+    try std.testing.expectEqual(@as(u64, 2), owner.input_receipt_reuses);
+}
+
 test "LightOnOCR3 CUDA graph warm input and wide head write their assigned buffers" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -50362,29 +50460,29 @@ test "LightOnOCR3 CUDA graph warm input and wide head write their assigned buffe
     defer claim.deinit();
     const copied_before = compute.stats.d2d_bytes;
     const launched_before = compute.stats.launch_embedding;
-    try std.testing.expectError(error.InvalidTokenId, claim.embedInput(input, &.{ 1, 2, 3 }));
-    try std.testing.expectEqual(launched_before, compute.stats.launch_embedding);
-    try claim.embedInput(input, &.{ 1, 0, 2 });
-    try std.testing.expectEqual(copied_before, compute.stats.d2d_bytes);
-    var embedded_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    const embedded = direct: {
-        compute.allocator = fail.allocator();
-        defer compute.allocator = a;
-        break :direct try claim.input(&embedded_view);
-    };
-    defer cb.free(embedded);
-    const gathered = try cb.toFloat32(embedded, a);
-    defer a.free(gathered);
-    try std.testing.expectEqualSlices(f32, &.{ 5, 7, 2, 3, 11, 13 }, gathered);
-
     var token_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     var burst = direct: {
         compute.allocator = fail.allocator();
         defer compute.allocator = a;
         break :direct try claim.burst(input, 2, &token_view);
     };
     defer burst.deinit();
+    try std.testing.expectError(error.InvalidTokenId, claim.stageInputIds(input, &.{ 1, 2, 3 }));
+    try std.testing.expectEqual(launched_before, compute.stats.launch_embedding);
+    try claim.stageInputIds(input, &.{ 1, 0, 2 });
+    var embedded_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
+    const embedded = direct: {
+        compute.allocator = fail.allocator();
+        defer compute.allocator = a;
+        break :direct try claim.embedNext(&burst, 1, &embedded_view);
+    };
+    defer cb.free(embedded);
+    try std.testing.expectEqual(copied_before, compute.stats.d2d_bytes);
+    const gathered = try cb.toFloat32(embedded, a);
+    defer a.free(gathered);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 7, 2, 3, 11, 13 }, gathered);
+
     try burst.argmax(input, 0);
     var next_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
     const next = direct: {

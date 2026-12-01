@@ -1106,8 +1106,11 @@ pub const Module = struct {
     attention_gates_in_place: usize = 0,
     next_ffn_output: u1 = 0,
     storage_layout: ?StorageLayout = null,
-    base_positions: [3 * max_rows]u32 = @splat(0),
     next_positions: [3 * max_rows]u32 = @splat(0),
+    // A validated receipt from this exact metadata bank and row mapping.
+    // Consumed before staging or launch; a failed call cannot leave it valid.
+    input_receipt_valid: bool = false,
+    last_tokens: [max_rows]u32 = undefined,
     progress: u32 = 0,
     capture_step: u32 = 0,
     recurrent_page_layer: usize = 0,
@@ -1122,6 +1125,7 @@ pub const Module = struct {
     active: bool = false,
     captures: u64 = 0,
     replays: u64 = 0,
+    input_receipt_reuses: u64 = 0,
     wide_replays: u64 = 0,
     max_replay_rows: usize = 0,
     invalidations: u64 = 0,
@@ -1178,6 +1182,7 @@ pub const Module = struct {
         self.captured_roots_identity = 0;
         self.storage_layout = null;
         self.scalar_partition = null;
+        self.input_receipt_valid = false;
         self.next_scalar_tokens = 0;
         self.attention_scratch = null;
         self.vendor_workspace = .{};
@@ -1345,6 +1350,7 @@ pub const Module = struct {
         self.key = backing[0..descriptor.key.len];
         @memcpy(self.key, descriptor.key);
         @memcpy(self.sequences[0..self.sequence_count], descriptor.sequences);
+        self.input_receipt_valid = false;
         self.rebind_required = false;
     }
 
@@ -1363,11 +1369,11 @@ pub const Module = struct {
         self.hidden = hidden;
         self.vocab = vocab;
         self.storage_layout = layout;
+        self.input_receipt_valid = false;
         self.recurrent_page_table_staged = false;
         self.recurrent_page_key_start = null;
         self.attention_page_tables_staged = false;
         self.attention_page_size = 0;
-        @memcpy(self.base_positions[0..positions_.len], positions_);
         @memcpy(self.next_positions[0..positions_.len], positions_);
         self.phase = .warm;
     }
