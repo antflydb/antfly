@@ -737,7 +737,7 @@ pub const RoutingSession = struct {
     }
 
     pub const DocumentKeyRoutes = struct { span: RoutedSpanSnapshot, key_groups: []u64 };
-    pub const TableRoutingView = struct { table_id: u64, topology_epoch: u64, covers_keyspace: bool };
+    pub const TableRoutingView = struct { table_id: u64, topology_epoch: u64, covers_keyspace: bool, has_dag: bool = false };
 
     /// Borrow only the indexed table contract. No wire snapshot or catalog
     /// bytes are copied; the caller must retain this session through capture.
@@ -745,7 +745,7 @@ pub const RoutingSession = struct {
         try budget.checkpoint();
         const index = self.table_indexes.get(table_name) orelse return error.TableNotFound;
         const id = self.snapshot.value.tables[index].table_id;
-        return .{ .table_id = id, .topology_epoch = self.topology_epochs.get(id).?, .covers_keyspace = if (self.table_range_refs.get(id)) |entry| entry.covers_keyspace else false };
+        return .{ .table_id = id, .topology_epoch = self.topology_epochs.get(id).?, .covers_keyspace = if (self.table_range_refs.get(id)) |entry| entry.covers_keyspace else false, .has_dag = self.snapshot.value.tables[index].routing_has_dag };
     }
 
     const RepairRoutingView = struct { table_id: u64, fence: u64 };

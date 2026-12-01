@@ -5689,6 +5689,8 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid transaction request");
         };
         defer distributed_txn.freeTxnPrepareRequest(ctx.allocator, &input);
+        if (input.req.dag_domains.len != 0 or input.req.dag_source_provisional)
+            self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
         if (input.route_fence) |fence| if (fence.route.execution == .native_local) {
             if (input.req.asBatch(input.txn_id, input.topology_epoch).externalActivationOwner() != null) {
                 self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
@@ -7033,6 +7035,24 @@ pub const AntflyApiHandler = struct {
         };
     }
 
+    fn commitPublicTransactionMutation(
+        self: *AntflyApiHandler,
+        alloc: std.mem.Allocator,
+        identity: ?AuthenticatedIdentity,
+        context: operation_contract.RequestContext,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync: db_mod.types.SyncLevel,
+        mode: CommitResponseMode,
+        writer: table_writes.TableWriteSource,
+    ) !?distributed_txn.CommitOutcome {
+        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self.api_server, alloc, identity, context, tables, sync)) |outcome|
+            return outcome;
+        return switch (mode) {
+            .transaction => writer.commitTransactionWithCancellation(alloc, tables, sync, context.cancellation),
+            .multi_batch => writer.commitBatchWithCancellation(alloc, tables, sync, context.cancellation),
+        };
+    }
+
     fn executeCommitRequestInner(
         self: *AntflyApiHandler,
         ctx: *httpx.Context,
@@ -7095,10 +7115,7 @@ pub const AntflyApiHandler = struct {
         // as the single-table and SQL-session commit paths already do.
         const signed = self.api_server.signCurrentRowPolicyMutationParticipants(alloc, prepared.tables, commit_request) catch |err|
             return self.transactionPreparationError(ctx, err);
-        const outcome = ((switch (response_mode) {
-            .transaction => source.commitTransactionWithCancellation(alloc, signed, commit_req.sync_level, commit_request.cancellation),
-            .multi_batch => source.commitBatchWithCancellation(alloc, signed, commit_req.sync_level, commit_request.cancellation),
-        }) catch |err| switch (err) {
+        const outcome = (self.commitPublicTransactionMutation(alloc, authenticated_identity, commit_request, signed, commit_req.sync_level, response_mode, source) catch |err| switch (err) {
             error.ChangefeedCapabilityUnsupported => return textResponse(ctx, 503, "transaction capability unavailable"),
             error.TransactionTooLarge => return textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.InvalidBatchRequest,
@@ -7222,7 +7239,7 @@ pub const AntflyApiHandler = struct {
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return self.transactionPreparationError(ctx, err),
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return ctx.status(409).json(.{ .status = "aborted", .@"error" = "graph_cycle", .code = "graph_cycle", .message = "The relationship changes would create a cycle.", .retryable = false }),
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_capacity", .code = "graph_constraint_capacity", .message = "Graph validation exceeded its work budget.", .retryable = true }),
-            error.GraphConstraintNotReady, error.GraphConstraintBusy, error.TransactionPrepareAbortedGraphUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_not_ready", .code = "graph_constraint_not_ready", .message = "Graph validation is temporarily unavailable.", .retryable = true }),
+            error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_not_ready", .code = "graph_constraint_not_ready", .message = "Graph validation is temporarily unavailable.", .retryable = true }),
             error.TransactionPrepareAbortedRowPolicyDenied => return ctx.status(403).json(.{ .status = "aborted", .@"error" = "row_policy_denied", .code = "row_policy_denied", .message = "Row policy denied the write.", .retryable = false }),
             error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "transaction_precommit_aborted", .code = "transaction_precommit_aborted", .message = "Transaction admission or preparation unavailable.", .retryable = true }),
             error.AbortDecisionNotDurable, error.TransactionBeginFailed => {

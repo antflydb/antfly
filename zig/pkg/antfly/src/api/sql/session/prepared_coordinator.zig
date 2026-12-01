@@ -39,6 +39,7 @@ pub const Registry = struct {
     actor: registry.Actor = .{ .session_user = .bootstrap, .credential = "" },
     database_id: u64,
     native_admin: bool = false,
+    graph_admission: ?transactions.ExternalPreparationSeal = null,
     // A head is an admission window, not an equality precondition. Reuse it
     // across this bounded controller pass instead of adding a quorum read for
     // every phase. Durable CAS still fences the exact job revision.
@@ -201,11 +202,14 @@ pub const Registry = struct {
 
     fn admit(raw: *anyopaque, a: A, identity: registry.Identity, participants: []const registry.Participant) anyerror!registry.Record {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        // This is a production check, not a caller's assertion. The purpose,
-        // signed plan and participant digest were committed together locally.
-        const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id)) orelse return error.InvalidTransactionSessionRecord;
-        defer self.server.alloc.free(bytes);
-        const sealed = try std.json.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
+        const sealed = if (identity.kind == .graph_commit)
+            self.graph_admission orelse return error.InvalidTransactionSessionRecord
+        else session: {
+            // SQL admission must match the plan committed in the local session.
+            const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id)) orelse return error.InvalidTransactionSessionRecord;
+            defer self.server.alloc.free(bytes);
+            break :session try std.json.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
+        };
         const owner = try identity.owner(a);
         if (!(try sealed.identity.owner(a)).eql(owner) or !std.mem.eql(u8, &identity.manifest_digest, &try registry.manifestDigest(a, participants, identity.metadata_incarnation))) return error.ExternalTransactionDecisionChanged;
         const cut = try self.snapshot(a, .{ .operation = identity.operation_id });
@@ -1226,6 +1230,98 @@ const ParticipantTransport = struct {
         return if (self.hosted) self.hosted_worker.worker() else self.local_worker.worker();
     }
 };
+
+/// Commit an already authorized public mutation through the DAG authority.
+pub fn commitGraphMutation(
+    server: *http.ApiHttpServer,
+    a: A,
+    user: ?http.AuthenticatedIdentity,
+    context: local.api_operation.RequestContext,
+    tables: []const distributed.TableCommitRequest,
+    sync: local.storage_db_types.SyncLevel,
+) !?distributed.CommitOutcome {
+    if (tables.len == 0 or server.cfg.dag_preparation == null) return null;
+    const catalog_mod = @import("../../table_catalog.zig");
+    const catalog = server.catalogSource();
+    const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+    var routes = try catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .{ .span = .{ .from_key = "", .to_key = "" } }, deadline);
+    defer routes.deinit();
+    const route_budget = catalog.budget(deadline);
+    var has_dag = false;
+    for (tables) |table| {
+        const view = routes.tableRoutingView(table.table_name, route_budget) catch |err| switch (err) {
+            error.TableNotFound => continue,
+            else => return err,
+        };
+        if (view.has_dag) {
+            has_dag = true;
+            break;
+        }
+    }
+    if (!has_dag) return null;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var id: [16]u8 = undefined;
+    try server.embedding_provider_runtime.io.randomSecure(&id);
+    var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, catalog, tables, dagDiscovery(server, id, context));
+    defer cohort.deinit(scratch);
+    for (cohort.manifest) |part| {
+        if (part.dag != null) break;
+    } else return null;
+
+    const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
+    const cut = try source.snapshot(scratch, .{ .operation = id });
+    if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
+    try source.bindPublication(scratch, cut, id, &cohort);
+    for (cohort.manifest) |part| if (part.publication_capture != null) return error.GraphConstraintNotReady;
+    const time = @import("antfly_platform").time;
+    const now = time.realtimeNs();
+    const encoded = try transactions.encodeExecutionPlan(scratch, tables);
+    const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);
+    const identity: registry.Identity = .{
+        .kind = .graph_commit,
+        .commit_sync_level = if (sync == .propose) .write else sync,
+        .gid = "",
+        .database_id = source.database_id,
+        .principal = actor.principal(),
+        .txn_id = id,
+        .operation_id = id,
+        .metadata_incarnation = incarnation,
+        .begin_timestamp = now,
+        .expires_at_unix_ns = now +| 5 * std.time.ns_per_min,
+        .plan_digest = try registry.planDigest(encoded),
+        .manifest_digest = try registry.manifestDigest(scratch, cohort.manifest, incarnation),
+    };
+    source.graph_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
+    var transport: ParticipantTransport = undefined;
+    try transport.init(server);
+    const worker = transport.worker();
+    const authority = source.authority();
+    const normalized = try context.platformDeadline();
+    const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
+    _ = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
+        // Abort only a still-undecided preparation. A lost metadata response
+        // may already have made PREPARED irrevocably commit-bound.
+        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
+        if (pending.phase != .preparing) return error.CommitDecisionUnknown;
+        _ = Registry.advance(&source, scratch, pending, .{ .abort = try distributed.commitVersion(now) }) catch return error.CommitDecisionUnknown;
+        return err;
+    };
+    const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch {
+        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
+        if (pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
+        return error.CommitPropagationIncomplete;
+    };
+    if (record.phase != .retired or record.decision == null or record.decision.?.status != .committed) return error.CommitDecisionUnknown;
+    return .{ .committed = .{
+        .participant_count = cohort.manifest.len,
+        .visibility_pending = record.visibility_repairs != 0,
+        .visibility_repair_required = record.visibility_repairs != 0,
+    } };
+}
 
 /// Empty cohorts still have a durable decision and scope-release barrier.
 /// They require no storage transport and must remain recoverable on nodes
