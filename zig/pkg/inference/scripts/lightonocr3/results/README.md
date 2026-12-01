@@ -308,3 +308,14 @@ Canonical native owners and producers now use operation/layout/precision names.
 Historical device symbols and the original qualification JSON retain their
 compatibility names. The top1 finish generator requires exactly 16 shared bytes,
 matching the serving launch, rather than accepting a larger unrelated ceiling.
+
+The paged-attention reduction takes three pointers and the row/chunk counts.
+Its launch packet is 32 bytes. The preceding attention kernel owns the page
+table and retains its original ABI. On a shared Spark GB10, the 32- and
+128-token chunk schedules, each with grouped and ungrouped queries, passed
+40 cases against CPU attention and matched the original GPU output bits.
+The maximum absolute difference from the CPU reference was 7.16e-7.
+Across 28 interleaved launch comparisons at 432, 4,029, 4,097 and 6,068
+tokens, median host submission was faster in every case (median speedup
+1.18×). Median stream time improved in 24 cases (median speedup 1.01×).
+These measurements cover the reduction alone.

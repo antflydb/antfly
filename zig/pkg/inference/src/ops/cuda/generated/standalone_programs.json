@@ -252,7 +252,7 @@
     "producer": "paged_attention_bf16_programs.cu",
     "exports": [
       "lighton_attention_chunks",
-      "lighton_attention_combine",
+      "antfly_paged_attention_combine_partials_d256",
       "lighton_attention_write_suffix",
       "lighton_attention_chunks128",
       "lighton_graph_advance",

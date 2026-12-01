@@ -2483,7 +2483,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// The executor submits this write only after the previous logits reader retires.
     pub fn lightOnBurstHeadInto(cb: *const ops.ComputeBackend, input: CT, slot: usize, output: CT, rows: usize, dim: usize, vocab: usize) !void {
-        if (cb.kind() != .metal or !cb.decoderRuntimeHasActiveFrame() or rows < 2 or rows > 64 or
+        if (cb.kind() != .metal or !cb.decoderRuntimeHasActiveFrame() or rows == 0 or rows > 64 or
             (dim != 1024 and dim != 2560) or vocab != 248320) return error.ResidentImageOperationUnavailable;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const destination = if (toBuf(output).metal_tensor) |*tensor| tensor else return error.ResidentImageOperationUnavailable;
@@ -2933,11 +2933,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.lighton_stream_splits;
     }
 
+    /// The command-buffer and split-attention banks must both be available
+    /// before the first token can advance a page's recurrent or KV state.
+    pub fn lightOnTokenBurstReady(cb: *const ops.ComputeBackend, config: anytype, rows: usize) bool {
+        if (!lightOnPreparedStreamReady(cb, config, rows)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return metal_runtime_mod.termite_metal_decode_runtime_stream_frames_available(self.provider_impl.raw_decode_runtime) != 0;
+    }
+
     /// Stream only after a complete ordinary forward has prepared every
     /// linear layer and the persistent workspace. A submitted prefix must
     /// never trigger weight upload or workspace allocation in its suffix.
     pub fn lightOnPreparedStreamReady(cb: *const ops.ComputeBackend, config: anytype, rows: usize) bool {
-        if (cb.kind() != .metal or rows < 2 or rows > 64 or !lightOnPreparedConfigEligible(config)) return false;
+        if (cb.kind() != .metal or rows == 0 or rows > 64 or !lightOnPreparedConfigEligible(config)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.lightonocr3_projections or !self.lightonocr3_policy.packed_core or
             rows > self.lighton_prepared_rows or self.lighton_prepared_hidden != config.hidden_size or

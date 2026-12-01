@@ -45,7 +45,7 @@ for name in [
     "lighton_attention_chunks128",
     "lighton_attention_grouped_chunks32",
     "lighton_attention_grouped_chunks128",
-    "lighton_attention_combine",
+    "antfly_paged_attention_combine_partials_d256",
     "lighton_graph_advance",
 ]:
     f = c.c_void_p()
@@ -196,10 +196,11 @@ try:
                                 args,
                                 stream,
                             )
+                            merge = oracle.CombineParams.from_packet(p)
                             launch(
-                                "lighton_attention_combine",
+                                "antfly_paged_attention_combine_partials_d256",
                                 (p.items * heads, 1),
-                                args,
+                                (c.c_void_p * 1)(c.addressof(merge)),
                                 stream,
                             )
                         pos, counter, count = (

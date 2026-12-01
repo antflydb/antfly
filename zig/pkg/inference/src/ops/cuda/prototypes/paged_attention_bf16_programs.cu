@@ -326,11 +326,22 @@ lighton_attention_chunks128(const __grid_constant__ LightOnAttentionParams p) {
   attention_chunks<128>(p);
 }
 
+// The producer already resolved the page table and wrote per-chunk partials.
+// Combine uses only their geometry and storage.
+struct AttentionCombineParams {
+  float *out;
+  const float *partials;
+  const float *statistics;
+  uint32_t rows;
+  uint32_t chunks;
+};
+static_assert(sizeof(AttentionCombineParams) == 32, "partial reduction ABI");
+
 extern "C" __global__ void
-lighton_attention_combine(const __grid_constant__ LightOnAttentionParams p) {
+antfly_paged_attention_combine_partials_d256(const __grid_constant__ AttentionCombineParams p) {
   const uint32_t row = blockIdx.x;
   const uint32_t tid = threadIdx.x;
-  if (row >= p.items * p.heads || blockDim.x != 128)
+  if (row >= p.rows || blockDim.x != 128)
     return;
   __shared__ float maximum;
   __shared__ float denominator;
@@ -344,26 +355,20 @@ lighton_attention_combine(const __grid_constant__ LightOnAttentionParams p) {
       maximum = m;
   }
   __syncthreads();
-  if (tid < 32) {
-    float sum = 0;
-    for (uint32_t chunk = tid; chunk < p.chunks; chunk += 32) {
-      const uint32_t index = (row * p.chunks + chunk) * 2;
-      const float scale = expf(p.statistics[index] - maximum);
-      sum += scale * p.statistics[index + 1];
-    }
-    sum = warp_sum(sum);
-    if (tid == 0)
-      denominator = sum;
-  }
-  __syncthreads();
+  float sum = 0;
   float first = 0, second = 0;
   // Tile the scale staging rather than indexing a 32-entry shared array
   // with the full document context. Shared memory stays constant as the
   // admitted partial workspace grows with the number of chunks.
   for (uint32_t tile = 0; tile < p.chunks; tile += 32) {
     const uint32_t count = min(32u, p.chunks - tile);
-    if (tid < count)
-      scales[tid] = expf(p.statistics[(row * p.chunks + tile + tid) * 2] - maximum);
+    if (tid < count) {
+      const uint32_t index = (row * p.chunks + tile + tid) * 2;
+      const float scale = expf(p.statistics[index] - maximum);
+      scales[tid] = scale;
+      // Lane tid visits chunks tid, tid+32, ... in the original sum order.
+      sum += scale * p.statistics[index + 1];
+    }
     __syncthreads();
     for (uint32_t local = 0; local < count; ++local) {
       const uint32_t base = (row * p.chunks + tile + local) * 256;
@@ -372,6 +377,12 @@ lighton_attention_combine(const __grid_constant__ LightOnAttentionParams p) {
     }
     __syncthreads();
   }
+  if (tid < 32) {
+    sum = warp_sum(sum);
+    if (tid == 0)
+      denominator = sum;
+  }
+  __syncthreads();
   p.out[row * 256 + tid] = first / denominator;
   p.out[row * 256 + tid + 128] = second / denominator;
 }

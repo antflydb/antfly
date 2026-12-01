@@ -4194,7 +4194,7 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
     setenv("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME", "1", 1);
     setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX", "1", 1);
     const size_t vocab = 248320, slot = TERMITE_METAL_LINEAR_SLOT_CAPACITY - 1;
-    const size_t dims[] = {1024,2560}, counts[] = {2,8,16,64};
+    const size_t dims[] = {1024,2560}, counts[] = {1,2,8,16,64};
     for (size_t di=0;di<2;di++) for(size_t ci=0;ci<sizeof(counts)/sizeof(counts[0]);ci++) {
         @autoreleasepool {
             const size_t dim=dims[di],rows=counts[ci],bytes=rows*vocab*sizeof(float);
@@ -4225,7 +4225,8 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
             if(antfly_metal_lighton_read_tokens(r,first,rows)!=-1||first[0]!=0x55)return 156;
             if(termite_metal_decode_runtime_begin_frame(r)||termite_metal_decode_runtime_begin_planned_compute_scope(r,TERMITE_METAL_COMPUTE_SOURCE_OTHER,TERMITE_METAL_COMPUTE_REGION_OTHER))return 157;
             // Rejected geometry/PSO/dtype must encode no fallback or output.
-            if(antfly_metal_lighton_embed_tokens(r,slot,1,dim,(__bridge void*)embed,16)!=-1)return 158;
+            if(antfly_metal_lighton_embed_tokens(r,slot,0,dim,(__bridge void*)embed,16)!=-1 ||
+               antfly_metal_lighton_embed_tokens(r,slot,65,dim,(__bridge void*)embed,16)!=-1)return 158;
             id<MTLComputePipelineState> saved=r->embedding_lookup_bf16_pipeline;r->embedding_lookup_bf16_pipeline=nil;
             int rc=antfly_metal_lighton_embed_tokens(r,slot,rows,dim,(__bridge void*)embed,16);r->embedding_lookup_bf16_pipeline=saved;
             if(rc!=-1)return 159;

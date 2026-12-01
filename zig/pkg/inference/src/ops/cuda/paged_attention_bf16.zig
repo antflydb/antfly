@@ -226,6 +226,18 @@ pub const PageTable = extern struct {
 comptime {
     if (@sizeOf(PageTable) != 17408) @compileError("attention device page table ABI changed");
 }
+const CombineParams = extern struct {
+    out: driver.CUdeviceptr,
+    partials: driver.CUdeviceptr,
+    statistics: driver.CUdeviceptr,
+    rows: u32,
+    chunks: u32,
+};
+comptime {
+    if (@sizeOf(CombineParams) != 32 or @offsetOf(CombineParams, "rows") != 24)
+        @compileError("attention partial reduction ABI changed");
+}
+
 pub const Params = extern struct {
     q: driver.CUdeviceptr = 0,
     k: driver.CUdeviceptr = 0,
@@ -381,7 +393,9 @@ pub const Module = struct {
             (if (chunk128) .grouped_chunks128_d128 else .grouped_chunks32_d128)
         else if (chunk128) .chunks128_d128 else .chunks_d128;
         try self.program.launch(ctx, entry, if (grouped) params.kv_heads else params.heads, params.items * params.chunks, 128, &args);
-        try self.program.launch(ctx, .combine_d128, params.items * params.heads, 1, 128, &args);
+        var merge = CombineParams{ .out = params.out, .partials = params.partials, .statistics = params.statistics, .rows = params.items * params.heads, .chunks = params.chunks };
+        var merge_args = [_]?*anyopaque{@ptrCast(&merge)};
+        try self.program.launch(ctx, .combine_partials, merge.rows, 1, 128, &merge_args);
         self.calls += 1;
         self.chunk128_calls += @intFromBool(chunk128);
         self.items += params.items;

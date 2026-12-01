@@ -76378,7 +76378,7 @@ void termite_metal_decode_runtime_lighton_large_vision_pack_stats(termite_metal_
 int antfly_metal_lighton_embed_tokens(termite_metal_decode_runtime *r,
     size_t slot, size_t rows, size_t dim, void *out_handle, size_t out_offset) {
     if (!r || !out_handle || !r->active_frame_cb || !r->active_planned_compute_encoder ||
-        rows < 2 || rows > 64 || (dim != 1024 && dim != 2560) ||
+        rows == 0 || rows > 64 || (dim != 1024 && dim != 2560) ||
         slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || !antfly_metal_linear_slot_prepared(r, slot) ||
         r->linear_weight_dtypes[slot] != TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 ||
         r->linear_in_dims[slot] != dim || r->linear_out_dims[slot] != 248320 ||
@@ -76422,7 +76422,7 @@ int antfly_metal_lighton_prefill_pack_streaming(termite_metal_decode_runtime *r,
 }
 
 int antfly_metal_lighton_read_tokens(termite_metal_decode_runtime *r, uint32_t *out, size_t rows) {
-    if (!r || !out || rows < 2 || rows > 64 || r->submitted_frame_cb || !r->token_buffer ||
+    if (!r || !out || rows == 0 || rows > 64 || r->submitted_frame_cb || !r->token_buffer ||
         r->token_buffer.storageMode != MTLStorageModeShared || r->token_capacity < rows * sizeof(uint32_t) ||
         !r->token_buffer.contents) return -1;
     memcpy(out, r->token_buffer.contents, rows * sizeof(uint32_t));

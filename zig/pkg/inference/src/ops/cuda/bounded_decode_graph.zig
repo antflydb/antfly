@@ -32,6 +32,38 @@ const retirement = @import("../../execution/resource_retirement.zig");
 const Cleanup = @import("../../execution/cleanup_context.zig").Context;
 pub const max_rows = 2 * paged_attention.max_packet_rows;
 
+/// The first emission consumes the input already present at `first`. Each
+/// subsequent emission needs one additional K/V position.
+pub fn lastKvToken(first: usize, emissions: usize) !usize {
+    if (first == 0 or emissions == 0) return error.InvalidShape;
+    return std.math.add(usize, first, emissions - 1);
+}
+
+test "CUDA packet replay reserves the final written KV page at sparse boundaries" {
+    const first = 5;
+    const remaining = 12;
+    const page = 16;
+    const final = try lastKvToken(first, remaining);
+    try std.testing.expectEqual(@as(usize, 16), final);
+    try std.testing.expectEqual(final, try lastKvToken(first + 2, remaining - 2));
+    var counts: [2]usize = undefined;
+    const plan = paged_attention.graphPackets(&.{ final, final }, page, &counts).?;
+    try std.testing.expectEqual(@as(usize, 1), plan.count());
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, &counts);
+    const blocks = @import("../../runtime/kv/block.zig");
+    // A reserved future page may have a higher physical ID and no K/V
+    // backing yet. The endpoint of this burst must not require that page.
+    const sparse = [_]u32{ 1, 99 };
+    try std.testing.expectEqual(@as(usize, 32), try blocks.physicalTokenCapacity(&.{&sparse}, counts[1], page));
+    const crossing = try lastKvToken(first, remaining + 1);
+    _ = paged_attention.graphPackets(&.{ final, crossing }, page, &counts).?;
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, &counts);
+    try std.testing.expectEqual(@as(usize, 1600), try blocks.physicalTokenCapacity(&.{&sparse}, counts[1], page));
+    try std.testing.expectEqual(std.math.maxInt(usize), try lastKvToken(std.math.maxInt(usize), 1));
+    try std.testing.expectError(error.Overflow, lastKvToken(std.math.maxInt(usize), 2));
+    try std.testing.expectError(error.InvalidShape, lastKvToken(1, 0));
+}
+
 /// Long requests share a stable, bounded binding across successive two-token
 /// claims. Index from the common remaining budget so ragged rows advance their
 /// binding together and every claim fits wholly inside its current horizon.
@@ -65,7 +97,7 @@ pub fn scalarLastToken(first: usize, remaining: usize, page_size: usize, split: 
     if (first == 0 or remaining < 2 or page_size == 0 or split.chunk_count < 2 or split.chunk_size == 0) return null;
     const page_end = std.math.add(usize, first, page_size - 1 - (first - 1) % page_size) catch return null;
     const split_end = std.math.mul(usize, split.chunk_count, split.chunk_size) catch return null;
-    const limit = @min(page_end, split_end, std.math.add(usize, first, remaining - 1) catch return null);
+    const limit = @min(page_end, split_end, lastKvToken(first, remaining) catch return null);
     return if (first < limit) limit else null;
 }
 

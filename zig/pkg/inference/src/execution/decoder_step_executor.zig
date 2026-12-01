@@ -896,7 +896,7 @@ pub const Executor = struct {
                     mixed.state.qwen35_linear_cache == null) return decline(decline_code, .unsupported_lane_state);
                 const remaining = work.remaining_tokens;
                 minimum_remaining_tokens = @min(minimum_remaining_tokens, remaining);
-                future[i] = try std.math.add(usize, item.total_sequence_len, remaining);
+                future[i] = try graph.lastKvToken(item.total_sequence_len, remaining);
             }
             // Keep the full stable key for requests that already fit. Only
             // oversubscribed packets need to rebind at bounded intervals.
@@ -918,7 +918,7 @@ pub const Executor = struct {
             const bounded = !scalar and (packets == null or packets.?.first != @min(items.len, attention.max_packet_rows));
             if (bounded) {
                 minimum_remaining_tokens = graph.replayHorizon(minimum_remaining_tokens);
-                for (claimed, 0..) |item, i| future[i] = try std.math.add(usize, item.total_sequence_len, minimum_remaining_tokens);
+                for (claimed, 0..) |item, i| future[i] = try graph.lastKvToken(item.total_sequence_len, minimum_remaining_tokens);
                 packets = attention.graphPackets(future[0..items.len], page_size, block_counts[0..items.len]);
                 if (packets == null) return decline(decline_code, .context_or_page_capacity);
             }
@@ -1791,7 +1791,7 @@ pub const Executor = struct {
                     var burst_slots: ?struct { embedding: usize, head: usize } = null;
                     const burst_steps = if (self.gpu_token_burst_lighton_decode and self.single_frame_lighton_decode and
                         !self.gpu_greedy_stream_lighton_decode and self.access.mutex != null and
-                        M.lightOnPreparedStreamReady(self.context.cb, self.context.gpt_config.*, claimed.len))
+                        M.lightOnTokenBurstReady(self.context.cb, self.context.gpt_config.*, claimed.len))
                         greedyDecodeSteps(claimed, self.gpu_token_burst_width)
                     else
                         0;
