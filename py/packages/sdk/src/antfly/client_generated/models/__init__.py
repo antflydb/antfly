@@ -871,6 +871,8 @@ from .graph_bindings_return import GraphBindingsReturn
 from .graph_bounded_traversal_config import GraphBoundedTraversalConfig
 from .graph_bounded_traversal_config_law import GraphBoundedTraversalConfigLaw
 from .graph_catalog_entry import GraphCatalogEntry
+from .graph_constraint_write_error import GraphConstraintWriteError
+from .graph_constraint_write_error_code import GraphConstraintWriteErrorCode
 from .graph_definition import GraphDefinition
 from .graph_definition_update import GraphDefinitionUpdate
 from .graph_distinct_budget_exceeded_error import GraphDistinctBudgetExceededError
@@ -3740,6 +3742,8 @@ __all__ = (
     "GraphBoundedTraversalConfig",
     "GraphBoundedTraversalConfigLaw",
     "GraphCatalogEntry",
+    "GraphConstraintWriteError",
+    "GraphConstraintWriteErrorCode",
     "GraphDefinition",
     "GraphDefinitionUpdate",
     "GraphDistinctBudgetExceededError",

@@ -483,6 +483,7 @@ pub const GraphBindingsResult = types.GraphBindingsResult;
 pub const GraphBindingsReturn = types.GraphBindingsReturn;
 pub const GraphBoundedTraversalConfig = types.GraphBoundedTraversalConfig;
 pub const GraphCatalogEntry = types.GraphCatalogEntry;
+pub const GraphConstraintWriteError = types.GraphConstraintWriteError;
 pub const GraphCountAggregate = types.GraphCountAggregate;
 pub const GraphDefinition = types.GraphDefinition;
 pub const GraphDefinitionUpdate = types.GraphDefinitionUpdate;

@@ -24809,6 +24809,13 @@ pub const GraphCatalogEntry = struct {
     definition: GraphDefinition,
 };
 
+/// The graph authority rejected the proposed relationship changes. A graph_cycle fails the atomic mutation. Capacity and readiness failures allow the caller to retry. The response omits node identifiers.
+pub const GraphConstraintWriteError = struct {
+    code: []const u8,
+    /// False for a semantic cycle violation and true for a temporary validation failure.
+    retryable: bool,
+};
+
 /// Exact count(*) or count(alias). The distinct option exists only for alias counts, making distinct count(*) invalid by schema and at runtime. count(*) includes null-extended optional rows; count(alias) counts only bindings where that alias is non-null.
 pub const GraphCountAggregate = union(enum) {
     graph_row_count_aggregate: *GraphRowCountAggregate,
