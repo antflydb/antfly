@@ -1244,9 +1244,11 @@ pub fn commitGraphMutation(
     const catalog_mod = @import("../../table_catalog.zig");
     const catalog = server.catalogSource();
     const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-    var routes = try catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .{ .span = .{ .from_key = "", .to_key = "" } }, deadline);
+    try context.ensureActive();
+    var routes = try catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline);
     defer routes.deinit();
-    const route_budget = catalog.budget(deadline);
+    var route_budget = catalog.budget(deadline);
+    route_budget.cancellation = context.cancellation;
     var has_dag = false;
     for (tables) |table| {
         const view = routes.tableRoutingView(table.table_name, route_budget) catch |err| switch (err) {
