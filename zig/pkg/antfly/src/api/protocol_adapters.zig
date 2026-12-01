@@ -1129,8 +1129,8 @@ fn runAgentJobTool(
         _ = server_ptr.kickAgentJob(kind, created, authenticated_identity) catch |err| {
             std.log.warn("agent job kick failed job={s} err={s}", .{ created.job_id, @errorName(err) });
         };
-        const current = (try server_ptr.loadAgentJob(kind, alloc, created.job_id, authenticated_identity)) orelse created;
-        return .{ .task = try agentJobTask(server_ptr, alloc, kind, current) };
+        // Task creation only returns a handle. The poll carries the result.
+        return .{ .task = try agentJobTask(server_ptr, alloc, kind, created) };
     }
     // Clients without tasks get the same durable job, run to completion now.
     // A synchronous caller has no task id with which to resume or cancel.
@@ -1258,10 +1258,14 @@ fn AgentTaskProvider(comptime Server: type, comptime Identity: type) type {
                 const record = (try self.server.loadAgentJob(kind, alloc, parsed.job_id, self.identity)) orelse return null;
                 // The poll is the owner's authenticated request: let the
                 // server run the next pass under these grants.
-                _ = self.server.kickAgentJob(kind, record, self.identity) catch |err| {
+                const kick = self.server.kickAgentJob(kind, record, self.identity) catch |err| blk: {
                     std.log.warn("agent job kick failed job={s} err={s}", .{ record.job_id, @errorName(err) });
+                    break :blk .not_needed;
                 };
-                const current = (try self.server.loadAgentJob(kind, alloc, parsed.job_id, self.identity)) orelse record;
+                const current = if (kick == .ran_inline)
+                    (try self.server.loadAgentJob(kind, alloc, parsed.job_id, self.identity)) orelse return null
+                else
+                    record;
                 return try agentJobTask(self.server, alloc, kind, current);
             }
             return try self.restoreTask(alloc, parsed.job_id, false);

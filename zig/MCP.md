@@ -117,7 +117,8 @@ Research and retrieval jobs run without a live request when Antfly can rebuild t
   per-owner quota (16 active jobs), due-time index and expiry, with no new Raft command. Document
   scheduling skips these rows. The driver runs only on the metadata leader, after both stores are
   prepared for the current leadership term; every write is a compare-and-swap fenced by that term, so a
-  deposed leader cannot publish a late pass, and a lease granted in an older term is void. Followers
+  deposed leader cannot publish a late pass. A poll can reclaim an old-term lease immediately.
+  Without a poll, the due-time index offers the job when its recorded lease expires. Followers
   answer job and task reads with the retryable metadata-not-leader response. Results above one metadata
   value are stored as up to 16 base64 chunks of 256 KiB, verified by digest.
 - **Expiry.** Expired agent rows (records and result chunks) are deleted while the leader sweeps the due

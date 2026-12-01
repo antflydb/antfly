@@ -589,7 +589,7 @@ pub const Store = struct {
             }
             if (active >= self.cfg.max_active_per_owner) return error.TooManyActiveJobs;
         }
-        if ((try self.readLocked(a, job_id)) != null) return error.JobExists;
+        if ((try self.readLocked(a, job_id, null)) != null) return error.JobExists;
         const record = Record{
             .job_id = job_id,
             .owner = owner,
@@ -618,8 +618,7 @@ pub const Store = struct {
             if (!std.mem.eql(u8, record.owner, owner)) return null;
             return record;
         }
-        const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
-        if (!std.mem.eql(u8, snapshot.record.owner, owner)) return null;
+        const snapshot = (try self.readLocked(arena, job_id, owner)) orelse return null;
         return snapshot.record;
     }
 
@@ -628,7 +627,7 @@ pub const Store = struct {
     pub fn loadForDriver(self: *Store, arena: std.mem.Allocator, job_id: []const u8) !?Record {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
+        const snapshot = (try self.readLocked(arena, job_id, null)) orelse return null;
         return snapshot.record;
     }
 
@@ -640,16 +639,15 @@ pub const Store = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         const term = try self.currentTerm();
-        const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
+        const snapshot = (try self.readLocked(arena, job_id, owner)) orelse return null;
         var record = snapshot.record;
-        if (!std.mem.eql(u8, record.owner, owner)) return null;
         if (record.terminal()) return .{ .terminal = record };
         if (record.state == .running and now < record.lease_until_ms and record.lease_term == term) return .{ .busy = record };
         if (record.cancel_requested) {
             record.state = .cancelled;
             record.last_error = "cancel_requested";
             record.updated_at_ms = now;
-            if (!try self.publishLocked(arena, record, snapshot.prior, term)) return .{ .busy = ((try self.readLocked(arena, job_id)) orelse return null).record };
+            if (!try self.publishLocked(arena, record, snapshot.prior, term)) return .{ .busy = ((try self.readLocked(arena, job_id, owner)) orelse return null).record };
             return .{ .terminal = record };
         }
         record.state = .running;
@@ -659,7 +657,7 @@ pub const Store = struct {
         record.updated_at_ms = now;
         record.expires_at_ms = now + self.retentionMillis();
         if (!try self.publishLocked(arena, record, snapshot.prior, term)) {
-            const current = (try self.readLocked(arena, job_id)) orelse return null;
+            const current = (try self.readLocked(arena, job_id, owner)) orelse return null;
             return .{ .busy = current.record };
         }
         return .{ .started = record };
@@ -674,7 +672,7 @@ pub const Store = struct {
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const snapshot = (try self.readLocked(arena, claimed.job_id)) orelse return error.NotFound;
+        const snapshot = (try self.readLocked(arena, claimed.job_id, claimed.owner)) orelse return error.NotFound;
         var record = snapshot.record;
         if (record.attempt != claimed.attempt or record.state != .running or record.lease_term != claimed.lease_term) return record;
         // A cancellation acknowledged during the attempt always wins, even
@@ -696,7 +694,7 @@ pub const Store = struct {
         record.updated_at_ms = now;
         record.expires_at_ms = now + self.retentionMillis();
         if (!try self.publishOutcomeLocked(arena, &record, snapshot, claimed.lease_term)) {
-            return ((try self.readLocked(arena, claimed.job_id)) orelse return error.NotFound).record;
+            return ((try self.readLocked(arena, claimed.job_id, claimed.owner)) orelse return error.NotFound).record;
         }
         return record;
     }
@@ -709,7 +707,7 @@ pub const Store = struct {
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const snapshot = (try self.readLocked(arena, claimed.job_id)) orelse return error.NotFound;
+        const snapshot = (try self.readLocked(arena, claimed.job_id, claimed.owner)) orelse return error.NotFound;
         var record = snapshot.record;
         if (record.attempt != claimed.attempt or record.state != .running or record.cancel_requested or record.lease_term != claimed.lease_term) return null;
         record.phase = outcome.phase;
@@ -748,9 +746,8 @@ pub const Store = struct {
         for (0..4) |_| {
             const now = nowMillis();
             const term = try self.currentTerm();
-            const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
+            const snapshot = (try self.readLocked(arena, job_id, owner)) orelse return null;
             var record = snapshot.record;
-            if (!std.mem.eql(u8, record.owner, owner)) return null;
             if (record.terminal()) return record;
             record.cancel_requested = true;
             // A running pass observes the flag when it checkpoints.
@@ -921,14 +918,17 @@ pub const Store = struct {
         return term;
     }
 
-    fn readLocked(self: *Store, arena: std.mem.Allocator, job_id: []const u8) !?Snapshot {
+    fn readLocked(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: ?[]const u8) !?Snapshot {
         if (self.agentSource()) |source| {
             var key_buf: [160]u8 = undefined;
             const bytes = (try source.get(arena, try self.agentKey(&key_buf, job_id))) orelse return null;
-            const record = try self.decodeReplicated(arena, source, bytes);
-            return .{ .record = record, .prior = bytes };
+            var record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true });
+            decodeAgentOwner(&record);
+            if (owner) |expected| if (!std.mem.eql(u8, record.owner, expected)) return null;
+            return .{ .record = try self.hydrateResult(arena, source, record), .prior = bytes };
         }
         const encoded = self.jobs.get(job_id) orelse return null;
+        if (owner) |expected| if (!std.mem.eql(u8, self.meta.get(job_id).?.owner, expected)) return null;
         const record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         return .{ .record = record, .prior = null };
     }
@@ -941,14 +941,14 @@ pub const Store = struct {
         }
     }
 
-    /// Decode a replicated row and hydrate its result chunks. Tombstones and
-    /// rows whose chunks no longer match the recorded digest read as absent
-    /// result (the record itself stays readable).
-    fn decodeReplicated(self: *Store, arena: std.mem.Allocator, source: @import("../metadata/job_state.zig").Persistence, bytes: []const u8) !Record {
-        var record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        decodeAgentOwner(&record);
-        if (record.result_parts == 0) return record;
+    /// Keep a row inspectable if its referenced result is missing or corrupt.
+    fn hydrateResult(self: *Store, arena: std.mem.Allocator, source: job_state.Persistence, header: Record) !Record {
+        if (header.result_parts == 0) return header;
+        var record = header;
+        record.result = null;
+        if (record.result_parts > max_result_bytes / result_chunk_bytes) return record;
         var joined: std.ArrayListUnmanaged(u8) = .empty;
+        try joined.ensureTotalCapacityPrecise(arena, @as(usize, record.result_parts) * result_chunk_bytes);
         for (0..record.result_parts) |index| {
             var key_buf: [192]u8 = undefined;
             const chunk_bytes = (try source.get(arena, try self.chunkKey(&key_buf, record.job_id, record.result_digest, index))) orelse {
@@ -964,6 +964,7 @@ pub const Store = struct {
                 record.result = null;
                 return record;
             };
+            if (decoded_len > result_chunk_bytes) return record;
             const start = joined.items.len;
             try joined.resize(arena, start + decoded_len);
             std.base64.standard.Decoder.decode(joined.items[start..], chunk.data) catch {

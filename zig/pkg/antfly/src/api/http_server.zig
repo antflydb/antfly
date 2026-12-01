@@ -69439,6 +69439,13 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
         try mcp.testing.expectResultSubset(alloc, retried.body, "{\"resultType\":\"complete\",\"isError\":true}");
         try std.testing.expect(std.mem.indexOf(u8, retried.body, case.text) != null);
     }
+    const declined = try Retry.body(alloc, state, "{\"action\":\"decline\"}");
+    defer alloc.free(declined);
+    const changed_caps = try std.mem.replaceOwned(u8, alloc, declined, elicit, "{}");
+    defer alloc.free(changed_caps);
+    var changed = try Call.post(&server, "tools/call", "drop_table", changed_caps);
+    defer changed.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, changed.body, "requires form elicitation") != null);
     const kept = (try db.get(alloc, "docs/a.md")) orelse return error.TestUnexpectedResult;
     alloc.free(kept);
 
