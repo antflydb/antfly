@@ -8609,11 +8609,7 @@ test "gliner boundary manifest loading and listing preserve versioned architectu
     defer allocator.free(model_dir);
     const Check = struct {
         fn run(a: std.mem.Allocator, path: []const u8, listing: bool) !void {
-            var manifest = switch (purpose) {
-                .listing => try loadListingFromDir(a, path),
-                .execution => try loadDirectory(a, path, .execution),
-                .reader_admission => try loadDirectory(a, path, .reader_admission),
-            };
+            var manifest = if (listing) try loadListingFromDir(a, path) else try loadFromDir(a, path);
             defer manifest.deinit();
             try std.testing.expectEqual(gliner_boundary.Architecture.boundary, manifest.gliner_architecture);
             try std.testing.expectEqualStrings("gliner2.5", manifest.gliner_model_type);
