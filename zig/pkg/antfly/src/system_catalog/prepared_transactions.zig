@@ -49,6 +49,20 @@ pub const Participant = struct {
     pub const DagParticipant = struct {
         role: enum { source, authority, source_and_authority },
         domains: []const [32]u8 = &.{},
+        publication_upload: ?local.storage_db_artifact_publication_transport.DagCustody = null,
+
+        pub fn jsonStringify(self: DagParticipant, writer: anytype) !void {
+            try writer.beginObject();
+            try writer.objectField("role");
+            try writer.write(self.role);
+            try writer.objectField("domains");
+            try writer.write(self.domains);
+            if (self.publication_upload) |upload| {
+                try writer.objectField("publication_upload");
+                try writer.write(upload);
+            }
+            try writer.endObject();
+        }
 
         pub fn capturesSource(self: DagParticipant) bool {
             return self.role != .authority;
@@ -90,6 +104,16 @@ pub const Participant = struct {
             if (self.route.route.execution == .native_local or self.publication_capture != null or
                 dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0))
                 return error.InvalidCatalogMutation;
+            if (dag.publication_upload) |upload| {
+                const physical = self.route.route.identity_namespace;
+                var namespace: [24]u8 = undefined;
+                std.mem.writeInt(u64, namespace[0..8], physical.table_id, .big);
+                std.mem.writeInt(u64, namespace[8..16], physical.shard_id, .big);
+                std.mem.writeInt(u64, namespace[16..24], physical.range_id, .big);
+                if (!dag.capturesSource() or !std.mem.eql(u8, &upload.namespace, &namespace) or upload.created_index == 0 or
+                    std.mem.allEqual(u8, &upload.digest, 0) or std.mem.allEqual(u8, &upload.root, 0))
+                    return error.InvalidCatalogMutation;
+            }
             for (dag.domains, 0..) |domain, index| {
                 if (index != 0 and std.mem.order(u8, &dag.domains[index - 1], &domain) != .lt)
                     return error.InvalidCatalogMutation;
@@ -887,6 +911,12 @@ pub const Record = struct {
     pub fn validate(self: Record, a: A) !void {
         try self.identity.validate();
         try self.identity.validateHistoryCohort(self.participants);
+        for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
+            const effect = local.storage_db_dag_graph_effects;
+            if (self.identity.kind != .graph_commit or
+                !std.mem.eql(u8, &self.identity.txn_id, &effect.publicationTransaction(upload.digest)))
+                return error.InvalidCatalogRecord;
+        };
         if (self.identity.kind == .graph_commit) {
             if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
             const Roles = struct { source: bool = false, authority: bool = false };
@@ -2716,6 +2746,21 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     incomplete.participants = &.{source_only};
     incomplete.identity.manifest_digest = try manifestDigest(a, incomplete.participants, epoch);
     try std.testing.expectError(error.InvalidCatalogRecord, incomplete.validate(a));
+    var generated_part = graph_parts[0];
+    var namespace: [24]u8 = undefined;
+    std.mem.writeInt(u64, namespace[0..8], permanent.table_id, .big);
+    std.mem.writeInt(u64, namespace[8..16], permanent.route.group_id, .big);
+    std.mem.writeInt(u64, namespace[16..24], permanent.route.range_id, .big);
+    generated_part.dag.?.publication_upload = .{ .namespace = namespace, .digest = @splat(12), .root = @splat(13), .created_index = 7 };
+    const generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
+    const generated_decoded = try std.json.parseFromSliceLeaky(Participant, a, generated_bytes, .{});
+    try std.testing.expectEqualDeep(generated_part.dag.?.publication_upload, generated_decoded.dag.?.publication_upload);
+    var generated_record = graph_record;
+    generated_record.participants = &.{generated_decoded};
+    generated_record.identity.manifest_digest = try manifestDigest(a, generated_record.participants, epoch);
+    try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
+    generated_record.identity.txn_id = local.storage_db_dag_graph_effects.publicationTransaction(generated_decoded.dag.?.publication_upload.?.digest);
+    try generated_record.validate(a);
     try std.testing.expect(recoveryDecision(graph_record, 2000) == .commit);
     const graph_owner = try graph.owner(a);
     try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, graph_record, graph_record.revision, graph_owner, .{ .abort = 11 }));

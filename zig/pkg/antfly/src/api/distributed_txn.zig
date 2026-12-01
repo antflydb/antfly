@@ -1460,6 +1460,53 @@ pub const ExternalPreparation = struct {
         return fromParticipants(a, participants);
     }
 
+    pub const GeneratedAuthority = struct {
+        route: metadata_api.CatalogRouteFence,
+        domains: []const [32]u8,
+    };
+
+    pub fn initGenerated(
+        a: std.mem.Allocator,
+        table: []const u8,
+        source: metadata_api.CatalogRouteFence,
+        upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
+        authorities: []const GeneratedAuthority,
+    ) !ExternalPreparation {
+        if (authorities.len == 0 or authorities.len >= external_registry.max_participants) return error.InvalidDagDomain;
+        var members: std.ArrayListUnmanaged(ParticipantTxn) = .empty;
+        try members.ensureTotalCapacity(a, authorities.len + 1);
+        members.appendAssumeCapacity(.{ .table_name = table, .group_id = source.route.group_id, .topology_epoch = source.topology_epoch, .route_fence = source });
+        for (authorities) |authority| {
+            if (authority.route.route.group_id == source.route.group_id) continue;
+            members.appendAssumeCapacity(.{
+                .table_name = table,
+                .group_id = authority.route.route.group_id,
+                .topology_epoch = authority.route.topology_epoch,
+                .route_fence = authority.route,
+            });
+        }
+        var result = try fromParticipants(a, members);
+        errdefer result.deinit(a);
+        result.manifest[0].dag = .{ .role = .source, .publication_upload = upload };
+        for (authorities) |authority| {
+            if (authority.route.table_id != source.table_id or authority.route.topology_epoch != source.topology_epoch or
+                authority.domains.len == 0 or authority.domains.len > 64) return error.InvalidDagDomain;
+            const entry = for (result.manifest) |*member| {
+                if (member.route.route.group_id == authority.route.route.group_id) break member;
+            } else return error.InvalidDagDomain;
+            if (entry.dag) |existing| {
+                if (existing.role != .source or !std.meta.eql(entry.route.route, authority.route.route))
+                    return error.InvalidDagDomain;
+            }
+            entry.dag = .{
+                .role = if (entry == &result.manifest[0]) .source_and_authority else .authority,
+                .domains = try a.dupe([32]u8, authority.domains),
+                .publication_upload = if (entry == &result.manifest[0]) upload else null,
+            };
+        }
+        return result;
+    }
+
     pub fn intentAt(self: *const ExternalPreparation, index: usize) db_mod.types.TransactionIntentRequest {
         return self.participants.items[index].intentRequest();
     }

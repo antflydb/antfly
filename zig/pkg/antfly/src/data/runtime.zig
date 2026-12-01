@@ -16548,6 +16548,20 @@ pub const DataServer = struct {
         commit_version: u64,
         cancellation: antfly.db.types.CancellationToken,
     ) !void {
+        return self.sealDagSourceOnRouteWithUpload(alloc, table_name, source_route, transaction, owner, commit_version, cancellation, null);
+    }
+
+    fn sealDagSourceOnRouteWithUpload(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        source_route: DagActivationRoute,
+        transaction: antfly.db.types.TxnId,
+        owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"),
+        commit_version: u64,
+        cancellation: antfly.db.types.CancellationToken,
+        upload: ?@import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
+    ) !void {
         if (commit_version == 0) return error.InvalidBatchRequest;
         try cancellation.check();
         try source_route.validate();
@@ -16561,6 +16575,7 @@ pub const DataServer = struct {
                 .txn_id = transaction,
                 .topology_epoch = source_route.fence.topology_epoch,
                 .external_decision_owner = owner,
+                .dag_publication_upload = upload,
                 .dag_source_seal_version = commit_version,
             } },
         }, cancellation);
@@ -16571,7 +16586,8 @@ pub const DataServer = struct {
     fn sealExternalDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const budget = GraphReadDeadline.init(self, .none, 5_000);
-        self.sealDagSourceOnRoute(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, budget.token()) catch |err|
+        const dag = participant.dag orelse return error.InvalidDagDomain;
+        self.sealDagSourceOnRouteWithUpload(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, budget.token(), dag.publication_upload) catch |err|
             return classifyDagEvidenceError(&budget, err);
     }
 

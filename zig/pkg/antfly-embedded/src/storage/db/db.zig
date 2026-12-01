@@ -37583,23 +37583,13 @@ pub const DB = struct {
             upload: ?@import("artifact_publication_transport.zig").Finalization,
             fn stageGenerated(ptr: *anyopaque, alloc: Allocator, txn: *@import("../backend_erased.zig").Batch) anyerror!void {
                 const guard: *@This() = @ptrCast(@alignCast(ptr));
-                try guard.stage(alloc, txn);
+                try guard.validateInputs(alloc, txn);
+                try guard.stageMetadata(alloc, txn);
             }
 
             pub fn validate(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
                 const guard: *@This() = @ptrCast(@alignCast(ptr));
-                try guard.stage(alloc, txn);
-                try guard.prepared.bindDagPublication(txn, guard.command);
-                if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
-                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command);
-                try DB.completeArtifactUpload(txn, guard.upload, .{ .term = guard.position.raft.term, .index = guard.position.raft.index });
-                try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
-            }
-
-            fn stage(guard: *@This(), alloc: Allocator, txn: anytype) !void {
-                try publication.validateSources(alloc, txn, guard.command.namespace, guard.command.sources);
-                try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.artifact_sources);
-                try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.mutation_preconditions);
+                try guard.validateInputs(alloc, txn);
                 if (guard.chunk_fence) |fence| try fence.requireCurrent(txn);
                 if (guard.chunk_vector_fence) |fence| {
                     try fence.requireCurrent(txn);
@@ -37607,7 +37597,22 @@ pub const DB = struct {
                     try fence.stageWindowWitness(txn);
                 }
                 for (guard.asset_upstream_fences) |fence| try fence.requireCurrent(txn);
+                try guard.prepared.bindDagPublication(txn, guard.command);
+                try guard.stageMetadata(alloc, txn);
+                if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
+                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command);
+                try DB.completeArtifactUpload(txn, guard.upload, .{ .term = guard.position.raft.term, .index = guard.position.raft.index });
+                try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
+            }
+
+            fn validateInputs(guard: *@This(), alloc: Allocator, txn: anytype) !void {
+                try publication.validateSources(alloc, txn, guard.command.namespace, guard.command.sources);
+                try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.artifact_sources);
+                try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.mutation_preconditions);
                 try publication.requireUnrejectedGraphCandidate(txn, guard.command);
+            }
+
+            fn stageMetadata(guard: *@This(), alloc: Allocator, txn: anytype) !void {
                 try publication.stageCoverage(alloc, txn, guard.command, guard.coverage);
                 try publication.stageReceipts(txn, guard.command, guard.sequence);
                 if (guard.command.mode == .publish) try publication.stageHistory(alloc, txn, guard.command);
