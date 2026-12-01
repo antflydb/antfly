@@ -53306,7 +53306,7 @@ fn consumerTests() type {
                 0,
                 .none,
             ));
-            try std.testing.expectError(error.InvalidBatchRequest, resolver.resolve(
+            try std.testing.expectEqual(DataServer.DagKernelAbi.statusFromError(error.InvalidBatchRequest), resolver.resolve(
                 resolver.ptr,
                 std.testing.allocator,
                 "docs",
