@@ -46,6 +46,12 @@ pub const AuthorityReceiptRequest = struct {
 pub const PreparedSourceRequest = struct {
     namespace: [24]u8,
     transaction: [16]u8,
+    terminal: ?Terminal = null,
+
+    pub const Terminal = struct {
+        owner: @import("../transactions.zig").ExternalDecisionOwner,
+        commit_version: u64,
+    };
 };
 
 pub const AuthorityRevisionRequest = struct {

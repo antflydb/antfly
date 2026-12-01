@@ -16412,7 +16412,7 @@ pub const DataServer = struct {
         defer arena.deinit();
         const scratch = arena.allocator();
         var remaining_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
-        const source = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, &remaining_bytes, cancellation);
+        const source = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &remaining_bytes, cancellation) orelse return;
         var acceptances: std.ArrayList(antfly.db.types.DagSourceAcceptance) = .empty;
         var start: usize = 0;
         for (authorities) |authority_route| {
@@ -16456,15 +16456,16 @@ pub const DataServer = struct {
         table_name: []const u8,
         route: DagActivationRoute,
         transaction: antfly.db.types.TxnId,
+        terminal: ?DagEffects.PreparedSourceRequest.Terminal,
         remaining_bytes: *usize,
         cancellation: antfly.db.types.CancellationToken,
-    ) !DagSourceEffects.PreparedSource {
+    ) !?DagSourceEffects.PreparedSource {
         var response_memory = std.heap.ArenaAllocator.init(self.alloc);
         defer response_memory.deinit();
-        const encoded = try self.readDagActivationControl(response_memory.allocator(), table_name, cancellation, []const u8, route, .{
+        const encoded = try self.readDagActivationControl(response_memory.allocator(), table_name, cancellation, ?[]const u8, route, .{
             .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
-            .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction },
-        });
+            .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction, .terminal = terminal },
+        }) orelse return null;
         const decoder = std.base64.standard.Decoder;
         const size = try decoder.calcSizeForSlice(encoded);
         if (size > remaining_bytes.*) return error.GraphConstraintCapacity;
@@ -16527,7 +16528,7 @@ pub const DataServer = struct {
         const sources = try scratch.alloc(Source, source_routes.len);
         var remaining_bytes = Source.max_packet_bytes;
         for (sources, source_routes) |*source, source_route| {
-            source.* = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, &remaining_bytes, cancellation);
+            source.* = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, null, &remaining_bytes, cancellation) orelse return error.GraphConstraintNotReady;
         }
         const effects = try DagSourceEffects.mergePreparedSources(scratch, domain, transaction, sources);
         const revision = try self.readDagAuthorityRevision(scratch, table_name, route, domain, cancellation);

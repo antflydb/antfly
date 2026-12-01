@@ -35319,6 +35319,14 @@ pub const DB = struct {
                     return error.GraphConstraintRevisionChanged;
                 var read = try self.core.store.beginReadTxn();
                 defer read.abort();
+                if (prepared.terminal) |terminal| {
+                    try terminal.owner.validate();
+                    if (terminal.commit_version == 0) return error.InvalidBatchRequest;
+                    if (try transactions_mod.TxnManager.isResolvedDagSource(&read, prepared.transaction, terminal.owner, terminal.commit_version)) {
+                        try stream.write(null);
+                        return .{ .json = try output.toOwnedSlice() };
+                    }
+                }
                 const packet = (try transactions_mod.TxnManager.readPreparedDagSourcePacket(&read, prepared.transaction)) orelse return error.GraphConstraintNotReady;
                 const encoder = std.base64.standard.Encoder;
                 const encoded = try alloc.alloc(u8, encoder.calcSize(packet.len));

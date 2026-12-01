@@ -3002,6 +3002,16 @@ pub const TxnManager = struct {
         return DagPreparedSource.readPacket(read, txn_id);
     }
 
+    pub fn isResolvedDagSource(read: anytype, txn_id: TxnId, owner: ExternalDecisionOwner, commit_version: u64) !bool {
+        const raw = read.get(&makeRecordKey(txn_id)) catch |err| if (err == error.NotFound) return false else return err;
+        const record = try decodeRecord(raw);
+        const saved_owner = record.external_decision_owner orelse return false;
+        if (!saved_owner.eql(owner)) return error.ExternalTransactionDecisionChanged;
+        if (record.status == .pending) return false;
+        if (record.status != .committed or record.commit_version != commit_version) return TxnError.DecisionConflict;
+        return record.intents_resolved_known and record.intents_resolved;
+    }
+
     pub fn loadPreparedEnrichments(self: *TxnManager, alloc: Allocator, txn_id: TxnId) !?[]u8 {
         const selected = makeSidecarKey(prepared_enrichments_prefix, txn_id);
         return self.getAlloc(alloc, &selected) catch |err| if (err == error.NotFound) null else err;
@@ -11171,6 +11181,19 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
         try std.testing.expectEqual(@as(usize, 2), check.calls);
         if (pass == 2) {
             try std.testing.expectEqual(status, record.status);
+            {
+                var read = try store.beginReadTxn();
+                defer read.abort();
+                if (status == .committed) {
+                    try std.testing.expect(try TxnManager.isResolvedDagSource(&read, id, owner, 50));
+                    try std.testing.expectError(TxnError.DecisionConflict, TxnManager.isResolvedDagSource(&read, id, owner, 51));
+                    var stale_owner = owner;
+                    stale_owner.operation_id[0] ^= 1;
+                    try std.testing.expectError(error.ExternalTransactionDecisionChanged, TxnManager.isResolvedDagSource(&read, id, stale_owner, 50));
+                } else {
+                    try std.testing.expectError(TxnError.DecisionConflict, TxnManager.isResolvedDagSource(&read, id, owner, 50));
+                }
+            }
             try std.testing.expect(!(try manager.hasIntents(id)));
             const terminal_frame = try manager.getAlloc(a, Check.terminal_key);
             defer a.free(terminal_frame);
