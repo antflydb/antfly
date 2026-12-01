@@ -20,7 +20,7 @@ const model_manager_mod = @import("model_manager.zig");
 const gpt_model_mod = @import("../models/gpt.zig");
 const runtime = @import("../runtime/root.zig");
 const ops = @import("../ops/ops.zig");
-const reader_execution_pool = @import("reader_execution_pool.zig");
+const reader_execution_pool = @import("../execution/reader_pool.zig");
 const execution_control_mod = @import("../execution_control.zig");
 const executor_microbatch = @import("executor_microbatch.zig");
 const generation = @import("../pipelines/generation.zig");
@@ -484,7 +484,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             if (factory.creator_page) |page| {
                 try factory.control.check();
                 const actual = ctx.pageAmounts(factory, page.amounts);
-                var admission_wait = @import("../execution/reader_pool.zig").AdmissionWait{ .last_progress_ns = platform.time.monotonicNs() };
+                var admission_wait = reader_execution_pool.AdmissionWait{ .last_progress_ns = platform.time.monotonicNs() };
                 const admission_controller = if (factory.model.session.run_admission) |admission| admission.controller else null;
                 ctx.creator_admission = while (true) {
                     try factory.control.check();

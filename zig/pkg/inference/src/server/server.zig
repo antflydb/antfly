@@ -49,7 +49,7 @@ const ResolvedModel = selection_mod.ResolvedModel;
 const extractors_mod = @import("../extractors/extractor.zig");
 const cache_mod = @import("../cache/cache.zig");
 pub const model_manager = @import("model_manager.zig");
-const reader_execution_pool = @import("reader_execution_pool.zig");
+const reader_execution_pool = @import("../execution/reader_pool.zig");
 const model_manager_mod = model_manager;
 const embedding_trace = @import("../embedding_trace.zig");
 const model_caps = @import("../models/capabilities.zig");
@@ -33822,7 +33822,7 @@ test "reader cache dtype is validated on HTTP ingress with a request id" {
 }
 
 /// Only observed cohort work restarts admission grace.
-const LightOnAdmissionWait = @import("../execution/reader_pool.zig").AdmissionWait;
+const LightOnAdmissionWait = reader_execution_pool.AdmissionWait;
 
 fn lightOnSoloBudgetDenialMessage(buf: []u8, denial: runtime.tier.memory.AdmissionAmounts.LimitExceeded) ![]const u8 {
     const limit = @tagName(denial.limit);
