@@ -708,7 +708,8 @@ const NativeAtomicWriteSink = struct {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
         self.write_options.payload_cache = switch (intent) {
             .normal => .normal,
-            .cold_sequential => .cold_sequential,
+            // Lite serves from a shared page cache and admits payload pages on read.
+            .cold_sequential, .cached_sequential => .cold_sequential,
         };
     }
 
@@ -1497,6 +1498,12 @@ test "lite native atomic writes spill with long database basenames" {
 }
 
 test "lite native cold atomic writes preserve hot pages with bounded cache admission" {
+    for ([_]storage_io.AtomicWriteCacheIntent{ .cold_sequential, .cached_sequential }) |intent| {
+        try checkAtomicWriteCacheAdmission(intent);
+    }
+}
+
+fn checkAtomicWriteCacheAdmission(intent: storage_io.AtomicWriteCacheIntent) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1534,7 +1541,7 @@ test "lite native cold atomic writes preserve hot pages with bounded cache admis
             var writer = try storage.beginAtomicWrite(alloc, case[0]);
             var active = true;
             defer if (active) writer.abort();
-            writer.setCacheIntent(.cold_sequential);
+            writer.setCacheIntent(intent);
             try writer.appendSlice(bytes[0..case[1]]);
             active = false;
             try writer.finish();
