@@ -14359,7 +14359,9 @@ fn tryExecuteMetalCommand(
             const gamma = valueFor(values, inputs[1]) orelse break :blk null;
             const beta = valueFor(values, inputs[2]) orelse break :blk null;
             const dy = valueFor(values, inputs[3]) orelse break :blk null;
-            if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.layerNormBackwardInto(cb, input, gamma, dy, hint, attrs.dim, attrs.eps)) |out| break :blk out;
+            if (comptime build_options.enable_metal) {
+                if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.layerNormBackwardInto(cb, input, gamma, dy, hint, attrs.dim, attrs.eps)) |out| break :blk out;
+            }
             break :blk cb.layerNormBackward(input, gamma, beta, dy, attrs.dim, attrs.eps) catch |err| switch (err) {
                 error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
                 else => return err,

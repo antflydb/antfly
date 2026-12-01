@@ -12196,7 +12196,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn attestsFramePair(backend: ops.ComputeBackend, graph: *const ml.graph.Graph, owned: *const @import("../execution/region_route.zig").Owned, pair: @import("../execution/region_schedule.zig").DispatchRequirement.Pair, immutable: *const @import("../execution/prepared_routes.zig").ImmutableBindings) bool {
-        if (owned.implementation.context != backend.ptr or owned.implementation.table != backend.vtable or !acceptsPhysicalImplementation(backend.vtable) or
+        if (!owned.implementation.matchesProvider(backend.ptr, backend.vtable) or !acceptsPhysicalImplementation(backend.vtable) or
             owned.vtable != &DenseProjectionRegion.table or !std.mem.eql(ml.graph.NodeId, owned.covered_nodes, &pair.outputs)) return false;
         const self: *const DenseProjectionRegion = @ptrCast(@alignCast(owned.context));
         if (self.count != 2 or self.frame_program != graph or self.input_count != 3 or self.inputs[0] != pair.input) return false;
@@ -13335,7 +13335,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         pub const overlap = projectionRangesOverlap;
     });
     pub fn attestsQuantizedPle(backend: ops.ComputeBackend, owner: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.Ple) bool {
-        return owner.implementation.table == backend.vtable and owner.implementation.context == backend.ptr and QuantizedPleRegion.attests(backend.ptr, owner, spec);
+        return owner.implementation.matchesProvider(backend.ptr, backend.vtable) and QuantizedPleRegion.attests(backend.ptr, owner, spec);
     }
 
     const AdapterBackend = struct {
@@ -13350,19 +13350,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     const AdapterRegion = @import("metal_adapter_region.zig").Owner(AdapterBackend);
     const RmsResidualRegion = @import("metal_rms_residual_region.zig").Owner(AdapterBackend);
     pub fn attestsFrameRmsResidual(target: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.RmsResidual) bool {
-        if (owned.implementation.context != target.ptr or owned.implementation.table != target.vtable or !RmsResidualRegion.attests(target.ptr, owned)) return false;
+        if (!owned.implementation.matchesProvider(target.ptr, target.vtable) or !RmsResidualRegion.attests(target.ptr, owned)) return false;
         const selected: *const RmsResidualRegion = @ptrCast(@alignCast(owned.context));
         return std.meta.eql(selected.spec, spec);
     }
     const AdapterNormRegion = @import("metal_adapter_region.zig").ResidualNormOwner(AdapterBackend);
 
     pub fn attestsFrameAdapterNorm(target: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.ResidualNorm) bool {
-        return owned.implementation.context == target.ptr and owned.implementation.table == target.vtable and AdapterNormRegion.attests(target.ptr, owned) and
+        return owned.implementation.matchesProvider(target.ptr, target.vtable) and AdapterNormRegion.attests(target.ptr, owned) and
             std.meta.eql(AdapterNormRegion.fromOwner(owned).spec, spec);
     }
 
     pub fn attestsFrameAdapter(target: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.Adapter) bool {
-        return owned.implementation.context == target.ptr and owned.implementation.table == target.vtable and AdapterRegion.attests(target.ptr, owned) and
+        return owned.implementation.matchesProvider(target.ptr, target.vtable) and AdapterRegion.attests(target.ptr, owned) and
             std.meta.eql(AdapterRegion.fromOwner(owned).spec, spec);
     }
 
@@ -58797,7 +58797,7 @@ const PreparedDenseRegionFixture = struct {
         try std.testing.expectEqual(references, physical.device.?.ref.ref_count.load(.acquire));
         try std.testing.expectEqualDeep(identity, MetalCompute.parameterIdentity(MetalCompute.toBuf(source)));
     }
-    fn runInstalled(cb: ops.ComputeBackend, graph: *const ml.graph.Graph, nodes: []const ml.graph.NodeId, values: []const CT, expected: []const []f32, expect_region: bool, mixed_fusion: bool) !void {
+    fn runInstalled(cb: ops.ComputeBackend, graph: *const ml.graph.Graph, nodes: []const ml.graph.NodeId, values: []const CT, expected: []const []const f32, expect_region: bool, mixed_fusion: bool) !void {
         const a = std.testing.allocator;
         const interpreter = @import("../graph/interpreter.zig");
         const route = @import("../execution/kernel_route.zig");
