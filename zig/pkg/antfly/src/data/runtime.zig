@@ -16395,6 +16395,7 @@ pub const DataServer = struct {
     ) ![]const @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare {
         const Owner = @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare;
         if (source_groups.len == 0) return &.{};
+        try cancellation.check();
         const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
         var groups: std.AutoHashMapUnmanaged(u64, usize) = .empty;
         for (snapshot.routes, 0..) |route, index| {
@@ -52747,6 +52748,27 @@ fn consumerTests() type {
                 invalid.writes = &.{.{ .key = "ordinary", .value = "{}" }};
                 try std.testing.expectError(error.InvalidBatchRequest, antfly.db.types.validateGraphEndpointCleanupCommand(invalid));
             }
+        }
+
+        test "DAG write owner discovery skips read-only cohorts and respects cancellation" {
+            var server: DataServer = undefined;
+            const Cancelled = struct {
+                fn check(_: *const anyopaque) bool {
+                    return true;
+                }
+            };
+            const context: u8 = 0;
+            const cancellation: antfly.db.types.CancellationToken = .{ .ptr = &context, .is_cancelled_fn = Cancelled.check };
+            const owners = try server.discoverDagOwnersForWrite(std.testing.allocator, "docs", undefined, &.{}, @splat(1), cancellation);
+            try std.testing.expectEqual(@as(usize, 0), owners.len);
+            try std.testing.expectError(error.Cancelled, server.discoverDagOwnersForWrite(
+                std.testing.allocator,
+                "docs",
+                undefined,
+                &.{3},
+                @splat(1),
+                cancellation,
+            ));
         }
 
         test "hosted DAG activation rejects a route for a different authority root" {
