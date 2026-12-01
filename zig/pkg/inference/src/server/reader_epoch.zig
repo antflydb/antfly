@@ -162,6 +162,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         vision_host_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{},
         decoder_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{},
         decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
+        metal_vision_peak: @import("reader_workspace.zig").MetalVisionPeak = .{},
         vision_per_item_peak: usize = 0,
         vision_host_per_item_peak: usize = 0,
         worker: ?std.Thread = null,
@@ -188,6 +189,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             decoder_peak: usize = 0,
             decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
             dynamic_vision_batch_items: usize = 0,
+            metal_vision_bank_bytes: ?usize = null,
             vision_publication_bytes: usize = 0,
             features: ExecutionFeatures = .{},
             control: InferenceExecutionControl,
@@ -1187,7 +1189,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             // Resource-bearing choices are immutable for a shared backend.
             if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
             const needs_auxiliary = !ctx.auxiliary_ready.load(.acquire);
-            const needs_peak = if (peak) |bytes| ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
+            const needs_peak = if (peak) |bytes| factory.metal_vision_bank_bytes != null or ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
             const needs_host_peak = host_peak > 0 and (ctx.phase_wait_ns == 0 or host_peak > ctx.published_vision_host_peak.load(.acquire));
             const needs_decoder_peak = factory.decoder_workspace != null or (factory.decoder_peak != 0 and (ctx.phase_wait_ns == 0 or factory.decoder_peak > ctx.published_decoder_peak.load(.acquire)));
             const lease = if (needs_auxiliary or needs_peak or needs_host_peak or needs_decoder_peak or factory.dynamic_vision_batch_items != 0) admitted: {
@@ -1196,6 +1198,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const decoder_mark = if (factory.decoder_peak != 0 or factory.decoder_workspace != null) ctx.decoder_peak.mark() else null;
                 const old_workspace = ctx.decoder_workspace;
                 const old_vision = ctx.vision_per_item_peak;
+                const old_metal_vision = ctx.metal_vision_peak;
                 const old_host = ctx.vision_host_per_item_peak;
                 var new_auxiliary: ?model_manager_mod.GenerationAdmissionLease = null;
                 var committed = false;
@@ -1209,6 +1212,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (decoder_mark) |before| ctx.decoder_peak.rollback(before);
                     ctx.decoder_workspace = old_workspace;
                     ctx.vision_per_item_peak = old_vision;
+                    ctx.metal_vision_peak = old_metal_vision;
                     ctx.vision_host_per_item_peak = old_host;
                     if (vision_mark != null) ctx.published_vision_peak.store(ctx.vision_peak.bytes, .release);
                     if (host_mark != null) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
@@ -1234,7 +1238,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const active_pages = active.pages;
                 if (peak) |per_item| {
                     ctx.vision_per_item_peak = active.vision;
-                    const bytes = if (factory.dynamic_vision_batch_items != 0)
+                    const bytes = if (factory.metal_vision_bank_bytes) |banks_bytes| blk: {
+                        ctx.metal_vision_peak = try ctx.metal_vision_peak.including(per_item, banks_bytes);
+                        break :blk try ctx.metal_vision_peak.bytes();
+                    } else if (factory.dynamic_vision_batch_items != 0)
                         try @import("reader_workspace.zig").batchPeak(ctx.vision_per_item_peak, active_pages, factory.dynamic_vision_batch_items)
                     else
                         per_item;

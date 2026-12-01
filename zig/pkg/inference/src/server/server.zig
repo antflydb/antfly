@@ -9963,13 +9963,10 @@ pub const Node = struct {
             return request.encodeResident(&cb, allocator, images, limits);
         }
 
-        fn encodeCpuPrepared(raw: *anyopaque, allocator: std.mem.Allocator, images: []const []const u8, original_limits: qwen3vl_projector.Limits) !qwen3vl_projector.ProjectedImages {
+        fn encodeCpuPrepared(raw: *anyopaque, allocator: std.mem.Allocator, images: []const []const u8, limits: qwen3vl_projector.Limits) !qwen3vl_projector.ProjectedImages {
             const request: *@This() = @ptrCast(@alignCast(raw));
             try request.control.check();
             const ctx = request.ctx;
-            var limits = original_limits;
-            limits.metal_frame_blocks = ctx.features.vision_frame_blocks;
-            limits.metal_frame_pipeline = ctx.features.pipeline_vision;
             if (images.len != 1) {
                 try ctx.lockVisionStep(request.control, try request.encodedUploadBytes(images, limits));
                 defer ctx.unlockStep();
@@ -10218,6 +10215,16 @@ pub const Node = struct {
         return largest;
     }
 
+    fn visionGroupLimits(comptime Payload: type, items: []const executor_microbatch.ExecuteItem) qwen3vl_projector.Limits {
+        var limits = items[0].payloadAs(Payload).limits;
+        for (items[1..]) |item| {
+            const member = item.payloadAs(Payload).limits;
+            limits.metal_frame_blocks = @min(limits.metal_frame_blocks, member.metal_frame_blocks);
+            limits.metal_frame_pipeline = limits.metal_frame_pipeline and member.metal_frame_pipeline;
+        }
+        return limits;
+    }
+
     fn executeLightOnPreparedVisionBatch(raw: *anyopaque, items: []const executor_microbatch.ExecuteItem) void {
         const ctx: *LightOnStreamContext = @ptrCast(@alignCast(raw));
         if (items.len == 0 or items.len > qwen3vl_projector.maxResidentVisionBatchItems(ctx.cb.?.kind())) {
@@ -10239,7 +10246,7 @@ pub const Node = struct {
             ctx.cpu_preprocess_ns +|= payload.cpu_ns;
         }
         const a = std.heap.smp_allocator;
-        var group_limits = items[0].payloadAs(LightOnPreparedVisionPayload).limits;
+        var group_limits = visionGroupLimits(LightOnPreparedVisionPayload, items);
         if (ctx.cb.?.kind() == .cuda and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES")) group_limits.max_images = @max(group_limits.max_images, items.len);
         var cb = ctx.cb.?;
         cb.execution_control = control;
@@ -10275,7 +10282,7 @@ pub const Node = struct {
         var images: [qwen3vl_projector.resident_vision_batch_capacity][]const u8 = undefined;
         for (items, 0..) |item, index| images[index] = item.payloadAs(LightOnVisionPayload).image;
         const a = std.heap.smp_allocator;
-        var group_limits = items[0].payloadAs(LightOnVisionPayload).limits;
+        var group_limits = visionGroupLimits(LightOnVisionPayload, items);
         if (ctx.cb.?.kind() == .cuda and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES")) group_limits.max_images = @max(group_limits.max_images, items.len);
         var cb = ctx.cb.?;
         cb.execution_control = control;
@@ -10361,23 +10368,50 @@ pub const Node = struct {
         // additive. Shared execution storage optionally has its own epoch lease.
         var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
         const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission);
-        // The prompt already owns its full singleton CPU preparation. Apply
-        // the projector's own frame layout to the additional retained blocks.
-        try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, estimate.media_admission.frame_workspace, features.visionRetainedBlocks());
+        const frame = estimate.media_admission.frame_workspace;
+        try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, frame, 1);
         const vision_batch_enabled = features.vision_batch_items > 1;
         // Exactly one GPU gate owner can encode vision, with at most four
         // images in that batch. Keep host/history/output reservations additive;
         // the epoch owns the bounded transient GPU workspace for that batch.
         const share_vision_peak = !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_DISABLE_SHARED_VISION_PEAK");
+        const contract = try resolvedInferenceExecutorContract(self, "read", &model.manifest);
+        const physical_rows = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities);
+        var vision_limits = estimate.media_admission.imageLimits() orelse return error.InvalidVisionLimits;
+        vision_limits.metal_frame_blocks = features.vision_frame_blocks;
+        vision_limits.metal_frame_pipeline = features.pipeline_vision;
+        if (backend == .metal and features.cpu_preprocess and features.resident_vision_budget and share_vision_peak and
+            !features.pipeline_vision and features.vision_frame_blocks > 1)
+        {
+            if (model.session.run_admission) |policy| {
+                // Resident weights may belong to other loaded models. Ignore
+                // transient peer leases here: their pages and shared peaks are
+                // explicitly included in the projected cohort below.
+                var resident = try policy.requiredResidency().total();
+                const admitted = policy.controller.snapshot();
+                resident.host_weight_bytes = @max(resident.host_weight_bytes, admitted.host_weight_bytes);
+                resident.backend_weight_bytes = @max(resident.backend_weight_bytes, admitted.backend_weight_bytes);
+                const fixed = try features.soloPagePlan(resident, memory.decoder_backend_peak, 0);
+                const shared = policy.controller.sharedLimitsSnapshot();
+                const planning_limits = runtime.tier.memory.intersectAdmissionLimits(runtime.tier.memory.intersectAdmissionLimits(limits, policy.limits), .{
+                    .host_limit_bytes = shared.host_limit_bytes,
+                    .combined_limit_bytes = shared.unified_limit_bytes,
+                    .kv_limit_bytes = shared.kv_limit_bytes,
+                    .scratch_limit_bytes = shared.scratch_limit_bytes,
+                });
+                vision_limits.metal_frame_blocks = try memory.metalFrameBlocks(frame, features.vision_frame_blocks, features.vision_batch_items, @min(physical_rows, self.lightOnReaderWindow()), fixed, planning_limits);
+            }
+        }
+        const retained_blocks = vision_limits.retainedFrameBlocks();
+        memory.vision_backend_peak = try frame.backendPeak(memory.vision_backend_peak, retained_blocks);
         const shared_vision_bytes = try memory.visionBatchPeak(if (backend == .cuda) 1 else features.vision_batch_items);
-        const shared_vision_host_bytes = try memory.visionFrameHostPeak(features.visionRetainedBlocks(), if (backend == .cuda) 1 else features.vision_batch_items);
+        const shared_vision_host_bytes = try memory.visionFrameHostPeak(retained_blocks, if (backend == .cuda) 1 else features.vision_batch_items);
         const amounts = if (share_vision_peak) memory.amounts else try memory.amounts.merge(.{
             .backend_scratch_bytes = memory.vision_backend_peak,
-            .host_scratch_bytes = try memory.visionFrameHostPeak(features.visionRetainedBlocks(), 1),
+            .host_scratch_bytes = try memory.visionFrameHostPeak(retained_blocks, 1),
         });
         const decoder_workspace: ?@import("reader_workspace.zig").Decoder = if (backend == .cuda and features.shared_decoder_scratch) memory.decoder_workspace else null;
         const solo_decoder_peak = if (decoder_workspace) |plan| try plan.peak(1) else memory.decoder_backend_peak;
-        const contract = try resolvedInferenceExecutorContract(self, "read", &model.manifest);
         if (image.len > @min(readInlineSourceByteCap(self), contract.batch.max_encoded_media_bytes) or
             (try measureExecutorDecodedImages(&model.manifest, &.{image})) > (contract.batch.max_decoded_pixels orelse std.math.maxInt(u64)))
             return error.MicrobatchResourceLimitExceeded;
@@ -10399,11 +10433,11 @@ pub const Node = struct {
         // Refill completed slots in the same resident epoch. The simultaneous
         // window and every GPU forward retain their existing independent caps.
         const epoch_page_limit: usize = if (extended_epoch) 256 else 64;
-        var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities), .epoch_page_limit = epoch_page_limit, .cuda_batch_enabled = self.lightOnCudaBatchEnabled(), .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .dynamic_vision_batch_items = if (backend == .cuda) features.vision_batch_items else 0, .features = features, .control = control };
+        var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = physical_rows, .epoch_page_limit = epoch_page_limit, .cuda_batch_enabled = self.lightOnCudaBatchEnabled(), .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .dynamic_vision_batch_items = if (backend == .cuda) features.vision_batch_items else 0, .metal_vision_bank_bytes = if (backend == .metal and share_vision_peak) try std.math.mul(usize, frame.packed_qkv_bytes, features.vision_batch_items) else null, .features = features, .control = control };
         if (backend == .cuda or backend == .metal)
             factory.vision_publication_bytes = (estimate.media_admission.residentImageWorkspace(cfg, @intCast(@max(max_tokens, 1)), true, null) catch qwen3vl_projector.ImageWorkspace{}).publication_bytes;
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 reader_route=continuous backend={s} vision_publication_request_bytes={d} cpu_preprocess={}\n", .{ @tagName(backend), factory.vision_publication_bytes, features.cpu_preprocess });
+            std.debug.print("LIGHTONOCR3 reader_route=continuous backend={s} vision_publication_request_bytes={d} cpu_preprocess={} vision_frame_blocks={d}\n", .{ @tagName(backend), factory.vision_publication_bytes, features.cpu_preprocess, vision_limits.metal_frame_blocks });
         factory.kv_dtype = kv_dtype;
         factory.creator_page = .{ .amounts = amounts, .peak = if (share_vision_peak) shared_vision_bytes else null, .host_peak = if (share_vision_peak) shared_vision_host_bytes else 0 };
         try factory.describeKv(estimate.token_count, @intCast(max_tokens), self.lightOnReaderWindow(), kv_dtype);
@@ -10562,7 +10596,7 @@ pub const Node = struct {
             .session = model.session,
             .preformatted_prompt = estimate.prompt,
             .pre_encoded_prompt = estimate.encoding(),
-            .prompt_image_limits = estimate.media_admission.imageLimits(),
+            .prompt_image_limits = vision_limits,
             .memory_trace_plan = if (trace_memory) page_amounts else null,
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
             .gpt_config = cfg,
@@ -52329,8 +52363,13 @@ test "LightOnOCR3 vision groups request one eligible pinned upload independently
     }
     try std.testing.expectEqual(320, Node.visionBatchUploadBytes(Node.LightOnVisionPayload, &items, capacity));
     try std.testing.expectEqual(0, Node.visionBatchUploadBytes(Node.LightOnVisionPayload, items[2..3], capacity));
+    for (&payloads) |*payload| payload.limits.metal_frame_blocks = 3;
+    payloads[2].limits.metal_frame_blocks = 1;
+    try std.testing.expectEqual(@as(u8, 1), Node.visionGroupLimits(Node.LightOnVisionPayload, &items).metal_frame_blocks);
+    try std.testing.expectEqual(@as(u8, 3), Node.visionGroupLimits(Node.LightOnVisionPayload, items[0..2]).metal_frame_blocks);
     std.mem.reverse(executor_microbatch.ExecuteItem, &items);
     try std.testing.expectEqual(320, Node.visionBatchUploadBytes(Node.LightOnVisionPayload, &items, capacity));
+    try std.testing.expectEqual(@as(u8, 1), Node.visionGroupLimits(Node.LightOnVisionPayload, &items).metal_frame_blocks);
 }
 
 test "LightOnOCR3 microbatch GPU gate parks and preserves group cancellation" {

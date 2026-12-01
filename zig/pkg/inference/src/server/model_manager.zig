@@ -2512,7 +2512,7 @@ pub const ModelManager = struct {
     /// request after SDK retirement; never convert cache bytes to PAGE credit.
     pub fn acquireReaderResources(self: *ModelManager, model: *LoadedModel, resources: runtime.tier.memory.AdmissionRequest, control: InferenceExecutionControl) !GenerationAdmissionLease {
         if (comptime !build_options.enable_cuda) return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = resources }});
-        if (model.session.backend() != .cuda or resources.amounts.backend_scratch_bytes == 0)
+        if (model.session.run_admission == null or resources.amounts.backend_scratch_bytes == 0 or model.session.backend() != .cuda)
             return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = resources }});
         var capture = runtime.tier.memory.AdmissionFailure.Capture.init(resources.failure);
         return self.acquireReaderResourcesWithCapture(model, resources, control, &capture) catch |err| {

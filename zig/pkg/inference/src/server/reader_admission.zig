@@ -170,6 +170,30 @@ pub fn CohortMemory(comptime Hooks: type) type {
             });
             self.amounts = try self.amounts.merge(persistent);
         }
+        /// Select the widest command buffer that admits the most decoder
+        /// pages up to the real row/window bound. This is a scheduling choice;
+        /// each PAGE and the epoch still acquire the complete selected plan.
+        pub fn metalFrameBlocks(self: @This(), frame: qwen3vl_projector.FrameWorkspace, preferred: u8, vision_items: usize, lanes: usize, fixed: runtime.tier.memory.AdmissionAmounts, limits: runtime.tier.memory.Limits) !u8 {
+            if (preferred == 0 or preferred > 4 or lanes == 0 or vision_items == 0) return error.ResourceLimitExceeded;
+            var selected: u8 = 1;
+            var best: usize = 0;
+            var blocks = preferred;
+            while (blocks > 0) : (blocks -= 1) {
+                const backend = try std.math.mul(usize, try frame.backendPeak(self.vision_backend_peak, blocks), vision_items);
+                var total = try fixed.merge(.{ .backend_scratch_bytes = backend, .host_scratch_bytes = try self.visionFrameHostPeak(blocks, vision_items) });
+                var count: usize = 0;
+                while (count < lanes) : (count += 1) {
+                    total = total.merge(self.amounts) catch break;
+                    if (!(total.fitsLimits(limits) catch false)) break;
+                }
+                if (count == lanes) return blocks;
+                if (count > best) {
+                    selected = blocks;
+                    best = count;
+                }
+            }
+            return selected;
+        }
         pub fn visionBatchPeak(self: @This(), max_items: usize) !usize {
             if (max_items == 0 or max_items > qwen3vl_projector.maxResidentVisionBatchItems(if (self.backend == .cuda) .cuda else .metal)) return error.ResourceLimitExceeded;
             return std.math.mul(usize, self.vision_backend_peak, max_items) catch error.ResourceLimitExceeded;
@@ -186,4 +210,27 @@ pub fn CohortMemory(comptime Hooks: type) type {
             return self.amounts.merge(.{ .backend_scratch_bytes = peaks });
         }
     };
+}
+
+test "LightOnOCR3 Metal dense frames preserve eight decoder pages and small pages retain their preferred group" {
+    if (comptime @bitSizeOf(usize) < 64) return error.SkipZigTest;
+    const Amounts = runtime.tier.memory.AdmissionAmounts;
+    // M4 Max 36 GiB, 4B 1800x2400 dense page, 16,060 patches,
+    // 4,029 prompt tokens and a 3,072-token completion allowance.
+    const limits = runtime.tier.memory.Limits{ .combined_limit_bytes = 28_991_029_248, .kv_limit_bytes = 3 * 1024 * 1024 * 1024 };
+    const memory = CohortMemory(struct {}){ .backend = .metal, .amounts = .{ .host_scratch_bytes = 265_901_452, .backend_scratch_bytes = 102_438_912, .backend_kv_bytes = 349_175_808 }, .vision_backend_peak = 2_212_747_264, .vision_host_peak = 148_008_960 };
+    const frame = qwen3vl_projector.FrameWorkspace{ .packed_qkv_bytes = 198_180_864 };
+    // Subtract the one PAGE and the historical 3-block host/device vision
+    // charges from the recorded occupancy to isolate the other live owners.
+    const fixed = Amounts{ .host_weight_bytes = 10_138_226_426 - 265_901_452 - 527_923_200, .backend_weight_bytes = 18_413_707_640 - 451_614_720 - 6_638_241_792 };
+    try std.testing.expectEqual(@as(u8, 1), try memory.metalFrameBlocks(frame, 3, 1, 8, fixed, limits));
+    try std.testing.expectEqual(@as(u8, 3), try memory.metalFrameBlocks(frame, 3, 1, 2, fixed, limits));
+    const eight_page_peak = fixed.hostTotalBytes() + fixed.backendTotalBytes() + 8 * (memory.amounts.hostTotalBytes() + memory.amounts.backendTotalBytes()) + memory.vision_backend_peak;
+    try std.testing.expect(eight_page_peak <= limits.combined_limit_bytes);
+    try std.testing.expect(eight_page_peak + memory.vision_backend_peak - frame.packed_qkv_bytes + memory.vision_host_peak > limits.combined_limit_bytes);
+    // Equal achievable occupancy selects the longest configured group on
+    // both towers. The same cap also preserves that group for a singleton.
+    const small = CohortMemory(struct {}){ .amounts = .{ .host_scratch_bytes = 8 << 20, .backend_kv_bytes = 8 << 20 }, .vision_backend_peak = 48 << 20, .vision_host_peak = 8 << 20 };
+    for ([_]u8{ 3, 4 }) |preferred| try std.testing.expectEqual(preferred, try small.metalFrameBlocks(.{}, preferred, 1, 8, fixed, limits));
+    try std.testing.expectEqual(@as(u8, 3), try memory.metalFrameBlocks(frame, 3, 1, 1, fixed, limits));
 }

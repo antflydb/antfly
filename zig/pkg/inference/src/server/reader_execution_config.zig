@@ -244,9 +244,6 @@ pub fn Features(comptime Hooks: type) type {
                 features.prefill_stream_layers == 0 and features.stream_first_layers == 0 and
                 !features.prefill_activation_pool and !features.gpu_greedy_stream;
         }
-        pub fn visionRetainedBlocks(features: @This()) usize {
-            return @as(usize, features.vision_frame_blocks) * (if (features.pipeline_vision) @as(usize, 2) else 1);
-        }
         pub fn auxiliaryAmounts(features: @This()) runtime.tier.memory.AdmissionAmounts {
             var amounts = runtime.tier.memory.AdmissionAmounts{};
             // The same conservative envelopes as page admission. Only

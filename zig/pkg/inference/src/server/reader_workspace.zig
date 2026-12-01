@@ -92,6 +92,33 @@ pub const Decoder = struct {
     }
 };
 
+/// A wide page can leave its packed QKV banks alive while a narrower page
+/// uses more blocks in one frame. Both maxima coexist on one Metal runtime.
+pub const MetalVisionPeak = struct {
+    bank_bytes: usize = 0,
+    frame_bytes: usize = 0,
+
+    pub fn including(self: @This(), total_bytes: usize, bank_bytes: usize) !@This() {
+        const frame_bytes = std.math.sub(usize, total_bytes, bank_bytes) catch return error.InvalidVisionWorkspace;
+        return .{ .bank_bytes = @max(self.bank_bytes, bank_bytes), .frame_bytes = @max(self.frame_bytes, frame_bytes) };
+    }
+
+    pub fn bytes(self: @This()) !usize {
+        return std.math.add(usize, self.bank_bytes, self.frame_bytes);
+    }
+};
+
+test "Metal reader epoch retains wider packed banks across narrower grouped vision frames" {
+    var peak = MetalVisionPeak{};
+    peak = try peak.including(1050, 200); // full-width page with one block
+    try std.testing.expectEqual(@as(usize, 1050), try peak.bytes());
+    peak = try peak.including(1030, 100); // narrower page with three blocks
+    try std.testing.expectEqual(@as(usize, 1130), try peak.bytes());
+    const unchanged = try peak.including(100, 40);
+    try std.testing.expectEqualDeep(peak, unchanged);
+    try std.testing.expectError(error.InvalidVisionWorkspace, peak.including(10, 20));
+}
+
 pub fn batchPeak(per_item: usize, active_pages: usize, max_items: usize) !usize {
     if (active_pages == 0 or max_items == 0) return error.ResourceLimitExceeded;
     return std.math.mul(usize, per_item, @min(active_pages, max_items));
