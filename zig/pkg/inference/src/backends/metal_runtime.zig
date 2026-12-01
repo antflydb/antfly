@@ -2933,7 +2933,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
 
     var prepared = false;
     if (mmap_source_bytes) |mapped| {
-        if (mappedDenseRawSpan(bytes, mapped, expected_bytes, @alignOf(u16))) |span| {
+        if (mappedDenseRawSpan(bytes, mapped, expected_bytes, @alignOf(u16), .supplied_bytes)) |span| {
             // The shared prepared-table store is representation-agnostic: it
             // owns the raw 16-bit rows while the selected kernel performs the
             // BF16 or F16 conversion.
@@ -25663,7 +25663,10 @@ const MappedQuantWeightSpan = struct {
     weight_len: usize,
 };
 
-pub fn mappedDenseRawSpan(bytes: []const u8, mapped: []const u8, expected_bytes: usize, offset_alignment: usize) ?MappedQuantWeightSpan {
+/// Only a complete, live file mapping obtained from a canonical TensorStore
+/// extends to the OS page boundary after EOF. Always validate tensor bytes
+/// against the logical file length; only the Metal binding may include padding.
+pub fn mappedDenseRawSpan(bytes: []const u8, mapped: []const u8, expected_bytes: usize, offset_alignment: usize, extent: enum { supplied_bytes, canonical_file_mapping }) ?MappedQuantWeightSpan {
     if (expected_bytes == 0 or bytes.len < expected_bytes or mapped.len == 0) return null;
 
     const mapped_base = @intFromPtr(mapped.ptr);
@@ -25682,7 +25685,8 @@ pub fn mappedDenseRawSpan(bytes: []const u8, mapped: []const u8, expected_bytes:
     const end_padding = if (raw_end % page_size == 0) 0 else page_size - (raw_end % page_size);
     const aligned_end = std.math.add(usize, raw_end, end_padding) catch return null;
     const mapped_end = std.math.add(usize, mapped_base, mapped.len) catch return null;
-    if (aligned_end > mapped_end or aligned_end <= aligned_start) return null;
+    if (aligned_end <= aligned_start) return null;
+    if (aligned_end > mapped_end and (extent != .canonical_file_mapping or mapped_base % page_size != 0)) return null;
 
     return .{
         .base_ptr = @as([*]const u8, @ptrFromInt(aligned_start)),

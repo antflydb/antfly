@@ -16590,85 +16590,144 @@ test "actual Native source geometry preserves declared packed rows and refuses u
     try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, controller.snapshot());
 }
 
+/// Optional disjoint banks beside an admitted run or reader page. The cold
+/// model pin protects receiver identity until the caller unlocks. Published
+/// payloads and their retirement metadata retain only the admission domain.
+pub const VisionPublicationStorage = struct {
+    const Cold = @import("../backends/cold_compute_target.zig");
+    const Prepared = @import("prepared_storage_admission.zig").Prepared;
+    const Requirement = @import("prepared_storage_admission.zig").Requirement;
+    target: Cold.Retained,
+    banks: ?*Prepared,
+    /// A lexical policy copy only: actual caller limits may narrow, never
+    /// replace or enlarge the loaded Model's admission contract.
+    pub fn requestSession(session: Session, limits: runtime.tier.memory.Limits) Session {
+        var selected = session;
+        if (selected.run_admission) |*policy| policy.limits = runtime.tier.memory.intersectAdmissionLimits(policy.limits, limits);
+        return selected;
+    }
+
+    pub fn prepareVisionPublication(session: Session, primary: *runtime.tier.memory.AdmissionLease, bytes: usize, copies: usize, limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !?@This() {
+        if (bytes == 0 or copies == 0 or copies > 2) return null;
+        const selected = requestSession(session, limits);
+        var target = (try retainTarget(selected, control)) orelse return null;
+        defer target.deinit();
+        var requirements: [2]Requirement = undefined;
+        const requirement: Requirement = switch (target.target) {
+            .cuda => .{ .backend = .cuda, .class = .activation, .bytes = bytes },
+            .metal => |metal| physical: {
+                if (comptime !build_options.enable_metal) return null;
+                const bound = @import("../backends/metal_runtime.zig").antfly_metal_physical_allocation_bytes(@ptrCast(metal.runtime), bytes);
+                if (bound < bytes) return error.InvalidPhysicalStorageReservation;
+                break :physical .{ .backend = .metal, .class = .activation, .bytes = bound };
+            },
+        };
+        @memset(requirements[0..copies], requirement);
+        const per_copy: usize = switch (target.target) {
+            .cuda => if (comptime build_options.enable_cuda) @sizeOf(ops.physical_storage.Lease) + 2 * @sizeOf(cuda_compute_mod.CudaTensor) + 3 * @sizeOf(i64) else return null,
+            .metal => if (comptime build_options.enable_metal) metal_compute_mod.MetalCompute.publicationMetadataBytes() else return null,
+        };
+        return fund(selected, &target, primary, requirements[0..copies], .{ .consumer_metadata_bytes = try std.math.mul(usize, copies, per_copy) }, control);
+    }
+
+    /// Decoder workspaces supply their concrete requirements and metadata.
+    pub fn prepare(session: Session, primary: *runtime.tier.memory.AdmissionLease, requirements: []const Requirement, options: Prepared.AdditionalOptions, control: InferenceExecutionControl) !?@This() {
+        if (requirements.len == 0 or session.backend() != .cuda) return null;
+        var target = (try retainTarget(session, control)) orelse return null;
+        defer target.deinit();
+        return fund(session, &target, primary, requirements, options, control);
+    }
+
+    fn retainTarget(session: Session, control: InferenceExecutionControl) !?Cold.Retained {
+        const backend = session.backend();
+        if ((backend != .metal or !build_options.enable_metal) and (backend != .cuda or !build_options.enable_cuda)) return null;
+        try control.check();
+        var target = (Cold.Retained.acquire(session, control) catch |err| switch (err) {
+            error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return null,
+            error.QueueFull => if (backend == .metal) return null else return err,
+            else => return err,
+        }) orelse return null;
+        var transferred = false;
+        defer if (!transferred) target.deinit();
+        switch (target.target) {
+            .cuda => {
+                if (backend != .cuda) return error.ForeignComputeBackend;
+                if (comptime build_options.enable_cuda) {
+                    _ = (try cuda_compute_mod.CudaCompute.temporaryRecurrentTarget(target.target)) orelse return null;
+                } else return null;
+            },
+            .metal => if (backend != .metal) return error.ForeignComputeBackend,
+        }
+        transferred = true;
+        return target;
+    }
+
+    fn fund(session: Session, target: *Cold.Retained, primary: *runtime.tier.memory.AdmissionLease, requirements: []const Requirement, options: Prepared.AdditionalOptions, control: InferenceExecutionControl) !?@This() {
+        try control.check();
+        const banks = (Prepared.prepareAdditionalOutside(session, primary, requirements, options) catch |err| switch (err) {
+            error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return null,
+            else => return err,
+        }) orelse return null;
+        errdefer banks.abortBeforeExecution() catch platform.inference_process_supervisor.restartWorker();
+        try control.check();
+        const result = @This(){ .target = target.*, .banks = banks };
+        target.model = null;
+        return result;
+    }
+
+    pub fn validateTarget(cb: *const ops.ComputeBackend, target: Cold.Target) !void {
+        switch (target) {
+            .cuda => |selected| {
+                if (comptime !build_options.enable_cuda) return error.ForeignComputeBackend;
+                if (cb.ptr != selected.implementation_context) return error.ForeignComputeBackend;
+                const expected = (try cuda_compute_mod.CudaCompute.temporaryRecurrentTarget(target)) orelse return error.ForeignComputeBackend;
+                var actual = selected;
+                actual.implementation_context = cb.ptr;
+                actual.implementation_table = @ptrCast(cb.vtable);
+                const received = (try cuda_compute_mod.CudaCompute.temporaryRecurrentTarget(.{ .cuda = actual })) orelse return error.ForeignComputeBackend;
+                if (expected != received) return error.ForeignComputeBackend;
+            },
+            .metal => |selected| {
+                if (comptime !build_options.enable_metal) return error.ForeignComputeBackend;
+                if (!metal_compute_mod.MetalCompute.matchesColdRuntime(cb, selected)) return error.ForeignComputeBackend;
+            },
+        }
+    }
+
+    pub fn bind(self: *@This(), cb: *const ops.ComputeBackend, current: @import("cleanup_context.zig").Context) !@import("storage_admission.zig").Capability {
+        const banks = self.banks orelse return error.PreparedStorageAdmissionConsumed;
+        const epoch = current.boundary orelse return error.MissingCurrentCleanupEpoch;
+        try validateTarget(cb, self.target.target);
+        if (banks.construction_epoch) |held| {
+            if (held.record != epoch.record or held.nonce != epoch.nonce) return error.BackendOperationCleanupChanged;
+            if (try epoch.isSealed()) return error.RetirementEpochSealed;
+        } else try banks.bindConstructionEpoch(epoch);
+        return Prepared.forDispatch(banks, banks.identity);
+    }
+    pub fn finish(self: *@This(), current: @import("cleanup_context.zig").Context) void {
+        const banks = self.banks orelse return;
+        const epoch = current.boundary orelse platform.inference_process_supervisor.restartWorker();
+        // Even an unused optional plan must defer refunds under actual B;
+        // abortBeforeExecution is reserved for the post-unlock deinit path.
+        if (banks.construction_epoch == null) banks.bindConstructionEpoch(epoch) catch platform.inference_process_supervisor.restartWorker();
+        self.banks = null;
+        banks.finishInvocationWithBoundary(epoch);
+    }
+    /// Actual caller releases lanes first. Unentered sets own no SDK state.
+    pub fn deinit(self: *@This()) void {
+        if (self.banks) |banks| {
+            self.banks = null;
+            banks.abortBeforeExecution() catch platform.inference_process_supervisor.restartWorker();
+        }
+        self.target.deinit();
+    }
+};
+
 /// Cold optional OCR cache admission shared by reader and ordinary request owners.
 /// Caller owns actual run/page admission before prepare, actual execution lanes
 /// before bind, and ends those lanes before finishAfterUnlock.
 pub const PreparedComputeAdmission = if (build_options.enable_cuda) struct {
-    /// Private optional publication beside the actual original run/PAGE.
-    /// Its cold model pin ends only after unlock; moved banks own pure Domain.
-    pub const SupplementalStorage = struct {
-        target: @import("../backends/cold_compute_target.zig").Retained,
-        banks: ?*@import("prepared_storage_admission.zig").Prepared,
-        /// A lexical policy copy only: actual caller limits may narrow, never
-        /// replace or enlarge the loaded Model's admission contract.
-        pub fn requestSession(session: Session, limits: runtime.tier.memory.Limits) Session {
-            var selected = session;
-            if (selected.run_admission) |*policy| policy.limits = runtime.tier.memory.intersectAdmissionLimits(policy.limits, limits);
-            return selected;
-        }
-        pub fn prepareVisionPublication(session: Session, primary: *runtime.tier.memory.AdmissionLease, bytes: usize, copies: usize, limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !?@This() {
-            if (bytes == 0 or copies == 0 or copies > 2) return null;
-            var requirements: [2]@import("prepared_storage_admission.zig").Requirement = undefined;
-            for (requirements[0..copies]) |*entry| entry.* = .{ .backend = .cuda, .class = .activation, .bytes = bytes };
-            const metadata = try std.math.mul(usize, copies, @sizeOf(ops.physical_storage.Lease) + 2 * @sizeOf(cuda_compute_mod.CudaTensor) + 3 * @sizeOf(i64));
-            return @This().prepare(@This().requestSession(session, limits), primary, requirements[0..copies], .{ .consumer_metadata_bytes = metadata }, control);
-        }
-
-        pub fn prepare(session: Session, primary: *runtime.tier.memory.AdmissionLease, requirements: []const @import("prepared_storage_admission.zig").Requirement, options: @import("prepared_storage_admission.zig").Prepared.AdditionalOptions, control: InferenceExecutionControl) !?@This() {
-            if (requirements.len == 0 or session.backend() != .cuda) return null;
-            var target = (@import("../backends/cold_compute_target.zig").Retained.acquire(session, control) catch |err| switch (err) {
-                error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return null,
-                else => return err,
-            }) orelse return null;
-            var transferred = false;
-            defer if (!transferred) target.deinit();
-            _ = (try Cuda.temporaryRecurrentTarget(target.target)) orelse return null;
-            const banks = @import("prepared_storage_admission.zig").Prepared.prepareAdditionalOutside(session, primary, requirements, options) catch |err| switch (err) {
-                error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return null,
-                else => return err,
-            };
-            if (banks == null) return null;
-            transferred = true;
-            return .{ .target = target, .banks = banks };
-        }
-        pub fn bind(self: *@This(), cb: *const ops.ComputeBackend, current: @import("cleanup_context.zig").Context) !@import("storage_admission.zig").Capability {
-            const banks = self.banks orelse return error.PreparedStorageAdmissionConsumed;
-            const epoch = current.boundary orelse return error.MissingCurrentCleanupEpoch;
-            const selected = switch (self.target.target) {
-                .cuda => |value| value,
-                else => return error.ForeignComputeBackend,
-            };
-            if (cb.ptr != selected.implementation_context) return error.ForeignComputeBackend;
-            const expected = (try Cuda.temporaryRecurrentTarget(self.target.target)) orelse return error.ForeignComputeBackend;
-            var actual = selected;
-            actual.implementation_context = cb.ptr;
-            actual.implementation_table = @ptrCast(cb.vtable);
-            const received = (try Cuda.temporaryRecurrentTarget(.{ .cuda = actual })) orelse return error.ForeignComputeBackend;
-            if (expected != received) return error.ForeignComputeBackend;
-            if (banks.construction_epoch) |held| {
-                if (held.record != epoch.record or held.nonce != epoch.nonce) return error.BackendOperationCleanupChanged;
-                if (try epoch.isSealed()) return error.RetirementEpochSealed;
-            } else try banks.bindConstructionEpoch(epoch);
-            return @import("prepared_storage_admission.zig").Prepared.forDispatch(banks, banks.identity);
-        }
-        pub fn finish(self: *@This(), current: @import("cleanup_context.zig").Context) void {
-            const banks = self.banks orelse return;
-            const epoch = current.boundary orelse platform.inference_process_supervisor.restartWorker();
-            // Even an unused optional plan must defer refunds under actual B;
-            // abortBeforeExecution is reserved for the post-unlock deinit path.
-            if (banks.construction_epoch == null) banks.bindConstructionEpoch(epoch) catch platform.inference_process_supervisor.restartWorker();
-            self.banks = null;
-            banks.finishInvocationWithBoundary(epoch);
-        }
-        /// Actual caller releases lanes first. Unentered sets own no SDK state.
-        pub fn deinit(self: *@This()) void {
-            if (self.banks) |banks| {
-                self.banks = null;
-                banks.abortBeforeExecution() catch platform.inference_process_supervisor.restartWorker();
-            }
-            self.target.deinit();
-        }
-    };
+    pub const SupplementalStorage = VisionPublicationStorage;
 
     pub const pinned_upload_capacity = @import("../ops/cuda/pinned_input_arena.zig").capacity;
     const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
@@ -22848,9 +22907,9 @@ test "CUDA operation profile formatting retains all role counters without trunca
 }
 
 test "supplemental request policy preserves actual Model primary and zero-unset narrower denial" {
-    if (comptime !build_options.enable_cuda or !build_options.enable_native) return error.SkipZigTest;
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
     const Prepared = @import("prepared_storage_admission.zig").Prepared;
-    const Supplement = PreparedComputeAdmission.SupplementalStorage;
+    const Supplement = VisionPublicationStorage;
     const a = std.testing.allocator;
     var session = try ownedTextOutputFixtureSession(a);
     defer session.close();
@@ -23244,7 +23303,6 @@ test "host preparation rejects explicit PJRT when provider support is disabled" 
 }
 
 test "CUDA counter delta excludes earlier quantized operations and saturates resets" {
-    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const before: CudaRuntimeStats = .{ .kernel_launches = 30, .quant_ops = .{ .total = 10, .mul_mv = 7, .fallback = 3 } };
     const after: CudaRuntimeStats = .{ .kernel_launches = 35, .quant_ops = .{ .total = 12, .mul_mv = 9, .fallback = 1 } };
     const delta = cudaStatsDelta(after, before);

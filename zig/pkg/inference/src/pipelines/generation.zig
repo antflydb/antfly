@@ -203,7 +203,7 @@ pub const NativeGenerationMediaAdmission = struct {
         return if (self.prompt_images) |*images| images.limits else null;
     }
 
-    pub fn cudaImageWorkspace(self: *const NativeGenerationMediaAdmission, config: gpt_mod.Config, requested_output_tokens: usize, want_publication: bool, upload_limit: ?usize) !qwen3vl_projector.ImageWorkspace {
+    pub fn residentImageWorkspace(self: *const NativeGenerationMediaAdmission, config: gpt_mod.Config, requested_output_tokens: usize, want_publication: bool, upload_limit: ?usize) !qwen3vl_projector.ImageWorkspace {
         const images = if (self.prompt_images) |*prepared| prepared else return .{};
         if (!config.hasQwen35VisionArchitectureContract()) return .{};
         const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
@@ -2577,7 +2577,7 @@ pub const NativeGenerationPipeline = struct {
     execution_gate: ?*execution_control_mod.ExecutionLane = null,
     execution_pause: ?*const execution_control_mod.ExecutionPause = null,
     execution_cleanup_owner: ?*const @import("../execution/cleanup_owner.zig").Owner = null,
-    vision_publication: if (build_options.enable_cuda) ?*@import("../execution/architecture_session.zig").PreparedComputeAdmission.SupplementalStorage else ?*void = null,
+    vision_publication: ?*@import("../execution/architecture_session.zig").VisionPublicationStorage = null,
     /// Invocation-local receiver, never retained by a cached runtime or graph.
     request_finish: ?*graph_mod.model_runtime.RequestFinish = null,
     draft_execution_cleanup_owner: ?*const @import("../execution/cleanup_owner.zig").Owner = null,
@@ -7624,12 +7624,12 @@ pub const NativeGenerationPipeline = struct {
 
     fn encodeResidentProjected(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, images: []const []const u8, limits: qwen3vl_projector.Limits) !qwen3vl_projector.ProjectedImages {
         if (self.usesPjrtSession()) return @import("../execution/media_projection.zig").patchImages(self.session.?, allocator, self.gpt_config, images, limits, self.execution_control);
-        if (comptime build_options.enable_cuda) if (self.vision_publication) |publication| {
+        if (self.vision_publication) |publication| {
             const owner = self.execution_cleanup_owner orelse return error.MissingCurrentCleanupEpoch;
             const current = @import("../execution/cleanup_context.zig").Context{ .boundary = owner.epoch(), .operation = self.cb.operationToken() };
-            const admission = qwen3vl_projector.FeaturePublicationAdmission{ .capability = try publication.bind(&self.cb, current), .expected_target = publication.target.target.cuda, .cleanup = current };
+            const admission = qwen3vl_projector.FeaturePublicationAdmission{ .capability = try publication.bind(&self.cb, current), .expected_target = publication.target.target, .cleanup = current };
             return qwen3vl_projector.encodeProjectedImagesResidentWithPublication(&self.cb, allocator, self.gpt_config, images, limits, admission);
-        };
+        }
         return qwen3vl_projector.encodeProjectedImagesResident(&self.cb, allocator, self.gpt_config, images, limits);
     }
 
@@ -14966,7 +14966,7 @@ test "LightOn cold pinned patch hint reuses admitted image geometry and matches 
     cfg.max_position_embeddings = 1024;
     var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     const text = try nativeGenerationMediaAdmissionForBackend(fail.allocator(), "missing-must-not-be-read", &.{.{ .role = "user", .content = "text only" }}, cfg, .cuda, null);
-    try std.testing.expectEqual(@as(usize, 0), (try text.cudaImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes);
+    try std.testing.expectEqual(@as(usize, 0), (try text.residentImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes);
     try std.testing.expect(!fail.has_induced_failure);
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -14977,7 +14977,7 @@ test "LightOn cold pinned patch hint reuses admitted image geometry and matches 
     const messages = [_]Message{.{ .role = "user", .content = "read", .image_bytes = &.{ image, image }, .content_parts = &.{ .{ .image = 0 }, .{ .image = 1 }, .{ .text = "read" } } }};
     const media = try nativeGenerationMediaAdmissionForBackend(a, model_dir, &messages, cfg, .cuda, null);
     try dir.dir.deleteFile(std.testing.io, "preprocessor_config.json");
-    const bytes = (try media.cudaImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes;
+    const bytes = (try media.residentImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes;
     var limits = media.imageLimits().?;
     limits.max_merged_tokens = @min(limits.max_merged_tokens, (1024 - 128) / 2);
     var actual = try qwen3vl_projector.prepareProjectedImageResident(a, cfg, image, limits, .{});
@@ -14987,11 +14987,11 @@ test "LightOn cold pinned patch hint reuses admitted image geometry and matches 
     try std.testing.expectEqual(bytes, try actual.cudaPatchUploadBytes(cfg, limits));
     // Two real request policies can select different exact spans. A larger
     // ineligible upload must not hide a smaller eligible page in their cohort.
-    const small = (try media.cudaImageWorkspace(cfg, 600, false, std.math.maxInt(usize))).upload_bytes;
+    const small = (try media.residentImageWorkspace(cfg, 600, false, std.math.maxInt(usize))).upload_bytes;
     try std.testing.expect(small > 0 and small < bytes);
     const maximum = small + (bytes - small) / 2;
-    const large_bounded = (try media.cudaImageWorkspace(cfg, 128, false, maximum)).upload_bytes;
-    const small_bounded = (try media.cudaImageWorkspace(cfg, 600, false, maximum)).upload_bytes;
+    const large_bounded = (try media.residentImageWorkspace(cfg, 128, false, maximum)).upload_bytes;
+    const small_bounded = (try media.residentImageWorkspace(cfg, 600, false, maximum)).upload_bytes;
     try std.testing.expectEqual(@as(usize, 0), large_bounded);
     try std.testing.expectEqual(small, @max(large_bounded, small_bounded));
 }

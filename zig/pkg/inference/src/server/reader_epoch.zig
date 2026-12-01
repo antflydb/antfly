@@ -107,7 +107,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         pool: runtime.kv.block.KvPoolId = undefined,
         cb: ?ops.ComputeBackend = null,
         kv_bank: ?banks.Owned = null,
-        creator_admission: ?model_manager_mod.GenerationAdmissionLease = null,
+        creator_admission: ?PageFunding = null,
         norm_preparation: if (build_options.enable_cuda) ?*NormPreparation else void = if (build_options.enable_cuda) null else {},
         // Frozen outside Poolmutex, points into the actual bank retained here.
         bank_coverage: ?banks.Coverage = null,
@@ -127,7 +127,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         captured_roots: if (build_options.enable_cuda) ?@import("../ops/cuda/cuda_compute.zig").CudaCompute.CapturedCacheRoots else void = if (build_options.enable_cuda) null else {},
         cohort_waiter: @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter = .{},
         cohort_owned: bool = false,
-        final_page_admission: ?model_manager_mod.GenerationAdmissionLease = null,
+        final_page_admission: ?PageFunding = null,
         metal_park: if (build_options.enable_metal) ?@import("../ops/metal_compute.zig").MetalCompute.ReaderEpochPark else void = if (build_options.enable_metal) null else {},
         custody_metadata_lease: ?runtime.tier.memory.AdmissionLease = null,
         step_gate: execution_control_mod.ExecutionLane = .{},
@@ -188,6 +188,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             decoder_peak: usize = 0,
             decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
             dynamic_vision_batch_items: usize = 0,
+            vision_publication_bytes: usize = 0,
             features: ExecutionFeatures = .{},
             control: InferenceExecutionControl,
             kv_dtype: runtime.kv.pool.KvDType = .f16,
@@ -453,7 +454,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         /// The creating Factory is a synchronous borrower of this exact ctx.
         /// Ownership moves into its actual registered page before cancellation
         /// is observed; a different joining Factory cannot steal this lease.
-        pub fn takeCreatorAdmission(ctx: *LightOnStreamContext, factory: *Factory, index: usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts) !?model_manager_mod.GenerationAdmissionLease {
+        pub fn takeCreatorAdmission(ctx: *LightOnStreamContext, factory: *Factory, index: usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts) !?PageFunding {
             if (factory.created_context != ctx) return null;
             const page = factory.creator_page orelse return null;
             const lease = ctx.creator_admission orelse return error.CreatorAdmissionAlreadyConsumed;
@@ -788,7 +789,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.budget.host_scratch_bytes -= reserved.host_scratch_bytes;
             ctx.budget.backend_scratch_bytes -= reserved.backend_scratch_bytes;
         }
-        pub fn finishVisionPublication(ctx: *LightOnStreamContext, publication: *@import("../execution/architecture_session.zig").PreparedComputeAdmission.SupplementalStorage) void {
+        pub fn finishVisionPublication(ctx: *LightOnStreamContext, publication: *@import("../execution/architecture_session.zig").VisionPublicationStorage) void {
             ctx.pageAccess(.{}, true).acquireForCleanup();
             defer ctx.unlockStep();
             // The independently admitted image bank belongs to the
@@ -970,6 +971,19 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return parked;
         }
 
+        /// A page owns its run quota and optional image publication. Both
+        /// move through creator adoption and final retirement as one value.
+        pub const PageFunding = struct {
+            primary: model_manager_mod.GenerationAdmissionLease = .{},
+            publication: ?@import("../execution/architecture_session.zig").VisionPublicationStorage = null,
+
+            pub fn release(self: *@This()) void {
+                if (self.publication) |*owned| owned.deinit();
+                self.primary.release();
+                self.* = .{};
+            }
+        };
+
         /// The sole production owner is runLightOnContinuousPage, whose caller
         /// retains a LoadedModel handle and owns no foreign runtime/model stage.
         /// This value owns the raw PAGE quota. An origin witness is only a pure
@@ -979,36 +993,24 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx: ?*LightOnStreamContext,
             owner_id: usize,
             execution_id: u64,
-            quota: model_manager_mod.GenerationAdmissionLease,
+            funding: PageFunding,
             state: State = .empty,
             origin: ?@import("../execution/retirement_sink.zig").SealWitness = null,
             dense_ffn: if (build_options.enable_cuda) ?@import("../execution/architecture_session.zig").PreparedComputeAdmission.DenseFfnPreparation else ?void = null,
 
-            /// The callback performs only cold construction. Its typed owner
-            /// may escape; the actual outside window, primary borrow, narrowed
-            /// Session and synchronous control do not. Both vision publication
-            /// and private FFN setup use this same genuine PAGE transition.
-            pub fn withSupplementalOutside(self: *PageLease, actual_limits: runtime.tier.memory.Limits, control: InferenceExecutionControl, context: anytype, comptime cold_prepare: anytype) anyerror!@typeInfo(@typeInfo(@TypeOf(cold_prepare)).@"fn".return_type.?).error_union.payload {
-                const ctx = self.ctx orelse return error.PageLeaseConsumed;
-                if (self.state == .active) return error.InvalidPreparedComputePhase;
-                const primary = if (self.quota.resources) |*value| value else return error.MissingPrimaryAdmission;
-                var outside = try ctx.parkForAdmission(control);
-                defer outside.restore() catch platform.inference_process_supervisor.restartWorker();
-                const Prepared = @import("../execution/architecture_session.zig").PreparedComputeAdmission;
-                return cold_prepare(context, Prepared.SupplementalStorage.requestSession(ctx.model.session, actual_limits), primary, control);
-            }
             pub fn prepareDenseFfn(self: *PageLease, actual_limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !void {
                 if (comptime !build_options.enable_cuda) return;
                 const ctx = self.ctx orelse return error.PageLeaseConsumed;
-                if (self.dense_ffn != null) return error.InvalidPreparedComputePhase;
-                if (self.quota.resources == null) return;
+                if (self.dense_ffn != null or self.state == .active) return error.InvalidPreparedComputePhase;
+                const primary = if (self.funding.primary.resources) |*value| value else return;
                 const norms = ctx.norm_preparation orelse return;
-                const Prepare = struct {
-                    fn run(compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute, session: @import("../backends/session.zig").Session, primary: *runtime.tier.memory.AdmissionLease, current_control: InferenceExecutionControl) !?@import("../execution/architecture_session.zig").PreparedComputeAdmission.DenseFfnPreparation {
-                        return @import("../execution/architecture_session.zig").PreparedComputeAdmission.DenseFfnPreparation.prepare(session, primary, compute, current_control);
-                    }
+                var outside = ctx.parkForAdmission(control) catch |err| switch (err) {
+                    error.ResourceTemporarilyUnavailable => return,
+                    else => return err,
                 };
-                self.dense_ffn = self.withSupplementalOutside(actual_limits, control, norms.expectedCudaCompute(), Prepare.run) catch |err| switch (err) {
+                defer outside.restore() catch platform.inference_process_supervisor.restartWorker();
+                const selected = @import("../execution/architecture_session.zig").VisionPublicationStorage.requestSession(ctx.model.session, actual_limits);
+                self.dense_ffn = NormPreparation.DenseFfnPreparation.prepare(selected, primary, norms.expectedCudaCompute(), control) catch |err| switch (err) {
                     error.ResourceTemporarilyUnavailable => null,
                     else => return err,
                 };
@@ -1103,7 +1105,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 self.finishEmpty();
                 if (self.state != .retired or pool_lease.context != @as(*anyopaque, @ptrCast(ctx))) platform.inference_process_supervisor.restartWorker();
                 self.ctx = null; // consume before any reentrant quota callback
-                if (pool_lease.depart(&self.quota, adoptFinalPageAdmission)) |retirement| {
+                if (pool_lease.depart(&self.funding, adoptFinalPageAdmission)) |retirement| {
                     var owned = retirement;
                     while (true) {
                         // This PAGE's own real state retirement must precede
@@ -1111,8 +1113,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         if (self.originSealed(ctx) catch platform.inference_process_supervisor.restartWorker()) {
                             if (ctx.admission_window.borrowOutside() catch platform.inference_process_supervisor.restartWorker()) |borrow| {
                                 self.finishDenseFfnOutside();
-                                self.quota.release();
-                                self.quota = .{};
+                                self.funding.release();
                                 self.finishOrigin();
                                 borrow.finish();
                                 owned.finish(); // may destroy ctx
@@ -1126,8 +1127,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         };
                         if (!(self.originSealed(ctx) catch platform.inference_process_supervisor.restartWorker())) platform.inference_process_supervisor.restartWorker();
                         self.finishDenseFfnOutside();
-                        self.quota.release();
-                        self.quota = .{};
+                        self.funding.release();
                         self.finishOrigin();
                         parked.restore() catch platform.inference_process_supervisor.restartWorker();
                         owned.finish();
@@ -1135,31 +1135,40 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     }
                 } else {
                     // Context already died, or owns the moved final quota.
-                    // Only pure origin metadata may outlive that destruction.
+                    // A deferred final departure moved its funding into the context.
                     self.finishDenseFfnOutside();
-                    self.quota.release();
-                    self.quota = .{};
+                    self.funding.release();
                     self.finishOrigin();
                 }
             }
         };
-        pub fn bindPageLease(ctx: *LightOnStreamContext, quota: model_manager_mod.GenerationAdmissionLease) PageLease {
-            return .{ .ctx = ctx, .owner_id = @intFromPtr(ctx), .execution_id = ctx.execution_id, .quota = quota };
+        pub fn bindPageLease(ctx: *LightOnStreamContext, funding: PageFunding) PageLease {
+            return .{ .ctx = ctx, .owner_id = @intFromPtr(ctx), .execution_id = ctx.execution_id, .funding = funding };
         }
-        fn adoptFinalPageAdmission(raw: *anyopaque, owned: *model_manager_mod.GenerationAdmissionLease) void {
+        fn adoptFinalPageAdmission(raw: *anyopaque, owned: *PageFunding) void {
             const ctx: *LightOnStreamContext = @ptrCast(@alignCast(raw));
             std.debug.assert(ctx.final_page_admission == null);
             ctx.final_page_admission = owned.*;
             owned.* = .{};
         }
 
-        pub fn admitPage(ctx: *LightOnStreamContext, factory: *Factory, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts) !model_manager_mod.GenerationAdmissionLease {
+        pub fn admitPage(ctx: *LightOnStreamContext, factory: *Factory, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts) !PageFunding {
             return ctx.admitPageInternal(factory, null, peak, host_peak, amounts, false);
         }
-        pub fn admitRegisteredPage(ctx: *LightOnStreamContext, factory: *Factory, index: usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts) !model_manager_mod.GenerationAdmissionLease {
+        pub fn admitRegisteredPage(ctx: *LightOnStreamContext, factory: *Factory, index: usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts) !PageFunding {
             return ctx.admitPageInternal(factory, index, peak, host_peak, amounts, false);
         }
-        fn acquirePageOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
+        fn acquirePageOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !PageFunding {
+            var funding = PageFunding{ .primary = try ctx.acquirePrimaryOutside(factory, amounts, unpublished) };
+            errdefer funding.release();
+            if (factory.vision_publication_bytes != 0) {
+                const primary = if (funding.primary.resources) |*value| value else return error.MissingPrimaryAdmission;
+                const Storage = @import("../execution/architecture_session.zig").VisionPublicationStorage;
+                funding.publication = try Storage.prepareVisionPublication(factory.model.session, primary, factory.vision_publication_bytes, 1, factory.limits, factory.control);
+            }
+            return funding;
+        }
+        fn acquirePrimaryOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
             return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }}) catch |err| {
                 if (unpublished or (err != error.ResourceLimitExceeded and err != error.ResourceTemporarilyUnavailable)) return err;
                 if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
@@ -1171,7 +1180,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 return err;
             };
         }
-        fn admitPageInternal(ctx: *LightOnStreamContext, factory: *Factory, index: ?usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
+        fn admitPageInternal(ctx: *LightOnStreamContext, factory: *Factory, index: ?usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !PageFunding {
             if (unpublished) std.debug.assert(ctx.cb == null and ctx.worker == null and ctx.registered_pages == 0);
             var parked: ?AdmissionPark = if (!unpublished) try ctx.parkForAdmission(factory.control) else null;
             defer if (parked) |*owner| owner.restore() catch platform.inference_process_supervisor.restartWorker();
@@ -1903,7 +1912,7 @@ test "reader CUDA request profile disabled finish never touches retired epoch me
 test "reader profile requires the same live PAGE before backend or operation access" {
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const Context = Epoch(struct {}, model_manager_mod.LoadedModel);
-    var page = Context.PageLease{ .ctx = null, .owner_id = 0, .execution_id = 0, .quota = .{} };
+    var page = Context.PageLease{ .ctx = null, .owner_id = 0, .execution_id = 0, .funding = .{} };
     try std.testing.expectError(error.ForeignReaderProfileOwner, page.cudaProfileSnapshot(@ptrFromInt(16)));
     var ctx: Context = undefined;
     ctx.execution_id = 7;

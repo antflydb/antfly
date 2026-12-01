@@ -875,13 +875,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         graph_mod.executor_stats.printBypass("inference.generate", "native_generation_direct_decoder_runtime");
     }
 
-    const VisionPublication = if (build_options.enable_cuda) @import("execution/architecture_session.zig").PreparedComputeAdmission.SupplementalStorage else struct {};
+    const VisionPublication = @import("execution/architecture_session.zig").VisionPublicationStorage;
     var vision_publication: ?VisionPublication = null;
-    defer if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication.deinit();
-    if (comptime build_options.enable_cuda) if (generation_resources.resources) |*primary| {
-        const publication_bytes = if (backend_kind == .cuda and draft_model == null and config.qwen3vl_parity_json_path == null) (prompt_media_admission.cudaImageWorkspace(gpt_config, @intCast(@max(config.max_tokens, 1)), true, null) catch @import("architectures/qwen3vl_projector.zig").ImageWorkspace{}).publication_bytes else 0;
+    defer if (vision_publication) |*publication| publication.deinit();
+    if (generation_resources.resources) |*primary| {
+        const publication_bytes = if ((backend_kind == .cuda or backend_kind == .metal) and draft_model == null and config.qwen3vl_parity_json_path == null) (prompt_media_admission.residentImageWorkspace(gpt_config, @intCast(@max(config.max_tokens, 1)), true, null) catch @import("architectures/qwen3vl_projector.zig").ImageWorkspace{}).publication_bytes else 0;
         vision_publication = try VisionPublication.prepareVisionPublication(model.session, primary, publication_bytes, 1, budget_limits, .{});
-    };
+    }
     var publication_cleanup: ?@import("execution/cleanup_owner.zig").Owner = if (vision_publication != null) try @import("execution/cleanup_owner.zig").Owner.beginAdmitted(model.session) else null;
     defer if (publication_cleanup) |*owner| owner.finishAfterUnlock();
 
@@ -978,9 +978,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         if (compiled_attachment_target != .whole_model or draft_model != null or opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0) return error.UnsupportedPjrtFeature;
     }
 
-    defer if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication.finish(.{ .boundary = if (publication_cleanup) |*owner| owner.epoch() else null, .operation = cb.operationToken() });
+    defer if (vision_publication) |*publication| publication.finish(.{ .boundary = if (publication_cleanup) |*owner| owner.epoch() else null, .operation = cb.operationToken() });
     var pipeline = generation.NativeGenerationPipeline{
-        .vision_publication = if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication else null else null,
+        .vision_publication = if (vision_publication) |*publication| publication else null,
         .execution_cleanup_owner = if (publication_cleanup) |*owner| owner else null,
         .allocator = allocator,
         .io = io,

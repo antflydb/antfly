@@ -4106,7 +4106,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (t.native_dense_dtype != .bf16 or t.native_dense_bytes_owned) return null;
             const payload = t.native_dense_bytes orelse return null;
             const map = self.modelEmbeddingMap(t.native_dense_mmap_source_bytes) orelse return null;
-            const span = metal_runtime_mod.mappedDenseRawSpan(payload, map, table_count * @sizeOf(u16), @alignOf(u16)) orelse return null;
+            const span = metal_runtime_mod.mappedDenseRawSpan(payload, map, table_count * @sizeOf(u16), @alignOf(u16), .canonical_file_mapping) orelse return null;
             table_offset = span.weight_offset;
             mapping = span.base_ptr;
             mapping_bytes = span.base_len;
@@ -4151,6 +4151,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn acceptsEmbeddingStage(cb: *const ops.ComputeBackend) bool {
         return cb.vtable == &vtable_impl or cb.vtable == &owned_vtable_impl;
     }
+    pub fn matchesColdRuntime(cb: *const ops.ComputeBackend, target: @import("../backends/cold_compute_target.zig").Target.Metal) bool {
+        if (!acceptsEmbeddingStage(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
+        return @as(*anyopaque, @ptrCast(runtime)) == target.runtime and &self.provider_impl.operations.gate == target.exclusion;
+    }
+
+    /// Physical base and its published rank-two leased view. Both own a Buf,
+    /// a device reference and an exact logical shape; only the base allocates.
+    pub fn publicationMetadataBytes() usize {
+        return @sizeOf(ops.physical_storage.Lease) + 2 * (@sizeOf(Buf) + MetalTensor.deviceReferenceMetadataBytes()) + 3 * @sizeOf(i64);
+    }
+
     pub const WorkspaceInvocationBinding = struct {
         receiver: *MetalCompute,
         header: *ops.ComputeBackend,
@@ -62738,12 +62751,12 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
     defer std.Io.Dir.cwd().deleteTree(compat.testingIo(), directory) catch {};
     const path = try std.fs.path.join(a, &.{ directory, "model.safetensors" });
     defer a.free(path);
-    // Both real raw16 tables sit inside a full page of the canonical file.
-    // Padding is a valid third tensor, rather than bytes outside the artifact.
+    // The embedding tables sit on a full page. As in both released OCR
+    // checkpoints, the BF16 position table ends exactly at an unaligned EOF.
     const header =
-        \\{"half":{"dtype":"F16","shape":[8,64],"data_offsets":[0,1024]},"brain":{"dtype":"BF16","shape":[8,64],"data_offsets":[1024,2048]},"grid":{"dtype":"BF16","shape":[4,4],"data_offsets":[2048,2080]},"padding":{"dtype":"U8","shape":[30176],"data_offsets":[2080,32256]}}
+        \\{"half":{"dtype":"F16","shape":[8,64],"data_offsets":[0,1024]},"brain":{"dtype":"BF16","shape":[8,64],"data_offsets":[1024,2048]},"padding":{"dtype":"U8","shape":[30208],"data_offsets":[2048,32256]},"grid":{"dtype":"BF16","shape":[4,4],"data_offsets":[32256,32288]}}
     ;
-    const artifact = try a.alloc(u8, 32768);
+    const artifact = try a.alloc(u8, 32800);
     defer a.free(artifact);
     @memset(artifact, 0);
     std.mem.writeInt(u64, artifact[0..8], 504, .little);
@@ -62755,7 +62768,7 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
     }
     for (0..16) |index| {
         const bits: u32 = @bitCast(@as(f32, @floatFromInt(index)));
-        std.mem.writeInt(u16, artifact[2560 + index * 2 ..][0..2], @truncate(bits >> 16), .little);
+        std.mem.writeInt(u16, artifact[32768 + index * 2 ..][0..2], @truncate(bits >> 16), .little);
     }
     try std.Io.Dir.cwd().writeFile(compat.testingIo(), .{ .sub_path = path, .data = artifact });
     const concrete = try stores.SafetensorsStore.initAbsolute(a, path);
@@ -62773,7 +62786,10 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
         try data.lazy_weights.put(a, key, .{ .tensor_ref = reference });
     }
     const mapped = concrete.source.reader.file_bytes;
-    try std.testing.expectEqual(@as(usize, 32768), mapped.len);
+    try std.testing.expectEqual(artifact.len, mapped.len);
+    const grid_bytes = mapped[32768..];
+    try std.testing.expect(metal_runtime_mod.mappedDenseRawSpan(grid_bytes, mapped, grid_bytes.len, 2, .supplied_bytes) == null);
+    try std.testing.expect(metal_runtime_mod.mappedDenseRawSpan(grid_bytes, mapped[0 .. mapped.len - 1], grid_bytes.len, 2, .canonical_file_mapping) == null);
     {
         var compute = try MetalCompute.init(a, &data, null);
         defer compute.deinit();

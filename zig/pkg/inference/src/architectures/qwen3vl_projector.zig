@@ -421,22 +421,12 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
 const Cleanup = @import("../execution/cleanup_context.zig").Context;
 pub const FeaturePublicationAdmission = struct {
     capability: @import("../execution/storage_admission.zig").Capability,
-    expected_target: @import("../backends/cold_compute_target.zig").Target.Cuda,
+    expected_target: @import("../backends/cold_compute_target.zig").Target,
     cleanup: Cleanup,
 
     fn validate(self: @This(), cb: *const ComputeBackend) !void {
         if (self.capability.services.takeBacking == null) return error.UnsupportedResidentQwenVision;
-        if (comptime !@import("build_options").enable_cuda) return error.UnsupportedResidentQwenVision;
-        if (comptime @import("build_options").enable_cuda) {
-            const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-            if (cb.ptr != self.expected_target.implementation_context) return error.ForeignComputeBackend;
-            const expected = (try Cuda.temporaryRecurrentTarget(.{ .cuda = self.expected_target })) orelse return error.ForeignComputeBackend;
-            var actual = self.expected_target;
-            actual.implementation_context = cb.ptr;
-            actual.implementation_table = @ptrCast(cb.vtable);
-            const received = (try Cuda.temporaryRecurrentTarget(.{ .cuda = actual })) orelse return error.ForeignComputeBackend;
-            if (received != expected) return error.ForeignComputeBackend;
-        }
+        try @import("../execution/architecture_session.zig").VisionPublicationStorage.validateTarget(cb, self.expected_target);
         const actual = self.cleanup.boundary orelse return error.MissingCurrentCleanupEpoch;
         const construction = self.capability.constructionEpoch() orelse return error.MissingCurrentCleanupEpoch;
         if (actual.record != construction.record or actual.nonce != construction.nonce) return error.BackendOperationCleanupChanged;
@@ -1018,6 +1008,18 @@ pub fn encodeProjectedImagesResidentBatched(
     images: []const []const u8,
     limits: Limits,
 ) ![]ProjectedImages {
+    return encodeProjectedImagesResidentBatchedWithPublication(cb, allocator, config, images, limits, null);
+}
+
+pub fn encodeProjectedImagesResidentBatchedWithPublication(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: gpt_config.Config,
+    images: []const []const u8,
+    limits: Limits,
+    admissions: ?[]const ?FeaturePublicationAdmission,
+) ![]ProjectedImages {
+    if (admissions) |pages| if (pages.len != images.len) return error.InvalidTensorShape;
     try limits.validate();
     if (images.len == 0 or images.len > maxResidentVisionBatchItems(cb.kind()) or images.len > limits.max_images) return error.ImageLimitExceeded;
     const cfg = try configFromResidentModel(config);
@@ -1040,6 +1042,7 @@ pub fn encodeProjectedImagesResidentBatched(
         initialized += 1;
         views[index] = &prepared[index];
     }
+    if (admissions) |pages| return encodePreparedProjectedImagesDeviceBatchedWithPublication(cb, allocator, config, views[0..images.len], limits, pages);
     return encodePreparedProjectedImagesResidentBatched(cb, allocator, config, views[0..images.len], limits);
 }
 
@@ -1078,11 +1081,16 @@ pub fn encodePreparedProjectedImagesDeviceBatchedWithPublication(
     config: gpt_config.Config,
     prepared_images: []const *const PreparedImage,
     limits: Limits,
-    admissions: []const FeaturePublicationAdmission,
+    admissions: []const ?FeaturePublicationAdmission,
 ) ![]ProjectedImages {
     if (admissions.len != prepared_images.len) return error.InvalidTensorShape;
-    for (admissions) |admission| try admission.validate(cb);
-    if (cb.kind() != .cuda or cb.vtable.copyRows2D == null or cb.vtable.concatRows2D == null or
+    var any_device = false;
+    for (admissions) |page| if (page) |admission| {
+        try admission.validate(cb);
+        any_device = true;
+    };
+    if (!any_device) return encodePreparedProjectedImagesResidentBatched(cb, allocator, config, prepared_images, limits);
+    if ((cb.kind() != .cuda and cb.kind() != .metal) or cb.vtable.copyRows2D == null or cb.vtable.concatRows2D == null or
         cb.vtable.takeRows == null or cb.vtable.multiplyScalar == null) return error.UnsupportedBatchedVision;
     return encodePreparedProjectedImagesResidentBatchedPolicy(true, cb, allocator, config, prepared_images, limits, admissions);
 }
@@ -1094,7 +1102,7 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     config: gpt_config.Config,
     prepared_images: []const *const PreparedImage,
     limits: Limits,
-    admissions: ?[]const FeaturePublicationAdmission,
+    admissions: ?[]const ?FeaturePublicationAdmission,
 ) ![]ProjectedImages {
     const phase_timer = @import("antfly_platform").document_pipeline_metrics.start(.vision);
     defer phase_timer.finish();
@@ -1110,8 +1118,15 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     const output = try allocator.alloc(ProjectedImages, prepared_images.len);
     var completed: usize = 0;
     errdefer {
-        for (output[0..completed], 0..) |*item, index| item.deinitWithCleanup(if (admissions) |funded| funded[index].cleanup else .{});
+        for (output[0..completed], 0..) |*item, index| {
+            const page = if (admissions) |funded| funded[index] else null;
+            item.deinitWithCleanup(if (page) |admitted| admitted.cleanup else .{});
+        }
         allocator.free(output);
+    }
+    if (prepared_images.len == 1 and cb.kind() == .metal and admissions != null and admissions.?[0] != null) {
+        output[0] = try encodePreparedProjectedImageResidentWithPublication(cb, allocator, config, prepared_images[0], limits, admissions.?[0].?);
+        return output;
     }
     if (!device_features and prepared_images.len == 1) {
         output[0] = try encodePreparedProjectedImageResident(cb, allocator, config, prepared_images[0], limits);
@@ -1183,51 +1198,60 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     const normalized = try layerNormNamed(cb, allocator, &weights, hidden.?, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normalized);
     const visual_rows = geometry.tokenCount();
-    const grouped: ?CT = if (device_features)
+    // Metal's qualified merger projects one page at a time. CUDA's device
+    // schedule merges the packed rows once; both can publish to mixed owners.
+    const grouped: ?CT = if (device_features and cb.kind() == .cuda)
         try mergeProjectedRows(cb, allocator, &weights, cfg, normalized, rows, try admissionMul(visual_rows, prepared_images.len), "mm.0", "mm.2")
     else
         null;
     defer if (grouped) |tensor| cb.free(tensor);
+    var device_count: usize = 0;
     for (output, 0..) |*value, index| {
-        const projected = if (device_features) owned: {
-            if (admissions) |funded| {
-                const admission = funded[index];
-                break :owned try cb.snapshotRows2DWithAdmission(allocator, grouped.?, index * visual_rows, visual_rows, cfg.text_hidden, admission.capability, admission.cleanup);
-            }
-            const tensor = (try cb.allocUninitF32Shape(&.{ @intCast(visual_rows), @intCast(cfg.text_hidden) })) orelse return error.UnsupportedResidentQwenVision;
-            errdefer cb.free(tensor);
-            if (!try cb.copyRows2D(allocator, tensor, 0, grouped.?, index * visual_rows, visual_rows, cfg.text_hidden)) return error.UnsupportedResidentQwenVision;
-            break :owned tensor;
-        } else host: {
+        try cb.checkExecutionControl();
+        const local: ?CT = if (grouped == null) merged: {
             const slice = try cb.sliceRows2D(allocator, normalized, index * per_image, per_image, cfg.vision_hidden);
             defer cb.free(slice);
-            break :host try mergeProjectedNamed(cb, allocator, &weights, cfg, slice, geometry, "mm.0", "mm.2");
+            break :merged try mergeProjectedNamed(cb, allocator, &weights, cfg, slice, geometry, "mm.0", "mm.2");
+        } else null;
+        defer if (local) |tensor| cb.free(tensor);
+        const source = grouped orelse local.?;
+        const start_row = if (grouped != null) index * visual_rows else 0;
+        const page = if (admissions) |funded| funded[index] else null;
+        const device: ?CT = if (page) |admitted|
+            try cb.snapshotRows2DWithAdmission(allocator, source, start_row, visual_rows, cfg.text_hidden, admitted.capability, admitted.cleanup)
+        else if (device_features and admissions == null) owned: {
+            // Qualification compatibility for a caller holding the entire lane.
+            const tensor = (try cb.allocUninitF32Shape(&.{ @intCast(visual_rows), @intCast(cfg.text_hidden) })) orelse return error.UnsupportedResidentQwenVision;
+            errdefer cb.free(tensor);
+            if (!try cb.copyRows2D(allocator, tensor, 0, source, start_row, visual_rows, cfg.text_hidden)) return error.UnsupportedResidentQwenVision;
+            break :owned tensor;
+        } else null;
+        errdefer if (device) |tensor| cb.freeWithCleanup(tensor, if (page) |admitted| admitted.cleanup else .{});
+        const embeddings: []f32 = if (device != null) &.{} else if (local != null) try cb.toFloat32(source, allocator) else host: {
+            const slice = try cb.sliceRows2D(allocator, source, start_row, visual_rows, cfg.text_hidden);
+            defer cb.free(slice);
+            break :host try cb.toFloat32(slice, allocator);
         };
-        var projected_owned = true;
-        defer if (projected_owned) {
-            if (admissions) |funded| cb.freeWithCleanup(projected, funded[index].cleanup) else cb.free(projected);
-        };
-        const embeddings: []f32 = if (device_features) &.{} else try cb.toFloat32(projected, allocator);
         errdefer allocator.free(embeddings);
         const counts = try allocator.dupe(usize, &.{geometry.tokenCount()});
         errdefer allocator.free(counts);
         const grids = try allocator.dupe(qwen3vl_plan.VisionGrid, &.{.{ .temporal = 1, .height = @intCast(geometry.grid_y), .width = @intCast(geometry.grid_x) }});
         errdefer allocator.free(grids);
-        value.* = .{ .allocator = allocator, .embeddings = embeddings, .device_embeddings = if (device_features) projected else null, .device_backend = if (device_features) DeviceFeatureOwner.init(cb) else null, .tokens_per_image = counts, .grids = grids, .deepstack_embeddings = &.{}, .preprocess_evidence = &.{}, .preprocess_spatial_patches = &.{}, .hidden_size = cfg.text_hidden, .deepstack_layer_count = 0 };
-        if (device_features) projected_owned = false;
+        value.* = .{ .allocator = allocator, .embeddings = embeddings, .device_embeddings = device, .device_backend = if (device != null) DeviceFeatureOwner.init(cb) else null, .tokens_per_image = counts, .grids = grids, .deepstack_embeddings = &.{}, .preprocess_evidence = &.{}, .preprocess_spatial_patches = &.{}, .hidden_size = cfg.text_hidden, .deepstack_layer_count = 0 };
+        if (device != null) device_count += 1;
         completed += 1;
         if (qwen3VlProfileEnabled()) {
             const prepared = prepared_images[index];
             std.debug.print("qwen3vl-projector-profile: producer=prepared_batch image_index={d} batch_images={d} patches={d} merged_tokens={d} feature_publication={s} grid_t=1 grid_h={d} grid_w={d} patch_size={d} spatial_merge={d} host_patch_rows={d} host_patch_columns={d} host_source_f32_values={d} host_source_f32le_sha256={s} weight_compute_dtype=unavailable\n", .{
-                index,                                                                                          prepared_images.len,   geometry.patchCount(),               visual_rows,
-                if (admissions != null) "device_admitted" else if (device_features) "device_owned" else "host", geometry.grid_y,       geometry.grid_x,                     cfg.patch_size,
-                cfg.spatial_merge,                                                                              geometry.patchCount(), cfg.patch_size * cfg.patch_size * 3, prepared.patch_rows.len,
+                index,                                                                                   prepared_images.len,   geometry.patchCount(),               visual_rows,
+                if (page != null) "device_admitted" else if (device != null) "device_owned" else "host", geometry.grid_y,       geometry.grid_x,                     cfg.patch_size,
+                cfg.spatial_merge,                                                                       geometry.patchCount(), cfg.patch_size * cfg.patch_size * 3, prepared.patch_rows.len,
                 sha256F32LeHex(prepared.patch_rows),
             });
         }
     }
-    if (device_features and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 device_vision_images={d} device_vision_feature_rows={d}\n", .{ prepared_images.len, try admissionMul(visual_rows, prepared_images.len) });
+    if (device_count != 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+        std.debug.print("LIGHTONOCR3 device_vision_images={d} device_vision_feature_rows={d}\n", .{ device_count, try admissionMul(visual_rows, device_count) });
     return output;
 }
 
@@ -1282,7 +1306,7 @@ fn encodeProjectedImagesResidentQualified(
     if (publication_admission) |admission| {
         try admission.validate(cb);
         if (collect_preprocess_evidence or images.len != 1 or !cfg.is_qwen35 or cfg.deepstack_len != 0 or
-            cb.kind() != .cuda or cb.vtable.copyRows2D == null or cb.vtable.concatRows2D == null or cb.vtable.takeRows == null or cb.vtable.multiplyScalar == null)
+            (cb.kind() != .cuda and cb.kind() != .metal) or cb.vtable.copyRows2D == null or cb.vtable.concatRows2D == null or cb.vtable.takeRows == null or cb.vtable.multiplyScalar == null)
             return error.UnsupportedResidentQwenVision;
         try limits.validate();
         if (images.len > limits.max_images) return error.ImageLimitExceeded;
@@ -1405,7 +1429,7 @@ pub fn prepareExpandedPromptEmbeddings(
     }
     if (projected.device_embeddings != null) {
         const owner = projected.device_backend orelse return error.InvalidTensorShape;
-        if (owner.ptr != cb.ptr or cb.kind() != .cuda or projected.embeddings.len != 0 or projected.deepstack_layer_count != 0)
+        if (owner.ptr != cb.ptr or owner.release_fn != cb.vtable.freeTensor or (cb.kind() != .cuda and cb.kind() != .metal) or projected.embeddings.len != 0 or projected.deepstack_layer_count != 0)
             return error.UnsupportedResidentQwenVision;
     }
     var ids = std.ArrayListUnmanaged(i64).empty;
@@ -1451,10 +1475,11 @@ pub fn prepareExpandedPromptEmbeddings(
     defer if (owns_base) cb.free(base);
     const hidden_size: usize = @intCast(config.hidden_size);
     if (projected.device_embeddings == null and projected.embeddings.len != visual_tokens * hidden_size) return error.ImageTokenLengthMismatch;
-    // CUDA lookup returns a fresh F32 destination. A unit-scale prompt can
+    // GPU embedding lookup returns a fresh F32 destination. A unit-scale prompt can
     // receive its image spans there without staging a concatenation, uploading
     // row indices or gathering the whole prompt again.
-    const filled_base = if (cb.kind() == .cuda and config.tokenEmbeddingScale() == 1.0 and cb.supportsCopyRows2D()) filled: {
+    const fill_on_device = cb.kind() == .cuda or (cb.kind() == .metal and projected.device_embeddings != null);
+    const filled_base = if (fill_on_device and config.tokenEmbeddingScale() == 1.0 and cb.supportsCopyRows2D()) filled: {
         const features = projected.device_embeddings orelse try cb.fromFloat32Shape(projected.embeddings, &.{ @intCast(visual_tokens), @intCast(hidden_size) });
         defer if (projected.device_embeddings == null) cb.free(features);
         break :filled try copyPromptVisualSpans(cb, allocator, base, features, plan.visual_spans, ids.items.len, visual_tokens, hidden_size);
@@ -1904,7 +1929,7 @@ fn encodePreparedSingleImage(
     publication: FeaturePublication,
 ) !EncodedImage {
     // This is a publication policy, not a different numerical program.
-    if (publication == .device and (collect_preprocess_evidence or cfg.deepstack_len != 0 or weights.source != .resident or cb.kind() != .cuda))
+    if (publication == .device and (collect_preprocess_evidence or cfg.deepstack_len != 0 or weights.source != .resident or (cb.kind() != .cuda and cb.kind() != .metal)))
         return error.UnsupportedResidentQwenVision;
     const phase_timer = @import("antfly_platform").document_pipeline_metrics.start(.vision);
     defer phase_timer.finish();
