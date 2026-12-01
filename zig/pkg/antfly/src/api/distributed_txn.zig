@@ -1469,11 +1469,19 @@ pub const ExternalPreparation = struct {
             id.* = try participantIdForGroupScoped(a, participant.table_name, participant.group_id, null, null);
             initialized += 1;
         }
-        return .{ .participants = participants, .manifest = manifest, .participant_ids = ids };
+        var result: ExternalPreparation = .{ .participants = participants, .manifest = manifest, .participant_ids = ids };
+        errdefer for (manifest) |member| if (member.dag) |dag| {
+            if (dag.domains.len != 0) a.free(dag.domains);
+        };
+        try result.bindDagRoles(a);
+        return result;
     }
 
     pub fn deinit(self: *ExternalPreparation, a: std.mem.Allocator) void {
         if (self.history) |*plan| plan.deinit();
+        for (self.manifest) |member| if (member.dag) |dag| {
+            if (dag.domains.len != 0) a.free(dag.domains);
+        };
         for (self.participants.items) |*participant| participant.deinit(a);
         self.participants.deinit(a);
         for (self.participant_ids) |id| a.free(id);
@@ -1482,20 +1490,35 @@ pub const ExternalPreparation = struct {
         self.* = undefined;
     }
 
-    /// Bind DAG roles before computing the external identity's manifest
-    /// digest. Recovery uses the same roles after a coordinator restart.
-    pub fn bindDagRoles(self: *ExternalPreparation, scratch: std.mem.Allocator, sealer: DagSourceSealer) !void {
+    /// Derive DAG roles from catalog-pinned authority plans and the actual
+    /// mutation participants. Read-only participants do not require a seal.
+    fn bindDagRoles(self: *ExternalPreparation, scratch: std.mem.Allocator) !void {
+        var tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer tables.deinit(scratch);
+        for (self.participants.items, self.manifest) |participant, entry| {
+            if (participant.dag_domains.len != 0) try tables.put(scratch, entry.route.table_id, {});
+        }
+        if (tables.count() == 0) return;
+
+        var source_tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer source_tables.deinit(scratch);
         for (self.participants.items, self.manifest) |participant, *entry| {
-            const source = try sealer.contains(sealer.ptr, entry.table_name, entry.route);
+            if (!tables.contains(entry.route.table_id)) continue;
+            const mutates_source = participant.writes.items.len != 0 or participant.deletes.items.len != 0 or participant.transforms.items.len != 0 or
+                participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0;
             if (participant.dag_domains.len == 0) {
-                if (source) entry.dag = .{ .role = .source };
+                if (mutates_source) {
+                    try source_tables.put(scratch, entry.route.table_id, {});
+                    entry.dag = .{ .role = .source };
+                }
                 continue;
             }
-            if (source) return error.GraphConstraintNotReady;
+            if (mutates_source) return error.GraphConstraintNotReady;
             const domains = try scratch.alloc([32]u8, participant.dag_domains.len);
             for (participant.dag_domains, domains) |vote, *domain| domain.* = vote.domain;
             entry.dag = .{ .role = .authority, .domains = domains };
         }
+        if (source_tables.count() != tables.count()) return error.GraphConstraintNotReady;
     }
 
     pub fn attachLocks(self: *ExternalPreparation, a: std.mem.Allocator, spec: @import("antfly_local_sources").storage_pessimistic_lock_authority.Data.Spec, admission: @import("antfly_local_sources").storage_pessimistic_lock_participant.Admission) !void {
