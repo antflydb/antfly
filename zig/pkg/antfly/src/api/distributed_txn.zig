@@ -1294,6 +1294,7 @@ pub const DagVotePlanner = struct {
 
 pub const DagSourceSealer = struct {
     ptr: *anyopaque,
+    contains: *const fn (*anyopaque, []const u8, metadata_api.CatalogRouteFence) anyerror!bool,
     seal: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner) anyerror!void,
 };
 
@@ -1780,8 +1781,10 @@ const ExternalFanoutTask = struct {
                 var intent = preparation.?.participants.items[index].intentRequest();
                 intent.external_decision_owner = owner;
                 intent.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
+                if (sealer) |port| intent.dag_source_provisional = try port.contains(port.ptr, p.table_name, p.route);
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
-                if (sealer) |port| {
+                if (intent.dag_source_provisional) {
+                    const port = sealer.?;
                     try port.seal(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner);
                 }
             },
@@ -4335,6 +4338,10 @@ pub fn encodeTxnBeginRequest(alloc: std.mem.Allocator, req: TxnBeginRequest) ![]
 }
 
 pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest) ![]u8 {
+    if (req.req.dag_source_provisional and (req.req.external_decision_owner == null or req.route_fence == null or
+        req.req.external_activation or req.req.restore_staging_scope != null or req.req.publication_capture != null or
+        req.req.document_revision_handoff != null or req.req.trigger_receipts.len != 0 or req.req.commit_requires != null))
+        return error.InvalidTxnRequest;
     const dag = req.req.dag_domains.len != 0;
     if (dag and (req.req.dag_domains.len > 64 or req.route_fence == null or
         req.req.restore_staging_scope != null or req.req.external_decision_owner != null or
@@ -4366,7 +4373,7 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     const handoff = @import("antfly_local_sources").api_internal_batch.DomainHandoff;
     const domains = handoff.present(req.req.writes);
     try handoff.requireUniqueKeys(alloc, req.req.writes);
-    if (dag) try out.appendSlice(alloc, "[\"dag-prepare-v1\",") else if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
+    if (req.req.dag_source_provisional) try out.appendSlice(alloc, "[\"external-dag-source-prepare-v1\",") else if (dag) try out.appendSlice(alloc, "[\"dag-prepare-v1\",") else if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
     try out.appendSlice(alloc, "{\"txn_id\":\"");
     try out.appendSlice(alloc, &txn_hex);
     try out.appendSlice(alloc, "\",\"topology_epoch\":");
@@ -4877,12 +4884,14 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     var domains = false;
     var gated = false;
     var dag = false;
+    var dag_provisional = false;
     const root = if (wrapped) blk: {
         const entries = envelope.root.array.items;
         if (entries.len != 2 or entries[0] != .string) return error.InvalidTxnRequest;
         gated = std.mem.eql(u8, entries[0].string, "prepared-enrichments-prepare-v1");
         dag = std.mem.eql(u8, entries[0].string, "dag-prepare-v1");
-        external = std.mem.eql(u8, entries[0].string, "external-prepare-v1");
+        dag_provisional = std.mem.eql(u8, entries[0].string, "external-dag-source-prepare-v1");
+        external = dag_provisional or std.mem.eql(u8, entries[0].string, "external-prepare-v1");
         domains = std.mem.eql(u8, entries[0].string, "row-policy-prepare-v2") or std.mem.eql(u8, entries[0].string, "row-semantics-prepare-v2");
         policy = std.mem.eql(u8, entries[0].string, "row-policy-prepare-v1") or std.mem.eql(u8, entries[0].string, "row-policy-prepare-v2");
         row_semantics = gated or domains or policy or std.mem.eql(u8, entries[0].string, "row-semantics-prepare-v1");
@@ -5004,7 +5013,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     if (range_guards_owner != null and range_guards_owner.?.value.len != 0 and route_fence == null) return error.InvalidTxnRequest;
     const has_guards = range_guards_owner != null and range_guards_owner.?.value.len != 0;
     if (has_guards and !wrapped) return error.InvalidTxnRequest;
-    if (dag and (restore_staging_scope != null or route_fence == null)) return error.InvalidTxnRequest;
+    if ((dag or dag_provisional) and (restore_staging_scope != null or route_fence == null or (dag_provisional and external_activation))) return error.InvalidTxnRequest;
     if (wrapped and !dag and !external and !row_semantics and !has_guards) return error.InvalidTxnRequest;
     if (@import("antfly_local_sources").api_internal_batch.requiresRowSemanticsEnvelope(writes, predicates) and !row_semantics) return error.InvalidTxnRequest;
     return .{
@@ -5014,6 +5023,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         .topology_epoch = try optionalU64(obj, "topology_epoch"),
         .req = .{
             .dag_domains = ext.dag_domains,
+            .dag_source_provisional = dag_provisional,
             .completion_ordinary_producer = envelope.producer == .ordinary,
             .completion_legacy_producer = envelope.producer == .legacy_cdc,
             .commit_requires = ext.commit_requires,
@@ -10725,6 +10735,21 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     defer seal_parsed.deinit(alloc);
     try std.testing.expectEqual(@as(?u64, 20), seal_parsed.req.transaction.?.prepare.dag_source_seal_version);
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, seal_wire));
+    const provisional = db_mod.types.TransactionIntentRequest{
+        .external_decision_owner = seal_parsed.req.transaction.?.prepare.external_decision_owner,
+        .dag_source_provisional = true,
+        .writes = &.{.{ .key = "doc", .value = "{}" }},
+    };
+    const provisional_rpc = try encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .route_fence = fence, .req = provisional });
+    defer alloc.free(provisional_rpc);
+    var rpc = try parseTxnPrepareRequest(alloc, provisional_rpc);
+    defer freeTxnPrepareRequest(alloc, &rpc);
+    try std.testing.expect(rpc.req.dag_source_provisional);
+    const provisional_wire = try batch.encodeBatchRequest(alloc, rpc.req.asBatch(id, 9));
+    defer alloc.free(provisional_wire);
+    var provisional_parsed = try batch.parseInternalBatchRequest(alloc, provisional_wire);
+    defer provisional_parsed.deinit(alloc);
+    try std.testing.expect((try db_mod.types.TransactionIntentRequest.fromBatch(provisional_parsed.req)).dag_source_provisional);
 }
 
 test "distributed txn document revision begin preserves routed adoption and refuses downgrade" {

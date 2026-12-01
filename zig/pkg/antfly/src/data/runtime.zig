@@ -16417,17 +16417,28 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken = .none,
 
         pub fn sealer(self_seal: *@This()) @import("../api/distributed_txn.zig").DagSourceSealer {
-            return .{ .ptr = self_seal, .seal = seal };
+            return .{ .ptr = self_seal, .contains = contains, .seal = seal };
+        }
+
+        fn find(self_seal: *@This(), table: []const u8, fence: antfly.metadata_api.CatalogRouteFence) !?DagActivationRoute {
+            if (!std.mem.eql(u8, table, self_seal.table)) return null;
+            for (self_seal.source_routes) |route| {
+                if (route.fence.route.group_id != fence.route.group_id) continue;
+                if (!std.meta.eql(route.fence.nativeJsonProjection(), fence.nativeJsonProjection())) return error.TopologyChanged;
+                return route;
+            }
+            return null;
+        }
+
+        fn contains(ptr: *anyopaque, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence) !bool {
+            const self_seal: *@This() = @ptrCast(@alignCast(ptr));
+            return (try self_seal.find(table, fence)) != null;
         }
 
         fn seal(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner")) !void {
             const self_seal: *@This() = @ptrCast(@alignCast(ptr));
-            if (!std.mem.eql(u8, table, self_seal.table)) return;
-            for (self_seal.source_routes) |route| {
-                if (route.fence.route.group_id != fence.route.group_id) continue;
-                if (!std.meta.eql(route.fence.nativeJsonProjection(), fence.nativeJsonProjection())) return error.TopologyChanged;
-                return self_seal.server.sealDagSourceOnRoute(alloc, table, route, transaction, owner, self_seal.commit_version, self_seal.cancellation);
-            }
+            const route = (try self_seal.find(table, fence)) orelse return error.TopologyChanged;
+            return self_seal.server.sealDagSourceOnRoute(alloc, table, route, transaction, owner, self_seal.commit_version, self_seal.cancellation);
         }
     };
 
@@ -17375,7 +17386,7 @@ pub const DataServer = struct {
         if (req.dag_source_fence != null) return true;
         if (req.artifact_catalog) |catalog| if (catalog.dag_activations != null) return true;
         if (req.transaction) |txn| switch (txn) {
-            .prepare => |prepare| return prepare.dag_domains.len != 0 or prepare.dag_source_seal_version != null,
+            .prepare => |prepare| return prepare.dag_domains.len != 0 or prepare.dag_source_seal_version != null or prepare.dag_source_provisional,
             .resolve => |resolve| return resolve.dag_source_acceptances.len != 0,
             else => {},
         };
