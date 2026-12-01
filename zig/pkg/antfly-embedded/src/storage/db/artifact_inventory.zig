@@ -224,6 +224,33 @@ pub fn requireScanGeneration(scratch: std.mem.Allocator, txn: anytype, namespace
     }
 }
 
+fn dagResolverEnvelope(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const resolver = @import("catalog/resolver_catalog.zig");
+    const catalog = if (raw.len == 0) "[]" else raw;
+    if (try resolver.catalogReaderVersion(a, catalog) >= resolver.dag_constraint_reader_version) return raw;
+    return resolver.versionedCatalog(a, catalog, resolver.dag_constraint_reader_version);
+}
+
+/// A database opened by an earlier binary must not admit writes while a DAG
+/// source cut or a certified domain is present. Persist the permanent floor
+/// alongside the fence, including the baseline of a pending format reservation.
+pub fn stageDagReaderFloor(scratch: std.mem.Allocator, txn: anytype) !void {
+    const resolver = @import("catalog/resolver_catalog.zig");
+    const floor = resolver.dag_constraint_reader_version;
+    const previous = try resolver.readAuthoritativeReaderVersion(txn, resolver.supported_reader_version);
+    if (previous >= floor) return;
+    const effective = try resolver.readMinimumReaderVersion(txn, resolver.supported_reader_version);
+    if ((try get(txn, resolver.replacement_reader_base_key)).len != 0)
+        try txn.put(resolver.replacement_reader_base_key, try resolver.readerVersionBytes(floor));
+    try txn.put(resolver.minimum_reader_key, try resolver.readerVersionBytes(@max(floor, effective)));
+    const raw = try get(txn, resolver_key);
+    const envelope = try dagResolverEnvelope(scratch, raw);
+    if (!std.mem.eql(u8, raw, envelope)) {
+        try @import("relational/integrity/topology.zig").requireUnfencedOrUnchanged(txn, resolver_key, envelope);
+        try txn.put(resolver_key, envelope);
+    }
+}
+
 /// Plan the authority catalog while the requested graph is still hidden.
 pub fn activationCandidate(scratch: std.mem.Allocator, txn: anytype, request: @import("dag_activation_contract.zig").CandidateRequest) !?Command {
     // A fresh root persists its configured namespace at the ordered acquire.
@@ -249,6 +276,7 @@ pub fn activationCandidate(scratch: std.mem.Allocator, txn: anytype, request: @i
     try requireScanGeneration(scratch, txn, request.namespace, request.index_name, request.generation);
     // Copy all borrowed catalog values before the next store operation.
     var candidate = try copyCatalogs(scratch, txn);
+    candidate.resolvers = try dagResolverEnvelope(scratch, candidate.resolvers);
     candidate.indexes = try manager.catalogWithGraphDeclaration(scratch, candidate.indexes, .{
         .kind = .graph,
         .name = request.index_name,
@@ -579,7 +607,17 @@ pub fn local(txn: anytype) !LocalBinding {
 // A certified declaration can precede its physical index. Keep ordinary
 // catalog discovery from publishing a removal during that interval.
 const pending_projection_key = "\x00\x00__metadata__:dag-projection-pending/v1";
-const PendingProjection = struct { name: []const u8, generation: u64 };
+const PendingProjection = struct {
+    name: []const u8,
+    generation: u64,
+    config_digest: ?[32]u8 = null,
+
+    fn digest(config: []const u8) [32]u8 {
+        var value: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(config, &value, .{});
+        return value;
+    }
+};
 
 pub fn awaitingDagProjection(txn: anytype) !bool {
     return (try get(txn, pending_projection_key)).len != 0;
@@ -593,14 +631,17 @@ fn trackDagProjections(txn: anytype, added: []const PendingProjection) !void {
     defer scratch.deinit();
     const a = scratch.allocator();
     const previous: []const PendingProjection = if (raw.len == 0) &.{} else try std.json.parseFromSliceLeaky([]const PendingProjection, a, raw, .{ .allocate = .alloc_always });
-    var missing = std.StringHashMap(u64).init(a);
-    for (previous) |item| try missing.put(item.name, item.generation);
-    for (added) |item| try missing.put(item.name, item.generation);
+    var missing = std.StringHashMap(PendingProjection).init(a);
+    for (previous) |item| try missing.put(item.name, item);
+    for (added) |item| try missing.put(item.name, item);
     const physical = try get(txn, index_key);
     if (physical.len != 0) {
         var indexes = try @import("artifact_catalog_view.zig").Iterator.init(physical);
         while (try indexes.next()) |entry| {
-            if (entry.kind == 3 and missing.get(entry.name) == entry.generation) _ = missing.remove(entry.name);
+            const item = missing.get(entry.name) orelse continue;
+            if (entry.kind == 3 and item.generation == entry.generation and
+                (item.config_digest == null or std.meta.eql(item.config_digest.?, PendingProjection.digest(entry.config))))
+                _ = missing.remove(entry.name);
         }
     }
     if (missing.count() == 0) {
@@ -612,7 +653,7 @@ fn trackDagProjections(txn: anytype, added: []const PendingProjection) !void {
     var items = missing.iterator();
     for (pending) |*item| {
         const entry = items.next().?;
-        item.* = .{ .name = entry.key_ptr.*, .generation = entry.value_ptr.* };
+        item.* = entry.value_ptr.*;
     }
     std.mem.sort(PendingProjection, pending, {}, struct {
         fn less(_: void, lhs: PendingProjection, rhs: PendingProjection) bool {
@@ -621,7 +662,7 @@ fn trackDagProjections(txn: anytype, added: []const PendingProjection) !void {
     }.less);
     if (pending.len == previous.len) {
         for (previous, pending) |before, after| {
-            if (before.generation != after.generation or !std.mem.eql(u8, before.name, after.name)) break;
+            if (before.generation != after.generation or !std.meta.eql(before.config_digest, after.config_digest) or !std.mem.eql(u8, before.name, after.name)) break;
         } else return;
     }
     const encoded = try std.json.Stringify.valueAlloc(a, pending, .{ .emit_strings_as_arrays = true });
@@ -668,15 +709,26 @@ pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, ap
                         return error.InvalidArtifactCatalogCommand,
                 };
             }
+            // A metadata withdrawal and publication race through the same job
+            // CAS. Recovery must always know whether to install remote bindings.
+            const Update = @import("../../graph/dag_authority.zig").ActivationJobUpdate;
+            if (try Update.read(alloc, txn, fence.activation)) |job| {
+                if (job.phase != .publish or !std.meta.eql(job.fence, fence) or
+                    job.catalog_epoch != command.binding.epoch or !std.meta.eql(job.catalog_digest, command.binding.digest))
+                    return error.GraphConstraintRevisionChanged;
+                var published = job;
+                published.phase = .release;
+                try (Update{ .expected = job, .next = published }).stage(alloc, txn, fence);
+            }
             try checkDagCatalog(alloc, txn, command, activations, true);
             const pending = try alloc.alloc(PendingProjection, activations.len);
             defer alloc.free(pending);
             for (activations, pending) |activation, *item| {
                 var entries = try @import("artifact_catalog_view.zig").Iterator.init(command.catalogs.indexes);
-                const generation = while (try entries.next()) |index| {
-                    if (index.kind == 3 and std.mem.eql(u8, index.name, activation.index_name)) break index.generation;
+                const declaration = while (try entries.next()) |index| {
+                    if (index.kind == 3 and std.mem.eql(u8, index.name, activation.index_name)) break index;
                 } else return error.InvalidDagDomain;
-                item.* = .{ .name = activation.index_name, .generation = generation };
+                item.* = .{ .name = activation.index_name, .generation = declaration.generation, .config_digest = PendingProjection.digest(declaration.config) };
             }
             try trackDagProjections(txn, pending);
         } else {
@@ -698,6 +750,7 @@ pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace
     defer if (old) |value| value.deinit();
     var catalog: Catalogs = if (old) |value| value.value.command.catalogs else .{};
     const previous: ?Binding = if (old) |value| value.value.command.binding else null;
+    catalog.resolvers = try dagResolverEnvelope(scratch, catalog.resolvers);
     for (producers) |producer| {
         if (producer.config_json) |config| {
             catalog.indexes = try @import("catalog/index_manager.zig").catalogWithGraphDeclaration(scratch, catalog.indexes, .{
@@ -709,7 +762,7 @@ pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace
         } else if ((try sourceGraphGeneration(scratch, txn, namespace, producer.name)) != producer.generation) return error.GraphConstraintNotReady;
     }
     const pending = try scratch.alloc(PendingProjection, producers.len);
-    for (pending, producers) |*item, producer| item.* = .{ .name = producer.name, .generation = producer.generation };
+    for (pending, producers) |*item, producer| item.* = .{ .name = producer.name, .generation = producer.generation, .config_digest = if (producer.config_json) |json| PendingProjection.digest(json) else null };
     try trackDagProjections(txn, pending);
     if (previous) |binding| if (std.mem.eql(u8, &binding.digest, &catalog.digest())) {
         try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, namespace, catalog.indexes);

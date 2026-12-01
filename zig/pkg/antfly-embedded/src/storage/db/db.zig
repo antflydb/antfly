@@ -15372,6 +15372,17 @@ pub const DB = struct {
             }
         }
         const manifest = stored_manifest orelse {
+            if (self.core.graphIndex(artifact_name)) |graph| {
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                const generation = internal_keys.derivedCoverageGenerationForConfig(graph.config.coverage_generation, graph.config.config_json);
+                if (try @import("artifact_graph_failure.zig").inspect(alloc, &read, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace), generation, artifact_name, doc_key)) |value| {
+                    var result = value;
+                    errdefer result.deinit(alloc);
+                    try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+                    return result;
+                }
+            }
             var captured = (@import("dense_index_inspection.zig").capture(self, alloc, doc_key, artifact_name) catch |err| {
                 if (@import("privacy_read.zig").pending(err) or err == error.IndexRebuilding or err == error.DeadlineExceeded) return error.StorageReadTemporarilyUnavailable;
                 return err;
@@ -15551,6 +15562,23 @@ pub const DB = struct {
             var artifact = try self.documentArtifactInspectionAlloc(alloc, doc_key, artifact_ref.name, manifest_json, state, null);
             errdefer artifact.deinit(alloc);
             try artifacts.append(alloc, artifact);
+        }
+
+        // Graph and asset producers may share a name. Include each failed graph
+        // publication with its typed route even when an asset is also present.
+        if (self.core.graphIndexes().len != 0) {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            if (try @import("artifact_publication.zig").LocalDagBinding.hasBindings(&read)) {
+                const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+                for (self.core.graphIndexes()) |graph| {
+                    const config = graph.config;
+                    const generation = internal_keys.derivedCoverageGenerationForConfig(config.coverage_generation, config.config_json);
+                    var diagnostic = (try @import("artifact_graph_failure.zig").inspect(alloc, &read, namespace, generation, config.name, doc_key)) orelse continue;
+                    errdefer diagnostic.deinit(alloc);
+                    try artifacts.append(alloc, diagnostic);
+                }
+            }
         }
 
         var result: types.DocumentArtifactManifestList = .{
@@ -35400,8 +35428,9 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
+            dag_index: ?@import("dag_activation_contract.zig").IndexStatusRequest = null,
             dag_candidate: ?@import("dag_activation_contract.zig").CandidateRequest = null,
             dag_active_namespace: ?[24]u8 = null,
             dag_authority: ?@import("dag_activation_contract.zig").AuthorityRevisionRequest = null,
@@ -35423,6 +35452,7 @@ pub const DB = struct {
         }, alloc, request_json, .{});
         defer request.deinit();
         if ((request.value.mode == .online_source_status) != (request.value.scope != null)) return error.InvalidOnlineSourceCommand;
+        if ((request.value.mode == .dag_activation_index_status) != (request.value.dag_index != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_candidate) != (request.value.dag_candidate != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_active_domains or request.value.mode == .dag_bound_domains) != (request.value.dag_active_namespace != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_accepted_vote) != (request.value.dag_accepted != null)) return error.InvalidBatchRequest;
@@ -35593,6 +35623,27 @@ pub const DB = struct {
                 try @import("relational/integrity/json.zig").write(state, &stream);
             },
             .online_source_status => try @import("relational/integrity/json.zig").write(try self.onlineSourceStatus(request.value.scope.?), &stream),
+            .dag_activation_index_status => {
+                const query = request.value.dag_index.?;
+                if (self.core.identity_namespace.table_id != query.table_id) return error.GraphConstraintOwnerChanged;
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                const job = try @import("../../graph/dag_authority.zig").ActivationJobUpdate.forIndex(alloc, &read, .{ .name = query.name, .generation = query.generation });
+                const status: @import("dag_activation_contract.zig").IndexStatus = status: {
+                    if (job) |current| switch (current.phase) {
+                        .abandon_cycle, .rejected_cycle => break :status .graph_cycle,
+                        .complete => {},
+                        else => break :status .pending,
+                    };
+                    const ns = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+                    @import("artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(alloc, &read, ns, query.name, query.generation, query.config) catch |err| switch (err) {
+                        error.GraphConstraintNotReady, error.InvalidDagDomain => break :status .pending,
+                        else => return err,
+                    };
+                    break :status .active;
+                };
+                try stream.write(status);
+            },
             .dag_activation_candidate => {
                 if (!std.mem.eql(u8, &request.value.dag_candidate.?.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
                     return error.GraphConstraintOwnerChanged;
@@ -35600,7 +35651,12 @@ pub const DB = struct {
                 defer scratch.deinit();
                 var read = try self.core.store.beginReadTxn();
                 defer read.abort();
-                try @import("relational/integrity/json.zig").write(try @import("artifact_inventory.zig").activationCandidate(scratch.allocator(), &read, request.value.dag_candidate.?), &stream);
+                const query = request.value.dag_candidate.?;
+                const candidate = try @import("artifact_inventory.zig").activationCandidate(scratch.allocator(), &read, query);
+                if (query.return_source_revision) {
+                    if (!query.preflight_source) return error.InvalidBatchRequest;
+                    try stream.write(self.core.nextDerivedSequence());
+                } else try @import("relational/integrity/json.zig").write(candidate, &stream);
             },
             .dag_activation_source_page => {
                 const scan_request = request.value.dag_source_page.?;
@@ -37809,6 +37865,9 @@ pub const DB = struct {
                     return error.GraphConstraintNotReady;
                 try command.requireIncomplete(&txn);
                 try transactions_mod.TxnManager.stageDagSourceFence(&txn, command.fence);
+                var scratch = std.heap.ArenaAllocator.init(self.alloc);
+                defer scratch.deinit();
+                try @import("artifact_inventory.zig").stageDagReaderFloor(scratch.allocator(), &txn);
             },
             .release => {
                 if (command.bindings) |bindings| {
@@ -40182,6 +40241,22 @@ pub const DB = struct {
                 std.log.err("failed to restore enrichment runtime after index creation error index={s} err={s}", .{ cfg.name, @errorName(restart_err) });
             };
         };
+        if (replaces == null and cfg.kind == .graph and admission_mode == .managed) {
+            const promoted = promote: {
+                try self.lockApplyForPortableRuntime();
+                defer self.core.unlockApply();
+                if (self.core.graphIndex(cfg.name) == null) break :promote false;
+                var read = try self.core.store.beginProbeTxn();
+                defer read.abort();
+                try self.requireOnlineArtifactCatalogMutableWithContextLocked(&read, context);
+                try self.requireGraphCatalogMutableForTransactions();
+                break :promote try self.core.index_manager.promoteDagPolicy(self.core.store, cfg);
+            };
+            if (promoted) {
+                if (restart_enrichment) try self.restartEnrichmentAfterStructuralMutation("graph integrity activation", cfg.name);
+                return null;
+            }
+        }
         const paused_old = if (replaces) |old| try self.executor.pauseWorker(old) else false;
         var replacement_committed = false;
         defer if (paused_old) {
@@ -174930,11 +175005,12 @@ test "db DAG staged publication preview fences upload incarnations" {
 }
 
 test "db DAG catalog activation on a fresh root enforces field edges after reopen" {
-    try testDagFieldActivation(false);
-    try testDagFieldActivation(true);
+    try testDagFieldActivation(false, false);
+    try testDagFieldActivation(true, false);
+    try testDagFieldActivation(true, true);
 }
 
-fn testDagFieldActivation(populated: bool) !void {
+fn testDagFieldActivation(populated: bool, promote: bool) !void {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -174951,7 +175027,14 @@ fn testDagFieldActivation(populated: bool) !void {
     const cfg: types.IndexConfig = .{ .kind = .graph, .name = "taxonomy", .coverage_generation = 41, .config_json =
         \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
     };
-    try std.testing.expectError(error.GraphConstraintNotReady, db.addIndex(cfg));
+    if (promote) {
+        var old = cfg;
+        old.config_json =
+            \\{"edge_types":[{"name":"broader","field":"parents"}]}
+        ;
+        try db.addIndex(old);
+        try std.testing.expectError(error.GraphConstraintNotReady, db.admitManagedIndex(cfg));
+    } else try std.testing.expectError(error.GraphConstraintNotReady, db.addIndex(cfg));
     const candidate: effects.CandidateRequest = .{ .namespace = ns, .index_name = cfg.name, .generation = cfg.coverage_generation, .config_json = cfg.config_json };
     const catalog = blk: {
         var read = try db.core.store.beginReadTxn();
@@ -174975,9 +175058,11 @@ fn testDagFieldActivation(populated: bool) !void {
         break :blk try @import("dag_graph_effects.zig").scanAccepted(a, &read, .{ .namespace = ns, .fence = manifest.fence, .index_name = cfg.name, .generation = cfg.coverage_generation, .field_name = "parents", .edge_type = "broader" }, "", "");
     };
     try std.testing.expect(page.exhausted);
-    try std.testing.expectEqual(offset, page.replacements.len);
+    try std.testing.expectEqual(if (promote) @as(u64, 3) else offset, page.replacements.len);
     if (populated) {
-        const existing = page.replacements[0];
+        const existing = for (page.replacements) |contribution| {
+            if (contribution.targets.len == 2) break contribution;
+        } else return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("m", existing.source);
         try std.testing.expectEqual(@as(usize, 2), existing.targets.len);
         try std.testing.expectEqualStrings("n", existing.targets[0]);
@@ -174997,12 +175082,16 @@ fn testDagFieldActivation(populated: bool) !void {
         defer read.abort();
         try std.testing.expect(try inventory.awaitingDagProjection(&read));
     }
-    try db.addIndex(cfg);
+    if (promote) {
+        try std.testing.expect((try db.admitManagedIndex(cfg)) == null);
+    } else try db.addIndex(cfg);
     db.close();
     db = try DB.open(alloc, dir.path(), options);
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
+        const resolver = @import("catalog/resolver_catalog.zig");
+        try std.testing.expectError(error.UnsupportedDatabaseReaderVersion, resolver.readMinimumReaderVersion(&read, resolver.dag_constraint_reader_version - 1));
         try std.testing.expect(!try inventory.awaitingDagProjection(&read));
         try std.testing.expect((try inventory.activationCandidate(a, &read, candidate)) == null);
     }
@@ -175234,6 +175323,16 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             try std.testing.expectError(error.NotFound, read.get(edge_key));
             try std.testing.expect((try publication.readReceipt(&read, command, input)) == null);
             try std.testing.expectEqual(.graph_cycle, (try publication.rejected(&read, command)).?.reason);
+            var inspection = (try source.getDocumentArtifactManifest(alloc, input.document_key, command.producer_name)) orelse return error.TestUnexpectedResult;
+            defer inspection.deinit(alloc);
+            try std.testing.expectEqualStrings("graph_cycle", inspection.last_error_code.?);
+            var listed = try source.listDocumentArtifactManifests(alloc, input.document_key);
+            defer listed.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), listed.artifacts.len);
+            try std.testing.expectEqualStrings(inspection.manifest_json, listed.artifacts[0].manifest_json);
+            const diagnostic = try std.json.parseFromSliceLeaky(std.json.Value, a, inspection.manifest_json, .{});
+            try std.testing.expectEqualStrings("missing", diagnostic.object.get("output_status").?.string);
+            try std.testing.expectEqualStrings(&std.fmt.bytesToHex(command.publication_digest, .lower), diagnostic.object.get("latest_rejection").?.object.get("candidate").?.string);
         }
     }
 }

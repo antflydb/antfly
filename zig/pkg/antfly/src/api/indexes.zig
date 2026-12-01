@@ -181,6 +181,16 @@ fn storedIndexConfigForMutationAlloc(
         return try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(requested, .{})});
     }
     if (existing) |current| {
+        if (@import("antfly_local_sources").api_index_metadata.declaresDag(requested)) {
+            const old = try table_index_config.extractIndexConfigJson(alloc, index_name, current);
+            defer alloc.free(old);
+            const next = try table_index_config.extractIndexConfigJson(alloc, index_name, requested);
+            defer alloc.free(next);
+            if (try @import("antfly_local_sources").api_index_metadata.isDagPromotion(alloc, old, next)) {
+                const generation = coverage_policy_mod.incarnation(current) orelse internal_keys.derivedCoverageGeneration(old);
+                return coverage_policy_mod.withIncarnationAlloc(alloc, requested, generation);
+            }
+        }
         if (coverage_policy_mod.incarnation(current)) |current_incarnation| {
             const exact_match = try equivalentIndexConfigValues(alloc, index_name, current, requested);
             const output_match = if (exact_match)
@@ -8417,6 +8427,24 @@ fn consumerTests() type {
             const stored = (try encodeSingleIndexConfig(std.testing.allocator, indexes_json, "relations_graph")).?;
             defer std.testing.allocator.free(stored);
             try ant_json.testing.expectEqualJsonText(std.testing.allocator, expected, stored);
+        }
+
+        test "graph topology promotion keeps accepted edge incarnation until a producer changes" {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const old = try addIndexToTableIndexesJson(a, "{}", "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"parents"}]}
+            );
+            const promoted = try addIndexToTableIndexesJson(a, old, "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"parents","topology":"dag"}]}
+            );
+            const replaced = try addIndexToTableIndexesJson(a, old, "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"new_parents","topology":"dag"}]}
+            );
+            const original = coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, old, "g")).?.config).?;
+            try std.testing.expectEqual(original, coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, promoted, "g")).?.config).?);
+            try std.testing.expect(original != coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, replaced, "g")).?.config).?);
         }
 
         test "identical index mutation retries preserve coverage incarnation" {

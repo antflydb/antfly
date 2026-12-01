@@ -16587,24 +16587,28 @@ pub const DataServer = struct {
 
         var requested: std.AutoHashMapUnmanaged(DagAuthority.Digest, [24]u8) = .empty;
         var authorities: std.AutoHashMapUnmanaged([24]u8, void) = .empty;
+        var expected_bindings: ?[]const DagInventory.BoundDagDomain = null;
         for (source_groups) |group_id| {
             const selected = groups.fetchRemove(group_id) orelse continue;
             const index = selected.value orelse return error.TopologyChanged;
             const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[index])));
             const bindings = self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
                 return classifyDagEvidenceError(&deadline, err);
-            for (bindings) |binding| {
-                const domain = try requested.getOrPut(scratch, binding.id);
-                if (domain.found_existing) {
-                    if (!std.mem.eql(u8, domain.value_ptr, &binding.authority_namespace)) return error.GraphConstraintOwnerChanged;
-                } else {
-                    domain.value_ptr.* = binding.authority_namespace;
-                    if (requested.count() > 64) return error.GraphConstraintCapacity;
+            if (bindings.len == 0) return error.GraphConstraintNotReady;
+            if (expected_bindings) |expected| {
+                if (expected.len != bindings.len) return error.GraphConstraintNotReady;
+                for (expected, bindings) |left, right| {
+                    if (!std.mem.eql(u8, &left.id, &right.id)) return error.GraphConstraintNotReady;
+                    if (!std.mem.eql(u8, &left.authority_namespace, &right.authority_namespace)) return error.GraphConstraintOwnerChanged;
                 }
+                continue;
+            }
+            expected_bindings = bindings;
+            for (bindings) |binding| {
+                try requested.putNoClobber(scratch, binding.id, binding.authority_namespace);
                 try authorities.put(scratch, binding.authority_namespace, {});
             }
         }
-        if (requested.count() == 0) return &.{};
         var owners: std.ArrayList(Owner) = .empty;
         for (snapshot.ranges) |range| {
             if (authorities.count() == 0) break;
@@ -16616,7 +16620,7 @@ pub const DataServer = struct {
                 return classifyDagEvidenceError(&deadline, err)) orelse return error.GraphConstraintNotReady;
             var votes: std.ArrayList(antfly.db.types.DagDomainPrepare) = .empty;
             for (plan.domains) |vote| {
-                const namespace = requested.get(vote.domain) orelse continue;
+                const namespace = requested.get(vote.domain) orelse return error.GraphConstraintNotReady;
                 if (!std.mem.eql(u8, &namespace, &route.namespace)) return error.GraphConstraintOwnerChanged;
                 try votes.append(scratch, vote);
                 _ = requested.remove(vote.domain);
@@ -17133,14 +17137,18 @@ pub const DataServer = struct {
             }.less);
             // Inspect every source before acquiring any durable cut. The
             // ordered scan repeats this validation under its source fence.
+            var source_revisions = std.crypto.hash.sha2.Sha256.init(.{});
             for (sources) |source| {
                 try budget.checkpoint();
-                if (std.mem.eql(u8, &source.namespace, &route.namespace)) continue;
                 var reply_bytes: usize = 32;
-                _ = try self.readDagActivationControlBounded(a, table, cancellation, ?DagInventory.Command, source, .{
+                const revision = try self.readDagActivationControlBounded(a, table, cancellation, u64, source, .{
                     .mode = @as(enum { dag_activation_candidate }, .dag_activation_candidate),
-                    .dag_candidate = DagEffects.CandidateRequest{ .namespace = source.namespace, .index_name = name, .generation = generation, .config_json = "{}", .preflight_source = true },
+                    .dag_candidate = DagEffects.CandidateRequest{ .namespace = source.namespace, .index_name = name, .generation = generation, .config_json = "{}", .preflight_source = true, .return_source_revision = true },
                 }, &reply_bytes);
+                source_revisions.update(&source.namespace);
+                var version: [8]u8 = undefined;
+                std.mem.writeInt(u64, &version, revision, .big);
+                source_revisions.update(&version);
             }
             const domains = try a.alloc(DagEffects.ScanDomain, types.items.len);
             for (types.items, domains) |edge, *domain| {
@@ -17162,7 +17170,8 @@ pub const DataServer = struct {
                 }
             }.less);
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
-            hash.update("antfly/dag/catalog-attempt/v1");
+            hash.update("antfly/dag/catalog-attempt/v2");
+            hash.update(&source_revisions.finalResult());
             hash.update(&table_id);
             hash.update(&candidate.binding.digest);
             hash.update(&route.namespace);
@@ -17171,12 +17180,13 @@ pub const DataServer = struct {
             std.mem.writeInt(u64, numbers[8..16], route.fence.topology_epoch, .big);
             hash.update(&numbers);
             const manifest = try DagEffects.ScanManifest.init(domains, route.namespace, hash.finalResult());
-            _ = try self.advanceDagActivationJob(a, table, manifest, route, sources, candidate, &.{.{ .table_identity = table_id, .index_name = name, .edge_types = types.items }}, .{
+            const progress = try self.advanceDagActivationJob(a, table, manifest, route, sources, candidate, &.{.{ .table_identity = table_id, .index_name = name, .edge_types = types.items }}, .{
                 .fence = manifest.fence,
                 .catalog_digest = candidate.binding.digest,
                 .catalog_epoch = candidate.binding.epoch,
                 .owner_epoch = 1,
             }, cancellation);
+            if (progress.phase == .rejected_cycle or progress.phase == .superseded) continue;
             return;
         }
     }
@@ -17238,6 +17248,41 @@ pub const DataServer = struct {
         if (route.fence.topology_epoch != pinned.topology_epoch or route.fence.table_id != pinned.table_id or
             route.fence.metadata_group_id != pinned.metadata_group_id or !std.meta.eql(route.fence.metadata_incarnation, pinned.metadata_incarnation))
             return error.TopologyChanged;
+        if (route.fence.catalog_revision != pinned.catalog_revision and switch (progress.phase) {
+            .acquire, .scan, .publish => true,
+            else => false,
+        }) {
+            const local = @import("antfly_local_sources");
+            const catalog = self.write_source.catalog;
+            var budget = catalog.budget(null);
+            budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+            budget.cancellation = cancellation;
+            var descriptor = (try @import("../api/table_catalog.zig").tableGroupDescriptorProjectionControlled(scratch, catalog, table_name, route.fence.route.group_id, budget)) orelse return error.TopologyChanged;
+            defer descriptor.deinit(scratch);
+            const observation = descriptor.catalog_observation orelse return error.GraphConstraintNotReady;
+            if (observation.revision != route.fence.catalog_revision or observation.metadata_group_id != pinned.metadata_group_id or
+                !std.meta.eql(observation.metadata_incarnation, pinned.metadata_incarnation) or descriptor.table_id != pinned.table_id)
+                return error.TopologyChanged;
+            if (descriptor.restore != null) return error.GraphConstraintNotReady;
+            const indexes = try std.json.parseFromSliceLeaky(std.json.Value, scratch, descriptor.indexes_json, .{});
+            if (indexes != .object) return error.InvalidIndexConfig;
+            const still_declared = for (plan.domains) |domain| {
+                const root = domain.roots[0];
+                const definition = indexes.object.get(root.index_name) orelse break false;
+                if (!local.api_index_metadata.declaresDag(definition)) break false;
+                const config = try local.metadata_local_index_reconcile.extractIndexConfigJsonForKind(scratch, root.index_name, .graph, definition);
+                const generation = local.api_coverage_policy.incarnation(definition) orelse local.storage_internal_keys.derivedCoverageGeneration(config);
+                if (generation != root.generation or !std.mem.eql(u8, config, try plan.catalog.catalogs.graphConfig(root.index_name, root.generation))) break false;
+            } else true;
+            if (!still_declared) {
+                var abandoned = progress;
+                abandoned.phase = .abandon_catalog;
+                try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+                    .dag_source_fence = .{ .namespace = route.namespace, .action = .activation_job, .fence = manifest.fence, .activation_job = .{ .expected = progress, .next = abandoned } },
+                }, cancellation);
+                return abandoned;
+            }
+        }
         const sources = try scratch.dupe(DagActivationRoute, plan.source_routes);
         for (sources) |*source| source.fence.catalog_revision = route.fence.catalog_revision;
         return self.advanceDagActivationJob(alloc, table_name, manifest, route, sources, plan.catalog, plan.targets, progress, cancellation);

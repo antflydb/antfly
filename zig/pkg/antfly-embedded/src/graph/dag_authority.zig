@@ -118,7 +118,7 @@ pub const JobProgress = struct {
     catalog_digest: Digest,
     catalog_epoch: u64,
     owner_epoch: u64,
-    phase: enum { acquire, scan, publish, release, complete, abandon_cycle, rejected_cycle } = .acquire,
+    phase: enum { acquire, scan, publish, release, complete, abandon_cycle, rejected_cycle, abandon_catalog, superseded } = .acquire,
     next_domain: usize = 0,
 
     pub fn advance(
@@ -136,6 +136,7 @@ pub const JobProgress = struct {
             .acquire => self.next_domain != 0,
             .scan, .abandon_cycle, .rejected_cycle => self.next_domain >= manifest.domains.len,
             .publish, .release, .complete => self.next_domain != manifest.domains.len,
+            .abandon_catalog, .superseded => self.next_domain > manifest.domains.len,
         }) return error.InvalidDagMutation;
 
         var next = self;
@@ -167,7 +168,11 @@ pub const JobProgress = struct {
                 try port.release();
                 next.phase = .rejected_cycle;
             },
-            .complete, .rejected_cycle => {},
+            .abandon_catalog => {
+                try port.release();
+                next.phase = .superseded;
+            },
+            .complete, .rejected_cycle, .superseded => {},
         }
         return next;
     }
@@ -177,6 +182,24 @@ pub const ActivationJobUpdate = struct {
     expected: ?JobProgress = null,
     next: JobProgress,
     plan_json: ?[]const u8 = null,
+
+    pub const Index = struct { name: []const u8, generation: u64 };
+    const index_prefix = "\x00\x00__metadata__:dag-activation-index:";
+    fn indexKey(index: Index) [index_prefix.len + 32]u8 {
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        var number: [8]u8 = undefined;
+        std.mem.writeInt(u64, &number, index.generation, .big);
+        hasher.update(&number);
+        hasher.update(index.name);
+        var digest: Digest = undefined;
+        hasher.final(&digest);
+        return index_prefix.* ++ digest;
+    }
+    pub fn forIndex(alloc: std.mem.Allocator, txn: anytype, index: Index) !?JobProgress {
+        const raw = txn.get(&indexKey(index)) catch |err| if (err == error.NotFound) return null else return err;
+        if (raw.len != 32) return error.InvalidDagAuthority;
+        return read(alloc, txn, raw[0..32].*);
+    }
 
     pub const max_plan_bytes = 2 * 1024 * 1024;
     pub const pending_page_size = 64;
@@ -250,16 +273,17 @@ pub const ActivationJobUpdate = struct {
             const same_position = expected.next_domain == self.next.next_domain;
             const advances_domain = self.next.next_domain > expected.next_domain and self.next.next_domain - expected.next_domain == 1;
             const advances_phase = switch (expected.phase) {
-                .acquire => self.next.phase == .scan and same_position,
+                .acquire => (self.next.phase == .scan or self.next.phase == .abandon_catalog) and same_position,
                 .scan => switch (self.next.phase) {
                     .scan, .publish => advances_domain,
-                    .abandon_cycle => same_position,
+                    .abandon_cycle, .abandon_catalog => same_position,
                     else => false,
                 },
-                .publish => self.next.phase == .release and same_position,
+                .publish => (self.next.phase == .release or self.next.phase == .abandon_catalog) and same_position,
                 .release => self.next.phase == .complete and same_position,
                 .abandon_cycle => self.next.phase == .rejected_cycle and same_position,
-                .complete, .rejected_cycle => false,
+                .abandon_catalog => self.next.phase == .superseded and same_position,
+                .complete, .rejected_cycle, .superseded => false,
             };
             if (!advances_phase) return error.InvalidDagMutation;
         } else if (self.next.phase != .acquire or self.next.next_domain != 0) return error.InvalidDagMutation;
@@ -281,13 +305,24 @@ pub const ActivationJobUpdate = struct {
         if (self.plan_json) |plan| {
             const plan_id = plan_prefix.* ++ fence.activation;
             try txn.put(&plan_id, plan);
+            // Earlier private clients may supply an opaque plan. Native hosted
+            // plans carry immutable source selectors for each scanned domain.
+            const Shape = struct { domains: []const struct { roots: []const struct { index_name: []const u8, generation: u64 } } = &.{} };
+            if (std.json.parseFromSlice(Shape, alloc, plan, .{ .ignore_unknown_fields = true })) |parsed| {
+                defer parsed.deinit();
+                for (parsed.value.domains) |domain_plan| {
+                    if (domain_plan.roots.len == 0) return error.InvalidDagMutation;
+                    const root = domain_plan.roots[0];
+                    try txn.put(&indexKey(.{ .name = root.index_name, .generation = root.generation }), &fence.activation);
+                }
+            } else |err| if (err == error.OutOfMemory) return err;
         }
         const raw = try std.json.Stringify.valueAlloc(alloc, self.next, .{ .emit_strings_as_arrays = true });
         defer alloc.free(raw);
         try txn.put(&jobKey(fence.activation), raw);
         const pending_key = pending_prefix.* ++ fence.activation;
         switch (self.next.phase) {
-            .complete, .rejected_cycle => try txn.delete(&pending_key),
+            .complete, .rejected_cycle, .superseded => try txn.delete(&pending_key),
             .acquire => try txn.put(&pending_key, "1"),
             else => {},
         }
@@ -381,6 +416,7 @@ pub const SourceFenceCommand = struct {
         Storage.create(txn, scan.domain, scan.owner_epoch) catch |err| {
             if (err != error.GraphConstraintAlreadyExists) return err;
         };
+        if (!try Contributions.clearSupersededPage(alloc, txn, scan.domain, scan.owner_epoch, self.fence.snapshot)) return;
         try Contributions.beginActivation(txn, scan.domain, scan.owner_epoch, self.fence.snapshot);
         try Contributions.pinActivationRootCount(txn, scan.domain, count);
     }
@@ -1436,6 +1472,42 @@ pub const Contributions = struct {
         try txn.put(&(activation_root_count_prefix.* ++ id), &bytes);
     }
 
+    // A new cut may reuse an uncertified domain after the old attempt released
+    // its fences. Delete only unpublished scan rows in bounded transactions.
+    // Seeking the first remaining key makes every cleanup page restartable.
+    fn clearSupersededPage(alloc: A, txn: anytype, id: Digest, epoch: u64, snapshot: Digest) !bool {
+        const prior = (try readActivationProgress(txn, id)) orelse return true;
+        if (std.meta.eql(prior.snapshot, snapshot)) return true;
+        _ = try activationState(txn, id, epoch);
+        try SourceFence.requireSnapshot(txn, snapshot);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var removals: std.ArrayList([]const u8) = .empty;
+        var bytes: usize = 0;
+        {
+            const Handle = @typeInfo(@TypeOf(txn)).pointer.child;
+            var cursor = if (comptime @hasDecl(Handle, "openPhysicalCursorAdapter")) try txn.openPhysicalCursorAdapter() else try txn.openCursor();
+            defer cursor.close();
+            outer: for ([_][]const u8{ Adjacency.prefix, Membership.prefix, prefix }) |family| {
+                const scoped = try std.mem.concat(a, u8, &.{ family, &id });
+                var row = try cursor.seekAtOrAfter(scoped);
+                while (row) |item| : (row = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, item.key, scoped)) break;
+                    if (item.key.len > 512 * 1024) return error.GraphConstraintCapacity;
+                    if (removals.items.len >= 128 or bytes + item.key.len > 512 * 1024) break :outer;
+                    try removals.append(a, try a.dupe(u8, item.key));
+                    bytes += item.key.len;
+                }
+            }
+        }
+        for (removals.items) |row_key| try txn.delete(row_key);
+        if (removals.items.len != 0) return false;
+        try txn.delete(&activationKey(id));
+        txn.delete(&(activation_root_count_prefix.* ++ id)) catch |err| if (err != error.NotFound) return err;
+        return true;
+    }
+
     pub fn activationSnapshot(txn: anytype, id: Digest, epoch: u64) !?Digest {
         _ = try activationState(txn, id, epoch);
         const progress = (try readActivationProgress(txn, id)) orelse return null;
@@ -1516,7 +1588,7 @@ pub const Contributions = struct {
         if (state.phase != .validating or state.revision != 0) return error.GraphConstraintNotReady;
         const root_count = try activationRootCount(txn, id);
         const progress = (try readActivationProgress(txn, id)) orelse return null;
-        if (!std.mem.eql(u8, &progress.snapshot, &fence.snapshot)) return error.GraphConstraintRevisionChanged;
+        if (!std.mem.eql(u8, &progress.snapshot, &fence.snapshot)) return null;
         return .{
             .domain = id,
             .fence = current,

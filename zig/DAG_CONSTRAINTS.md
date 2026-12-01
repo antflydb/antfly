@@ -86,8 +86,9 @@ a fenced scan through pinned group routes, using read-index lookups and ordered
 authority proposals for initialization, owner takeover, and page commits.
 Hosted readers use the pinned group route for local or authenticated remote
 lookups. Remote activation controls use the authenticated document-read POST
-route with a bound sized for a physical cursor. Distributed activation still
-needs a durable scheduler. The hosted acquisition step validates the pinned
+route with a bound sized for a physical cursor. The data leader discovers
+metadata declarations and unfinished activation jobs through its maintenance
+sweep. The hosted acquisition step validates the pinned
 routing footprint before proposing the authority fence and each distinct source
 fence. A retry of the same attempt can reuse fences already acquired.
 After recording a terminal decision, the hosted cleanup step releases source
@@ -214,8 +215,12 @@ newer cycle rejection. A later valid publication clears the coverage failure and
 provides a newer proof. Transient responses preserve the cycle record.
 Co-located capacity and authority readiness failures advance the apply watermark
 and retain immutable uploads for retry. A cross-shard cycle rejection resolves through the ordered decision and
-source upload custody. Configurable candidate history retention still needs
-qualification.
+source upload custody. Document artifact inspection retains the latest
+semantic rejection per source document and graph index incarnation. Both the
+named and list endpoints return its candidate digest, configuration digest,
+source version and output status. A prior accepted output is stale until a
+later publication by the same producer repairs it, including across catalog
+epochs. The inspection record contains no witness node identifiers.
 
 Generated output must first enter private candidate storage, outside the current
 accepted artifact namespace. A candidate binds source revisions, producer recipe,
@@ -246,6 +251,16 @@ every node against current authorization and disclose no path if any node is
 inaccessible. Do not copy raw witness data to public logs, metrics or errors.
 
 ## Activation, lifecycle and runtime admission
+
+An in-place promotion that changes only an unconstrained edge type to DAG
+preserves the existing index incarnation. The authority scans its existing
+physical contributions and source rows before the projection can adopt the
+certified declaration. The physical projection must match the certified
+configuration as well as its generation. A changed or removed declaration
+abandons unpublished work. Publication advances the job to remote binding
+installation in the same transaction as its authority certificate.
+A new scan after a rejected attempt removes uncertified contribution rows
+in bounded pages under its own fence. It leaves active authorities intact.
 
 Existing-state activation needs a bounded, resumable scan of authoritative
 contributions, a stable snapshot and persisted traversal/cursor state. Fence

@@ -13261,6 +13261,35 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, false, admission, null, null);
     }
 
+    /// A certified integrity-only promotion reuses the open physical graph and
+    /// every accepted contribution. Its physical adjacency rules are identical.
+    pub fn promoteDagPolicy(self: *IndexManager, store: anytype, cfg: types.IndexConfig) !bool {
+        self.catalog_mutex.lockExclusive();
+        defer self.catalog_mutex.unlockExclusive();
+        const entry = self.graphIndex(cfg.name) orelse return false;
+        if (coverageGenerationForConfig(entry.config) != coverageGenerationForConfig(cfg) or
+            !try @import("../../../api/index_metadata.zig").isDagPromotion(self.alloc, entry.config.config_json, cfg.config_json)) return false;
+        var runtime_store = try initRuntimeStore(self.alloc, store);
+        defer runtime_store.deinit();
+        {
+            var read = try runtime_store.store.beginRead();
+            defer read.abort();
+            try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&read);
+            const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) orelse return error.GraphConstraintNotReady;
+            try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+        }
+        const old = entry.config;
+        const json = try self.alloc.dupe(u8, cfg.config_json);
+        errdefer self.alloc.free(json);
+        entry.config.config_json = json;
+        entry.config.coverage_config_fingerprint = null;
+        errdefer entry.config = old;
+        try populateCoverageConfigFingerprint(self.alloc, &entry.config);
+        try self.persistCatalog(store);
+        self.alloc.free(old.config_json);
+        return true;
+    }
+
     /// Construct the new graph privately, then publish ownership transfer,
     /// old retirement and cleanup debt in the same transaction as admission.
     pub fn replaceGraphWithAtomicMutation(self: *IndexManager, store: anytype, old: []const u8, cfg: types.IndexConfig, admission: ?AtomicCatalogMutation, prepared: ?*?DetachedIndex) !void {

@@ -119,6 +119,42 @@ def _create_stateful_table(api, table_name: str, **kwargs) -> dict:
     return created
 
 
+def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(
+    stateful_api,
+):
+    api = stateful_api
+    table = f"dag_taxonomy_{time.time_ns()}"
+    _create_stateful_table(api, table, num_shards=2)
+    _batch_write_stateful(api, table, inserts={"a": {"parents": ["b", "c"]}})
+    _create_index(
+        api,
+        table,
+        "taxonomy",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        },
+    )
+    ready = wait_until(
+        lambda: ready_index_status(api.get_index(table, "taxonomy"), until="queryable"),
+        timeout_s=120,
+        interval_s=0.5,
+        retry_not_found=True,
+    )
+    assert ready, api.get_index(table, "taxonomy")
+    path = f"/tables/{table}/batch"
+    for key, parent in (("b", "a"), ("c", "a"), ("self", "self")):
+        response = api._request("POST", path, {"inserts": {key: {"parents": parent}}})
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "graph_cycle", response.text
+
+    accepted = api.batch_write(table, inserts={"a": {}, "b": {"parents": "a"}})
+    assert accepted["inserted"] == 2
+    opposite = api._request("POST", path, {"inserts": {"a": {"parents": "b"}}})
+    assert opposite.status_code == 409, opposite.text
+    assert opposite.json()["code"] == "graph_cycle"
+
+
 def test_stateful_incoming_traversals_preserve_path_enumeration(stateful_api):
     api = stateful_api
     table = f"graph_capability_{time.time_ns()}"

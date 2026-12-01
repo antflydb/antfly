@@ -1055,21 +1055,24 @@ pub fn stageRejection(txn: anytype, command: Command, index: u64, reason: Reject
     std.mem.writeInt(u64, raw[37..45], index, .little);
     std.crypto.hash.Blake3.hash(raw[0..45], raw[45..77], .{});
     if (reason != .graph_cycle) return txn.put(&rejectionSlotKey(command, .retry), &raw);
-    try stageCycleSlot(txn, command, responseSource(command), .cycle, index, &raw);
+    _ = try stageCycleSlot(txn, command, responseSource(command), .cycle, index, &raw);
     if (command.producer_kind != .graph) return;
     const owners = try command.outputSources();
     for (command.sources, 0..) |source, source_index| {
-        if (owners.isSet(source_index)) try stageCycleSlot(txn, command, source, .output_cycle, index, &raw);
+        if (!owners.isSet(source_index)) continue;
+        if (!try stageCycleSlot(txn, command, source, .output_cycle, index, &raw)) continue;
+        try @import("artifact_graph_failure.zig").stage(txn, command, source, index);
     }
 }
 
-fn stageCycleSlot(txn: anytype, command: Command, source: Source, slot: RejectionSlot, index: u64, raw: *const [77]u8) !void {
+fn stageCycleSlot(txn: anytype, command: Command, source: Source, slot: RejectionSlot, index: u64, raw: *const [77]u8) !bool {
     const key = rejectionKeyForSource(command, source, slot);
     if (try readRejectionSlot(txn, &key, slot)) |existing| {
         // Preserve the first terminal response and keep newer source failures.
-        if (std.mem.eql(u8, &existing.publication_digest, &command.publication_digest) or existing.applied_index >= index) return;
+        if (std.mem.eql(u8, &existing.publication_digest, &command.publication_digest) or existing.applied_index >= index) return false;
     }
     try txn.put(&key, raw);
+    return true;
 }
 
 /// Read the last terminal DAG rejection for the command's response slot.
@@ -1235,6 +1238,7 @@ pub fn stageReceipts(txn: anytype, command: Command, sequence: u64) !void {
 /// revalidate inputs and postimages in this same writer transaction.
 pub fn stageSelectedReceipts(txn: anytype, command: Command, input_digest: Digest, owners: std.StaticBitSet(max_source_documents), sequence: u64) !void {
     if (sequence == 0 or command.sources.len > max_source_documents) return error.InvalidBatchRequest;
+    const track_dag = command.producer_kind == .graph and try LocalDagBinding.hasBindings(txn);
     for (command.sources, 0..) |source, source_index| {
         if (!owners.isSet(source_index)) continue;
         const key = receiptKey(command, source);
@@ -1248,6 +1252,7 @@ pub fn stageSelectedReceipts(txn: anytype, command: Command, input_digest: Diges
         @memcpy(raw[84 + Position.encoded_len ..][0..32], &input_digest);
         std.crypto.hash.Blake3.hash(raw[0 .. receipt_bytes - 32], raw[receipt_bytes - 32 ..], .{});
         try txn.put(&key, &raw);
+        if (track_dag) try @import("artifact_graph_failure.zig").stageAcceptance(txn, command, source, sequence);
     }
     // A successful retry supersedes its temporary rejection, atomically with
     // acceptance. Do not erase another command's response in the shared slot.
@@ -2397,6 +2402,28 @@ test "ordered artifact inventory publication coverage is point bounded idempoten
     second_owner_only.publication_digest = second_owner_only.digest();
     try stageRejection(&txn, second_owner_only, 19, .graph_cycle);
     try std.testing.expectError(error.GraphCycle, requireUnrejectedGraphCandidate(&txn, graph));
+
+    // Keep last-good status and semantic failure provenance across unrelated
+    // catalog changes, even though each epoch has a different receipt key.
+    const inspection = @import("artifact_graph_failure.zig");
+    try txn.put(LocalDagBinding.present_key, "1");
+    var new_epoch = graph;
+    new_epoch.authority_epoch += 1;
+    new_epoch.publication_digest = new_epoch.digest();
+    try stageReceipts(&txn, new_epoch, 20);
+    new_epoch.authority_epoch += 1;
+    new_epoch.publication_digest = new_epoch.digest();
+    try stageRejection(&txn, new_epoch, 21, .graph_cycle);
+    var stale = (try inspection.inspect(alloc, &txn, graph.namespace, graph.producer_generation, graph.producer_name, sources[0].document_key)).?;
+    defer stale.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, stale.manifest_json, "\"output_status\":\"stale\"") != null);
+    new_epoch.authority_epoch += 1;
+    new_epoch.publication_digest = new_epoch.digest();
+    try stageReceipts(&txn, new_epoch, 22);
+    var repaired = (try inspection.inspect(alloc, &txn, graph.namespace, graph.producer_generation, graph.producer_name, sources[0].document_key)).?;
+    defer repaired.deinit(alloc);
+    try std.testing.expect(repaired.last_error_code == null);
+    try std.testing.expect(std.mem.indexOf(u8, repaired.manifest_json, "\"output_status\":\"repaired\"") != null);
 
     graph.publication_digest = @splat(92);
     try requireUnrejectedGraphCandidate(&txn, graph);

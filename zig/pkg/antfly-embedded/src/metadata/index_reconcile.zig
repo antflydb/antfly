@@ -424,7 +424,21 @@ pub fn ensureIndexDefinition(
     };
     const existing = findIndexConfig(current, name);
     if (existing) |existing_cfg| {
-        if (existing_cfg.kind == .graph and kind == .graph) return;
+        if (existing_cfg.kind == .graph and kind == .graph) {
+            if (existing_cfg.coverage_generation == desired.coverage_generation and
+                !std.mem.eql(u8, existing_cfg.config_json, desired.config_json) and
+                try @import("../api/index_metadata.zig").isDagPromotion(alloc, existing_cfg.config_json, desired.config_json))
+            {
+                _ = db.admitManagedIndex(desired) catch |err| switch (err) {
+                    error.GraphConstraintNotReady => {
+                        summary.pending += 1;
+                        return;
+                    },
+                    else => return err,
+                };
+            }
+            return;
+        }
         // Only public external definitions identify the legacy lowering.
         // Raw storage configs may use the same field as a direct vector input.
         const public_external = !storage_config and config_value == .object and
@@ -456,7 +470,9 @@ pub fn ensureIndexDefinition(
         .coverage_generation = desired.coverage_generation,
     };
     const repair_id = db.admitManagedIndex(admitted) catch |err| switch (err) {
-        error.IndexArtifactCleanupPending => {
+        // The owner must stay available to its private fenced scanner while
+        // the hosted activation worker is certifying a new graph declaration.
+        error.GraphConstraintNotReady, error.IndexArtifactCleanupPending => {
             summary.pending += 1;
             return;
         },
