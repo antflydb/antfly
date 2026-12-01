@@ -285,6 +285,13 @@ pub const Pool = struct {
     /// Incompatible requests wait for a new epoch rather than growing a live
     /// bank. FIFO admission prevents compatible refills from starving them.
     pub fn joinBoundedMatching(self: *Pool, control: Control, capacity: usize, max_epoch_joins: usize, factory: *anyopaque, create: *const fn (*anyopaque) anyerror!*anyopaque, destroy: *const fn (*anyopaque) void, comptime compatible: fn (*const anyopaque, *const anyopaque) bool) !Lease {
+        return self.joinBoundedWithCapacity(control, capacity, max_epoch_joins, factory, create, destroy, compatible, null);
+    }
+
+    /// A funded device window may be smaller than the configured HTTP
+    /// concurrency. The callback reads immutable owner metadata under the
+    /// pool mutex; waiters occupy no device slots until an earlier PAGE leaves.
+    pub fn joinBoundedWithCapacity(self: *Pool, control: Control, capacity: usize, max_epoch_joins: usize, factory: *anyopaque, create: *const fn (*anyopaque) anyerror!*anyopaque, destroy: *const fn (*anyopaque) void, comptime compatible: fn (*const anyopaque, *const anyopaque) bool, comptime fundedCapacity: ?*const fn (*const anyopaque) usize) !Lease {
         if (capacity == 0 or capacity > max_capacity or max_epoch_joins < capacity or max_epoch_joins > 256) return error.InvalidReaderCapacity;
         var waiter = Waiter{ .io = control.io };
         var attached = false;
@@ -304,7 +311,8 @@ pub const Pool = struct {
             if (first and self.drain != .retiring and self.context != null and !compatible(self.context.?, factory)) self.drain = .{ .incompatible = &waiter };
             // Bound each epoch as well as its instantaneous occupancy so a
             // permanent stream cannot monopolize the model execution lane.
-            if (first and !self.creating and self.drain == .open and self.users + self.retiring < capacity and (self.context == null or self.joins < self.max_epoch_joins)) {
+            const live = if (fundedCapacity) |funded| if (self.context) |ctx| @min(capacity, funded(ctx)) else capacity else capacity;
+            if (first and !self.creating and self.drain == .open and self.users + self.retiring < live and (self.context == null or self.joins < self.max_epoch_joins)) {
                 const new_epoch = self.context == null;
                 if (new_epoch) {
                     self.creating = true;
@@ -579,6 +587,37 @@ test "LightOnOCR3 shared vision peak preserves caps and reservations across page
     try std.testing.expectEqual(@as(usize, 0), peak.count);
     for (1..65) |target| try peak.grow(target, &controller, Factory.acquire);
     try std.testing.expectError(error.ResourceLimitExceeded, peak.grow(65, &controller, Factory.acquire));
+}
+
+test "reader pool queues at actual funded KV capacity even if HTTP asks for a wider window" {
+    const Bank = struct {
+        pool: Pool = .{},
+        waits: usize = 0,
+        fn create(raw: *anyopaque) !*anyopaque {
+            return raw;
+        }
+        fn destroy(_: *anyopaque) void {}
+        fn available(_: *const anyopaque) usize {
+            return 1;
+        }
+        fn interruptWhenQueued(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.pool.waiters != null) {
+                self.waits += 1;
+                return error.Cancelled;
+            }
+        }
+    };
+    var bank = Bank{};
+    {
+        var active = try bank.pool.joinBoundedWithCapacity(.{}, 8, 64, &bank, Bank.create, Bank.destroy, Pool.alwaysCompatible, Bank.available);
+        defer active.release();
+        try std.testing.expectError(error.Cancelled, bank.pool.joinBoundedWithCapacity(.{ .ptr = &bank, .check_fn = Bank.interruptWhenQueued }, 8, 64, &bank, Bank.create, Bank.destroy, Pool.alwaysCompatible, Bank.available));
+        try std.testing.expectEqual(@as(usize, 1), bank.waits);
+        try std.testing.expectEqual(@as(usize, 1), bank.pool.users);
+    }
+    var next = try bank.pool.joinBoundedWithCapacity(.{}, 8, 64, &bank, Bank.create, Bank.destroy, Pool.alwaysCompatible, Bank.available);
+    next.release();
 }
 
 test "LightOnOCR3 logical window keeps thirty-two independent leases bounded" {

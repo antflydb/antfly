@@ -10362,10 +10362,15 @@ pub const Node = struct {
             failure: ?anyerror = null,
             fn run(raw: *anyopaque) callconv(.c) void {
                 const scope: *@This() = @ptrCast(@alignCast(raw));
-                scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control) catch |err| {
-                    scope.failure = err;
+                var excluded_epoch: ?u64 = null;
+                while (true) {
+                    scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control, &excluded_epoch) catch |err| {
+                        if (err == error.ReaderEpochNeedsRetirement) continue;
+                        scope.failure = err;
+                        return;
+                    };
                     return;
-                };
+                }
             }
         };
         var scope = Scope{ .node = self, .model = model, .model_path = model_path, .image = image, .prompt = prompt, .max_tokens = max_tokens, .control = control };
@@ -10374,7 +10379,8 @@ pub const Node = struct {
         return scope.result.?;
     }
 
-    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl) !Qwen3VlReadResult {
+    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !Qwen3VlReadResult {
+        try control.check();
         const a = std.heap.smp_allocator;
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
         cfg.compact_qwen35_kv = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_COMPACT_KV");
@@ -10408,7 +10414,7 @@ pub const Node = struct {
         // Prepared and captured native paths have an f16 storage contract.
         // Compressed layouts use the ordinary paged decoder on the same device.
         const Features = LightOnStreamContext.ExecutionFeatures;
-        const features = if (kv_dtype == .f16)
+        var features = if (kv_dtype == .f16)
             Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows())
         else
             Features.forProfile(.conservative, cfg, self.lightOnReaderRows());
@@ -10424,32 +10430,37 @@ pub const Node = struct {
         // the epoch owns the bounded transient GPU workspace for that batch.
         const share_vision_peak = !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_DISABLE_SHARED_VISION_PEAK");
         const contract = try resolvedInferenceExecutorContract(self, "read", &model.manifest);
-        const physical_rows = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities);
+        var physical_rows = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities);
         const inspected_image = if (estimate.media_admission.prompt_images) |*prepared| prepared else return error.InvalidVisionLimits;
         var vision_limits = inspected_image.limits;
         vision_limits.metal_frame_blocks = features.vision_frame_blocks;
         vision_limits.metal_frame_pipeline = features.pipeline_vision;
-        if (backend == .metal and features.cpu_preprocess and features.resident_vision_budget and share_vision_peak and
-            !features.pipeline_vision and features.vision_frame_blocks > 1)
+        if (backend == .metal and features.prepared and features.cpu_preprocess and features.resident_vision_budget and
+            features.shared_decoder_scratch and !features.pipeline_vision)
         {
+            var resident: runtime.tier.memory.AdmissionAmounts = .{};
+            var other_weights: runtime.tier.memory.AdmissionAmounts = .{};
+            var planning_limits = limits;
             if (model.session.run_admission) |policy| {
-                // Resident weights may belong to other loaded models. Ignore
-                // transient peer leases here: their pages and shared peaks are
-                // explicitly included in the projected cohort below.
-                var resident = try policy.requiredResidency().total();
-                const admitted = policy.controller.snapshot();
-                resident.host_weight_bytes = @max(resident.host_weight_bytes, admitted.host_weight_bytes);
-                resident.backend_weight_bytes = @max(resident.backend_weight_bytes, admitted.backend_weight_bytes);
-                const fixed = try features.soloPagePlan(resident, memory.decoder_backend_peak, 0);
+                // Peer PAGEs and transient pools are excluded. Admission checks
+                // their actual occupancy after the physical schedule is chosen.
+                resident = try policy.requiredResidency().total();
+                const occupied = policy.controller.snapshot();
+                other_weights.host_weight_bytes = occupied.host_weight_bytes -| resident.host_weight_bytes;
+                other_weights.backend_weight_bytes = occupied.backend_weight_bytes -| resident.backend_weight_bytes;
                 const shared = policy.controller.sharedLimitsSnapshot();
-                const planning_limits = runtime.tier.memory.intersectAdmissionLimits(runtime.tier.memory.intersectAdmissionLimits(limits, policy.limits), .{
+                planning_limits = runtime.tier.memory.intersectAdmissionLimits(runtime.tier.memory.intersectAdmissionLimits(limits, policy.limits), .{
                     .host_limit_bytes = shared.host_limit_bytes,
                     .combined_limit_bytes = shared.unified_limit_bytes,
                     .kv_limit_bytes = shared.kv_limit_bytes,
                     .scratch_limit_bytes = shared.scratch_limit_bytes,
                 });
-                vision_limits.metal_frame_blocks = try memory.metalFrameBlocks(frame, features.vision_frame_blocks, features.vision_batch_items, @min(physical_rows, self.lightOnReaderWindow()), fixed, planning_limits);
+                if (comptime build_options.enable_metal) resident = try resident.merge(.{
+                    .host_scratch_bytes = try @import("../ops/metal_compute.zig").MetalCompute.ReaderEpochPark.metadataBytes(),
+                });
             }
+            vision_limits.metal_frame_blocks = try memory.selectMetalSchedule(&features, frame, @min(physical_rows, self.lightOnReaderWindow()), resident, other_weights, planning_limits, share_vision_peak);
+            physical_rows = features.scheduling_rows;
         }
         // Match generation's prompt-bounded resize, including a long output
         // request that leaves a smaller image budget. Unsupported grids remain
@@ -10473,24 +10484,9 @@ pub const Node = struct {
             .host_scratch_bytes = try memory.visionFrameHostPeak(retained_blocks, 1),
         });
         const decoder_workspace: ?@import("reader_workspace.zig").Decoder = if (backend == .cuda and features.shared_decoder_scratch) memory.decoder_workspace else null;
-        const solo_decoder_peak = if (decoder_workspace) |plan| try plan.peak(1) else memory.decoder_backend_peak;
         if (image.len > @min(readInlineSourceByteCap(self), contract.batch.max_encoded_media_bytes) or
             (try measureExecutorDecodedImages(&model.manifest, &.{image})) > (contract.batch.max_decoded_pixels orelse std.math.maxInt(u64)))
             return error.MicrobatchResourceLimitExceeded;
-        // Admission below waits for peers to retire, but this page's own
-        // shared peaks stay leased while it waits. Reject a plan that cannot
-        // fit even alone instead of returning retryable capacity errors.
-        const solo = try features.soloPagePlan(
-            amounts,
-            try std.math.add(usize, if (share_vision_peak) shared_vision_bytes else 0, solo_decoder_peak),
-            if (share_vision_peak) shared_vision_host_bytes else 0,
-        );
-        const solo_denial = solo.firstLimitExceeded(limits) catch return error.ResourceLimitExceeded;
-        if (solo_denial) |denial| {
-            var detail: [512]u8 = undefined;
-            std.log.warn("{s}", .{try lightOnSoloBudgetDenialMessage(&detail, denial)});
-            return error.ResourceLimitExceeded;
-        }
         const extended_epoch = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_EXTENDED_EPOCH");
         // Refill completed slots in the same resident epoch. The simultaneous
         // window and every GPU forward retain their existing independent caps.
@@ -10501,15 +10497,27 @@ pub const Node = struct {
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 reader_route=continuous backend={s} vision_publication_request_bytes={d} cpu_preprocess={} vision_frame_blocks={d}\n", .{ @tagName(backend), factory.vision_publication_bytes, features.cpu_preprocess, vision_limits.metal_frame_blocks });
         factory.kv_dtype = kv_dtype;
+        factory.exclude_epoch = excluded_epoch.*;
+        factory.adaptive_bank = true;
         factory.creator_page = .{ .amounts = amounts, .peak = if (share_vision_peak) shared_vision_bytes else null, .host_peak = if (share_vision_peak) shared_vision_host_bytes else 0 };
         try factory.describeKv(estimate.token_count, @intCast(max_tokens), self.lightOnReaderWindow(), kv_dtype);
         defer factory.deinitKv();
+        // A matching bank covers the PAGE's KV. The provider checks its
+        // actual physical bytes at cold reservation; a cold fallback checks
+        // the full PAGE. Both share the same intrinsic generation validator.
+        factory.validateSolo(if (factory.kv_descriptor != null) 0 else null) catch |err| {
+            if (err == error.ResourceLimitExceeded) if (control.admission_failure) |failure| if (failure.snapshot()) |denial| {
+                var detail: [512]u8 = undefined;
+                std.log.warn("{s}", .{try lightOnSoloBudgetDenialMessage(&detail, denial)});
+            };
+            return err;
+        };
         // Queue before admission and GPU allocation. Only active slots reserve
         // live resources; independently completed pages immediately free slots.
         // Logical occupancy can exceed the physical per-step contract. Every
         // page still acquires its own admission lease; the coordinator caps
         // each GPU forward at the contract's physical row limit.
-        var pool_lease = try model.native_reader_stream.joinBoundedMatching(control, self.lightOnReaderWindow(), epoch_page_limit, &factory, LightOnStreamContext.create, LightOnStreamContext.destroy, LightOnStreamContext.compatible);
+        var pool_lease = try model.native_reader_stream.joinBoundedWithCapacity(control, self.lightOnReaderWindow(), epoch_page_limit, &factory, LightOnStreamContext.create, LightOnStreamContext.destroy, LightOnStreamContext.compatible, LightOnStreamContext.fundedCapacity);
         var pool_owned = true;
         defer if (pool_owned) pool_lease.release();
         const ctx: *LightOnStreamContext = @ptrCast(@alignCast(pool_lease.context));
@@ -10528,6 +10536,13 @@ pub const Node = struct {
             try control.check();
             const observed_capacity = if (capacity) |controller| controller.capacityEpoch() else 0;
             const admitted = ctx.admitRegisteredPage(&factory, index, if (share_vision_peak) shared_vision_bytes else null, if (share_vision_peak) shared_vision_host_bytes else 0, page_amounts) catch |err| {
+                if (err == error.ReaderEpochNeedsRetirement) {
+                    // No request state has been published. Unregister and
+                    // release this pool lease before waiting for the old
+                    // epoch to drain; old pages can continue using it.
+                    excluded_epoch.* = ctx.execution_id;
+                    return err;
+                }
                 // Live-memory pressure is transient as peers retire. Keep the
                 // page queued without its per-page lease; never bypass a cap.
                 if (err != error.ResourceTemporarilyUnavailable) return err;
@@ -10690,15 +10705,44 @@ pub const Node = struct {
         return .{ .text = text, .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .native_execution_id = if (state.batched_decode_steps > 0) ctx.execution_id else 0, .max_native_step_items = state.max_native_step_items };
     }
 
+    // A multi-page read is atomic to its caller. Once any page is known to
+    // fail permanently, retrying a busy sibling cannot complete the request.
+    const ReaderPageFailures = struct {
+        mutex: std.atomic.Mutex = .unlocked,
+        cause: ?anyerror = null,
+        index: usize = 0,
+        detail: runtime.tier.memory.AdmissionFailure.Capture,
+
+        fn report(self: *@This(), index: usize, err: anyerror, page: *runtime.tier.memory.AdmissionFailure.Capture) void {
+            platform.sync.lockYielding(&self.mutex);
+            defer self.mutex.unlock();
+            if (self.cause) |prior| {
+                const busy = isTransientInferenceCapacityError(err);
+                const prior_busy = isTransientInferenceCapacityError(prior);
+                if ((busy and !prior_busy) or (busy == prior_busy and index >= self.index)) return;
+            }
+            self.index = index;
+            self.cause = err;
+            self.detail.failure.record(page.failure.snapshot());
+            self.detail.failure.recordContention(page.failure.contentionSnapshot());
+        }
+
+        // Called only after all worker threads join.
+        fn finish(self: *@This()) !void {
+            if (self.cause) |err| {
+                self.detail.publish(err);
+                return err;
+            }
+        }
+    };
+
     fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl) ![]Qwen3VlReadResult {
         const a = std.heap.smp_allocator;
         const values = try a.alloc(?Qwen3VlReadResult, images.len);
         defer a.free(values);
         @memset(values, null);
         defer for (values) |*value| if (value.*) |*item| item.deinit(a);
-        const failures = try a.alloc(?anyerror, images.len);
-        defer a.free(failures);
-        @memset(failures, null);
+        var failures = ReaderPageFailures{ .detail = .init(control.admission_failure) };
         const Task = struct {
             node: *Node,
             model: *model_manager_mod.LoadedModel,
@@ -10708,7 +10752,7 @@ pub const Node = struct {
             max_tokens: i32,
             control: InferenceExecutionControl,
             values: []?Qwen3VlReadResult,
-            failures: []?anyerror,
+            failures: *ReaderPageFailures,
             offset: usize,
             stride: usize,
             next_image: *std.atomic.Value(usize),
@@ -10720,11 +10764,14 @@ pub const Node = struct {
                 var i = if (task.static_assignment) task.offset else task.next_image.fetchAdd(1, .monotonic);
                 while (i < task.images.len) : (i = if (task.static_assignment) i + task.stride else task.next_image.fetchAdd(1, .monotonic)) {
                     if (task.capacity_refused.load(.acquire)) return;
-                    task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, task.control) catch |err| {
-                        task.failures[i] = err;
+                    var failure = runtime.tier.memory.AdmissionFailure.Capture.init(task.control.admission_failure);
+                    var page_control = task.control;
+                    page_control.admission_failure = failure.sink();
+                    task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, page_control) catch |err| {
+                        task.failures.report(i, err, &failure);
                         // This request cannot publish a partial response.
                         // Let active pages retire and leave the rest unplanned.
-                        if (err == error.ResourceTemporarilyUnavailable) {
+                        if (err == error.ResourceTemporarilyUnavailable or err == error.ResourceLimitExceeded) {
                             task.capacity_refused.store(true, .release);
                             return;
                         }
@@ -10741,7 +10788,7 @@ pub const Node = struct {
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
         defer for (threads[0..spawned]) |thread| thread.join();
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             if (count == 1) {
                 tasks[i].run();
             } else {
@@ -10751,7 +10798,7 @@ pub const Node = struct {
         }
         for (threads[0..spawned]) |thread| thread.join();
         spawned = 0;
-        for (failures) |failure| if (failure) |err| return err;
+        try failures.finish();
         const output = try allocator.alloc(Qwen3VlReadResult, images.len);
         var copied: usize = 0;
         errdefer {
@@ -33758,6 +33805,46 @@ fn lightOnSoloBudgetDenialMessage(buf: []u8, denial: runtime.tier.memory.Admissi
     return std.fmt.bufPrint(buf, "LightOnOCR3 read page exceeds the generation budget even when admitted alone limit={s} required_bytes={d} limit_bytes={d}; increase --{s}-budget-mb (standalone: --inference-{s}-budget-mb) or reduce image size or output tokens", .{
         limit, denial.requested_bytes, denial.limit_bytes, limit, limit,
     });
+}
+
+test "LightOn reader concurrent page failures publish the first permanent page's own budget" {
+    const Failure = runtime.tier.memory.AdmissionFailure;
+    var parent = Failure{};
+    var aggregate = Node.ReaderPageFailures{ .detail = .init(&parent) };
+    var page = Failure.Capture.init(&parent);
+    aggregate.report(0, error.ResourceTemporarilyUnavailable, &page);
+    for ([_]usize{ 5, 2, 4 }) |index| {
+        page.failure.record(.{ .limit = .combined, .requested_bytes = 100 + index, .limit_bytes = 100 });
+        aggregate.report(index, error.ResourceLimitExceeded, &page);
+    }
+    aggregate.report(1, error.ResourceTemporarilyUnavailable, &page);
+    try std.testing.expect(parent.snapshot() == null);
+    try std.testing.expectError(error.ResourceLimitExceeded, aggregate.finish());
+    try std.testing.expectEqual(@as(usize, 102), parent.snapshot().?.requested_bytes);
+    try std.testing.expectEqual(@as(usize, 2), aggregate.index);
+}
+
+test "LightOn reader hard admission reports the exact budget without advising an HTTP retry" {
+    const allocator = std.testing.allocator;
+    var request = try httpx.Request.init(allocator, .POST, "/ml/v1/read");
+    defer request.deinit();
+    var ctx = httpx.Context.init(allocator, std.testing.io, &request);
+    defer ctx.deinit();
+    var scope: AdmissionFailureScope = .{};
+    try scope.bind(&ctx);
+    defer scope.unbind(&ctx);
+    scope.failure.record(.{ .limit = .combined, .requested_bytes = 123, .limit_bytes = 100 });
+    var response = try inferenceFailureResponse(&ctx, error.ResourceLimitExceeded);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    try std.testing.expect(response.header("Retry-After") == null);
+    var parsed = try std.json.parseFromSlice(InferenceBudgetFailurePayload, allocator, response.body.?, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("MODEL_RESOURCE_LIMIT", parsed.value.@"error");
+    try std.testing.expect(!parsed.value.retryable);
+    try std.testing.expectEqualStrings("combined", parsed.value.budget.?);
+    try std.testing.expectEqual(@as(?usize, 123), parsed.value.required_bytes);
+    try std.testing.expectEqual(@as(?usize, 100), parsed.value.limit_bytes);
 }
 
 test "LightOnOCR3 solo denial names the combined budget rather than scratch" {
@@ -57016,6 +57103,7 @@ test "reader cold bank eligibility and page credit require exact immutable actua
     var model: model_manager_mod.LoadedModel = undefined;
     var factory = Context.Factory{ .node = &node, .model = &model, .cfg = .{}, .limits = .{}, .physical_rows_limit = 8, .control = .{} };
     var ctx: Context = undefined;
+    ctx.kv_dtype = factory.kv_dtype;
     ctx.features = .{};
     ctx.cfg = .{};
     ctx.bank_coverage = null;
@@ -57039,6 +57127,16 @@ test "reader cold bank eligibility and page credit require exact immutable actua
     try std.testing.expectEqualDeep(original, ctx.pageAmounts(&factory, original));
     factory.kv_descriptor = descriptor;
     factory.kv_descriptor.?.inline_rows[0].codec_words[1] = 9;
+    try std.testing.expect(!Context.compatible(&ctx, &factory));
+    try std.testing.expectEqualDeep(original, ctx.pageAmounts(&factory, original));
+    factory.kv_descriptor = descriptor;
+    factory.kv_descriptor.?.window.live_sequences = 8;
+    try std.testing.expect(!Context.compatible(&ctx, &factory));
+    factory.adaptive_bank = true;
+    try std.testing.expect(Context.compatible(&ctx, &factory));
+    try std.testing.expectEqual(@as(usize, 3), Context.fundedCapacity(&ctx));
+    try std.testing.expectEqualDeep(expected, ctx.pageAmounts(&factory, original));
+    factory.kv_descriptor.?.window.sequence_tokens += 16;
     try std.testing.expect(!Context.compatible(&ctx, &factory));
     try std.testing.expectEqualDeep(original, ctx.pageAmounts(&factory, original));
     factory.kv_descriptor = null;

@@ -2571,17 +2571,27 @@ pub const ModelManager = struct {
         return surrendered;
     }
 
-    /// Borrow reserved generation workspace before charging the remaining
-    /// request bytes. Every failure unwinds the sub-ledgers, including a failed
-    /// draft admission, process cap, live-memory check, or cancellation later.
-    pub fn acquireGenerationResources(
-        self: *ModelManager,
-        requests: []const GenerationAdmissionRequest,
-    ) !GenerationAdmissionLease {
-        if (requests.len == 0 or requests.len > 2) return error.ResourceLimitExceeded;
-        var result = GenerationAdmissionLease{};
-        errdefer result.release();
+    /// Check the complete working set without reserving bytes or evicting peers.
+    /// Callers may include additional leases that must survive through the operation.
+    pub fn validateGenerationResources(self: *ModelManager, requests: []const GenerationAdmissionRequest) !void {
         var remaining: [2]runtime.tier.memory.AdmissionRequest = undefined;
+        _ = try prepareGenerationRequests(requests, &remaining);
+        try self.validateGenerationRemainder(remaining[0..requests.len]);
+    }
+
+    fn validateGenerationRemainder(self: *ModelManager, remaining: []runtime.tier.memory.AdmissionRequest) !void {
+        try self.ensureResourceOwnerReady();
+        self.applyPhysicalRunLimits(remaining);
+        try self.admissionController().validateRequests(remaining);
+    }
+
+    fn prepareGenerationRequests(requests: []const GenerationAdmissionRequest, remaining: *[2]runtime.tier.memory.AdmissionRequest) !bool {
+        const memory = runtime.tier.memory;
+        if (requests.len == 0 or requests.len > remaining.len) return error.ResourceLimitExceeded;
+        for (requests) |request| if (request.resources.limit_exceeded) |out| {
+            out.* = null;
+        };
+        var has_workspace = false;
         for (requests, 0..) |request, i| {
             remaining[i] = request.resources;
             if (request.session.run_admission) |admission| {
@@ -2590,13 +2600,53 @@ pub const ModelManager = struct {
                         if (admission.residency_source != null and admission.residency_source == other.residency_source) break true;
                     }
                 } else false;
-                if (!already_included) remaining[i].required_residency = try remaining[i].required_residency.merge(admission.requiredResidency());
+                if (!already_included) remaining[i].required_residency = remaining[i].required_residency.merge(admission.requiredResidency()) catch return error.ResourceLimitExceeded;
             }
             if (request.session.generation_workspace) |workspace| {
-                result.workspace[i] = try workspace.acquire(&remaining[i].amounts);
+                has_workspace = true;
+                var covered = memory.ReservedGenerationWorkspace.coveredAmounts(request.resources.amounts);
+                for (requests[0..i]) |previous| {
+                    if (previous.session.generation_workspace == workspace)
+                        covered = covered.merge(memory.ReservedGenerationWorkspace.coveredAmounts(previous.resources.amounts)) catch return error.ResourceLimitExceeded;
+                }
+                if (workspace.capacityExceeded(covered)) |exceeded| {
+                    for (requests) |member| {
+                        if (member.resources.failure) |failure| failure.record(exceeded);
+                        if (member.session.generation_workspace == workspace) {
+                            if (member.resources.limit_exceeded) |out| out.* = exceeded;
+                        }
+                    }
+                    return error.ResourceLimitExceeded;
+                }
+                remaining[i].amounts.backend_kv_bytes = 0;
+                remaining[i].amounts.backend_scratch_bytes = 0;
             }
         }
-        // This call also checks hard caps when all KV/scratch is prepaid.
+        return has_workspace;
+    }
+
+    pub fn acquireGenerationResources(
+        self: *ModelManager,
+        requests: []const GenerationAdmissionRequest,
+    ) !GenerationAdmissionLease {
+        var remaining: [2]runtime.tier.memory.AdmissionRequest = undefined;
+        const has_workspace = try prepareGenerationRequests(requests, &remaining);
+        var result = GenerationAdmissionLease{};
+        errdefer result.release();
+        if (has_workspace) {
+            for (requests, 0..) |request, i| {
+                if (request.session.generation_workspace) |workspace| {
+                    var amounts = request.resources.amounts;
+                    result.workspace[i] = workspace.acquire(&amounts) catch |err| {
+                        // Classify a busy credit against the complete working set.
+                        // Successful acquisitions already validate it below.
+                        if (err == error.ResourceTemporarilyUnavailable)
+                            try self.validateGenerationRemainder(remaining[0..requests.len]);
+                        return err;
+                    };
+                }
+            }
+        }
         result.resources = try self.acquireRunResourceEstimates(remaining[0..requests.len]);
         return result;
     }
@@ -3150,6 +3200,11 @@ pub const ModelManager = struct {
             self.admissionController().tightenUnifiedLimit(unifiedDeviceAdmissionLimitWithProcessPolicy(self.process_memory_limit_bytes, self.admission_limit_overrides.combined_limit_bytes, self.process_memory_limit_provenance));
     }
 
+    fn applyPhysicalRunLimits(self: *const ModelManager, requests: []runtime.tier.memory.AdmissionRequest) void {
+        for (requests) |*request| request.limits = self.physicalRunLimits(request.backend_class, request.limits);
+        self.tightenUnifiedDeviceAdmission();
+    }
+
     fn physicalRunLimits(self: *const ModelManager, backend_class: runtime.tier.memory.BackendClass, limits: runtime.tier.memory.Limits) runtime.tier.memory.Limits {
         if (backend_class != .gpu) return limits;
         return backends.clampPhysicalMemoryLimitsWithProcessPolicy(.cuda, limits, self.process_memory_limit_bytes, self.process_memory_limit_provenance);
@@ -3224,8 +3279,7 @@ pub const ModelManager = struct {
         const requests = if (requested.len <= small_requests.len) small_requests[0..requested.len] else try self.allocator.alloc(runtime.tier.memory.AdmissionRequest, requested.len);
         defer if (requested.len > small_requests.len) self.allocator.free(requests);
         @memcpy(requests, requested);
-        for (requests) |*request| request.limits = self.physicalRunLimits(request.backend_class, request.limits);
-        self.tightenUnifiedDeviceAdmission();
+        self.applyPhysicalRunLimits(requests);
         return self.acquireResolvedRequestsWithEviction(requests, true);
     }
 
@@ -16620,6 +16674,61 @@ test "generation admission includes required model residency without charging it
     defer admitted.release();
     try std.testing.expectEqual(@as(usize, 110), controller.snapshot().hostTotalBytes());
     try std.testing.expect(exceeded == null);
+}
+
+test "generation feasibility separates shared prepaid capacity and required residency from peer pressure" {
+    const memory = runtime.tier.memory;
+    var manager = ModelManager.init(std.testing.allocator, backends.SessionManager.init(std.testing.allocator));
+    defer manager.deinit();
+    try manager.ensureResourceOwnerReady();
+    const controller = manager.admissionController();
+    controller.configureSharedLimits(.{ .unified_limit_bytes = 100 });
+    const limits = memory.Limits{};
+    var resident = try controller.tryAcquire(.gpu, limits, .{ .host_weight_bytes = 50, .backend_scratch_bytes = 24 }, false);
+    defer resident.release();
+    var custody = try controller.tryAcquire(.cpu, limits, .{ .host_scratch_bytes = 4 }, false);
+    defer custody.release();
+    var source = memory.ResidencySource{};
+    source.replace(.fromLease(resident));
+    var workspace = memory.ReservedGenerationWorkspace{ .floor = limits, .capacity = .{ .backend_scratch_bytes = 24 } };
+    const session = backends.Session{
+        .ptr = controller,
+        .vtable = undefined,
+        .run_admission = .{ .controller = controller, .backend_class = .gpu, .limits = limits, .static_workspace_bytes = 0, .residency_source = &source },
+        .generation_workspace = &workspace,
+    };
+    var failure = memory.AdmissionFailure{};
+    const page = GenerationAdmissionRequest{ .session = session, .resources = .{
+        .backend_class = .gpu,
+        .limits = limits,
+        .amounts = .{ .backend_scratch_bytes = 12 },
+        .failure = &failure,
+    } };
+    var participants = [_]GenerationAdmissionRequest{ page, page };
+    participants[0].resources.required_residency = .fromLease(custody);
+    var occupied = workspace.capacity;
+    var peer = try workspace.acquire(&occupied);
+    defer peer.release();
+    const start = controller.snapshot();
+    try manager.validateGenerationResources(&participants);
+    try std.testing.expectEqualDeep(start, controller.snapshot());
+    try std.testing.expectEqualDeep(workspace.capacity, workspace.borrowed.snapshot());
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, manager.acquireGenerationResources(&participants));
+
+    participants[1].resources.amounts.backend_scratch_bytes = 13;
+    try std.testing.expectError(error.ResourceLimitExceeded, manager.validateGenerationResources(&participants));
+    try std.testing.expectEqualDeep(memory.AdmissionAmounts.LimitExceeded{ .limit = .scratch, .requested_bytes = 25, .limit_bytes = 24 }, failure.snapshot().?);
+    participants[1].resources.amounts.backend_scratch_bytes = 12;
+    participants[1].resources.amounts.host_scratch_bytes = 23;
+    try std.testing.expectError(error.ResourceLimitExceeded, manager.acquireGenerationResources(&participants));
+    try std.testing.expectEqualDeep(memory.AdmissionAmounts.LimitExceeded{ .limit = .combined, .requested_bytes = 101, .limit_bytes = 100 }, failure.snapshot().?);
+    participants[1].resources.amounts.host_scratch_bytes = 22;
+    try manager.validateGenerationResources(&participants);
+    peer.release();
+    var lease = try manager.acquireGenerationResources(&participants);
+    defer lease.release();
+    try std.testing.expectEqualDeep(workspace.capacity, workspace.borrowed.snapshot());
+    try std.testing.expectEqual(@as(usize, 26), controller.snapshot().host_scratch_bytes);
 }
 
 test "model residency follows optional session release and rollback" {

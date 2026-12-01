@@ -982,15 +982,22 @@ pub const ReservedGenerationWorkspace = struct {
         return limits;
     }
 
+    pub fn coveredAmounts(amounts: AdmissionAmounts) AdmissionAmounts {
+        return .{ .backend_kv_bytes = amounts.backend_kv_bytes, .backend_scratch_bytes = amounts.backend_scratch_bytes };
+    }
+
+    /// Unlike a process limit, a zero workspace capacity supplies zero credit.
+    pub fn capacityExceeded(self: *const @This(), covered: AdmissionAmounts) ?AdmissionAmounts.LimitExceeded {
+        if (covered.backend_kv_bytes > self.capacity.backend_kv_bytes)
+            return .{ .limit = .kv, .requested_bytes = covered.backend_kv_bytes, .limit_bytes = self.capacity.backend_kv_bytes };
+        if (covered.backend_scratch_bytes > self.capacity.backend_scratch_bytes)
+            return .{ .limit = .scratch, .requested_bytes = covered.backend_scratch_bytes, .limit_bytes = self.capacity.backend_scratch_bytes };
+        return null;
+    }
+
     pub fn acquire(self: *@This(), amounts: *AdmissionAmounts) !AdmissionLease {
-        const covered = AdmissionAmounts{
-            .backend_kv_bytes = amounts.backend_kv_bytes,
-            .backend_scratch_bytes = amounts.backend_scratch_bytes,
-        };
-        // Zero capacity means no credit, not an unlimited sub-ledger.
-        if (covered.backend_kv_bytes > self.capacity.backend_kv_bytes or
-            covered.backend_scratch_bytes > self.capacity.backend_scratch_bytes)
-            return error.ResourceLimitExceeded;
+        const covered = coveredAmounts(amounts.*);
+        if (self.capacityExceeded(covered) != null) return error.ResourceLimitExceeded;
         const lease = try self.borrowed.tryAcquire(.gpu, .{
             .kv_limit_bytes = self.capacity.backend_kv_bytes,
             .scratch_limit_bytes = self.capacity.backend_scratch_bytes,

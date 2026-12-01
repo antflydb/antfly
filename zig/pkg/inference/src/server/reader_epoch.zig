@@ -112,6 +112,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         // Frozen outside Poolmutex, points into the actual bank retained here.
         bank_coverage: ?banks.Coverage = null,
         bank_adopted: bool = false,
+        bank_charge_bytes: usize = 0,
         execution_gate_wait_ns: u64 = 0,
         phase_wait_ns: u64 = 0,
         phase_fair: bool = false,
@@ -199,6 +200,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             kv_domain: ?runtime.tier.admission_domain.Pin = null,
             creator_page: ?CreatorPage = null,
             created_context: ?*LightOnStreamContext = null,
+            bank_charge_bytes: usize = 0,
+            exclude_epoch: ?u64 = null,
+            adaptive_bank: bool = false,
+            kv_trial_sequences: usize = 0,
             pub const CreatorPage = struct {
                 amounts: runtime.tier.memory.AdmissionAmounts,
                 peak: ?usize,
@@ -207,6 +212,43 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
 
             fn pagePlan(self: *const Factory, peak: ?usize, host_peak: usize) PagePlan {
                 return .{ .group = self.cuda_vision_group, .vision = peak orelse 0, .host = host_peak, .decoder = self.decoder_workspace };
+            }
+
+            fn singletonPeaks(self: *const Factory, page: CreatorPage) !PagePeaks {
+                return .{
+                    .vision = page.peak orelse 0,
+                    .decoder = if (self.decoder_workspace) |plan| try plan.peak(1) else self.decoder_peak,
+                    .host = page.host_peak,
+                };
+            }
+
+            // Compare only unavoidable bytes. Peer PAGEs, optional feature
+            // copies and reclaimable graph/cache tickets can all retire.
+            fn validatePageFloor(self: *Factory, page: CreatorPage, peaks: PagePeaks, bank_bytes: ?usize, failure: ?*runtime.tier.memory.AdmissionFailure) !void {
+                var amounts = page.amounts;
+                if (bank_bytes != null) amounts.backend_kv_bytes = 0;
+                amounts = self.features.soloPagePlan(amounts, std.math.add(usize, peaks.vision, peaks.decoder) catch return error.ResourceLimitExceeded, peaks.host) catch return error.ResourceLimitExceeded;
+                const custody = if (comptime build_options.enable_metal) if (self.model.session.backend() == .metal)
+                    try @import("../ops/metal_compute.zig").MetalCompute.ReaderEpochPark.metadataBytes()
+                else
+                    0 else 0;
+                try self.node.model_manager.validateGenerationResources(&.{.{
+                    .session = self.model.session,
+                    .resources = .{
+                        .backend_class = .gpu,
+                        .limits = self.limits,
+                        .amounts = amounts,
+                        // The physical KV bank and custody metadata own direct
+                        // controller leases outside the generation sub-ledger.
+                        .required_residency = .fromAmounts(.gpu, .{ .host_scratch_bytes = custody, .backend_kv_bytes = bank_bytes orelse 0 }),
+                        .failure = failure,
+                    },
+                }});
+            }
+
+            pub fn validateSolo(self: *Factory, bank_bytes: ?usize) !void {
+                const page = self.creator_page orelse return;
+                try self.validatePageFloor(page, try self.singletonPeaks(page), bank_bytes, self.control.admission_failure);
             }
 
             fn acquireCustodyMetadata(self: *Factory, bytes: usize) !runtime.tier.memory.AdmissionLease {
@@ -244,6 +286,17 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 if (self.kv_domain) |pin| pin.release();
                 self.kv_domain = null;
             }
+            fn validateBankTrial(self: *Factory, bytes: usize) !void {
+                // A wide bank is an optional throughput choice; report only
+                // the singleton failure to HTTP. This marker can arise only
+                // before any supplier call, SDK allocation, or target transfer.
+                if (self.adaptive_bank and self.kv_trial_sequences > 1) {
+                    if (self.creator_page) |page| self.validatePageFloor(page, try self.singletonPeaks(page), bytes, null) catch |err| {
+                        if (err == error.ResourceLimitExceeded) return error.ReaderKvWindowTooLarge;
+                        return err;
+                    };
+                } else try self.validateSolo(bytes);
+            }
             fn reserveKv(raw: *anyopaque, _: std.mem.Allocator, bytes: usize) !storage_admission.Reservation {
                 const self: *Factory = @ptrCast(@alignCast(raw));
                 const policy = self.model.session.run_admission orelse return error.InvalidDeviceCapacityAdmission;
@@ -251,6 +304,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const lifetime = storage_admission.Lifetime.forAdmissionDomain(pin);
                 if (!lifetime.acquire()) return error.InvalidDeviceCapacityAdmission;
                 errdefer lifetime.release(lifetime.context);
+                try self.validateBankTrial(bytes);
                 const lease = try policy.controller.tryAcquireRequests(&.{.{
                     .backend_class = policy.backend_class,
                     .device_start = .refill,
@@ -258,6 +312,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     .amounts = .{ .backend_kv_bytes = bytes },
                     .failure = self.control.admission_failure,
                 }}, policy.check_live_memory);
+                self.bank_charge_bytes = bytes;
                 return .{ .identity = .{ .controller = policy.controller, .backend_class = policy.backend_class }, .leases = .{ lease, null }, .lifetime = lifetime, .domain = .backend_kv };
             }
             fn prepareNorm(self: *Factory) !(if (build_options.enable_cuda) ?*NormPreparation else void) {
@@ -272,19 +327,45 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const epoch = preparation.epoch() orelse return null;
                 // The Pool invokes create only for an empty epoch, outside its
                 // mutex. Neither real model nor reader lane has been acquired.
-                return compute_factory.prepareKvBanks(target, descriptor.dtype, descriptor.window, descriptor.mode, self.kv_geometry.items(), .{ .identity = .{ .controller = policy.controller, .backend_class = policy.backend_class }, .context = self, .reserve = reserveKv, .domain = self.kv_domain }, self.control, epoch);
+                var window = descriptor.window;
+                while (true) {
+                    try self.control.check();
+                    self.kv_trial_sequences = window.live_sequences;
+                    return compute_factory.prepareKvBanks(target, descriptor.dtype, window, descriptor.mode, self.kv_geometry.items(), .{ .identity = .{ .controller = policy.controller, .backend_class = policy.backend_class }, .context = self, .reserve = reserveKv, .domain = self.kv_domain }, self.control, epoch) catch |err| {
+                        if (err != error.ReaderKvWindowTooLarge) return err;
+                        std.debug.assert(self.adaptive_bank and window.live_sequences > 1 and self.bank_charge_bytes == 0);
+                        // This fresh attempt derives exact provider strides,
+                        // physical block rounding and metadata again.
+                        window.live_sequences /= 2;
+                        continue;
+                    };
+                }
             }
         };
+        pub fn fundedCapacity(existing: *const anyopaque) usize {
+            const ctx: *const LightOnStreamContext = @ptrCast(@alignCast(existing));
+            return if (ctx.bank_coverage) |available| available.window.live_sequences else reader_execution_pool.Pool.max_capacity;
+        }
+
+        fn coversPage(available: banks.Coverage, factory: *const Factory) bool {
+            const descriptor = if (factory.kv_descriptor) |*value| value else return false;
+            var needed = descriptor.coverage();
+            // Only this pool API caps live users at the physical window.
+            // Each PAGE needs one complete sequence and the exact codec/layout.
+            if (factory.adaptive_bank) needed.window.live_sequences = 1;
+            return available.covers(needed);
+        }
         pub fn compatible(existing: *const anyopaque, requested: *const anyopaque) bool {
             const ctx: *const LightOnStreamContext = @ptrCast(@alignCast(existing));
             const factory: *const Factory = @ptrCast(@alignCast(requested));
+            if (factory.exclude_epoch) |excluded| if (ctx.execution_id == excluded) return false;
             if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return false;
-            if (ctx.bank_coverage) |available| return if (factory.kv_descriptor) |*request| available.covers(request.coverage()) else false;
+            if (ctx.bank_coverage) |available| return coversPage(available, factory);
             return factory.kv_descriptor == null;
         }
         pub fn pageAmounts(ctx: *const LightOnStreamContext, factory: *const Factory, original: runtime.tier.memory.AdmissionAmounts) runtime.tier.memory.AdmissionAmounts {
             var result = original;
-            if (ctx.bank_coverage) |available| if (factory.kv_descriptor) |*request| if (available.covers(request.coverage())) {
+            if (ctx.bank_coverage) |available| if (coversPage(available, factory)) {
                 result.backend_kv_bytes = 0;
             };
             return result;
@@ -318,10 +399,14 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             var bank = if (cleanup.epoch() != null) try factory.prepareKv() else null;
             errdefer if (bank) |*value| value.abortOutsideLanes(cleanup.epoch().?);
             const coverage = if (bank) |value| try value.snapshotCoverage() else null;
+            // A target/descriptor can legitimately decline the cold bank. In
+            // that case the PAGE itself has to fund its ordinary KV again.
+            if (bank == null) try factory.validateSolo(null);
             const ctx = try a.create(LightOnStreamContext);
             ctx.* = .{ .allocator = a, .model = factory.model, .cfg = factory.cfg, .features = factory.features, .auxiliary_ready = .init(!factory.features.needsAuxiliary()), .budget = runtime.tier.memory.RunBudget.init(factory.limits), .lane = undefined, .coordinator = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a), .manager = runtime.kv.manager.KvManager.init(a), .vision_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_host_peak = .{ .max_increments = factory.epoch_page_limit }, .decoder_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_broker = executor_microbatch.Broker.init(a), .prefill_broker = executor_microbatch.Broker.init(a), .execution_id = lighton_stream_execution_id.fetchAdd(1, .monotonic) };
             errdefer ctx.destroyUnpublished();
             ctx.bank_coverage = coverage;
+            if (bank != null) ctx.bank_charge_bytes = factory.bank_charge_bytes;
             ctx.kv_dtype = factory.kv_dtype;
             if (factory.features.vision_late_seal) ctx.vision_broker.execution_mutex = &ctx.vision_seal_mutex;
             if (factory.features.prefill_late_seal) ctx.prefill_broker.execution_mutex = &ctx.prefill_seal_mutex;
@@ -658,11 +743,40 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
             ctx.allocator.destroy(ctx);
         }
-        pub fn acquireVisionPeak(factory: *Factory, bytes: usize) !model_manager_mod.GenerationAdmissionLease {
-            return factory.node.model_manager.acquireReaderResources(factory.model, .{ .backend_class = .gpu, .limits = factory.limits, .amounts = .{ .backend_scratch_bytes = bytes } }, factory.control);
-        }
-        pub fn acquireVisionHostPeak(factory: *Factory, bytes: usize) !model_manager_mod.GenerationAdmissionLease {
-            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = .{ .host_scratch_bytes = bytes } } }});
+        const PeakAcquisition = struct {
+            factory: *Factory,
+            host: bool,
+            failure: ?*runtime.tier.memory.AdmissionFailure,
+
+            fn acquire(self: *const @This(), bytes: usize) !model_manager_mod.GenerationAdmissionLease {
+                const f = self.factory;
+                const request = runtime.tier.memory.AdmissionRequest{
+                    .backend_class = .gpu,
+                    .limits = f.limits,
+                    .failure = self.failure,
+                    .amounts = if (self.host) .{ .host_scratch_bytes = bytes } else .{ .backend_scratch_bytes = bytes },
+                };
+                if (self.host) return f.node.model_manager.acquireGenerationResources(&.{.{ .session = f.model.session, .resources = request }});
+                return f.node.model_manager.acquireReaderResources(f.model, request, f.control);
+            }
+        };
+
+        fn growPeak(factory: *Factory, peak: *reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease), target: usize, widened_by_peers: bool, host: bool) !void {
+            if (target <= peak.bytes) return;
+            const speculative = widened_by_peers and factory.creator_page != null;
+            var capture = runtime.tier.memory.AdmissionFailure.Capture.init(factory.control.admission_failure);
+            const supplier = PeakAcquisition{ .factory = factory, .host = host, .failure = if (speculative) &capture.failure else factory.control.admission_failure };
+            return peak.grow(target, &supplier, PeakAcquisition.acquire) catch |err| {
+                if (speculative) {
+                    // A concrete cap rejected only the requested batch growth.
+                    // The caller must check the one-page floor after rolling
+                    // back this attempt. Preserve unclassified supplier errors.
+                    if (err == error.ResourceLimitExceeded and capture.failure.snapshot() != null)
+                        return error.ReaderBatchMustShrink;
+                    capture.publish(err);
+                }
+                return err;
+            };
         }
         pub fn finishPhaseWait(ctx: *LightOnStreamContext) void {
             if (ctx.phase_waiters.fetchSub(1, .acq_rel) == 1) if (ctx.worker_io) |*owner| {
@@ -1229,6 +1343,23 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             defer if (parked) |*owner| owner.restore() catch platform.inference_process_supervisor.restartWorker();
             // Resource-bearing choices are immutable for a shared backend.
             if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
+            return ctx.admitOutside(factory, index, peak, host_peak, amounts, unpublished) catch |err| {
+                // Still outside the step, after every uncommitted peak delta
+                // and borrowed workspace has been rolled back.
+                if (err == error.ReaderBatchMustShrink) {
+                    // Independent of peer occupancy, both the fresh page and
+                    // what this epoch must retain need to fit before waiting.
+                    try factory.validateSolo(if (ctx.bank_coverage != null) 0 else null);
+                    try ctx.validateJoinedFloor(factory);
+                    return error.ResourceTemporarilyUnavailable;
+                }
+                if (!unpublished and index != null and err == error.ResourceTemporarilyUnavailable)
+                    try ctx.validateJoinedFloor(factory);
+                return err;
+            };
+        }
+
+        fn admitOutside(ctx: *LightOnStreamContext, factory: *Factory, index: ?usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !PageFunding {
             const needs_auxiliary = !ctx.auxiliary_ready.load(.acquire);
             const needs_peak = if (peak) |bytes| factory.metal_vision_bank_bytes != null or ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
             const needs_host_peak = host_peak > 0 and (ctx.phase_wait_ns == 0 or host_peak > ctx.published_vision_host_peak.load(.acquire));
@@ -1267,7 +1398,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         try active.visionBytes(active.candidate.vision)
                     else
                         per_item;
-                    try ctx.vision_peak.grow(bytes, factory, acquireVisionPeak);
+                    try growPeak(factory, &ctx.vision_peak, bytes, active.vision_pages > 1 and bytes > per_item, false);
                     if (ctx.phase_wait_ns != 0) ctx.published_vision_peak.store(ctx.vision_peak.bytes, .release);
                 }
                 if (factory.decoder_peak != 0 or factory.decoder_workspace != null) {
@@ -1277,7 +1408,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         ctx.decoder_workspace = active.candidate.decoder;
                         bytes = try ctx.decoder_workspace.?.peak(active.pages);
                     }
-                    try ctx.decoder_peak.grow(bytes, factory, acquireVisionPeak);
+                    const wider = active.pages > 1 and bytes > ctx.decoder_peak.bytes and factory.decoder_workspace != null and bytes > try factory.decoder_workspace.?.peak(1);
+                    try growPeak(factory, &ctx.decoder_peak, bytes, wider, false);
                     if (ctx.phase_wait_ns != 0) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
                 }
                 if (host_peak != 0) {
@@ -1285,7 +1417,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         try active.visionBytes(active.candidate.host)
                     else
                         host_peak;
-                    try ctx.vision_host_peak.grow(bytes, factory, acquireVisionHostPeak);
+                    try growPeak(factory, &ctx.vision_host_peak, bytes, active.vision_pages > 1 and bytes > host_peak, true);
                     if (ctx.phase_wait_ns != 0) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                 }
                 const page_lease = try ctx.acquirePageOutside(factory, amounts, unpublished);
@@ -1303,6 +1435,32 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 ctx.noteAdmittedLocked(slot, factory.pagePlan(peak, host_peak));
             }
             return lease;
+        }
+
+        const PagePeaks = struct { vision: usize, decoder: usize, host: usize };
+
+        // A joined waiter pins this epoch. Its already grown peaks and bank
+        // cannot shrink on peer retirement. If even one PAGE cannot fit
+        // alongside them, leave before waiting and join a fresh epoch. A
+        // wider *prospective* active batch still shrinks when peers complete.
+        fn validateJoinedFloor(ctx: *const LightOnStreamContext, factory: *Factory) !void {
+            const page = factory.creator_page orelse return;
+            const solo = try factory.singletonPeaks(page);
+            const vision = if (page.peak != null and factory.metal_vision_bank_bytes != null)
+                try (try ctx.metal_vision_peak.including(solo.vision, factory.metal_vision_bank_bytes.?)).bytes()
+            else
+                solo.vision;
+            const retained = PagePeaks{
+                .vision = @max(vision, ctx.vision_peak.bytes),
+                .host = @max(solo.host, ctx.vision_host_peak.bytes),
+                .decoder = @max(solo.decoder, ctx.decoder_peak.bytes),
+            };
+            const bank: ?usize = if (ctx.bank_coverage != null) ctx.bank_charge_bytes else null;
+            if ((bank orelse 0) == 0 and std.meta.eql(solo, retained)) return;
+            factory.validatePageFloor(page, retained, bank, null) catch |err| {
+                if (err != error.ResourceLimitExceeded) return err;
+                return error.ReaderEpochNeedsRetirement;
+            };
         }
 
         const PagePlan = struct {
@@ -1769,6 +1927,22 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
     };
 }
 
+const ColdSession = struct {
+    const Tensor = @import("../backends/tensor.zig").Tensor;
+    const TensorInfo = @import("../backends/tensor.zig").TensorInfo;
+    fn backend(_: *anyopaque) @import("../backends/backends.zig").BackendType {
+        return .native;
+    }
+    fn run(_: *anyopaque, _: []const Tensor, _: std.mem.Allocator) anyerror![]Tensor {
+        return error.UnexpectedNumericalCall;
+    }
+    fn info(_: *anyopaque) []const TensorInfo {
+        return &.{};
+    }
+    fn close(_: *anyopaque) void {}
+    const table = @import("../backends/session.zig").Session.VTable{ .backend = backend, .run = run, .inputInfo = info, .outputInfo = info, .close = close };
+};
+
 fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transient_first: bool) !void {
     const Node = struct {
         model_manager: model_manager_mod.ModelManager,
@@ -1783,21 +1957,6 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
     try node.model_manager.ensureResourceOwnerReady();
     const controller = node.model_manager.resource_domain.?.admission;
     controller.configureSharedLimits(.{});
-    const ColdSession = struct {
-        const Tensor = @import("../backends/tensor.zig").Tensor;
-        const TensorInfo = @import("../backends/tensor.zig").TensorInfo;
-        fn backend(_: *anyopaque) @import("../backends/backends.zig").BackendType {
-            return .native;
-        }
-        fn run(_: *anyopaque, _: []const Tensor, _: std.mem.Allocator) anyerror![]Tensor {
-            return error.UnexpectedNumericalCall;
-        }
-        fn info(_: *anyopaque) []const TensorInfo {
-            return &.{};
-        }
-        fn close(_: *anyopaque) void {}
-        const table = @import("../backends/session.zig").Session.VTable{ .backend = backend, .run = run, .inputInfo = info, .outputInfo = info, .close = close };
-    };
     var marker: u8 = 0;
     var diagnostics: @import("../execution/diagnostics.zig").Diagnostics = .{};
     var model: model_manager_mod.LoadedModel = undefined;
@@ -1989,6 +2148,160 @@ test "CUDA reader vision admission counts only pages that can join the same phys
     try std.testing.expectEqual(@as(usize, 84), try plan.visionBytes(plan.candidate.vision));
     try std.testing.expectEqual(@as(usize, 16), try plan.visionBytes(plan.candidate.host));
     try std.testing.expectEqual(@as(usize, 11), plan.pages);
+}
+
+test "reader rejects a composite scratch floor before its first reserve and retries releasable peer occupancy" {
+    if (comptime @bitSizeOf(usize) < 64) return error.SkipZigTest;
+    const memory = runtime.tier.memory;
+    const Node = struct {
+        model_manager: model_manager_mod.ModelManager,
+        pub fn lightOnOcrPolicy(_: *const @This(), rows: usize) runtime.scheduler.native_generate.Policy {
+            return .{ .max_step_items = rows };
+        }
+    };
+    const Context = Epoch(Node, struct {});
+    var node = Node{ .model_manager = model_manager_mod.ModelManager.init(std.testing.allocator, @import("../backends/backends.zig").SessionManager.init(std.testing.allocator)) };
+    defer node.model_manager.deinit();
+    try node.model_manager.ensureResourceOwnerReady();
+    const controller = node.model_manager.resource_domain.?.admission;
+    const unified = 28_991_029_248;
+    controller.configureSharedLimits(.{ .unified_limit_bytes = unified });
+    var marker: u8 = 0;
+    var model: model_manager_mod.LoadedModel = undefined;
+    // Historical M4 main-control receipt: 6,816 of the
+    // charged bytes were scratch. Split that from host weight for the replay.
+    const resident = memory.AdmissionAmounts{ .host_weight_bytes = 9_297_305_686 - 6816, .host_scratch_bytes = 6816, .backend_weight_bytes = 9_078_620_536 };
+    var owner = try controller.tryAcquire(.gpu, .{}, resident, false);
+    defer owner.release();
+    model.session = .{ .ptr = &marker, .vtable = &ColdSession.table, .run_admission = .{
+        .controller = controller,
+        .backend_class = .gpu,
+        .limits = .{},
+        .required_residency = resident,
+        .static_workspace_bytes = 0,
+    } };
+    var failure: memory.AdmissionFailure = .{};
+    var factory = Context.Factory{
+        .node = &node,
+        .model = &model,
+        .cfg = .{},
+        .physical_rows_limit = 1,
+        .limits = .{ .scratch_limit_bytes = 20 * 1024 * 1024 * 1024 },
+        .control = .{ .admission_failure = &failure },
+        // Every individual request fits. Together the PAGE, resident model
+        // and the vision and decoder leases exceed the physical budget.
+        .decoder_peak = 64 * 1024 * 1024,
+        .creator_page = .{ .amounts = .{ .backend_scratch_bytes = 16 * 1024 * 1024 }, .peak = 17_256_373_248 - 80 * 1024 * 1024, .host_peak = 0 },
+    };
+    try std.testing.expectError(error.ResourceLimitExceeded, Context.createWithAllocator(&factory, std.testing.allocator));
+    const denied = failure.snapshot().?;
+    const full = try resident.merge(.{ .backend_scratch_bytes = 17_256_373_248 });
+    const historical = (try full.firstLimitExceeded(.{ .combined_limit_bytes = unified })).?;
+    try std.testing.expect(historical.limit == .combined and historical.requested_bytes == 35_632_299_470);
+    // A smaller physical test GPU can correctly refuse the same page earlier.
+    const physical = @import("../backends/backends.zig").clampPhysicalMemoryLimitsWithProcessPolicy(.cuda, factory.limits, node.model_manager.process_memory_limit_bytes, node.model_manager.process_memory_limit_provenance);
+    try std.testing.expectEqual((try full.firstLimitExceeded(physical)) orelse historical, denied);
+    try std.testing.expectEqual(@as(u64, 0), node.model_manager.memoryAdmissionDiagnostic().denied_count);
+    try std.testing.expectEqualDeep(resident, controller.snapshot());
+    owner.release();
+
+    controller.configureSharedLimits(.{ .scratch_limit_bytes = 100 });
+    model.session.run_admission.?.required_residency = .{};
+    factory.limits = .{ .scratch_limit_bytes = 100 };
+    factory.decoder_peak = 0;
+    factory.creator_page = .{ .amounts = .{ .host_scratch_bytes = 60 }, .peak = null, .host_peak = 0 };
+    var peer = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 41 }, false);
+    defer peer.release();
+    try factory.validateSolo(null);
+    var ctx: Context = undefined;
+    if (comptime build_options.enable_cuda) ctx.norm_preparation = null;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, factory.creator_page.?.amounts, true));
+    peer.release();
+    var admitted = try ctx.acquirePrimaryOutside(&factory, factory.creator_page.?.amounts, true);
+    defer admitted.release();
+    try std.testing.expectEqual(@as(usize, 60), controller.snapshot().host_scratch_bytes);
+
+    // Changing the optional physical window does not change page-local
+    // work. The wide trial leaves the HTTP detail untouched, the one-sequence
+    // trial either fits or reports the indispensable amount.
+    var bank_failure: memory.AdmissionFailure = .{};
+    factory.control.admission_failure = &bank_failure;
+    factory.adaptive_bank = true;
+    factory.limits.combined_limit_bytes = 100;
+    factory.kv_trial_sequences = 8;
+    try std.testing.expectError(error.ReaderKvWindowTooLarge, factory.validateBankTrial(80));
+    try std.testing.expect(bank_failure.snapshot() == null);
+    factory.kv_trial_sequences = 4;
+    try factory.validateBankTrial(40);
+    factory.kv_trial_sequences = 1;
+    try std.testing.expectError(error.ResourceLimitExceeded, factory.validateBankTrial(41));
+    try std.testing.expectEqual(@as(usize, 101), bank_failure.snapshot().?.requested_bytes);
+    factory.limits.combined_limit_bytes = 0;
+
+    var cohort_failure: memory.AdmissionFailure = .{};
+    factory.control.admission_failure = &cohort_failure;
+    var batch_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{};
+    defer batch_peak.deinit();
+    try std.testing.expectError(error.ReaderBatchMustShrink, Context.growPeak(&factory, &batch_peak, 110, true, false));
+    try std.testing.expect(cohort_failure.snapshot() == null);
+    try std.testing.expectEqual(@as(usize, 0), batch_peak.bytes);
+    try factory.validateSolo(null);
+    try Context.growPeak(&factory, &batch_peak, 20, false, false);
+    try std.testing.expectEqual(@as(usize, 20), batch_peak.bytes);
+    // A true standalone growth limit retains its typed diagnostic.
+    try std.testing.expectError(error.ResourceLimitExceeded, Context.growPeak(&factory, &batch_peak, 150, false, true));
+    try std.testing.expect(cohort_failure.snapshot() != null);
+
+    // The same peer's *page* can retire; a grown epoch peak cannot. Leaving
+    // this epoch allows a valid incoming page to join with a fresh envelope.
+    ctx.bank_coverage = null;
+    ctx.vision_peak.bytes = 41;
+    ctx.vision_host_peak.bytes = 0;
+    ctx.decoder_peak.bytes = 0;
+    try std.testing.expectError(error.ReaderEpochNeedsRetirement, ctx.validateJoinedFloor(&factory));
+    ctx.execution_id = 13;
+    ctx.features = factory.features;
+    ctx.cfg = factory.cfg;
+    ctx.kv_dtype = factory.kv_dtype;
+    factory.exclude_epoch = ctx.execution_id;
+    try std.testing.expect(!Context.compatible(&ctx, &factory));
+    ctx.vision_peak.bytes = 40;
+    try ctx.validateJoinedFloor(&factory);
+
+    const Rejoin = struct {
+        factory: Context.Factory,
+        context: *Context,
+        pool: reader_execution_pool.Pool = .{},
+        old: ?reader_execution_pool.Pool.Lease = null,
+        creates: usize = 0,
+        parks: usize = 0,
+        fn create(raw: *anyopaque) !*anyopaque {
+            const incoming: *Context.Factory = @ptrCast(@alignCast(raw));
+            const self: *@This() = @fieldParentPtr("factory", incoming);
+            self.creates += 1;
+            self.context.execution_id += 1;
+            return self.context;
+        }
+        fn destroy(_: *anyopaque) void {}
+        fn releasePeer(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.pool.waiters == null) return;
+            if (self.pool.drain != .incompatible or self.parks != 0) return error.UnexpectedReaderRetry;
+            self.parks += 1;
+            self.old.?.release();
+            self.old = null;
+        }
+    };
+    var rejoin = Rejoin{ .factory = factory, .context = &ctx };
+    rejoin.factory.exclude_epoch = null;
+    rejoin.old = try rejoin.pool.joinBoundedMatching(.{}, 2, 4, &rejoin.factory, Rejoin.create, Rejoin.destroy, Context.compatible);
+    defer if (rejoin.old) |*old| old.release();
+    rejoin.factory.exclude_epoch = ctx.execution_id;
+    var fresh = try rejoin.pool.joinBoundedMatching(.{ .ptr = &rejoin, .check_fn = Rejoin.releasePeer }, 2, 4, &rejoin.factory, Rejoin.create, Rejoin.destroy, Context.compatible);
+    defer fresh.release();
+    try std.testing.expectEqual(@as(usize, 1), rejoin.parks);
+    try std.testing.expectEqual(@as(usize, 2), rejoin.creates);
+    try std.testing.expect(Context.compatible(&ctx, &rejoin.factory));
 }
 
 test "Metal page retry uses its terminal unified residual after prepaid KV borrowing" {
