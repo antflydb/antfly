@@ -47288,18 +47288,22 @@ components:
 
             Supports string (single target) or array of strings (multiple targets).
 
-            When omitted, edges must be provided explicitly via _edges.
+            Explicit writes and configured artifact sources can also contribute edges.
         topology:
           x-go-type-skip-optional-pointer: true
           type: string
           enum:
             - tree
+            - dag
             - graph
           default: graph
           description: >
             Topology constraint for this edge type:
 
             - tree: Single parent per node, no cycles
+
+            - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges
+            of this type must be acyclic across the index.
 
             - graph: No constraints (default)
       required:

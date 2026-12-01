@@ -2446,16 +2446,7 @@ fn routingHasDag(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     for (parsed.value.object.values()) |index| {
-        if (index != .object) continue;
-        const kind = index.object.get("type") orelse continue;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "graph")) continue;
-        const edges = index.object.get("edge_types") orelse continue;
-        if (edges != .array) continue;
-        for (edges.array.items) |edge| {
-            if (edge != .object) continue;
-            const topology = edge.object.get("topology") orelse continue;
-            if (topology == .string and std.mem.eql(u8, topology.string, "dag")) return true;
-        }
+        if (@import("antfly_local_sources").api_index_metadata.declaresDag(index)) return true;
     }
     return false;
 }

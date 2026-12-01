@@ -112,6 +112,16 @@ pub const Catalogs = struct {
             const configs = try indexes.deserializeCatalog(alloc, self.indexes);
             defer @import("types.zig").freeIndexConfigs(alloc, configs);
             for (configs) |cfg| {
+                if (cfg.kind == .graph) {
+                    var graph = try indexes.parseGraphConfig(alloc, cfg.config_json);
+                    defer graph.deinit(alloc);
+                    for (graph.edge_type_configs) |edge| {
+                        if (edge.topology == .dag) {
+                            required = @max(required, 16);
+                            break;
+                        }
+                    }
+                }
                 if (try indexes.denseArtifactFlagsRequired(alloc, cfg)) return dense_artifact_flags_protocol;
                 if (try indexes.onlineGeneratedChunkVectorConfig(alloc, cfg, producers)) required = @max(required, 18);
                 if (try indexes.onlineBaseGeneratedVectorConfig(alloc, cfg, producers)) required = @max(required, 17);

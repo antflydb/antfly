@@ -15116,9 +15116,9 @@ pub const EdgeDirection = enum {
 /// Configuration for a specific edge type
 pub const EdgeTypeConfig = struct {
     name: GraphEdgeType,
-    /// Document field containing target node key(s) for automatic edge creation. Supports string (single target) or array of strings (multiple targets). When omitted, edges must be provided explicitly via _edges.
+    /// Document field containing target node key(s) for automatic edge creation. Supports string (single target) or array of strings (multiple targets). Explicit writes and configured artifact sources can also contribute edges.
     field: ?[]const u8 = null,
-    /// Topology constraint for this edge type: - tree: Single parent per node, no cycles - graph: No constraints (default)
+    /// Topology constraint for this edge type: - tree: Single parent per node, no cycles - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges of this type must be acyclic across the index. - graph: No constraints (default)
     topology: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.

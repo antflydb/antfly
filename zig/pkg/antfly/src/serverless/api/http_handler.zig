@@ -10255,6 +10255,8 @@ fn validateServerlessIndexCatalog(alloc: Allocator, indexes_json: []const u8) !v
             continue;
         }
         if (std.mem.eql(u8, kind, "graph")) {
+            if (@import("antfly_local_sources").api_index_metadata.declaresDag(entry.value_ptr.*))
+                return error.UnsupportedCreateTableRequest;
             graph_count += 1;
             continue;
         }
@@ -13149,6 +13151,10 @@ test "serverless index catalog validation admits named enrichment declarations" 
 
 test "serverless index catalog validation rejects malformed configs" {
     const alloc = std.testing.allocator;
+
+    try std.testing.expectError(error.UnsupportedCreateTableRequest, validateServerlessIndexCatalog(alloc,
+        \\{"relations":{"type":"graph","edge_types":[{"name":"parent","topology":"dag"}]}}
+    ));
 
     try validateServerlessIndexCatalog(alloc,
         \\{"sales_rollup":{"type":"algebraic","version":1,"group_fields":[{"name":"customer","path":"customer","type":"keyword"}],"measure_fields":[{"name":"amount","path":"amount","type":"number"}],"time_fields":[{"name":"created_at","path":"created_at","type":"datetime"}],"materializations":[{"name":"sum_by_customer","op":"sum","group_by":["customer"],"measure":"amount","time":"created_at","bucket":"day"}]}}

@@ -21,6 +21,25 @@ pub const isOpaqueEntry = shared.isOpaqueEntry;
 pub const isValidIndexName = shared.isValidIndexName;
 pub const aliases = @import("index_aliases.zig");
 
+/// Used by routing and by runtimes that cannot coordinate domain votes.
+pub fn declaresDag(index: std.json.Value) bool {
+    if (index != .object) return false;
+    const kind = index.object.get("type") orelse return false;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "graph")) return false;
+    const edges = index.object.get("edge_types") orelse return false;
+    return hasDagEdgeType(edges);
+}
+
+pub fn hasDagEdgeType(edges: std.json.Value) bool {
+    if (edges != .array) return false;
+    for (edges.array.items) |edge| {
+        if (edge != .object) continue;
+        const topology = edge.object.get("topology") orelse continue;
+        if (topology == .string and std.mem.eql(u8, topology.string, "dag")) return true;
+    }
+    return false;
+}
+
 test "privacy index API facade delegates opacity and naming to catalog owner" {
     const testing = @import("std").testing;
     inline for (.{ "_privacy", "_resolver_record_store", "_curation_proposals", "_index_aliases", "_index_alias_receipts", "_index_alias_epoch", "indexes", "status_fts" }) |name| {

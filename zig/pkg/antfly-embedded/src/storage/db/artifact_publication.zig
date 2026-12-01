@@ -1173,6 +1173,23 @@ pub const ReceiptSet = struct {
     pub fn read(self: ReceiptSet, txn: anytype, source: Source) !?Receipt {
         return readReceiptWithDigest(txn, self.command, source, self.input_digest);
     }
+
+    /// Compare every output owner's accepted receipt at one storage cut.
+    /// Other inputs can be read dependencies without owning an output.
+    pub fn alreadyPublished(self: ReceiptSet, txn: anytype) !bool {
+        const owners = try self.command.outputSources();
+        var complete = true;
+        for (self.command.sources, 0..) |source, index| {
+            if (!owners.isSet(index)) continue;
+            const receipt = (try self.read(txn, source)) orelse {
+                complete = false;
+                continue;
+            };
+            if (!std.mem.eql(u8, &receipt.publication_digest, &self.command.publication_digest))
+                return error.EnrichmentSourceChanged;
+        }
+        return complete;
+    }
 };
 
 fn readReceiptWithDigest(txn: anytype, command: Command, source: Source, input_digest: Digest) !?Receipt {
@@ -1562,6 +1579,10 @@ pub const LocalDagBinding = struct {
     /// Catalog refreshes can reuse a binding for the same incarnation, but
     /// every declared type must still have an active certified authority.
     pub fn requireDeclared(alloc: std.mem.Allocator, txn: anytype, command: Command, config_json: []const u8) !void {
+        return requireDeclaredForProducer(alloc, txn, command.namespace, command.producer_name, command.producer_generation, config_json);
+    }
+
+    pub fn requireDeclaredForProducer(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8) !void {
         const syntax = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{ .parse_numbers = false });
         defer syntax.deinit();
         var constrained: usize = 0;
@@ -1574,7 +1595,7 @@ pub const LocalDagBinding = struct {
             };
         }
         if (constrained == 0 and !try hasBindings(txn)) return;
-        const parsed = (try read(alloc, txn, command)) orelse {
+        const parsed = (try readForProducer(alloc, txn, source_namespace, producer_name, generation)) orelse {
             if (constrained == 0) return;
             return error.GraphConstraintNotReady;
         };
@@ -1586,8 +1607,8 @@ pub const LocalDagBinding = struct {
         defer config.deinit(alloc);
         const remote = parsed.value.authority_namespace;
         if (remote) |namespace| {
-            if (std.mem.eql(u8, &namespace, &command.namespace) or
-                !std.mem.eql(u8, namespace[0..8], command.namespace[0..8]))
+            if (std.mem.eql(u8, &namespace, &source_namespace) or
+                !std.mem.eql(u8, namespace[0..8], source_namespace[0..8]))
                 return error.InvalidDagDomain;
         }
         const dag = @import("../../graph/dag_authority.zig");
@@ -1597,7 +1618,7 @@ pub const LocalDagBinding = struct {
                 if (std.mem.eql(u8, name, edge.name)) break true;
             } else false;
             if (!found) return error.InvalidDagDomain;
-            const id = try dag.domain(parsed.value.table_identity, command.producer_generation, command.producer_name, edge.name);
+            const id = try dag.domain(parsed.value.table_identity, generation, producer_name, edge.name);
             // A remote source binding was installed under the activation
             // fence. Catalog refresh preserves that binding while mutations
             // still require read-indexed evidence from its authority root.
