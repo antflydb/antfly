@@ -6006,10 +6006,10 @@ pub const NativeGenerationPipeline = struct {
                 try candidate_token.seed(token);
             }
 
+            try penalty_state.noteToken(allocator, @intCast(token));
             try pending.commit();
             uncommitted_cursor = false;
             tokens_generated += 1;
-            try penalty_state.noteToken(allocator, @intCast(token));
             self.noteDecodeProgressNoMicrobatch(tokens_generated);
 
             if (!try self.emitCudaPendingTokenReadbackDelta(
@@ -6041,11 +6041,15 @@ pub const NativeGenerationPipeline = struct {
     }
 
     fn commitReadbackToken(self: *NativeGenerationPipeline, context: pending_step.Context, token: usize, token_ids: []i64, seq_len: *usize, generated: *usize, penalties: *SamplingPenaltyState) !void {
+        const original = context.state.total_tokens;
+        errdefer if (context.state.total_tokens > original) {
+            context.state.truncateTokensWithCleanup(context.state.total_tokens - original, context.cleanup()) catch platform.inference_process_supervisor.restartWorker();
+        };
         try context.state.appendGeneratedTokenWithCleanup(context.cleanup());
+        try penalties.noteToken(self.allocator, @intCast(token));
         token_ids[seq_len.*] = @intCast(token);
         seq_len.* += 1;
         generated.* += 1;
-        try penalties.noteToken(self.allocator, @intCast(token));
         self.noteDecodeProgressNoMicrobatch(generated.*);
     }
 
@@ -10831,6 +10835,29 @@ test "cuda prefill first token path supports multi-token pure greedy generation"
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.native, true, false, true));
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.metal, true, false, true));
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.cuda, true, false, false));
+}
+
+test "pending readback penalty allocation failure leaves the unpublished KV and token cursor unchanged" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var pipeline = model.pipeline(failing.allocator(), .{});
+    var state = NativeDecodeState.initContiguous(a);
+    defer state.deinit();
+    try state.notePrefill(1);
+    var tokens = [_]i64{ 4, -1 };
+    var length: usize = 1;
+    var generated: usize = 0;
+    var penalties = SamplingPenaltyState.init(true);
+    defer penalties.deinit(failing.allocator());
+    try std.testing.expectError(error.OutOfMemory, pipeline.commitReadbackToken(pipeline.pendingStepContext(&state), 7, &tokens, &length, &generated, &penalties));
+    try std.testing.expectEqual(@as(usize, 1), state.total_tokens);
+    try std.testing.expectEqual(@as(usize, 1), length);
+    try std.testing.expectEqual(@as(usize, 0), generated);
+    try std.testing.expectEqual(@as(i64, -1), tokens[1]);
 }
 
 test "cuda pending token readback owns the eligible prefill result" {
