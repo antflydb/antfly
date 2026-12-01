@@ -26759,7 +26759,7 @@ pub const DB = struct {
     // Range copies do not transfer the table-wide authority or enroll the new
     // source namespace. Check the durable catalog even before projection opens.
     fn requireDagRangeTransferSupported(self: *DB) !void {
-        var read = try self.core.store.beginProbeTxn();
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
         if (try @import("artifact_inventory.zig").requiresDagCohort(self.alloc, &read))
             return error.CoordinatedConstraintTopologyUnsupported;
@@ -35481,7 +35481,7 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             dag_index: ?@import("dag_activation_contract.zig").IndexStatusRequest = null,
             dag_indexes: ?[]const @import("dag_activation_contract.zig").IndexStatusRequest = null,
@@ -35491,6 +35491,7 @@ pub const DB = struct {
             dag_publication_preview: ?@import("dag_activation_contract.zig").StagedPublicationPreviewRequest = null,
             dag_prepared: ?@import("dag_activation_contract.zig").PreparedSourceRequest = null,
             dag_receipt: ?@import("dag_activation_contract.zig").AuthorityReceiptRequest = null,
+            dag_accepted_votes: ?@import("dag_activation_contract.zig").AcceptedVotesRequest = null,
             dag_accepted: ?@import("dag_activation_contract.zig").AcceptedVoteRequest = null,
             dag_source_page: ?@import("dag_activation_contract.zig").ScanRequest = null,
             dag_job: ?struct { namespace: [24]u8, attempt: [32]u8 } = null,
@@ -35510,6 +35511,7 @@ pub const DB = struct {
         if ((request.value.mode == .dag_activation_index_status) != (request.value.dag_index != null or request.value.dag_indexes != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_candidate) != (request.value.dag_candidate != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_active_domains or request.value.mode == .dag_bound_domains) != (request.value.dag_active_namespace != null)) return error.InvalidBatchRequest;
+        if ((request.value.mode == .dag_accepted_votes) != (request.value.dag_accepted_votes != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_accepted_vote) != (request.value.dag_accepted != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_authority_receipt) != (request.value.dag_receipt != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_staged_publication_preview) != (request.value.dag_publication_preview != null)) return error.InvalidBatchRequest;
@@ -35798,11 +35800,28 @@ pub const DB = struct {
                 var scratch = std.heap.ArenaAllocator.init(alloc);
                 defer scratch.deinit();
                 const participant = @import("../../graph/dag_authority.zig").TransactionParticipant;
-                const vote = (try if (query.max_packet_bytes) |limit|
-                    participant.readAcceptedVoteBounded(scratch.allocator(), &read, query.transaction, query.domain, limit)
-                else
-                    participant.readAcceptedVote(scratch.allocator(), &read, query.transaction, query.domain)) orelse return error.GraphConstraintNotReady;
+                const limit = query.max_packet_bytes orelse participant.max_accepted_bytes;
+                const vote = (try participant.readAcceptedVoteBounded(scratch.allocator(), &read, query.transaction, query.domain, limit)) orelse return error.GraphConstraintNotReady;
                 try @import("relational/integrity/json.zig").writeCompact(vote, &stream);
+            },
+            .dag_accepted_votes => {
+                const query = request.value.dag_accepted_votes.?;
+                try query.validate();
+                if (!std.mem.eql(u8, &query.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+                    return error.GraphConstraintRevisionChanged;
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                const participant = @import("../../graph/dag_authority.zig").TransactionParticipant;
+                var remaining = query.max_packet_bytes;
+                try stream.beginArray();
+                for (query.domains) |domain| {
+                    var scratch = std.heap.ArenaAllocator.init(alloc);
+                    defer scratch.deinit();
+                    const raw = (try participant.readAcceptedPacketBounded(scratch.allocator(), &read, query.transaction, domain, remaining)) orelse return error.GraphConstraintNotReady;
+                    remaining -= raw.len;
+                    try stream.write(try participant.encodeAcceptedEvidence(scratch.allocator(), query.transaction, domain, raw));
+                }
+                try stream.endArray();
             },
             .dag_authority_receipt => {
                 const query = request.value.dag_receipt.?;
@@ -35996,11 +36015,16 @@ pub const DB = struct {
                 try stream.write(Wire{ .more = more or !collector.isEmpty(), .proposals = collector.commands.items, .deliveries = collector.deliveries.items });
             },
             .graph_endpoint_cleanup => {
+                const dag_pending = pending: {
+                    var read = try self.core.store.beginReadTxn();
+                    defer read.abort();
+                    break :pending try @import("../../graph/dag_authority.zig").ActivationJobUpdate.hasPending(&read);
+                };
                 if (try self.prepareGraphEndpointCleanupBatch(alloc)) |owned| {
                     var cleanup = owned;
                     defer cleanup.deinit();
-                    try @import("relational/integrity/json.zig").write(types.GraphEndpointCleanupStatus{ .pending = true, .guards = cleanup.page.guards, .graph_deletes = cleanup.graph_deletes, .deletes = cleanup.page.deletes, .merge_artifacts = cleanup.replay_writes }, &stream);
-                } else try @import("relational/integrity/json.zig").write(types.GraphEndpointCleanupStatus{}, &stream);
+                    try @import("relational/integrity/json.zig").write(types.GraphEndpointCleanupStatus{ .dag_activation_pending = dag_pending, .pending = true, .guards = cleanup.page.guards, .graph_deletes = cleanup.graph_deletes, .deletes = cleanup.page.deletes, .merge_artifacts = cleanup.replay_writes }, &stream);
+                } else try @import("relational/integrity/json.zig").write(types.GraphEndpointCleanupStatus{ .dag_activation_pending = dag_pending }, &stream);
             },
             .graph_retirement => {
                 self.core.lockApplyShared();
@@ -175387,7 +175411,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                 .begin_timestamp = 200,
                 .created_at_ns = 200,
                 .admission_timestamp_ns = 200,
-                .participants = &.{ "source", "authority" },
+                .participants = if (participant == &source) &.{"source"} else &.{"authority"},
                 .coordinator = false,
                 .ordered_receipt = .{ .term = 1, .index = index + 1 },
             });
@@ -175413,12 +175437,27 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 });
             for ([_]*DB{ &source, &authority }) |participant|
                 try participant.writeReplicatedTransactionAtOrderedReceipt(transaction, .{ .external_activation = true, .external_decision_owner = owner, .timestamp_ns = 200 }, .{ .term = 2, .index = index + 5 });
-            try authority.resolveExternalTransaction(resolution);
+            var owner_resolution = resolution;
+            owner_resolution.resolved_participant = "authority";
+            try authority.resolveExternalTransaction(owner_resolution);
+            owner_resolution.ordered_receipt.?.index += 1;
+            try authority.resolveExternalTransaction(owner_resolution);
+            try std.testing.expect(!try authority.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
             var read = try authority.core.store.beginReadTxn();
             defer read.abort();
             const accepted = (try dag.TransactionParticipant.readAcceptedVote(a, &read, transaction, domain)).?;
-            resolution.dag_source_acceptances = &.{.{ .vote = vote, .authority_namespace = authority_ns, .remote_receipt = accepted.receipt }};
+            const certified = try stored.certifyAcceptedVote(vote, accepted.receipt, authority_ns);
+            try std.testing.expectEqual(0, certified.vote.replacements.len);
+            var wrong = certified;
+            wrong.source_coverage.?[0] ^= 1;
+            resolution.dag_source_acceptances = &.{wrong};
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, source.resolveExternalTransaction(resolution));
+            resolution.dag_source_acceptances = &.{certified};
+            resolution.resolved_participant = "source";
             try source.resolveExternalTransaction(resolution);
+            try std.testing.expect(!try source.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
+            try authority.markTransactionParticipantResolved(transaction, "authority");
+            try std.testing.expect(try authority.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
         } else {
             try std.testing.expectError(error.GraphCycle, authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 }));
             resolution.status = .aborted;

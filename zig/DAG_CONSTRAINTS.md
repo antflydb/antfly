@@ -127,6 +127,19 @@ maintenance worker derives an activation plan from authoritative metadata and
 pins every source range. Source pages read stored documents as well as accepted
 graph artifacts, including rows written before a field mapping was declared.
 
+After a distributed commit decision, the authenticated resolver reads the
+sealed source and the accepted vote archives. One route-fenced read per
+authority covers all changed edge types on that authority. The resolver
+matches each source replacement against the accepted candidate before issuing
+a fixed-size coverage record for that source and domain. Source Raft replay
+checks the coverage record against its durable source digest, expected
+authority namespace, transaction, candidate and accepted revision. A retry
+can reconstruct the record from the same durable inputs after leader loss.
+The archive budget covers the admitted binary cohort plus per-domain framing.
+The final source Raft entry grows only with the number of changed domains.
+Peers retain their terminal source records and vote archives until metadata
+has recorded resolution of every participant and released their acknowledgements.
+
 The co-located physical writer collects graph artifact preimages and afterimages
 and stages their final replacements atomically with the artifact mutations. It
 reuses decoded catalog bindings within a write and charges preparation and

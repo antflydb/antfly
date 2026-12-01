@@ -3050,6 +3050,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 ));
             const sequence = if (elide_semantic_noop_replay)
                 S.ownerField(self, "core").*.nextDerivedSequence()
+            else if (opts.dag_source_preview != null)
+                S.ownerField(self, "core").*.nextDerivedAppendSequence()
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;

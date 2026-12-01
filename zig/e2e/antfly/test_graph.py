@@ -168,7 +168,10 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
         "taxonomy",
         {
             "type": "graph",
-            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+            "edge_types": [
+                {"name": "broader", "field": "parents", "topology": "dag"},
+                {"name": "requires", "field": "needs", "topology": "dag"},
+            ],
         },
     )
 
@@ -195,7 +198,17 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
         assert response.status_code == 409, response.text
         assert response.json()["code"] == "graph_cycle", response.text
 
-    accepted = api.batch_write(table, inserts={root: {}, remote: {"parents": root}})
+    # The domains admit opposite directions in their union. Both participate
+    # in the same cross-shard commit and independently reject a reversal.
+    accepted = api.batch_write(
+        table, inserts={root: {"needs": remote}, remote: {"parents": root}}
+    )
+    inverse = api._request(
+        "POST", path, {"inserts": {remote: {"parents": root, "needs": root}}}
+    )
+    assert (
+        inverse.status_code == 409 and inverse.json()["code"] == "graph_cycle"
+    ), inverse.text
     assert accepted["inserted"] == 2
     opposite = api._request("POST", path, {"inserts": {root: {"parents": remote}}})
     assert opposite.status_code == 409, opposite.text

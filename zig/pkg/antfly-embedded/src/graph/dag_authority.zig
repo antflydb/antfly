@@ -206,6 +206,15 @@ pub const ActivationJobUpdate = struct {
     const pending_prefix = "\x00\x00__metadata__:dag-activation-pending:";
 
     pub fn pendingPage(txn: anytype, after: ?Digest, buffer: *[pending_page_size]Digest) ![]const Digest {
+        return listPending(txn, after, buffer);
+    }
+
+    pub fn hasPending(txn: anytype) !bool {
+        var first: [1]Digest = undefined;
+        return (try listPending(txn, null, &first)).len != 0;
+    }
+
+    fn listPending(txn: anytype, after: ?Digest, buffer: []Digest) ![]const Digest {
         const Handle = switch (@typeInfo(@TypeOf(txn))) {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(txn),
@@ -1820,10 +1829,64 @@ pub const TransactionParticipant = struct {
     }
 
     pub fn readAcceptedVoteBounded(scratch: A, txn: anytype, transaction: TransactionId, domain_id: Digest, limit: usize) !?AcceptedVote {
+        const raw = (try readAcceptedPacketBounded(scratch, txn, transaction, domain_id, limit)) orelse return null;
+        return try decodeAcceptedPacket(scratch, transaction, domain_id, raw);
+    }
+
+    // A per-domain archive adds epoch, revision, attempt and producer versions
+    // plus the replacement count to its length-delimited replacements.
+    pub const accepted_header_bytes = 8 + 8 + 32 + 32 + 32 + 4;
+    pub const max_accepted_bytes = max_packet_bytes + 80;
+
+    // Routing identities are independently checked by the receiver. These
+    // 48 bytes end on a base64 boundary, so the archive needs no second copy.
+    pub const evidence_identity_bytes = @sizeOf(TransactionId) + @sizeOf(Digest);
+
+    pub fn encodeAcceptedEvidence(a: A, transaction: TransactionId, domain_id: Digest, packet: []const u8) ![]const u8 {
+        const encoder = std.base64.standard.Encoder;
+        const identity = transaction ++ domain_id;
+        const offset = encoder.calcSize(identity.len);
+        const encoded = try a.alloc(u8, offset + encoder.calcSize(packet.len));
+        _ = encoder.encode(encoded[0..offset], &identity);
+        _ = encoder.encode(encoded[offset..], packet);
+        return encoded;
+    }
+
+    pub fn decodeAcceptedEvidence(scratch: A, transaction: TransactionId, domain_id: Digest, encoded: []const u8, remaining_bytes: *usize) !AcceptedVote {
+        const decoder = std.base64.standard.Decoder;
+        const size = try decoder.calcSizeForSlice(encoded);
+        if (size < evidence_identity_bytes) return error.InvalidDagAuthority;
+        const payload_size = size - evidence_identity_bytes;
+        if (payload_size > remaining_bytes.* or payload_size > max_accepted_bytes) return error.GraphConstraintCapacity;
+        const raw = try scratch.alloc(u8, size);
+        try decoder.decode(raw, encoded);
+        const expected = transaction ++ domain_id;
+        if (!std.mem.eql(u8, raw[0..evidence_identity_bytes], &expected)) return error.GraphConstraintAttemptConflict;
+        const vote = try decodeAcceptedPacket(scratch, transaction, domain_id, raw[evidence_identity_bytes..]);
+        remaining_bytes.* -= payload_size;
+        return vote;
+    }
+
+    pub fn readAcceptedPacketBounded(scratch: A, txn: anytype, transaction: TransactionId, domain_id: Digest, limit: usize) !?[]const u8 {
         const raw = txn.get(&acceptedKey(transaction, domain_id)) catch |err| if (err == error.NotFound) return null else return err;
-        if (raw.len > max_packet_bytes + 80) return error.InvalidDagAuthority;
+        if (raw.len > max_accepted_bytes or raw.len < accepted_header_bytes) return error.InvalidDagAuthority;
         if (raw.len > limit) return error.GraphConstraintCapacity;
-        var packet: Packet = .{ .remaining = try scratch.dupe(u8, raw) };
+        // The receipt lookup can invalidate a borrowed storage value.
+        const owned = try scratch.dupe(u8, raw);
+        errdefer scratch.free(owned);
+        _ = try Storage.requireAccepted(txn, domain_id, std.mem.readInt(u64, owned[8..16], .big), .{
+            .transaction = transaction,
+            .id = owned[16..48].*,
+            .candidate = owned[48..80].*,
+        });
+        return owned;
+    }
+
+    /// The trusted authority read checked the durable receipt in the same cut.
+    /// Authenticate the archived replacement payload before using its evidence.
+    pub fn decodeAcceptedPacket(scratch: A, transaction: TransactionId, domain_id: Digest, raw: []const u8) !AcceptedVote {
+        if (raw.len > max_accepted_bytes) return error.InvalidDagAuthority;
+        var packet: Packet = .{ .remaining = raw };
         const epoch = std.mem.readInt(u64, (try packet.take(8))[0..8], .big);
         const revision = std.mem.readInt(u64, (try packet.take(8))[0..8], .big);
         const attempt: Attempt = .{
@@ -1835,7 +1898,12 @@ pub const TransactionParticipant = struct {
         const replacements = try packet.decode(scratch);
         if (packet.remaining.len != 0 or epoch == 0) return error.InvalidDagAuthority;
         try Contributions.requireCandidate(.{ .domain = domain_id, .owner_epoch = epoch, .revision = revision, .attempt = attempt }, versions, replacements);
-        const receipt = try Storage.requireAccepted(txn, domain_id, revision, attempt);
+        const receipt: Receipt = .{
+            .attempt = attempt,
+            .domain = domain_id,
+            .outcome = .accepted,
+            .revision = std.math.add(u64, revision, 1) catch return error.GraphConstraintRevisionChanged,
+        };
         return .{ .receipt = receipt, .epoch = epoch, .base_revision = revision, .versions = versions, .replacements = replacements };
     }
 
@@ -2272,7 +2340,26 @@ test "DAG contribution acceptance persists full manifests and fences owner swaps
             @memcpy(legacy[0..TransactionParticipant.legacy_magic.len], TransactionParticipant.legacy_magic);
             try txn.put(&TransactionParticipant.key(id), legacy);
         }
-        const receipt = try TransactionParticipant.resolve(alloc, &txn, id, epoch, attempt, .accepted);
+        const receipt = try TransactionParticipant.resolveRetainingVote(alloc, &txn, id, epoch, attempt, .accepted);
+        {
+            var evidence = std.heap.ArenaAllocator.init(alloc);
+            defer evidence.deinit();
+            const scratch = evidence.allocator();
+            const archive = (try txn.get(&TransactionParticipant.acceptedKey(attempt.transaction, id))).len;
+            try std.testing.expectError(error.GraphConstraintCapacity, TransactionParticipant.readAcceptedPacketBounded(scratch, &txn, attempt.transaction, id, archive - 1));
+            const raw = (try TransactionParticipant.readAcceptedPacketBounded(scratch, &txn, attempt.transaction, id, archive)).?;
+            const wire = try TransactionParticipant.encodeAcceptedEvidence(scratch, attempt.transaction, id, raw);
+            var available = archive;
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, TransactionParticipant.decodeAcceptedEvidence(scratch, @splat(99), id, wire, &available));
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, TransactionParticipant.decodeAcceptedEvidence(scratch, attempt.transaction, @splat(99), wire, &available));
+            const recovered = try TransactionParticipant.decodeAcceptedEvidence(scratch, attempt.transaction, id, wire, &available);
+            try std.testing.expectEqual(0, available);
+            try std.testing.expectEqualDeep(receipt, recovered.receipt);
+            try std.testing.expectEqualDeep(replacements, recovered.replacements);
+            const damaged = try scratch.dupe(u8, raw);
+            damaged[80] ^= 1; // producer version bound by the candidate
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, TransactionParticipant.decodeAcceptedPacket(scratch, attempt.transaction, id, damaged));
+        }
         try std.testing.expectEqual(revision + 1, receipt.revision);
         try std.testing.expectEqualDeep(receipt, try TransactionParticipant.resolve(alloc, &txn, id, epoch, attempt, .accepted));
         try std.testing.expect(!txn.rows.contains(&TransactionParticipant.key(id)));

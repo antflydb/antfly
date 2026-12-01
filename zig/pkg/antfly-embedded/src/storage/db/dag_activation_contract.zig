@@ -47,6 +47,7 @@ pub fn isLookupMode(mode: []const u8) bool {
         dag_staged_publication_preview,
         dag_authority_receipt,
         dag_accepted_vote,
+        dag_accepted_votes,
         dag_active_domains,
         dag_bound_domains,
     }, mode) != null;
@@ -57,6 +58,23 @@ pub const AcceptedVoteRequest = struct {
     domain: authority.Digest,
     transaction: authority.TransactionId,
     max_packet_bytes: ?usize = null,
+};
+
+pub const AcceptedVotesRequest = struct {
+    pub const max_domains = 64;
+    pub const max_bytes = @import("dag_graph_effects.zig").PreparedSource.max_packet_bytes + max_domains * authority.TransactionParticipant.accepted_header_bytes;
+
+    namespace: [24]u8,
+    domains: []const authority.Digest,
+    transaction: authority.TransactionId,
+    max_packet_bytes: usize,
+
+    pub fn validate(self: @This()) !void {
+        if (self.domains.len == 0 or self.domains.len > max_domains or self.max_packet_bytes > max_bytes)
+            return error.GraphConstraintCapacity;
+        for (self.domains[1..], self.domains[0 .. self.domains.len - 1]) |domain, prior|
+            if (std.mem.order(u8, &prior, &domain) != .lt) return error.InvalidDagDomain;
+    }
 };
 
 pub const AuthorityReceiptRequest = struct {

@@ -2217,12 +2217,14 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     record = try releaseExternalHistory(a, authority, record, owner, options.external_deadline_ns);
                     continue;
                 }
-                // Every native image retains its own terminal custody until
+                // Native participants and committed DAG shards retain custody until
                 // metadata has durably recorded resolution and lock release.
                 // Peer records have a local roster; the coordinator below has
                 // the complete roster. Canonically lost images use retirement.
                 for (record.participants, 0..) |participant, index| {
-                    if (index == 0 or participant.route.route.execution != .native_local or
+                    const native = participant.route.route.execution == .native_local;
+                    const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
+                    if (index == 0 or (!native and !dag_handoff) or
                         record.nativeRetirementMask() & (@as(u64, 1) << @intCast(index)) != 0) continue;
                     const id = try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
                     defer a.free(id);
@@ -2231,8 +2233,8 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                         callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
                             .txn_id = record.identity.txn_id,
                             .participant = id,
-                            .route_fence = participant.route,
-                            .external_decision_owner = owner,
+                            .route_fence = if (native) participant.route else null,
+                            .external_decision_owner = if (native) owner else null,
                         }) catch |err| switch (err) {
                             error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion => break :single false,
                             else => return err,
@@ -2244,8 +2246,8 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                         try callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
                             .txn_id = record.identity.txn_id,
                             .participants = &.{id},
-                            .route_fence = participant.route,
-                            .external_decision_owner = owner,
+                            .route_fence = if (native) participant.route else null,
+                            .external_decision_owner = if (native) owner else null,
                         });
                     }
                 }

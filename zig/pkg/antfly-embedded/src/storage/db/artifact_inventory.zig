@@ -818,7 +818,10 @@ pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]
 
 /// Independent historical imports cannot restore other roots at the same cut.
 pub fn requiresDagCohort(alloc: std.mem.Allocator, txn: anytype) !bool {
-    if (try @import("../../graph/dag_authority.zig").SourceFence.read(txn) != null) return true;
+    const dag = @import("../../graph/dag_authority.zig");
+    // The authority installs the job before it acquires the first source
+    // fence. Its pinned root roster is already recovery state at that cut.
+    if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn)) return true;
     if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return false;
     const namespace = (try @import("doc_identity.zig").loadNamespaceTxn(txn)) orelse return error.IdentityNamespaceMismatch;
     var arena = std.heap.ArenaAllocator.init(alloc);

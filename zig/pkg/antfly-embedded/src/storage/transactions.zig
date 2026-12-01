@@ -575,6 +575,7 @@ pub const TxnSummary = struct {
     source_purpose: ?[32]u8 = null,
     txn_id: TxnId,
     dag_prepared: bool = false,
+    dag_metadata_handoff: bool = false,
     status: TxnStatus,
     begin_timestamp: u64,
     commit_version: u64,
@@ -895,6 +896,7 @@ pub const IntentBatch = struct {
 const TxnRecord = struct {
     dag_prepared: bool = false,
     dag_source_required: bool = false,
+    dag_vote_archived: bool = false,
     publication_capture_required: bool = false,
     replication_source_required: bool = false,
     ordinary_producer: bool = false,
@@ -2615,7 +2617,13 @@ pub const TxnManager = struct {
         }
         if (status == .aborted and record.document_revisions and record.external_decision_owner == null and extra_batch.external_decision_owner != null)
             return self.fenceReservedExternalAbort(txn_id, timestamp, record, extra_batch);
-        const retain_metadata_ack = (record.native_pin != null or record.publication_capture_required or record.replication_source_required) and record.external_decision_owner != null;
+        // A resolved peer can outlive the original admission deadline while a
+        // different source is offline. Only the global handoff may release
+        // the local roster and allow GC of its vote archive or terminal source.
+        if (status == .committed and record.dag_prepared and record.external_decision_owner != null)
+            record.dag_vote_archived = true;
+        const dag_handoff = status == .committed and (record.dag_source_required or record.dag_vote_archived);
+        const retain_metadata_ack = (dag_handoff or record.native_pin != null or record.publication_capture_required or record.replication_source_required) and record.external_decision_owner != null;
         if (record.status == .pending or extra_batch.source_purpose != null or extra_batch.source_scope != null or record.source_scope != null) {
             if (!samePurpose(record.source_purpose, extra_batch.source_purpose) or !sameSourceScope(record.source_scope, extra_batch.source_scope)) return error.SourceTransactionIdentityConflict;
         }
@@ -3715,6 +3723,7 @@ pub const TxnManager = struct {
                 .source_scope = record.source_scope,
                 .txn_id = txn_id,
                 .dag_prepared = record.dag_prepared,
+                .dag_metadata_handoff = record.status == .committed and (record.dag_source_required or record.dag_vote_archived),
                 .status = record.status,
                 .begin_timestamp = record.begin_timestamp,
                 .commit_version = record.commit_version,
@@ -4925,7 +4934,8 @@ pub const TxnManager = struct {
                 (@as(u8, @intFromBool(record.replication_source_required)) << 3) |
                 (@as(u8, @intFromBool(record.ordinary_producer)) << 4) |
                 (@as(u8, @intFromBool(record.dag_prepared)) << 5) |
-                (@as(u8, @intFromBool(record.dag_source_required)) << 6);
+                (@as(u8, @intFromBool(record.dag_source_required)) << 6) |
+                (@as(u8, @intFromBool(record.dag_vote_archived)) << 7);
             if ((record.external_commit_started and !record.prepared) or !record.coordinator_known or
                 (record.status == .committed and !record.external_commit_started) or
                 (record.status == .aborted and record.external_commit_started)) return error.InvalidTxnRecord;
@@ -6433,13 +6443,16 @@ fn decodeRecord(raw: []const u8) !TxnRecord {
     if (raw.len == txn_record_external_size) {
         var record = try decodeRecord(raw[0..txn_record_v6_size]);
         const flags = raw[txn_record_v6_size];
-        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 125) != 0) return error.InvalidTxnRecord;
+        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 253) != 0) return error.InvalidTxnRecord;
         record.document_revisions = flags & 1 != 0;
         record.publication_capture_required = flags & 4 != 0;
         record.replication_source_required = flags & 8 != 0;
         record.ordinary_producer = flags & 16 != 0;
         record.dag_prepared = flags & 32 != 0;
         record.dag_source_required = flags & 64 != 0;
+        record.dag_vote_archived = flags & 128 != 0;
+        if (record.dag_vote_archived and (record.status != .committed or !record.prepared or record.dag_prepared))
+            return error.InvalidTxnRecord;
         if (record.dag_source_required and (!record.prepared or record.publication_capture_required or record.replication_source_required)) return error.InvalidTxnRecord;
         if (record.dag_prepared and (!record.prepared or record.intents_resolved)) return error.InvalidTxnRecord;
         if (record.ordinary_producer and (record.replication_source_required or !record.retain_terminal))

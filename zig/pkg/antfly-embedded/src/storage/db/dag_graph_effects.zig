@@ -542,7 +542,37 @@ pub const PreparedSource = struct {
         vote: Vote,
         remote_receipt: ?authority.Receipt = null,
         authority_namespace: ?[24]u8 = null,
+        source_coverage: ?authority.Digest = null,
     };
+
+    /// Only the authenticated resolver issues coverage. It has read both
+    /// packets at their pinned owners and must match every selected source
+    /// replacement against the accepted candidate before dropping the payload.
+    pub fn certifyAcceptedVote(self: PreparedSource, vote: Vote, receipt: authority.Receipt, namespace: [24]u8) !Acceptance {
+        try self.requireAcceptedVote(vote, receipt);
+        var header = vote;
+        header.replacements = &.{};
+        return .{ .vote = header, .remote_receipt = receipt, .authority_namespace = namespace, .source_coverage = try self.coverageDigest(header, namespace) };
+    }
+
+    fn coverageDigest(self: PreparedSource, vote: Vote, namespace: [24]u8) !authority.Digest {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/dag-accepted-source-coverage/v1");
+        hash.update(&self.digest);
+        const covered = try sourceChangesDigest(self.namespace, self.changes);
+        hash.update(&covered);
+        hash.update(&namespace);
+        hash.update(&vote.domain);
+        hash.update(&vote.attempt.transaction);
+        hash.update(&vote.attempt.id);
+        hash.update(&vote.attempt.candidate);
+        hash.update(&vote.producer_versions);
+        var counters: [16]u8 = undefined;
+        std.mem.writeInt(u64, counters[0..8], vote.epoch, .big);
+        std.mem.writeInt(u64, counters[8..16], vote.revision, .big);
+        hash.update(&counters);
+        return hash.finalResult();
+    }
 
     /// Retire a prepared source only after the exact authority
     /// decisions cover every changed domain. The native writer rechecks the
@@ -597,7 +627,13 @@ pub const PreparedSource = struct {
             const receipt = acceptance.remote_receipt orelse try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
             var selected = self;
             selected.changes = self.changes[start..end];
-            try selected.requireAcceptedVote(vote, receipt);
+            if (acceptance.source_coverage) |coverage| {
+                if (vote.replacements.len != 0 or acceptance.remote_receipt == null or acceptance.authority_namespace == null)
+                    return error.GraphConstraintAttemptConflict;
+                try selected.requireVoteReceipt(vote, receipt);
+                const expected = try selected.coverageDigest(vote, acceptance_namespace);
+                if (!std.mem.eql(u8, &coverage, &expected)) return error.GraphConstraintAttemptConflict;
+            } else try selected.requireAcceptedVote(vote, receipt);
             start = end;
         }
         if (start != self.changes.len) return error.GraphConstraintNotReady;
@@ -606,13 +642,17 @@ pub const PreparedSource = struct {
     /// Verify that this source's contribution is covered by the exact vote
     /// whose acceptance was read from the authority. A read-index receipt is
     /// required from the trusted authority route before using this method.
-    pub fn requireAcceptedVote(self: PreparedSource, vote: @import("../transactions.zig").DagDomainPrepare, receipt: authority.Receipt) !void {
+    fn requireVoteReceipt(self: PreparedSource, vote: Vote, receipt: authority.Receipt) !void {
         if (!std.mem.eql(u8, &self.transaction, &vote.attempt.transaction) or
             !std.mem.eql(u8, &vote.domain, &receipt.domain) or
             !std.meta.eql(vote.attempt, receipt.attempt) or receipt.outcome != .accepted)
             return error.GraphConstraintAttemptConflict;
         const revision = std.math.add(u64, vote.revision, 1) catch return error.GraphConstraintRevisionChanged;
         if (receipt.revision != revision) return error.GraphConstraintRevisionChanged;
+    }
+
+    pub fn requireAcceptedVote(self: PreparedSource, vote: Vote, receipt: authority.Receipt) !void {
+        try self.requireVoteReceipt(vote, receipt);
         const candidate = authority.Contributions.candidate(vote.producer_versions, vote.replacements);
         if (!std.mem.eql(u8, &candidate, &vote.attempt.candidate)) return error.GraphConstraintAttemptConflict;
 

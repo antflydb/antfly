@@ -6187,6 +6187,7 @@ pub fn requiresGraphRelationshipProtocol(req: BatchRequest) bool {
 /// Shared binary-safe planner response and ordered maintenance request.
 /// Missing afterimages decode as an empty page for historical planners.
 pub const GraphEndpointCleanupStatus = struct {
+    dag_activation_pending: bool = false,
     pending: bool = false,
     guards: []const @import("../graph_cleanup_contract.zig").Guard = &.{},
     graph_deletes: []const GraphEdgeDelete = &.{},

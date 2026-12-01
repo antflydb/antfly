@@ -7398,10 +7398,17 @@ pub const DataServer = struct {
         _ = server.graph_cleanup_attempts.fetchAdd(1, .monotonic);
         if (server.background_jobs_shutdown.load(.acquire)) return;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
-        server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag) catch |err| {
-            std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
-        };
         if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return;
+        // The leader-local cleanup read also discovers unfinished activation
+        // after a declaration is removed. On a failed cleanup read preserve
+        // independent recovery; only a successful negative hint skips the RPC.
+        var probe_dag = true;
+        defer if (!server.background_jobs_shutdown.load(.acquire)) {
+            if (probe_dag) {
+                server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag) catch |err|
+                    std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
+            } else _ = server.dag_activation_cursors.remove(job.group_id);
+        };
         const observed = server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"graph_endpoint_cleanup\"}", .execution_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease) catch |err| {
             if (server.background_jobs_shutdown.load(.acquire)) return;
             if (@import("graph_cleanup_sweep.zig").isDeferredRead(err)) {
@@ -7416,6 +7423,7 @@ pub const DataServer = struct {
         defer response.deinit(server.alloc);
         var status = try std.json.parseFromSlice(antfly.db.types.GraphEndpointCleanupStatus, server.alloc, response.json, .{});
         defer status.deinit();
+        probe_dag = job.declared_dag or status.value.dag_activation_pending;
         if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
     }
 
@@ -16667,28 +16675,26 @@ pub const DataServer = struct {
         return .ok;
     }
 
-    pub fn readAcceptedDagVote(
+    fn readAcceptedDagVotes(
         self: *DataServer,
-        scratch: std.mem.Allocator,
-        table_name: []const u8,
+        wire: std.mem.Allocator,
+        table: []const u8,
         route: DagActivationRoute,
-        transaction: antfly.db.types.TxnId,
-        domain: DagAuthority.Digest,
-        remaining_bytes: *usize,
+        query: DagEffects.AcceptedVotesRequest,
         cancellation: antfly.db.types.CancellationToken,
-    ) !DagAuthority.TransactionParticipant.AcceptedVote {
-        const result = try self.readDagActivationControlBounded(scratch, table_name, cancellation, DagAuthority.TransactionParticipant.AcceptedVote, route, .{
-            .mode = @as(enum { dag_accepted_vote }, .dag_accepted_vote),
-            .dag_accepted = DagEffects.AcceptedVoteRequest{ .namespace = route.namespace, .domain = domain, .transaction = transaction, .max_packet_bytes = remaining_bytes.* },
-        }, remaining_bytes);
-        const receipt = result.receipt;
-        const revision = std.math.add(u64, result.base_revision, 1) catch return error.GraphConstraintRevisionChanged;
-        if (result.epoch == 0 or receipt.outcome != .accepted or receipt.revision != revision or
-            !std.mem.eql(u8, &receipt.attempt.transaction, &transaction) or !std.mem.eql(u8, &receipt.domain, &domain))
-            return error.GraphConstraintAttemptConflict;
-        const candidate = DagAuthority.Contributions.candidate(result.versions, result.replacements);
-        if (!std.mem.eql(u8, &candidate, &receipt.attempt.candidate)) return error.GraphConstraintAttemptConflict;
-        return result;
+    ) ![]const []const u8 {
+        try query.validate();
+        // Each independently padded string adds its routing identity, up to
+        // four base64 bytes of rounding, JSON quotes and an array separator.
+        const encoder = std.base64.standard.Encoder;
+        const overhead = encoder.calcSize(DagAuthority.TransactionParticipant.evidence_identity_bytes) + 7;
+        var wire_limit = encoder.calcSize(query.max_packet_bytes) + overhead * query.domains.len + 2;
+        const archives = try self.readDagActivationControlBounded(wire, table, cancellation, []const []const u8, route, .{
+            .mode = @as(enum { dag_accepted_votes }, .dag_accepted_votes),
+            .dag_accepted_votes = query,
+        }, &wire_limit);
+        if (archives.len != query.domains.len) return error.GraphConstraintAttemptConflict;
+        return archives;
     }
 
     /// Order the source seal after its provisional intents are durable.
@@ -16862,55 +16868,78 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
-        var remaining_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
-        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        var source_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
+        const cancellation = antfly.db.types.CancellationToken.fromAtomic(&self.background_jobs_shutdown);
+        const source_deadline = GraphReadDeadline.init(self, cancellation, 5_000);
         // A lost reply can arrive after authority vote retention expired.
         // Confirm that the exact source decision already landed before probing
         // any authority or allocating the proof batch.
-        const source = (self.readDagPreparedSource(scratch, table, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &remaining_bytes, budget.token()) catch |err|
-            return classifyDagEvidenceError(&budget, err)) orelse return;
-        var routes: std.AutoHashMapUnmanaged(DagAuthority.Digest, DagActivationRoute) = .empty;
-        if (source.changes.len != 0) {
-            for (participants) |participant| {
-                const dag = participant.dag orelse continue;
-                if (!dag.votesAsAuthority() or !std.mem.eql(u8, table, participant.table_name)) continue;
-                const route = activationRouteForFence(participant.route);
-                for (dag.domains) |domain| {
-                    if (routes.count() == 64) return error.GraphConstraintCapacity;
-                    const entry = try routes.getOrPut(scratch, domain);
-                    if (entry.found_existing) return error.InvalidDagDomain;
-                    entry.value_ptr.* = route;
-                }
-            }
-        }
-        var acceptances: std.ArrayList(antfly.db.types.DagSourceAcceptance) = .empty;
+        const source = (self.readDagPreparedSource(scratch, table, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &source_bytes, source_deadline.token()) catch |err|
+            return classifyDagEvidenceError(&source_deadline, err)) orelse return;
+        // Prepare bounded the sum of all sealed source packets. The accepted
+        // votes partition those same replacements among domains. Each vote
+        // adds one fixed header and drops the per-replacement domain/route.
+        // Reading this source a second time must not debit that vote allowance.
+        var remaining_bytes: usize = DagEffects.AcceptedVotesRequest.max_bytes;
+        const Span = struct { changes: []const DagSourceEffects.BoundReplacement, slot: usize, verified: bool = false };
+        var spans: std.AutoHashMapUnmanaged(DagAuthority.Digest, Span) = .empty;
         var change_start: usize = 0;
         while (change_start < source.changes.len) {
+            if (spans.count() == DagEffects.AcceptedVotesRequest.max_domains) return error.GraphConstraintCapacity;
             const domain = source.changes[change_start].domain;
-            const route = routes.get(domain) orelse return error.GraphConstraintNotReady;
             var change_end = change_start + 1;
             while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &domain)) : (change_end += 1) {}
-            for (source.changes[change_start..change_end]) |change| {
-                if (change.authority_namespace) |expected| {
-                    if (!std.mem.eql(u8, &expected, &route.namespace)) return error.GraphConstraintOwnerChanged;
-                }
-            }
-            const saved = self.readAcceptedDagVote(scratch, table, route, transaction, domain, &remaining_bytes, budget.token()) catch |err|
-                return classifyDagEvidenceError(&budget, err);
-            const vote: antfly.db.types.DagDomainPrepare = .{
-                .domain = domain,
-                .epoch = saved.epoch,
-                .revision = saved.base_revision,
-                .attempt = saved.receipt.attempt,
-                .producer_versions = saved.versions,
-                .replacements = saved.replacements,
-            };
-            var selected = source;
-            selected.changes = source.changes[change_start..change_end];
-            try selected.requireAcceptedVote(vote, saved.receipt);
-            try acceptances.append(scratch, .{ .vote = vote, .remote_receipt = saved.receipt, .authority_namespace = route.namespace });
+            try spans.putNoClobber(scratch, domain, .{ .changes = source.changes[change_start..change_end], .slot = spans.count() });
             change_start = change_end;
         }
+        const acceptances = try scratch.alloc(antfly.db.types.DagSourceAcceptance, spans.count());
+        var verified: usize = 0;
+        for (participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (!dag.votesAsAuthority() or !std.mem.eql(u8, table, participant.table_name)) continue;
+            const route = activationRouteForFence(participant.route);
+            var requested: [DagEffects.AcceptedVotesRequest.max_domains]DagAuthority.Digest = undefined;
+            var count: usize = 0;
+            for (dag.domains) |domain| {
+                const span = spans.get(domain) orelse continue;
+                if (span.verified or count == requested.len) return error.InvalidDagDomain;
+                for (span.changes) |change| if (change.authority_namespace) |expected|
+                    if (!std.mem.eql(u8, &expected, &route.namespace)) return error.GraphConstraintOwnerChanged;
+                requested[count] = domain;
+                count += 1;
+            }
+            if (count == 0) continue;
+            var wire = std.heap.ArenaAllocator.init(self.alloc);
+            defer wire.deinit();
+            const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
+            const archives = self.readAcceptedDagVotes(wire.allocator(), table, route, .{
+                .namespace = route.namespace,
+                .transaction = transaction,
+                .domains = requested[0..count],
+                .max_packet_bytes = remaining_bytes,
+            }, deadline.token()) catch |err| return classifyDagEvidenceError(&deadline, err);
+            for (requested[0..count], archives) |domain, archive| {
+                try cancellation.check();
+                var evidence = std.heap.ArenaAllocator.init(self.alloc);
+                defer evidence.deinit();
+                const saved = try DagAuthority.TransactionParticipant.decodeAcceptedEvidence(evidence.allocator(), transaction, domain, archive, &remaining_bytes);
+                const span = spans.getPtr(domain).?;
+                var selected = source;
+                selected.changes = span.changes;
+                acceptances[span.slot] = try selected.certifyAcceptedVote(.{
+                    .domain = domain,
+                    .epoch = saved.epoch,
+                    .revision = saved.base_revision,
+                    .attempt = saved.receipt.attempt,
+                    .producer_versions = saved.versions,
+                    .replacements = saved.replacements,
+                }, saved.receipt, route.namespace);
+                span.verified = true;
+                verified += 1;
+            }
+        }
+        if (verified != acceptances.len) return error.GraphConstraintNotReady;
+        const budget = GraphReadDeadline.init(self, cancellation, 5_000);
         var admission = fence;
         admission.admission_cancellation = budget.token();
         localRaftBatchGroupRoutedWithCancellation(self, scratch, admission, table, .{
@@ -16919,7 +16948,7 @@ pub const DataServer = struct {
                 .status = .committed,
                 .commit_version = commit_version,
                 .external_decision_owner = owner,
-                .dag_source_acceptances = acceptances.items,
+                .dag_source_acceptances = acceptances,
             } },
         }, budget.token()) catch |err| return classifyDagEvidenceError(&budget, err);
     }
