@@ -1413,7 +1413,7 @@ pub fn commitGeneratedGraphPublication(
             if (err == error.GraphCycle) {
                 const pending = (try Registry.read(&source, a, transaction)) orelse return error.CommitDecisionUnknown;
                 if (pending.phase != .preparing) return error.CommitDecisionUnknown;
-                _ = try Registry.advance(&source, a, pending, .{ .abort = try distributed.commitVersion(now) });
+                _ = try Registry.advance(&source, a, pending, .{ .reject_graph_cycle = try distributed.commitVersion(now) });
             }
             return err;
         };

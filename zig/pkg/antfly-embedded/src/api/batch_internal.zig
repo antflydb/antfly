@@ -2036,7 +2036,8 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         const external_prepare = external_dag_authority or dag_provisional or dag_seal or external_history_prepare or std.mem.eql(u8, phase_value.string, "external_prepare_v1") or std.mem.eql(u8, phase_value.string, "external_prepare_ranges_v1");
         const dag_resolve = std.mem.eql(u8, phase_value.string, "external_resolve_dag_v1");
         if (dag_resolve != object.contains("dag_source_acceptances")) return error.InvalidBatchRequest;
-        const external_resolve = dag_resolve or external_history_resolve or std.mem.eql(u8, phase_value.string, "external_resolve_v1");
+        const dag_publication_cycle = std.mem.eql(u8, phase_value.string, "external_resolve_dag_cycle_v1");
+        const external_resolve = dag_publication_cycle or dag_resolve or external_history_resolve or std.mem.eql(u8, phase_value.string, "external_resolve_v1");
         const external_ack = std.mem.eql(u8, phase_value.string, "external_acknowledge_v1");
         const external_ack_many = std.mem.eql(u8, phase_value.string, "external_acknowledge_many_v1");
         const external_value = object.get("external_decision_owner");
@@ -2261,6 +2262,8 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             if (status_value != .string) return error.InvalidBatchRequest;
             const status = std.meta.stringToEnum(db_types.TxnStatus, status_value.string) orelse return error.InvalidBatchRequest;
             if (status == .pending) return error.InvalidBatchRequest;
+            if (dag_publication_cycle and (status != .aborted or completion_owner != null or out.req.restore_staging_scope != null))
+                return error.InvalidBatchRequest;
             if (dag_resolve) {
                 const evidence = object.get("dag_source_acceptances").?;
                 if (status != .committed or evidence != .array or evidence.array.items.len == 0 or evidence.array.items.len > 64 or
@@ -2271,6 +2274,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                 };
             }
             break :transaction .{ .resolve = .{
+                .dag_publication_cycle = dag_publication_cycle,
                 .dag_source_acceptances = if (out.dag_source_acceptances) |parsed| parsed.value else &.{},
                 .external_decision_owner = external_owner,
                 .completion_owner = completion_owner,
@@ -3355,6 +3359,9 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
             },
             .resolve => |resolve| {
                 const dag_resolve = resolve.dag_source_acceptances.len != 0;
+                if (resolve.dag_publication_cycle and (dag_resolve or resolve.status != .aborted or
+                    resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
+                    return error.InvalidBatchRequest;
                 if (dag_resolve and (resolve.dag_source_acceptances.len > 64 or resolve.status != .committed or
                     resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
                     return error.InvalidBatchRequest;
@@ -3374,7 +3381,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     if (resolve.status == .pending or resolve.commit_version == 0) return error.InvalidBatchRequest;
                 }
                 try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
-                    if (dag_resolve) "external_resolve_dag_v1" else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
+                    if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) "external_resolve_dag_v1" else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
                 });
                 if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
                 if (resolve.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});

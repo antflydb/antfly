@@ -432,7 +432,27 @@ pub const DecisionInput = struct {
         try writer.endObject();
     }
 };
-pub const Decision = struct { status: enum { committed, aborted }, version: u64, sync_level: local.storage_db_types.SyncLevel = .write };
+pub const Decision = struct {
+    status: enum { committed, aborted },
+    version: u64,
+    sync_level: local.storage_db_types.SyncLevel = .write,
+    graph_cycle: bool = false,
+
+    pub fn jsonStringify(self: Decision, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("status");
+        try writer.write(self.status);
+        try writer.objectField("version");
+        try writer.write(self.version);
+        try writer.objectField("sync_level");
+        try writer.write(self.sync_level);
+        if (self.graph_cycle) {
+            try writer.objectField("graph_cycle");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
+};
 pub const NativeRetirement = struct { member: u8, digest: [32]u8 };
 const CaptureProofs = @import("../api/logical_replication_publisher_attestation.zig");
 const CapacityReceipt = CaptureProofs.CapacityReceipt;
@@ -908,6 +928,14 @@ pub const Record = struct {
         return result;
     }
 
+    fn hasGeneratedDagUpload(self: Record) bool {
+        if (self.identity.kind != .graph_commit) return false;
+        for (self.participants) |participant| {
+            if (participant.dag) |dag| if (dag.publication_upload != null) return true;
+        }
+        return false;
+    }
+
     pub fn validate(self: Record, a: A) !void {
         try self.identity.validate();
         try self.identity.validateHistoryCohort(self.participants);
@@ -1043,6 +1071,7 @@ pub const Record = struct {
                 if (decision.version <= self.identity.begin_timestamp) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and (!self.was_prepared or self.votes != all)) return error.InvalidCatalogRecord;
                 if (self.identity.autoCommit() and ((decision.status == .aborted and self.was_prepared) or (decision.status == .committed and decision.sync_level != self.identity.commit_sync_level))) return error.InvalidCatalogRecord;
+                if (decision.graph_cycle and (decision.status != .aborted or !self.hasGeneratedDagUpload())) return error.InvalidCatalogRecord;
                 if (decision.status == .aborted and (self.activations != 0 or self.phase == .active)) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and self.phase != .decided and self.activations != all) return error.InvalidCatalogRecord;
                 if ((self.phase == .resolved or self.phase == .retired) and self.resolutions != all) return error.InvalidCatalogRecord;
@@ -1130,6 +1159,7 @@ pub const Action = union(enum) {
     native_retired: []const NativeRetirement,
     commit: DecisionInput,
     abort: u64,
+    reject_graph_cycle: u64,
     activate: u64,
     catalog_complete: CatalogOutcome,
     resolve: u64,
@@ -1238,9 +1268,12 @@ pub fn advance(a: A, record: Record, expected_revision: u64, owner: Owner, actio
             next.decision = .{ .status = .committed, .version = decision.version, .sync_level = decision.sync_level };
             next.phase = if (all == 0 and record.identity.catalog_participant == null) .resolved else .decided;
         },
-        .abort => |version| {
+        .abort, .reject_graph_cycle => |version| {
             if ((record.phase != .preparing and record.phase != .locking and record.phase != .prepared) or (record.identity.autoCommit() and record.phase == .prepared) or version <= record.identity.begin_timestamp) return error.InvalidPreparedTransactionPhase;
-            next.decision = .{ .status = .aborted, .version = version };
+            const graph_cycle = action == .reject_graph_cycle;
+            if (graph_cycle and (record.phase != .preparing or !record.hasGeneratedDagUpload()))
+                return error.InvalidPreparedTransactionPhase;
+            next.decision = .{ .status = .aborted, .version = version, .graph_cycle = graph_cycle };
             next.phase = if (all == 0) .resolved else .decided;
         },
         .native_retired => |claims| {
@@ -2761,6 +2794,14 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
     generated_record.identity.txn_id = local.storage_db_dag_graph_effects.publicationTransaction(generated_decoded.dag.?.publication_upload.?.digest);
     try generated_record.validate(a);
+    generated_record.phase = .preparing;
+    generated_record.was_prepared = false;
+    generated_record.votes = 0;
+    const rejected = try advance(a, generated_record, generated_record.revision, try generated_record.identity.owner(a), .{ .reject_graph_cycle = 11 });
+    try std.testing.expectEqual(Phase.decided, rejected.phase);
+    try std.testing.expect(rejected.decision.?.graph_cycle);
+    const rejected_bytes = try std.json.Stringify.valueAlloc(a, rejected.decision.?, .{});
+    try std.testing.expect((try std.json.parseFromSliceLeaky(Decision, a, rejected_bytes, .{})).graph_cycle);
     try std.testing.expect(recoveryDecision(graph_record, 2000) == .commit);
     const graph_owner = try graph.owner(a);
     try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, graph_record, graph_record.revision, graph_owner, .{ .abort = 11 }));

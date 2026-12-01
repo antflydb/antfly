@@ -2560,8 +2560,8 @@ pub const TxnManager = struct {
             return err;
         };
         if (extra_batch.dag_upload_completion) |generated| {
-            if (status != .committed or extra_batch.external_decision_owner == null or !record.dag_source_required or
-                generated.ordered_index <= generated.upload.created_index or extra_batch.replay == null)
+            if (status == .pending or extra_batch.external_decision_owner == null or !record.dag_source_required or
+                generated.ordered_index <= generated.upload.created_index or (status == .committed) != (extra_batch.replay != null))
                 return error.InvalidTxnRecord;
         }
         if (record.replication_source_required and extra_batch.replication_resolution == null) return error.ReplicationCutoverAuthorityLost;
@@ -5475,6 +5475,7 @@ pub const TxnManager = struct {
             if (recording) return error.InvalidCommitMetadata;
             try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
             try generated.stage_metadata(generated.context, self.alloc, &raw_batch);
+            if (resolve.status == .aborted) try generated.upload.complete(batch, resolve.id, generated.ordered_index);
         };
 
         if (recording) try stagePrepareRoster(arena.allocator(), batch, capture.id);

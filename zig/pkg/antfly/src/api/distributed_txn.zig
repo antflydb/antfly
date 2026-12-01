@@ -1313,6 +1313,7 @@ pub const ExternalDagPreparation = struct {
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) anyerror!void,
+    reject_cycle: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) anyerror!void = null,
 };
 
 pub const ExecuteOptions = struct {
@@ -1928,6 +1929,13 @@ const ExternalFanoutTask = struct {
                 .req = .{ .external_decision_owner = owner, .external_activation = true },
             }),
             .resolve, .visibility => {
+                if (operation == .resolve and record.decision.?.graph_cycle) {
+                    if (p.dag) |dag| if (dag.publication_upload != null) {
+                        const port = resolver orelse return error.GraphConstraintNotReady;
+                        const reject = port.reject_cycle orelse return error.GraphConstraintNotReady;
+                        return reject(port.ptr, a, p, record.identity.txn_id, owner, record.decision.?.version);
+                    };
+                }
                 if (operation == .resolve and record.decision.?.status == .committed) {
                     const durable_source = if (p.dag) |dag| dag.capturesSource() else false;
                     if (durable_source) {

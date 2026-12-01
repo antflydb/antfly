@@ -16750,8 +16750,25 @@ pub const DataServer = struct {
         };
     }
 
+    fn rejectDurableDagPublication(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        var route = member.route;
+        route.admission_cancellation = budget.token();
+        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+            .sync_level = .write,
+            .transaction = .{ .resolve = .{
+                .txn_id = transaction,
+                .status = .aborted,
+                .commit_version = version,
+                .external_decision_owner = owner,
+                .dag_publication_cycle = true,
+            } },
+        }, budget.token());
+    }
+
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
-        return .{ .ptr = self, .resolve = resolveDurableDagSource };
+        return .{ .ptr = self, .resolve = resolveDurableDagSource, .reject_cycle = rejectDurableDagPublication };
     }
 
     fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
@@ -17739,7 +17756,7 @@ pub const DataServer = struct {
         if (req.artifact_catalog) |catalog| if (catalog.dag_activations != null) return true;
         if (req.transaction) |txn| switch (txn) {
             .prepare => |prepare| return prepare.dag_domains.len != 0 or prepare.dag_source_seal_version != null or prepare.dag_source_provisional,
-            .resolve => |resolve| return resolve.dag_source_acceptances.len != 0,
+            .resolve => |resolve| return resolve.dag_source_acceptances.len != 0 or resolve.dag_publication_cycle,
             else => {},
         };
         return false;

@@ -34950,6 +34950,17 @@ pub const DB = struct {
         if (request.completion_owner) |binding| {
             if (request.ordered_receipt == null or !std.mem.eql(u8, &request.owner.metadata_incarnation, &binding.metadata_incarnation)) return error.InvalidHistoryAdmission;
         }
+        if (request.dag_publication_cycle) {
+            if (request.status != .aborted or request.ordered_receipt == null or request.dag_source_acceptances.len != 0)
+                return error.InvalidBatchRequest;
+            if (try self.resolveHeldDagPublication(request)) return;
+            const entry = request.ordered_receipt.?;
+            if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+            // A terminal retry must prove the prior abort before it can
+            // advance a new ordered receipt without the retired upload.
+            if (try self.externalTransactionStatus(request.txn_id, request.owner) != .aborted)
+                return error.GraphConstraintNotReady;
+        }
         if (request.status == .committed) {
             if (try self.resolveHeldDagPublication(request)) return;
         }
@@ -34974,11 +34985,62 @@ pub const DB = struct {
             break :assembly try transport.assembleAlloc(self.alloc, &read, held.namespace, held.digest, held.root);
         };
         defer decoded.deinit();
+        if (request.dag_publication_cycle) {
+            try self.rejectHeldDagPublication(request, held, decoded.command);
+            return true;
+        }
         try self.applyArtifactPublicationBatch(.{ .artifact_publication = decoded.command, .sync_level = request.sync_level }, .{
             .ordered_apply_receipt = request.ordered_receipt,
             .dag_publication_resolution = .{ .upload = held, .request = request },
         });
         return true;
+    }
+
+    fn rejectHeldDagPublication(
+        self: *DB,
+        request: types.ExternalTransactionResolution,
+        upload: @import("artifact_publication_transport.zig").DagCustody,
+        command: @import("artifact_publication.zig").Command,
+    ) !void {
+        const publication = @import("artifact_publication.zig");
+        if (command.mode != .publish or command.producer_kind != .graph or self.local_execution.replication_async_batch_mirror != null)
+            return error.InvalidBatchRequest;
+        const entry = request.ordered_receipt orelse return error.OrderedApplyRequired;
+        var replica = self.acquireReplicationMutationShared();
+        defer if (replica) |*lease| lease.release();
+        try self.enforceReplicationWriteGate();
+        var admission = self.core.snapshot_admission.acquireMutation();
+        defer admission.release();
+        try self.tryLockApplyForPortableRuntime();
+        defer self.core.unlockApply();
+        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+        if (!std.mem.eql(u8, &upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+            return error.GraphConstraintOwnerChanged;
+        const Rejection = struct {
+            command: publication.Command,
+            index: u64,
+
+            fn stage(ptr: *anyopaque, alloc: Allocator, txn: *@import("../backend_erased.zig").Batch) anyerror!void {
+                const rejection: *@This() = @ptrCast(@alignCast(ptr));
+                _ = try @import("../source_authority.zig").require(txn, .raft, rejection.command.namespace);
+                try publication.stageRejection(txn, rejection.command, rejection.index, .graph_cycle);
+                try publication.stageGraphCycleCoverage(alloc, txn, rejection.command);
+            }
+        };
+        var rejection: Rejection = .{ .command = command, .index = entry.index };
+        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
+        var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
+        defer manager.deinit();
+        var result = try manager.resolveIntentsWithExtraBatchStaged(request.txn_id, .aborted, request.commit_version, .{
+            .external_decision_owner = request.owner,
+            .resolved_participant = request.resolved_participant,
+            .writes = &.{marker},
+            .completion_writes = &.{marker},
+            .dag_upload_completion = .{ .upload = upload, .ordered_index = entry.index, .context = &rejection, .stage_metadata = Rejection.stage },
+        });
+        if (result.ticket) |*ticket| try ticket.wait();
+        if (!result.outcome.applied) return error.GraphConstraintAttemptConflict;
     }
 
     fn activateExternalTransaction(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered: ?OrderedApplyReceipt) !void {
@@ -35322,7 +35384,7 @@ pub const DB = struct {
         try checkLookupOptionsActive(opts);
         if (try image.encodedSize() > @min(query.max_packet_bytes, effects.PreparedSource.max_packet_bytes))
             return error.GraphConstraintCapacity;
-        return image.encode(scratch);
+        return try image.encode(scratch);
     }
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
