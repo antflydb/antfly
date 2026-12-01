@@ -304,14 +304,35 @@ pub const NativeDecodeState = struct {
         self.deepseek_v4_compressed_cache = null;
     }
 
-    fn ensureAttachedUnlocked(self: *NativeDecodeState) !void {
-        if (!self.isPaged()) return;
-        if (self.sequence_id != null) return;
-        self.sequence_id = try self.kv_manager.?.attachSequence(self.pool_id orelse return error.InvalidPoolId);
-        if (self.kv_storage) |storage| {
-            const storage_sequence_id = try storage.attachSequence(storage.poolId());
-            if (storage_sequence_id != self.sequence_id.?) return error.InvalidPagedKvState;
+    const PairedAttachment = struct {
+        manager: runtime.kv.manager.KvManager.PendingAttachment,
+        storage: ?runtime.kv.storage_runtime.KvStorageRuntime.PendingAttachment,
+
+        fn prepare(state: *NativeDecodeState) !PairedAttachment {
+            var manager = try state.kv_manager.?.prepareAttachment(state.pool_id orelse return error.InvalidPoolId);
+            errdefer manager.abort();
+            var storage = if (state.kv_storage) |owner| try owner.prepareAttachment(owner.poolId()) else null;
+            errdefer if (storage) |*pending| pending.abort();
+            if (storage) |pending| if (pending.sequence_id != manager.sequence_id) return error.InvalidPagedKvState;
+            return .{ .manager = manager, .storage = storage };
         }
+
+        fn abort(self: *PairedAttachment) void {
+            if (self.storage) |*storage| storage.abort();
+            self.manager.abort();
+        }
+
+        fn commit(self: *PairedAttachment, state: *NativeDecodeState) void {
+            self.manager.commit();
+            if (self.storage) |*storage| storage.commit();
+            state.sequence_id = self.manager.sequence_id;
+        }
+    };
+
+    fn ensureAttachedUnlocked(self: *NativeDecodeState) !void {
+        if (!self.isPaged() or self.sequence_id != null) return;
+        var pending = try PairedAttachment.prepare(self);
+        pending.commit(self);
     }
 
     pub fn seedAttachedPrefix(self: *NativeDecodeState, sequence_id: runtime.kv.manager.SequenceId, token_count: usize) !void {
@@ -825,26 +846,18 @@ pub const NativeDecodeState = struct {
         }
         const total = if (replace_total) count else try std.math.add(usize, self.total_tokens, count);
         const replay = self.cudaPagedKvReplayCapacityTokens() orelse 0;
-        var pending_manager: ?runtime.kv.manager.KvManager.PendingAttachment = null;
-        defer if (pending_manager) |*pending| pending.abort();
-        var pending_storage: ?runtime.kv.storage_runtime.KvStorageRuntime.PendingAttachment = null;
-        defer if (pending_storage) |*pending| pending.abort();
-        var sequence = self.sequence_id;
-        if (sequence == null) {
-            pending_manager = try manager.prepareAttachment(manager_pool_id);
-            sequence = pending_manager.?.sequence_id;
-            if (self.kv_storage) |storage| {
-                pending_storage = try storage.prepareAttachment(storage.poolId());
-                if (pending_storage.?.sequence_id != sequence.?) return error.InvalidPagedKvState;
-            }
-            if (!pending_manager.?.canPreparePrefillAppend(count)) return false;
-            if (pending_storage) |*pending| if (!pending.canPreparePrefillAppend(count)) return false;
-        }
-        var manager_append = if (pending_manager) |*pending| try pending.preparePrefillAppend(count, replay) else try manager.preparePrefillAppend(sequence.?, count, replay);
+        var attachment = if (self.sequence_id == null) try PairedAttachment.prepare(self) else null;
+        defer if (attachment) |*pending| pending.abort();
+        const sequence = if (attachment) |*pending| blk: {
+            if (!pending.manager.canPreparePrefillAppend(count)) return false;
+            if (pending.storage) |*storage| if (!storage.canPreparePrefillAppend(count)) return false;
+            break :blk pending.manager.sequence_id;
+        } else self.sequence_id.?;
+        var manager_append = if (attachment) |*pending| try pending.manager.preparePrefillAppend(count, replay) else try manager.preparePrefillAppend(sequence, count, replay);
         defer manager_append.abort();
         var storage_append: ?@import("../runtime/kv/writable_blocks.zig").PreparedAppend = null;
         defer if (storage_append) |*prepared| prepared.abort();
-        if (self.kv_storage) |storage| storage_append = if (pending_storage) |*pending| try pending.preparePrefillAppend(count, replay, current) else try storage.preparePrefillAppendWithCleanup(sequence.?, count, replay, current);
+        if (self.kv_storage) |storage| storage_append = if (attachment) |*pending| try pending.storage.?.preparePrefillAppend(count, replay, current) else try storage.preparePrefillAppendWithCleanup(sequence, count, replay, current);
         if (storage_append) |*prepared| if (prepared.futureTokenCount() != manager_append.futureTokenCount()) return error.InvalidPagedKvState;
         std.debug.assert(manager_append.futureTokenCount() == total);
         const block_count = try std.math.add(usize, manager_append.futureLogicalBlockCount(), manager_append.futureReservedBlockCount());
@@ -854,12 +867,10 @@ pub const NativeDecodeState = struct {
         defer prepared_view.deinit();
         manager_append.commit();
         if (storage_append) |*prepared| prepared.commit();
-        if (pending_manager) |*pending| pending.commit();
-        if (pending_storage) |*pending| pending.commit();
-        self.sequence_id = sequence;
+        if (attachment) |*pending| pending.commit(self);
         self.total_tokens = total;
         self.kv_compacted = false;
-        if (!ids_unchanged) prepared_view.copyFrom(sequence.?);
+        if (!ids_unchanged) prepared_view.copyFrom(sequence);
         self.setPagedKvView(total, 0);
         return true;
     }
@@ -912,17 +923,15 @@ pub const NativeDecodeState = struct {
         return self.notePrefillWithCleanup(token_count, .{});
     }
     pub fn notePrefillWithCleanup(self: *NativeDecodeState, token_count: usize, current: Cleanup) !void {
+        const lock = if (self.isPaged()) self.lockPagedKv() else null;
+        defer if (lock) |mutex| mutex.unlock();
         if (self.isPaged()) {
-            const lock = self.lockPagedKv();
-            defer if (lock) |mutex| mutex.unlock();
             if (try self.tryAtomicPrefillAppend(token_count, true, current)) return;
+            try self.ensureAttachedUnlocked();
         }
         self.kv_block_ids_synchronized = false;
         self.total_tokens = token_count;
         if (self.isPaged()) {
-            const lock = self.lockPagedKv();
-            defer if (lock) |mutex| mutex.unlock();
-            try self.ensureAttachedUnlocked();
             try self.kv_manager.?.appendTokens(self.sequence_id.?, @intCast(token_count));
             if (self.kv_storage) |storage| try storage.appendTokensWithCleanup(self.sequence_id.?, @intCast(token_count), current);
             try self.reservePagedKvReplayCapacity();
@@ -942,17 +951,15 @@ pub const NativeDecodeState = struct {
         return self.appendPrefillChunkWithCleanup(token_count, .{});
     }
     pub fn appendPrefillChunkWithCleanup(self: *NativeDecodeState, token_count: usize, current: Cleanup) !void {
+        const lock = if (self.isPaged()) self.lockPagedKv() else null;
+        defer if (lock) |mutex| mutex.unlock();
         if (self.isPaged()) {
-            const lock = self.lockPagedKv();
-            defer if (lock) |mutex| mutex.unlock();
             if (try self.tryAtomicPrefillAppend(token_count, false, current)) return;
+            try self.ensureAttachedUnlocked();
         }
         self.kv_block_ids_synchronized = false;
         self.total_tokens += token_count;
         if (self.isPaged()) {
-            const lock = self.lockPagedKv();
-            defer if (lock) |mutex| mutex.unlock();
-            try self.ensureAttachedUnlocked();
             try self.kv_manager.?.appendTokens(self.sequence_id.?, @intCast(token_count));
             if (self.kv_storage) |storage| try storage.appendTokensWithCleanup(self.sequence_id.?, @intCast(token_count), current);
             try self.reservePagedKvReplayCapacity();
@@ -1038,10 +1045,10 @@ pub const NativeDecodeState = struct {
     }
     pub fn appendGeneratedTokenWithKvLockHeldWithCleanup(self: *NativeDecodeState, current: Cleanup) !void {
         if (try self.tryAtomicGeneratedAppend(1, current)) return;
+        try self.ensureAttachedUnlocked();
         self.kv_block_ids_synchronized = false;
         self.total_tokens += 1;
         if (self.isPaged()) {
-            try self.ensureAttachedUnlocked();
             try self.kv_manager.?.appendTokens(self.sequence_id.?, 1);
             _ = try self.kv_manager.?.trimSequenceToSlidingWindow(self.sequence_id.?);
             if (self.kv_storage) |storage| {
@@ -1066,17 +1073,13 @@ pub const NativeDecodeState = struct {
         return self.appendGeneratedTokensWithCleanup(count, .{});
     }
     pub fn appendGeneratedTokensWithCleanup(self: *NativeDecodeState, count: usize, current: Cleanup) !void {
-        if (count > 0 and self.isPaged() and self.sequence_id != null) {
-            const lock = self.lockPagedKv();
-            defer if (lock) |mutex| mutex.unlock();
-            if (try self.tryAtomicGeneratedAppend(count, current)) return;
-        }
+        const lock = if (self.isPaged()) self.lockPagedKv() else null;
+        defer if (lock) |mutex| mutex.unlock();
+        if (try self.tryAtomicGeneratedAppend(count, current)) return;
+        try self.ensureAttachedUnlocked();
         self.kv_block_ids_synchronized = false;
         self.total_tokens += count;
         if (self.isPaged()) {
-            const lock = self.lockPagedKv();
-            defer if (lock) |mutex| mutex.unlock();
-            try self.ensureAttachedUnlocked();
             try self.kv_manager.?.appendTokens(self.sequence_id.?, @intCast(count));
             _ = try self.kv_manager.?.trimSequenceToSlidingWindow(self.sequence_id.?);
             if (self.kv_storage) |storage| {
@@ -1586,6 +1589,35 @@ test "decode state KV metadata uses its own distinct allocator for initial reser
     manager_live = false;
     try std.testing.expectEqual(manager_alloc.allocated_bytes, manager_alloc.freed_bytes);
     try std.testing.expectEqual(manager_alloc.allocations, manager_alloc.deallocations);
+}
+
+test "paired KV attachment preserves both sequence tables on refusal and retries the first row" {
+    const a = std.testing.allocator;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const config = runtime.kv.pool.KvPoolConfig{ .backend = .native, .dtype = .f32, .page_size_tokens = 2, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 1 };
+    const pool = try manager.addPool(config);
+    var storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, config);
+    defer storage.deinit();
+    var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+    state.kv_storage = &storage;
+    defer state.deinit();
+    const occupied = try storage.attachSequence(storage.poolId());
+
+    try std.testing.expectError(error.InvalidPagedKvState, state.ensureAttached());
+    try std.testing.expectError(error.InvalidPagedKvState, state.appendGeneratedToken());
+    try std.testing.expectError(error.InvalidPagedKvState, state.appendGeneratedTokens(2));
+    try std.testing.expectError(error.InvalidPagedKvState, state.notePrefill(2));
+    try std.testing.expect(state.sequence_id == null and state.total_tokens == 0);
+    try std.testing.expect(manager.tokenCount(occupied) == null);
+    try std.testing.expectEqual(@as(?usize, 0), storage.tokenCount(occupied));
+    try std.testing.expect(storage.tokenCount(occupied + 1) == null);
+
+    try storage.releaseSequence(occupied);
+    try state.notePrefill(2);
+    try std.testing.expectEqual(occupied, state.sequence_id.?);
+    try std.testing.expectEqual(@as(?usize, 2), manager.tokenCount(occupied));
+    try std.testing.expectEqual(@as(?usize, 2), storage.tokenCount(occupied));
 }
 
 test "attached generated append stages both owners and published view before metadata allocation failure" {
