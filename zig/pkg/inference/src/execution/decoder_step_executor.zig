@@ -875,7 +875,7 @@ pub const Executor = struct {
             return owned;
         }
 
-        fn build(self: *Executor, key: *Key, claimed: []const runtime.scheduler.native_generate.StepItem, items: []MixedBatchDecodeItem, manager: *@import("../runtime/kv/manager.zig").KvManager, storage: *@import("../runtime/kv/storage_runtime.zig").KvStorageRuntime, embedding_out: *?ops.CT, head_out: *?ops.CT, attention_layers: *[128]usize, comptime reserve: bool, decline_code: *CudaGraphDecline) !?Info {
+        fn build(self: *Executor, key: *Key, claimed: []const runtime.scheduler.native_generate.StepItem, items: []MixedBatchDecodeItem, manager: *@import("../runtime/kv/manager.zig").KvManager, storage: *@import("../runtime/kv/storage_runtime.zig").KvStorageRuntime, embedding_out: *?ops.CT, head_out: *?ops.CT, attention_layers: *[128]usize, comptime reserve: bool, backed_capacity: *?usize, decline_code: *CudaGraphDecline) !?Info {
             const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
             const attention = @import("../ops/cuda/paged_attention_bf16.zig");
             const graph = @import("../ops/cuda/bounded_decode_graph.zig");
@@ -915,10 +915,25 @@ pub const Executor = struct {
                 scalar_partition = partition;
                 block_counts[0] = try std.math.divCeil(usize, last, page_size);
             } else packets = attention.graphPackets(future[0..items.len], page_size, block_counts[0..items.len]);
-            const bounded = !scalar and (packets == null or packets.?.first != @min(items.len, attention.max_packet_rows));
+            var bounded = !scalar and (packets == null or packets.?.first != @min(items.len, attention.max_packet_rows));
             if (bounded) {
                 minimum_remaining_tokens = graph.replayHorizon(minimum_remaining_tokens);
                 for (claimed, 0..) |item, i| future[i] = try graph.lastKvToken(item.total_sequence_len, minimum_remaining_tokens);
+            }
+            if (backed_capacity.*) |capacity| {
+                // The ordinary attempt already resolved the real logical IDs,
+                // but at least one numerical plane cannot address its full
+                // requested prefix. All lanes enter and leave this window together.
+                for (items, 0..) |item, i| {
+                    const owned = pageBindings(manager, storage, item.state.sequence_id.?, decline_code) orelse return null;
+                    const last = try graph.backedPacketEnd(future[i], page_size, capacity, &.{ owned.block_table.blocks.items, owned.reserved_tail_blocks.items });
+                    minimum_remaining_tokens = @min(minimum_remaining_tokens, last -| (item.total_sequence_len - 1));
+                }
+                if (minimum_remaining_tokens < 2) return decline(decline_code, .unbacked_kv_pages);
+                for (claimed, 0..) |item, i| future[i] = try graph.lastKvToken(item.total_sequence_len, minimum_remaining_tokens);
+                bounded = true;
+            }
+            if (bounded) {
                 packets = attention.graphPackets(future[0..items.len], page_size, block_counts[0..items.len]);
                 if (packets == null) return decline(decline_code, .context_or_page_capacity);
             }
@@ -945,10 +960,8 @@ pub const Executor = struct {
                     return decline(decline_code, .context_or_page_capacity);
                 max_future = @max(max_future, future[i]);
             }
-            if (reserve) {
-                embedding_out.* = try gpt_arch.getEmbeddingWeight(self.context.cb, self.context.gpt_config.*);
-                head_out.* = try gpt_arch.getLmHeadWeight(self.context.cb, self.context.gpt_config.*);
-            }
+            if (reserve and embedding_out.* == null) embedding_out.* = try gpt_arch.getEmbeddingWeight(self.context.cb, self.context.gpt_config.*);
+            if (reserve and head_out.* == null) head_out.* = try gpt_arch.getLmHeadWeight(self.context.cb, self.context.gpt_config.*);
             const embedding = embedding_out.* orelse return error.InvalidState;
             const head = head_out.* orelse return error.InvalidState;
             const embedding_pointer = C.lightOnGraphWeightPointer(self.context.cb, embedding) orelse return decline(decline_code, .unstable_weight_or_workspace);
@@ -1012,12 +1025,12 @@ pub const Executor = struct {
             for (items, 0..) |item, i| {
                 const sequence = item.state.sequence_id.?;
                 const owned_sequence = try storage.sequenceMut(sequence);
-                if (reserve and !scalar) {
+                if (reserve and !scalar and backed_capacity.* == null) {
+                    // Claim the same logical IDs as ordinary admission. Do not
+                    // install a device reservation until their numerical pages
+                    // have been checked; the shortened fallback only reads them.
                     try manager.reserveTokenCapacity(sequence, future[i]);
-                    if (!bounded and owned_sequence.device_capacity_limit_tokens == 0)
-                        try storage.reserveDeviceTokenCapacity(sequence, future[i], future[i])
-                    else
-                        try storage.reserveTokenCapacity(sequence, future[i]);
+                    try storage.reserveTokenCapacity(sequence, future[i]);
                 }
                 const spans = [_][]const u32{
                     owned_sequence.block_table.blocks.items,
@@ -1038,9 +1051,23 @@ pub const Executor = struct {
                 }
             }
             var kv_words: [193]u64 = undefined;
-            const kv_count = (try C.lightOnGraphKvWords(self.context.cb, storage, items[0].state.sequence_id.?, max_future, physical_tokens, attention_layers[0..attention_count], &kv_words)) orelse
+            const extent = (try C.lightOnGraphKvExtent(self.context.cb, storage, items[0].state.sequence_id.?, max_future, attention_layers[0..attention_count], &kv_words)) orelse
                 return decline(decline_code, .unbacked_kv_pages);
-            for (kv_words[0..kv_count]) |word| try key.add(word);
+            if (physical_tokens > extent.capacity) {
+                // Missing or incompatible layers already declined above. Only
+                // a genuine sparse backing shortage is eligible for one retry.
+                if (reserve and !scalar and backed_capacity.* == null) backed_capacity.* = extent.capacity;
+                return decline(decline_code, .unbacked_kv_pages);
+            }
+            if (reserve and !scalar and !bounded) {
+                for (items, 0..) |item, i| {
+                    const sequence = item.state.sequence_id.?;
+                    const owned = try storage.sequenceMut(sequence);
+                    if (owned.device_capacity_limit_tokens == 0)
+                        try storage.reserveDeviceTokenCapacity(sequence, future[i], future[i]);
+                }
+            }
+            for (kv_words[0..extent.words]) |word| try key.add(word);
             if (scalar) {
                 var block_words: [128 * 5]u64 = undefined;
                 const count = (try C.lightOnScalarKvWords(self.context.cb, storage, items[0].state.sequence_id.?, items[0].kv_sequence_len, max_future, attention_layers[0..attention_count], &block_words)) orelse return decline(decline_code, .unbacked_kv_pages);
@@ -1094,7 +1121,12 @@ pub const Executor = struct {
         defer if (head_out) |value| self.context.cb.free(value);
         var decline_code: CudaGraphDecline = .admission_or_revalidation;
         var attention_layers: [128]usize = undefined;
-        const recipe = (try CapturedGraphRecipe.build(self, &key, claimed, items, manager, storage, &embedding_out, &head_out, &attention_layers, true, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
+        var backed_capacity: ?usize = null;
+        const recipe = (try CapturedGraphRecipe.build(self, &key, claimed, items, manager, storage, &embedding_out, &head_out, &attention_layers, true, &backed_capacity, &decline_code)) orelse retry: {
+            if (backed_capacity == null) return self.declineLightOnGraph(decline_code);
+            key = .{ .words = &key_words };
+            break :retry (try CapturedGraphRecipe.build(self, &key, claimed, items, manager, storage, &embedding_out, &head_out, &attention_layers, true, &backed_capacity, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
+        };
         const embedding = embedding_out.?;
         const head = head_out.?;
         const max_future = recipe.max_future;
@@ -1150,7 +1182,7 @@ pub const Executor = struct {
             platform.sync.lockYielding(kv_lock);
             kv_held = true;
             var verified_key = CapturedGraphRecipe.Key{ .words = key.words, .verification_len = key.len };
-            const verified = (try CapturedGraphRecipe.build(self, &verified_key, claimed, items, manager, storage, &embedding_out, &head_out, &attention_layers, false, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
+            const verified = (try CapturedGraphRecipe.build(self, &verified_key, claimed, items, manager, storage, &embedding_out, &head_out, &attention_layers, false, &backed_capacity, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
             const current_positions = first_context.mrope_positions orelse return self.declineLightOnGraph(.admission_or_revalidation);
             if (scalar or attention_page_key_start != null) {
                 for (items, attention_tokens[0..items.len]) |item, tokens| {

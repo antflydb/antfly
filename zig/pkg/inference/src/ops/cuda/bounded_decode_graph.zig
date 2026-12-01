@@ -64,6 +64,50 @@ test "CUDA packet replay reserves the final written KV page at sparse boundaries
     try std.testing.expectError(error.InvalidShape, lastKvToken(1, 0));
 }
 
+/// Last logical token present in the supplied page map and in every attention
+/// layer's physical allocation. A lower page ID after a hole cannot extend the
+/// prefix. The caller already holds the K/V lock.
+pub fn backedPacketEnd(requested: usize, page_size: usize, capacity: usize, spans: []const []const u32) !usize {
+    if (requested == 0 or page_size == 0) return error.InvalidShape;
+    const required_pages = (requested - 1) / page_size + 1;
+    const backed_pages = capacity / page_size;
+    var prefix: usize = 0;
+    for (spans) |span| {
+        for (span) |id| {
+            if (id == @import("../../runtime/kv/block.zig").invalid_block_id) return error.InvalidBlockId;
+            if (id >= backed_pages) return prefix * page_size;
+            prefix += 1;
+            if (prefix == required_pages) return requested;
+        }
+    }
+    return prefix * page_size;
+}
+
+test "sparse packet replay shares a stable backed horizon and resumes after eager growth" {
+    const capacity = 6 * 16;
+    const left = [_][]const u32{ &.{ 2, 1 }, &.{ 8, 0 } };
+    const right = [_][]const u32{ &.{ 3, 4 }, &.{ 5, 0 } };
+    const left_end = try backedPacketEnd(54, 16, capacity, &left);
+    const right_end = try backedPacketEnd(56, 16, capacity, &right);
+    try std.testing.expectEqual(@as(usize, 32), left_end);
+    try std.testing.expectEqual(@as(usize, 56), right_end);
+    for ([_]usize{ 0, 2, 4 }) |advanced| {
+        const first_left = 21 + advanced;
+        const first_right = 23 + advanced;
+        const common = @min(left_end - (first_left - 1), right_end - (first_right - 1));
+        try std.testing.expectEqual(@as(usize, 32), try lastKvToken(first_left, common));
+        try std.testing.expectEqual(@as(usize, 34), try lastKvToken(first_right, common));
+    }
+    // From token 32 only one emission fits; token 33 is genuinely unbacked.
+    try std.testing.expectEqual(@as(usize, 1), left_end -| @as(usize, 31));
+    try std.testing.expectEqual(@as(usize, 0), left_end -| @as(usize, 32));
+    try std.testing.expectEqual(@as(usize, 54), try backedPacketEnd(54, 16, 9 * 16, &left));
+    // Unknown future mappings and partial physical pages do not authorize reads.
+    try std.testing.expectEqual(@as(usize, 16), try backedPacketEnd(48, 16, capacity, &.{&.{2}}));
+    try std.testing.expectEqual(@as(usize, 0), try backedPacketEnd(16, 16, 47, &.{&.{2}}));
+    try std.testing.expectError(error.InvalidBlockId, backedPacketEnd(16, 16, capacity, &.{&.{std.math.maxInt(u32)}}));
+}
+
 /// Long requests share a stable, bounded binding across successive two-token
 /// claims. Index from the common remaining budget so ragged rows advance their
 /// binding together and every claim fits wholly inside its current horizon.

@@ -3942,23 +3942,29 @@ pub const CudaCompute = struct {
     }
 
     pub fn lightOnGraphKvWords(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId, future_tokens: usize, physical_tokens: usize, layer_indices: []const usize, words: []u64) !?usize {
+        const table = (try lightOnGraphKvExtent(cb, storage, sequence, future_tokens, layer_indices, words)) orelse return null;
+        return if (table.capacity >= physical_tokens) table.words else null;
+    }
+
+    pub const GraphKvExtent = struct { words: usize, capacity: usize };
+
+    pub fn lightOnGraphKvExtent(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId, future_tokens: usize, layer_indices: []const usize, words: []u64) !?GraphKvExtent {
         const device = lightOnGraphKvBacking(cb, storage) orelse return null;
         if (storage.storage.config.sliding_window_size) |window|
             if (future_tokens > window) return null;
         if (words.len == 0 or layer_indices.len > (words.len - 1) / 3) return error.InvalidPagedKvState;
         words[0] = @intFromPtr(device);
         var count: usize = 1;
+        var capacity: usize = std.math.maxInt(usize);
         for (layer_indices) |index| {
             const key = try device.layerKey(sequence, index);
             const layer = device.layers.getPtr(key) orelse return null;
             if (layer.compressed_format != cuda_kv_format_f16 or layer.value_format != cuda_kv_value_format_f16 or layer.k.ptr == 0 or layer.v.ptr == 0) return null;
-            // Let the ordinary suffix path grow sparse page backing before
-            // freezing the K/V addresses into a captured graph.
-            if (layer.capacity_tokens < physical_tokens) return null;
+            capacity = @min(capacity, layer.capacity_tokens);
             words[count..][0..3].* = .{ layer.k.ptr, layer.v.ptr, layer.capacity_tokens };
             count += 3;
         }
-        return count;
+        return .{ .words = count, .capacity = capacity };
     }
     pub const BoundedDecodeClaim = struct {
         inputs_rebound: bool = false,
