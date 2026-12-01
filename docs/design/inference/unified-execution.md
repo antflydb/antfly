@@ -3380,6 +3380,48 @@ policy. Both runs reported zero leaks. The M4 run passed the released T5
 prefixes, the real LightOnOCR invoice, the imported ONNX-to-Whisper
 handoff, the Q4_0 offset comparison and first-token K/V rollback.
 
+After merging the LightOnOCR CUDA prefill fix from main at
+`28eaa2adb5`, GB10 at `11c7c6f160` passed all 34 build steps, including
+the shipping server and kernel inventory. Of 216 focused cases, 209 passed
+and seven skipped. The optional BF16 prefill case passed separately with
+the installed library. The other six skips target Metal. All 17 released
+CUDA HTTP outputs again matched their default-engine reference hashes.
+The wrap test exercised both cold admission denial and a funded pinned
+arena, including exact bytes through repeated reuse.
+
+M4 Max at `8106c85a94` passed 113 of 115 focused Debug checks. The
+two skips target CUDA. All five specialized Metal gradient and adapter
+checks passed, including the actual parameter ownership, dispatch counts,
+escaping output values and gradient reductions. Changes after the
+`11c7c6f160` shipping builds affect two assertions in Metal-only tests.
+
+The integrated GB10 HTTP run used one warmed model at a time. The
+preceding integrated server and the candidate met the 5% median and 10%
+p95 limits for Whisper, EmbeddingGemma 2, GLiNER2.5, Qwen3, and all four
+modalities on each of Gemma 4 E4B and E2B. DECIDE initially had unstable
+same-build controls. With eight warmups and 24 measured requests per side,
+its control/candidate medians were 39.034/39.057 ms and its p95s were
+39.702/39.750 ms. Both same-build controls passed on the repeat.
+
+LightOnOCR-3-0.8B on one page took 326.096/346.028 ms at median against
+the control preceding main's page-prefill correction. Against the server
+with the same inference production code as main `28eaa2adb5`, its
+median was 345.151/344.982 ms and its p95 was 347.712/347.410 ms.
+The comparison used 16 measurements per side with matching responses
+and passing same-build controls. The two controls answer different
+questions. External-engine throughput and latency need their own
+matched workloads.
+
+| Original requirement | Production ownership and remaining boundary |
+| --- | --- |
+| Authoritative storage | Eligible CUDA decoder and grouped audio commands borrow admitted banks. Metal verifies each specialized owner, pinned weight and escaping output. An MPS command with undisclosed scratch continues through its compatible provider path. |
+| Stable addresses and capture | A replay uses the addresses of its admitted or recorded recipe. Dynamic signatures without a declaration retain learning and invalidation. The measured T5 prefixes and reader/audio signatures bound the capture claim. |
+| Runtime state | The decoder owns paired K/V publication, suffix reservation, rollback and cancellation. A stateful Metal attention callback keeps the authority to update its actual pages and layer cursor. |
+| Resident placement | Native Whisper, T5 and imported stages transfer the requested activation or cache planes. A host-only ABI supplies a real host result for an admitted receiver upload. A requested public host value ends the resident chain. |
+| Task orchestration | Tasks retain EOS, sampling, grammar and response policy. The common decoder and stage owners carry physical cleanup through readback, cancellation and publication. |
+| Deletions | The superseded ONNX K/V owner, CUDA coverage wrapper, task-local decoder wrappers and duplicate scratch paths are identified above. The reference interpreter and externally consumed ABIs remain in service. |
+| Diagnostics | The report distinguishes planned scratch, observed allocation, submitted work and completed lifetimes. Shared receiver backing is charged through the last alias. SDK-private storage and per-request attribution of a process peak remain unavailable. |
+
 The [closure audit](#issue-closure-audit) distinguishes declared execution
 from observation of dynamic CUDA recipes, specialized regions outside
 whole-frame Metal coverage, and opaque provider imports. Each physical
