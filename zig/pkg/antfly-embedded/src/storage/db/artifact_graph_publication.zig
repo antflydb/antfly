@@ -329,6 +329,17 @@ test "ordered artifact inventory graph publication validates guards generations 
             try std.testing.expectError(error.GraphConstraintNotReady, remote.stageRemoteSource(alloc, &writer, source_namespace, "g", command.producer_generation, fence));
             try fence.acquire(&writer);
             try remote.stageRemoteSource(alloc, &writer, source_namespace, "g", command.producer_generation, fence);
+            try remote.stageRemoteSource(alloc, &writer, source_namespace, "g", command.producer_generation, fence);
+            var redirected = remote;
+            redirected.authority_namespace.?[22] ^= 1;
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, redirected.stageRemoteSource(
+                alloc,
+                &writer,
+                source_namespace,
+                "g",
+                command.producer_generation,
+                fence,
+            ));
             const stored = (try publication.LocalDagBinding.readForProducer(alloc, &writer, source_namespace, "g", command.producer_generation)).?;
             defer stored.deinit();
             try std.testing.expectEqualDeep(remote, stored.value);
