@@ -1069,6 +1069,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "document mapper validates schema index_sort field capabilities",
             "merge preserves common sorted segment index_sort metadata",
             "db text compaction preserves ordinal filters across reopen",
+            "structured ordinal membership reuses sidecars and reapplies primary visibility",
+            "ordinal projection preserves mixed native legacy deleted and duplicate ordinal rows",
             "structured filter doc set cache returns owned clones",
             "structured filter doc set cache separates shared namespace generation keys",
             "cache invalidates ownership move prefix without reviving pinned generations",
