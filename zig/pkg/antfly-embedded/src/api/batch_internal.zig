@@ -2027,7 +2027,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (dag_seal != object.contains("dag_source_seal_version")) return error.InvalidBatchRequest;
         const dag_publication_upload = if (object.get("dag_publication_upload")) |upload_value| upload: {
             if (!dag_seal) return error.InvalidBatchRequest;
-            const parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").DagCustody, alloc, upload_value, .{});
+            const parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").DagSeal, alloc, upload_value, .{});
             defer parsed.deinit();
             break :upload parsed.value;
         } else null;

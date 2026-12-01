@@ -236,6 +236,7 @@ pub const GeneratedDagPublicationInput = struct {
     upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
     source: @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence,
     authorities: ?[]const @import("distributed_txn.zig").ExternalPreparation.GeneratedAuthority = null,
+    source_binding_digest: ?[32]u8 = null,
 };
 
 pub const ContextStatementInput = struct {

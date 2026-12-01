@@ -648,6 +648,11 @@ pub fn isReady(txn: anytype, namespace: Namespace, digest: Digest) !bool {
 }
 
 /// A prepared DAG source owns this exact upload until transaction resolution.
+pub const DagSeal = struct {
+    upload: DagCustody,
+    source_binding_digest: Digest,
+};
+
 pub const DagCustody = struct {
     namespace: Namespace,
     digest: Digest,

@@ -49,7 +49,7 @@ pub const Participant = struct {
     pub const DagParticipant = struct {
         role: enum { source, authority, source_and_authority },
         domains: []const [32]u8 = &.{},
-        publication_upload: ?local.storage_db_artifact_publication_transport.DagCustody = null,
+        publication_upload: ?local.storage_db_artifact_publication_transport.DagSeal = null,
 
         pub fn jsonStringify(self: DagParticipant, writer: anytype) !void {
             try writer.beginObject();
@@ -104,14 +104,15 @@ pub const Participant = struct {
             if (self.route.route.execution == .native_local or self.publication_capture != null or
                 dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0))
                 return error.InvalidCatalogMutation;
-            if (dag.publication_upload) |upload| {
+            if (dag.publication_upload) |seal| {
+                const upload = seal.upload;
                 const physical = self.route.route.identity_namespace;
                 var namespace: [24]u8 = undefined;
                 std.mem.writeInt(u64, namespace[0..8], physical.table_id, .big);
                 std.mem.writeInt(u64, namespace[8..16], physical.shard_id, .big);
                 std.mem.writeInt(u64, namespace[16..24], physical.range_id, .big);
                 if (!dag.capturesSource() or !std.mem.eql(u8, &upload.namespace, &namespace) or upload.created_index == 0 or
-                    std.mem.allEqual(u8, &upload.digest, 0) or std.mem.allEqual(u8, &upload.root, 0))
+                    std.mem.allEqual(u8, &upload.digest, 0) or std.mem.allEqual(u8, &upload.root, 0) or std.mem.allEqual(u8, &seal.source_binding_digest, 0))
                     return error.InvalidCatalogMutation;
             }
             for (dag.domains, 0..) |domain, index| {
@@ -941,7 +942,7 @@ pub const Record = struct {
         try self.identity.validateHistoryCohort(self.participants);
         for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
             if (self.identity.kind != .graph_commit or
-                !std.mem.eql(u8, &self.identity.txn_id, &upload.transactionId()))
+                !std.mem.eql(u8, &self.identity.txn_id, &upload.upload.transactionId()))
                 return error.InvalidCatalogRecord;
         };
         if (self.identity.kind == .graph_commit) {
@@ -2783,7 +2784,7 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     std.mem.writeInt(u64, namespace[0..8], permanent.table_id, .big);
     std.mem.writeInt(u64, namespace[8..16], permanent.route.group_id, .big);
     std.mem.writeInt(u64, namespace[16..24], permanent.route.range_id, .big);
-    generated_part.dag.?.publication_upload = .{ .namespace = namespace, .digest = @splat(12), .root = @splat(13), .created_index = 7 };
+    generated_part.dag.?.publication_upload = .{ .upload = .{ .namespace = namespace, .digest = @splat(12), .root = @splat(13), .created_index = 7 }, .source_binding_digest = @splat(14) };
     const generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
     const generated_decoded = try std.json.parseFromSliceLeaky(Participant, a, generated_bytes, .{});
     try std.testing.expectEqualDeep(generated_part.dag.?.publication_upload, generated_decoded.dag.?.publication_upload);
@@ -2791,7 +2792,7 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     generated_record.participants = &.{generated_decoded};
     generated_record.identity.manifest_digest = try manifestDigest(a, generated_record.participants, epoch);
     try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
-    generated_record.identity.txn_id = generated_decoded.dag.?.publication_upload.?.transactionId();
+    generated_record.identity.txn_id = generated_decoded.dag.?.publication_upload.?.upload.transactionId();
     try generated_record.validate(a);
     generated_record.phase = .preparing;
     generated_record.was_prepared = false;

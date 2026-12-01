@@ -33215,10 +33215,11 @@ pub const DB = struct {
         owner: transactions_mod.ExternalDecisionOwner,
         commit_version: u64,
         entry: OrderedApplyReceipt,
-        upload: @import("artifact_publication_transport.zig").DagCustody,
+        seal: @import("artifact_publication_transport.zig").DagSeal,
     ) !void {
         const effects = @import("dag_graph_effects.zig");
         const transport = @import("artifact_publication_transport.zig");
+        const upload = seal.upload;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         if (entry.term == 0 or upload.created_index == 0 or entry.index <= upload.created_index or commit_version == 0 or
             !std.mem.eql(u8, &txn_id, &upload.transactionId()))
@@ -33267,7 +33268,7 @@ pub const DB = struct {
         const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
         var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
         defer manager.deinit();
-        if (try manager.replayDagPublicationSeal(txn_id, owner, upload, marker)) return;
+        if (try manager.replayDagPublicationSeal(txn_id, owner, seal, marker)) return;
         {
             const publication = @import("artifact_publication.zig");
             try publication.validateRequest(self.alloc, types.BatchRequest{ .artifact_publication = decoded.command, .sync_level = .write });
@@ -33292,6 +33293,9 @@ pub const DB = struct {
         defer scratch.deinit();
         var budget: @import("../../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = Clock.now } };
         const guarded = try self.core.store.previewFencedDagPublication(scratch.allocator(), decoded.command, txn_id, &budget);
+        if (guarded.image.changes.len == 0 or
+            !std.mem.eql(u8, &seal.source_binding_digest, &try guarded.image.authorityBindingDigest()))
+            return error.GraphConstraintRevisionChanged;
         var intents = try manager.collectIntentBatch(self.alloc, txn_id);
         defer intents.deinit(self.alloc);
         if (intents.writes.len != 0 or intents.deletes.len != 0) return error.GraphConstraintAttemptConflict;

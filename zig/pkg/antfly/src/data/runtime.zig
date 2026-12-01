@@ -9802,6 +9802,7 @@ pub const DataServer = struct {
         }
         if (domains.count() != 0) return error.GraphConstraintOwnerChanged;
         input.authorities = authorities.items;
+        input.source_binding_digest = try preview.authorityBindingDigest();
         return bridge.driveGeneratedGraphPublication(server, input);
     }
 
@@ -16461,7 +16462,7 @@ pub const DataServer = struct {
                 var client = antfly.public_api.ApiHttpClient.init(allocator, executor.executor());
                 _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
                 var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
-                var response = try client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, table, "", null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
+                var response = client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, table, "", null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
                     .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
                     .catalog_route_fence = route.fence,
                     .relational_topology_json = json,
@@ -16669,7 +16670,7 @@ pub const DataServer = struct {
         owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"),
         commit_version: u64,
         cancellation: antfly.db.types.CancellationToken,
-        upload: ?@import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
+        upload: ?@import("antfly_local_sources").storage_db_artifact_publication_transport.DagSeal,
     ) !void {
         if (commit_version == 0) return error.InvalidBatchRequest;
         try cancellation.check();
@@ -16766,7 +16767,8 @@ pub const DataServer = struct {
             } },
         }, budget.token());
         if (graph_cycle) return;
-        const upload = (member.dag orelse return error.InvalidDagDomain).publication_upload orelse return error.InvalidDagDomain;
+        const seal = (member.dag orelse return error.InvalidDagDomain).publication_upload orelse return error.InvalidDagDomain;
+        const upload = seal.upload;
         try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
             .sync_level = .write,
             .artifact_publication_transport = .{

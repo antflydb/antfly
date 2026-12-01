@@ -237,7 +237,7 @@ pub const TransactionMutation = union(enum) {
     },
     prepare: struct {
         dag_source_seal_version: ?u64 = null,
-        dag_publication_upload: ?@import("artifact_publication_transport.zig").DagCustody = null,
+        dag_publication_upload: ?@import("artifact_publication_transport.zig").DagSeal = null,
         dag_source_provisional: bool = false,
         replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
         document_revision_handoff: ?@import("../document_revision_reservation.zig").Handoff = null,
@@ -6120,7 +6120,7 @@ pub fn requiresDenseArtifactFlagsProtocol(req: BatchRequest) bool {
     if (req.leann_record != null) return true; // apply may emit an int8 stub
     if (req.artifact_publication_transport) |transport| switch (transport.action) {
         .begin, .chunk, .finalize => return true,
-        .prune, .abandon => {},
+        .prune, .abandon, .discard => {},
     };
     for (req.writes) |write| if (hasDenseArtifactFlags(write.value)) return true;
     for (req.merge_artifacts) |write| if (hasDenseArtifactFlags(write.value)) return true;

@@ -1470,7 +1470,7 @@ pub const ExternalPreparation = struct {
         a: std.mem.Allocator,
         table: []const u8,
         source: metadata_api.CatalogRouteFence,
-        upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
+        upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagSeal,
         authorities: []const GeneratedAuthority,
     ) !ExternalPreparation {
         if (authorities.len == 0 or authorities.len >= external_registry.max_participants) return error.InvalidDagDomain;
@@ -10932,7 +10932,7 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     try std.testing.expectEqual(@as(?u64, 20), seal_parsed.req.transaction.?.prepare.dag_source_seal_version);
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, seal_wire));
     var generated = seal_parsed.req.transaction.?.prepare;
-    generated.dag_publication_upload = .{ .namespace = @splat(1), .digest = @splat(2), .root = @splat(3), .created_index = 7 };
+    generated.dag_publication_upload = .{ .upload = .{ .namespace = @splat(1), .digest = @splat(2), .root = @splat(3), .created_index = 7 }, .source_binding_digest = @splat(4) };
     const generated_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .prepare = generated } });
     defer alloc.free(generated_wire);
     var generated_parsed = try batch.parseInternalBatchRequest(alloc, generated_wire);

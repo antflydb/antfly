@@ -3107,7 +3107,7 @@ pub const TxnManager = struct {
         self: *TxnManager,
         transaction: TxnId,
         owner: ExternalDecisionOwner,
-        upload: @import("db/artifact_publication_transport.zig").DagCustody,
+        seal: @import("db/artifact_publication_transport.zig").DagSeal,
         marker: docstore.KVPair,
     ) !bool {
         var writer = try self.store.beginBatch();
@@ -3117,12 +3117,17 @@ pub const TxnManager = struct {
             writer.abort();
             return false;
         };
-        if (!std.meta.eql(held, upload)) return error.GraphConstraintAttemptConflict;
+        if (!std.meta.eql(held, seal.upload)) return error.GraphConstraintAttemptConflict;
         const record = try decodeRecord(try writer.get(&makeRecordKey(transaction)));
         const expected = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
         if (!expected.eql(owner)) return error.ExternalTransactionDecisionChanged;
-        if (!record.dag_source_required or (try readPreparedDagSourcePacket(&writer, transaction)) == null)
-            return error.GraphConstraintNotReady;
+        if (!record.dag_source_required) return error.GraphConstraintNotReady;
+        const packet = (try readPreparedDagSourcePacket(&writer, transaction)) orelse return error.GraphConstraintNotReady;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const source = try DagPreparedSource.decode(arena.allocator(), packet);
+        if (!std.mem.eql(u8, &seal.source_binding_digest, &try source.authorityBindingDigest()))
+            return error.GraphConstraintAttemptConflict;
         try writer.put(marker.key, marker.value);
         try writer.commit();
         return true;
@@ -10918,6 +10923,11 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     const inputs = &.{fence.digest(guarded)};
     try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody, inputs);
     try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody, inputs);
+    const replay_marker: docstore.KVPair = .{ .key = "\x00\x00__test_dag_seal_replay", .value = "1" };
+    var seal: transport.DagSeal = .{ .upload = custody, .source_binding_digest = @splat(99) };
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.replayDagPublicationSeal(generated_id, owner, seal, replay_marker));
+    seal.source_binding_digest = try generated.authorityBindingDigest();
+    try std.testing.expect(try manager.replayDagPublicationSeal(generated_id, owner, seal, replay_marker));
     {
         var update = try store.beginWriteTxn();
         defer update.abort();

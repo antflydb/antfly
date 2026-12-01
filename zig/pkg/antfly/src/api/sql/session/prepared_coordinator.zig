@@ -1327,7 +1327,7 @@ pub fn commitGraphMutation(
 
 pub fn driveGeneratedGraphPublication(server: *http.ApiHttpServer, input: @import("../../kernel_abi.zig").GeneratedDagPublicationInput) !bool {
     if (input.authorities) |authorities| {
-        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source, input.upload, authorities);
+        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, authorities);
         defer cohort.deinit(input.allocator);
         try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort);
         return true;
@@ -1346,6 +1346,7 @@ pub fn resumeGeneratedGraphPublication(
     var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
     const prior = (try Registry.read(&source, a, transaction)) orelse return false;
     if (prior.identity.kind != .graph_commit) return error.ExternalTransactionDecisionChanged;
+    var seal: ?local.storage_db_artifact_publication_transport.DagSeal = null;
     var owner: ?local.metadata_catalog_route_contract.CatalogRouteFence = null;
     var authorities: std.ArrayList(distributed.ExternalPreparation.GeneratedAuthority) = .empty;
     defer authorities.deinit(a);
@@ -1353,12 +1354,13 @@ pub fn resumeGeneratedGraphPublication(
         if (!std.mem.eql(u8, participant.table_name, table)) return error.ExternalTransactionDecisionChanged;
         const dag = participant.dag orelse return error.ExternalTransactionDecisionChanged;
         if (dag.publication_upload) |held| {
-            if (!std.meta.eql(held, upload) or owner != null) return error.ExternalTransactionDecisionChanged;
+            if (!std.meta.eql(held.upload, upload) or owner != null) return error.ExternalTransactionDecisionChanged;
             owner = participant.route;
+            seal = held;
         }
         if (dag.votesAsAuthority()) try authorities.append(a, .{ .route = participant.route, .domains = dag.domains });
     }
-    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, upload, authorities.items);
+    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, seal orelse return error.ExternalTransactionDecisionChanged, authorities.items);
     defer cohort.deinit(a);
     try commitGeneratedGraphPublication(server, a, context, transaction, &cohort);
     return true;
@@ -1410,10 +1412,12 @@ pub fn commitGeneratedGraphPublication(
     source.graph_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = source.actor, .participants = cohort.manifest };
     if (cut.records.len == 0 or cut.records[0].phase == .preparing) {
         _ = cohort.prepare(a, worker, authority, identity, options) catch |err| {
-            if (err == error.GraphCycle) {
+            if (err == error.GraphCycle or err == error.GraphConstraintRevisionChanged) {
                 const pending = (try Registry.read(&source, a, transaction)) orelse return error.CommitDecisionUnknown;
                 if (pending.phase != .preparing) return error.CommitDecisionUnknown;
-                _ = try Registry.advance(&source, a, pending, .{ .reject_graph_cycle = try distributed.commitVersion(now) });
+                const version = try distributed.commitVersion(now);
+                const abort: registry.Action = if (err == error.GraphCycle) .{ .reject_graph_cycle = version } else .{ .abort = version };
+                _ = try Registry.advance(&source, a, pending, abort);
             }
             return err;
         };
