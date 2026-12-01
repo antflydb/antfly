@@ -16437,7 +16437,7 @@ pub const DataServer = struct {
             if (visited.count() > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
             const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[index])));
             const bindings = self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
-                return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err);
+                return classifyDagEvidenceError(&deadline, err);
             for (bindings) |binding| {
                 const domain = try requested.getOrPut(scratch, binding.id);
                 if (domain.found_existing) {
@@ -16458,7 +16458,7 @@ pub const DataServer = struct {
             const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
             if (!authorities.remove(route.namespace)) continue;
             const plan = (self.discoverDagAuthorityPlan(scratch, table_name, route, transaction, deadline.token()) catch |err|
-                return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err)) orelse return error.GraphConstraintNotReady;
+                return classifyDagEvidenceError(&deadline, err)) orelse return error.GraphConstraintNotReady;
             var votes: std.ArrayList(antfly.db.types.DagDomainPrepare) = .empty;
             for (plan.domains) |vote| {
                 const namespace = requested.get(vote.domain) orelse continue;
@@ -16534,7 +16534,9 @@ pub const DataServer = struct {
 
     fn sealExternalDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        try self.sealDagSourceOnRoute(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, .none);
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        self.sealDagSourceOnRoute(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, budget.token()) catch |err|
+            return classifyDagEvidenceError(&budget, err);
     }
 
     fn planExternalDagVotes(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant) ![]const antfly.db.types.DagDomainPrepare {
@@ -16552,11 +16554,19 @@ pub const DataServer = struct {
         }.less);
         const authority_route = activationRouteForFence(participant.route);
         const domains = (participant.dag orelse return error.InvalidDagDomain).domains;
-        const sources = try self.readDagVoteSources(scratch, participant.table_name, transaction, routes.items, .none);
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        const sources = self.readDagVoteSources(scratch, participant.table_name, transaction, routes.items, budget.token()) catch |err|
+            return classifyDagEvidenceError(&budget, err);
         const votes = try scratch.alloc(antfly.db.types.DagDomainPrepare, domains.len);
         for (domains, votes) |domain, *vote|
-            vote.* = try self.planDagAuthorityVoteFromSources(scratch, participant.table_name, authority_route, domain, transaction, sources, .none);
+            vote.* = self.planDagAuthorityVoteFromSources(scratch, participant.table_name, authority_route, domain, transaction, sources, budget.token()) catch |err|
+                return classifyDagEvidenceError(&budget, err);
         return votes;
+    }
+
+    fn classifyDagEvidenceError(budget: *const GraphReadDeadline, err: anyerror) anyerror {
+        const classified = budget.classify(err);
+        return if (classified == error.Timeout) error.GraphConstraintCapacity else classified;
     }
 
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
@@ -16575,10 +16585,12 @@ pub const DataServer = struct {
         defer arena.deinit();
         const scratch = arena.allocator();
         var remaining_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
         // A lost reply can arrive after authority vote retention expired.
         // Confirm that the exact source decision already landed before probing
         // any authority or allocating the proof batch.
-        const source = try self.readDagPreparedSource(scratch, table, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &remaining_bytes, .none) orelse return;
+        const source = (self.readDagPreparedSource(scratch, table, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &remaining_bytes, budget.token()) catch |err|
+            return classifyDagEvidenceError(&budget, err)) orelse return;
         var routes: std.AutoHashMapUnmanaged(DagAuthority.Digest, DagActivationRoute) = .empty;
         if (source.changes.len != 0) {
             for (participants) |participant| {
@@ -16600,7 +16612,8 @@ pub const DataServer = struct {
             const route = routes.get(domain) orelse return error.GraphConstraintNotReady;
             var change_end = change_start + 1;
             while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &domain)) : (change_end += 1) {}
-            const saved = try self.readAcceptedDagVote(scratch, table, route, transaction, domain, .none);
+            const saved = self.readAcceptedDagVote(scratch, table, route, transaction, domain, budget.token()) catch |err|
+                return classifyDagEvidenceError(&budget, err);
             const vote: antfly.db.types.DagDomainPrepare = .{
                 .domain = domain,
                 .epoch = saved.epoch,
@@ -16623,7 +16636,7 @@ pub const DataServer = struct {
                 .external_decision_owner = owner,
                 .dag_source_acceptances = acceptances.items,
             } },
-        }, .none);
+        }, budget.token());
     }
 
     fn activationRouteForFence(fence: antfly.metadata_api.CatalogRouteFence) DagActivationRoute {
