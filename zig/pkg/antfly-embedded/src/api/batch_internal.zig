@@ -2025,9 +2025,9 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (revision_begin != object.contains("document_revision_scope") or object.contains("document_revision_handoff") or object.contains("publication_capture")) return error.InvalidBatchRequest;
         const dag_seal = std.mem.eql(u8, phase_value.string, "external_prepare_dag_seal_v1");
         if (dag_seal != object.contains("dag_source_seal_version")) return error.InvalidBatchRequest;
-        const dag_publication_upload = if (object.get("dag_publication_upload")) |value| upload: {
+        const dag_publication_upload = if (object.get("dag_publication_upload")) |upload_value| upload: {
             if (!dag_seal) return error.InvalidBatchRequest;
-            const parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").DagCustody, alloc, value, .{});
+            const parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").DagCustody, alloc, upload_value, .{});
             defer parsed.deinit();
             break :upload parsed.value;
         } else null;

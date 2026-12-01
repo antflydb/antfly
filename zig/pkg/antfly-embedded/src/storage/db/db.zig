@@ -33226,7 +33226,7 @@ pub const DB = struct {
         try owner.validate();
         if (self.local_execution.replication_async_batch_mirror != null) return error.GraphConstraintNotReady;
         var replication_mutation = self.acquireReplicationMutationShared();
-        defer replication_mutation.release();
+        defer if (replication_mutation) |*lease| lease.release();
         try self.enforceReplicationWriteGate();
         if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
 
@@ -33268,6 +33268,21 @@ pub const DB = struct {
         var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
         defer manager.deinit();
         if (try manager.replayDagPublicationSeal(txn_id, owner, upload, marker)) return;
+        {
+            const publication = @import("artifact_publication.zig");
+            try publication.validateRequest(self.alloc, .{ .artifact_publication = decoded.command, .sync_level = .write });
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            const inventory = @import("artifact_inventory.zig");
+            var catalog = (try inventory.load(self.alloc, &read)) orelse return error.ArtifactCatalogDrift;
+            defer catalog.deinit();
+            const binding = catalog.value.command.binding;
+            if (binding.epoch != decoded.command.authority_epoch or
+                !std.mem.eql(u8, &binding.digest, &decoded.command.catalog_digest))
+                return error.ArtifactCatalogDrift;
+            var prepared = try publication.prepareEffects(self.alloc, decoded.command, catalog.value.command.catalogs);
+            defer prepared.deinit();
+        }
         const Clock = struct {
             fn now(_: *anyopaque) u64 {
                 return 0;
@@ -34935,7 +34950,35 @@ pub const DB = struct {
         if (request.completion_owner) |binding| {
             if (request.ordered_receipt == null or !std.mem.eql(u8, &request.owner.metadata_incarnation, &binding.metadata_incarnation)) return error.InvalidHistoryAdmission;
         }
+        if (request.status == .committed) {
+            if (try self.resolveHeldDagPublication(request)) return;
+        }
         try local_mutation.resolveExternalTransactionIntents(self, request.txn_id, request.status, request.commit_version, request.sync_level, request.visibility_cancellation, request.ordered_receipt, request.resolved_participant, request.owner, replication_resolution, request.completion_owner, request.dag_source_acceptances);
+    }
+
+    fn resolveHeldDagPublication(self: *DB, request: types.ExternalTransactionResolution) !bool {
+        const transport = @import("artifact_publication_transport.zig");
+        var held: transport.DagCustody = undefined;
+        var reservation: ?resource_manager_mod.Reservation = null;
+        defer if (reservation) |*value| value.release();
+        var decoded = assembly: {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            held = (try transport.DagCustody.read(&read, request.txn_id)) orelse return false;
+            if (request.ordered_receipt == null or request.replication_source_permit != null or request.completion_owner != null)
+                return error.InvalidBatchRequest;
+            const bytes = try transport.readyIncarnationBytes(&read, held.namespace, held.digest, held.root, held.created_index);
+            if (self.core.index_manager.resource_manager) |manager| {
+                reservation = try manager.reserveWithoutReclaim(.shard_transition_working_set, @as(u64, bytes) * 2 + 4 * 1024 * 1024);
+            }
+            break :assembly try transport.assembleAlloc(self.alloc, &read, held.namespace, held.digest, held.root);
+        };
+        defer decoded.deinit();
+        try self.applyArtifactPublicationBatch(.{ .artifact_publication = decoded.command, .sync_level = request.sync_level }, .{
+            .ordered_apply_receipt = request.ordered_receipt,
+            .dag_publication_resolution = .{ .upload = held, .request = request },
+        });
+        return true;
     }
 
     fn activateExternalTransaction(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered: ?OrderedApplyReceipt) !void {
@@ -37014,6 +37057,7 @@ pub const DB = struct {
     }
 
     fn rejectArtifactPublicationAssumeApply(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, replication_payload: ?[]const u8, reason: @import("artifact_publication.zig").Rejection, apply_held: *bool) !void {
+        if (opts.dag_publication_resolution != null) return error.GraphConstraintNotReady;
         // A source/catalog race is an ordered outcome, not an apply failure.
         // Keep accepted provenance intact and commit the rejection with the
         // applied watermark, so retries cannot wedge a committed Raft entry.
@@ -37053,6 +37097,9 @@ pub const DB = struct {
         const command = req.artifact_publication orelse return error.InvalidBatchRequest;
         const entry = opts.ordered_apply_receipt orelse return error.InvalidBatchRequest;
         if (entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
+        if (opts.dag_publication_resolution != null and (opts.artifact_upload_finalize != null or command.mode != .publish or
+            command.producer_kind != .graph or self.local_execution.replication_async_batch_mirror != null))
+            return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
         defer if (replication_mutation) |*lease| lease.release();
@@ -37287,7 +37334,9 @@ pub const DB = struct {
         var namespace: [24]u8 = undefined;
         doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
         if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
-        if (command.mode == .publish and command.producer_kind == .graph or opts.artifact_upload_finalize != null) {
+        if (opts.dag_publication_resolution == null and
+            ((command.mode == .publish and command.producer_kind == .graph) or opts.artifact_upload_finalize != null))
+        {
             const transport = @import("artifact_publication_transport.zig");
             const held = blk: {
                 var read = try self.core.store.beginReadTxn();
@@ -37448,6 +37497,7 @@ pub const DB = struct {
                 if (!std.mem.eql(u8, &receipt.publication_digest, &command.publication_digest)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held);
             }
             if (duplicate) {
+                if (opts.dag_publication_resolution != null) return error.GraphConstraintAttemptConflict;
                 var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
                 var txn = try self.core.store.beginWriteTxn();
                 errdefer txn.abort();
@@ -37531,8 +37581,22 @@ pub const DB = struct {
             proof: []const u8,
             document_references: *const @import("artifact_producer_provenance.zig").PreparedDocumentReferences,
             upload: ?@import("artifact_publication_transport.zig").Finalization,
+            fn stageGenerated(ptr: *anyopaque, alloc: Allocator, txn: *@import("../backend_erased.zig").Batch) anyerror!void {
+                const guard: *@This() = @ptrCast(@alignCast(ptr));
+                try guard.stage(alloc, txn);
+            }
+
             pub fn validate(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
                 const guard: *@This() = @ptrCast(@alignCast(ptr));
+                try guard.stage(alloc, txn);
+                try guard.prepared.bindDagPublication(txn, guard.command);
+                if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
+                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command);
+                try DB.completeArtifactUpload(txn, guard.upload, .{ .term = guard.position.raft.term, .index = guard.position.raft.index });
+                try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
+            }
+
+            fn stage(guard: *@This(), alloc: Allocator, txn: anytype) !void {
                 try publication.validateSources(alloc, txn, guard.command.namespace, guard.command.sources);
                 try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.artifact_sources);
                 try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.mutation_preconditions);
@@ -37544,20 +37608,30 @@ pub const DB = struct {
                 }
                 for (guard.asset_upstream_fences) |fence| try fence.requireCurrent(txn);
                 try publication.requireUnrejectedGraphCandidate(txn, guard.command);
-                try guard.prepared.bindDagPublication(txn, guard.command);
                 try publication.stageCoverage(alloc, txn, guard.command, guard.coverage);
                 try publication.stageReceipts(txn, guard.command, guard.sequence);
                 if (guard.command.mode == .publish) try publication.stageHistory(alloc, txn, guard.command);
                 try @import("artifact_producer_provenance.zig").stageIndexed(txn, guard.command, guard.proof, guard.position, guard.document_references);
                 try publication.stageArtifactRevisions(alloc, txn, guard.command, guard.position);
-                if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
-                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command);
-                try DB.completeArtifactUpload(txn, guard.upload, .{ .term = guard.position.raft.term, .index = guard.position.raft.index });
-                try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
             }
         };
         var guard: Guard = .{ .db = self, .replication_payload = replication_payload, .command = command, .sequence = sequence, .prepared = prepared_value, .coverage = prepared_value.coverage, .chunk_fence = prepared_value.chunk_fence, .chunk_vector_fence = prepared_value.chunk_vector_fence, .asset_upstream_fences = prepared_value.asset_upstream_fences, .position = .{ .raft = .{ .term = entry.term, .index = entry.index } }, .proof = prepared_proof orelse return error.ArtifactCatalogCorrupt, .document_references = if (prepared_document_refs) |*value| value else return error.ArtifactCatalogCorrupt, .upload = opts.artifact_upload_finalize };
-        _ = self.core.store.putBatchWithPromotionsReplayAndBuiltWrite(batch_ctx.io, writes.items, deletes.items, &.{}, .{ .sequence = sequence, .payload = replay }, null, .{ .ptr = &guard, .validate = Guard.validate }) catch |err| switch (err) {
+        if (opts.dag_publication_resolution) |generated| {
+            var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
+            defer manager.deinit();
+            var result = try manager.resolveIntentsWithExtraBatchStaged(generated.request.txn_id, .committed, generated.request.commit_version, .{
+                .dag_source_acceptances = generated.request.dag_source_acceptances,
+                .dag_upload_completion = .{ .upload = generated.upload, .ordered_index = entry.index, .context = &guard, .stage_metadata = Guard.stageGenerated },
+                .external_decision_owner = generated.request.owner,
+                .resolved_participant = generated.request.resolved_participant,
+                .writes = writes.items,
+                .deletes = deletes.items,
+                .replay = .{ .sequence = sequence, .payload = replay },
+            });
+            if (result.ticket) |*ticket| try ticket.wait();
+            if (!result.outcome.applied or result.outcome.replay_sequence != sequence) return error.GraphConstraintAttemptConflict;
+            self.core.store.observeExternalReplayCommit(sequence);
+        } else _ = self.core.store.putBatchWithPromotionsReplayAndBuiltWrite(batch_ctx.io, writes.items, deletes.items, &.{}, .{ .sequence = sequence, .payload = replay }, null, .{ .ptr = &guard, .validate = Guard.validate }) catch |err| switch (err) {
             error.GraphCycle => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_cycle, &apply_held),
             error.GraphConstraintCapacity => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_capacity, &apply_held),
             error.GraphConstraintBusy,

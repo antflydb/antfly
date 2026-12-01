@@ -628,6 +628,8 @@ pub const LegacyTerminalResolution = @import("source_producer_policy.zig").Legac
 pub const DagUploadCompletion = struct {
     upload: @import("db/artifact_publication_transport.zig").DagCustody,
     ordered_index: u64,
+    context: *anyopaque,
+    stage_metadata: *const fn (*anyopaque, Allocator, *backend_erased.Batch) anyerror!void,
 };
 
 pub const ResolutionExtraBatch = struct {
@@ -5470,7 +5472,9 @@ pub const TxnManager = struct {
             if (!std.meta.eql(held, generated.upload)) return error.GraphConstraintAttemptConflict;
             // Release only inside the writer that applies the verified
             // postimage and completes this exact upload.
+            if (recording) return error.InvalidCommitMetadata;
             try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
+            try generated.stage_metadata(generated.context, self.alloc, &raw_batch);
         };
 
         if (recording) try stagePrepareRoster(arena.allocator(), batch, capture.id);
