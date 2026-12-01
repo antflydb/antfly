@@ -1179,7 +1179,9 @@ test "artifact publication upload stages exact retries and atomically retires qu
     txn.deny_payload_reads = true;
     txn.reads = 0;
     try std.testing.expectEqual(@as(u64, 20_000), (try nextRecovery(&txn, ready.namespace, 0)).?.created_index);
-    try std.testing.expectEqual(@as(usize, 7), txn.reads);
+    // One quota read, three manifest/progress pairs, and a custody lookup
+    // for each of the two complete uploads. No chunk payload was read.
+    try std.testing.expectEqual(@as(usize, 1 + 2 * 3 + 2), txn.reads);
     try std.testing.expectEqual(@as(u64, 20_002), (try nextRecovery(&txn, ready.namespace, 20_000)).?.created_index);
     try std.testing.expectEqual(@as(u64, 20_000), (try nextRecovery(&txn, ready.namespace, 20_002)).?.created_index);
     const inventory = try recoveryInventory(&txn, ready.namespace);

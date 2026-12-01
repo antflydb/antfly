@@ -11806,7 +11806,10 @@ test "ordered artifact inventory enrichment list owns configs through allocation
             defer a.free(listed);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+    // Keep in-place growth independent of the backing allocator's placement
+    // while enumerating each mandatory allocation failure.
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(backing.allocator(), Harness.run, .{});
 }
 
 test "privacy new index migration preserves protected serving generations" {

@@ -62,7 +62,13 @@ const FieldOwner = struct {
     domain: authority.Digest,
     authority_namespace: [24]u8,
     field: []const u8,
+    index: []const u8 = "",
+    edge_type: []const u8 = "",
+    generation: u64 = 0,
 };
+
+pub const FieldEffects = enum { legacy_projection, canonical };
+pub const FieldPreimages = std.StringHashMapUnmanaged(?[]const u8);
 
 fn fieldOwner(source: []const u8) authority.Digest {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -124,6 +130,13 @@ pub fn stageFieldPlan(a: A, txn: anytype, namespace: [24]u8, indexes_bytes: []co
         try txn.put(field_plan_key, "[]");
         return;
     }
+    const fields = try readFieldDeclarations(a, txn, namespace, indexes_bytes);
+    const encoded = try std.json.Stringify.valueAlloc(a, fields, .{ .emit_strings_as_arrays = true });
+    if (encoded.len > activation.max_source_page_bytes) return error.GraphConstraintCapacity;
+    try txn.put(field_plan_key, encoded);
+}
+
+fn readFieldDeclarations(a: A, txn: anytype, namespace: [24]u8, indexes_bytes: []const u8) ![]const FieldOwner {
     var fields: std.ArrayList(FieldOwner) = .empty;
     var indexes = try @import("artifact_catalog_view.zig").Iterator.init(indexes_bytes);
     while (try indexes.next()) |index| {
@@ -132,25 +145,36 @@ pub fn stageFieldPlan(a: A, txn: anytype, namespace: [24]u8, indexes_bytes: []co
         defer bound.deinit();
         for (bound.value.fields orelse &.{}) |field| {
             if (fields.items.len >= 64) return error.GraphConstraintCapacity;
-            try fields.append(a, .{ .domain = try authority.domain(bound.value.table_identity, index.generation, index.name, field.edge_type), .authority_namespace = bound.value.authority_namespace orelse namespace, .field = try a.dupe(u8, field.field_name) });
+            try fields.append(a, .{ .domain = try authority.domain(bound.value.table_identity, index.generation, index.name, field.edge_type), .authority_namespace = bound.value.authority_namespace orelse namespace, .field = try a.dupe(u8, field.field_name), .index = try a.dupe(u8, index.name), .edge_type = try a.dupe(u8, field.edge_type), .generation = index.generation });
         }
     }
-    const encoded = try std.json.Stringify.valueAlloc(a, fields.items, .{ .emit_strings_as_arrays = true });
-    if (encoded.len > activation.max_source_page_bytes) return error.GraphConstraintCapacity;
-    try txn.put(field_plan_key, encoded);
+    return fields.toOwnedSlice(a);
 }
 
 /// Derive the field portion of the same final image on source prepare and
 /// commit. Catalog bindings and row afterimages share the writer snapshot.
-pub fn withFieldChanges(a: A, txn: anytype, namespace: [24]u8, documents: *const std.StringHashMapUnmanaged(void), physical: []BoundReplacement, budget: *validation.Budget) ![]BoundReplacement {
+pub fn withFieldChanges(a: A, txn: anytype, namespace: [24]u8, documents: *const FieldPreimages, physical: []BoundReplacement, mode: FieldEffects, budget: *validation.Budget) ![]BoundReplacement {
     if (documents.count() == 0) return physical;
     const raw_plan = txn.get(field_plan_key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
     try budget.consume(.bytes, raw_plan.len);
-    const fields = try std.json.parseFromSliceLeaky([]const FieldOwner, a, raw_plan, .{ .allocate = .alloc_always });
+    var fields = try std.json.parseFromSliceLeaky([]const FieldOwner, a, raw_plan, .{ .allocate = .alloc_always });
+    // Older field plans recorded only the domain. Recover the tuple identity
+    // from the ordered catalog, which uses the same cut on every replica.
+    if (mode == .canonical) for (fields) |field| if (field.generation == 0) {
+        const ordered = (try @import("artifact_inventory.zig").load(a, txn)) orelse return error.GraphConstraintNotReady;
+        const restored = try readFieldDeclarations(a, txn, namespace, ordered.value.command.catalogs.indexes);
+        if (fields.len != restored.len) return error.GraphConstraintNotReady;
+        for (fields, restored) |prior, current| {
+            if (!std.mem.eql(u8, &prior.domain, &current.domain) or !std.mem.eql(u8, &prior.authority_namespace, &current.authority_namespace) or !std.mem.eql(u8, prior.field, current.field)) return error.GraphConstraintNotReady;
+        }
+        fields = restored;
+        break;
+    };
     if (fields.len == 0) return physical;
     for (fields) |field| if (!std.mem.eql(u8, field.authority_namespace[0..8], namespace[0..8])) return error.GraphConstraintOwnerChanged;
     var result: std.ArrayList(BoundReplacement) = .empty;
-    try result.appendSlice(a, physical);
+    const mirrors = try a.alloc(bool, physical.len);
+    @memset(mirrors, false);
     var iter = documents.keyIterator();
     while (iter.next()) |key| {
         try budget.consume(.requests, 2);
@@ -169,13 +193,63 @@ pub fn withFieldChanges(a: A, txn: anytype, namespace: [24]u8, documents: *const
             try budget.consume(.bytes, row.len);
             break :root try fieldDocument(a, txn, stored_key, if (keys.isRelationalRowKey(stored_key)) try a.dupe(u8, row) else row);
         } else null;
+        var before_key = key.*;
+        const previous = documents.get(key.*).? orelse old: {
+            before_key = alternate;
+            break :old documents.get(alternate) orelse null;
+        };
+        const before = if (mode == .canonical and previous != null) try fieldDocument(a, txn, before_key, previous.?) else null;
         for (fields) |field| {
             try budget.consume(.requests, 1);
-            try result.append(a, .{ .domain = field.domain, .authority_namespace = field.authority_namespace, .replacement = try fieldReplacement(a, source, root, field.field, budget) });
+            const next = try fieldReplacement(a, source, root, field.field, budget);
+            try result.append(a, .{ .domain = field.domain, .authority_namespace = field.authority_namespace, .replacement = next });
+            if (mode == .legacy_projection) continue;
+            const prior = try fieldReplacement(a, source, before, field.field, budget);
+            // A field's default physical tuple is a projection of the same
+            // relationship. A replica may install that projection after the
+            // source vote. While the field asserts it, the row owner suffices.
+            for (next.targets) |target| {
+                try budget.checkpoint();
+                const tuple = fieldTuple(field, source, target);
+                if (findPhysical(physical, tuple)) |index| mirrors[index] = true;
+            }
+            var at: usize = 0;
+            for (prior.targets) |target| {
+                try budget.checkpoint();
+                while (at < next.targets.len and std.mem.order(u8, next.targets[at], target) == .lt) at += 1;
+                if (at < next.targets.len and std.mem.eql(u8, next.targets[at], target)) continue;
+                var tuple = fieldTuple(field, source, target);
+                // An explicitly changed tuple already carries the final
+                // producer-precedence result. Otherwise check its afterimage:
+                // a surviving independent artifact still enforces the edge.
+                if (findPhysical(physical, tuple) != null) continue;
+                try budget.consume(.requests, 1);
+                const edge_key = try keys.graphEdgeArtifactKeyAlloc(a, source, field.index, field.edge_type, target);
+                try budget.consume(.bytes, edge_key.len);
+                const value = txn.get(edge_key) catch |err| if (err == error.NotFound) null else return err;
+                if (try artifactGeneration(value) == field.generation) tuple.replacement.targets = try a.dupe([]const u8, &.{target});
+                try result.append(a, tuple);
+            }
         }
     }
+    for (physical, mirrors) |change, mirror| if (!mirror) try result.append(a, change);
     std.mem.sort(BoundReplacement, result.items, {}, BoundReplacement.before);
     return result.toOwnedSlice(a);
+}
+
+fn fieldTuple(field: FieldOwner, source: []const u8, target: []const u8) BoundReplacement {
+    const edge: edges.GraphEdgeWrite = .{ .source = source, .target = target, .index_name = field.index, .edge_type = field.edge_type };
+    return .{ .domain = field.domain, .authority_namespace = field.authority_namespace, .replacement = .{ .owner = owner(edge), .source = source, .targets = &.{} } };
+}
+
+fn findPhysical(sorted: []const BoundReplacement, tuple: BoundReplacement) ?usize {
+    return std.sort.binarySearch(BoundReplacement, sorted, tuple, struct {
+        fn compare(needle: BoundReplacement, element: BoundReplacement) std.math.Order {
+            if (BoundReplacement.before({}, needle, element)) return .lt;
+            if (BoundReplacement.before({}, element, needle)) return .gt;
+            return .eq;
+        }
+    }.compare);
 }
 
 /// Read accepted physical graph artifacts from a single fenced root. The
@@ -391,6 +465,7 @@ pub const PreparedSource = struct {
     namespace: [24]u8,
     digest: authority.Digest,
     changes: []const BoundReplacement,
+    field_effects: FieldEffects = .canonical,
 
     pub fn init(transaction: authority.TransactionId, namespace: [24]u8, changes: []const BoundReplacement) !PreparedSource {
         return .{ .transaction = transaction, .namespace = namespace, .changes = changes, .digest = try preparedSourceDigest(transaction, namespace, changes) };
@@ -412,6 +487,13 @@ pub const PreparedSource = struct {
         defer alloc.free(packet);
         if (txn.get(&key)) |stored| {
             if (std.mem.eql(u8, stored, packet)) return;
+            if (self.hasAuthorityBindings() and std.mem.startsWith(u8, stored, bound_magic)) {
+                var prior = self;
+                prior.field_effects = .legacy_projection;
+                const previous = try prior.encode(alloc);
+                defer alloc.free(previous);
+                if (std.mem.eql(u8, stored, previous)) return;
+            }
             if (self.hasAuthorityBindings() and std.mem.startsWith(u8, stored, legacy_magic)) {
                 const legacy = try self.encodeVersion(alloc, false, try self.encodedSizeVersion(false));
                 defer alloc.free(legacy);
@@ -433,10 +515,11 @@ pub const PreparedSource = struct {
         namespace: [24]u8,
         digest: authority.Digest,
         authority_binding_digest: ?authority.Digest = null,
+        field_effects: FieldEffects = .canonical,
     };
 
     pub fn image(self: PreparedSource) Image {
-        return .{ .transaction = self.transaction, .namespace = self.namespace, .digest = self.digest };
+        return .{ .transaction = self.transaction, .namespace = self.namespace, .digest = self.digest, .field_effects = self.field_effects };
     }
 
     pub fn authorityBindingDigest(self: PreparedSource) !authority.Digest {
@@ -569,6 +652,7 @@ pub const PreparedSource = struct {
 
     const legacy_magic = "DAGS\x01";
     const bound_magic = "DAGS\x02";
+    const canonical_magic = "DAGS\x03";
 
     fn hasAuthorityBindings(self: PreparedSource) bool {
         return self.changes.len != 0 and self.changes[0].authority_namespace != null;
@@ -614,7 +698,7 @@ pub const PreparedSource = struct {
 
         const bytes = try alloc.alloc(u8, size);
         var cursor = bytes;
-        write(&cursor, if (bound) bound_magic else legacy_magic);
+        write(&cursor, if (!bound) legacy_magic else if (self.field_effects == .canonical) canonical_magic else bound_magic);
         write(&cursor, &self.transaction);
         write(&cursor, &self.namespace);
         write(&cursor, &self.digest);
@@ -651,7 +735,8 @@ pub const PreparedSource = struct {
     /// Arrays belong to the caller's arena. Strings borrow the pinned packet.
     pub fn decode(scratch: A, bytes: []const u8) !PreparedSource {
         if (bytes.len > limits.bytes) return error.InvalidDagAuthority;
-        const bound = std.mem.startsWith(u8, bytes, bound_magic);
+        const canonical = std.mem.startsWith(u8, bytes, canonical_magic);
+        const bound = canonical or std.mem.startsWith(u8, bytes, bound_magic);
         if (!bound and !std.mem.startsWith(u8, bytes, legacy_magic)) return error.InvalidDagAuthority;
         var cursor = bytes[legacy_magic.len..];
         const transaction = (try take(&cursor, 16))[0..16].*;
@@ -677,7 +762,8 @@ pub const PreparedSource = struct {
             change.* = .{ .domain = domain, .replacement = .{ .owner = owner_id, .source = source, .targets = targets }, .authority_namespace = authority_namespace };
         }
         if (cursor.len != 0) return error.InvalidDagAuthority;
-        const prepared = try init(transaction, namespace, changes);
+        var prepared = try init(transaction, namespace, changes);
+        prepared.field_effects = if (canonical) .canonical else .legacy_projection;
         if (!std.mem.eql(u8, &digest, &prepared.digest)) return error.GraphConstraintAttemptConflict;
         if (binding_digest) |expected| {
             const actual = try prepared.authorityBindingDigest();
@@ -882,6 +968,53 @@ fn lessThan(_: void, left: Replacement, right: Replacement) bool {
         .gt => false,
         .eq => std.mem.order(u8, left.source, right.source) == .lt,
     };
+}
+
+test "DAG field ownership survives a missing replica projection and retains independent artifacts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Reader = struct {
+        rows: std.StringHashMap([]const u8),
+        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+            return self.rows.get(key) orelse error.NotFound;
+        }
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var read = Reader{ .rows = .init(a) };
+    var budget: validation.Budget = .{ .clock = .{ .context = &read, .now = Reader.now } };
+    const field: FieldOwner = .{ .domain = @splat(1), .authority_namespace = @splat(2), .field = "parents", .index = "g", .edge_type = "parent", .generation = 7 };
+    try read.rows.put(field_plan_key, try std.json.Stringify.valueAlloc(a, &.{field}, .{ .emit_strings_as_arrays = true }));
+    const doc = try keys.documentKeyAlloc(a, "x");
+    const value = "{\"parents\":\"y\"}";
+    try read.rows.put(doc, value);
+    var docs: FieldPreimages = .empty;
+    try docs.put(a, doc, null);
+    var projected = fieldTuple(field, "x", "y");
+    projected.replacement.targets = &.{"y"};
+    var artifacts = [_]BoundReplacement{projected};
+    const leader = try withFieldChanges(a, &read, field.authority_namespace, &docs, &artifacts, .canonical, &budget);
+    const follower = try withFieldChanges(a, &read, field.authority_namespace, &docs, &.{}, .canonical, &budget);
+    try std.testing.expectEqualDeep(leader, follower);
+    const legacy = try withFieldChanges(a, &read, field.authority_namespace, &docs, &artifacts, .legacy_projection, &budget);
+    try std.testing.expectEqual(@as(usize, 2), legacy.len);
+    var old_packet = try PreparedSource.init(@splat(3), field.authority_namespace, legacy);
+    old_packet.field_effects = .legacy_projection;
+    const recovered = try PreparedSource.decode(a, try old_packet.encode(a));
+    try std.testing.expectEqual(FieldEffects.legacy_projection, recovered.image().field_effects);
+    try std.testing.expectEqualDeep(legacy, recovered.changes);
+    try std.testing.expectEqual(@as(usize, 1), leader.len);
+    try docs.put(a, doc, value);
+    try read.rows.put(doc, "{}");
+    const retired = try withFieldChanges(a, &read, field.authority_namespace, &docs, &.{}, .canonical, &budget);
+    try std.testing.expectEqual(@as(usize, 2), retired.len);
+    for (retired) |change| try std.testing.expectEqual(@as(usize, 0), change.replacement.targets.len);
+    const key = try keys.graphEdgeArtifactKeyAlloc(a, "x", "g", "parent", "y");
+    try read.rows.put(key, try @import("enrichment/artifact_codec.zig").encodeGraphEdgeAlloc(a, null, 7, 1, 0, 0, ""));
+    const surviving = try withFieldChanges(a, &read, field.authority_namespace, &docs, &.{}, .canonical, &budget);
+    try std.testing.expectEqualDeep(projected, surviving[findPhysical(surviving, projected).?]);
 }
 
 test "DAG final graph effects retain relationship identity across publication and retirement" {

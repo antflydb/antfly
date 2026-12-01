@@ -61,7 +61,7 @@ pub const Capture = struct {
     dag_expected_source: ?dag_effects.PreparedSource.Image = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
     dag_graph_key_bytes: usize = 0,
-    dag_rows: std.StringHashMapUnmanaged(void) = .empty,
+    dag_rows: dag_effects.FieldPreimages = .empty,
     dag_source_mutation: bool = false,
     dag_fence_changed: bool = false,
     staging: bool = false,
@@ -102,8 +102,11 @@ pub const Capture = struct {
         var graph_keys = self.dag_graph_preimages.keyIterator();
         while (graph_keys.next()) |key| alloc.free(key.*);
         self.dag_graph_preimages.deinit(alloc);
-        var rows = self.dag_rows.keyIterator();
-        while (rows.next()) |key| alloc.free(key.*);
+        var rows = self.dag_rows.iterator();
+        while (rows.next()) |row| {
+            alloc.free(row.key_ptr.*);
+            if (row.value_ptr.*) |before| alloc.free(before);
+        }
         self.dag_rows.deinit(alloc);
         self.invalidate_empty_windows.deinit(alloc);
     }
@@ -209,8 +212,13 @@ pub const Capture = struct {
                     return error.GraphConstraintCapacity;
                 const owned = try alloc.dupe(u8, key);
                 errdefer alloc.free(owned);
-                try self.dag_rows.put(alloc, owned, {});
-                self.dag_graph_key_bytes += key.len;
+                const raw = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
+                const size = if (raw) |bytes| bytes.len else 0;
+                if (size > limits.bytes -| (self.dag_graph_key_bytes + key.len)) return error.GraphConstraintCapacity;
+                const previous = if (raw) |bytes| try alloc.dupe(u8, bytes) else null;
+                errdefer if (previous) |bytes| alloc.free(bytes);
+                try self.dag_rows.put(alloc, owned, previous);
+                self.dag_graph_key_bytes += key.len + size;
             }
         }
         if (keys.isGraphEdgeArtifactKey(key)) {
@@ -318,29 +326,35 @@ pub const Capture = struct {
 
     /// Materialize canonical replacements before consulting the authority
     /// ledger. The caller retains the writer snapshot until voting.
-    pub fn collectDagSourceEffects(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.BoundReplacement {
+    fn collectDagSourceEffects(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, mode: dag_effects.FieldEffects, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.BoundReplacement {
         const changes = try self.collectDagArtifactChanges(scratch, txn, budget);
         defer scratch.free(changes);
         const physical = try dag_effects.collectBoundArtifactChanges(scratch, txn, namespace, changes, budget);
-        return dag_effects.withFieldChanges(scratch, txn, namespace, &self.dag_rows, physical, budget);
+        return dag_effects.withFieldChanges(scratch, txn, namespace, &self.dag_rows, physical, mode, budget);
     }
 
     /// Materialize a source vote from the same staged writer used to plan
     /// the physical effects. The caller owns the arena and its snapshot.
     pub fn prepareDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, transaction: [16]u8, budget: *@import("../graph/dag_validation.zig").Budget) !dag_effects.PreparedSource {
+        return self.prepareDagSourceForImage(scratch, txn, transaction, .canonical, budget);
+    }
+
+    fn prepareDagSourceForImage(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, transaction: [16]u8, mode: dag_effects.FieldEffects, budget: *@import("../graph/dag_validation.zig").Budget) !dag_effects.PreparedSource {
         if (self.dag_fence_changed) return error.GraphConstraintBusy;
         try DagSourceFence.requireWritable(txn);
         const raw_namespace = try txn.get(&keys.identity_namespace_key);
         if (raw_namespace.len != 24) return error.InvalidDagAuthority;
         const namespace = raw_namespace[0..24].*;
-        const effects = try self.collectDagSourceEffects(scratch, txn, namespace, budget);
-        return dag_effects.PreparedSource.init(transaction, namespace, effects);
+        const effects = try self.collectDagSourceEffects(scratch, txn, namespace, mode, budget);
+        var source = try dag_effects.PreparedSource.init(transaction, namespace, effects);
+        source.field_effects = mode;
+        return source;
     }
 
     /// The committing writer must produce the entire frozen image, including
     /// retirements and effects from other producers in the same transaction.
     pub fn requirePreparedDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, prepared: dag_effects.PreparedSource.Image, budget: *@import("../graph/dag_validation.zig").Budget) !void {
-        const actual = try self.prepareDagSource(scratch, txn, prepared.transaction, budget);
+        const actual = try self.prepareDagSourceForImage(scratch, txn, prepared.transaction, prepared.field_effects, budget);
         if (!std.mem.eql(u8, &actual.namespace, &prepared.namespace) or
             !std.mem.eql(u8, &actual.digest, &prepared.digest))
             return error.GraphConstraintAttemptConflict;
@@ -397,7 +411,7 @@ pub const Capture = struct {
                 else => @TypeOf(txn),
             };
             if (comptime @hasDecl(Handle, "openCursor")) {
-                const effects = try self.collectDagSourceEffects(scratch, txn, owner.namespace, &budget);
+                const effects = try self.collectDagSourceEffects(scratch, txn, owner.namespace, .canonical, &budget);
                 try dag_effects.stageLocalArtifactChanges(scratch, txn, owner.namespace, effects, self.dag_publication, &budget);
             } else return error.GraphConstraintNotReady;
         }
