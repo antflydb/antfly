@@ -1494,6 +1494,12 @@ test "lite native atomic writes spill with long database basenames" {
 }
 
 test "lite native cold atomic writes preserve hot pages with bounded cache admission" {
+    for ([_]storage_io.AtomicWriteCacheIntent{ .cold_sequential, .cached_sequential }) |intent| {
+        try checkAtomicWriteCacheAdmission(intent);
+    }
+}
+
+fn checkAtomicWriteCacheAdmission(intent: storage_io.AtomicWriteCacheIntent) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1526,16 +1532,12 @@ test "lite native cold atomic writes preserve hot pages with bounded cache admis
 
         // Cover both the in-memory external-value path and the file importer.
         // The spilled payload is eight times the entire page-cache capacity.
-        const cases = .{
-            .{ "/cold-buffered", @as(usize, 32000), storage_io.AtomicWriteCacheIntent.cold_sequential },
-            .{ "/cold-staged", bytes.len, storage_io.AtomicWriteCacheIntent.cold_sequential },
-            .{ "/live-staged", bytes.len, storage_io.AtomicWriteCacheIntent.cached_sequential },
-        };
+        const cases = .{ .{ "/cold-buffered", @as(usize, 32000) }, .{ "/cold-staged", bytes.len } };
         inline for (cases) |case| {
             var writer = try storage.beginAtomicWrite(alloc, case[0]);
             var active = true;
             defer if (active) writer.abort();
-            writer.setCacheIntent(case[2]);
+            writer.setCacheIntent(intent);
             try writer.appendSlice(bytes[0..case[1]]);
             active = false;
             try writer.finish();
@@ -1568,7 +1570,7 @@ test "lite native cold atomic writes preserve hot pages with bounded cache admis
     }
     var reopened = try docstore.Store.open(alloc, path, true);
     defer reopened.close();
-    inline for (.{ .{ "/hot", @as(usize, 12000) }, .{ "/cold-buffered", @as(usize, 32000) }, .{ "/cold-staged", bytes.len }, .{ "/live-staged", bytes.len }, .{ "/normal", @as(usize, 32000) } }) |case| {
+    inline for (.{ .{ "/hot", @as(usize, 12000) }, .{ "/cold-buffered", @as(usize, 32000) }, .{ "/cold-staged", bytes.len }, .{ "/normal", @as(usize, 32000) } }) |case| {
         const actual = (try reopened.file.getIndexCatalogRecordAlloc(alloc, case[0])).?;
         defer alloc.free(actual);
         try std.testing.expectEqualSlices(u8, bytes[0..case[1]], actual);
