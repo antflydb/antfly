@@ -4651,6 +4651,7 @@ pub const AntflyApiHandler = struct {
         // A Raft apply can reject validation after proposal. Preserve its typed
         // reason, without claiming the operation was never proposed. The
         // coordinator still has to establish an authoritative abort.
+        if (@import("dag_errors.zig").classify(err)) |reason| return textResponse(ctx, 409, @errorName(reason));
         if (@import("external_transaction_errors.zig").classify(err)) |reason| return textResponse(ctx, 409, @errorName(reason));
         if (@import("source_transaction_errors.zig").classify(err)) |reason|
             return textResponse(ctx, @import("source_transaction_errors.zig").status(reason), @errorName(reason));

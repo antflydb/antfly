@@ -8611,6 +8611,10 @@ test "raft batch round trips external transaction rejection identities across ow
         try std.testing.expectEqual(expected, remoteGroupTxnPrepareConflictError(name));
         try std.testing.expectEqual(expected, remoteGroupTxnResolveConflictError(name));
     }
+    for ([_]anyerror{ error.GraphCycle, error.GraphConstraintCapacity, error.GraphConstraintNotReady, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged }) |reason| {
+        try std.testing.expectEqual(reason, remoteGroupConflictError(@errorName(reason)));
+        try std.testing.expectEqual(reason, remoteGroupTxnPrepareConflictError(@errorName(reason)));
+    }
     try std.testing.expect(errors.classify(error.OutOfMemory) == null);
     try std.testing.expect(errors.decode("forged outcome") == null);
 }
