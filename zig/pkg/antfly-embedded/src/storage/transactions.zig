@@ -5241,7 +5241,8 @@ pub const TxnManager = struct {
                     const guard: *@This() = @ptrCast(@alignCast(raw));
                     // Final callbacks cannot change transaction evidence
                     // after its directory update or mint a ready marker.
-                    if (std.mem.startsWith(u8, key, "\x00\x00__txn_") or std.mem.startsWith(u8, key, topology_debt.family_prefix)) return error.InvalidCommitMetadata;
+                    if (std.mem.startsWith(u8, key, "\x00\x00__txn_") or std.mem.startsWith(u8, key, topology_debt.family_prefix) or
+                        isDagAuthorityKey(key)) return error.InvalidCommitMetadata;
                     try guard.original.put(key, value);
                 }
             };
@@ -5458,7 +5459,7 @@ pub const TxnManager = struct {
                 // voting yes. Authority-only reservations carry no source writes.
                 if (prepare.changes_sources and try @import("db/artifact_publication.zig").LocalDagBinding.hasBindings(&raw_batch))
                     return error.GraphConstraintNotReady;
-                if (prepare.payload) |payload| try stageDagPrepare(self.alloc, &raw_batch, prepare.id, payload);
+                if (prepare.payload) |payload| try stageDagPrepare(self.alloc, batch, prepare.id, payload);
             },
             .repeat_vote => |repeat| try requireSameDagVote(&raw_batch, repeat.id, repeat.payload),
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status),
@@ -5538,7 +5539,7 @@ const DagBatch = union(enum) {
 const dag_vote_magic = "DAGV\x01";
 const dag_vote_bytes = 32 + 32 + 32 + 8;
 
-fn stageDagPrepare(alloc: Allocator, batch: *backend_erased.Batch, id: TxnId, prepare: DagPrepare) !void {
+fn stageDagPrepare(alloc: Allocator, batch: anytype, id: TxnId, prepare: DagPrepare) !void {
     const key = makeSidecarKey(dag_domains_prefix, id);
     if (batch.get(&key)) |_| {
         return error.GraphConstraintAttemptConflict;
@@ -10959,6 +10960,7 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
     cleanupTestDir(path);
     defer cleanupTestDir(path);
     const id: TxnId = @splat(5);
+    const domain: dag.Digest = @splat(6);
     const owner: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
     const Check = struct {
         reject: bool = true,
@@ -10977,6 +10979,8 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
             var record = false;
             var roster = false;
             var member = false;
+            var dag_vote = false;
+            var dag_packet = false;
             for (changes) |change| {
                 if (std.mem.eql(u8, change.key, &record_key)) {
                     const decoded = try decodeRecord(change.value.?);
@@ -10984,13 +10988,16 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
                     record = true;
                 }
                 if (std.mem.eql(u8, change.key, &index_key)) roster = true;
+                if (std.mem.eql(u8, change.key, &makeSidecarKey(dag_domains_prefix, id))) dag_vote = change.value != null;
+                if (std.mem.eql(u8, change.key, &("\x00\x00__metadata__:dag-prepared:".* ++ domain))) dag_packet = change.value != null;
                 if (std.mem.eql(u8, change.key, &member_key)) {
                     try std.testing.expectEqualStrings("owner", change.value.?);
                     member = true;
                 }
             }
-            try std.testing.expect(record and roster and member);
+            try std.testing.expect(record and roster and member and dag_vote and dag_packet);
             try std.testing.expectError(error.InvalidCommitMetadata, view.put(&record_key, "corruption"));
+            try std.testing.expectError(error.InvalidCommitMetadata, view.put("\x00\x00__metadata__:dag-prepared:test", "corruption"));
             try view.put(journal_key, "captured");
             if (self.reject) return error.TestPublicationRejected;
         }
@@ -11012,7 +11019,16 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
     defer a.free(row_key);
     var check: Check = .{ .row_key = row_key };
     const intents: []const WriteIntent = &.{.{ .key = "row", .value = "{}" }};
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var budget: dag_validation.Budget = .{ .clock = .{ .context = &check, .now = Clock.now } };
+    var witness: dag_validation.Witness = .{};
+    const vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, id, @splat(7), &.{});
     const extra: MutationExtraBatch = .{
+        .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
         .external_decision_owner = owner,
         .publication_prepare_sink = .{ .ptr = &check, .max_bytes = 64 * 1024, .stage = Check.stage },
     };
@@ -11027,6 +11043,13 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
         var manager = try TxnManager.init(a, &store);
         defer manager.deinit();
         if (pass == 0) {
+            {
+                var writer = try store.beginWriteTxn();
+                errdefer writer.abort();
+                try dag.Storage.create(&writer, domain, 1);
+                try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+                try writer.commit();
+            }
             try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 30, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
             try std.testing.expectError(error.TestPublicationRejected, manager.writeIntentsExtraBatch(id, intents, &.{}, extra));
             try std.testing.expect(!(try manager.loadTransactionRecord(id)).prepared);
@@ -11058,7 +11081,7 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
         }
         try std.testing.expect(try manager.hasIntents(id));
         try std.testing.expectError(error.LogicalCaptureReceiptMissing, manager.resolveIntentsWithExtraBatch(id, status, 50, .{ .external_decision_owner = owner }));
-        try std.testing.expectError(error.PreparedIntentRequiresMaterialization, manager.writeIntentsExtraBatch(id, intents, &.{}, .{ .external_decision_owner = owner }));
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(id, intents, &.{}, .{ .external_decision_owner = owner }));
         if (pass == 1) {
             if (status == .committed) try manager.activateExternalDecision(id, owner, .{});
             try std.testing.expectError(error.TestPublicationRejected, manager.resolveIntentsWithExtraBatch(id, status, 50, terminal));
