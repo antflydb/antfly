@@ -2594,7 +2594,21 @@ pub const CudaCompute = struct {
         bf16_matrix: bool = false,
         rows: usize = 0,
         columns: usize = 0,
+
+        fn lessByBuffer(_: void, a: LightOnNormRecord, b: LightOnNormRecord) bool {
+            return a.buffer < b.buffer;
+        }
+
+        fn compareBuffer(buffer: driver_mod.CUdeviceptr, record: LightOnNormRecord) std.math.Order {
+            return std.math.order(buffer, record.buffer);
+        }
     };
+
+    fn recordsForBuffer(self: *const CudaCompute, buffer: driver_mod.CUdeviceptr) []const LightOnNormRecord {
+        const bounds = std.sort.equalRange(LightOnNormRecord, self.lighton_norm_catalog, buffer, LightOnNormRecord.compareBuffer);
+        return self.lighton_norm_catalog[bounds[0]..bounds[1]];
+    }
+
     fn lockConstantMetadata(self: *const CudaCompute) void {
         const mutex = &@constCast(self).constant_metadata_mutex;
         while (!mutex.tryLock()) std.atomic.spinLoopHint();
@@ -2621,11 +2635,9 @@ pub const CudaCompute = struct {
         try self.embedding_gemma2_constants.ensureTotalCapacity(self.allocator, @import("../../models/embedding_gemma2_weight_cache.zig").prepared_max_entries);
         try self.lighton_projection_cache.ensureTotalCapacity(self.allocator, 32);
         try self.lighton_gate_up_cache.ensureTotalCapacity(self.allocator, 32);
-        var count: usize = 0;
+        var count: u32 = 0;
         var iterator = self.resident_weights.iterator();
         while (iterator.next()) |entry| {
-            const value = entry.value_ptr;
-            _ = value;
             if (entry.key_ptr.*.len != 0 and entry.key_ptr.*.len <= 256) count += 1;
         }
         const records = try self.allocator.alloc(LightOnNormRecord, count);
@@ -2639,6 +2651,12 @@ pub const CudaCompute = struct {
             records[index] = .{ .name = try @import("prepared_cache.zig").Name.init(entry.key_ptr.*), .header = @intFromPtr(value), .buffer = value.buffer.ptr, .dimension = value.elem_count, .eligible = eligible, .bf16_matrix = value.dtype == .bf16 and value.quant_type == null and !value.owned_by_tensor and value.shape.len == 2 and value.buffer.len >= try checkedMul(value.elem_count, 2), .rows = if (value.shape.len == 2) @intCast(value.shape[0]) else 0, .columns = if (value.shape.len == 2) @intCast(value.shape[1]) else 0 };
             index += 1;
         }
+        // Every reader page resolves checkpoint names and revalidates physical
+        // sources during admission. Build both lookup orders before publication.
+        // Sorting keeps every alias of a buffer available for exact shape/header checks.
+        std.mem.sort(LightOnNormRecord, records, {}, LightOnNormRecord.lessByBuffer);
+        try self.resident_catalog_names.ensureTotalCapacity(self.allocator, count);
+        for (records) |*record| self.resident_catalog_names.putAssumeCapacityNoClobber(record.name.slice(), record);
         self.lighton_norm_catalog = records;
         self.lighton_norm_catalog_published = true;
         self.lighton_norm_catalog_valid.store(true, .release);
@@ -2646,15 +2664,16 @@ pub const CudaCompute = struct {
     /// Same immutable resident identities used by the actual BF16 producers.
     /// Prefix/original/bare lookup order matches getModelWeight; an ineligible
     /// first existing operand declines the whole optional concatenation.
-    fn derivedRecord(self: *const CudaCompute, config: @import("../../models/gpt.zig").Config, logical: []const u8) !?LightOnNormRecord {
+    fn derivedRecord(self: *const CudaCompute, config: @import("../../models/gpt.zig").Config, logical: []const u8) !?*const LightOnNormRecord {
         if (!self.lighton_norm_catalog_published or !self.lighton_norm_catalog_valid.load(.acquire)) return null;
         var prefixed: [256]u8 = undefined;
         const bare = logical["model.".len..];
         if (config.weight_prefix.len != 0 and config.weight_prefix.len > prefixed.len - 1 - bare.len) return null;
         const names = [_][]const u8{ if (config.weight_prefix.len != 0) try std.fmt.bufPrint(&prefixed, "{s}.{s}", .{ config.weight_prefix, bare }) else logical, logical, bare };
-        for (names) |name| for (self.lighton_norm_catalog) |record| {
-            if (std.mem.eql(u8, record.name.slice(), name)) return if (record.bf16_matrix) record else null;
-        };
+        for (names) |name| {
+            const record = self.resident_catalog_names.get(name) orelse continue;
+            return if (record.bf16_matrix) record else null;
+        }
         return null;
     }
     pub fn appendDerivedWeightWorkload(self: *const CudaCompute, config: @import("../../models/gpt.zig").Config, builder: *CacheFunding.Builder) !void {
@@ -2726,8 +2745,8 @@ pub const CudaCompute = struct {
         if (!eligible) return error.InvalidPreparedCacheAmount;
         for (0..value.count()) |i| {
             var found = false;
-            for (self.lighton_norm_catalog) |record| {
-                if (!record.bf16_matrix or record.buffer != value.sources[i] or record.rows != value.widths[i] or record.columns != value.hidden) continue;
+            for (self.recordsForBuffer(value.sources[i])) |*record| {
+                if (!record.bf16_matrix or record.rows != value.widths[i] or record.columns != value.hidden) continue;
                 if (actual) {
                     const source = self.resident_weights.getPtr(record.name.slice()) orelse return error.PreparedCachePlanChanged;
                     if (@intFromPtr(source) != record.header or source.buffer.ptr != record.buffer or source.dtype != .bf16 or source.quant_type != null or source.owned_by_tensor or source.shape.len != 2 or source.shape[0] != @as(i64, @intCast(record.rows)) or source.shape[1] != @as(i64, @intCast(record.columns))) return error.PreparedCachePlanChanged;
@@ -3053,19 +3072,17 @@ pub const CudaCompute = struct {
         if (self.capability_profile != .lightonocr3 or !self.lighton_norm_weight_cache_enabled or !self.lighton_norm_catalog_published or !self.lighton_norm_catalog_valid.load(.acquire) or offset != 1) return null;
         for (candidates) |name| {
             if (name.len == 0 or name.len > 256) return null;
-            for (self.lighton_norm_catalog) |record| {
-                if (!std.mem.eql(u8, record.name.slice(), name)) continue;
-                if (!record.eligible or record.dimension != dimension) return null; // same first existing-name semantics
-                var key: [128]u8 = undefined;
-                const result = try @import("prepared_cache.zig").Request.constantSpan(try lightOnNormCacheKey(&key, record.header, record.buffer, dimension, offset), try checkedMul(dimension, 4));
-                if (!self.lighton_norm_catalog_valid.load(.acquire)) return null;
-                return result;
-            }
+            const record = self.resident_catalog_names.get(name) orelse continue;
+            if (!record.eligible or record.dimension != dimension) return null;
+            var key: [128]u8 = undefined;
+            const result = try @import("prepared_cache.zig").Request.constantSpan(try lightOnNormCacheKey(&key, record.header, record.buffer, dimension, offset), try checkedMul(dimension, 4));
+            if (!self.lighton_norm_catalog_valid.load(.acquire)) return null;
+            return result;
         }
         return null;
     }
 
-    fn lightOnNormRecord(self: *const CudaCompute, request: @import("prepared_cache.zig").Request) !LightOnNormRecord {
+    fn lightOnNormRecord(self: *const CudaCompute, request: @import("prepared_cache.zig").Request) !*const LightOnNormRecord {
         if (!self.lighton_norm_catalog_published or !self.lighton_norm_catalog_valid.load(.acquire)) return error.PreparedCachePlanChanged;
         if (request != .constant) return error.UnsupportedPreparedCacheWorkload;
         const prefix = "lighton.norm_weight.";
@@ -3077,7 +3094,7 @@ pub const CudaCompute = struct {
         const dimension = std.fmt.parseInt(usize, fields.next() orelse return error.InvalidPreparedCacheName, 10) catch return error.InvalidPreparedCacheName;
         const offset = std.fmt.parseInt(u32, fields.next() orelse return error.InvalidPreparedCacheName, 16) catch return error.InvalidPreparedCacheName;
         if (fields.next() != null or offset != @as(u32, @bitCast(@as(f32, 1))) or request.constant.bytes != try checkedMul(dimension, 4)) return error.InvalidPreparedCacheName;
-        for (self.lighton_norm_catalog) |record| if (record.eligible and record.header == header and record.buffer == device and record.dimension == dimension) return record;
+        for (self.recordsForBuffer(device)) |*record| if (record.eligible and record.header == header and record.dimension == dimension) return record;
         return error.PreparedCachePlanChanged;
     }
     fn externalAttentionRequest(self: *const CudaCompute) ?@import("prefill_workspace.zig").Request {
@@ -6769,7 +6786,7 @@ pub const CudaCompute = struct {
     lighton_cuda_burst_max_width: u64 = 0,
     lighton_activation: @import("bf16_fusions.zig").Module = .{},
     lighton_fused_ffn_calls: usize = 0,
-    lighton_dense_gate_observed: [2][2]u32 = @splat(@splat(0)),
+    dense_gate_schedules_observed: [2][2]u32 = @splat(@splat(0)),
     ocr_pinned_inputs_enabled: bool = false,
     ocr_pinned_input: @import("pinned_input_arena.zig").Arena = .{},
     ocr_pinned_input_uploads: usize = 0,
@@ -6970,6 +6987,7 @@ pub const CudaCompute = struct {
     constant_metadata_mutex: std.atomic.Mutex = .unlocked,
     constant_policy: ?@import("video_cache_budget.zig").Admission = null,
     lighton_norm_catalog: []const LightOnNormRecord = &.{},
+    resident_catalog_names: std.StringHashMapUnmanaged(*const LightOnNormRecord) = .empty,
     lighton_norm_catalog_published: bool = false,
     lighton_norm_catalog_valid: std.atomic.Value(bool) = .init(false),
     // Actual live roots include held borrowers after cache membership moves.
@@ -11826,6 +11844,8 @@ pub const CudaCompute = struct {
 
 fn deinitResidentWeights(self: *CudaCompute) void {
     self.lighton_norm_catalog_valid.store(false, .release);
+    self.resident_catalog_names.deinit(self.allocator);
+    self.resident_catalog_names = .empty;
     self.allocator.free(self.lighton_norm_catalog);
     self.lighton_norm_catalog = &.{};
     var it = self.resident_weights.iterator();
@@ -17032,7 +17052,7 @@ fn lightOnFfnBf16Down(self: *CudaCompute, sources: LightOnActivationSources, dow
 fn observeDenseFfnGateUp(self: *CudaCompute, rows: usize, hidden: usize, intermediate: usize, joined: bool) void {
     if (rows == 0 or rows > 16 or hidden != 1024 or intermediate != 3584) return;
     const capture = self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
-    const seen = &self.lighton_dense_gate_observed[@intFromBool(capture)][@intFromBool(joined)];
+    const seen = &self.dense_gate_schedules_observed[@intFromBool(capture)][@intFromBool(joined)];
     const mask = @as(u32, 1) << @intCast(rows);
     if (seen.* & mask != 0) return;
     seen.* |= mask;
@@ -17053,7 +17073,7 @@ fn runDenseFfnGateUp(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockR
     // and up per row; its existing epilogue preserves the F32 SiLU product.
     var joined_plan: ?Bf16Projection = null;
     if (self.lighton_fused_ffn and rows >= 2 and rows <= 16 and hidden == 1024 and intermediate == 3584) {
-        if (try lightOnGateUpWeight(self, weights[0], weights[1], hidden, intermediate)) |pair| {
+        if (try packedBf16GateUpWeight(self, weights[0], weights[1], hidden, intermediate)) |pair| {
             const joined = try projections.borrowRange(0, try checkedMul(2, half_bytes));
             joined_plan = try prepareBf16Projection(self, joined, normalized, pair, current_workspace, rows, hidden, 2 * intermediate, false);
         }
@@ -17151,7 +17171,7 @@ fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasReq
     return output.intoTensor();
 }
 
-fn lightOnGateUpWeight(self: *CudaCompute, gate: *const CudaTensor, up: *const CudaTensor, hidden: usize, intermediate: usize) !?buffer_mod.DeviceBuffer {
+fn packedBf16GateUpWeight(self: *CudaCompute, gate: *const CudaTensor, up: *const CudaTensor, hidden: usize, intermediate: usize) !?buffer_mod.DeviceBuffer {
     if (self.derived_weights_retiring or self.lazy_host_store != null) return null;
     const key = LightOnGateUpKey{ .gate = gate.buffer.ptr, .up = up.buffer.ptr, .hidden = hidden, .intermediate = intermediate };
     const pair_owner = self.lighton_gate_up_cache.get(key) orelse create: {
@@ -17230,7 +17250,7 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
         self.lighton_fused_ffn_calls += 1;
         return output;
     }
-    const pair = (try lightOnGateUpWeight(self, gate, up, hidden, intermediate)) orelse return null;
+    const pair = (try packedBf16GateUpWeight(self, gate, up, hidden, intermediate)) orelse return null;
     const staged = (try stageBf16ActivationForCublasLt(self, input, rows, hidden)) orelse return null;
     const two_intermediate = try checkedMul(intermediate, 2);
     const mode: @import("dense_ffn_workspace.zig").GateUp = if (self.lighton_ffn_bf16_inputs) .joined_bf16 else .joined_f32;
@@ -45379,28 +45399,38 @@ test "CUDA resident weight cache teardown respects borrowed storage without a dr
     compute.allocator = a;
     compute.resident_weights = .empty;
     defer deinitResidentWeights(&compute);
-    // Cache teardown also owns the host catalog, even with borrowed device
-    // storage. Its contents need not be observed before the catalog retires.
-    compute.lighton_norm_catalog = try a.alloc(CudaCompute.LightOnNormRecord, 1);
-    compute.lighton_norm_catalog_valid.store(true, .release);
-    for ([_][]const u8{ "alias-a", "alias-b", "alias-c" }) |name| {
+    compute.capability_profile = .lightonocr3;
+    compute.lighton_norm_weight_cache_enabled = true;
+    defer compute.embedding_gemma2_constants.deinit(a);
+    defer compute.lighton_gate_up_cache.deinit(a);
+    defer compute.lighton_projection_cache.deinit(a);
+    for ([_][]const u8{ "alias-a", "alias-b", "other" }, 0..) |name, i| {
         const key = try a.dupe(u8, name);
         errdefer a.free(key);
-        const shape = try a.dupe(i64, &.{4});
+        const dimension: usize = if (i == 1) 256 else 128;
+        const shape = try a.dupe(i64, &.{@intCast(dimension)});
         errdefer a.free(shape);
         try compute.resident_weights.put(a, key, .{
-            .buffer = .{ .ptr = 4096, .len = 16 },
+            .buffer = .{ .ptr = if (i == 2) 12288 else 4096, .len = dimension * 4 },
             .bf16_mirror = .{ .ptr = 8192, .len = 8 },
             .dtype = .f32,
             .shape = shape,
-            .elem_count = 4,
+            .elem_count = dimension,
             .owns_buffer = false,
             .owns_bf16_mirror = false,
             .owns_training_upload_host = false,
             .owned_by_tensor = false,
         });
     }
+    try compute.publishLightOnNormCatalog();
+    try std.testing.expectEqual(@as(usize, 2), compute.recordsForBuffer(4096).len);
+    try std.testing.expectEqual(@as(usize, 0), compute.recordsForBuffer(8192).len);
+    try std.testing.expectEqual(@as(usize, 1), compute.recordsForBuffer(12288).len);
+    const alias = (try compute.lightOnNormCacheRequest(&.{ "missing", "alias-b" }, 256, 1)).?;
+    try std.testing.expectEqualStrings("alias-b", (try compute.lightOnNormRecord(alias)).name.slice());
+    try std.testing.expect(try compute.lightOnNormCacheRequest(&.{ "alias-a", "alias-b" }, 256, 1) == null);
     deinitResidentWeights(&compute);
+    try std.testing.expectEqual(@as(usize, 0), compute.resident_catalog_names.count());
     try std.testing.expectEqual(@as(usize, 0), compute.resident_weights.count());
     try std.testing.expectEqual(@as(usize, 0), compute.stats.device_free_calls);
     try std.testing.expectEqual(@as(usize, 0), compute.lighton_norm_catalog.len);
