@@ -2990,6 +2990,16 @@ pub const TxnManager = struct {
         return .{ .ordinary_producer = record.ordinary_producer, .legacy_producer = record.legacy_producer, .document_revision_references = try references.toOwnedSlice(alloc), .prepared_enrichments_json = prepared_json, .writes = writes, .deletes = deletes, .prepared_rows = prepared_rows, .prepared_graph_effects = graph_effects, .revision = record.intent_revision, .schema_binding = schema_binding, .owned_entries = intent_entries, .document_revisions = record.document_revisions };
     }
 
+    /// Return evidence only while this snapshot still contains the source's
+    /// unresolved prepare vote. The returned bytes borrow the pinned view.
+    pub fn readPreparedDagSourcePacket(read: anytype, txn_id: TxnId) !?[]const u8 {
+        const raw = read.get(&makeRecordKey(txn_id)) catch |err| if (err == error.NotFound) return null else return err;
+        const record = try decodeRecord(raw);
+        if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved)
+            return null;
+        return DagPreparedSource.readPacket(read, txn_id);
+    }
+
     pub fn loadPreparedEnrichments(self: *TxnManager, alloc: Allocator, txn_id: TxnId) !?[]u8 {
         const selected = makeSidecarKey(prepared_enrichments_prefix, txn_id);
         return self.getAlloc(alloc, &selected) catch |err| if (err == error.NotFound) null else err;
@@ -10514,6 +10524,12 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
         try writer.put(&internal_keys.identity_namespace_key, &namespace);
         try writer.commit();
     }
+    {
+        var writer = try store.beginWriteTxn();
+        defer writer.abort();
+        try prepared.stage(alloc, &writer);
+        try std.testing.expect(try TxnManager.readPreparedDagSourcePacket(&writer, transaction) == null);
+    }
     try manager.writeIntentsExtraBatch(transaction, &.{}, &.{}, .{ .dag_source = prepared });
     try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntents(transaction, &.{.{ .key = "late", .value = "{}" }}, &.{}));
     {
@@ -10532,6 +10548,7 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     {
         var read = try store.beginReadTxn();
         defer read.abort();
+        try std.testing.expect((try TxnManager.readPreparedDagSourcePacket(&read, transaction)) != null);
         const recovered = (try DagPreparedSource.load(arena.allocator(), &read, transaction, namespace)).?;
         try std.testing.expectEqual(prepared.digest, recovered.digest);
         try std.testing.expectError(error.GraphConstraintAttemptConflict, DagPreparedSource.load(arena.allocator(), &read, transaction, @splat(7)));
@@ -10541,6 +10558,7 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     try manager.resolveIntents(transaction, .aborted, 200);
     var writer = try store.beginWriteTxn();
     defer writer.abort();
+    try std.testing.expect(try TxnManager.readPreparedDagSourcePacket(&writer, transaction) == null);
     try std.testing.expect(try DagPreparedSource.load(arena.allocator(), &writer, transaction, namespace) == null);
     try TxnManager.stageDagSourceFence(&writer, .{ .activation = @splat(5), .snapshot = @splat(6) });
 }

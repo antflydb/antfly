@@ -35314,8 +35314,7 @@ pub const DB = struct {
                     return error.GraphConstraintRevisionChanged;
                 var read = try self.core.store.beginReadTxn();
                 defer read.abort();
-                const Source = @import("dag_graph_effects.zig").PreparedSource;
-                const packet = (try Source.readPacket(&read, prepared.transaction)) orelse return error.GraphConstraintNotReady;
+                const packet = (try transactions_mod.TxnManager.readPreparedDagSourcePacket(&read, prepared.transaction)) orelse return error.GraphConstraintNotReady;
                 const encoder = std.base64.standard.Encoder;
                 const encoded = try alloc.alloc(u8, encoder.calcSize(packet.len));
                 defer alloc.free(encoded);
