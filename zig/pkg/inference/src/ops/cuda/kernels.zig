@@ -996,28 +996,39 @@ fn qwen3VlAutomaticM32GqaPrefillEligible(
         gqaPrefillShapeEligible(batch, q_seq_len, num_heads, num_kv_heads, head_dim, mask_len, bias_mode);
 }
 
-/// LightOn's two original checkpoint geometries use the same admitted,
-/// page-16 F16 storage as the explicit MMA profile. Keep this automatic
-/// selection local to OCR; other models and explicit profiles are independent.
+// The 0.8B decoder's first two logits can be separated by less than 0.1.
+// Preserve the cooperative F32 score and value accumulation for its prefill.
+// Explicit kernel profiles remain available for controlled comparisons.
+fn resolvedPagedPrefillProfile(profile: GqaPrefillProfile, lighton: bool, batch: usize, query_rows: usize, heads: usize, kv_heads: usize, head_dim: usize) GqaPrefillProfile {
+    if (profile == .automatic and lighton and batch == 1 and query_rows > 1 and heads == 8 and kv_heads == 2 and head_dim == 256) return .fast;
+    return profile;
+}
+
 fn lightOnAutomaticM32GqaPrefillEligible(compute_major: i32, batch: usize, q_seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, mask_len: usize, bias_mode: u32) bool {
     return compute_major >= 8 and batch == 1 and head_dim == 256 and
-        ((num_heads == 8 and num_kv_heads == 2) or (num_heads == 16 and num_kv_heads == 4)) and
+        num_heads == 16 and num_kv_heads == 4 and
         gqaPrefillShapeEligible(batch, q_seq_len, num_heads, num_kv_heads, head_dim, mask_len, bias_mode);
 }
 
-test "LightOnOCR3 automatic tensor core prefill covers both full page geometries" {
+test "LightOnOCR3 automatic page prefill preserves decoder precision by geometry" {
+    try std.testing.expectEqual(.fast, resolvedPagedPrefillProfile(.automatic, true, 1, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.mma, resolvedPagedPrefillProfile(.mma, true, 1, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, true, 1, 2254, 16, 4, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, false, 1, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, true, 2, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, true, 1, 1, 8, 2, 256));
     for ([_]i32{ 8, 9, 12 }) |major| {
-        try std.testing.expect(lightOnAutomaticM32GqaPrefillEligible(major, 1, 1914, 8, 2, 256, 0, 0));
+        try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(major, 1, 1914, 8, 2, 256, 0, 0));
         try std.testing.expect(lightOnAutomaticM32GqaPrefillEligible(major, 1, 4096, 16, 4, 256, 0, 0));
     }
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(7, 1, 1914, 8, 2, 256, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 2, 1914, 8, 2, 256, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1, 8, 2, 256, 0, 0));
-    try std.testing.expect(lightOnAutomaticM32GqaPrefillEligible(12, 1, 8192, 8, 2, 256, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(7, 1, 1914, 16, 4, 256, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 2, 1914, 16, 4, 256, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1, 16, 4, 256, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 8192, 8, 2, 256, 0, 0));
     try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 8, 256, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 8, 2, 128, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 8, 2, 256, 1, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 8, 2, 256, 0, 1));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 4, 128, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 4, 256, 1, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 4, 256, 0, 1));
 }
 
 fn fastGqaPrefillEligible(profile: GqaPrefillProfile, batch: usize, q_seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, mask_len: usize, bias_mode: u32) bool {
@@ -9931,10 +9942,11 @@ pub const KernelModule = struct {
         );
         const f16_prefill_request = r.eligibility(GqaF16PrefillRequest);
         const f16_prefill_eligibility = gqaF16PrefillEligibility(f16_prefill_request);
-        const wide_single_kv = self.long_single_kv_flash_prefill and self.gqa_prefill_profile == .mma and
+        const prefill_profile = resolvedPagedPrefillProfile(self.gqa_prefill_profile, self.lighton_automatic_prefill, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
+        const wide_single_kv = self.long_single_kv_flash_prefill and prefill_profile == .mma and
             r.num_kv_heads == 1 and r.kv_seq_len > 8192;
         const wide_flash = r.num_kv_heads == 2 or wide_single_kv;
-        const flash_prefill_profile: GqaPrefillProfile = if (wide_single_kv) .automatic else self.gqa_prefill_profile;
+        const flash_prefill_profile: GqaPrefillProfile = if (wide_single_kv) .automatic else prefill_profile;
         const flash_prefill_request = GqaFlashPrefillRequest{
             .base = f16_prefill_request,
             .wide_single_kv = wide_single_kv,
@@ -9948,7 +9960,7 @@ pub const KernelModule = struct {
         const flash_prefill_eligibility = gqaFlashPrefillEligibility(flash_prefill_request);
         const repeat_active = self.attention_match_repeat and r.q_seq_len > 1;
         if (repeat_active and (!attentionMatchRepeatEligible(flash_prefill_request) or
-            self.gqa_prefill_profile != .tiled_f16_exact))
+            prefill_profile != .tiled_f16_exact))
             return error.CudaKernelUnavailable;
         const flash_prefill_function = switch (r.head_dim) {
             256 => if (wide_flash) self.gqa_attention_prefill_flash_sm89_e4b_hd256_f32 else self.gqa_attention_prefill_flash_sm89_hd256_f32,
@@ -9958,10 +9970,10 @@ pub const KernelModule = struct {
         const flash_prefill_launch = selectGqaFlashPrefillLaunch(
             flash_prefill_profile,
             flash_prefill_eligibility,
-            flash_prefill_function != null and (r.num_kv_heads != 2 or self.gqa_prefill_profile != .automatic or self.grouped_f16_flash_prefill),
+            flash_prefill_function != null and (r.num_kv_heads != 2 or prefill_profile != .automatic or self.grouped_f16_flash_prefill),
         );
         const f16_prefill_launch = selectGqaF16PrefillLaunch(
-            self.gqa_prefill_profile,
+            prefill_profile,
             f16_prefill_eligibility,
             self.gqa_attention_prefill_tiled_f16_exact_f32 != null,
             self.gqa_attention_prefill_tiled_f16_warp_f32 != null,
@@ -9976,7 +9988,7 @@ pub const KernelModule = struct {
                 function = flash_prefill_function.?;
                 launch_kind = .prefill_flash_f16_sm89;
             } else if (optionalGqaFlashPrefillFallbackLaunch(
-                self.gqa_prefill_profile,
+                prefill_profile,
                 flash_prefill_eligibility,
                 flash_prefill_function != null,
             )) |fallback_launch| {
@@ -9987,8 +9999,8 @@ pub const KernelModule = struct {
             function = (if (r.head_dim == 256) self.gqa_repeat_hd256 else self.gqa_repeat_hd512) orelse
                 return error.CudaKernelUnavailable;
             launch_kind = .prefill_tiled_f16_exact;
-        } else if (launch_kind != .prefill_flash_f16_sm89 and self.gqa_prefill_profile != .off and prefill_storage_eligible and prefill_shape_eligible) {
-            switch (self.gqa_prefill_profile) {
+        } else if (launch_kind != .prefill_flash_f16_sm89 and prefill_profile != .off and prefill_storage_eligible and prefill_shape_eligible) {
+            switch (prefill_profile) {
                 .off => unreachable,
                 .fast, .required_fast => {
                     if (self.gqa_attention_prefill_turboquant_fast_f32) |prefill_function| {

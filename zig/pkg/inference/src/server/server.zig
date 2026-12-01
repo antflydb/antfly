@@ -49117,6 +49117,8 @@ test "LightOnOCR3 real checkpoint transcribes the invoice fixture" {
     try std.testing.expectEqual(@as(usize, 1), result.items.len);
     try std.testing.expectEqual(@as(usize, 1), result.execution.serial_items);
     try std.testing.expect(result.items[0].text.len > 0);
+    if (platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_EXPECTED_TEXT")) |expected|
+        try std.testing.expectEqualStrings(expected, result.items[0].text);
     if (external_image == null) {
         for ([_][]const u8{ "Antfly", "12345", "42.00" }) |expected|
             try std.testing.expect(std.mem.indexOf(u8, result.items[0].text, expected) != null);
