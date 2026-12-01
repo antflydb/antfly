@@ -2188,6 +2188,11 @@ pub const TxnManager = struct {
             const count = std.math.add(u64, try externalReadBarrierCount(&read), 1) catch return error.InvalidTxnRecord;
             std.mem.writeInt(u64, &barrier_value, count, .little);
         }
+        // Co-located sources need accepted authority receipts before any
+        // source can resolve. Record the authority outcome in the same
+        // writer as the irrevocable external commit and its read barrier.
+        const settle_authority = install_barrier and record.dag_source_required and record.dag_prepared;
+        if (settle_authority) record.dag_prepared = false;
         record.external_commit_started = true;
         const encoded = try self.encodeRecord(record);
         defer self.alloc.free(encoded);
@@ -2198,7 +2203,14 @@ pub const TxnManager = struct {
         if (install_barrier) try writes.append(self.alloc, .{ .key = external_read_barrier_count_key, .value = &barrier_value });
         if (activation) |write| try writes.append(self.alloc, write);
         try writes.appendSlice(self.alloc, extra.writes);
-        try self.applyBatch(writes.items, extra.deletes, null);
+        if (settle_authority) {
+            const ticket = try self.applyBatchStaged(writes.items, extra.deletes, null, .{
+                .previous = 0,
+                .next = 0,
+                .dag_batch = .{ .resolve = .{ .id = txn_id, .status = .committed, .retain_vote = true } },
+            }, null);
+            try ticket.wait();
+        } else try self.applyBatch(writes.items, extra.deletes, null);
     }
 
     fn externalExpiryFloor(self: *TxnManager) !u64 {
@@ -10756,6 +10768,15 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     try std.testing.expect(combined.dag_prepared and combined.dag_source_required);
     try std.testing.expectEqual(revision, combined.intent_revision);
     try manager.activateExternalDecision(provisional_id, owner, .{});
+    try manager.activateExternalDecision(provisional_id, owner, .{});
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const accepted = (try dag.TransactionParticipant.readAcceptedVote(arena.allocator(), &read, provisional_id, domain)).?;
+        try std.testing.expectEqual(vote.attempt, accepted.receipt.attempt);
+        try std.testing.expect((try DagPreparedSource.readPacket(&read, provisional_id)) != null);
+    }
+    try std.testing.expectError(error.DecisionConflict, manager.resolveIntentsWithExtraBatch(provisional_id, .aborted, 500, .{ .external_decision_owner = owner }));
     _ = try manager.resolveIntentsWithExtraBatch(provisional_id, .committed, 500, .{ .external_decision_owner = owner });
 
     var writer = try store.beginWriteTxn();

@@ -47,8 +47,16 @@ pub const Participant = struct {
     dag: ?DagParticipant = null,
 
     pub const DagParticipant = struct {
-        role: enum { source, authority },
+        role: enum { source, authority, source_and_authority },
         domains: []const [32]u8 = &.{},
+
+        pub fn capturesSource(self: DagParticipant) bool {
+            return self.role != .authority;
+        }
+
+        pub fn votesAsAuthority(self: DagParticipant) bool {
+            return self.role != .source;
+        }
     };
 
     pub fn jsonStringify(self: Participant, writer: anytype) !void {
@@ -80,7 +88,7 @@ pub const Participant = struct {
         if (self.route.route.execution == .native_local and self.route.native_participant == null) return error.InvalidCatalogMutation;
         if (self.dag) |dag| {
             if (self.route.route.execution == .native_local or self.publication_capture != null or
-                dag.domains.len > 64 or (dag.role == .source) != (dag.domains.len == 0))
+                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0))
                 return error.InvalidCatalogMutation;
             for (dag.domains, 0..) |domain, index| {
                 if (index != 0 and std.mem.order(u8, &dag.domains[index - 1], &domain) != .lt)
@@ -2656,6 +2664,13 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     const decoded_parts = try std.json.parseFromSliceLeaky([2]Participant, a, dag_bytes, .{});
     try std.testing.expectEqualDeep(dag_parts[1].dag, decoded_parts[1].dag);
     try std.testing.expectEqual(dag_digest, try manifestDigest(a, &decoded_parts, epoch));
+    dag_parts[1].dag.?.role = .source_and_authority;
+    const mixed_digest = try manifestDigest(a, &dag_parts, epoch);
+    try std.testing.expect(!std.mem.eql(u8, &mixed_digest, &dag_digest));
+    const mixed_bytes = try std.json.Stringify.valueAlloc(a, dag_parts, .{});
+    const mixed = try std.json.parseFromSliceLeaky([2]Participant, a, mixed_bytes, .{});
+    try std.testing.expect(mixed[1].dag.?.capturesSource() and mixed[1].dag.?.votesAsAuthority());
+    try std.testing.expectEqual(mixed_digest, try manifestDigest(a, &mixed, epoch));
     const owner = try identity.owner(a);
     try record.validate(a);
     const ordinary = try std.json.Stringify.valueAlloc(a, record, .{});

@@ -1529,10 +1529,10 @@ pub const ExternalPreparation = struct {
                 }
                 continue;
             }
-            if (mutates_source) return error.GraphConstraintNotReady;
+            if (mutates_source) try source_tables.put(scratch, entry.route.table_id, {});
             const domains = try scratch.alloc([32]u8, participant.dag_domains.len);
             for (participant.dag_domains, domains) |vote, *domain| domain.* = vote.domain;
-            entry.dag = .{ .role = .authority, .domains = domains };
+            entry.dag = .{ .role = if (mutates_source) .source_and_authority else .authority, .domains = domains };
         }
         if (source_tables.count() != tables.count()) return error.GraphConstraintNotReady;
     }
@@ -1853,7 +1853,11 @@ const ExternalFanoutTask = struct {
                 intent.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
                 if (operation == .vote_dag_authority) {
                     const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
-                    const domains = p.dag.?.domains;
+                    const dag = p.dag.?;
+                    if (dag.capturesSource()) {
+                        intent = .{ .external_decision_owner = owner, .schema_version = intent.schema_version };
+                    }
+                    const domains = dag.domains;
                     intent.dag_domains = try port.plan(port.ptr, a, p, record.identity.txn_id, record.participants);
                     if (intent.dag_domains.len != domains.len) return error.GraphConstraintAttemptConflict;
                     for (intent.dag_domains, domains) |vote, domain| {
@@ -1861,7 +1865,8 @@ const ExternalFanoutTask = struct {
                             return error.GraphConstraintAttemptConflict;
                     }
                 } else if (p.dag) |dag| {
-                    intent.dag_source_provisional = dag.role == .source;
+                    intent.dag_domains = &.{};
+                    intent.dag_source_provisional = dag.capturesSource();
                 }
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
                 if (intent.dag_source_provisional) {
@@ -1877,7 +1882,7 @@ const ExternalFanoutTask = struct {
             }),
             .resolve, .visibility => {
                 if (operation == .resolve and record.decision.?.status == .committed) {
-                    const durable_source = if (p.dag) |dag| dag.role == .source else false;
+                    const durable_source = if (p.dag) |dag| dag.capturesSource() else false;
                     if (durable_source) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
                         return port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants);
@@ -1913,8 +1918,11 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .vote_dag_source, .vote_dag_authority => mask: {
             var mask = record.votes;
             for (record.participants, 0..) |participant, i| {
-                const is_authority = if (participant.dag) |dag| dag.role == .authority else false;
-                if (is_authority != (operation == .vote_dag_authority)) mask |= @as(u64, 1) << @intCast(i);
+                const include = if (participant.dag) |dag|
+                    if (operation == .vote_dag_authority) dag.votesAsAuthority() else dag.capturesSource()
+                else
+                    operation == .vote_dag_source;
+                if (!include) mask |= @as(u64, 1) << @intCast(i);
             }
             break :mask mask;
         },
@@ -1926,7 +1934,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             if (record.decision.?.status == .committed) {
                 var sources: u64 = 0;
                 for (record.participants, 0..) |participant, i| {
-                    const source = if (participant.dag) |dag| dag.role == .source else false;
+                    const source = if (participant.dag) |dag| dag.capturesSource() else false;
                     if (source) sources |= @as(u64, 1) << @intCast(i);
                 }
                 // Finish all authorities before any source consumes a receipt.

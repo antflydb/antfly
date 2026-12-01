@@ -16520,7 +16520,7 @@ pub const DataServer = struct {
         var routes: std.ArrayList(DagActivationRoute) = .empty;
         for (participants) |member| {
             const dag = member.dag orelse continue;
-            if (dag.role == .source and member.route.table_id == participant.route.table_id)
+            if (dag.capturesSource() and member.route.table_id == participant.route.table_id)
                 try routes.append(scratch, activationRouteForFence(member.route));
         }
         std.mem.sort(DagActivationRoute, routes.items, {}, struct {
@@ -16561,7 +16561,7 @@ pub const DataServer = struct {
         if (source.changes.len != 0) {
             for (participants) |participant| {
                 const dag = participant.dag orelse continue;
-                if (dag.role != .authority or !std.mem.eql(u8, table, participant.table_name)) continue;
+                if (!dag.votesAsAuthority() or !std.mem.eql(u8, table, participant.table_name)) continue;
                 const route = activationRouteForFence(participant.route);
                 for (dag.domains) |domain| {
                     if (routes.count() == 64) return error.GraphConstraintCapacity;
