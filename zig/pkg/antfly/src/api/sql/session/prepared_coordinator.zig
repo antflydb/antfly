@@ -1327,7 +1327,7 @@ pub fn commitGraphMutation(
 
 pub fn driveGeneratedGraphPublication(server: *http.ApiHttpServer, input: @import("../../kernel_abi.zig").GeneratedDagPublicationInput) !bool {
     if (input.authorities) |authorities| {
-        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, authorities);
+        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source orelse return error.InvalidDagDomain, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, authorities);
         defer cohort.deinit(input.allocator);
         try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort);
         return true;

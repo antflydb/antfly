@@ -311,6 +311,7 @@ test "ordered artifact inventory graph publication validates guards generations 
                 lock_digest(&guarded_revision),
                 lock_digest(inventory.ordered_key),
                 lock_digest(guarded.mutations[0].key),
+                lock_digest(&publication.receiptKey(guarded, guarded.sources[0])),
             }) |required| {
                 var included = false;
                 for (fenced.inputs) |input| included = included or std.mem.eql(u8, &input, &required);

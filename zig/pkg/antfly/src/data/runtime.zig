@@ -1619,7 +1619,15 @@ const RaftTableApplyStateMachine = struct {
             // the coordinator has enlisted a separate authority participant.
             if (req.transaction) |control| if (control == .prepare and err == error.GraphConstraintNotReady)
                 return .GraphConstraintNotReady;
-            if (req.transaction) |control| if (control == .prepare and control.prepare.dag_domains.len != 0) {
+            if (req.transaction) |control| if (control == .prepare and (control.prepare.dag_domains.len != 0 or
+                control.prepare.dag_source_provisional or control.prepare.dag_source_seal_version != null))
+            {
+                if (control.prepare.dag_publication_upload != null) switch (err) {
+                    // These guards were current during discovery. A change at
+                    // ordered seal invalidates the cohort before its decision.
+                    error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return .GraphConstraintRevisionChanged,
+                    else => {},
+                };
                 inline for (@typeInfo(@import("../api/dag_errors.zig").Error).error_set.error_names.?) |field| {
                     if (err == @field(@import("../api/dag_errors.zig").Error, field)) return @field(ExpectedApplyFailure, field);
                 }
@@ -9610,7 +9618,7 @@ pub const DataServer = struct {
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            if (hint.action == .finalize and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
+            if (hint.action != .abandon and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
@@ -9715,6 +9723,24 @@ pub const DataServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const timeout = platform.time.monotonicNs() +| 5 * std.time.ns_per_s;
+        const bridge = antfly.public_api.kernel_bridge;
+        const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
+        const upload = hint.custody();
+        const transaction = upload.transactionId();
+        var input: bridge.GeneratedDagPublicationInput = .{
+            .allocator = a,
+            .context = context,
+            .table = table,
+            .transaction = transaction,
+            .upload = upload,
+        };
+        if (hint.action == .resume_dag) {
+            // A sealed source is owned by a durable metadata transaction.
+            // Drive its recorded routes even if the live DAG catalog changed.
+            const active = if (self.http_server) |*server| server else return error.GraphConstraintNotReady;
+            if (!try bridge.driveGeneratedGraphPublication(active, input)) return error.GraphConstraintNotReady;
+            return true;
+        }
         var snapshot = (try catalog.authoritativeTableRoutingSnapshot(a, self.write_source.catalog, table, timeout)) orelse return error.TopologyChanged;
         defer snapshot.deinit(a);
         if (!snapshot.has_dag) return false;
@@ -9724,25 +9750,9 @@ pub const DataServer = struct {
         } else return error.TopologyChanged;
         const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
         if (!std.mem.eql(u8, &source.namespace, &hint.namespace)) return error.GraphConstraintOwnerChanged;
-        const bridge = antfly.public_api.kernel_bridge;
         const server = if (self.http_server) |*active| active else return error.GraphConstraintNotReady;
-        const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
-        const upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody = .{
-            .namespace = hint.namespace,
-            .digest = hint.publication_digest,
-            .root = hint.root,
-            .created_index = hint.created_index,
-        };
-        const transaction = upload.transactionId();
-        var input: bridge.GeneratedDagPublicationInput = .{
-            .allocator = a,
-            .context = context,
-            .table = table,
-            .transaction = transaction,
-            .upload = upload,
-            .source = source.fence,
-        };
         if (try bridge.driveGeneratedGraphPublication(server, input)) return true;
+        input.source = source.fence;
 
         const maximum = DagSourceEffects.PreparedSource.max_packet_bytes;
         var wire_bytes = std.base64.standard.Encoder.calcSize(maximum) + 2;
@@ -16848,7 +16858,7 @@ pub const DataServer = struct {
         }
         var admission = fence;
         admission.admission_cancellation = budget.token();
-        try localRaftBatchGroupRoutedWithCancellation(self, scratch, admission, table, .{
+        localRaftBatchGroupRoutedWithCancellation(self, scratch, admission, table, .{
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,
                 .status = .committed,
@@ -53128,10 +53138,22 @@ fn consumerTests() type {
 
         test "raft DAG source rejection aborts prepare without discarding a committed resolution" {
             const Failure = RaftTableApplyStateMachine.ExpectedApplyFailure;
-            const prepare: antfly.db.types.BatchRequest = .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1) } } };
+            const prepare: antfly.db.types.BatchRequest = .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
             try std.testing.expectEqual(@as(?Failure, .GraphConstraintNotReady), Failure.forRequest(error.GraphConstraintNotReady, prepare));
             const resolve: antfly.db.types.BatchRequest = .{ .transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .committed, .commit_version = 1 } } };
             try std.testing.expectEqual(@as(?Failure, null), Failure.forRequest(error.GraphConstraintNotReady, resolve));
+            var seal = prepare;
+            seal.transaction.?.prepare.dag_source_seal_version = 2;
+            seal.transaction.?.prepare.dag_publication_upload = .{
+                .upload = .{ .namespace = @splat(1), .digest = @splat(2), .root = @splat(3), .created_index = 1 },
+                .source_binding_digest = @splat(4),
+            };
+            for ([_]anyerror{ error.GraphConstraintRevisionChanged, error.EnrichmentSourceChanged, error.ArtifactCatalogDrift }) |reason| {
+                try std.testing.expectEqual(@as(?Failure, .GraphConstraintRevisionChanged), Failure.forRequest(reason, seal));
+                try std.testing.expectEqual(@as(?Failure, null), Failure.forRequest(reason, resolve));
+            }
+            try std.testing.expectEqual(@as(?Failure, .GraphConstraintCapacity), Failure.forRequest(error.GraphConstraintCapacity, seal));
+            try std.testing.expectEqual(@as(?Failure, null), Failure.forRequest(error.ArtifactCatalogCorrupt, seal));
         }
 
         test "raft DAG source fence waits for a compatible protocol without assigning document versions" {

@@ -226,19 +226,20 @@ pub const Capability = struct {
     pub const generated_dag_publication: u64 = 1 << 8;
 };
 
-/// A bound Cypher or SQL context request run as its sealed principal. The result
-/// is allocated with `allocator` and owned by the caller.
+/// Resume from the metadata manifest, or supply a routed preview for admission.
 pub const GeneratedDagPublicationInput = struct {
     allocator: std.mem.Allocator,
     context: @import("antfly_local_sources").api_operation.RequestContext,
     table: []const u8,
     transaction: [16]u8,
     upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
-    source: @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence,
+    source: ?@import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence = null,
     authorities: ?[]const @import("distributed_txn.zig").ExternalPreparation.GeneratedAuthority = null,
     source_binding_digest: ?[32]u8 = null,
 };
 
+/// A bound Cypher or SQL context request run as its sealed principal. The result
+/// is allocated with `allocator` and owned by the caller.
 pub const ContextStatementInput = struct {
     allocator: std.mem.Allocator,
     owner_table_id: u64,

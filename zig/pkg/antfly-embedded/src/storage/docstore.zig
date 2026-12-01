@@ -3377,6 +3377,8 @@ pub const DocStore = struct {
                 if (obligations.sealed_attempt != null) return error.GraphConstraintNotReady;
             }
             try publication.requireUnrejectedGraphCandidate(&guard_reads, command);
+            if (try publication.ReceiptSet.init(command).alreadyPublished(&guard_reads))
+                return error.EnrichmentSourceChanged;
             try publication.validateSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, budget);
             try publication.validateArtifactSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, command.artifact_sources, budget);
             try publication.validateArtifactSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, command.mutation_preconditions, budget);

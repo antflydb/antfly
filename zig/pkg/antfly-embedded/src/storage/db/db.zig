@@ -33551,7 +33551,8 @@ pub const DB = struct {
         row_policy_lease: ?*const row_policy_gate_mod.Gate.Lease,
         atomic_execution: ?*NativeAtomicExecution,
     ) !backend_erased_mod.Ticket {
-        if (incoming_req.dag_domains.len != 0 and (atomic_execution != null or incoming_req.restore_staging_scope != null or incoming_req.external_decision_owner != null or incoming_req.completion_owner != null)) return error.InvalidBatchRequest;
+        if (incoming_req.dag_domains.len != 0 and (atomic_execution != null or incoming_req.restore_staging_scope != null or
+            incoming_req.completion_owner != null or (incoming_req.external_decision_owner != null and ordered_receipt == null))) return error.InvalidBatchRequest;
         var req = incoming_req;
         const capture_input: ?@import("logical_replication_outbox.zig").Preparation = if (req.publication_capture) |demand| capture: {
             const ordered = ordered_receipt orelse return error.LogicalPublicationTransactionRequired;
@@ -35384,7 +35385,12 @@ pub const DB = struct {
                 _ = try stagedDagPublicationBytes(&read, query);
             }
             const upload: transport.DagCustody = .{ .namespace = query.namespace, .digest = query.publication_digest, .root = query.manifest_root, .created_index = query.created_index };
-            break :preview try self.core.store.previewStagedDagPublicationImage(scratch, decoded.command, upload.transactionId(), &budget);
+            break :preview self.core.store.previewStagedDagPublicationImage(scratch, decoded.command, upload.transactionId(), &budget) catch |err| switch (err) {
+                // The ordinary finalizer records stale or rejected output and
+                // retires a duplicate without starting another transaction.
+                error.EnrichmentSourceChanged, error.ArtifactCatalogDrift, error.GraphCycle => return null,
+                else => return err,
+            };
         };
         try checkLookupOptionsActive(opts);
         if (try image.encodedSize() > @min(query.max_packet_bytes, effects.PreparedSource.max_packet_bytes))
@@ -37561,17 +37567,10 @@ pub const DB = struct {
                 error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
                 else => return err,
             };
-            var duplicate = true;
-            const receipts = publication.ReceiptSet.init(command);
-            const owners = try command.outputSources();
-            for (command.sources, 0..) |source, source_index| {
-                if (!owners.isSet(source_index)) continue;
-                const receipt = (try receipts.read(&read, source)) orelse {
-                    duplicate = false;
-                    continue;
-                };
-                if (!std.mem.eql(u8, &receipt.publication_digest, &command.publication_digest)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held);
-            }
+            const duplicate = publication.ReceiptSet.init(command).alreadyPublished(&read) catch |err| switch (err) {
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
+                else => return err,
+            };
             if (duplicate) {
                 if (opts.dag_publication_resolution != null) return error.GraphConstraintAttemptConflict;
                 var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
@@ -174910,6 +174909,177 @@ test "db DAG staged publication preview fences upload incarnations" {
     const incomplete = try std.json.Stringify.valueAlloc(a, query, .{ .emit_strings_as_arrays = true });
     defer a.free(incomplete);
     try std.testing.expectError(error.GraphConstraintNotReady, db.lookup(a, "", .{ .relational_topology_json = incomplete }));
+}
+
+test "db DAG staged publication resolves remote authority votes across reopen" {
+    const alloc = std.testing.allocator;
+    const dag = @import("../../graph/dag_authority.zig");
+    const effects = @import("dag_graph_effects.zig");
+    const transport = @import("artifact_publication_transport.zig");
+    const publication = @import("artifact_publication.zig");
+    const ns = @import("online_source_contract.zig").namespaceBytes;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source_dir = try TestDirectory.init("dag-publication-source");
+    defer source_dir.cleanup();
+    var authority_dir = try TestDirectory.init("dag-publication-authority");
+    defer authority_dir.cleanup();
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .executor = .{ .backend = .manual },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .start_independent_maintenance = false,
+    };
+    var authority_options = options;
+    authority_options.identity_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 };
+    var source = try DB.open(alloc, source_dir.path(), options);
+    defer source.close();
+    var authority = try DB.open(alloc, authority_dir.path(), authority_options);
+    defer authority.close();
+    try source.applyOrderedCommittedMutation(.{
+        .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } },
+        .timestamp_ns = 100,
+    }, .{ .term = 1, .index = 1 }, false);
+
+    const config =
+        \\{"source":{"artifact":"relations"},"artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"}},"edge_types":[{"name":"links","topology":"dag"}]}
+    ;
+    const index_config: types.IndexConfig = .{ .name = "g", .kind = .graph, .config_json = config, .coverage_generation = 42 };
+    const generation = internal_keys.derivedCoverageGenerationForConfig(index_config.coverage_generation, config);
+    const authority_ns = ns(authority.core.identity_namespace);
+    const binding: publication.LocalDagBinding = .{ .table_identity = @splat(1), .authority_namespace = authority_ns, .edge_types = &.{"links"} };
+    const domain = try dag.domain(binding.table_identity, generation, "g", "links");
+    {
+        var writer = try authority.core.store.beginWriteTxn();
+        errdefer writer.abort();
+        try dag.Storage.create(&writer, domain, 1);
+        try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+        try writer.commit();
+    }
+    {
+        var writer = try source.core.store.beginWriteTxn();
+        errdefer writer.abort();
+        const fence: dag.SourceFence = .{ .activation = @splat(5), .snapshot = @splat(6) };
+        try fence.acquire(&writer);
+        try binding.stageRemoteSource(a, &writer, ns(source.core.identity_namespace), "g", generation, fence);
+        try fence.release(&writer);
+        try writer.commit();
+    }
+    try source.addIndex(index_config);
+    var catalog = try source.artifactInventoryCommand(alloc);
+    defer catalog.catalogs.deinit(alloc);
+    try source.applyOrderedCommittedMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 2 }, false);
+    var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+    activation.publication_digest = activation.digest();
+    try source.applyOrderedCommittedMutation(.{ .artifact_publication = activation }, .{ .term = 1, .index = 3 }, false);
+    for ([_][]const u8{ "a", "b" }, [_][]const u8{ "b", "a" }, 0..) |from, to, attempt| {
+        const index: u64 = 10 + 10 * attempt;
+        const edge_key = try internal_keys.graphEdgeArtifactKeyWithSourceAlloc(a, from, "g", "links", to, from);
+        const edge = try enrichment_artifact_codec.encodeGraphEdgeAlloc(a, null, generation, 1, 1, 1, "{}");
+        const count_key = try internal_keys.graphEdgeContenderCountKeyAlloc(a, from, "g");
+        const count = try @import("graph_edge_contender.zig").encodeVisibleCount(generation, 1);
+        const input = input: {
+            var read = try source.core.store.beginReadTxn();
+            defer read.abort();
+            break :input try publication.capturePrimarySource(a, &read, catalog.namespace, from);
+        };
+        var guards = [_]publication.ArtifactSource{
+            .{ .key = edge_key, .source_index = 0, .content_digest = null, .input_position = null },
+            .{ .key = count_key, .source_index = 0, .content_digest = null, .input_position = null },
+        };
+        if (std.mem.order(u8, guards[0].key, guards[1].key) == .gt) std.mem.swap(publication.ArtifactSource, &guards[0], &guards[1]);
+        var command: publication.Command = .{
+            .namespace = catalog.namespace,
+            .catalog_digest = catalog.binding.digest,
+            .authority_epoch = catalog.binding.epoch,
+            .producer_kind = .graph,
+            .producer_name = "g",
+            .producer_artifact_name = "relations",
+            .producer_generation = generation,
+            .sources = (&input)[0..1],
+            .mutation_preconditions = &guards,
+            .publication_digest = @splat(0),
+            .mutations = &.{ .{ .key = edge_key, .value = edge, .family = .graph, .source_index = 0 }, .{ .key = count_key, .value = &count, .family = .graph, .source_index = 0 } },
+        };
+        command.publication_digest = command.digest();
+        const bytes = try @import("artifact_publication_transport_codec.zig").encodeAlloc(a, command);
+        const manifest: transport.Manifest = .{ .namespace = catalog.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(bytes.len), .created_index = 0, .chunk_hashes = &.{transport.chunkDigest(0, bytes)} };
+        const upload: transport.DagCustody = .{ .namespace = catalog.namespace, .digest = command.publication_digest, .root = manifest.root(), .created_index = index };
+        {
+            var writer = try source.core.store.beginWriteTxn();
+            errdefer writer.abort();
+            try transport.stageBegin(a, &writer, manifest, index);
+            try transport.stageChunk(&writer, upload.namespace, upload.digest, upload.root, 0, bytes);
+            try writer.commit();
+        }
+        const transaction = upload.transactionId();
+        const preview = try effects.PreparedSource.decode(a, (try source.previewStagedDagPublication(a, .{ .namespace = upload.namespace, .publication_digest = upload.digest, .created_index = index, .manifest_root = upload.root, .max_packet_bytes = effects.PreparedSource.max_packet_bytes }, .{})).?);
+        try std.testing.expectEqual(transaction, preview.transaction);
+        try std.testing.expectEqual(authority_ns, preview.changes[0].authority_namespace.?);
+        const owner: transactions_mod.ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = transaction, .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+        for ([_]*DB{ &source, &authority }) |participant| {
+            _ = try participant.beginExternalTransaction(.{
+                .txn_id = transaction,
+                .owner = owner,
+                .begin_timestamp = 200,
+                .created_at_ns = 200,
+                .admission_timestamp_ns = 200,
+                .participants = &.{ "source", "authority" },
+                .coordinator = false,
+                .ordered_receipt = .{ .term = 1, .index = index + 1 },
+            });
+        }
+        try source.writeReplicatedTransactionAtOrderedReceipt(transaction, .{ .timestamp_ns = 200, .external_decision_owner = owner, .dag_source_provisional = true }, .{ .term = 1, .index = index + 2 });
+        try source.sealReplicatedDagPublicationSource(transaction, owner, 200, .{ .term = 1, .index = index + 3 }, .{ .upload = upload, .source_binding_digest = try preview.authorityBindingDigest() });
+        source.close();
+        source = try DB.open(alloc, source_dir.path(), options);
+        const stored = stored: {
+            var read = try source.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectError(error.NotFound, read.get(edge_key));
+            const hint = (try transport.nextRecovery(&read, upload.namespace, 0)).?;
+            try std.testing.expectEqual(.resume_dag, hint.action);
+            try std.testing.expectEqualDeep(hint, (try transport.RecoveryHint.decode(&hint.encode())).?);
+            break :stored (try effects.PreparedSource.load(a, &read, transaction, upload.namespace)).?;
+        };
+        const combined = try effects.mergePreparedSources(a, domain, transaction, &.{stored});
+        const vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, attempt, transaction, combined.versions, combined.replacements);
+        const prepare: types.TransactionIntentRequest = .{ .timestamp_ns = 200, .external_decision_owner = owner, .dag_domains = &.{vote} };
+        var resolution: types.ExternalTransactionResolution = .{ .txn_id = transaction, .owner = owner, .status = .committed, .commit_version = 300, .ordered_receipt = .{ .term = 2, .index = index + 6 } };
+        if (attempt == 0) {
+            try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 });
+            for ([_]*DB{ &source, &authority }) |participant|
+                try participant.writeReplicatedTransactionAtOrderedReceipt(transaction, .{ .external_activation = true, .external_decision_owner = owner, .timestamp_ns = 200 }, .{ .term = 2, .index = index + 5 });
+            try authority.resolveExternalTransaction(resolution);
+            var read = try authority.core.store.beginReadTxn();
+            defer read.abort();
+            const accepted = (try dag.TransactionParticipant.readAcceptedVote(a, &read, transaction, domain)).?;
+            resolution.dag_source_acceptances = &.{.{ .vote = vote, .authority_namespace = authority_ns, .remote_receipt = accepted.receipt }};
+            try source.resolveExternalTransaction(resolution);
+        } else {
+            try std.testing.expectError(error.GraphCycle, authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 }));
+            resolution.status = .aborted;
+            try authority.resolveExternalTransaction(resolution);
+            resolution.dag_publication_cycle = true;
+            try source.resolveExternalTransaction(resolution);
+        }
+        try source.resolveExternalTransaction(resolution);
+        var read = try source.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect((try transport.DagCustody.read(&read, transaction)) == null);
+        try std.testing.expect(!try transport.isReady(&read, upload.namespace, upload.digest));
+        if (attempt == 0) {
+            try std.testing.expectEqualSlices(u8, edge, try read.get(edge_key));
+            try std.testing.expect(try publication.ReceiptSet.init(command).alreadyPublished(&read));
+        } else {
+            try std.testing.expectError(error.NotFound, read.get(edge_key));
+            try std.testing.expect((try publication.readReceipt(&read, command, input)) == null);
+            try std.testing.expectEqual(.graph_cycle, (try publication.rejected(&read, command)).?.reason);
+        }
+    }
 }
 
 test "db transaction DAG authority prepare commits and exposes durable receipts" {

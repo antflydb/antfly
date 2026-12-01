@@ -606,9 +606,13 @@ pub const RecoveryHint = struct {
     publication_digest: Digest,
     root: Digest,
     created_index: u64,
-    action: enum { finalize, abandon } = .finalize,
+    action: enum { finalize, abandon, resume_dag } = .finalize,
     observed_progress: Digest = @splat(0),
     pub const encoded_len = 133;
+
+    pub fn custody(self: RecoveryHint) DagCustody {
+        return .{ .namespace = self.namespace, .digest = self.publication_digest, .root = self.root, .created_index = self.created_index };
+    }
 
     pub fn encode(self: RecoveryHint) [encoded_len]u8 {
         var raw: [encoded_len]u8 = undefined;
@@ -632,7 +636,7 @@ pub const RecoveryHint = struct {
     }
 
     pub fn request(self: RecoveryHint) Request {
-        return .{ .action = if (self.action == .finalize) .finalize else .abandon, .namespace = self.namespace, .publication_digest = self.publication_digest, .manifest_root = self.root, .created_index = self.created_index, .observed_progress = self.observed_progress };
+        return .{ .action = if (self.action == .abandon) .abandon else .finalize, .namespace = self.namespace, .publication_digest = self.publication_digest, .manifest_root = self.root, .created_index = self.created_index, .observed_progress = self.observed_progress };
     }
 };
 
@@ -792,9 +796,17 @@ pub fn recoveryInventory(txn: anytype, namespace: Namespace) !RecoveryInventory 
             !std.mem.eql(u8, &manifest.namespace, &entry.namespace) or !std.mem.eql(u8, &manifest.publication_digest, &entry.publication_digest) or
             !std.mem.eql(u8, &manifest.root(), &entry.root)) return error.ArtifactCatalogCorrupt;
         const progress = try Progress.load(txn, manifest);
-        const hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index };
+        var hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index };
+        const complete = progress.received == Progress.mask(manifest);
+        if (complete) {
+            const expected = hint.custody();
+            if (try DagCustody.read(txn, expected.transactionId())) |held| {
+                if (!std.meta.eql(held, expected)) return error.ArtifactCatalogCorrupt;
+                hint.action = .resume_dag;
+            }
+        }
         const encoded = progress.encode(manifest);
-        result.entries[result.count] = .{ .hint = hint, .complete = progress.received == Progress.mask(manifest), .progress = encoded.checksum() };
+        result.entries[result.count] = .{ .hint = hint, .complete = complete, .progress = encoded.checksum() };
         result.count += 1;
     }
     return result;
