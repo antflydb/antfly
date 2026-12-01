@@ -16365,6 +16365,21 @@ pub const DataServer = struct {
         return receipt;
     }
 
+    /// Verify a source contribution against the authority's accepted vote
+    /// before asking the source participant to publish its prepared effects.
+    pub fn verifyDagSourceAuthority(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        table_name: []const u8,
+        authority_route: DagActivationRoute,
+        source: DagSourceEffects.PreparedSource,
+        vote: antfly.db.types.DagDomainPrepare,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        const receipt = try self.readDagAuthorityReceipt(scratch, table_name, authority_route, vote, cancellation);
+        try source.requireAcceptedVote(vote, receipt);
+    }
+
     /// Fetch the durable packet through a route-fenced read-index lookup.
     /// The returned replacement slices belong to the caller's arena.
     fn readDagPreparedSource(

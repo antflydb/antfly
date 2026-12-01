@@ -309,6 +309,14 @@ test "ordered artifact inventory graph publication validates guards generations 
             const combined = try effects.mergePreparedSources(arena.allocator(), request.domain, transaction, &sources);
             try std.testing.expectEqualDeep(normalized[0].replacement, combined.replacements[0]);
             try std.testing.expectEqualDeep(normalized[1].replacement, combined.replacements[1]);
+            const Vote = @import("../transactions.zig").DagDomainPrepare;
+            const accepted = Vote.fromSourceEffects(request.domain, 1, 0, transaction, combined.versions, combined.replacements);
+            var receipt: dag.Receipt = .{ .domain = accepted.domain, .attempt = accepted.attempt, .outcome = .accepted, .revision = 1 };
+            try sources[0].requireAcceptedVote(accepted, receipt);
+            try sources[1].requireAcceptedVote(accepted, receipt);
+            const incomplete = Vote.fromSourceEffects(request.domain, 1, 0, transaction, combined.versions, combined.replacements[0..1]);
+            receipt.attempt = incomplete.attempt;
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, sources[0].requireAcceptedVote(incomplete, receipt));
             sources[0].digest[0] ^= 1;
             try std.testing.expectError(error.GraphConstraintAttemptConflict, effects.mergePreparedSources(arena.allocator(), request.domain, transaction, &sources));
             const digest = try effects.sourceChangesDigest(command.namespace, normalized);

@@ -301,6 +301,37 @@ pub const PreparedSource = struct {
         try txn.delete(&key);
     }
 
+    /// Verify that this source's contribution is covered by the exact vote
+    /// whose acceptance was read from the authority. A read-index receipt is
+    /// required from the trusted authority route before using this method.
+    pub fn requireAcceptedVote(self: PreparedSource, vote: @import("../transactions.zig").DagDomainPrepare, receipt: authority.Receipt) !void {
+        if (!std.mem.eql(u8, &self.transaction, &vote.attempt.transaction) or
+            !std.mem.eql(u8, &vote.domain, &receipt.domain) or
+            !std.meta.eql(vote.attempt, receipt.attempt) or receipt.outcome != .accepted)
+            return error.GraphConstraintAttemptConflict;
+        const revision = std.math.add(u64, vote.revision, 1) catch return error.GraphConstraintRevisionChanged;
+        if (receipt.revision != revision) return error.GraphConstraintRevisionChanged;
+        const candidate = authority.Contributions.candidate(vote.producer_versions, vote.replacements);
+        if (!std.mem.eql(u8, &candidate, &vote.attempt.candidate)) return error.GraphConstraintAttemptConflict;
+
+        var index: usize = 0;
+        var covered = false;
+        for (self.changes) |change| {
+            if (!std.mem.eql(u8, &change.domain, &vote.domain)) continue;
+            const required = change.replacement;
+            while (index < vote.replacements.len and lessThan({}, vote.replacements[index], required)) : (index += 1) {}
+            if (index == vote.replacements.len) return error.GraphConstraintAttemptConflict;
+            const actual = vote.replacements[index];
+            if (lessThan({}, required, actual) or actual.targets.len != required.targets.len) return error.GraphConstraintAttemptConflict;
+            for (actual.targets, required.targets) |target, expected| {
+                if (!std.mem.eql(u8, target, expected)) return error.GraphConstraintAttemptConflict;
+            }
+            covered = true;
+            index += 1;
+        }
+        if (!covered) return error.InvalidDagMutation;
+    }
+
     pub fn readPacket(txn: anytype, transaction: authority.TransactionId) !?[]const u8 {
         const raw = txn.get(&storageKey(transaction)) catch |err| if (err == error.NotFound) return null else return err;
         if (raw.len > limits.bytes) return error.InvalidDagAuthority;
