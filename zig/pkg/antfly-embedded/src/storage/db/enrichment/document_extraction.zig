@@ -311,6 +311,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const default_render_bytes_per_pixel_reserve: usize = 12;
         pub const PageRenderResult = struct {
             page_number: usize,
+            max_output_bytes: ?usize = null,
             rendered: ?@import("antfly_pdf").RenderedPageImage = null,
             failure: ?anyerror = null,
             render_elapsed_ns: u64 = 0,
@@ -7381,7 +7382,7 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     defer config.deinit(a);
     const before = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
     defer a.free(before);
-    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}" }) |policy| {
+    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}", "{\"max_encoded_bytes_per_attachment\":1024}", "{\"max_encoded_bytes_per_attachment\":16777216}" }) |policy| {
         try applyExecutionPolicy(a, &config, policy);
         const after = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
         defer a.free(after);

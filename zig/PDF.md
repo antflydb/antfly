@@ -42,6 +42,7 @@ node/provider ceilings; it does not invalidate complete output. See
 
 | Setting | Default | Bound and semantics |
 | --- | --- | --- |
+| `execution.max_encoded_bytes_per_attachment` | 8 MiB for rendered PDF pages | Maximum bytes in each encoded attachment before framing or base64. Other media acquire a per-attachment cap only when configured. |
 | `execution.max_output_tokens_per_item` | Producer/model default | Positive uint32; overrides reader/generator `max_tokens` for future invocations. Existing complete artifacts remain valid; use explicit incomplete/all reprocessing to choose retry scope. |
 | `execution.max_document_pages` / `ANTFLY_ENRICHMENT_PDF_MAX_DOCUMENT_PAGES` | 2,048 pages | Effective limit is `min(request, operator, 16,384)`; an omitted request uses the operator ceiling. Exceeding it is a stable terminal request failure. |
 | `execution.batch_items` (OCR) / `ANTFLY_ENRICHMENT_OCR_BATCH_ITEMS` | 8 | At least 1 |
@@ -1385,10 +1386,18 @@ are not part of the public API. Every value and its clamp is listed under
 ```yaml
 execution:
   max_output_tokens_per_item: 8192
+  max_encoded_bytes_per_attachment: 16777216
   batch_items: 8
   batch_bytes: 67108864
   max_document_pages: 2048
 ```
+
+The example allows up to 16 MiB per encoded attachment. The producer also
+respects its provider, batch and available-memory limits. The lossless PDF
+encoder uses the effective byte allowance when choosing PNG or WebP. Borrowed
+raw pixels use the pixel and memory budgets. Raising or lowering the attachment
+limit affects future work and preserves completed OCR and embedding receipts.
+Use explicit incomplete-artifact reprocessing to retry previously refused pages.
 
 Operators raise render parallelism above one only after assigning an aggregate
 byte budget that admits it. Prefetch falls back to sequential work when the

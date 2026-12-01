@@ -726,6 +726,8 @@ pub const RenderScratchGrowth = struct {
 
 pub const PageRenderResult = struct {
     page_number: usize,
+    /// Effective encoded ceiling for this page, including failed attempts.
+    max_output_bytes: ?usize = null,
     rendered: ?RenderedPageImage = null,
     failure: ?anyerror = null,
     /// Wall-clock time spent inside the page worker's render operation. This

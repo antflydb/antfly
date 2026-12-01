@@ -574,7 +574,10 @@ const generated_pdf_absolute_max_document_pages: usize = 16_384;
 const generated_pdf_artifact_scan_work_max_keys: usize = generated_pdf_absolute_max_document_pages * 8;
 const generated_pdf_stage_cleanup_page_keys: usize = 512;
 const attachment_limit = @import("attachment_limit.zig");
-const default_pdf_attachment_bytes: usize = 8 * 1024 * 1024;
+// Historical v1 page identities include both the 8 MiB ceiling and its
+// transport-clamped value. Keep those slots stable across policy changes.
+const pdf_identity_v1_attachment_bytes: usize = 8 * 1024 * 1024;
+const default_pdf_attachment_bytes: usize = pdf_identity_v1_attachment_bytes;
 // PDF page identities and geometry are generated internally and bounded, but
 // reserve explicit serialization slack so admission never depends on the
 // decimal spelling of a page box or rotation.
@@ -7210,6 +7213,7 @@ const AssetProducerBatchItem = struct {
     /// e.g. on the local path before ordered authority was installed. The
     /// ordered flush publishes it instead of invoking the provider again.
     retained_output: ?[]u8 = null,
+    max_encoded_bytes_per_attachment: ?usize = null,
 
     fn asRequest(self: *const @This()) asset_producer_mod.Request {
         return .{
@@ -7218,6 +7222,7 @@ const AssetProducerBatchItem = struct {
             .source_text = self.source_text,
             .source_parts_json = self.source_parts_json,
             .content_type = self.request.content_type,
+            .max_encoded_bytes_per_attachment = self.max_encoded_bytes_per_attachment,
         };
     }
 };
@@ -16627,7 +16632,7 @@ pub fn runNativeDocumentPreparationIntegration(alloc: Allocator, io: Io, pdf_byt
     var plans: std.ArrayListUnmanaged(RequestPlanCacheEntry) = .empty;
     defer plans.deinit(alloc);
     for (keys, 0..) |key, i| {
-        requests[i] = .{.{ .kind = .asset, .index_name = "", .artifact_name = "units", .source_field = "url", .doc_key = key, .producer_json = producer_json }};
+        requests[i] = .{.{ .kind = .asset, .index_name = "", .artifact_name = "units", .source_field = "url", .doc_key = key, .producer_json = producer_json, .execution_json = "{\"max_encoded_bytes_per_attachment\":16777216}" }};
         try plans.append(alloc, .{ .doc_key = @constCast(key), .requests = &requests[i] });
         const bytes = try std.fmt.allocPrint(description, "{s}\n% prefetch document {d}\n", .{ pdf_bytes, i });
         const base64 = std.base64.standard.Encoder;
@@ -20626,7 +20631,9 @@ const PreparedAssetBatch = struct {
                 self.items.items.len >= policy.max_items or
                 addUsizeSaturating(self.retained_bytes, item_bytes) > policy.max_bytes))
             try self.flush(runtime, window, scope);
-        try self.items.append(runtime.alloc, item);
+        var admitted = item;
+        admitted.max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment;
+        try self.items.append(runtime.alloc, admitted);
         self.materialized = true;
         self.retained_bytes = addUsizeSaturating(self.retained_bytes, item_bytes);
     }
@@ -27717,6 +27724,12 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                             if (!shouldIsolateOcrPageRenderFailure(err)) return err;
                             try setRuntimeGeneratedUnitFailureStage(alloc, &units[idx], kind, "render");
                             try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, err);
+                            if (err == error.RenderedPageOutputTooLarge) {
+                                const previous = units[idx].extraction_warning.?;
+                                const detail = try std.fmt.allocPrint(alloc, "{s} (producer allowance {d} bytes, effective page cap {?d} bytes, codecs {s})", .{ previous, admitted_batch_policy.pdfAttachmentLimit(), batch_result.max_output_bytes, @tagName(admitted_batch_policy.pdf_codecs) });
+                                alloc.free(previous);
+                                units[idx].extraction_warning = detail;
+                            }
                             continue;
                         }
                         const rendered_page = try takeRuntimePdfOcrPage(alloc, &units[idx], batch_result);
@@ -27760,6 +27773,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
             .content_type = runtimeGeneratedTextContentType(kind, producer_type),
             .inline_media_trusted = has_rendered_media or borrowed_audio or borrowed_image,
             .media = if (borrowed_audio or borrowed_image) &source_media else &.{},
+            .max_encoded_bytes_per_attachment = admitted_batch_policy.max_encoded_bytes_per_attachment,
             .source_fingerprint = source_fingerprint,
             .item_id = unit.unit_id,
             .page_number = unit.page_number,
@@ -37408,7 +37422,7 @@ fn updatePdfPageEmbeddingHashInt(hasher: *std.hash.XxHash64, comptime T: type, v
 // Keep that historical input byte-for-byte on upgrade. Producer overrides
 // govern admission only, including when the route itself is below 8 MiB.
 fn pdfEmbeddingAttachmentLimits(configured: ?usize, route: usize) struct { execution: usize, identity: usize } {
-    return .{ .execution = @min(configured orelse default_pdf_attachment_bytes, route), .identity = @min(default_pdf_attachment_bytes, route) };
+    return .{ .execution = @min(configured orelse default_pdf_attachment_bytes, route), .identity = @min(pdf_identity_v1_attachment_bytes, route) };
 }
 
 /// Stable identity of a page-level visual embedding input. Hashing the source
@@ -37447,7 +37461,7 @@ fn pdfPageEmbeddingSourceHash(
     updatePdfPageEmbeddingHashInt(&hasher, u32, @intCast(maximum_pdf_page_render_attempts));
     updatePdfPageEmbeddingHashInt(&hasher, u64, model_pixel_cap);
     updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(legacy_identity_bytes));
-    updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(default_pdf_attachment_bytes));
+    updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(pdf_identity_v1_attachment_bytes));
     updatePdfPageEmbeddingHashInt(&hasher, u8, @intFromBool(use_borrowed_rasters));
     updatePdfPageEmbeddingHashInt(&hasher, u32, expected_dims);
     updatePdfPageEmbeddingHashInt(&hasher, u8, @intFromBool(image_transform != null));
@@ -39419,10 +39433,45 @@ test "durable enrichment PDF page embedding rejects partial and missing results"
     try std.testing.expect(!std.mem.eql(u8, colon_left, colon_right));
 }
 
+test "encoded attachment execution limits apply per media item before framing" {
+    const a = std.testing.allocator;
+    var reader = asset_producer_mod.Request{ .producer_type = .reader, .config_json = "{}", .source_text = "https://example.test/long-image-name.png" };
+    try attachment_limit.validateAsset(a, reader, 3);
+    reader.source_text = "";
+    reader.source_parts_json =
+        \\[{"type":"media","url":"data:image/png;base64,YWJj"},{"type":"media","url":"data:image/webp,%61%62%63"}]
+    ;
+    try attachment_limit.validateAsset(a, reader, 3);
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 2));
+    reader.producer_type = .extractor;
+    reader.source_parts_json =
+        \\{"documents":[{"url":"data:application/pdf;base64,YWJjZA==","media_type":"application/pdf"}]}
+    ;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 3));
+    reader.producer_type = .transcriber;
+    reader.source_parts_json = null;
+    reader.media = &.{.{ .bytes = "audio", .mime_type = "audio/wav" }};
+    var policy = GeneratedTextBatchPolicy{ .max_items = 1, .max_bytes = 2048 };
+    try validateRuntimeGeneratedTextRequest(policy, reader, 0, 0);
+    policy.max_encoded_bytes_per_attachment = 4;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, validateRuntimeGeneratedTextRequest(policy, reader, 0, 0));
+    reader.media = &.{};
+    try validateRuntimeGeneratedTextRequest(policy, reader, 200, 50);
+}
+
 test "PDF page embedding identity covers source page transform and transport" {
     const digest_a = @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0x11));
     const digest_b = @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0x22));
     const config = document_extraction_mod.Config{};
+    for ([_]usize{ 1, 4 << 20, 32 << 20 }) |route_limit| {
+        const old = pdfEmbeddingAttachmentLimits(null, route_limit);
+        for ([_]usize{ 1024, 16 << 20 }) |cap| {
+            const limits = pdfEmbeddingAttachmentLimits(cap, route_limit);
+            try std.testing.expectEqual(@min(cap, route_limit), limits.execution);
+            try std.testing.expectEqual(@min(@as(usize, 8 << 20), route_limit), limits.identity);
+            try std.testing.expectEqual(old.identity, limits.identity);
+        }
+    }
     const baseline = pdfPageEmbeddingSourceHash(&digest_a, 1, "model-a", config, 10_000_000, 4 * 1024 * 1024, true, 768, null, 0);
     try std.testing.expect(baseline != pdfPageEmbeddingSourceHash(&digest_a, 1, "model-a", config, 10_000_000, 4 * 1024 * 1024, true, 768, null, 1));
     for (0..4) |limit| {

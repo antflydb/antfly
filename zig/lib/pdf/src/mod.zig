@@ -1818,6 +1818,7 @@ fn renderParsedPageWorkBatchAlloc(
     for (0..request_count) |i| {
         const request = if (prepared_plans) |plans| plans[i]._request else requests[i];
         results[i] = .{ .page_number = request.page_number };
+        if (output_kind == .png) results[i].max_output_bytes = request.max_output_bytes;
         initialized_results += 1;
     }
 
@@ -5405,6 +5406,7 @@ test "bounded render batch separates requested output overflow from scratch and 
         });
         defer batch.deinit(alloc);
         const result = batch.results[0];
+        try std.testing.expectEqual(@as(?usize, cap), result.max_output_bytes);
         if (attempts == 1) {
             try std.testing.expectEqual(error.RenderedPageOutputTooLarge, result.failure.?);
             try std.testing.expect(result.rendered == null);

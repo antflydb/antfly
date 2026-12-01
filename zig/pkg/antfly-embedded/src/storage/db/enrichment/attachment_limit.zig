@@ -34,49 +34,42 @@ fn string(object: std.json.Value, field: []const u8) ?[]const u8 {
     return if (value == .string) value.string else null;
 }
 
-fn mediaPart(part: std.json.Value, limit: usize) !bool {
-    const kind = string(part, "type") orelse return false;
+fn validateGeneratorPart(part: std.json.Value, limit: usize) !void {
+    const kind = string(part, "type") orelse return;
     if (std.mem.eql(u8, kind, "image_url")) {
-        const image = part.object.get("image_url") orelse return false;
-        try locator(string(image, "url") orelse return false, limit);
-        return true;
+        const image = part.object.get("image_url") orelse return;
+        try locator(string(image, "url") orelse return, limit);
+        return;
     }
-    if (!std.mem.eql(u8, kind, "media")) return false;
+    if (!std.mem.eql(u8, kind, "media")) return;
     if (string(part, "url")) |url| {
         try locator(url, limit);
-    } else if (string(part, "data")) |data| {
-        if (data.len > limit) {
-            if (work.hasDataUriScheme(data)) try locator(data, limit) else try check(try work.validateCanonicalStandardBase64(data), limit);
-        }
-    } else return false;
-    return true;
+        return;
+    }
+    if (string(part, "mime_type") == null) return;
+    const data = string(part, "data") orelse return;
+    if (data.len > limit) try check(try work.validateCanonicalStandardBase64(data), limit);
 }
 
 pub fn validateAsset(a: std.mem.Allocator, request: asset.Request, limit: usize) !void {
     for (request.media) |media| try check(media.bytes.len, limit);
     // A reader with binary attachments uses its source only for metadata.
-    if (request.media.len > 0) return;
-    if (request.source_parts_json) |parts| {
-        if (parts.len > limit or (request.producer_type == .reader and request.source_text.len > limit)) {
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, parts, .{});
-            defer parsed.deinit();
-            var has_media = false;
-            if (parsed.value == .array) for (parsed.value.array.items) |part| {
-                has_media = try mediaPart(part, limit) or has_media;
-            };
-            if (has_media and request.producer_type == .reader) return;
-        }
-    }
+    if (request.media.len > 0 and request.producer_type != .generator) return;
     const source = std.mem.trim(u8, request.source_text, &std.ascii.whitespace);
-    if (source.len <= limit) return;
+    if (source.len <= limit and (if (request.source_parts_json) |parts| parts.len else 0) <= limit) return;
     switch (request.producer_type) {
         .reader => {
-            if (source[0] == '[' or source[0] == '"') {
-                // Use the same list/quoted-locator semantics as the reader.
-                var selected = try @import("../../../reader_source.zig").parseText(a, source);
-                defer selected.deinit(a);
-                for (selected.images) |url| try locator(url, limit);
-            } else try locator(source, limit);
+            if (request.source_parts_json == null and source.len > 0 and source[0] != '[' and source[0] != '"') return locator(source, limit);
+            var selected = try @import("../../../reader_source.zig").parse(a, source, request.source_parts_json, false);
+            defer selected.deinit(a);
+            for (selected.images) |url| try locator(url, limit);
+        },
+        .generator => if (request.source_parts_json) |parts| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, parts, .{});
+            defer parsed.deinit();
+            if (parsed.value == .array) for (parsed.value.array.items) |part| {
+                try validateGeneratorPart(part, limit);
+            };
         },
         .transcriber => try locator(source, limit),
         .extractor => if (try asset.extractionDocumentInput(a, request)) |input| switch (input) {
