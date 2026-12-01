@@ -301,7 +301,21 @@ test "ordered artifact inventory graph publication validates guards generations 
             stale_catalog.authority_epoch += 1;
             stale_catalog.publication_digest = stale_catalog.digest();
             try std.testing.expectError(error.ArtifactCatalogDrift, store.previewDagPublicationImage(arena.allocator(), stale_catalog, &budget));
-            const preview = try store.previewDagPublicationImage(arena.allocator(), guarded, &budget);
+            const fenced = try store.previewFencedDagPublication(arena.allocator(), guarded, &budget);
+            const preview = fenced.image;
+            const lock_digest = @import("dag_publication_fence.zig").digest;
+            const guarded_document = try keys.documentKeyAlloc(arena.allocator(), "owner");
+            const guarded_revision = publication.inputRevisionKey(guarded.namespace, "owner");
+            for ([_][32]u8{
+                lock_digest(guarded_document),
+                lock_digest(&guarded_revision),
+                lock_digest(inventory.ordered_key),
+                lock_digest(guarded.mutations[0].key),
+            }) |required| {
+                var included = false;
+                for (fenced.inputs) |input| included = included or std.mem.eql(u8, &input, &required);
+                try std.testing.expect(included);
+            }
             const physical_vote = (try guarded_effects.dagPrepare(guarded, @splat(2), "links", preview, 1, 0)).?;
             try std.testing.expectEqual(request.domain, physical_vote.domain);
             try std.testing.expectEqualDeep(request.replacements, physical_vote.replacements);

@@ -33209,6 +33209,80 @@ pub const DB = struct {
         _ = try local_mutation.sealPreparedTransactionDagSource(self, txn_id, commit_version, scratch.allocator(), &budget, identity, owner);
     }
 
+    pub fn sealReplicatedDagPublicationSource(
+        self: *DB,
+        txn_id: types.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        commit_version: u64,
+        entry: OrderedApplyReceipt,
+        upload: @import("artifact_publication_transport.zig").DagCustody,
+    ) !void {
+        const effects = @import("dag_graph_effects.zig");
+        const transport = @import("artifact_publication_transport.zig");
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        if (entry.term == 0 or upload.created_index == 0 or entry.index <= upload.created_index or commit_version == 0 or
+            !std.mem.eql(u8, &txn_id, &effects.publicationTransaction(upload.digest)))
+            return error.InvalidBatchRequest;
+        try owner.validate();
+        if (self.local_execution.replication_async_batch_mirror != null) return error.GraphConstraintNotReady;
+        var replication_mutation = self.acquireReplicationMutationShared();
+        defer replication_mutation.release();
+        try self.enforceReplicationWriteGate();
+        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+
+        const query: @import("dag_activation_contract.zig").StagedPublicationPreviewRequest = .{
+            .namespace = upload.namespace,
+            .publication_digest = upload.digest,
+            .manifest_root = upload.root,
+            .created_index = upload.created_index,
+            .max_packet_bytes = effects.PreparedSource.max_packet_bytes,
+        };
+        var reservation: ?resource_manager_mod.Reservation = null;
+        defer if (reservation) |*value| value.release();
+        var decoded = assembly: {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            const bytes = try stagedDagPublicationBytes(&read, query);
+            if (bytes > effects.PreparedSource.max_packet_bytes) return error.GraphConstraintCapacity;
+            if (self.core.index_manager.resource_manager) |manager| {
+                reservation = try manager.reserveWithoutReclaim(.shard_transition_working_set, @as(u64, bytes) * 2 + 4 * 1024 * 1024);
+            }
+            break :assembly try transport.assembleAlloc(self.alloc, &read, upload.namespace, upload.digest, upload.root);
+        };
+        defer decoded.deinit();
+        var admission = self.core.snapshot_admission.acquireMutation();
+        defer admission.release();
+        try self.tryLockApplyForPortableRuntime();
+        defer self.core.unlockApply();
+        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+        if (!std.mem.eql(u8, &upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+            return error.GraphConstraintOwnerChanged;
+        {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            _ = try @import("../source_authority.zig").require(&read, .raft, upload.namespace);
+            _ = try stagedDagPublicationBytes(&read, query);
+        }
+        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
+        var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
+        defer manager.deinit();
+        if (try manager.replayDagPublicationSeal(txn_id, owner, upload, marker)) return;
+        const Clock = struct {
+            fn now(_: *anyopaque) u64 {
+                return 0;
+            }
+        };
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        var budget: @import("../../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = Clock.now } };
+        const guarded = try self.core.store.previewFencedDagPublication(scratch.allocator(), decoded.command, &budget);
+        var intents = try manager.collectIntentBatch(self.alloc, txn_id);
+        defer intents.deinit(self.alloc);
+        if (intents.writes.len != 0 or intents.deletes.len != 0) return error.GraphConstraintAttemptConflict;
+        try manager.sealDagSourceWithCustody(guarded.image, intents.revision, marker, owner, upload, guarded.inputs);
+    }
+
     const NativeAtomicExecution = struct {
         snapshot_owner: *snapshot_admission_mod.SnapshotAdmission.MutationLease,
         snapshot_parent: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease,

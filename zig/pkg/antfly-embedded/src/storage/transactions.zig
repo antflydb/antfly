@@ -3101,6 +3101,31 @@ pub const TxnManager = struct {
         return DagPreparedSource.readPacket(read, txn_id);
     }
 
+    pub fn replayDagPublicationSeal(
+        self: *TxnManager,
+        transaction: TxnId,
+        owner: ExternalDecisionOwner,
+        upload: @import("db/artifact_publication_transport.zig").DagCustody,
+        marker: docstore.KVPair,
+    ) !bool {
+        var writer = try self.store.beginBatch();
+        errdefer writer.abort();
+        const transport = @import("db/artifact_publication_transport.zig");
+        const held = (try transport.DagCustody.read(&writer, transaction)) orelse {
+            writer.abort();
+            return false;
+        };
+        if (!std.meta.eql(held, upload)) return error.GraphConstraintAttemptConflict;
+        const record = try decodeRecord(try writer.get(&makeRecordKey(transaction)));
+        const expected = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+        if (!expected.eql(owner)) return error.ExternalTransactionDecisionChanged;
+        if (!record.dag_source_required or (try readPreparedDagSourcePacket(&writer, transaction)) == null)
+            return error.GraphConstraintNotReady;
+        try writer.put(marker.key, marker.value);
+        try writer.commit();
+        return true;
+    }
+
     /// Seal a preview while the DB apply fence still pins its physical
     /// preimages. Check the revision again in the accepting writer.
     pub fn sealDagSource(self: *TxnManager, source: DagPreparedSource, expected_revision: u64, marker: ?docstore.KVPair, owner: ?ExternalDecisionOwner) !void {

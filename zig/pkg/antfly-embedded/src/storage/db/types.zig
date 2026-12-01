@@ -237,6 +237,7 @@ pub const TransactionMutation = union(enum) {
     },
     prepare: struct {
         dag_source_seal_version: ?u64 = null,
+        dag_publication_upload: ?@import("artifact_publication_transport.zig").DagCustody = null,
         dag_source_provisional: bool = false,
         replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
         document_revision_handoff: ?@import("../document_revision_reservation.zig").Handoff = null,

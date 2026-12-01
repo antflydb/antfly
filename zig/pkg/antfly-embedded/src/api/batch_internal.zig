@@ -2025,6 +2025,12 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (revision_begin != object.contains("document_revision_scope") or object.contains("document_revision_handoff") or object.contains("publication_capture")) return error.InvalidBatchRequest;
         const dag_seal = std.mem.eql(u8, phase_value.string, "external_prepare_dag_seal_v1");
         if (dag_seal != object.contains("dag_source_seal_version")) return error.InvalidBatchRequest;
+        const dag_publication_upload = if (object.get("dag_publication_upload")) |value| upload: {
+            if (!dag_seal) return error.InvalidBatchRequest;
+            const parsed = try std.json.parseFromValue(@import("../storage/db/artifact_publication_transport.zig").DagCustody, alloc, value, .{});
+            defer parsed.deinit();
+            break :upload parsed.value;
+        } else null;
         const dag_provisional = std.mem.eql(u8, phase_value.string, "external_prepare_dag_source_v1");
         const external_dag_authority = std.mem.eql(u8, phase_value.string, "external_prepare_dag_authority_v1");
         const external_prepare = external_dag_authority or dag_provisional or dag_seal or external_history_prepare or std.mem.eql(u8, phase_value.string, "external_prepare_v1") or std.mem.eql(u8, phase_value.string, "external_prepare_ranges_v1");
@@ -2233,6 +2239,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             .external_decision_owner = external_owner,
             .external_activation = external_activation,
             .dag_source_provisional = dag_provisional,
+            .dag_publication_upload = dag_publication_upload,
             .dag_source_seal_version = if (dag_seal) try parseInternalU64(object.get("dag_source_seal_version").?) else null,
             .external_vote_admitted_at_ns = external_vote_admitted_at_ns,
             .ordinary_producer = ordinary_prepare,
@@ -3331,6 +3338,10 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                 if (prepare.source_checkpoint) |checkpoint| try writer.print(",\"source_checkpoint\":{f}", .{std.json.fmt(checkpoint, .{})});
                 if (prepare.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f},\"external_activation\":{}", .{ std.json.fmt(owner, .{}), prepare.external_activation });
                 if (prepare.external_vote_admitted_at_ns != 0) try writer.print(",\"external_vote_admitted_at_ns\":\"{d}\"", .{prepare.external_vote_admitted_at_ns});
+                if (prepare.dag_publication_upload) |upload| {
+                    if (prepare.dag_source_seal_version == null) return error.InvalidBatchRequest;
+                    try writer.print(",\"dag_publication_upload\":{f}", .{std.json.fmt(upload, .{ .emit_strings_as_arrays = true })});
+                }
                 if (prepare.dag_source_seal_version) |version| {
                     if (version == 0 or prepare.external_decision_owner == null or prepare.external_activation or prepare.completion_owner != null or
                         prepare.dag_domains.len != 0 or req.restore_staging_scope != null or req.range_guards.len != 0)

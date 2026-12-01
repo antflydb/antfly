@@ -10876,6 +10876,14 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     defer seal_parsed.deinit(alloc);
     try std.testing.expectEqual(@as(?u64, 20), seal_parsed.req.transaction.?.prepare.dag_source_seal_version);
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, seal_wire));
+    var generated = seal_parsed.req.transaction.?.prepare;
+    generated.dag_publication_upload = .{ .namespace = @splat(1), .digest = @splat(2), .root = @splat(3), .created_index = 7 };
+    const generated_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .prepare = generated } });
+    defer alloc.free(generated_wire);
+    var generated_parsed = try batch.parseInternalBatchRequest(alloc, generated_wire);
+    defer generated_parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(generated.dag_publication_upload, generated_parsed.req.transaction.?.prepare.dag_publication_upload);
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, generated_wire));
     const provisional = db_mod.types.TransactionIntentRequest{
         .external_decision_owner = seal_parsed.req.transaction.?.prepare.external_decision_owner,
         .dag_source_provisional = true,

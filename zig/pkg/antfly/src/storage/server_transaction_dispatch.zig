@@ -205,6 +205,8 @@ pub fn applyReplicatedTransactionMutationInternal(
                     req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
                     req.range_guards.len != 0 or req.prepared_enrichments_json != null or req.restore_staging_scope != null)
                     return error.InvalidBatchRequest;
+                if (prepare.dag_publication_upload) |upload|
+                    return db.sealReplicatedDagPublicationSource(prepare.txn_id, owner, version, entry, upload);
                 return db.sealReplicatedDagSource(prepare.txn_id, owner, version, entry);
             }
             if (prepare.replication_source_permit != null and raft_entry == null) return error.UnsupportedReplicationParticipant;

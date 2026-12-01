@@ -3345,7 +3345,7 @@ pub const DocStore = struct {
         deletes: []const []const u8,
         budget: *@import("../graph/dag_validation.zig").Budget,
     ) !@import("db/dag_graph_effects.zig").PreparedSource {
-        return self.previewDagSourceImageWithPublication(scratch, transaction, writes, deletes, budget, null);
+        return self.previewDagSourceImageWithPublication(scratch, transaction, writes, deletes, budget, null, null);
     }
 
     fn previewDagSourceImageWithPublication(
@@ -3356,23 +3356,30 @@ pub const DocStore = struct {
         deletes: []const []const u8,
         budget: *@import("../graph/dag_validation.zig").Budget,
         graph_publication: ?@import("db/artifact_publication.zig").Command,
+        inputs: ?*PublicationInputReads,
     ) !@import("db/dag_graph_effects.zig").PreparedSource {
         var batch = try self.beginWriteBatchWithOptions(.{});
         defer batch.abort();
         var txn = batch.asTxn();
+        var guard_reads: PublicationInputReads.Reader = .{ .inner = &txn, .inputs = inputs };
         if (graph_publication) |command| {
             const publication = @import("db/artifact_publication.zig");
-            const namespace = try txn.get(&internal_keys.identity_namespace_key);
+            if (inputs) |capture| {
+                try capture.record(@import("db/artifact_inventory.zig").ordered_key);
+                _ = try publication.LocalDagBinding.hasBindings(&guard_reads);
+                for (command.mutations) |mutation| try capture.record(mutation.key);
+            }
+            const namespace = try guard_reads.get(&internal_keys.identity_namespace_key);
             if (!std.mem.eql(u8, namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
-            const authority = try publication.requireCommandAuthority(&txn, command);
-            if (try @import("db/artifact_producer_obligations.zig").loadMetadata(&txn)) |obligations| {
+            const authority = try publication.requireCommandAuthority(&guard_reads, command);
+            if (try @import("db/artifact_producer_obligations.zig").loadMetadata(&guard_reads)) |obligations| {
                 try obligations.requireAuthority(authority);
                 if (obligations.sealed_attempt != null) return error.GraphConstraintNotReady;
             }
-            try publication.requireUnrejectedGraphCandidate(&txn, command);
-            try publication.validateSourcesWithBudget(scratch, &txn, command.namespace, command.sources, budget);
-            try publication.validateArtifactSourcesWithBudget(scratch, &txn, command.namespace, command.sources, command.artifact_sources, budget);
-            try publication.validateArtifactSourcesWithBudget(scratch, &txn, command.namespace, command.sources, command.mutation_preconditions, budget);
+            try publication.requireUnrejectedGraphCandidate(&guard_reads, command);
+            try publication.validateSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, budget);
+            try publication.validateArtifactSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, command.artifact_sources, budget);
+            try publication.validateArtifactSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, command.mutation_preconditions, budget);
         }
         for (deletes) |key| {
             try budget.checkpoint();
@@ -3385,7 +3392,7 @@ pub const DocStore = struct {
             try budget.consume(.bytes, write.value.len);
             try txn.put(write.key, write.value);
         }
-        return batch.artifact_inputs.prepareDagSource(scratch, &txn, transaction, budget);
+        return batch.artifact_inputs.prepareDagSource(scratch, &guard_reads, transaction, budget);
     }
 
     /// Preview the actual graph keys written by an authenticated generated
@@ -3396,6 +3403,60 @@ pub const DocStore = struct {
         scratch: Allocator,
         command: @import("db/artifact_publication.zig").Command,
         budget: *@import("../graph/dag_validation.zig").Budget,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        return self.previewDagPublication(scratch, command, budget, null);
+    }
+
+    pub const FencedDagPublication = struct {
+        image: @import("db/dag_graph_effects.zig").PreparedSource,
+        inputs: []const [32]u8,
+    };
+
+    /// Capture the exact physical read and write set from one apply-fenced
+    /// preview. The caller must acquire these locks before releasing apply.
+    pub fn previewFencedDagPublication(self: *DocStore, scratch: Allocator, command: @import("db/artifact_publication.zig").Command, budget: *@import("../graph/dag_validation.zig").Budget) !FencedDagPublication {
+        var inputs: PublicationInputReads = .{ .alloc = scratch, .budget = budget };
+        defer inputs.keys.deinit(scratch);
+        const image = try self.previewDagPublication(scratch, command, budget, &inputs);
+        const digests = try scratch.dupe([32]u8, inputs.keys.keys());
+        std.mem.sort([32]u8, digests, {}, PublicationInputReads.lessThan);
+        return .{ .image = image, .inputs = digests };
+    }
+
+    const PublicationInputReads = struct {
+        alloc: Allocator,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+        keys: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty,
+
+        const Reader = struct {
+            inner: *Batch.BatchTxn,
+            inputs: ?*PublicationInputReads,
+
+            pub fn get(self: *Reader, key: []const u8) anyerror![]const u8 {
+                if (self.inputs) |capture| try capture.record(key);
+                return self.inner.get(key);
+            }
+        };
+
+        fn record(self: *PublicationInputReads, key: []const u8) !void {
+            const digest = @import("db/dag_publication_fence.zig").digest(key);
+            if (self.keys.contains(digest)) return;
+            try self.budget.consume(.requests, 1);
+            try self.budget.consume(.bytes, key.len + @sizeOf([32]u8));
+            try self.keys.put(self.alloc, digest, {});
+        }
+
+        fn lessThan(_: void, a: [32]u8, b: [32]u8) bool {
+            return std.mem.order(u8, &a, &b) == .lt;
+        }
+    };
+
+    fn previewDagPublication(
+        self: *DocStore,
+        scratch: Allocator,
+        command: @import("db/artifact_publication.zig").Command,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+        inputs: ?*PublicationInputReads,
     ) !@import("db/dag_graph_effects.zig").PreparedSource {
         const effects = @import("db/dag_graph_effects.zig");
         const publication = @import("db/artifact_publication.zig");
@@ -3419,7 +3480,7 @@ pub const DocStore = struct {
                 try writes.append(scratch, .{ .key = mutation.key, .value = value });
             } else try deletes.append(scratch, mutation.key);
         }
-        const image = try self.previewDagSourceImageWithPublication(scratch, effects.publicationTransaction(command.publication_digest), writes.items, deletes.items, budget, command);
+        const image = try self.previewDagSourceImageWithPublication(scratch, effects.publicationTransaction(command.publication_digest), writes.items, deletes.items, budget, command, inputs);
         if (!std.mem.eql(u8, &image.namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
         return image;
     }
