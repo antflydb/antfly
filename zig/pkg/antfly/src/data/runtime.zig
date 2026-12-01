@@ -16193,6 +16193,7 @@ pub const DataServer = struct {
 
     const DagEffects = @import("antfly_local_sources").storage_db_dag_activation_contract;
     const DagAuthority = DagEffects.authority;
+    const DagSourceEffects = @import("antfly_local_sources").storage_db_dag_graph_effects;
 
     pub const DagActivationRoute = struct {
         namespace: [24]u8,
@@ -16341,44 +16342,65 @@ pub const DataServer = struct {
 
     /// Fetch the durable packet through a route-fenced read-index lookup.
     /// The returned replacement slices belong to the caller's arena.
-    pub fn readDagPreparedSource(
+    fn readDagPreparedSource(
         self: *DataServer,
         scratch: std.mem.Allocator,
         table_name: []const u8,
         route: DagActivationRoute,
         transaction: antfly.db.types.TxnId,
+        remaining_bytes: *usize,
         cancellation: antfly.db.types.CancellationToken,
-    ) !@import("antfly_local_sources").storage_db_dag_graph_effects.PreparedSource {
-        const encoded = try self.readDagActivationControl(scratch, table_name, cancellation, []const u8, route, .{
+    ) !DagSourceEffects.PreparedSource {
+        var response_memory = std.heap.ArenaAllocator.init(self.alloc);
+        defer response_memory.deinit();
+        const encoded = try self.readDagActivationControl(response_memory.allocator(), table_name, cancellation, []const u8, route, .{
             .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
             .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction },
         });
         const decoder = std.base64.standard.Decoder;
         const size = try decoder.calcSizeForSlice(encoded);
-        const Source = @import("antfly_local_sources").storage_db_dag_graph_effects.PreparedSource;
-        if (size > Source.max_packet_bytes) return error.GraphConstraintCapacity;
+        if (size > remaining_bytes.*) return error.GraphConstraintCapacity;
+        remaining_bytes.* -= size;
         const packet = try scratch.alloc(u8, size);
         try decoder.decode(packet, encoded);
-        const source = try Source.decode(scratch, packet);
+        const source = try DagSourceEffects.PreparedSource.decode(scratch, packet);
         if (!std.mem.eql(u8, &source.transaction, &transaction) or !std.mem.eql(u8, &source.namespace, &route.namespace))
             return error.GraphConstraintAttemptConflict;
         return source;
     }
 
-    /// Combine the source participants' prepared changes into a single vote
-    /// against the pinned revision. The caller owns the replacement array.
+    /// Build an authority vote from the complete source roster frozen by the
+    /// coordinator. The returned vote borrows the caller's preparation arena.
     pub fn planDagAuthorityVote(
         self: *DataServer,
-        alloc: std.mem.Allocator,
+        scratch: std.mem.Allocator,
         table_name: []const u8,
         route: DagActivationRoute,
         domain: DagAuthority.Digest,
         transaction: antfly.db.types.TxnId,
-        sources: []const @import("antfly_local_sources").storage_db_dag_graph_effects.PreparedSource,
+        source_routes: []const DagActivationRoute,
         cancellation: antfly.db.types.CancellationToken,
     ) !antfly.db.types.DagDomainPrepare {
-        const revision = try self.readDagAuthorityRevision(alloc, table_name, route, domain, cancellation);
-        const effects = try @import("antfly_local_sources").storage_db_dag_graph_effects.mergePreparedSources(alloc, domain, transaction, sources);
+        const Source = DagSourceEffects.PreparedSource;
+        if (source_routes.len == 0) return error.InvalidDagMutation;
+        if (source_routes.len > Source.max_sources) return error.GraphConstraintCapacity;
+        try route.validate();
+        var previous: ?[24]u8 = null;
+        for (source_routes) |source_route| {
+            try source_route.validate();
+            if (previous) |prior| {
+                if (std.mem.order(u8, &prior, &source_route.namespace) != .lt) return error.InvalidDagMutation;
+            }
+            previous = source_route.namespace;
+        }
+
+        const sources = try scratch.alloc(Source, source_routes.len);
+        var remaining_bytes = Source.max_packet_bytes;
+        for (sources, source_routes) |*source, source_route| {
+            source.* = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, &remaining_bytes, cancellation);
+        }
+        const effects = try DagSourceEffects.mergePreparedSources(scratch, domain, transaction, sources);
+        const revision = try self.readDagAuthorityRevision(scratch, table_name, route, domain, cancellation);
         return antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.owner_epoch, revision.revision, transaction, effects.versions, effects.replacements);
     }
 
@@ -52412,6 +52434,15 @@ fn consumerTests() type {
                 .roots = &.{.{ .namespace = @splat(3), .index_name = "g", .edge_type = "R", .generation = 1 }},
             }}, @splat(3), @splat(4));
             var server: DataServer = undefined;
+            try std.testing.expectError(error.InvalidDagMutation, server.planDagAuthorityVote(
+                std.testing.allocator,
+                "docs",
+                undefined,
+                @splat(2),
+                @splat(4),
+                &.{},
+                .none,
+            ));
             try std.testing.expectError(error.GraphConstraintRevisionChanged, server.advanceDagActivationJob(
                 std.testing.allocator,
                 "docs",

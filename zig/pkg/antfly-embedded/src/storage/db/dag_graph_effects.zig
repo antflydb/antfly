@@ -320,6 +320,7 @@ pub const PreparedSource = struct {
     const magic = "DAGS\x01";
     const limits: validation.Limits = .{};
     pub const max_packet_bytes = limits.bytes;
+    pub const max_sources = limits.requests;
 
     /// The packet is an immutable prepare image. Its digest binds both the
     /// transaction and source namespace to the complete replacement sequence.
@@ -440,7 +441,7 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
     var replacements: std.ArrayList(Replacement) = .empty;
     errdefer replacements.deinit(alloc);
     const limits: validation.Limits = .{};
-    if (sources.len > limits.requests) return error.GraphConstraintCapacity;
+    if (sources.len > PreparedSource.max_sources) return error.GraphConstraintCapacity;
     var remaining_changes = limits.requests;
     var remaining_targets = limits.edges;
     var remaining_bytes = limits.bytes;
