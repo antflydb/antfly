@@ -16691,13 +16691,16 @@ pub const DataServer = struct {
     ) !?DagSourceEffects.PreparedSource {
         var response_memory = std.heap.ArenaAllocator.init(self.alloc);
         defer response_memory.deinit();
-        const encoded = try self.readDagActivationControl(response_memory.allocator(), table_name, cancellation, ?[]const u8, route, .{
+        const max_decoded_bytes = @min(remaining_bytes.*, DagSourceEffects.PreparedSource.max_packet_bytes);
+        // The wire is either a quoted base64 packet or the terminal null.
+        var wire_bytes = @max(@as(usize, 4), std.base64.standard.Encoder.calcSize(max_decoded_bytes) + 2);
+        const encoded = try self.readDagActivationControlBounded(response_memory.allocator(), table_name, cancellation, ?[]const u8, route, .{
             .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
             .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction, .terminal = terminal },
-        }) orelse return null;
+        }, &wire_bytes) orelse return null;
         const decoder = std.base64.standard.Decoder;
         const size = try decoder.calcSizeForSlice(encoded);
-        if (size > remaining_bytes.*) return error.GraphConstraintCapacity;
+        if (size > max_decoded_bytes) return error.GraphConstraintCapacity;
         remaining_bytes.* -= size;
         const packet = try scratch.alloc(u8, size);
         try decoder.decode(packet, encoded);
