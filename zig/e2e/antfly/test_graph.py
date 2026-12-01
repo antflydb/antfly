@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 import requests
@@ -125,7 +127,9 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     api = stateful_api
     table = f"dag_taxonomy_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
-    _batch_write_stateful(api, table, inserts={"a": {"parents": ["b", "c"]}})
+    # Two initial ranges split at the literal key "80".
+    root, remote, local = "00-root", "f0-remote", "20-local"
+    _batch_write_stateful(api, table, inserts={root: {"parents": [remote, local]}})
     _create_index(
         api,
         table,
@@ -135,24 +139,101 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
             "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
         },
     )
+    def queryable():
+        try:
+            return ready_index_status(api.get_index(table, "taxonomy"), until="queryable")
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 503:
+                return None
+            raise
+
     ready = wait_until(
-        lambda: ready_index_status(api.get_index(table, "taxonomy"), until="queryable"),
+        queryable,
         timeout_s=120,
         interval_s=0.5,
         retry_not_found=True,
     )
     assert ready, api.get_index(table, "taxonomy")
     path = f"/tables/{table}/batch"
-    for key, parent in (("b", "a"), ("c", "a"), ("self", "self")):
+    for key, parent in ((remote, root), (local, root), ("self", "self")):
         response = api._request("POST", path, {"inserts": {key: {"parents": parent}}})
         assert response.status_code == 409, response.text
         assert response.json()["code"] == "graph_cycle", response.text
 
-    accepted = api.batch_write(table, inserts={"a": {}, "b": {"parents": "a"}})
+    accepted = api.batch_write(table, inserts={root: {}, remote: {"parents": root}})
     assert accepted["inserted"] == 2
-    opposite = api._request("POST", path, {"inserts": {"a": {"parents": "b"}}})
+    opposite = api._request("POST", path, {"inserts": {root: {"parents": remote}}})
     assert opposite.status_code == 409, opposite.text
     assert opposite.json()["code"] == "graph_cycle"
+
+    # The existing field edge and an explicitly owned contribution share the
+    # same immutable constraint domain.
+    explicit = {"_edges": {"taxonomy": {"broader": [{"target": remote}]}}}
+    rejected = api._request("POST", path, {"inserts": {root: explicit}})
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["code"] == "graph_cycle"
+
+    barrier = Barrier(2)
+
+    def contend(source, target):
+        barrier.wait(timeout=10)
+        return requests.post(
+            f"{api.url}{path}",
+            headers=api.s.headers,
+            json={"inserts": {source: {"parents": target}}},
+            timeout=30,
+        )
+
+    x, y = "01-left", "f1-right"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pair = [workers.submit(contend, x, y), workers.submit(contend, y, x)]
+        responses = [task.result() for task in pair]
+    assert sum(response.ok for response in responses) <= 1, [r.text for r in responses]
+    # A busy owner can defer either prepare. Serial retries must settle on
+    # exactly one accepted orientation and a semantic rejection of its inverse.
+    first = api._request("POST", path, {"inserts": {x: {"parents": y}}})
+    second = api._request("POST", path, {"inserts": {y: {"parents": x}}})
+    assert sorted([first.status_code, second.status_code]) == [200, 409], [
+        first.text,
+        second.text,
+    ]
+    assert (second if first.ok else first).json()["code"] == "graph_cycle"
+
+
+def test_stateful_dag_activation_reports_preexisting_cycle(stateful_api):
+    api = stateful_api
+    table = f"dag_cycle_{time.time_ns()}"
+    _create_stateful_table(api, table, num_shards=2)
+    _batch_write_stateful(api, table, inserts={
+        "00-node": {"parents": "f0-node"},
+        "f0-node": {"parents": "00-node"},
+    })
+    _create_index(api, table, "taxonomy", {
+        "type": "graph",
+        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+    })
+
+    def failure():
+        response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
+        if response.status_code in (404, 503):
+            return None
+        response.raise_for_status()
+        status = response.json()["status"]
+        if status["readiness"]["state"] == "failed":
+            return status
+        return None
+
+    status = wait_until(failure, timeout_s=120, interval_s=0.5)
+    assert status is not None
+    assert not status["readiness"]["queryable"]
+    assert "graph_cycle" in status["error"]
+    assert "00-node" not in status["error"]
+    assert "f0-node" not in status["error"]
+    listed = api._request("GET", f"/tables/{table}/indexes")
+    listed.raise_for_status()
+    taxonomy = next(index for index in listed.json() if index["config"]["name"] == "taxonomy")
+    assert taxonomy["status"]["readiness"] == status["readiness"]
+    assert taxonomy["status"]["error"] == status["error"]
 
 
 def test_stateful_incoming_traversals_preserve_path_enumeration(stateful_api):

@@ -872,6 +872,33 @@ pub fn encodeIndexList(
     table_name: []const u8,
     local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
 ) !?[]u8 {
+    return encodeIndexListWithDagStatus(alloc, snapshot, table_name, local_statuses, null);
+}
+
+/// Capture the same metadata generation used to render each index. The
+/// request arena owns these copies after the parsed catalog is released.
+pub const DagStatusQueries = struct {
+    arena: std.mem.Allocator,
+    bytes: usize = 0,
+    items: std.ArrayList(@import("antfly_local_sources").storage_db_dag_activation_contract.IndexStatusRequest) = .empty,
+
+    fn collect(self: *DagStatusQueries, table_id: u64, name: []const u8, config: std.json.Value, identity: IndexRuntimeIdentity) !void {
+        const contract = @import("antfly_local_sources").storage_db_dag_activation_contract;
+        if (self.items.items.len >= contract.max_status_indexes) return error.GraphConstraintCapacity;
+        const stored = try table_index_config.extractIndexConfigJson(self.arena, name, config);
+        self.bytes +|= stored.len +| name.len;
+        if (self.bytes > contract.max_lookup_control_bytes) return error.GraphConstraintCapacity;
+        try self.items.append(self.arena, .{ .table_id = table_id, .name = try self.arena.dupe(u8, name), .generation = identity.incarnation, .config = stored });
+    }
+};
+
+pub fn encodeIndexListWithDagStatus(
+    alloc: std.mem.Allocator,
+    snapshot: *const metadata_api.AdminSnapshot,
+    table_name: []const u8,
+    local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
+    dag: ?*DagStatusQueries,
+) !?[]u8 {
     const table = tables_api.findTableByName(snapshot, table_name) orelse return null;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(table.indexes_json), .{});
     defer parsed.deinit();
@@ -893,7 +920,12 @@ pub fn encodeIndexList(
         if (isReservedIndexMetadataEntry(entry.key_ptr.*)) continue;
         if (!first) try out.append(alloc, ',');
         first = false;
-        try appendIndexStatus(alloc, &out, entry.key_ptr.*, entry.value_ptr.*, expected_group_ids, local_statuses, &status_lookup);
+        const name = entry.key_ptr.*;
+        const config = entry.value_ptr.*;
+        const identity = try indexRuntimeIdentity(alloc, name, config);
+        if (dag) |queries| if (@import("antfly_local_sources").api_index_metadata.declaresDag(config))
+            try queries.collect(table.table_id, name, config, identity.?);
+        try appendIndexStatusWithIdentity(alloc, &out, name, config, identity, expected_group_ids, local_statuses, &status_lookup);
     }
     try out.append(alloc, ']');
     return try out.toOwnedSlice(alloc);
@@ -1321,28 +1353,6 @@ const RuntimeStatusLookup = struct {
         return (self.runtime_indexes[runtime_index].get(index_name) orelse return null).*;
     }
 };
-
-fn appendIndexStatus(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    index_name: []const u8,
-    config: std.json.Value,
-    expected_group_ids: []const u64,
-    local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
-    status_lookup: *const RuntimeStatusLookup,
-) !void {
-    const runtime_identity = try indexRuntimeIdentity(alloc, index_name, config);
-    return try appendIndexStatusWithIdentity(
-        alloc,
-        out,
-        index_name,
-        config,
-        runtime_identity,
-        expected_group_ids,
-        local_statuses,
-        status_lookup,
-    );
-}
 
 fn appendIndexStatusWithIdentity(
     alloc: std.mem.Allocator,

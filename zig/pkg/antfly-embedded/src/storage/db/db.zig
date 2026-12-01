@@ -29038,6 +29038,11 @@ pub const DB = struct {
         // other tables at a later cut. Keep the candidate unpublished until a
         // cluster-coordinated restore/activation barrier is available.
         var detach_backup_fence = false;
+        {
+            var read = try opened_primary.store.beginReadTxn();
+            defer read.abort();
+            try requireDagRestoreCut(alloc, &read, purpose);
+        }
         if (purpose == .historical_table) {
             const topology_fence = opened_primary.store.get(alloc, @import("relational/integrity/topology.zig").fence_key) catch |err| switch (err) {
                 error.NotFound => null,
@@ -29107,6 +29112,27 @@ pub const DB = struct {
         }
         if (restore_identity) |identity| {
             try markRestorePrimaryRestoredForPathWithIdentityWithIo(alloc, identity_io.?, path, identity);
+        }
+    }
+
+    fn requireDagRestoreCut(alloc: Allocator, read: anytype, purpose: RestorePurpose) !void {
+        const dag = @import("../../graph/dag_authority.zig");
+        if (!try @import("artifact_inventory.zig").requiresDagCohort(alloc, read)) return;
+        const expected = switch (purpose) {
+            .historical_table => return error.CoordinatedConstraintRestoreRequired,
+            .identity_preserving => |namespace| namespace,
+        };
+        const identity = (try doc_identity.loadNamespaceTxn(read)) orelse return error.IdentityNamespaceMismatch;
+        if (!expected.eql(identity)) return error.IdentityNamespaceMismatch;
+        // A pinned scan or an unresolved vote can resume on the same owner.
+        // For activated local domains the copied ledger must carry the durable
+        // certificate. Remote certificates are verified at their own owner.
+        const namespace = @import("online_source_contract.zig").namespaceBytes(identity);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const domains = try @import("artifact_inventory.zig").boundDagDomains(arena.allocator(), read, namespace);
+        for (domains) |domain| {
+            if (std.meta.eql(domain.authority_namespace, namespace)) _ = try dag.Storage.requireActive(read, domain.id);
         }
     }
 
@@ -35426,11 +35452,28 @@ pub const DB = struct {
         return try image.encode(scratch);
     }
 
+    fn readDagIndexStatus(self: *DB, alloc: Allocator, read: anytype, query: @import("dag_activation_contract.zig").IndexStatusRequest) !@import("dag_activation_contract.zig").IndexStatus {
+        if (self.core.identity_namespace.table_id != query.table_id) return error.GraphConstraintOwnerChanged;
+        const job = try @import("../../graph/dag_authority.zig").ActivationJobUpdate.forIndex(alloc, read, .{ .name = query.name, .generation = query.generation });
+        if (job) |current| switch (current.phase) {
+            .abandon_cycle, .rejected_cycle => return .graph_cycle,
+            .complete => {},
+            else => return .pending,
+        };
+        const ns = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+        @import("artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(alloc, read, ns, query.name, query.generation, query.config) catch |err| switch (err) {
+            error.GraphConstraintNotReady, error.InvalidDagDomain => return .pending,
+            else => return err,
+        };
+        return .active;
+    }
+
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
             mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             dag_index: ?@import("dag_activation_contract.zig").IndexStatusRequest = null,
+            dag_indexes: ?[]const @import("dag_activation_contract.zig").IndexStatusRequest = null,
             dag_candidate: ?@import("dag_activation_contract.zig").CandidateRequest = null,
             dag_active_namespace: ?[24]u8 = null,
             dag_authority: ?@import("dag_activation_contract.zig").AuthorityRevisionRequest = null,
@@ -35452,7 +35495,8 @@ pub const DB = struct {
         }, alloc, request_json, .{});
         defer request.deinit();
         if ((request.value.mode == .online_source_status) != (request.value.scope != null)) return error.InvalidOnlineSourceCommand;
-        if ((request.value.mode == .dag_activation_index_status) != (request.value.dag_index != null)) return error.InvalidBatchRequest;
+        if (request.value.dag_index != null and request.value.dag_indexes != null) return error.InvalidBatchRequest;
+        if ((request.value.mode == .dag_activation_index_status) != (request.value.dag_index != null or request.value.dag_indexes != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_candidate) != (request.value.dag_candidate != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_active_domains or request.value.mode == .dag_bound_domains) != (request.value.dag_active_namespace != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_accepted_vote) != (request.value.dag_accepted != null)) return error.InvalidBatchRequest;
@@ -35624,25 +35668,14 @@ pub const DB = struct {
             },
             .online_source_status => try @import("relational/integrity/json.zig").write(try self.onlineSourceStatus(request.value.scope.?), &stream),
             .dag_activation_index_status => {
-                const query = request.value.dag_index.?;
-                if (self.core.identity_namespace.table_id != query.table_id) return error.GraphConstraintOwnerChanged;
                 var read = try self.core.store.beginReadTxn();
                 defer read.abort();
-                const job = try @import("../../graph/dag_authority.zig").ActivationJobUpdate.forIndex(alloc, &read, .{ .name = query.name, .generation = query.generation });
-                const status: @import("dag_activation_contract.zig").IndexStatus = status: {
-                    if (job) |current| switch (current.phase) {
-                        .abandon_cycle, .rejected_cycle => break :status .graph_cycle,
-                        .complete => {},
-                        else => break :status .pending,
-                    };
-                    const ns = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
-                    @import("artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(alloc, &read, ns, query.name, query.generation, query.config) catch |err| switch (err) {
-                        error.GraphConstraintNotReady, error.InvalidDagDomain => break :status .pending,
-                        else => return err,
-                    };
-                    break :status .active;
-                };
-                try stream.write(status);
+                if (request.value.dag_indexes) |indexes| {
+                    if (indexes.len == 0 or indexes.len > @import("dag_activation_contract.zig").max_status_indexes) return error.InvalidBatchRequest;
+                    try stream.beginArray();
+                    for (indexes) |query| try stream.write(try self.readDagIndexStatus(alloc, &read, query));
+                    try stream.endArray();
+                } else try stream.write(try self.readDagIndexStatus(alloc, &read, request.value.dag_index.?));
             },
             .dag_activation_candidate => {
                 if (!std.mem.eql(u8, &request.value.dag_candidate.?.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
@@ -175092,9 +175125,19 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         defer read.abort();
         const resolver = @import("catalog/resolver_catalog.zig");
         try std.testing.expectError(error.UnsupportedDatabaseReaderVersion, resolver.readMinimumReaderVersion(&read, resolver.dag_constraint_reader_version - 1));
+        try std.testing.expectError(error.CoordinatedConstraintRestoreRequired, DB.requireDagRestoreCut(a, &read, .historical_table));
+        try DB.requireDagRestoreCut(a, &read, .{ .identity_preserving = db.core.identity_namespace });
+        try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, portable_backup.requireUncoordinatedIntegrityState(a, &read, null));
         try std.testing.expect(!try inventory.awaitingDagProjection(&read));
         try std.testing.expect((try inventory.activationCandidate(a, &read, candidate)) == null);
     }
+    const status_query = try std.json.Stringify.valueAlloc(a, .{
+        .mode = @as(enum { dag_activation_index_status }, .dag_activation_index_status),
+        .dag_index = effects.IndexStatusRequest{ .table_id = db.core.identity_namespace.table_id, .name = cfg.name, .generation = cfg.coverage_generation, .config = cfg.config_json },
+    }, .{});
+    var observed = (try db.lookup(a, "", .{ .relational_topology_json = status_query })) orelse return error.TestUnexpectedResult;
+    defer observed.deinit(a);
+    try std.testing.expectEqualStrings("\"active\"", observed.json);
     try db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "a", .value =
         \\{"parents":["b","c"]}
     }}, .timestamp_ns = 100 }, .{ .term = 2, .index = offset + 6 }, false);

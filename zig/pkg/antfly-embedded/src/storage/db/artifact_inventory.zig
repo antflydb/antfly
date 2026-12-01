@@ -816,6 +816,17 @@ pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]
     return result.toOwnedSlice(scratch);
 }
 
+/// Independent historical imports cannot restore other roots at the same cut.
+pub fn requiresDagCohort(alloc: std.mem.Allocator, txn: anytype) !bool {
+    if (try @import("../../graph/dag_authority.zig").SourceFence.read(txn) != null) return true;
+    if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return false;
+    const namespace = (try @import("doc_identity.zig").loadNamespaceTxn(txn)) orelse return error.IdentityNamespaceMismatch;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const domains = try boundDagDomains(arena.allocator(), txn, @import("online_source_contract.zig").namespaceBytes(namespace));
+    return domains.len != 0;
+}
+
 pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) ![]ActiveDagDomain {
     const bindings = try boundDagDomains(scratch, txn, namespace);
     defer scratch.free(bindings);

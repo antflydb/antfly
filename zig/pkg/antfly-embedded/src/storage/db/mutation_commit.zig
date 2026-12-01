@@ -1204,7 +1204,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             var apply_mutex_held = true;
             const apply_lock_acquired_ns = monotonicTimeNs();
-            errdefer if (apply_mutex_held) unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
+            // Successful source sealing and receipt replay both return before primary commit.
+            defer if (apply_mutex_held) unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
             if (opts.transaction_resolution == null) {
                 var publication = try S.ownerField(self, "core").*.store.beginProbeTxn();
                 defer publication.abort();

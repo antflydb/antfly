@@ -1457,6 +1457,10 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
 /// generation, CHECK activation, routed claim/reference/job, or orphaned state
 /// still requires the coordinated cohort path.
 pub fn requireUncoordinatedIntegrityState(alloc: Allocator, scan: *DocStore.Txn, raw_catalog: ?[]const u8) !void {
+    // A logical per-shard archive omits the authoritative global adjacency
+    // and the other source owners' in-flight votes.
+    if (try @import("db/artifact_inventory.zig").requiresDagCohort(alloc, scan))
+        return error.CoordinatedConstraintPortableBackupUnsupported;
     const catalog_mod = @import("db/relational/integrity/catalog.zig");
     if (raw_catalog) |bytes| {
         var catalog = try catalog_mod.decode(alloc, bytes);

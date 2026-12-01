@@ -18970,12 +18970,20 @@ pub const ApiHttpServer = struct {
         }
         var local_statuses = self.localTableRuntimeStatusesWithSnapshot(table_name, snapshot) catch return error.InternalFailure;
         defer if (local_statuses) |*status| status.deinit(self.alloc);
-        const artifacts = (indexes_api.encodeIndexList(
+        var dag_arena = std.heap.ArenaAllocator.init(alloc);
+        defer dag_arena.deinit();
+        var dag_queries: indexes_api.DagStatusQueries = .{ .arena = dag_arena.allocator() };
+        const physical = (indexes_api.encodeIndexListWithDagStatus(
             alloc,
             snapshot,
             table_name,
             if (local_statuses) |*status| status else null,
-        ) catch return error.InternalFailure) orelse return error.NotFound;
+            &dag_queries,
+        ) catch |err| return if (err == error.GraphConstraintCapacity) error.Unavailable else error.InternalFailure) orelse return error.NotFound;
+        const artifacts = self.withDagListStatus(alloc, table.name, request, physical, dag_queries) catch |err| {
+            alloc.free(physical);
+            return mapDagStatusError(err);
+        };
         errdefer alloc.free(artifacts);
         if (table.schema_json.len == 0) return artifacts;
         var parsed = schema_mod.parseValidatedTableSchema(alloc, table.schema_json) catch return error.InternalFailure;
@@ -19129,31 +19137,68 @@ pub const ApiHttpServer = struct {
             if (local_statuses) |*status| status else null,
         ) catch return error.InternalFailure;
         if (!@import("antfly_local_sources").api_index_metadata.declaresDag(lookup.config)) return body;
-        defer alloc.free(body);
-        return self.withDagActivationStatus(alloc, table.*, index_name, lookup.config, target.identity.?.incarnation, request, body) catch |err| switch (err) {
+        errdefer alloc.free(body);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const config = table_index_config.extractIndexConfigJson(a, index_name, lookup.config) catch return error.InternalFailure;
+        const query = DagStatusContract.IndexStatusRequest{ .table_id = table.table_id, .name = index_name, .generation = target.identity.?.incarnation, .config = config };
+        const observations = self.readDagStatuses(a, table.name, &.{query}, request) catch |err| return mapDagStatusError(err);
+        if (observations[0] == .active) return body;
+        var resource = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return error.InternalFailure;
+        applyDagIndexStatus(a, &resource, observations[0]) catch return error.InternalFailure;
+        const updated = std.json.Stringify.valueAlloc(alloc, resource, .{}) catch return error.InternalFailure;
+        alloc.free(body);
+        return updated;
+    }
+
+    const DagStatusContract = @import("antfly_local_sources").storage_db_dag_activation_contract;
+
+    fn mapDagStatusError(err: anyerror) public_table_http.TableApi.ExecuteGetIndexError {
+        return switch (err) {
             error.OutOfMemory => error.InternalFailure,
             error.Canceled, error.Cancelled => error.Canceled,
-            error.DeadlineExceeded => error.DeadlineExceeded,
+            error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
             else => error.Unavailable,
         };
     }
 
-    fn withDagActivationStatus(self: *ApiHttpServer, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, index_name: []const u8, definition: std.json.Value, generation: u64, request: api_operation.RequestContext, body: []const u8) ![]u8 {
-        const contract = @import("antfly_local_sources").storage_db_dag_activation_contract;
+    fn readDagStatuses(self: *ApiHttpServer, a: std.mem.Allocator, table_name: []const u8, indexes: []const DagStatusContract.IndexStatusRequest, request: api_operation.RequestContext) ![]const DagStatusContract.IndexStatus {
         const reads = self.table_reads orelse return error.GraphConstraintNotReady;
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const config = try table_index_config.extractIndexConfigJson(a, index_name, definition);
         const control = try std.json.Stringify.valueAlloc(a, .{
             .mode = @as(enum { dag_activation_index_status }, .dag_activation_index_status),
-            .dag_index = contract.IndexStatusRequest{ .table_id = table.table_id, .name = index_name, .generation = generation, .config = config },
+            .dag_indexes = indexes,
         }, .{});
-        var response = (try reads.lookup(a, table.name, "", .{ .relational_topology_json = control, .execution_deadline_ns = request.deadline_ns, .execution_io = request.deadline_io, .cancellation = request.cancellation }, .read_index)) orelse return error.GraphConstraintNotReady;
-        defer response.deinit(a);
-        const observed = try std.json.parseFromSliceLeaky(contract.IndexStatus, a, response.json, .{});
-        if (observed == .active) return alloc.dupe(u8, body);
-        var resource = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        if (control.len > DagStatusContract.max_lookup_control_bytes) return error.GraphConstraintCapacity;
+        var result = (try reads.lookup(a, table_name, "", .{ .relational_topology_json = control, .execution_deadline_ns = request.deadline_ns, .execution_io = request.deadline_io, .cancellation = request.cancellation }, .read_index)) orelse return error.GraphConstraintNotReady;
+        defer result.deinit(a);
+        const observations = try std.json.parseFromSliceLeaky([]const DagStatusContract.IndexStatus, a, result.json, .{});
+        if (observations.len != indexes.len) return error.GraphConstraintRevisionChanged;
+        return observations;
+    }
+
+    fn withDagListStatus(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, request: api_operation.RequestContext, body: []u8, queries: indexes_api.DagStatusQueries) ![]u8 {
+        if (queries.items.items.len == 0) return body;
+        const a = queries.arena;
+        const observations = try self.readDagStatuses(a, table_name, queries.items.items, request);
+        for (observations) |observed| {
+            if (observed != .active) break;
+        } else return body;
+        var positions: std.StringHashMapUnmanaged(usize) = .empty;
+        for (queries.items.items, 0..) |query, index| try positions.put(a, query.name, index);
+        const resources = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        if (resources != .array) return error.InvalidTableIndexMetadata;
+        for (resources.array.items) |*resource| {
+            const name = resource.object.get("config").?.object.get("name").?.string;
+            const index = positions.get(name) orelse continue;
+            if (observations[index] != .active) try applyDagIndexStatus(a, resource, observations[index]);
+        }
+        const updated = try std.json.Stringify.valueAlloc(alloc, resources, .{});
+        alloc.free(body);
+        return updated;
+    }
+
+    fn applyDagIndexStatus(a: std.mem.Allocator, resource: *std.json.Value, observed: DagStatusContract.IndexStatus) !void {
         const status = try resource.object.getOrPut(a, "status");
         if (!status.found_existing or status.value_ptr.* != .object) status.value_ptr.* = .{ .object = .empty };
         const fields = &status.value_ptr.object;
@@ -19168,7 +19213,6 @@ pub const ApiHttpServer = struct {
         const milestone = .{ .reached = false, .blockers = [_][]const u8{if (cyclic) "graph_cycle" else "dag_activation"} };
         try fields.put(a, "milestones", try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .queryable = milestone, .complete = milestone }, .{}), .{}));
         if (cyclic) try fields.put(a, "error", .{ .string = "graph_cycle: existing relationships violate the declared DAG constraint" });
-        return std.json.Stringify.valueAlloc(alloc, resource, .{});
     }
 
     fn relationalIndexResource(self: *ApiHttpServer, alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, parsed: *const schema_mod.ParsedTableSchema, definition: anytype, request: api_operation.RequestContext) public_table_http.TableApi.ExecuteGetIndexError![]u8 {

@@ -356,6 +356,12 @@ pub const Capture = struct {
         }
     };
 
+    const NativeClock = struct {
+        fn now(_: *anyopaque) u64 {
+            return @import("antfly_platform").time.monotonicNs();
+        }
+    };
+
     /// Called after retained capture; its native clock advance, if any, is
     /// reused. The caller temporarily suppresses retained metadata observation
     /// while this helper stages only the revision sidecars and native clock.
@@ -378,6 +384,12 @@ pub const Capture = struct {
             const owner = (try authority.load(txn)) orelse return error.GraphConstraintNotReady;
             const validation = @import("../graph/dag_validation.zig");
             var budget: validation.Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
+            // Replicas must reach the same ordered result. A local primary
+            // can additionally bound the time its writer spends proving it.
+            if (owner.kind == .native) {
+                budget.clock.now = NativeClock.now;
+                budget.limits.deadline_ns = NativeClock.now(self) +| 5 * std.time.ns_per_s;
+            }
             self.staging = true;
             defer self.staging = false;
             const Handle = switch (@typeInfo(@TypeOf(txn))) {

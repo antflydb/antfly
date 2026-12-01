@@ -1217,15 +1217,7 @@ pub const Operations = struct {
             var probe = std.json.parseFromSlice(Probe, alloc, input.options.relational_topology_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidArgument;
             defer probe.deinit();
             if (probe.value.mode) |mode| {
-                if (std.mem.eql(u8, mode, "dag_activation_candidate") or std.mem.eql(u8, mode, "dag_activation_checkpoint") or std.mem.eql(u8, mode, "dag_activation_source_page") or
-                    std.mem.eql(u8, mode, "dag_activation_job_status") or
-                    std.mem.eql(u8, mode, "dag_activation_job_plan") or
-                    std.mem.eql(u8, mode, "dag_activation_pending_jobs") or std.mem.eql(u8, mode, "dag_authority_revision") or
-                    std.mem.eql(u8, mode, "dag_staged_publication_preview") or
-                    std.mem.eql(u8, mode, "dag_prepared_source") or std.mem.eql(u8, mode, "dag_authority_receipt") or
-                    std.mem.eql(u8, mode, "dag_accepted_vote") or std.mem.eql(u8, mode, "dag_active_domains") or
-                    std.mem.eql(u8, mode, "dag_bound_domains"))
-                {
+                if (dag_activation.isLookupMode(mode)) {
                     if (!dag_activation.isLookupControl(input.options.relational_topology_json) or
                         input.key.len != 0 or input.consistency != .read_index or input.options.restore_staging_scope != null or
                         input.options.restore_staging_plan_id != null or input.options.include_primary_digest or

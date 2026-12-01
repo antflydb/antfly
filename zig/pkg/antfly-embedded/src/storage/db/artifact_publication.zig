@@ -1061,6 +1061,9 @@ pub fn stageRejection(txn: anytype, command: Command, index: u64, reason: Reject
     for (command.sources, 0..) |source, source_index| {
         if (!owners.isSet(source_index)) continue;
         if (!try stageCycleSlot(txn, command, source, .output_cycle, index, &raw)) continue;
+        // Epochs change on unrelated catalog updates. A held downstream
+        // certificate must still observe a later rejection of this output.
+        _ = try stageCycleSlot(txn, graphOutputScope(command), source, .output_cycle, index, &raw);
         try @import("artifact_graph_failure.zig").stage(txn, command, source, index);
     }
 }
@@ -1084,22 +1087,34 @@ pub fn latestGraphCycleForSource(txn: anytype, command: Command, source: Source)
     return readRejectionSlot(txn, &rejectionKeyForSource(command, source, .output_cycle), .output_cycle);
 }
 
+fn graphOutputScope(command: Command) Command {
+    var scope = command;
+    // Real publication authorities always have a positive epoch.
+    scope.authority_epoch = 0;
+    return scope;
+}
+
 /// Point fence for a previously accepted graph output in this Raft history.
 pub const GraphOutputFence = struct {
-    rejection_key: [receipt_prefix.len + 33]u8,
+    rejection_key: RejectionKey,
+    scope_key: RejectionKey,
     accepted_index: u64,
 
     pub fn init(command: Command, source: Source, position: Position) ?GraphOutputFence {
         if (command.producer_kind != .graph or position != .raft) return null;
         return .{
             .rejection_key = rejectionKeyForSource(command, source, .output_cycle),
+            .scope_key = rejectionKeyForSource(graphOutputScope(command), source, .output_cycle),
             .accepted_index = position.raft.index,
         };
     }
 
     pub fn requireCurrent(self: GraphOutputFence, txn: anytype) !void {
-        const rejection = (try readRejectionSlot(txn, &self.rejection_key, .output_cycle)) orelse return;
-        if (rejection.applied_index >= self.accepted_index) return error.EnrichmentSourceChanged;
+        // Older stored failures have only the epoch-bound slot.
+        for ([_]*const RejectionKey{ &self.scope_key, &self.rejection_key }) |key| {
+            const rejection = (try readRejectionSlot(txn, key, .output_cycle)) orelse continue;
+            if (rejection.applied_index >= self.accepted_index) return error.EnrichmentSourceChanged;
+        }
     }
 };
 
@@ -2411,15 +2426,20 @@ test "ordered artifact inventory publication coverage is point bounded idempoten
     new_epoch.authority_epoch += 1;
     new_epoch.publication_digest = new_epoch.digest();
     try stageReceipts(&txn, new_epoch, 20);
+    const held = GraphOutputFence.init(new_epoch, sources[0], .{ .raft = .{ .term = 2, .index = 20 } }).?;
+    try held.requireCurrent(&txn);
     new_epoch.authority_epoch += 1;
     new_epoch.publication_digest = new_epoch.digest();
     try stageRejection(&txn, new_epoch, 21, .graph_cycle);
+    try std.testing.expectError(error.EnrichmentSourceChanged, held.requireCurrent(&txn));
     var stale = (try inspection.inspect(alloc, &txn, graph.namespace, graph.producer_generation, graph.producer_name, sources[0].document_key)).?;
     defer stale.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, stale.manifest_json, "\"output_status\":\"stale\"") != null);
     new_epoch.authority_epoch += 1;
     new_epoch.publication_digest = new_epoch.digest();
     try stageReceipts(&txn, new_epoch, 22);
+    try std.testing.expectError(error.EnrichmentSourceChanged, held.requireCurrent(&txn));
+    try GraphOutputFence.init(new_epoch, sources[0], .{ .raft = .{ .term = 2, .index = 22 } }).?.requireCurrent(&txn);
     var repaired = (try inspection.inspect(alloc, &txn, graph.namespace, graph.producer_generation, graph.producer_name, sources[0].document_key)).?;
     defer repaired.deinit(alloc);
     try std.testing.expect(repaired.last_error_code == null);

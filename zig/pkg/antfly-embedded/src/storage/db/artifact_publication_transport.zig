@@ -528,7 +528,7 @@ test "ordered artifact inventory upload quota preserves authenticated control he
     const full_bytes = encodeQuota(reopened);
     reopened = try decodeQuota(&full_bytes);
     control.publication_digest[0] = 100;
-    try reopened.remove(control);
+    try reopened.remove(control, control.root());
     try std.testing.expectError(error.ResourceLimitExceeded, reopened.add(producer));
     try reopened.add(control);
     const manifest_bytes = try encodeManifestAlloc(std.testing.allocator, control);
