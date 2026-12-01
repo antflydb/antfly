@@ -4301,20 +4301,31 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
     for (size_t di=0;di<2;di++) for(size_t ci=0;ci<sizeof(counts)/sizeof(counts[0]);ci++) {
         @autoreleasepool {
             const size_t dim=dims[di],rows=counts[ci],bytes=rows*vocab*sizeof(float);
-            id<MTLBuffer> weight=[r->device newBufferWithLength:vocab*dim*2 options:MTLResourceStorageModeShared];
+            const size_t weight_bytes = vocab * dim * sizeof(uint16_t);
+            void *mapped_weight = NULL;
+            if (posix_memalign(&mapped_weight, (size_t)getpagesize(), weight_bytes) != 0) return 150;
             id<MTLBuffer> source=[r->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             id<MTLBuffer> later=[r->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             id<MTLBuffer> logits=[r->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
             id<MTLBuffer> embed=[r->device newBufferWithLength:(rows*dim+8)*4 options:MTLResourceStorageModeShared];
-            if(!weight||!source||!later||!logits||!embed)return 150;
-            uint16_t *w=weight.contents;
+            if(!source||!later||!logits||!embed)return 150;
+            uint16_t *w=mapped_weight;
             for(size_t t=7;t<=23;t++)for(size_t d=0;d<dim;d++) {float f=(float)(t*2+(d%17))/8;uint32_t b;memcpy(&b,&f,4);w[t*dim+d]=(uint16_t)(b>>16);}
             float *a=source.contents,*b=later.contents,*out=embed.contents;
             for(size_t i=0;i<rows*vocab;i++){a[i]=-1;b[i]=-1;}
             for(size_t row=0;row<rows;row++){a[row*vocab+(row%2?13:7)]=9;b[row*vocab+(row%2?23:21)]=9;}
             for(size_t i=0;i<rows*dim+8;i++)out[i]=-999;
-            r->linear_weight_buffers[slot]=weight;r->linear_in_dims[slot]=dim;r->linear_out_dims[slot]=vocab;
-            r->linear_weight_dtypes[slot]=TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16;r->linear_slot_prepared[slot]=1;
+            // Exercise the same generation-stamped BF16 declaration as a mapped checkpoint.
+            // Keep the original allocation alive until the no-copy slot is cleared.
+            float *bias = calloc(vocab, sizeof(*bias));
+            if (!bias) return 150;
+            int prepared = termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+                r, slot, mapped_weight, weight_bytes, bias, dim, vocab);
+            free(bias);
+            if (prepared) {
+                fprintf(stderr, "gpu_token_burst prepare dim=%zu rows=%zu rc=%d\n", dim, rows, prepared);
+                return 151;
+            }
             if(termite_metal_decode_runtime_reserve_argmax_rows(r,rows+4,vocab))return 151;
             uint32_t *tokens=r->token_buffer.contents;for(size_t i=0;i<rows+4;i++)tokens[i]=0x1234abcd;
             uint32_t unused=77,first[64],second[64];
@@ -4370,7 +4381,8 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
             if(termite_metal_decode_runtime_begin_frame(r)||termite_metal_decode_runtime_begin_planned_compute_scope(r,TERMITE_METAL_COMPUTE_SOURCE_OTHER,TERMITE_METAL_COMPUTE_REGION_OTHER)||
                 termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(r,(__bridge void*)logits,0,rows,vocab,NULL,0,&unused,2)||termite_metal_decode_runtime_cancel_frame(r))return 168;
             for(size_t row=0;row<rows;row++)if(tokens[row]!=second[row])return 169;
-            r->linear_weight_buffers[slot]=nil;r->linear_slot_prepared[slot]=0;
+            if (termite_metal_decode_runtime_clear_linear_slot(r, slot) != 0) return 171;
+            free(mapped_weight);
             fprintf(stderr,"gpu_token_burst dim=%zu rows=%zu frames=%zu gpu_tokens=pass exact_bf16_embedding=pass ordered_readback=pass canaries=pass fail_closed=pass cancel=pass\n",dim,rows,width);
         }
     }
@@ -4381,21 +4393,20 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
 static int frame_staging_lifetime_check(void) {
     for (int mode = 0; mode < 3; mode++) {
         __weak id<MTLBuffer> slots[2] = {nil, nil};
-        __weak id<MTLComputePipelineState> bias_pipeline = nil;
+        __weak id bias_slot_witness = nil;
         __weak MPSMatrixMultiplication *dot_plan = nil;
         __weak MPSMatrixMultiplication *gemm_plan = nil;
         size_t retained_after_destroy = 0;
         @autoreleasepool {
             termite_metal_decode_runtime *runtime = termite_metal_decode_runtime_create();
             if (!runtime) return 1;
-            bias_pipeline = runtime->linear_bias_pipeline;
             dot_plan = termite_metal_decode_runtime_cached_dot_general_mps_mm(runtime, 4, 4, 4, 1);
             gemm_plan = termite_metal_decode_runtime_cached_gemm_mps_mm(runtime, 4, 4, 4, 0, 1, 1.0f, 0.0f);
             if (!dot_plan || !gemm_plan) return 13;
             float zeros[4] = {0};
             id<MTLBuffer> zero = [runtime->device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
             id<MTLBuffer> output = [runtime->device newBufferWithLength:sizeof(zeros) options:MTLResourceStorageModeShared];
-            if (!zero || !output || !bias_pipeline) return 2;
+            if (!zero || !output || !runtime->linear_bias_pipeline) return 2;
             for (int frame = 0; frame < 2; frame++) {
                 if (termite_metal_decode_runtime_begin_frame(runtime)) return 3;
                 termite_metal_host_staging_slice staging;
@@ -4418,12 +4429,19 @@ static int frame_staging_lifetime_check(void) {
                 }
             }
             if (!slots[0] || !slots[1]) return 10;
+            // The per-library cache also owns the real PSO. Give this runtime
+            // slot its own witness after encoding, so a leaked reference is observable.
+            id witness = [NSObject new];
+            runtime->linear_bias_pipeline = witness;
+            bias_slot_witness = witness;
+            witness = nil;
+            if (!bias_slot_witness) return 14;
             termite_metal_decode_runtime_destroy(runtime);
             if (mode != 0) for (size_t i = 0; i < 4; i++) if (((float *)output.contents)[i] != 0) return 11;
         }
         for (size_t i = 0; i < 2; i++) retained_after_destroy += slots[i] != nil;
-        fprintf(stderr, "FRAME_STAGING_LIFETIME mode=%d retained_buffers=%zu bias_pipeline_retained=%d mps_plans_retained=%d\n", mode, retained_after_destroy, bias_pipeline != nil, (dot_plan != nil) + (gemm_plan != nil));
-        if (retained_after_destroy || bias_pipeline != nil || dot_plan != nil || gemm_plan != nil) return 12;
+        fprintf(stderr, "FRAME_STAGING_LIFETIME mode=%d retained_buffers=%zu bias_slot_retained=%d mps_plans_retained=%d\n", mode, retained_after_destroy, bias_slot_witness != nil, (dot_plan != nil) + (gemm_plan != nil));
+        if (retained_after_destroy || bias_slot_witness != nil || dot_plan != nil || gemm_plan != nil) return 12;
     }
     return 0;
 }

@@ -844,16 +844,17 @@ pub const GraphPhase = struct {
             if (layout.shared_head_workspace) |span| span.bytes else 0,
             if (layout.fused_head_workspace) |span| span.bytes else 0,
         );
-        // Layer outputs are dead when the final norm runs. Only the terminal
-        // head bank and any projection staging remain concurrent with its mirror.
         const norm_weight_bytes = if (layout.norm_weight_workspace) |span| span.bytes else 0;
         var offset = try StorageLayout.aligned(@max(head_bytes, norm_weight_bytes));
-        if (layout.projection_staging) |span| {
-            const staging_start = span.offset - prefix;
-            const staging_end = try std.math.add(usize, staging_start, span.bytes);
-            if (offset < staging_end and try std.math.add(usize, offset, bytes) > staging_start)
-                offset = try StorageLayout.aligned(staging_end);
-        }
+        // Final norm reads the last residual while writing its BF16 mirror.
+        // Either alternating output can hold that residual. Projection staging
+        // follows the outputs in address order and can remain live at the head.
+        for ([_]?StorageLayout.Span{ layout.ffn_outputs, layout.projection_staging }) |region| if (region) |span| {
+            const start = span.offset - prefix;
+            const end = try std.math.add(usize, start, span.bytes);
+            if (offset < end and try std.math.add(usize, offset, bytes) > start)
+                offset = try StorageLayout.aligned(end);
+        };
         layout.final_norm_mirror = try layout.declareLayerRegion(offset, bytes);
     }
 
@@ -1723,6 +1724,57 @@ test "bounded CUDA decoder funds one stable attention workspace for both packets
     owner.storage_layout = layout;
     owner.metadata.ptr += 1;
     try std.testing.expectError(error.InvalidExecutionPlan, owner.bindAttentionWorkspace(tail.len));
+}
+
+test "bounded CUDA decoder final norm mirror clears both residual slots at the dense packet transition" {
+    const rows = 16;
+    const positions: [rows * 3]u32 = @splat(0);
+    for ([_]usize{ 4925, 5053, 5181 }, [_]usize{ 13, 12, 12 }) |horizon, first| {
+        const ends: [rows]usize = @splat(horizon);
+        var counts: [rows]usize = undefined;
+        const packets = paged_attention.graphPackets(&ends, 16, &counts).?;
+        try std.testing.expectEqual(first, packets.first);
+        var phase: GraphPhase = undefined;
+        try phase.initInto(.{
+            .epoch = 1,
+            .key = &.{1},
+            .positions = &positions,
+            .rows = rows,
+            .hidden = 1024,
+            .vocab = 248320,
+            .future_tokens = horizon,
+            .head_storage = .{ .shared_layer_packets = rows },
+            .attention_geometry = .{ .heads = 8, .kv_heads = 2, .dim = 256 },
+            .attention_first_rows = packets.first,
+            .attention_q_gate = true,
+            .attention_layers = 1,
+            .recurrent_layers = 1,
+            .recurrent_heads = .{ .key = 16, .value = 16 },
+            .ffn_intermediate = 3584,
+        });
+        try phase.prepareWorkspace(.{
+            .attention_chunk128 = false,
+            .recurrent_scratch = true,
+            .compact_ffn = false,
+            .layer_norm = true,
+            .final_norm_mirror = true,
+            .projection_staging = true,
+        });
+        const layout = phase.storage_layout;
+        const head = layout.shared_head_workspace.?;
+        const mirror = layout.final_norm_mirror.?;
+        const staging = layout.projection_staging.?;
+        const outputs = layout.ffn_outputs.?;
+        const head_end = head.offset + head.bytes;
+        if (horizon == 5053) {
+            // The head ends partway through the second residual slot here.
+            try std.testing.expect(head_end > outputs.offset + outputs.bytes / 2 and head_end < outputs.offset + outputs.bytes);
+            try std.testing.expect(mirror.offset == outputs.offset + outputs.bytes);
+        } else try std.testing.expectEqual(head_end, mirror.offset);
+        try std.testing.expect(mirror.offset >= outputs.offset + outputs.bytes or mirror.offset + mirror.bytes <= outputs.offset);
+        try std.testing.expect(mirror.offset >= head_end and mirror.offset + mirror.bytes <= staging.offset);
+        try std.testing.expectEqual(staging.offset + staging.bytes, layout.metadata_bytes);
+    }
 }
 
 test "bounded CUDA decoder shares declared attention and recurrent workspace" {
