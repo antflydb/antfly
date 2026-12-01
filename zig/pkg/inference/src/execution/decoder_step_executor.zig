@@ -883,7 +883,7 @@ pub const Executor = struct {
             return owned;
         }
 
-        fn build(self: *Executor, key: *Key, claimed: []const runtime.scheduler.native_generate.StepItem, items: []MixedBatchDecodeItem, manager: *@import("../runtime/kv/manager.zig").KvManager, storage: *@import("../runtime/kv/storage_runtime.zig").KvStorageRuntime, embedding_out: *?ops.CT, head_out: *?ops.CT, comptime reserve: bool, decline_code: *CudaGraphDecline) !?Info {
+        fn build(self: *Executor, key: *Key, claimed: []const runtime.scheduler.native_generate.StepItem, items: []MixedBatchDecodeItem, manager: *@import("../runtime/kv/manager.zig").KvManager, storage: *@import("../runtime/kv/storage_runtime.zig").KvStorageRuntime, embedding_out: *?ops.CT, head_out: *?ops.CT, attention_layers: *[128]usize, comptime reserve: bool, decline_code: *CudaGraphDecline) !?Info {
             const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
             const attention = @import("../ops/cuda/paged_attention_bf16.zig");
             const graph = @import("../ops/cuda/bounded_decode_graph.zig");
@@ -976,17 +976,15 @@ pub const Executor = struct {
             const vendor_workspace = C.lightOnGraphVendorWorkspace(self.context.cb, reserve and !scalar) orelse return decline(decline_code, .unstable_weight_or_workspace);
             try key.add(vendor_workspace.ptr);
             try key.add(vendor_workspace.len);
-            var attention_layers: [128]usize = undefined;
             var attention_count: usize = 0;
             const first_cache = &items[0].state.qwen35_linear_cache.?;
             const recurrent_page_key_start = key.len;
             for (first_cache.layers, 0..) |*layer, layer_index| {
                 if (!self.context.gpt_config.layerUsesQwen35LinearAttention(layer_index)) {
                     if (attention_count == attention_layers.len) return decline(decline_code, .incompatible_layer_state);
-                    // Native attention addresses the compact full-attention KV
-                    // layers; recurrent decoder layers have no KV storage slot.
+                    // Follow the model's physical slot mapping. With compact KV
+                    // disabled, full attention retains its original layer number.
                     attention_layers[attention_count] = self.context.gpt_config.compactQwen35KvStorageLayerIndex(layer_index) orelse return decline(decline_code, .incompatible_layer_state);
-                    if (scalar and attention_layers[attention_count] != attention_count) return decline(decline_code, .incompatible_layer_state);
                     attention_count += 1;
                     continue;
                 }
@@ -1054,6 +1052,7 @@ pub const Executor = struct {
             if (scalar) {
                 var block_words: [128 * 5]u64 = undefined;
                 const count = (try C.lightOnScalarKvWords(self.context.cb, storage, items[0].state.sequence_id.?, items[0].kv_sequence_len, max_future, attention_layers[0..attention_count], &block_words)) orelse return decline(decline_code, .unbacked_kv_pages);
+                for (attention_layers[0..attention_count]) |slot| try key.add(slot);
                 for (block_words[0..count]) |word| try key.add(word);
             }
             return .{ .scalar_partition = scalar_partition, .attention_first_rows = first_rows, .block_counts = block_counts, .max_future = max_future, .minimum_remaining_tokens = minimum_remaining_tokens, .attention_count = attention_count, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start };
@@ -1102,7 +1101,8 @@ pub const Executor = struct {
         var head_out: ?ops.CT = null;
         defer if (head_out) |value| self.context.cb.free(value);
         var decline_code: CudaGraphDecline = .admission_or_revalidation;
-        const recipe = (try CapturedGraphRecipe.build(self, &key, claimed, items, manager, storage, &embedding_out, &head_out, true, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
+        var attention_layers: [128]usize = undefined;
+        const recipe = (try CapturedGraphRecipe.build(self, &key, claimed, items, manager, storage, &embedding_out, &head_out, &attention_layers, true, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
         const embedding = embedding_out.?;
         const head = head_out.?;
         const max_future = recipe.max_future;
@@ -1158,7 +1158,7 @@ pub const Executor = struct {
             platform.sync.lockYielding(kv_lock);
             kv_held = true;
             var verified_key = CapturedGraphRecipe.Key{ .words = key.words, .verification_len = key.len };
-            const verified = (try CapturedGraphRecipe.build(self, &verified_key, claimed, items, manager, storage, &embedding_out, &head_out, false, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
+            const verified = (try CapturedGraphRecipe.build(self, &verified_key, claimed, items, manager, storage, &embedding_out, &head_out, &attention_layers, false, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
             const current_positions = first_context.mrope_positions orelse return self.declineLightOnGraph(.admission_or_revalidation);
             if (scalar or attention_page_key_start != null) {
                 for (items, attention_tokens[0..items.len]) |item, tokens| {
@@ -1249,7 +1249,7 @@ pub const Executor = struct {
             defer owner.capture_block_counts = &.{};
             try graph.run(&render, Render.run);
         }
-        graph.noteKvTokens(storage, render.max_tokens);
+        graph.noteKvTokens(storage, render.max_tokens, attention_layers[0..attention_count]);
         try graph.read(&burst, first, second);
         try self.context.cb.checkExecutionControl();
         burst.noteCompleted();

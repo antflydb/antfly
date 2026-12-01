@@ -4319,7 +4319,7 @@ pub const CudaCompute = struct {
                 });
             };
         }
-        pub fn noteKvTokens(self: *@This(), storage: *kv_storage_runtime.KvStorageRuntime, max_tokens: usize) void {
+        pub fn noteKvTokens(self: *@This(), storage: *kv_storage_runtime.KvStorageRuntime, max_tokens: usize, attention_layers: []const usize) void {
             const hook = storage.device_write_hook orelse return;
             if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return;
             const device: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
@@ -4329,10 +4329,11 @@ pub const CudaCompute = struct {
                 // Record the same physical mutation versions as the ordinary
                 // suffix hook when replay bypasses its two host invocations.
                 if (self.launch_route != .replayed) return;
-                device.revision += 2 * owner.attention_layers;
-                // F16 storage uses compact, shared layer IDs; only prepared
-                // full-attention layers were written by this one-page graph.
-                for (0..owner.attention_layers) |index| {
+                std.debug.assert(attention_layers.len == owner.attention_layers);
+                device.revision += 2 * attention_layers.len;
+                // Only the F16 slots bound by this recipe were written. The
+                // public reader supports both compact and original layer IDs.
+                for (attention_layers) |index| {
                     const key = CudaKvDeviceStorage.key(0, index) catch unreachable;
                     const layer = device.layers.getPtr(key) orelse unreachable;
                     layer.token_count = @max(layer.token_count, max_tokens);
@@ -61793,6 +61794,32 @@ test "CUDA reader replays one executable after staged follower replacement" {
     try std.testing.expectEqual(@as(u32, 7), table.blocks[2]);
     try std.testing.expectEqual(@as(u32, 12), table.pages[1].tokens);
     try std.testing.expectEqualSlices(u32, next.positions, &positions);
+}
+
+test "scalar CUDA replay publishes only its bound full-attention KV layers" {
+    const a = std.testing.allocator;
+    const compute = try a.create(CudaCompute);
+    defer a.destroy(compute);
+    compute.bounded_decode_graph = .{ .scalar_partition = .{ .chunk_size = 32, .chunk_count = 3 }, .attention_layers = 2 };
+    var device = CudaKvDeviceStorage{ .allocator = a, .compute = compute, .dtype = .f16 };
+    defer device.layers.deinit(a);
+    var storage: kv_storage_runtime.KvStorageRuntime = undefined;
+    storage.device_write_hook = device.hook();
+    for ([_][2]usize{ .{ 0, 1 }, .{ 3, 7 } }) |slots| {
+        device.revision = 1;
+        device.layers.clearRetainingCapacity();
+        for (0..8) |slot| try device.layers.put(a, try device.layerKey(1, slot), .{ .token_count = 19 });
+        var claim = CudaCompute.BoundedDecodeClaim{ .compute = compute, .head_destination = null, .launch_route = .recorded_and_launched };
+        claim.noteKvTokens(&storage, 21, &slots);
+        try std.testing.expectEqual(@as(u64, 1), device.revision);
+        claim.launch_route = .replayed;
+        claim.noteKvTokens(&storage, 23, &slots);
+        try std.testing.expectEqual(@as(u64, 5), device.revision);
+        for (0..8) |slot| {
+            const expected: usize = if (std.mem.indexOfScalar(usize, &slots, slot) != null) 23 else 19;
+            try std.testing.expectEqual(expected, device.layers.get(try device.layerKey(1, slot)).?.token_count);
+        }
+    }
 }
 
 test "CUDA KV typed mutation refuses copied hook table before invalid context cast" {
