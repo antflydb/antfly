@@ -187,13 +187,13 @@ test "sparse ruled forms use bounded overlapping crops and require every referen
     };
     var image: [64 * 384 * 4]u8 = @splat(255);
     for (8..375) |y| {
-        image[(y * 64 + 7) * 4] = 0;
-        image[(y * 64 + 56) * 4] = 0;
+        image[(y * 64 + 15) * 4] = 0;
+        image[(y * 64 + 45) * 4] = 0;
     }
     const result = (try plan(&image, 64, 384, 256, 8, Owner{})).?;
     try std.testing.expect(result.count > 1);
     try std.testing.expect(try plan(&image, 64, 384, 256, 1, Owner{}) == null);
-    for (8..375) |y| for ([_]u32{ 7, 56 }) |x| {
+    for (8..375) |y| for ([_]u32{ 15, 45 }) |x| {
         const included = for (result.boxes[0..result.count]) |box| {
             if (x >= box.left and x < box.right and y >= box.top and y < box.bottom) break true;
         } else false;
