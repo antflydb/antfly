@@ -112,6 +112,7 @@ pub const Record = struct {
     /// handoff the old holder cannot publish, so its lease is void.
     lease_term: u64 = 0,
     /// Replicated stores keep results in separate chunk rows.
+    consecutive_failures: u32 = 0,
     result_parts: u32 = 0,
     result_digest: []const u8 = "",
 
@@ -123,6 +124,8 @@ pub const Record = struct {
                 if (self.delegation == null) break :emit;
             } else if (comptime std.mem.eql(u8, name, "lease_term")) {
                 if (self.lease_term == 0) break :emit;
+            } else if (comptime std.mem.eql(u8, name, "consecutive_failures")) {
+                if (self.consecutive_failures == 0) break :emit;
             } else if (comptime std.mem.eql(u8, name, "result_parts")) {
                 if (self.result_parts == 0) break :emit;
             } else if (comptime std.mem.eql(u8, name, "result_digest")) {
@@ -132,6 +135,10 @@ pub const Record = struct {
             try writer.write(@field(self, name));
         }
         try writer.endObject();
+    }
+
+    pub fn backgroundEnabled(self: Record) bool {
+        return if (self.delegation) |value| value.background else false;
     }
 
     pub fn terminal(self: Record) bool {
@@ -147,13 +154,13 @@ pub const Record = struct {
 /// the live user manager, so deletion, expiry or revocation of the key, or
 /// recreation of the user, stops the job.
 pub const Delegation = struct {
+    /// Synchronous calls retain the admitted scope but have their own worker.
+    background: bool = true,
     /// `basic:<user>`, `api-key:<id>`, or the auth-disabled service principal.
     principal: []const u8,
     username: []const u8 = "",
     /// Hex user incarnation bound at admission.
     instance: []const u8 = "",
-    /// Authenticated metadata at admission; drives inference attribution.
-    metadata_json: []const u8 = "",
     /// Tables named by the request. Background passes read nothing else, so
     /// a grant added later cannot widen the job.
     tables: []const []const u8 = &.{},
@@ -635,7 +642,10 @@ pub const Store = struct {
     /// before another advance may supersede it. A lease granted under an
     /// older metadata term is void: its holder can no longer publish.
     pub fn begin(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: []const u8, lease_ms: u64) !?Begin {
-        const now = nowMillis();
+        return self.beginAt(arena, job_id, owner, lease_ms, nowMillis());
+    }
+
+    fn beginAt(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: []const u8, lease_ms: u64, now: u64) !?Begin {
         lock(&self.mutex);
         defer self.mutex.unlock();
         const term = try self.currentTerm();
@@ -643,6 +653,7 @@ pub const Store = struct {
         var record = snapshot.record;
         if (record.terminal()) return .{ .terminal = record };
         if (record.state == .running and now < record.lease_until_ms and record.lease_term == term) return .{ .busy = record };
+        if (record.backgroundEnabled() and record.not_before_ms > now and !record.cancel_requested) return .{ .busy = record };
         if (record.cancel_requested) {
             record.state = .cancelled;
             record.last_error = "cancel_requested";
@@ -683,12 +694,13 @@ pub const Store = struct {
         record.result = outcome.result;
         record.last_error = if (record.state == .cancelled) "cancel_requested" else outcome.last_error;
         record.not_before_ms = 0;
-        if (record.state == .queued and outcome.last_error != null) {
-            if (record.attempt >= max_attempts) {
+        if (record.backgroundEnabled() and record.state == .queued and outcome.last_error != null) {
+            record.consecutive_failures +|= 1;
+            if (record.consecutive_failures >= max_attempts) {
                 record.state = .failed;
                 record.last_error = "retry_limit_exceeded";
-            } else record.not_before_ms = now +| retryBackoffMs(record.attempt);
-        }
+            } else record.not_before_ms = now +| retryBackoffMs(record.consecutive_failures - 1);
+        } else record.consecutive_failures = 0;
         record.advances += 1;
         record.lease_until_ms = 0;
         record.updated_at_ms = now;
@@ -710,6 +722,7 @@ pub const Store = struct {
         const snapshot = (try self.readLocked(arena, claimed.job_id, claimed.owner)) orelse return error.NotFound;
         var record = snapshot.record;
         if (record.attempt != claimed.attempt or record.state != .running or record.cancel_requested or record.lease_term != claimed.lease_term) return null;
+        record.consecutive_failures = 0;
         record.phase = outcome.phase;
         record.request = outcome.request;
         record.result = outcome.result;
@@ -783,12 +796,14 @@ pub const Store = struct {
     /// Next due row of this agent namespace from the replicated schedule
     /// index: runnable work (queued past `not_before_ms`, or a lapsed lease)
     /// or an expired record to delete. Expired rows are deleted here
-    /// and skipped. Returns null after a full sweep of the current page.
-    pub fn nextDue(self: *Store, arena: std.mem.Allocator) !?Record {
+    /// and skipped. Stop at the end of the index even if the batch has room.
+    pub fn dueReplicated(self: *Store, arena: std.mem.Allocator, now: u64, limit: usize) ![]Record {
+        var out: std.ArrayList(Record) = .empty;
+        if (limit == 0) return &.{};
         const contract = @import("../metadata/job_state.zig");
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const source = self.agentSource() orelse return null;
+        const source = self.agentSource() orelse return &.{};
         const term = try self.currentTerm();
         for (0..2) |_| {
             try self.refreshPageLocked(source);
@@ -802,7 +817,7 @@ pub const Store = struct {
                 const work = scratch.allocator();
                 const bytes = row.value;
                 const state = try contract.ownerState(work, bytes);
-                const now = nowMillis();
+                if (!contract.active(state) and state.maintenance_not_before_ms > now) continue;
                 if (state.expires_at_ms != 0 and state.expires_at_ms <= now and
                     !(state.state == .running and state.lease_until_ms > now))
                 {
@@ -829,11 +844,17 @@ pub const Store = struct {
                 if (!contract.active(state)) continue;
                 var record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
                 decodeAgentOwner(&record);
-                return record;
+                try out.append(arena, record);
+                if (out.items.len == limit) return out.toOwnedSlice(arena);
             }
-            if (self.replicated_after == null) return null;
+            if (self.replicated_after == null) break;
         }
-        return null;
+        return out.toOwnedSlice(arena);
+    }
+
+    pub fn nextDue(self: *Store, arena: std.mem.Allocator) !?Record {
+        const records = try self.dueReplicated(arena, nowMillis(), 1);
+        return if (records.len > 0) records[0] else null;
     }
 
     pub fn cleanupExpiredJobs(self: *Store) void {
@@ -950,12 +971,15 @@ pub const Store = struct {
         var joined: std.ArrayListUnmanaged(u8) = .empty;
         try joined.ensureTotalCapacityPrecise(arena, @as(usize, record.result_parts) * result_chunk_bytes);
         for (0..record.result_parts) |index| {
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            const work = scratch.allocator();
             var key_buf: [192]u8 = undefined;
-            const chunk_bytes = (try source.get(arena, try self.chunkKey(&key_buf, record.job_id, record.result_digest, index))) orelse {
+            const chunk_bytes = (try source.get(work, try self.chunkKey(&key_buf, record.job_id, record.result_digest, index))) orelse {
                 record.result = null;
                 return record;
             };
-            const chunk = std.json.parseFromSliceLeaky(ResultChunk, arena, chunk_bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| {
+            const chunk = std.json.parseFromSliceLeaky(ResultChunk, work, chunk_bytes, .{ .ignore_unknown_fields = true }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 record.result = null;
                 return record;
@@ -998,6 +1022,9 @@ pub const Store = struct {
         } else if (std.mem.eql(u8, stored.owner, auth_disabled_owner) or std.mem.startsWith(u8, stored.owner, escaped_owner)) {
             stored.owner = try std.mem.concat(arena, u8, &.{ escaped_owner, stored.owner });
         }
+        // A request-driven job needs a maintenance visit only at expiry.
+        // Keep its explicit poll/advance backoff independent of the due index.
+        if (!stored.backgroundEnabled() and !stored.terminal()) stored.maintenance_not_before_ms = stored.expires_at_ms;
         stored.result_parts = 0;
         stored.result_digest = "";
         if (record.result) |result| if (result.len > 2) {
@@ -1017,20 +1044,23 @@ pub const Store = struct {
             var index: usize = 0;
             var offset: usize = 0;
             while (offset < result.len) : (index += 1) {
+                var scratch = std.heap.ArenaAllocator.init(self.alloc);
+                defer scratch.deinit();
+                const work = scratch.allocator();
                 const end = @min(result.len, offset + result_chunk_bytes);
                 const encoded_len = std.base64.standard.Encoder.calcSize(end - offset);
-                const data = try arena.alloc(u8, encoded_len);
+                const data = try work.alloc(u8, encoded_len);
                 _ = std.base64.standard.Encoder.encode(data, result[offset..end]);
-                const chunk = try std.json.Stringify.valueAlloc(arena, ResultChunk{
+                const chunk = try std.json.Stringify.valueAlloc(work, ResultChunk{
                     .owner = stored.owner,
                     .expires_at_ms = stored.expires_at_ms,
                     .data = data,
                 }, .{});
                 var key_buf: [192]u8 = undefined;
                 const key = try self.chunkKey(&key_buf, record.job_id, stored.result_digest, index);
-                const existing = try source.get(arena, key);
+                const existing = try source.get(work, key);
                 if (existing) |bytes| {
-                    const previous = try std.json.parseFromSliceLeaky(ResultChunk, arena, bytes, .{ .ignore_unknown_fields = true });
+                    const previous = try std.json.parseFromSliceLeaky(ResultChunk, work, bytes, .{ .ignore_unknown_fields = true });
                     if (previous.expires_at_ms >= stored.expires_at_ms and std.mem.eql(u8, previous.data, data)) {
                         offset = end;
                         continue;
@@ -1108,7 +1138,7 @@ pub const Store = struct {
         }
         const slot = self.meta.getOrPutAssumeCapacity(stable_key);
         if (slot.found_existing) self.alloc.free(slot.value_ptr.owner);
-        slot.value_ptr.* = .{ .owner = owner, .active = !record.terminal(), .runnable_at = if (record.delegation != null and !record.terminal()) @max(record.not_before_ms, record.lease_until_ms) else null, .expires_at = @max(record.expires_at_ms, if (record.state == .running) record.lease_until_ms else 0) };
+        slot.value_ptr.* = .{ .owner = owner, .active = !record.terminal(), .runnable_at = if (record.backgroundEnabled() and !record.terminal()) @max(record.not_before_ms, record.lease_until_ms) else null, .expires_at = @max(record.expires_at_ms, if (record.state == .running) record.lease_until_ms else 0) };
         return true;
     }
 };
@@ -1598,7 +1628,8 @@ test "research job replicated store fences a superseded leader, chunks results a
     try std.testing.expect(backed_off.not_before_ms > nowMillis());
 
     // A result larger than one metadata value round-trips through chunks.
-    const third = (try new_leader.begin(arena, "rsj_handoff", "alice", 60_000)).?.started;
+    try std.testing.expect((try new_leader.beginAt(arena, "rsj_handoff", "alice", 60_000, backed_off.not_before_ms - 1)).? == .busy);
+    const third = (try new_leader.beginAt(arena, "rsj_handoff", "alice", 60_000, backed_off.not_before_ms)).?.started;
     const large = try arena.alloc(u8, result_chunk_bytes * 2 + 17);
     @memset(large, 'x');
     large[0] = '"';
@@ -1645,15 +1676,14 @@ test "research job replicated rows are deleted at expiry, or deferred while dele
     var arena_impl = std.heap.ArenaAllocator.init(a);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    var store = Store.init(a, .{ .namespace = .retrieval, .retention_ms = 1 });
+    var store = Store.init(a, .{ .namespace = .retrieval, .retention_ms = 60_000 });
     defer store.deinit();
     try store.attachReplicated(backend.capability());
     try store.prepareReplicatedLeadership(1);
     a.free(try store.create(a, "rsj_expiring", "alice", "q", "{}"));
     // An abandoned queued job must release its active quota at expiry.
-    const deadline = nowMillis() + 50;
-    while (nowMillis() <= deadline and nowMillis() < (try store.loadForDriver(arena, "rsj_expiring")).?.expires_at_ms + 1) {}
-    try std.testing.expect((try store.nextDue(arena)) == null);
+    const expires = (try store.loadForDriver(arena, "rsj_expiring")).?.expires_at_ms;
+    try std.testing.expectEqual(@as(usize, 0), (try store.dueReplicated(arena, expires, 8)).len);
     try std.testing.expect((try store.load(arena, "rsj_expiring", "alice")) == null);
     // The row is gone from the authority, not replaced by a marker.
     try std.testing.expect((try backend.capability().get(arena, agent_retrieval_prefix ++ "rsj_expiring")) == null);
@@ -1662,15 +1692,14 @@ test "research job replicated rows are deleted at expiry, or deferred while dele
     // maintenance check is pushed out instead of being revisited every tick.
     backend.deletions_unsupported = true;
     a.free(try store.create(a, "rsj_deferred", "alice", "q", "{}"));
-    _ = (try store.requestCancel(arena, "rsj_deferred", "alice")).?;
-    const deferred_deadline = nowMillis() + 50;
-    while (nowMillis() <= deferred_deadline and nowMillis() < (try store.loadForDriver(arena, "rsj_deferred")).?.expires_at_ms + 1) {}
-    const before = nowMillis();
-    try std.testing.expect((try store.nextDue(arena)) == null);
+    const cancelled = (try store.requestCancel(arena, "rsj_deferred", "alice")).?;
+    try std.testing.expectEqual(@as(usize, 0), (try store.dueReplicated(arena, cancelled.expires_at_ms, 8)).len);
     const kept = (try store.loadForDriver(arena, "rsj_deferred")).?;
-    try std.testing.expect(kept.maintenance_not_before_ms >= before + deletion_retry_ms);
+    try std.testing.expectEqual(cancelled.expires_at_ms + deletion_retry_ms, kept.maintenance_not_before_ms);
     backend.deletions_unsupported = false;
-    try std.testing.expect((try store.nextDue(arena)) == null);
+    try std.testing.expectEqual(@as(usize, 0), (try store.dueReplicated(arena, kept.maintenance_not_before_ms - 1, 8)).len);
+    try std.testing.expect((try store.loadForDriver(arena, "rsj_deferred")) != null);
+    try std.testing.expectEqual(@as(usize, 0), (try store.dueReplicated(arena, kept.maintenance_not_before_ms, 8)).len);
     try std.testing.expect((try store.loadForDriver(arena, "rsj_deferred")) == null);
 
     // Retrieval rows never surface through the research namespace.
@@ -1680,7 +1709,9 @@ test "research job replicated rows are deleted at expiry, or deferred while dele
     try research.prepareReplicatedLeadership(1);
     a.free(try store.create(a, "rsj_live", "alice", "q", "{}"));
     try std.testing.expect((try research.load(arena, "rsj_live", "alice")) == null);
-    try std.testing.expectEqualStrings("rsj_live", (try store.nextDue(arena)).?.job_id);
+    const batch = try store.dueReplicated(arena, nowMillis(), 8);
+    try std.testing.expectEqual(@as(usize, 1), batch.len);
+    try std.testing.expectEqualStrings("rsj_live", batch[0].job_id);
 }
 
 test "research job local driver selects only delegated jobs past their backoff" {
@@ -1701,4 +1732,41 @@ test "research job local driver selects only delegated jobs past their backoff" 
     try std.testing.expectEqualStrings("rsj_driven", runnable[0].job_id);
     try std.testing.expectEqual(@as(u64, 5_000), retryBackoffMs(0));
     try std.testing.expectEqual(@as(u64, 10 * std.time.ms_per_min), retryBackoffMs(30));
+}
+
+test "research job retry budget counts consecutive background failures" {
+    const a = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var store = Store.init(a, .{});
+    defer store.deinit();
+    const failure: Outcome = .{ .state = .queued, .phase = "plan", .request = "{}", .result = "{}", .last_error = "RateLimit" };
+    const progress: Outcome = .{ .state = .queued, .phase = "research", .request = "{}", .result = "{}" };
+    const id = "rsj_retry";
+    a.free(try store.createDelegated(a, id, "alice", "q", "{}", null, .{ .principal = "basic:alice" }));
+    for (0..max_attempts) |_| {
+        const claimed = (try store.begin(arena, id, "alice", 60000)).?.started;
+        _ = try store.finish(arena, claimed, progress);
+    }
+    const first = (try store.begin(arena, id, "alice", 60000)).?.started;
+    const backed_off = try store.finish(arena, first, failure);
+    try std.testing.expectEqual(JobState.queued, backed_off.state);
+    try std.testing.expectEqual(retryBackoffMs(0), backed_off.not_before_ms - backed_off.updated_at_ms);
+    const second = (try store.beginAt(arena, id, "alice", 60000, backed_off.not_before_ms)).?.started;
+    _ = try store.checkpoint(arena, second, progress, 60000);
+    try std.testing.expectEqual(@as(u32, 1), (try store.finish(arena, second, failure)).consecutive_failures);
+    for (1..max_attempts) |_| {
+        const due = (try store.load(arena, id, "alice")).?.not_before_ms;
+        const claimed = (try store.beginAt(arena, id, "alice", 60000, due)).?.started;
+        _ = try store.finish(arena, claimed, failure);
+    }
+    try std.testing.expectEqual(JobState.failed, (try store.load(arena, id, "alice")).?.state);
+
+    // A synchronous call retains its scope but only its caller can start it.
+    a.free(try store.createDelegated(a, "rsj_sync", "alice", "q", "{}", null, .{ .principal = "basic:alice", .background = false }));
+    try std.testing.expectEqual(@as(usize, 0), (try store.runnableLocal(arena, nowMillis(), 8)).len);
+    const sync = (try store.begin(arena, "rsj_sync", "alice", 60000)).?.started;
+    const retryable = try store.finish(arena, sync, failure);
+    try std.testing.expectEqual(@as(u64, 0), retryable.not_before_ms);
 }

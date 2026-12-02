@@ -125,6 +125,7 @@ pub const InputRequired = struct {
 };
 
 pub const ToolOutcome = union(enum) {
+    requires_tasks: []const u8,
     complete: CallToolResult,
     input_required: InputRequired,
     task: tasks.Task,
@@ -761,7 +762,7 @@ pub const Server = struct {
         if (self.task_provider) |provider| {
             if (std.mem.eql(u8, method, "tasks/get") or std.mem.eql(u8, method, "tasks/update") or std.mem.eql(u8, method, "tasks/cancel")) {
                 if (!modern or !envelope.client.tasks) {
-                    return .{ .response = try missingCapabilityResponse(alloc, id, .tasks) };
+                    return .{ .response = try missingCapabilityResponse(alloc, id, .tasks, null) };
                 }
                 return .{ .response = try self.taskMethod(alloc, id, method, params, provider) };
             }
@@ -884,12 +885,13 @@ pub const Server = struct {
         };
         const outcome = try tool.handler.invoke(alloc, args, context);
         switch (outcome) {
+            .requires_tasks => |message| return missingCapabilityResponse(alloc, id, .tasks, message),
             .complete => |called| {
                 const result = try self.budgetedToolResult(alloc, called, modern);
                 return try successResponse(alloc, id, result);
             },
             .input_required => |required| {
-                if (!modern) return try missingCapabilityResponse(alloc, id, .elicitation);
+                if (!modern) return try missingCapabilityResponse(alloc, id, .elicitation, null);
                 if (required.input_requests == null and required.request_state == null) return error.UndeclaredClientInput;
                 if (required.input_requests) |requests| try validateInputRequests(requests, envelope.client);
                 var result = std.json.ObjectMap.empty;
@@ -899,14 +901,13 @@ pub const Server = struct {
                 return try successResponse(alloc, id, .{ .object = result });
             },
             .task => |task| {
-                if (!modern or !envelope.client.tasks) return try missingCapabilityResponse(alloc, id, .tasks);
+                if (!modern or !envelope.client.tasks) return try missingCapabilityResponse(alloc, id, .tasks, null);
                 if (!tasks.validTaskId(task.task_id)) return error.InvalidTaskId;
                 // A CreateTaskResult never carries the outcome itself.
                 var created = task;
                 created.result = null;
                 created.failure = null;
                 created.input_requests = null;
-                if (created.status != .working) created.status = .working;
                 return try successResponse(alloc, id, try tasks.taskValue(alloc, created, "task", null));
             },
         }
@@ -1036,7 +1037,13 @@ pub const Server = struct {
             var content = std.json.ObjectMap.empty;
             try content.put(alloc, "uri", .{ .string = requested });
             try content.put(alloc, "mimeType", .{ .string = resolved.mime_type });
-            try content.put(alloc, "text", .{ .string = resolved.content });
+            if (std.mem.startsWith(u8, resolved.mime_type, "text/") and std.unicode.utf8ValidateSlice(resolved.content)) {
+                try content.put(alloc, "text", .{ .string = resolved.content });
+            } else {
+                const encoder = std.base64.standard.Encoder;
+                const buffer = try alloc.alloc(u8, encoder.calcSize(resolved.content.len));
+                try content.put(alloc, "blob", .{ .string = encoder.encode(buffer, resolved.content) });
+            }
             var contents = std.json.Array.init(alloc);
             try contents.append(.{ .object = content });
             var result = std.json.ObjectMap.empty;
@@ -1050,7 +1057,7 @@ pub const Server = struct {
 
 const MissingCapability = enum { tasks, elicitation };
 
-fn missingCapabilityResponse(alloc: std.mem.Allocator, id: std.json.Value, capability: MissingCapability) !std.json.Value {
+fn missingCapabilityResponse(alloc: std.mem.Allocator, id: std.json.Value, capability: MissingCapability, message_override: ?[]const u8) !std.json.Value {
     var required = std.json.ObjectMap.empty;
     switch (capability) {
         .tasks => {
@@ -1067,7 +1074,7 @@ fn missingCapabilityResponse(alloc: std.mem.Allocator, id: std.json.Value, capab
     var data = std.json.ObjectMap.empty;
     try data.put(alloc, "requiredCapabilities", .{ .object = required });
     try data.put(alloc, "protocolVersion", .{ .string = modern_protocol_version });
-    const message = switch (capability) {
+    const message = message_override orelse switch (capability) {
         .tasks => "this operation runs as a durable task; declare the io.modelcontextprotocol/tasks extension (MCP 2026-07-28)",
         .elicitation => "this operation needs user input; declare form elicitation (MCP 2026-07-28)",
     };
@@ -1811,6 +1818,16 @@ test "mcp serves skills as manifests and skill resources" {
     )).?;
     defer alloc.free(init_resp);
     try testing.expectResultSubset(alloc, init_resp, "{\"capabilities\":{\"resources\":{},\"extensions\":{\"io.modelcontextprotocol/skills\":{}}}}");
+}
+
+test "mcp skill resources preserve binary payloads" {
+    const a = std.testing.allocator;
+    var server = Server{};
+    defer server.deinit(a);
+    try server.addSkill(a, .{ .path = "sample", .name = "sample", .description = "Sample", .body = "", .files = &.{.{ .path = "example.bin", .mime_type = "application/octet-stream", .content = "\x00\xff" }} });
+    const response = (try server.handleJsonRpc(a, modernBody("resources/read", "\"uri\":\"skill://sample/example.bin\",", "{}"))).?;
+    defer a.free(response);
+    try testing.expectResultSubset(a, response, "{\"contents\":[{\"blob\":\"AP8=\",\"mimeType\":\"application/octet-stream\"}]}");
 }
 
 const ConfirmTool = struct {

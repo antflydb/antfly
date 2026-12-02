@@ -1118,10 +1118,13 @@ fn runAgentJobTool(
     context: mcp.CallContext,
     authenticated_identity: anytype,
 ) !mcp.ToolOutcome {
-    if (kind == .research and !context.canCreateTasks()) return .{ .complete = try mcpError(alloc, research_requires_tasks_text) };
+    if (kind == .research and !context.canCreateTasks()) {
+        if (context.era == .modern) return .{ .requires_tasks = research_requires_tasks_text };
+        return .{ .complete = try mcpError(alloc, research_requires_tasks_text) };
+    }
     const body = (try agentJobBody(alloc, args, kind == .research)) orelse
         return .{ .complete = try mcpError(alloc, "invalid arguments: query is required, with queries or tableName") };
-    const created = server_ptr.createAgentJob(kind, alloc, body, authenticated_identity) catch |err| switch (err) {
+    const created = server_ptr.createAgentJob(kind, alloc, body, authenticated_identity, context.canCreateTasks()) catch |err| switch (err) {
         error.OutOfMemory, error.NotLeader => return err,
         else => return .{ .complete = try mcpError(alloc, agentJobErrorText(err)) },
     };
@@ -1214,13 +1217,17 @@ fn restoreTaskFromView(server_ptr: anytype, alloc: std.mem.Allocator, view: ?std
     else
         .working;
     const failed = std.mem.eql(u8, phase, "failed");
+    const expires = if (value.object.get("expires_at_ms")) |expiry|
+        if (expiry == .null) null else try jsonIntObjectField(alloc, value.object, "expires_at_ms")
+    else
+        null;
     return .{
         .task_id = try server_ptr.agentTaskIdAlloc(alloc, .restore, job_id),
         .status = status,
         .status_message = if (failed) jsonStringObjectField(value.object, "error") orelse "restore failed" else try std.fmt.allocPrint(alloc, "restore {s}", .{phase}),
         .created_at_ms = @intCast(@max(created, 0)),
         .last_updated_at_ms = @intCast(@max(updated, 0)),
-        .ttl_ms = null,
+        .ttl_ms = if (expires) |end| @intCast(@max(end -| created, 0)) else null,
         .poll_interval_ms = 5_000,
         .result = if (status == .completed) .{
             .is_error = failed,

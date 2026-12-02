@@ -118,8 +118,7 @@ Durable job details (`research_jobs.zig`):
   connections.
 - An owner may hold 16 active jobs. Records expire after seven days.
 - Local standalone mode stores jobs in `<replica_root>/api-research-jobs`, and an interrupted attempt is queued again
-  on restart. Lite keeps jobs in memory until it has a reserved namespace for them. In a multi-node cluster a job
-  lives on the node that created it.
+  on restart. Lite keeps jobs in memory until it has a reserved namespace for them. In a multi-node cluster the metadata leader serves replicated job state.
 
 ## Fetch
 

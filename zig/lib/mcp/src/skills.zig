@@ -150,7 +150,7 @@ pub fn renderSkillMdAlloc(alloc: std.mem.Allocator, skill: Skill) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "---\nname: ");
-    try out.appendSlice(alloc, skill.name);
+    try appendJsonString(alloc, &out, skill.name);
     try out.appendSlice(alloc, "\ndescription: ");
     try appendJsonString(alloc, &out, skill.description);
     for (skill.extra_frontmatter) |field| {
@@ -272,7 +272,7 @@ test "prepared skills render quoted frontmatter and digest every served file" {
     });
     defer prepared.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "---\nname: antfly-retrieval\ndescription: \"Retrieve: context # from tables\"\nlicense: \"Apache-2.0\"\n---\n\n# Retrieval\n\nUse query.\n",
+        "---\nname: \"antfly-retrieval\"\ndescription: \"Retrieve: context # from tables\"\nlicense: \"Apache-2.0\"\n---\n\n# Retrieval\n\nUse query.\n",
         prepared.skill_md,
     );
     const resolved = prepared.resolve("skill://antfly/antfly-retrieval/references/HIERARCHY.md").?;

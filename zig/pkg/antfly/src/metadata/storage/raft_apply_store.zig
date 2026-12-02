@@ -37188,19 +37188,29 @@ pub const RaftApplyStore = struct {
         var next: ?[]const u8 = null;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
         const first_phase: u8 = if (after) |cursor| cursor[0] - '0' else 0;
+        // Keep the due index and the referenced rows on one snapshot. The
+        // maintenance owner may delete or reschedule a row during this scan.
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var cursor = try txn.openCursor();
+        defer cursor.close();
         for (first_phase..2) |phase| {
             const prefix = try std.fmt.allocPrint(work, "{s}{d}:", .{ base, phase });
-            const cursor = if (after) |value| if (value[0] - '0' == phase) try std.mem.concat(work, u8, &.{ base, value }) else null else null;
-            const page = try self.store.scanPrefixPage(work, prefix, cursor, contract.max_page_rows - rows.items.len);
-            for (page) |entry| {
-                const suffix = entry.key[base.len..];
+            const after_key = if (after) |value| if (value[0] - '0' == phase) try std.mem.concat(work, u8, &.{ base, value }) else null else null;
+            var entry = try cursor.seekAtOrAfter(after_key orelse prefix);
+            while (entry) |item| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, item.key, prefix)) break;
+                if (after_key) |key| if (std.mem.eql(u8, item.key, key)) continue;
+                const suffix = item.key[base.len..];
                 if (suffix.len < 19 or suffix[18] != ':') return error.InvalidDocumentCheckpoint;
                 const due = std.fmt.parseInt(u64, suffix[2..18], 16) catch return error.InvalidDocumentCheckpoint;
                 if (due > now_ms) break;
-                const value = (try self.getJobState(work, group, entry.value)) orelse return error.InvalidDocumentCheckpoint;
-                try rows.append(work, .{ .key = entry.value, .value = value });
+                const key = try work.dupe(u8, item.value);
+                var key_buf: [256]u8 = undefined;
+                const value = (try stagingGet(&txn, try jobStateKeyForGroup(&key_buf, group, key))) orelse return error.InvalidDocumentCheckpoint;
+                try rows.append(work, .{ .key = key, .value = value });
                 if (rows.items.len == contract.max_page_rows) {
-                    next = suffix;
+                    next = try work.dupe(u8, suffix);
                     break;
                 }
             }
@@ -76527,7 +76537,7 @@ fn jobSchedulePrefixForGroup(buf: []u8, group: u64) ![]const u8 {
 fn jobScheduleKeyForGroup(buf: []u8, group: u64, key: []const u8, state: @import("../job_state.zig").OwnerState) !?[]const u8 {
     const active = @import("../job_state.zig").active(state);
     if (!active and state.expires_at_ms == 0) return null;
-    const execution_due = @max(state.created_at_ms, @max(state.not_before_ms, state.lease_until_ms));
+    const execution_due = @max(state.created_at_ms, state.not_before_ms, state.lease_until_ms, if (@import("../job_state.zig").isAgentStateKey(key)) state.maintenance_not_before_ms else 0);
     const due = if (active) @min(execution_due, if (state.expires_at_ms == 0) std.math.maxInt(u64) else state.expires_at_ms) else @max(state.expires_at_ms, state.maintenance_not_before_ms);
     var prefix_buf: [128]u8 = undefined;
     const prefix = try jobSchedulePrefixForGroup(&prefix_buf, group);
@@ -76565,6 +76575,10 @@ test "metadata durable job state keeps quotas and due indexes atomic and paged" 
     }
     try std.testing.expectEqual(@as(u64, 16), try store.getJobOwnerCount(a, 41, "bounded"));
     try std.testing.expect((try store.getJobState(a, 41, "documents/bounded-16")) == null);
+    // A request-driven agent is active for quota but absent from due pages until expiry.
+    const client_job = "{\"owner\":\"client\",\"state\":\"queued\",\"maintenance_not_before_ms\":9999999999999,\"expires_at_ms\":9999999999999}";
+    try Fixture.apply(&store, 58, "documents/agents:research:client", "", client_job);
+    try std.testing.expectEqual(@as(u64, 1), try store.getJobOwnerCount(a, 41, "client"));
     const contract = @import("../job_state.zig");
     const first_bytes = try store.scanJobState(a, 41, null);
     defer a.free(first_bytes);
@@ -76579,10 +76593,10 @@ test "metadata durable job state keeps quotas and due indexes atomic and paged" 
     const future = try std.fmt.allocPrint(a, "{{\"owner\":\"bounded\",\"state\":\"cancelled\",\"expires_at_ms\":1,\"maintenance_not_before_ms\":{d}}}", .{@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms + 60_000});
     defer a.free(future);
     const hash = contract.digest(queued);
-    try Fixture.apply(&store, 58, "documents/bounded-0", &hash, future);
+    try Fixture.apply(&store, 59, "documents/bounded-0", &hash, future);
     try std.testing.expectEqual(@as(u64, 15), try store.getJobOwnerCount(a, 41, "bounded"));
     // A queued successor uses the released quota in the same authoritative store.
-    try Fixture.apply(&store, 59, "documents/bounded-16", "", queued);
+    try Fixture.apply(&store, 60, "documents/bounded-16", "", queued);
     try std.testing.expectEqual(@as(u64, 16), try store.getJobOwnerCount(a, 41, "bounded"));
     // The old queued index was removed; future retention work is not runnable.
     const after_bytes = try store.scanJobState(a, 41, null);

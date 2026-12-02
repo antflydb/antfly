@@ -95,11 +95,11 @@ so an identical retry replays the first receipt. Grants are unchanged.
 Research and retrieval jobs run without a live request when Antfly can rebuild the owner's authority.
 
 - **Delegation.** A job admitted with a database user (`basic:<user>`) or an API key (`api-key:<id>`)
-  stores a `Delegation`: the credential's name, the user incarnation, the authenticated metadata and
+  stores a `Delegation`: the credential's name, the user incarnation and
   the tables the request named. No secret is stored. With auth disabled the delegation names the
   auth-disabled service principal.
 - **Live identity.** Every background pass rebuilds the identity from the user manager
-  (`delegatedAgentIdentity`): live permissions, row filters and roles, with the same incarnation and
+  (`delegatedAgentIdentity`): live permissions, row filters, metadata and roles, with the same incarnation and
   credential checks restore jobs use. A deleted, expired or revoked key, or a user deleted and recreated
   under the same name, ends the job as `failed` with `last_error: "authorization_revoked"`. The agent
   query runner rejects any table outside the admitted list, so a later grant cannot widen the job.
@@ -107,7 +107,7 @@ Research and retrieval jobs run without a live request when Antfly can rebuild t
   to the backend runtime lane, with at most `max_background_agent_passes_per_tenant` (2) passes per tenant
   (attributed tenant, else owner) and 8 per node. Research passes run up to 10 checkpointed phases;
   retrieval runs once. A transient failure backs off exponentially from 5 seconds to 10 minutes and fails
-  the job after 24 attempts. Passes stop when the server closes.
+  the job after 24 consecutive transient failures. Passes stop when the server closes.
 - **Request-driven jobs.** Jobs admitted with an upstream trusted-principal token have no delegation,
   because Antfly cannot rebuild or revoke that identity. They advance while their owner polls
   (`tasks/get`) or advances them over REST, under a snapshot of that request's identity. Polls also

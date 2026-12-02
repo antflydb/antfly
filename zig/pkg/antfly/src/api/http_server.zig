@@ -5389,6 +5389,12 @@ pub const ApiHttpServer = struct {
     pub fn deinit(self: *ApiHttpServer) void {
         self.stopPgwireIngress();
         self.stopSqlCommandUpkeep();
+        // Join agent query workers before releasing any of their query dependencies.
+        platform_sync.lockYielding(&self.agent_job_mutex);
+        self.agent_jobs_closing.store(true, .release);
+        const agent_owner = self.agent_job_owner_id.load(.acquire);
+        self.agent_job_mutex.unlock();
+        if (agent_owner != 0) self.cfg.backend_runtime.?.durable_jobs.closeOwner(agent_owner);
         if (self.sql_peer_transport) |transport| {
             transport.executor.deinit();
             self.owner_alloc.destroy(transport);
@@ -5410,11 +5416,6 @@ pub const ApiHttpServer = struct {
             if (restore_owner_id != 0) runtime.durable_jobs.closeOwner(restore_owner_id);
             const documents_owner = self.document_job_owner_id.load(.acquire);
             if (documents_owner != 0) runtime.durable_jobs.closeOwner(documents_owner);
-            platform_sync.lockYielding(&self.agent_job_mutex);
-            self.agent_jobs_closing.store(true, .release);
-            const agent_owner = self.agent_job_owner_id.load(.acquire);
-            self.agent_job_mutex.unlock();
-            if (agent_owner != 0) runtime.durable_jobs.closeOwner(agent_owner);
             if (self.session_maintenance_owner_id != 0) runtime.durable_jobs.closeOwner(self.session_maintenance_owner_id);
             if (self.lake_gc_owner_id != 0) runtime.durable_jobs.closeOwner(self.lake_gc_owner_id);
             if (self.backup_maintenance_owner_id != 0) runtime.durable_jobs.closeOwner(self.backup_maintenance_owner_id);
@@ -11014,7 +11015,6 @@ pub const ApiHttpServer = struct {
             .principal = try arena.dupe(u8, principal),
             .username = try arena.dupe(u8, value.username),
             .instance = try arena.dupe(u8, &std.fmt.bytesToHex(instance, .lower)),
-            .metadata_json = try arena.dupe(u8, value.metadata_json),
             .tables = tables,
         };
     }
@@ -11033,33 +11033,12 @@ pub const ApiHttpServer = struct {
         if (delegation.instance.len != 32) return revoked;
         var instance: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&instance, delegation.instance) catch return revoked;
-        const current = manager.currentUserInstance(delegation.username) catch return revoked;
-        if (!std.mem.eql(u8, &current, &instance)) return revoked;
-        if (!(manager.sqlCredentialPermits(delegation.username, instance, delegation.principal, "", 0) catch return revoked)) return revoked;
-        const permissions = if (std.mem.startsWith(u8, delegation.principal, "basic:"))
-            manager.getPermissionsForUser(delegation.principal["basic:".len..]) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return revoked,
-            }
-        else if (std.mem.startsWith(u8, delegation.principal, "api-key:"))
-            manager.effectiveApiKeyPermissions(delegation.principal["api-key:".len..]) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return revoked,
-            }
-        else
-            return revoked;
-        defer freePermissions(manager.alloc, permissions);
-        const row_filters = manager.durableCredentialRowFilters(delegation.principal) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return revoked,
+        var authority = manager.delegatedCredentialSnapshot(delegation.username, instance, delegation.principal) catch |err| switch (err) {
+            error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return revoked,
+            else => return err,
         };
-        defer freeRowFilters(manager.alloc, row_filters);
-        const roles = manager.getRolesForUser(delegation.username) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return revoked,
-        };
-        defer freeOwnedStrings(manager.alloc, roles);
-        var identity = try cloneAuthenticatedIdentity(self.alloc, delegation.username, delegation.principal, permissions, row_filters, delegation.metadata_json, roles);
+        defer authority.deinit(manager.alloc);
+        var identity = try cloneAuthenticatedIdentity(self.alloc, authority.username, delegation.principal, authority.permissions, authority.row_filter, authority.metadata_json, authority.roles);
         identity.live_user_manager = manager;
         identity.user_instance_id = instance;
         return identity;
@@ -11073,6 +11052,7 @@ pub const ApiHttpServer = struct {
         arena: std.mem.Allocator,
         request: std.json.Value,
         identity: ?AuthenticatedIdentity,
+        background: bool,
     ) !research_jobs.Record {
         if (self.table_reads == null) return error.TableNotFound;
         try research_jobs.validateRequest(arena, request);
@@ -11117,7 +11097,8 @@ pub const ApiHttpServer = struct {
         const job_id = research_jobs.formatJobId(id_buf, entropy);
         const owner = agentJobOwner(identity);
         const attribution = try agentJobAttribution(arena, queryEmbeddingSecurityScope(identity));
-        const delegation = try self.agentJobDelegation(arena, identity, tables.items);
+        var delegation = try self.agentJobDelegation(arena, identity, tables.items);
+        if (delegation) |*value| value.background = background;
         const store = self.agentJobStore(kind);
         const created = try store.createDelegated(self.alloc, job_id, owner, query_text, request_json, attribution, delegation);
         self.alloc.free(created);
@@ -11286,21 +11267,13 @@ pub const ApiHttpServer = struct {
         const now = research_jobs.nowMillis();
         inline for (.{ AgentJobKind.research, AgentJobKind.retrieval }) |kind| {
             const store = self.agentJobStore(kind);
-            if (store.agentReplicated()) {
-                for (0..max_scheduled_agent_jobs) |_| {
-                    const record = (try store.nextDue(arena)) orelse break;
-                    if (record.delegation == null or record.not_before_ms > now) continue;
-                    if (record.state == .running and now < record.lease_until_ms and record.lease_term == store.replicated_term.load(.acquire)) continue;
-                    _ = self.submitAgentJobPass(runtime, kind, record, null) catch |err| {
-                        std.log.warn("agent job submit failed job={s} err={s}", .{ record.job_id, @errorName(err) });
-                    };
-                }
-            } else {
-                for (try store.runnableLocal(arena, now, max_scheduled_agent_jobs)) |record| {
-                    _ = self.submitAgentJobPass(runtime, kind, record, null) catch |err| {
-                        std.log.warn("agent job submit failed job={s} err={s}", .{ record.job_id, @errorName(err) });
-                    };
-                }
+            const due = if (store.agentReplicated()) try store.dueReplicated(arena, now, max_scheduled_agent_jobs) else try store.runnableLocal(arena, now, max_scheduled_agent_jobs);
+            for (due) |record| {
+                if (!record.backgroundEnabled() or record.not_before_ms > now) continue;
+                if (record.state == .running and now < record.lease_until_ms and record.lease_term == store.replicated_term.load(.acquire)) continue;
+                _ = self.submitAgentJobPass(runtime, kind, record, null) catch |err| {
+                    std.log.warn("agent job submit failed job={s} err={s}", .{ record.job_id, @errorName(err) });
+                };
             }
         }
     }
@@ -11346,8 +11319,11 @@ pub const ApiHttpServer = struct {
         };
         const scope = queryEmbeddingSecurityScope(identity);
         if (stored.attribution) |expected| {
-            const current = (try agentJobAttribution(arena, scope)) orelse return;
-            if (!expected.matches(current)) return;
+            const current = try agentJobAttribution(arena, scope);
+            if (current == null or !expected.matches(current.?)) {
+                if (stored.delegation != null) try self.failAgentJob(store, arena, stored, "authorization_revoked");
+                return;
+            }
         }
         if (!self.tryAcquireQuery()) return;
         defer self.releaseQuery();
@@ -69574,6 +69550,10 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     defer alloc.free(research_body);
     var research_refused = try Call.post(&server, "tools/call", "research", research_body);
     defer research_refused.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 400), research_refused.status);
+    var missing = try mcp.testing.parseJsonRpcResponse(alloc, research_refused.body);
+    defer missing.deinit();
+    try std.testing.expectEqual(mcp.error_missing_client_capability, missing.value.@"error".?.code);
     try std.testing.expect(std.mem.indexOf(u8, research_refused.body, "/db/v1/agents/research/jobs") != null);
 
     // Retrieval runs as a task for a task-capable client.
@@ -69651,7 +69631,8 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     defer auth.store.deinit();
     var read_docs = try usermgr.Permission.initOwned(a, .table, "docs", .read);
     defer read_docs.deinit(a);
-    var user = try auth.manager.createUser("alice", "password", &.{read_docs});
+    const user_metadata = "{\"team\":\"search\"}";
+    var user = try auth.manager.createUserWithMetadata("alice", "password", &.{read_docs}, user_metadata);
     defer user.deinit(a);
     var key = try auth.manager.createApiKey("alice", "agent", &.{read_docs}, &.{}, null);
     defer key.deinit(a);
@@ -69668,13 +69649,14 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"query\":\"hello\",\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"hello\"}}]}", .{});
 
     // A database credential is delegated by name, limited to the named tables.
-    const job = try server.createAgentJob(.retrieval, arena, body, api_key_identity);
+    const job = try server.createAgentJob(.retrieval, arena, body, api_key_identity, true);
     const delegation = job.delegation.?;
     try std.testing.expectEqualStrings(key_principal, delegation.principal);
     try std.testing.expectEqual(@as(usize, 1), delegation.tables.len);
     try std.testing.expectEqualStrings("docs", delegation.tables[0]);
     var rebuilt = (try server.delegatedAgentIdentity(delegation)).?;
     try std.testing.expect(permissionsAllow(rebuilt.permissions, .table, "docs", .read));
+    try std.testing.expectEqualStrings(user_metadata, rebuilt.metadata_json);
     rebuilt.deinit(a);
 
     // The background runner cannot leave the admitted tables.
@@ -69689,7 +69671,7 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
 
     // An upstream token cannot be rebuilt: its jobs stay request-driven.
     const token_identity: ?AuthenticatedIdentity = .{ .username = @constCast("bob"), .credential_principal = @constCast("trusted:bob"), .permissions = &permissions };
-    try std.testing.expect((try server.createAgentJob(.retrieval, arena, body, token_identity)).delegation == null);
+    try std.testing.expect((try server.createAgentJob(.retrieval, arena, body, token_identity, true)).delegation == null);
 
     // Deleting the key fails the job at its next pass instead of retrying.
     try auth.manager.deleteApiKey("alice", key.key.key_id);
@@ -69701,7 +69683,7 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
 
     // A user deleted and recreated under the same name is a new incarnation.
     const basic_identity: ?AuthenticatedIdentity = .{ .username = @constCast("alice"), .credential_principal = @constCast("basic:alice"), .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
-    const basic_job = try server.createAgentJob(.retrieval, arena, body, basic_identity);
+    const basic_job = try server.createAgentJob(.retrieval, arena, body, basic_identity, true);
     try auth.manager.deleteUser("alice");
     var recreated = try auth.manager.createUser("alice", "password", &.{read_docs});
     defer recreated.deinit(a);
