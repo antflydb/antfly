@@ -577,7 +577,9 @@ test "Linux cross Darwin release claims cover peaks and preserve useful overlap"
         try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
         other = profile;
         other.host = macos;
-        try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
+        var native_fallback = fallback;
+        native_fallback.host = macos;
+        try std.testing.expectEqual(runtimeCompileMaxRss(unit, native_fallback), runtimeCompileMaxRss(unit, other));
         other = profile;
         other.target.cpu.features.removeFeature(@backingInt(std.Target.aarch64.Feature.neon));
         try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
