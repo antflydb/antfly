@@ -4608,11 +4608,13 @@ fn collectExperimentalPostingLatestValues(
     alloc: Allocator,
     generation: *ExperimentalPostingReadGeneration,
     latest: *ExperimentalPostingLatestValues,
+    scan: *PostingCheckpointScan,
 ) !void {
     var current: ?*ExperimentalPostingReadGeneration = generation;
     while (current) |item| : (current = item.parent) {
         var values = item.values.iterator();
         while (values.next()) |entry| {
+            try scan.visit();
             const result = try latest.getOrPut(alloc, entry.key_ptr.*);
             if (!result.found_existing) {
                 result.value_ptr.* = if (entry.value_ptr.*) |blob| blob.bytes() else null;
@@ -4621,6 +4623,7 @@ fn collectExperimentalPostingLatestValues(
         if (item.root) |state| {
             var materialized = state.materialized.iterator();
             while (materialized.next()) |entry| {
+                try scan.visit();
                 const result = try latest.getOrPut(alloc, entry.key_ptr.*);
                 if (!result.found_existing) result.value_ptr.* = entry.value_ptr.bytes;
             }
@@ -4640,7 +4643,8 @@ fn collectExperimentalPostingCompactionValues(
     reconstructed_values: *std.ArrayListUnmanaged([]u8),
     cancellation: ?@import("antfly_cancellation").CancellationToken,
 ) !void {
-    try collectExperimentalPostingLatestValues(alloc, generation, latest);
+    var scan: PostingCheckpointScan = .{};
+    try collectExperimentalPostingLatestValues(alloc, generation, latest, &scan);
     const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
     var segment_index = root.segments.len;
     while (segment_index > 1) {
@@ -4682,14 +4686,16 @@ fn collectExperimentalPostingStreamingCompactionValues(
     generation: *ExperimentalPostingReadGeneration,
     latest: *ExperimentalPostingLatestValues,
     deferred_patches: *ExperimentalPostingDeferredPatches,
+    scan: *PostingCheckpointScan,
 ) !void {
-    try collectExperimentalPostingLatestValues(alloc, generation, latest);
+    try collectExperimentalPostingLatestValues(alloc, generation, latest, scan);
     const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
     var segment_index = root.segments.len;
     while (segment_index > 1) {
         segment_index -= 1;
         var entries = root.segments[segment_index].latestKeys();
         while (try entries.next()) |entry| {
+            try scan.visit();
             const decoded = experimentalPostingWalKindFromSegment(entry.kind) orelse continue;
             const key = experimentalPostingValueKey(entry.id, decoded.kind);
             const result = try latest.getOrPut(alloc, key);
@@ -5253,9 +5259,23 @@ const ExperimentalPostingCheckpointBuild = struct {
 // may force progress at any time, and shutdown has precedence over both.
 const PostingCheckpointPacing = struct {
     forced: std.atomic.Value(bool) = .init(false),
-    serving_debt: bool = false,
+    serving_debt: std.atomic.Value(bool) = .init(false),
     yield_after_ns: u64 = 0,
     const work_slice_ns = 4 * std.time.ns_per_ms;
+};
+
+// Map scans can span the entire retained WAL and delta chain before writing
+// the first row. Amortize traffic and clock checks across cheap key visits.
+const PostingCheckpointScan = struct {
+    manager: ?*resource_manager_mod.ResourceManager = null,
+    pacing: ?*PostingCheckpointPacing = null,
+    visited: u8 = 0,
+
+    fn visit(self: *PostingCheckpointScan) !void {
+        if (self.pacing == null) return;
+        self.visited +%= 1;
+        if (self.visited == 1) try yieldExperimentalCheckpointForForeground(self.manager, self.pacing);
+    }
 };
 
 fn yieldExperimentalCheckpointForForeground(
@@ -5268,7 +5288,7 @@ fn yieldExperimentalCheckpointForForeground(
         if (!manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
         if (pacing) |worker| {
             if (worker.forced.load(.acquire)) return;
-            if (worker.serving_debt) {
+            if (worker.serving_debt.load(.acquire)) {
                 if (nowNs() < worker.yield_after_ns) return;
                 platform.time.sleepNs(PostingCheckpointPacing.work_slice_ns);
                 if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
@@ -10083,6 +10103,16 @@ pub const HBCIndex = struct {
         return self.experimental_posting_checkpoint_build != null;
     }
 
+    // A smaller cut can already own the slot when later appends make the
+    // live generation overdue. Let that worker drain with foreground pacing.
+    fn paceActiveServingCheckpoint(self: *HBCIndex) bool {
+        lockAtomic(&self.experimental_posting_checkpoint_build_mu);
+        defer self.experimental_posting_checkpoint_build_mu.unlock();
+        const build = self.experimental_posting_checkpoint_build orelse return false;
+        build.pacing.serving_debt.store(true, .release);
+        return true;
+    }
+
     fn forceExperimentalPostingCheckpointBuild(self: *HBCIndex, await_completion: bool) bool {
         lockAtomic(&self.experimental_posting_checkpoint_build_mu);
         defer self.experimental_posting_checkpoint_build_mu.unlock();
@@ -10176,9 +10206,9 @@ pub const HBCIndex = struct {
         };
         build.* = .{
             .owner_alloc = self.alloc,
-            .pacing = .{ .serving_debt = compact_obsolete_scans and
+            .pacing = .{ .serving_debt = .init(compact_obsolete_scans and
                 source_wal_bytes >= managedPostingIdleCheckpointWalBytes and
-                !postingCheckpointRunsInline(posting_store.storage) },
+                !postingCheckpointRunsInline(posting_store.storage)) },
             .queued_ns = nowNs(),
             .source_generation = source_generation,
             .metadata = source_metadata,
@@ -10517,7 +10547,7 @@ pub const HBCIndex = struct {
         if (self.experimental_posting_write_store == null)
             self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         const posting_store = &self.experimental_posting_write_store.?;
-        if (self.experimentalPostingCheckpointBuildPresent()) {
+        if (self.paceActiveServingCheckpoint()) {
             _ = try self.publishReadyExperimentalPostingCheckpointForRecovery();
         } else {
             _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
@@ -10582,7 +10612,7 @@ pub const HBCIndex = struct {
         }
         if (posting_store.wal_committed_bytes >= managedPostingIdleCheckpointWalBytes and
             !postingCheckpointRunsInline(posting_store.storage) and
-            !self.experimentalPostingCheckpointBuildPresent() and self.servingCheckpointDue())
+            self.servingCheckpointDue() and !self.paceActiveServingCheckpoint())
             _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
     }
 
@@ -11767,6 +11797,7 @@ pub const HBCIndex = struct {
         const root = experimentalPostingRootState(generation) orelse return error.MissingPostingCheckpoint;
         const base_directory = root.vector_directory orelse return error.MissingPostingCheckpoint;
 
+        var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         var latest: ExperimentalPostingLatestValues = .empty;
         defer latest.deinit(alloc);
         var deferred_patches: ExperimentalPostingDeferredPatches = .empty;
@@ -11776,6 +11807,7 @@ pub const HBCIndex = struct {
             generation,
             &latest,
             &deferred_patches,
+            &scan,
         );
         root.discardDeltaPayloadResidency();
         const overlay_finished_ns = nowNs();
@@ -11834,8 +11866,8 @@ pub const HBCIndex = struct {
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
-                try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             }
+            if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             var packed_node_value = (try experimentalPostingStreamingCheckpointValue(
                 alloc,
                 &latest,
@@ -11982,8 +12014,8 @@ pub const HBCIndex = struct {
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
-                try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             }
+            if (pacing != null or node_id % 256 == 0) try yieldExperimentalCheckpointForForeground(foreground_manager, pacing);
             if (node_id == metadata.root_node) continue;
             var packed_node_value = (try experimentalPostingStreamingCheckpointValue(
                 alloc,
@@ -12147,6 +12179,7 @@ pub const HBCIndex = struct {
         try vector_overrides.ensureTotalCapacity(alloc, latest.count());
         var latest_it = latest.iterator();
         while (latest_it.next()) |entry| {
+            try scan.visit();
             const record_kind = experimentalPostingValueKeyKind(entry.key_ptr.*) catch continue;
             const directory_kind: vectorindex_hbc_vector_directory.Kind = switch (record_kind) {
                 .vector_leaf => .leaf,
@@ -12261,8 +12294,10 @@ pub const HBCIndex = struct {
     ) !ExperimentalPostingScanBuildStats {
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
         defer changed.deinit(alloc);
+        var scan: PostingCheckpointScan = .{ .manager = manager, .pacing = pacing };
         var keys = latest.keyIterator();
         while (keys.next()) |key| {
+            try scan.visit();
             if (experimentalPostingKindAffectsLeafScan(try experimentalPostingValueKeyKind(key.*)))
                 try changed.put(alloc, experimentalPostingValueKeyId(key.*), {});
         }
@@ -12274,10 +12309,14 @@ pub const HBCIndex = struct {
                 // Acceleration-only deltas need not contain a logical state
                 // record, so their rows are absent from `latest`.
                 var rows = root.delta_scan_blocks.keyIterator();
-                while (rows.next()) |id| try changed.put(alloc, id.*, {});
+                while (rows.next()) |id| {
+                    try scan.visit();
+                    try changed.put(alloc, id.*, {});
+                }
             }
             var pending = root.leaf_scan_bytes.iterator();
             while (pending.next()) |leaf| {
+                try scan.visit();
                 if (leaf.value_ptr.unfiltered == 0) continue;
                 const view = try generation.leafScanViewIfUnmodified(leaf.key_ptr.*);
                 if (view == null or (projection_source != null and projection_source.?.required and view.?.projections == null))
@@ -12418,14 +12457,15 @@ pub const HBCIndex = struct {
         compact_deltas: bool,
         row_repack: ?struct { generation: u64 },
     ) !ExperimentalPostingCheckpointBuildResult {
+        var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
         var latest: ExperimentalPostingLatestValues = .empty;
         defer latest.deinit(alloc);
         var deferred_patches: ExperimentalPostingDeferredPatches = .empty;
         defer deferred_patches.deinit(alloc);
         if (compact_deltas)
-            try collectExperimentalPostingStreamingCompactionValues(alloc, generation, &latest, &deferred_patches)
+            try collectExperimentalPostingStreamingCompactionValues(alloc, generation, &latest, &deferred_patches, &scan)
         else
-            try collectExperimentalPostingLatestValues(alloc, generation, &latest);
+            try collectExperimentalPostingLatestValues(alloc, generation, &latest, &scan);
         const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
 
         var row_values = std.ArrayListUnmanaged(ExperimentalPostingResolvedValue).empty;
@@ -12458,6 +12498,7 @@ pub const HBCIndex = struct {
         if (row_repack) |policy| {
             var manifests = latest.iterator();
             while (manifests.next()) |entry| {
+                try scan.visit();
                 if (try experimentalPostingValueKeyKind(entry.key_ptr.*) != .quantized_checkpoint) continue;
                 const bytes = entry.value_ptr.* orelse continue;
                 if (!posting_rows.isManifest(bytes)) continue;
@@ -26836,11 +26877,26 @@ test "immutable posting replacement patches resolve bounded chains and compact l
     defer streaming_latest.deinit(alloc);
     var deferred_patches: ExperimentalPostingDeferredPatches = .empty;
     defer deferred_patches.deinit(alloc);
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    var worker: PostingCheckpointPacing = .{ .serving_debt = .init(true) };
+    var scan: PostingCheckpointScan = .{ .manager = &manager, .pacing = &worker };
+    manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectError(error.Canceled, collectExperimentalPostingStreamingCompactionValues(
+        alloc,
+        root,
+        &streaming_latest,
+        &deferred_patches,
+        &scan,
+    ));
+    try std.testing.expectEqual(@as(u32, 0), streaming_latest.count());
+    manager.physical_maintenance_stopping.store(false, .release);
     try collectExperimentalPostingStreamingCompactionValues(
         alloc,
         root,
         &streaming_latest,
         &deferred_patches,
+        &scan,
     );
     const key = experimentalPostingValueKey(id, .base);
     try std.testing.expect(streaming_latest.contains(key));
@@ -27188,7 +27244,8 @@ test "immutable posting delta embeds exact centroid replacements" {
         defer latest.deinit(alloc);
         var patches: ExperimentalPostingDeferredPatches = .empty;
         defer patches.deinit(alloc);
-        try collectExperimentalPostingStreamingCompactionValues(alloc, versioned_root, &latest, &patches);
+        var compaction_scan: PostingCheckpointScan = .{};
+        try collectExperimentalPostingStreamingCompactionValues(alloc, versioned_root, &latest, &patches, &compaction_scan);
         try std.testing.expectEqualSlices(u8, replacement, latest.get(experimentalPostingValueKey(id, .base)).?.?);
         try state_with_versions.loadDeltaScanBlocks(metadata.dims, metadata.metric);
         try std.testing.expectEqual(@as(u64, 3), state_with_versions.obsolete_delta_scan_bytes);
@@ -28151,7 +28208,7 @@ test "overdue serving checkpoint can progress throughout a foreground query" {
     defer manager.deinit(std.testing.allocator);
     manager.foreground_query_sessions.store(1, .release);
     defer manager.foreground_query_sessions.store(0, .release);
-    var worker: PostingCheckpointPacing = .{ .serving_debt = true };
+    var worker: PostingCheckpointPacing = .{ .serving_debt = .init(true) };
     try yieldExperimentalCheckpointForForeground(&manager, &worker);
     try std.testing.expect(worker.yield_after_ns > 0 and !worker.forced.load(.acquire));
     manager.physical_maintenance_stopping.store(true, .release);
@@ -28791,6 +28848,17 @@ test "native posting initial acceleration is distinct from later consolidation" 
         try std.testing.expectEqual(false, idx.tryServingCheckpointDue().?);
         idx.experimental_posting_reads_enabled.store(true, .release);
         try std.testing.expectEqual(true, idx.tryServingCheckpointDue().?);
+        // A worker admitted before this WAL became overdue still owns the slot.
+        {
+            var queued: ExperimentalPostingCheckpointBuild = undefined;
+            queued.pacing = .{};
+            queued.completed = .init(false);
+            idx.experimental_posting_checkpoint_build = &queued;
+            defer idx.experimental_posting_checkpoint_build = null;
+            try std.testing.expect(try idx.advanceServingCheckpoint());
+            try std.testing.expect(queued.pacing.serving_debt.load(.acquire));
+            try std.testing.expect(!queued.pacing.forced.load(.acquire));
+        }
         const writer = idx.experimental_posting_write_store;
         idx.experimental_posting_write_store = null;
         defer idx.experimental_posting_write_store = writer;
