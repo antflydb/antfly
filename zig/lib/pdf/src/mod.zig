@@ -753,6 +753,7 @@ fn renderParsedPageRasterWithGeometryAllocators(
     const degraded = if (diagnostics) |value| value.fallback_text_groups != 0 else false;
     return .{
         .bytes = raw.rgba,
+        .compatibility_transform = raw.compatibility_transform,
         .pixel_format = .rgba8,
         .width = width,
         .height = height,
@@ -5798,8 +5799,28 @@ test "compatibility rendering scales page content up and down through rotations"
             };
             try std.testing.expectEqual(@as(usize, mark) * mark, black_pixels);
             try std.testing.expectEqualSlices(usize, &expected, &bounds);
+            if (rotation == 0) {
+                var bbox: [4]f64 = undefined;
+                for (bounds, &bbox) |coord, *dst| dst.* = @floatFromInt(coord);
+                const mapped = raw.compatibility_transform.?.toPagePoints(.{ .min_x = 0, .min_y = 0, .max_x = 20, .max_y = 30 }, width, height, bbox).?;
+                try std.testing.expectEqual([4]f64{ 0, 0, 10, 10 }, mapped);
+            }
         }
     }
+}
+
+test "compatibility crop evidence includes translated page origin and letterboxing" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const fixture = try buildBoxTestPdfAlloc(a, 0, "-5 -10 15 20");
+    defer a.free(fixture);
+    const raw = try darwin_render.renderPageRgbaAlloc(a, fixture, 1, .{ .width = 50, .height = 60 }, 3000);
+    defer a.free(raw.rgba);
+    const transform = raw.compatibility_transform.?;
+    const box = reader.PageBox{ .min_x = -5, .min_y = -10, .max_x = 15, .max_y = 20 };
+    try std.testing.expectEqual([4]f64{ 0, 0, 10, 10 }, transform.toPagePoints(box, 50, 60, .{ 15, 20, 35, 40 }).?);
+    try std.testing.expectEqual([4]f64{ -5, -10, 15, 20 }, transform.toPagePoints(box, 50, 60, .{ 0, 0, 50, 60 }).?);
+    try std.testing.expect(transform.toPagePoints(box, 50, 60, .{ 0, 0, 4, 60 }) == null);
 }
 
 test "OCR sampling page overrides survive prepared batch rendering" {

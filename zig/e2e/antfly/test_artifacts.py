@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -440,14 +441,16 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
-def _region_window_pdf(pages):
+def _region_window_pdf(pages, inline_image=False):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>".encode(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
+    images = []
     for n in range(1, pages + 1):
+        resources = "/Font << /F1 3 0 R >>"
         text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
         grid = ""
         if n in (9, 17):
@@ -460,36 +463,60 @@ def _region_window_pdf(pages):
                     image[y * width + x] = 128
             for y in range(10, 161, 25):
                 image[y * width + 10 : y * width + 191] = bytes([128]) * 181
-            grid = (
-                f"q {width} 0 0 {height} 0 0 cm BI /W {width} /H {height} "
-                f"/CS /G /BPC 8 /F /AHx /I false ID {image.hex()}> EI Q "
-            )
+            if inline_image:
+                grid = (
+                    f"q {width} 0 0 {height} 0 0 cm BI /W {width} /H {height} "
+                    f"/CS /G /BPC 8 /F /AHx /I false ID {image.hex()}> EI Q "
+                )
+            else:
+                image_ref = 4 + 2 * pages + len(images)
+                resources += f" /XObject << /Grid {image_ref} 0 R >>"
+                images.append(
+                    (
+                        f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+                        f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate false "
+                        f"/Length {len(image)} >>\nstream\n"
+                    ).encode()
+                    + image
+                    + b"\nendstream"
+                )
+                grid = f"q {width} 0 0 {height} 0 0 cm /Grid Do Q "
         stream = f"{grid}BT /F1 18 Tf 20 50 Td ({text}) Tj ET".encode()
         objects.extend(
             [
                 (
                     f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {200 + n} 180] "
-                    f"/Resources << /Font << /F1 3 0 R >> >> /Contents {2 * n + 3} 0 R >>"
+                    f"/Resources << {resources} >> /Contents {2 * n + 3} 0 R >>"
                 ).encode(),
                 f"<< /Length {len(stream)} >>\nstream\n".encode()
                 + stream
                 + b"\nendstream",
             ]
         )
-    return _pdf_from_objects(objects)
+    return _pdf_from_objects(objects + images)
 
 
 @pytest.mark.parametrize(
-    ("pages", "limit", "crop_text", "failed"),
+    ("pages", "limit", "crop_text", "failed", "inline_image"),
     [
-        (2, None, "FIRST PAGE", [1]),
-        (2, 2, "FIRST PAGE", []),
-        (2, 2, "FIRST", [1]),
-        (25, 5, "MATCH", [17]),
+        (2, None, "FIRST PAGE", [1], False),
+        (2, 2, "FIRST PAGE", [], False),
+        (2, 2, "FIRST", [1], False),
+        (25, 5, "MATCH", [17], False),
+        pytest.param(
+            25,
+            5,
+            "MATCH",
+            [17],
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform != "darwin", reason="CoreGraphics renderer"
+            ),
+        ),
     ],
 )
 def test_pdf_region_recovery_after_reader_truncation(
-    stateful_api, pdf_ocr_e2e_server, pages, limit, crop_text, failed
+    stateful_api, pdf_ocr_e2e_server, pages, limit, crop_text, failed, inline_image
 ):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
@@ -497,7 +524,7 @@ def test_pdf_region_recovery_after_reader_truncation(
     if pages == 25:
         # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
         server.truncating_widths = {209, 217}
-        pdf = _region_window_pdf(pages)
+        pdf = _region_window_pdf(pages, inline_image)
         source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
     table = f"pdf_region_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
@@ -544,7 +571,7 @@ def test_pdf_region_recovery_after_reader_truncation(
     assert manifest is not None, server.stats()
     assert manifest["ocr_failed_page_numbers"] == failed
     assert manifest["ocr_attempted_count"] == pages
-    if pages == 2 and not failed:
+    if pages == 25 or not failed:
         response = stateful_api.post(
             f"/tables/{table}/query",
             {
@@ -556,13 +583,14 @@ def test_pdf_region_recovery_after_reader_truncation(
                     }
                 },
                 "order_by": [{"field": "_hierarchy.position"}],
-                "limit": 2,
+                "limit": 9 if pages == 25 else 2,
             },
         )
-        recovered, ordinary = [
+        units = [
             hit["_source"]["provenance"]
             for hit in response["responses"][0]["hits"]["hits"]
         ]
+        recovered, ordinary = (units[8], units[0]) if pages == 25 else units
         assert recovered["method"] == "ocr_text_regions"
         assert recovered["ocr_render_policy"]["sampling"] == "pdf"
         assert recovered["ocr_rendered_bytes"] == (
@@ -573,6 +601,13 @@ def test_pdf_region_recovery_after_reader_truncation(
         x0, y0, x1, y1 = region["bbox"]
         left, bottom, right, top = recovered["page_bbox"]
         assert left <= x0 < x1 <= right and bottom <= y0 < y1 <= top
+        if pages == 25:
+            # The visible label begins at (20, 50) in PDF page coordinates.
+            assert x0 <= 22 < x1 and y0 <= 52 < y1
+            warning = recovered["extraction_warning"] or ""
+            assert (
+                "pdf_render_quality:compatibility_backend:" in warning
+            ) == inline_image
         assert ordinary["ocr_render_policy"]["sampling"] == "auto"
     if pages == 2:
         assert manifest["ocr_selected_count"] == pages - len(failed)
