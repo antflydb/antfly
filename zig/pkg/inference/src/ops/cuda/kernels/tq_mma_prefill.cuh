@@ -7,6 +7,10 @@
 #error "prefill query tile policy is required"
 #endif
 
+#ifndef TERMITE_TQ_MMA_RESIDUAL
+#define TERMITE_TQ_MMA_RESIDUAL 0
+#endif
+    constexpr bool residual = TERMITE_TQ_MMA_RESIDUAL != 0;
     (void)attn_or_mask;
     (void)bias;
     (void)total_sequence_len;
@@ -33,14 +37,21 @@
 #endif
     extern __shared__ __align__(32) unsigned char TERMITE_TQ_MMA_SMEM[];
     __shared__ unsigned int tile_phys[64];
+#if __CUDA_ARCH__ == 750 && TERMITE_TQ_MMA_PREFILL_ROWS == 16u
+    // M16 at HD256 uses 65280 dynamic bytes plus the 256-byte page table.
+    // Publish alpha in the first unused score column to fit Turing's 64 KiB.
+#define TERMITE_TQ_ROW_ALPHA(row) s_tile[(row) * sp_pitch + 64u]
+#else
     __shared__ float alpha_sh[TERMITE_TQ_MMA_ALPHA_ROWS];
+#define TERMITE_TQ_ROW_ALPHA(row) alpha_sh[row]
+#endif
 
     if (batch != 1u ||
         q_seq_len <= 1u ||
         mask_len != 0u ||
         bias_mode != 0u ||
-        (format != 0u && format != 2u) ||
-        base_key_row_bytes != key_row_bytes ||
+        (residual ? format != 1u : (format != 0u && format != 2u)) ||
+        key_row_bytes - base_key_row_bytes != (residual ? 4u * num_kv_heads : 0u) ||
         head_dim > TERMITE_TQ_MMA_MAX_DIM ||
         (head_dim & 31u) != 0u ||
         blockDim.x != 256u ||
@@ -144,6 +155,15 @@
 #define TERMITE_TQ_ROW_END key_end_r[sub]
 #endif
 
+    float projections[TERMITE_TQ_MMA_WARP_ROWS];
+    if (residual) {
+        for (unsigned int sub = 0; sub < TERMITE_TQ_MMA_WARP_ROWS; ++sub) {
+            unsigned int qi = tile_row_start + warp * TERMITE_TQ_MMA_WARP_ROWS + sub;
+            projections[sub] = qi < q_seq_len
+                ? tq_query_projection(q + qi * q_hidden + head * head_dim, kv_head, lane, head_dim)
+                : 0.0f;
+        }
+    }
     for (unsigned int n0 = block_key_start; n0 < block_key_end; n0 += tile_n) {
         unsigned int n_count = block_key_end - n0;
         if (n_count > tile_n) n_count = tile_n;
@@ -201,6 +221,17 @@
             float score_a = valid_a ? s_tile[row * sp_pitch + ja] * scale : neg_inf;
             float score_b = valid_b ? s_tile[row * sp_pitch + jb] * scale : neg_inf;
 
+            if (residual) {
+                // All lanes participate in shuffles, including masked tile tails.
+                const unsigned int offset = base_key_row_bytes + 4u * kv_head;
+                unsigned int a = valid_a ? *reinterpret_cast<const unsigned int*>(k + (size_t)tile_phys[ja] * key_row_bytes + offset) : 0u;
+                unsigned int b = valid_b ? *reinterpret_cast<const unsigned int*>(k + (size_t)tile_phys[jb] * key_row_bytes + offset) : 0u;
+                float correction_a = tq_warp_residual(projections[sub], a);
+                float correction_b = tq_warp_residual(projections[sub], b);
+                if (valid_a) score_a += correction_a * scale;
+                if (valid_b) score_b += correction_b * scale;
+            }
+
             float tile_max = fmaxf(score_a, score_b);
             for (unsigned int offset = 16u; offset > 0u; offset >>= 1) {
                 tile_max = fmaxf(tile_max, __shfl_down_sync(0xffffffffu, tile_max, offset));
@@ -225,13 +256,13 @@
 
             p_tile[row * sp_pitch + ja] = __float2half(p_a);
             p_tile[row * sp_pitch + jb] = __float2half(p_b);
-            if (lane == 0u) alpha_sh[row] = alpha;
+            if (lane == 0u) TERMITE_TQ_ROW_ALPHA(row) = alpha;
         }
         __syncthreads();
 
         for (unsigned int idx = tid; idx < TERMITE_TQ_MMA_TILE_M * head_dim; idx += 256u) {
             unsigned int row = idx / head_dim;
-            o_tile[idx] *= alpha_sh[row];
+            o_tile[idx] *= TERMITE_TQ_ROW_ALPHA(row);
         }
 #define TERMITE_TQ_MMA_STAGE_VALUES
 #include "../kernels/tq_mma_stage_kv.cuh"
@@ -303,11 +334,13 @@
         }
     }
 #endif
+#undef TERMITE_TQ_ROW_ALPHA
 #undef TERMITE_TQ_ROW_MAX
 #undef TERMITE_TQ_ROW_SUM
 #undef TERMITE_TQ_ROW_START
 #undef TERMITE_TQ_ROW_END
 
+#undef TERMITE_TQ_MMA_RESIDUAL
 #undef TERMITE_TQ_MMA_PREFILL_ROWS
 
 #undef TERMITE_TQ_MMA_TILE_M

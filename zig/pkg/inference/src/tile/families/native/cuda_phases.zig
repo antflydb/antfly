@@ -81,7 +81,7 @@ pub const attention = .{
     ++ "        bool valid = " ++ CausalWindow.native("query_pos", "key_pos", "sliding_window") ++ ";\n" ++
         \\        unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         \\        if (physical_token == 0xffffffffu) valid = false;
-        \\        const unsigned char* k_row = valid ? k + physical_token * key_row_bytes : k;
+        \\        const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
     ,
     .online_softmax_shared_half = "            ANTFLY_CUDA_ATTENTION_ONLINE_ROW64(__expf, probabilities[row * N + lane + j * 32u] = __float2half_rn(p);)",
     .online_softmax_register_f32 = "            ANTFLY_CUDA_ATTENTION_ONLINE_ROW64(__expf, staged_probabilities[g][j] = p;)",

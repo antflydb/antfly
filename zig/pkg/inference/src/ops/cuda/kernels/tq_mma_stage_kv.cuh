@@ -32,6 +32,7 @@
                 unsigned int value_index = kv_head * head_dim + col;
                 key_value = format == 0u
                     ? termite_tq_decode_polar4_at(k_row, value_index)
+                    : residual ? termite_tq_decode_turbo3_at(k_row, value_index)
                     : termite_tq_f16_value(k_row, value_index);
             }
             kv_tile[row * kv_pitch + col] = __float2half(key_value);
