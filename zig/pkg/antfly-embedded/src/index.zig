@@ -3695,7 +3695,7 @@ pub const IndexSnapshot = struct {
             const run = doc_nums[filled..end];
             const clustered = run.len >= 16 and run[run.len - 1] -| first <= run.len *| 16 and std.sort.isSorted(u32, run, {}, std.sort.asc(u32));
             if (clustered) {
-                var cursor = try segment_mod.DocOrdinalCursor.init(segment.reader.encoded());
+                var cursor = try segment_mod.DocOrdinalCursor.init(&segment.reader);
                 for (run, out[filled..end]) |num, *ordinal| {
                     ordinal.* = (try cursor.get(num - offset)) orelse return null;
                 }
