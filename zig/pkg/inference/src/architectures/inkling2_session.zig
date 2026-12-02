@@ -54,8 +54,14 @@ pub fn admitPrefill(session: backends.Session, preferred: decoder.RequestPlan, s
         const host = try std.math.add(usize, amount.host, media_host);
         const kv = try std.math.add(usize, amount.kv, draft_kv);
         const workspace = try std.math.add(usize, amount.workspace, image_workspace);
-        if (plan.chunk_rows <= decoder.prefill_chunk_rows or try session.fitsRetainedStateWithWorkspace(host, kv, workspace))
-            return .{ .plan = plan, .permit = try session.admitRetainedStateWithWorkspace(host, kv, workspace) };
+        const narrow = plan.chunk_rows <= decoder.prefill_chunk_rows;
+        if (narrow or try session.fitsRetainedStateWithWorkspace(host, kv, workspace)) {
+            if (session.admitRetainedStateWithWorkspace(host, kv, workspace)) |permit| {
+                return .{ .plan = plan, .permit = permit };
+            } else |err| {
+                if (narrow or (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded)) return err;
+            }
+        }
         plan = try decoder.RequestPlan.init(plan.model, plan.max_tokens, decoder.prefill_chunk_rows);
     }
 }
