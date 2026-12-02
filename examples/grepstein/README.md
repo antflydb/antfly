@@ -416,8 +416,8 @@ antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'patte
 ```
 
 For an existence check, try `antfly-grep --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
-With an unfiltered table binding and one ASCII word or identifier (3–128 letters
-or digits), grep can use the artifact text index to choose a PDF to visit first.
+With an unfiltered table binding, grep can use a word from the literal pattern
+or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit first.
 It checks the parent permissions and runs the local matcher on its published
 pages. A stale hint, a lexical miss, or a substring inside a larger word can
 still lead to a match elsewhere. Grep continues the normal scan when needed.

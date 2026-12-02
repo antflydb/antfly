@@ -316,6 +316,24 @@ class NativeStreams(unittest.TestCase):
         self.assertEqual(posts[2]["remote_snapshot"], "retained-1")
         self.assertEqual(len(posts), 3)
 
+    def test_quiet_phrase_candidate_still_checks_the_entire_pattern(self):
+        self.hint_parent = "recording"
+        for phrase, code in [("TUESDAY ARRIVED", 0), ("TUESDAY FAKE", 1)]:
+            with self.subTest(phrase=phrase):
+                self.requests.clear()
+                result = self.quiet(phrase, "-Fi")
+                self.assertEqual(result.returncode, code, result.stderr)
+                hint = next(b for method, b in self.requests if method == "POST")
+                self.assertEqual(
+                    hint["full_text_search"], {"match": "TUESDAY", "field": "text"}
+                )
+
+        self.requests.clear()
+        result = self.quiet("Tuesday.*arrived")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hint = next(b for method, b in self.requests if method == "POST")
+        self.assertIn(hint["full_text_search"]["match"], ("Tuesday", "arrived"))
+
     def test_quiet_lexical_fallback_and_access(self):
         self.parent_ids = ["earlier", "recording"]
         for hint, query, code in [

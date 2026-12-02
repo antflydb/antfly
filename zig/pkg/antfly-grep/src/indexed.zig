@@ -204,19 +204,17 @@ fn scanStream(search: anytype, http: *httpx.Client, config: Config, table: Table
 }
 /// A lexical hit only chooses which parent to visit first. Its projected text
 /// and absence of other hits are never evidence about the exact grep result.
-fn quietArtifactParent(a: A, fetch: *Fetch) !?[]const u8 {
+fn quietArtifactParent(a: A, fetch: *Fetch, matcher: *const @import("matcher.zig").Matcher) !?[]const u8 {
     const o = fetch.options;
     const stream = fetch.table.selected_stream.?;
-    if (!o.quiet or !canPrune(o) or o.ask != null or o.patterns.items.len != 1 or
+    if (!o.quiet or !canPrune(o) or o.ask != null or
         stream.index == null or std.mem.eql(u8, stream.field, "$") or
         fetch.table.source_filter != null or o.table_filter != null or
         fetch.source_id != null or fetch.access_id != null or o.sourced() or o.cloud_session != null) return null;
-    const pattern = o.patterns.items[0];
-    if (pattern.len < 3 or pattern.len > 128) return null;
-    for (pattern) |c| if (!std.ascii.isAlphanumeric(c)) return null;
     // Do not spend a scarce remaining request on reordering the scan.
     if (o.max_requests -| fetch.limits.requests.load(.monotonic) < 8) return null;
 
+    const term = matcher.lexicalHint() orelse return null;
     var options = o.*;
     options.retries = 0;
     var hint = Fetch{
@@ -233,7 +231,7 @@ fn quietArtifactParent(a: A, fetch: *Fetch) !?[]const u8 {
         .filter = null,
         .fields = &.{"_id"},
         .ordered = false,
-        .text_query = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .match = pattern, .field = stream.field }, .{}), .{}),
+        .text_query = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .match = term, .field = stream.field }, .{}), .{}),
     };
     defer fetch.summary.index_requests += hint.summary.index_requests;
     const page = hint.load(.{ .page_size = 1, .cursor = null, .snapshot = null }) catch |err| switch (err) {
@@ -278,7 +276,7 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     const max_size: usize = @min(config.page_size, 100);
     var parent_pages: PageSizing = .{ .limit = max_size };
     var member_pages: PageSizing = .{ .limit = max_size };
-    const preferred = try quietArtifactParent(a, &children);
+    const preferred = try quietArtifactParent(a, &children, &search.matcher);
     var verifying_hint = preferred != null;
     var visited_hint = false;
     defer if (preferred != null and search.options.trace) std.debug.print("antfly-grep: artifact candidate verified_match={}\n", .{verifying_hint and quietCoverageOnly(search)});
