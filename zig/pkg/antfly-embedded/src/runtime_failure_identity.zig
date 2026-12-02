@@ -1126,6 +1126,16 @@ const mappings = [_]Mapping{
     .{ .status = .artifact_seed_conflict, .err = error.ArtifactSeedConflict },
     .{ .status = .artifact_seed_missing, .err = error.ArtifactSeedMissing },
     .{ .status = .artifact_seed_source_mismatch, .err = error.ArtifactSeedSourceMismatch },
+    .{ .status = .graph_cycle, .err = error.GraphCycle },
+    .{ .status = .graph_constraint_not_ready, .err = error.GraphConstraintNotReady },
+    .{ .status = .graph_constraint_busy, .err = error.GraphConstraintBusy },
+    .{ .status = .graph_constraint_capacity, .err = error.GraphConstraintCapacity },
+    .{ .status = .graph_constraint_revision_changed, .err = error.GraphConstraintRevisionChanged },
+    .{ .status = .graph_constraint_owner_changed, .err = error.GraphConstraintOwnerChanged },
+    .{ .status = .graph_constraint_attempt_conflict, .err = error.GraphConstraintAttemptConflict },
+    .{ .status = .graph_constraint_not_validated, .err = error.GraphConstraintNotValidated },
+    .{ .status = .graph_constraint_already_exists, .err = error.GraphConstraintAlreadyExists },
+    .{ .status = .transaction_prepare_aborted_graph_cycle, .err = error.TransactionPrepareAbortedGraphCycle },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

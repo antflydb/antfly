@@ -289,6 +289,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const rememberBulkIngestAllNewIdentityUpserts = commit.rememberBulkIngestAllNewIdentityUpserts;
         pub const replicationMutationBarrier = commit.replicationMutationBarrier;
         pub const resolveClosedLegacyTerminalInternal = commit.resolveClosedLegacyTerminalInternal;
+        pub const sealPreparedTransactionDagSource = commit.sealPreparedTransactionDagSource;
         pub const resolveExternalTransactionIntents = commit.resolveExternalTransactionIntents;
         pub const resolveTransactionIntentsInternal = commit.resolveTransactionIntentsInternal;
         pub const resolveTransactionIntentsInternalScoped = commit.resolveTransactionIntentsInternalScoped;

@@ -336,6 +336,13 @@ pub fn prepareRestoreLeadership(context: *const CallContext) callconv(.c) abi.St
     return .ok;
 }
 
+pub fn generatedDagPublication(context: *const CallContext) callconv(.c) abi.Status {
+    if (validateCall(abi.GeneratedDagPublicationInput, bool, context)) |failure| return failure;
+    const in = input(abi.GeneratedDagPublicationInput, context);
+    output(bool, context).* = @import("sql/session/prepared_coordinator.zig").driveGeneratedGraphPublication(&serverState(context).server, in.*) catch |err| return fail(err);
+    return .ok;
+}
+
 pub fn contextStatement(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(abi.ContextStatementInput, abi.ContextStatementOutput, context)) |failure| return failure;
     const in = input(abi.ContextStatementInput, context);
@@ -597,7 +604,7 @@ const function_table: abi.FunctionTable = .{
         abi.Capability.route_manifest |
         abi.Capability.inference_admission_stats |
         abi.Capability.internal_service_ingress | abi.Capability.lake_stream_owner |
-        abi.Capability.context_statement,
+        abi.Capability.context_statement | abi.Capability.generated_dag_publication,
     .create = &create,
     .destroy = &destroy,
     .request_stats = &requestStats,
@@ -628,6 +635,7 @@ const function_table: abi.FunctionTable = .{
     .handler_authorize_internal_service = &handlerAuthorizeInternalService,
     .lake_stream_owner_options = &lakeStreamOwnerOptions,
     .context_statement = &contextStatement,
+    .generated_dag_publication = &generatedDagPublication,
 };
 
 pub fn getFunctionTable() callconv(.c) *const abi.FunctionTable {

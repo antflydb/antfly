@@ -63,6 +63,11 @@ pub const TxnStatusRequest = struct {
     restore_staging_plan_id: ?[16]u8 = null,
 };
 
+pub const DagOwnerPrepare = struct {
+    fence: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence,
+    domains: []const db_types.DagDomainPrepare,
+};
+
 /// Resolution retains its exact authority through routing and native callbacks.
 pub const TxnResolveRequest = struct {
     route_fence: ?@import("../metadata/catalog_route_contract.zig").CatalogRouteFence = null,
@@ -94,6 +99,8 @@ pub const TableCommitRequest = struct {
     source_producer: @FieldType(db_types.BatchRequest, "source_producer") = .unlabelled,
     source_admission: ?@import("../storage/source_admission.zig").Command = null,
     bound_catalog_incarnation: ?[16]u8 = null,
+    /// Private plans supplied after the graph producer pins its source state.
+    dag_owners: []const DagOwnerPrepare = &.{},
     commit_requires: ?db_types.CommitRequires = null,
     /// Coordinator planning context, retained until cascade expansion finishes.
     /// A participant's explicit prerequisite always overrides this default.

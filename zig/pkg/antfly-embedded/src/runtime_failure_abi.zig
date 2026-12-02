@@ -1087,6 +1087,16 @@ pub const Status = enum(u32) {
     artifact_seed_conflict = 1133,
     artifact_seed_missing = 1134,
     artifact_seed_source_mismatch = 1135,
+    graph_cycle = 1136,
+    graph_constraint_not_ready = 1137,
+    graph_constraint_busy = 1138,
+    graph_constraint_capacity = 1139,
+    graph_constraint_revision_changed = 1140,
+    graph_constraint_owner_changed = 1141,
+    graph_constraint_attempt_conflict = 1142,
+    graph_constraint_not_validated = 1143,
+    graph_constraint_already_exists = 1144,
+    transaction_prepare_aborted_graph_cycle = 1145,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

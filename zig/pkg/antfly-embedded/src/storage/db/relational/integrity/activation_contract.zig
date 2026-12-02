@@ -398,7 +398,10 @@ const ValidationWireFixture = struct {
 
 test "foreign key validation transaction transport retains binary inputs and full width native roots through allocation failure" {
     try ValidationWireFixture.roundTrip(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, ValidationWireFixture.roundTrip, .{});
+    // Keep in-place growth independent of the backing allocator's placement
+    // while enumerating each mandatory allocation failure.
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(backing.allocator(), ValidationWireFixture.roundTrip, .{});
 }
 
 test "foreign key validation progress rejects corruption truncation forged lengths and authority substitution" {

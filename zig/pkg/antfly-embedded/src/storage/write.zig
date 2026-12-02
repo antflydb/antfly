@@ -1705,6 +1705,7 @@ pub fn applyLocalTableSchemaJson(
 /// Installed producer configuration for a live compiled owner. Reconciliation
 /// of unchanged catalog JSON must not cancel/join the same runtime again.
 pub const OwnerManagedConfig = struct {
+    missing_graph_index: bool = false,
     fingerprint: ?[32]u8 = null,
 
     fn digest(indexes_json: []const u8) [32]u8 {
@@ -1877,7 +1878,7 @@ pub fn configureStorageKernelOwnerDbAtOpen(
             remote_content,
             inference.connections,
         );
-        _ = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, db, indexes_json, .{
+        const reconciled = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, db, indexes_json, .{
             .drain_resolver_backfill = false,
             .source_table = table_name,
             .embedding_options = .{
@@ -1890,6 +1891,7 @@ pub fn configureStorageKernelOwnerDbAtOpen(
                 .enable_index_attribution = true,
             },
         });
+        if (installed) |state| state.missing_graph_index = reconciled.missing_graph_index;
         if (replace) try db.resumeEnrichmentRuntimeAfterReconfigure("owner configuration", "*");
         if (!installed_matches) try persistOwnerCatalogContract(alloc, db, indexes_json);
         if (installed) |state| state.publish(indexes_json);

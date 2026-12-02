@@ -15116,9 +15116,9 @@ pub const EdgeDirection = enum {
 /// Configuration for a specific edge type
 pub const EdgeTypeConfig = struct {
     name: GraphEdgeType,
-    /// Document field containing target node key(s) for automatic edge creation. Supports string (single target) or array of strings (multiple targets). When omitted, edges must be provided explicitly via _edges.
+    /// Document field containing target node key(s) for automatic edge creation. Supports string (single target) or array of strings (multiple targets). Explicit writes and configured artifact sources can also contribute edges.
     field: ?[]const u8 = null,
-    /// Topology constraint for this edge type: - tree: Single parent per node, no cycles - graph: No constraints (default)
+    /// Topology constraint for this edge type: - tree: Single parent per node, no cycles - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges of this type must be acyclic across the index. - graph: No constraints (default)
     topology: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -24807,6 +24807,13 @@ pub const GraphCatalogEntry = struct {
     revision: []const u8,
     name: []const u8,
     definition: GraphDefinition,
+};
+
+/// The graph authority rejected the proposed relationship changes. A graph_cycle fails the atomic mutation. Capacity and readiness failures allow the caller to retry. The response omits node identifiers.
+pub const GraphConstraintWriteError = struct {
+    code: []const u8,
+    /// False for a semantic cycle violation and true for a temporary validation failure.
+    retryable: bool,
 };
 
 /// Exact count(*) or count(alias). The distinct option exists only for alias counts, making distinct count(*) invalid by schema and at runtime. count(*) includes null-extended optional rows; count(alias) counts only bindings where that alias is non-null.
