@@ -33809,6 +33809,8 @@ fn manifestAcceptsExecutorMime(
     manifest: *const manifest_mod.ModelManifest,
     mime_type: []const u8,
 ) bool {
+    if (manifest.model_type == .embedder and model_caps.modelAcceptsInput(manifest, "image") and
+        image_pipeline.supportsMimeEssence(mime_type)) return true;
     if (std.mem.eql(u8, mime_type, "video/mp4") and manifest.embedding_style == .embedding_gemma2 and model_caps.modelAcceptsInput(manifest, "video")) return true;
     if (std.mem.eql(u8, mime_type, "text/plain") or
         std.mem.eql(u8, mime_type, "application/json")) return true;
@@ -55920,11 +55922,9 @@ test "grouped embedding image metadata survives contract and broker validation a
     const png = try @import("antfly_image").png.encodeRgba(a, 2, 1, &.{ 0, 0, 0, 255, 0, 0, 0, 255 });
     defer a.free(png);
     const gif = @import("../pipelines/embedding_gemma2.zig").Group{ .content = &.{.{ .image = "GIF89a" }} };
-    try std.testing.expectError(error.UnsupportedInferenceMimeType, embeddingGroupInputShape(&manifest, contract, gif, 1));
-    var capabilities = [_][]const u8{"inference.mime_type=image/gif"};
-    var extended = manifest;
-    extended.capabilities = &capabilities;
-    _ = try embeddingGroupInputShape(&extended, contract, gif, 1);
+    _ = try embeddingGroupInputShape(&manifest, contract, gif, 1);
+    const tiff = @import("../pipelines/embedding_gemma2.zig").Group{ .content = &.{.{ .image = "II*\x00" }} };
+    _ = try embeddingGroupInputShape(&manifest, contract, tiff, 1);
     const grouped = @import("../pipelines/embedding_gemma2.zig");
     var group = grouped.Group{ .content = &.{.{ .image = png }} };
     var inspections = GroupMediaInspections{};
