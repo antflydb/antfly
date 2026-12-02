@@ -339,6 +339,10 @@ def test_page_repair_republishes_only_selected_ocr(
                     "sync_level": "write",
                 }
 
+            def expect_rejected(payload):
+                response = call("POST", "/tables/docs/batch", json=payload)
+                assert response.status_code in (400, 409), response.text
+
             # Mixing source and seed operations bypasses the ordinary
             # seed-only binding rule. A repair still needs the observed row.
             unbound = batch()
@@ -347,15 +351,15 @@ def test_page_repair_republishes_only_selected_ocr(
             transform["operations"].append(
                 {"op": "$set", "path": "version", "value": "2"}
             )
-            assert not call("POST", "/tables/docs/batch", json=unbound).ok
+            expect_rejected(unbound)
             direct = batch()
             direct["commit_requires"] = "direct_enrichments"
-            assert not call("POST", "/tables/docs/batch", json=direct).ok
+            expect_rejected(direct)
             repair["source_fingerprint"] = "other-source"
-            assert not call("POST", "/tables/docs/batch", json=batch()).ok
+            expect_rejected(batch())
             repair["source_fingerprint"] = original["source_fingerprint"]
             unit["page_number"] = 3
-            assert not call("POST", "/tables/docs/batch", json=batch()).ok
+            expect_rejected(batch())
             unit["page_number"] = 1
             put("POST", "/tables/docs/batch", batch())
             updated = wait_until(
@@ -377,7 +381,7 @@ def test_page_repair_republishes_only_selected_ocr(
             assert updated["ocr_failed_page_numbers"] == [2]
             assert pdf_ocr_e2e_server.stats()["requests"] == reads
             assert json.loads(updated["manifest_json"])["incomplete_unit_count"] == 1
-            assert not call("POST", "/tables/docs/batch", json=batch()).ok
+            expect_rejected(batch())
 
             def indexed():
                 result = put(
