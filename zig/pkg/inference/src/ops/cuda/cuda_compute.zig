@@ -3558,6 +3558,43 @@ pub const CudaCompute = struct {
             !self.resident_training_cache and self.lazy_host_store == null;
     }
 
+    fn wideRowSelection(self: *const CudaCompute, rows: usize, columns: usize, suppressed: usize) ?@import("row_selection_stats.zig").WideRows {
+        if (!self.row_selection_stats_enabled or self.kernels.argmax_reduce_rows_pairs_f32 == null) return null;
+        return @import("row_selection_stats.zig").WideRows.select(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, columns, suppressed);
+    }
+
+    const RowSelectionBank = struct { storage: buffer_mod.DeviceBuffer, partials: buffer_mod.DeviceBuffer = .{} };
+
+    fn allocRowSelectionBank(self: *CudaCompute, base_bytes: usize, rows: usize, columns: usize, suppressed: usize, comptime allocate: anytype) !RowSelectionBank {
+        if (self.execution_scope == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active) {
+            if (self.wideRowSelection(rows, columns, suppressed)) |shape| {
+                const bytes = try checkedAdd(base_bytes, shape.bytes());
+                var storage = allocate(self, bytes) catch |err| switch (err) {
+                    error.CudaMemoryLimitExceeded => return .{ .storage = try allocate(self, base_bytes) },
+                    else => return err,
+                };
+                errdefer releaseDeviceBuffer(self, &storage);
+                try self.row_selection_stats.init(&self.ctx);
+                return .{ .storage = storage, .partials = try storage.borrowRange(base_bytes, shape.bytes()) };
+            }
+        }
+        return .{ .storage = try allocate(self, base_bytes) };
+    }
+
+    fn submitRowArgmax(self: *CudaCompute, output: buffer_mod.DeviceBuffer, logits: buffer_mod.DeviceBuffer, first: usize, rows: usize, columns: usize, suppression: buffer_mod.DeviceBuffer, suppressed: usize, scratch: buffer_mod.DeviceBuffer) !bool {
+        if (scratch.len != 0) {
+            const shape = self.wideRowSelection(rows, columns, suppressed) orelse return error.InvalidExecutionPlan;
+            const stride = try checkedMul(columns, @sizeOf(f32));
+            const input = try logits.borrowRange(try checkedMul(first, stride), try checkedMul(rows, stride));
+            try self.row_selection_stats.selectWide(&self.ctx, self.kernels.argmax_reduce_rows_pairs_f32, shape, input, suppression, scratch, output);
+            return true;
+        }
+        return if (suppressed == 0)
+            self.kernels.launchArgmaxRowsF32(&self.ctx, output, logits, first, rows, columns)
+        else
+            self.kernels.launchArgmaxRowsSuppressF32(&self.ctx, output, logits, suppression, first, rows, columns, suppressed);
+    }
+
     /// Token IDs stay on the CUDA stream until the complete bounded burst
     /// drains. No page state or caller-owned input is captured by this object.
     pub const LightOnTokenBurst = struct {
@@ -3573,11 +3610,12 @@ pub const CudaCompute = struct {
         drained: bool = false,
         metadata_backing: buffer_mod.DeviceBuffer = .{},
         head_scratch: buffer_mod.DeviceBuffer = .{},
+        selection_scratch: buffer_mod.DeviceBuffer = .{}, // borrowed from the burst or the declared projection stage
 
         pub fn deinit(burst: *@This()) void {
             // Cancellation and encoding failures must retain the token bank
             // until every queued embedding consumer has finished.
-            if (!burst.drained) burst.owner.ctx.synchronize() catch {};
+            if (!burst.drained) burst.owner.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
             const cb = burst.owner.computeBackend();
             cb.free(burst.bank);
             releaseDeviceBuffer(burst.owner, &burst.metadata_backing);
@@ -3634,10 +3672,7 @@ pub const CudaCompute = struct {
             const bytes = try checkedMul(rows, @sizeOf(u32));
             const output = buffer_mod.DeviceBuffer{ .ptr = bank.ptr + (step * burst.rows + first) * @sizeOf(u32), .len = bytes };
             burst.drained = false;
-            const launched = if (burst.suppress_count == 0)
-                try self.kernels.launchArgmaxRowsF32(&self.ctx, output, input.buffer, 0, rows, burst.vocab)
-            else
-                try self.kernels.launchArgmaxRowsSuppressF32(&self.ctx, output, input.buffer, burst.suppress, 0, rows, burst.vocab, burst.suppress_count);
+            const launched = try self.submitRowArgmax(output, input.buffer, 0, rows, burst.vocab, burst.suppress, burst.suppress_count, burst.selection_scratch);
             if (!launched) return error.UnsupportedOperation;
             self.stats.launch_argmax += 1;
         }
@@ -4027,7 +4062,10 @@ pub const CudaCompute = struct {
             const owner = &self.compute.bounded_decode_graph;
             if (vocab != owner.vocab) return error.InvalidShape;
             const bank = try view.bind(owner.bank(), 2, owner.rows, .i32);
-            return .{ .owner = self.compute, .bank = bank, .embedding_weight = embedding, .suppress = .{}, .suppress_count = 0, .rows = owner.rows, .steps = 2, .hidden = owner.hidden, .vocab = vocab };
+            // The final GEMM has consumed its BF16 input before selection.
+            // Its declared staging is disjoint from logits and token readback.
+            const scratch: buffer_mod.DeviceBuffer = (try self.compute.boundedSelectionStaging()) orelse .{};
+            return .{ .owner = self.compute, .bank = bank, .embedding_weight = embedding, .selection_scratch = scratch, .suppress = .{}, .suppress_count = 0, .rows = owner.rows, .steps = 2, .hidden = owner.hidden, .vocab = vocab };
         }
         pub fn projectGreedyHead(self: *@This(), cb: *const ops.ComputeBackend, burst_value: *LightOnTokenBurst, input_ct: CT, weight: CT, step: usize) !void {
             if (burst_value.owner != self.compute or cb.ptr != @as(*anyopaque, @ptrCast(self.compute))) return error.ForeignComputeBackend;
@@ -4150,8 +4188,8 @@ pub const CudaCompute = struct {
                     const plan_origin = if (owner.plan) |plan| @tagName(plan.origin) else "unknown";
                     const workspace_events = if (owner.admitted_arena_layout) |arena| arena.events else 0;
                     const workspace_bytes = if (owner.admitted_arena_layout) |arena| arena.bytes else 0;
-                    std.debug.print("LIGHTONOCR3 cuda_model_graph_first_replay_rows={d} capture={d} head_packet_rows={d} head_bank_bytes={d} fused_head_scratch_bytes={d} workspace_plan_origin={s} workspace_events={d} workspace_bytes={d}\n", .{
-                        owner.rows, owner.captures, packet_rows, owner.head.len, fused_scratch, plan_origin, workspace_events, workspace_bytes,
+                    std.debug.print("LIGHTONOCR3 cuda_model_graph_first_replay_rows={d} capture={d} head_packet_rows={d} head_bank_bytes={d} fused_head_scratch_bytes={d} wide_argmax_submissions={d} workspace_plan_origin={s} workspace_events={d} workspace_bytes={d}\n", .{
+                        owner.rows, owner.captures, packet_rows, owner.head.len, fused_scratch, self.compute.row_selection_stats.wide_submissions, plan_origin, workspace_events, workspace_bytes,
                     });
                 }
                 return;
@@ -4809,6 +4847,8 @@ pub const CudaCompute = struct {
         }
         if (self.captured_cache_roots) |roots| try roots.beginGeneration(self, current);
         try self.lighton_attention.init(&self.ctx);
+        if (owner.phase == .warm and (try self.boundedSelectionStaging()) != null)
+            try self.row_selection_stats.init(&self.ctx);
         if (owner.phase == .warm and owner.storage_layout.?.fused_head_workspace != null)
             _ = try self.lighton_head.prepare(&self.ctx, owner.rows, owner.hidden);
         if (rebind) try self.rebindBoundedGraphInputs(graph_phase) else if (owner.phase != .replay) try self.resetBoundedGraphInputs(descriptor);
@@ -4825,6 +4865,16 @@ pub const CudaCompute = struct {
             .capture_scope = capture_scope,
             .inputs_rebound = cohort_rebound,
         };
+    }
+
+    fn boundedSelectionStaging(self: *CudaCompute) !?buffer_mod.DeviceBuffer {
+        const owner = &self.bounded_decode_graph;
+        const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
+        if (layout.fused_head_workspace != null) return null;
+        const shape = self.wideRowSelection(owner.rows, owner.vocab, 0) orelse return null;
+        const staging = layout.projection_staging orelse return null;
+        if (staging.bytes < shape.bytes()) return null;
+        return owner.bindProjectionStaging(shape.bytes());
     }
 
     pub fn beginLightOnTokenBurst(cb: *const ops.ComputeBackend, embedding_weight: CT, rows: usize, steps: usize, hidden: usize, vocab: usize, suppress_ids: []const i32) !?LightOnTokenBurst {
@@ -4846,7 +4896,8 @@ pub const CudaCompute = struct {
         const suppression_bytes = try checkedMul(suppress_ids.len, @sizeOf(i32));
         // Token output and immutable suppression IDs stay live for the same
         // burst. Give them disjoint views of one admitted allocation.
-        var metadata = try allocDeviceBuffer(self, try checkedAdd(token_bytes, suppression_bytes));
+        const storage = try self.allocRowSelectionBank(try checkedAdd(token_bytes, suppression_bytes), rows, vocab, suppress_ids.len, allocDeviceBuffer);
+        var metadata = storage.storage;
         errdefer releaseDeviceBuffer(self, &metadata);
         const tokens = try metadata.borrowRange(0, token_bytes);
         const suppression: buffer_mod.DeviceBuffer = if (suppression_bytes != 0) try metadata.borrowRange(token_bytes, suppression_bytes) else .{};
@@ -4856,7 +4907,7 @@ pub const CudaCompute = struct {
         if (suppression_bytes != 0) try copyFromHostTracked(self, suppression, std.mem.sliceAsBytes(suppress_ids));
         const bank = try createTensorWithDType(self, tokens, shape, token_count, .i32);
         tensorFromCt(bank).owns_buffer = false;
-        return .{ .owner = self, .bank = bank, .metadata_backing = metadata, .embedding_weight = embedding_weight, .suppress = suppression, .suppress_count = suppress_ids.len, .rows = rows, .steps = steps, .hidden = hidden, .vocab = vocab };
+        return .{ .owner = self, .bank = bank, .metadata_backing = metadata, .selection_scratch = storage.partials, .embedding_weight = embedding_weight, .suppress = suppression, .suppress_count = suppress_ids.len, .rows = rows, .steps = steps, .hidden = hidden, .vocab = vocab };
     }
 
     pub fn lightOnCudaBurstStats(cb: *const ops.ComputeBackend) [5]u64 {
@@ -28735,16 +28786,17 @@ fn argmaxRowsSuppress(
 
     const token_bytes = try checkedMul(row_count, @sizeOf(u32));
     const ids = std.mem.sliceAsBytes(suppress_token_ids);
-    var bank = try allocTokenTransferScratch(self, try std.math.add(usize, token_bytes, ids.len));
+    const storage = try self.allocRowSelectionBank(try checkedAdd(token_bytes, ids.len), row_count, dim, suppress_token_ids.len, allocTokenTransferScratch);
+    var bank = storage.storage;
     defer releaseDeviceBuffer(self, &bank);
     const token_device = try bank.borrowRange(0, token_bytes);
-    const launched = if (ids.len == 0)
-        try self.kernels.launchArgmaxRowsF32(&self.ctx, token_device, input_tensor.buffer, row_start, row_count, dim)
-    else blk: {
-        const suppress_device = try bank.borrowRange(token_bytes, ids.len);
-        try copyFromHostTracked(self, suppress_device, ids);
-        break :blk try self.kernels.launchArgmaxRowsSuppressF32(&self.ctx, token_device, input_tensor.buffer, suppress_device, row_start, row_count, dim, suppress_token_ids.len);
-    };
+    const suppress_device = try bank.borrowRange(token_bytes, ids.len);
+    // A failed merge can leave the partials in flight. Keep the input and
+    // scratch alive until the stream confirms completion on this error path.
+    errdefer if (storage.partials.len != 0)
+        synchronizeAndDrainDeferredDeviceFrees(self) catch platform.inference_process_supervisor.restartWorker();
+    if (ids.len != 0) try copyFromHostTracked(self, suppress_device, ids);
+    const launched = try self.submitRowArgmax(token_device, input_tensor.buffer, row_start, row_count, dim, suppress_device, suppress_token_ids.len, storage.partials);
     if (!launched) return null;
     self.stats.launch_argmax += 1;
 
@@ -28800,6 +28852,42 @@ fn noteQ4_0Q8_1ArgmaxFallback(self: *CudaCompute, reason: []const u8, rows: usiz
 
 fn suppressedArgmaxRequiresEagerRetry(capture_active: bool, suppress_count: usize) bool {
     return capture_active and suppress_count != 0;
+}
+
+test "CUDA wide row selection preserves the scalar sentinel and row offsets through the host boundary" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    const cols = 248320;
+    if (compute.wideRowSelection(5, cols, 3) == null) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const values = try a.alloc(f32, 6 * cols);
+    defer a.free(values);
+    @memset(values, -std.math.inf(f32));
+    values[0] = std.math.inf(f32); // outside the selected rows
+    values[cols + 2] = std.math.inf(f32);
+    values[cols + 4097] = std.math.inf(f32);
+    values[cols + cols - 1] = std.math.inf(f32);
+    @memset(values[2 * cols .. 3 * cols], std.math.nan(f32));
+    @memset(values[3 * cols .. 4 * cols], -std.math.floatMax(f32));
+    values[4 * cols + cols - 1] = -0.0;
+    values[4 * cols + 4096] = 0.0;
+    const input = try cb.fromFloat32Shape(values, &.{ 6, cols });
+    defer cb.free(input);
+    const before = compute.row_selection_stats.wide_submissions;
+    const plain = (try cb.argmaxRows(input, 1, 5, cols, a)).?;
+    defer a.free(plain);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0, 0, 4096, 0 }, plain);
+    const muted = (try cb.argmaxRowsSuppress(input, 1, 5, cols, &.{ 2, 4097, -1 }, a)).?;
+    defer a.free(muted);
+    try std.testing.expectEqualSlices(u32, &.{ cols - 1, 0, 0, 4096, 0 }, muted);
+    try std.testing.expectEqual(before + 2, compute.row_selection_stats.wide_submissions);
+    compute.row_selection_stats_enabled = false;
+    const scalar = (try cb.argmaxRowsSuppress(input, 1, 5, cols, &.{ 2, 4097, -1 }, a)).?;
+    defer a.free(scalar);
+    try std.testing.expectEqualSlices(u32, muted, scalar);
+    try std.testing.expectEqual(before + 2, compute.row_selection_stats.wide_submissions);
 }
 
 test "CUDA suppressed argmax defers host upload during graph capture" {

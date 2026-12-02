@@ -375,10 +375,11 @@
     "family": "row_selection_stats_f32",
     "file": "row_selection_stats_f32.ptx",
     "entry": "antfly_tile_whisper_logits_partials",
-    "producer": "../generated/tile_whisper_logits.cu",
+    "producer": "row_selection_f32.cu",
     "exports": [
       "antfly_tile_whisper_logits_partials",
-      "antfly_tile_whisper_logits_partials_combine"
+      "antfly_tile_whisper_logits_partials_combine",
+      "antfly_argmax_rows_f32_partials"
     ],
     "nvcc_flags": [
       "--fmad=false",
