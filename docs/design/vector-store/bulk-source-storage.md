@@ -319,6 +319,6 @@ antfly storage recover-vector-block damaged.afvb table-db/vector-blocks table-db
 
 The command checks every row, uses the stored CRC to find potential donors and
 verifies the reconstructed authored embedding against its key-scoped SHA-256
-artifact identity. It creates a separate file only after verifying the entire
-block. Keep the original snapshot for diagnosis. If an authenticated donor or
+artifact identity. It writes repairs to a temporary file and publishes the requested
+output path only after verifying the entire block. Keep the original snapshot for diagnosis. If an authenticated donor or
 reference is missing, restore from a trusted backup.
