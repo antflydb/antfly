@@ -567,31 +567,7 @@ const ModelExecutionIdentity = struct {
     }
 };
 
-fn immutableAntflyModel(model: ?[]const u8) bool {
-    const raw = model orelse return false;
-    const name = if (std.mem.startsWith(u8, raw, "hf:")) raw[3..] else raw;
-    const separator = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
-    const revision = name[separator + 1 ..];
-    if (revision.len != 40 and revision.len != 64) return false;
-    for (revision) |c| if (!std.ascii.isHex(c)) return false;
-    // Only registry references enforce the revision at model selection. A
-    // mutable directory or friendly alias named "model@<sha>" is not a pin.
-    const reference = name[0..separator];
-    const slash = std.mem.indexOfScalar(u8, reference, '/') orelse return false;
-    const owner = reference[0..slash];
-    const rest = reference[slash + 1 ..];
-    const model_end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
-    for ([_][]const u8{ owner, rest[0..model_end] }) |component| {
-        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-        for (component) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
-    }
-    if (model_end < rest.len) {
-        const variant = rest[model_end + 1 ..];
-        if (variant.len == 0) return false;
-        for (variant) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return false;
-    }
-    return true;
-}
+const immutableAntflyModel = asset_producer.immutableAntflyModel;
 
 pub const Runtime = struct {
     alloc: Allocator,

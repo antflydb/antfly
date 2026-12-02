@@ -85,7 +85,7 @@ def test_execution_policy_preserves_positional_page_limit() -> None:
         "batch_bytes": 4096,
         "max_document_pages": 12,
     }
-    capped = ExecutionPolicy(128, 8, 4096, 12, max_encoded_bytes_per_attachment=2048)
+    capped = ExecutionPolicy(128, 8, 4096, 12, 2048)
     assert capped.to_dict() == {**legacy.to_dict(), "max_encoded_bytes_per_attachment": 2048}
     assert ExecutionPolicy.from_dict(capped.to_dict()) == capped
 

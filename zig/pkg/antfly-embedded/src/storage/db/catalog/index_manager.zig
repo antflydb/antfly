@@ -12189,6 +12189,17 @@ pub const IndexManager = struct {
     // resumes on the next maintenance pass.
     const dense_link_repair_max_nodes: usize = 4096;
 
+    /// The caller has pinned a clean catalog entry with serving checkpoint debt.
+    /// Sealing the WAL and publishing CURRENT both change the files a native
+    /// backup must pin. Keep the backup -> index lock order of completion.
+    pub fn advanceDenseServingCheckpoint(self: *IndexManager, entry: *DenseIndex) !bool {
+        if (!self.native_backup_pin_mu.tryLock()) return true;
+        defer self.native_backup_pin_mu.unlock();
+        if (!entry.apply_mutex.tryLock()) return true;
+        defer entry.apply_mutex.unlock();
+        return entry.index.advanceServingCheckpoint();
+    }
+
     /// Completion-only lane: never admits a new build or performs optional
     /// tree repair. A busy mutation owner keeps the notification pending.
     pub fn publishCompletedDensePostingCheckpoints(self: *IndexManager) !OnlineVectorBlockPublicationResult {
@@ -38668,6 +38679,7 @@ fn parsePublicExecutionConfig(alloc: Allocator, execution_json: []const u8) !typ
     return .{
         .max_output_tokens_per_item = policy.max_output_tokens_per_item,
         .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+        .max_ocr_recovery_regions = policy.max_ocr_recovery_regions,
         .batch_items = if (policy.batch_items) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
         .batch_bytes = if (policy.batch_bytes) |value| std.math.cast(u64, value) orelse return error.InvalidEnrichmentConfig else null,
         .max_document_pages = if (policy.max_document_pages) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,

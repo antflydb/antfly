@@ -613,7 +613,31 @@ pub const PixelFormat = enum {
     }
 };
 
+/// Axis-aligned page-to-device transform used for an unrotated compatibility raster.
+pub const PageRasterTransform = struct {
+    scale_x: f64,
+    scale_y: f64,
+    offset_x: f64,
+    offset_y: f64,
+
+    pub fn toPagePoints(self: @This(), page_box: PageBox, width: u32, height: u32, bbox: [4]f64) ?[4]f64 {
+        for ([_]f64{ self.scale_x, self.scale_y, self.offset_x, self.offset_y, page_box.min_x, page_box.min_y, page_box.max_x, page_box.max_y } ++ bbox) |v|
+            if (!std.math.isFinite(v)) return null;
+        if (self.scale_x <= 0 or self.scale_y <= 0 or page_box.min_x >= page_box.max_x or page_box.min_y >= page_box.max_y) return null;
+        const h: f64 = @floatFromInt(height);
+        if (bbox[0] < 0 or bbox[1] < 0 or bbox[0] >= bbox[2] or bbox[1] >= bbox[3] or bbox[2] > @as(f64, @floatFromInt(width)) or bbox[3] > h) return null;
+        return clipRasterBboxToPage(page_box, .{
+            (bbox[0] - self.offset_x) / self.scale_x,
+            (h - bbox[3] - self.offset_y) / self.scale_y,
+            (bbox[2] - self.offset_x) / self.scale_x,
+            (h - bbox[1] - self.offset_y) / self.scale_y,
+        });
+    }
+};
+
 pub const RenderedPageRaster = struct {
+    compatibility_transform: ?PageRasterTransform = null,
+
     bytes: []u8,
     pixel_format: PixelFormat,
     width: u32,
@@ -623,6 +647,15 @@ pub const RenderedPageRaster = struct {
     effective_dpi: u16,
     quality: RenderQuality = .native,
     diagnostics: ?PageRenderDiagnostics = null,
+
+    pub fn bboxToPagePoints(self: @This(), page_box: PageBox, rotation: ?i32, bbox: [4]f64) ?[4]f64 {
+        if (self.quality == .compatibility_backend) {
+            if ((rotation orelse 0) != 0) return null;
+            const transform = self.compatibility_transform orelse return null;
+            return transform.toPagePoints(page_box, self.width, self.height, bbox);
+        }
+        return nativeRasterBboxToPagePoints(page_box, self.effective_dpi, self.width, self.height, rotation, bbox);
+    }
 
     pub fn deinit(self: *RenderedPageRaster, alloc: Allocator) void {
         alloc.free(self.bytes);
@@ -1038,6 +1071,10 @@ pub fn nativeRasterBboxToPagePoints(
         page_box.min_x + unrotated[2] / scale,
         page_box.min_y + (unrotated_height - unrotated[1]) / scale,
     };
+    return clipRasterBboxToPage(page_box, mapped);
+}
+
+fn clipRasterBboxToPage(page_box: PageBox, mapped: [4]f64) ?[4]f64 {
     // The renderer rounds the trailing CropBox edges up to whole pixels. A
     // region touching those pixels may extend past the original page bounds.
     const clipped = [4]f64{

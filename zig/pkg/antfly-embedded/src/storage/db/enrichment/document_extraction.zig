@@ -1454,6 +1454,8 @@ pub const Config = struct {
     /// True when an `ocr` block names a reader or generator.
     ocr_enabled: bool = false,
     ocr_mode: OcrMode = .auto,
+    max_ocr_recovery_regions: ?u8 = null,
+    pinned_ocr_reader: bool = false,
     ocr_executor: OcrExecutor = .reader,
     /// Resolved from the executor while parsing: readers own their task
     /// prompt, generators receive the generic transcription instruction.
@@ -1506,7 +1508,10 @@ pub const Config = struct {
 /// fingerprints. Parsed OCR config owns its invocation JSON independently.
 pub fn applyExecutionPolicy(alloc: Allocator, config: *Config, execution_json: []const u8) !void {
     if (!config.ocr_enabled) return;
-    if (try @import("enrichment_types.zig").withGenerationBudgetAlloc(alloc, config.ocr_config_json, execution_json)) |updated| {
+    const execution = @import("execution_policy.zig");
+    const policy = try execution.parseExecutionPolicyJson(alloc, execution_json);
+    config.max_ocr_recovery_regions = policy.max_ocr_recovery_regions;
+    if (try execution.withOutputTokenBudgetAlloc(alloc, config.ocr_config_json, policy.max_output_tokens_per_item)) |updated| {
         if (config.ocr_config_json.len > 0) alloc.free(config.ocr_config_json);
         config.ocr_config_json = updated;
     }
@@ -2378,6 +2383,8 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const producer = reader orelse generator orelse return error.DocumentExtractionModelRequired;
     config.ocr_executor = if (reader != null) .reader else .generator;
     config.ocr_config_json = try producerConfigJsonAlloc(alloc, producer, &config.ocr_model);
+    config.pinned_ocr_reader = reader != null and std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
+        @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
     config.ocr_enabled = true;
     config.ocr_prompt_policy = ocrPromptPolicy(config.ocr_executor);
     if (ocr.get("render")) |render_value| {
@@ -7386,7 +7393,7 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     defer config.deinit(a);
     const before = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
     defer a.free(before);
-    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}", "{\"max_encoded_bytes_per_attachment\":1024}", "{\"max_encoded_bytes_per_attachment\":16777216}" }) |policy| {
+    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}", "{\"max_encoded_bytes_per_attachment\":1024}", "{\"max_encoded_bytes_per_attachment\":16777216}", "{\"max_ocr_recovery_regions\":1}", "{\"max_ocr_recovery_regions\":8}" }) |policy| {
         try applyExecutionPolicy(a, &config, policy);
         const after = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
         defer a.free(after);
