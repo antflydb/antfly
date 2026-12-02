@@ -368,6 +368,27 @@ pub const Matcher = struct {
         }
         return try a.realloc(result, i);
     }
+    /// One cheap lexical lead for an existence query. This may cover only one
+    /// alternative; the caller must verify positives and scan after a miss.
+    pub fn lexicalHint(self: *const Matcher) ?[]const u8 {
+        const literal = if (self.program.direct.items.len > 0)
+            self.program.direct.items[0].bytes
+        else if (self.program.regular.items.len > 0)
+            self.program.regular.items[0].pattern.prefilter
+        else
+            return null;
+        if (literal.len > 4096) return null;
+        var longest: []const u8 = "";
+        var start: usize = 0;
+        while (start < literal.len) {
+            var end = start;
+            while (end < literal.len and std.ascii.isAlphanumeric(literal[end])) end += 1;
+            const word = literal[start..end];
+            if (word.len <= 128 and word.len > longest.len) longest = word;
+            start = end + 1;
+        }
+        return if (longest.len >= 3) longest else null;
+    }
     pub fn singleByteLiteral(self: *const Matcher) ?u8 {
         if (!self.isLiteralSearch() or self.program.direct.items.len != 1 or self.options.word or self.options.whole_line) return null;
         const bytes = self.program.direct.items[0].bytes;

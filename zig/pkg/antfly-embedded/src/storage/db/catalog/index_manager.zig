@@ -24306,7 +24306,7 @@ pub const IndexManager = struct {
                 if (self.resource_manager) |manager| persistent.attachResourceManager(manager);
                 var persistent_moved = false;
                 errdefer if (!persistent_moved) persistent.close();
-                const runtime_schema = loadRuntimeSchemaForTextIndex(self.alloc, store, cfg.name) catch |err| {
+                const runtime_schema = loadRuntimeSchemaForPersistentTextIndex(self.alloc, store, cfg, &persistent) catch |err| {
                     std.log.warn("full_text open failed step=runtime_schema name={s} err={s}", .{
                         cfg.name,
                         @errorName(err),
@@ -37607,6 +37607,53 @@ fn loadRuntimeSchemaForTextIndex(alloc: Allocator, store: anytype, index_name: [
     return try schema_mod.loadSchemaVersion(store, alloc, explicit_version.?);
 }
 
+/// Named indexes do not encode their projection epoch in their name. A
+/// validation-only schema publication leaves their immutable postings and
+/// provenance untouched. Reopen may retain that epoch only after comparing
+/// the complete text projection, ignoring solely the logical schema version.
+/// The caller still verifies the generation/config/fingerprint witness against
+/// the selected historical schema; this never adopts an unproven generation.
+fn loadRuntimeSchemaForPersistentTextIndex(alloc: Allocator, store: anytype, cfg: types.IndexConfig, persistent: *persistent_mod.PersistentIndex) !?schema_mod.TableSchema {
+    const index_name = cfg.name;
+    const current = (try loadRuntimeSchemaForTextIndex(alloc, store, index_name)) orelse return null;
+    var current_owned = true;
+    defer if (current_owned) schema_mod.freeSchema(alloc, current);
+    if (textIndexSchemaVersion(index_name) != null or !persistent.hasPhysicalSegments()) {
+        current_owned = false;
+        return current;
+    }
+    const encoded = try persistent.readGenerationMetadataAlloc(alloc, persistent_mod.text_projection_provenance_meta_key);
+    defer if (encoded) |bytes| alloc.free(bytes);
+    if (encoded) |bytes| {
+        const provenance = try TextProjectionProvenance.decode(bytes);
+        if (provenance.schema_version) |version| {
+            if (version != current.version) {
+                const historical = (try schema_mod.loadSchemaVersion(store, alloc, version)) orelse return error.TextProjectionProvenanceMismatch;
+                var historical_owned = true;
+                defer if (historical_owned) schema_mod.freeSchema(alloc, historical);
+                var normalized = current;
+                normalized.version = historical.version;
+                const current_projection = try schema_mod.serializeTextProjectionSchema(alloc, normalized);
+                defer alloc.free(current_projection);
+                const historical_projection = try schema_mod.serializeTextProjectionSchema(alloc, historical);
+                defer alloc.free(historical_projection);
+                if (!std.mem.eql(u8, current_projection, historical_projection)) {
+                    // A forward schema migration can replace derived postings when
+                    // the generation witness proves the exact source layout and
+                    // index incarnation. Never relabel the existing segments.
+                    if (version < current.version and provenance.eql(try TextProjectionProvenance.fromRuntimeSchema(alloc, cfg, historical)))
+                        return error.TextProjectionUpgradeRequired;
+                    return error.TextProjectionProvenanceMismatch;
+                }
+                historical_owned = false;
+                return historical;
+            }
+        }
+    }
+    current_owned = false;
+    return current;
+}
+
 fn textIndexSchemaVersion(index_name: []const u8) ?u32 {
     if (std.mem.eql(u8, index_name, "default") or std.mem.eql(u8, index_name, "full_text_index")) return 0;
     const prefix = "full_text_index_v";
@@ -44850,6 +44897,90 @@ test "non-empty schema-less text generation fails closed when a schema appears" 
         "TextProjectionProvenanceMismatch",
         reopened.loadFailure("full_text_index_v0") orelse return error.TestExpectedEqual,
     );
+}
+
+test "named text generation retains validation epochs and rebuilds only from proven schema history" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    const fields = [_]schema_mod.FullTextField{.{ .path = "state", .emitted_name = "state", .analyzer = "standard" }};
+    const documents = [_]schema_mod.FullTextDocument{.{ .name = "product", .fields = &fields }};
+    const initial: schema_mod.TableSchema = .{ .version = 1, .default_type = "product", .full_text_documents = &documents };
+    try std.testing.expect(try schema_mod.saveSchema(&store, alloc, initial));
+    const history_key = try schema_mod.schemaVersionKeyAlloc(alloc, 1);
+    defer alloc.free(history_key);
+    const history_bytes = try schema_mod.serializeSchema(alloc, initial);
+    defer alloc.free(history_bytes);
+    var original_witness: []u8 = undefined;
+    {
+        var manager = try IndexManager.init(alloc, path);
+        defer manager.deinit();
+        manager.updateRange(.{ .start = "", .end = "" });
+        try manager.addAllNoBackfill(&store, &.{.{ .name = "named_text", .kind = .full_text, .config_json = "{}" }});
+        try manager.indexBatch(&store, &.{.{ .key = "doc:a", .value = "{\"state\":\"Published State\"}" }});
+        const entry = manager.textIndexEntry("named_text").?;
+        original_witness = (try entry.persistent.readGenerationMetadataAlloc(alloc, persistent_mod.text_projection_provenance_meta_key)).?;
+    }
+    defer alloc.free(original_witness);
+    var successor = initial;
+    successor.version = 2;
+    try std.testing.expect(try schema_mod.saveSchema(&store, alloc, successor));
+    {
+        var reopened = try IndexManager.init(alloc, path);
+        defer reopened.deinit();
+        reopened.updateRange(.{ .start = "", .end = "" });
+        try reopened.load(&store);
+        const entry = reopened.textIndexEntry("named_text") orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(u32, 1), entry.runtime_schema.?.version);
+        const witness = (try entry.persistent.readGenerationMetadataAlloc(alloc, persistent_mod.text_projection_provenance_meta_key)).?;
+        defer alloc.free(witness);
+        try std.testing.expectEqualSlices(u8, original_witness, witness);
+        const Faults = struct {
+            fn run(a: Allocator, source: *docstore_mod.DocStore, cfg: types.IndexConfig, persistent: *persistent_mod.PersistentIndex) !void {
+                const loaded = (try loadRuntimeSchemaForPersistentTextIndex(a, source, cfg, persistent)).?;
+                defer schema_mod.freeSchema(a, loaded);
+                try std.testing.expectEqual(@as(u32, 1), loaded.version);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
+    }
+    // Provenance alone cannot stand in for a missing immutable layout.
+    try store.delete(history_key);
+    {
+        var reopened = try IndexManager.init(alloc, path);
+        defer reopened.deinit();
+        reopened.updateRange(.{ .start = "", .end = "" });
+        try reopened.load(&store);
+        try std.testing.expect(reopened.textIndexEntry("named_text") == null);
+        try std.testing.expectEqualStrings("TextProjectionProvenanceMismatch", reopened.loadFailure("named_text").?);
+    }
+    try store.put(history_key, history_bytes);
+    const changed_fields = [_]schema_mod.FullTextField{.{ .path = "state", .emitted_name = "state", .analyzer = "keyword" }};
+    const changed_documents = [_]schema_mod.FullTextDocument{.{ .name = "product", .fields = &changed_fields }};
+    successor.version = 3;
+    successor.full_text_documents = &changed_documents;
+    try std.testing.expect(try schema_mod.saveSchema(&store, alloc, successor));
+    var rejected = try IndexManager.init(alloc, path);
+    defer rejected.deinit();
+    rejected.updateRange(.{ .start = "", .end = "" });
+    try rejected.load(&store);
+    try std.testing.expect(rejected.textIndexEntry("named_text") == null);
+    try std.testing.expectEqualStrings("TextProjectionUpgradeRequired", rejected.loadFailure("named_text").?);
+    // Substituting an incompatible historical layout must remain manual debt.
+    const forged = try schema_mod.serializeSchema(alloc, .{ .version = 1, .default_type = "unrelated" });
+    defer alloc.free(forged);
+    try store.put(history_key, forged);
+    var unknown = try IndexManager.init(alloc, path);
+    defer unknown.deinit();
+    unknown.updateRange(.{ .start = "", .end = "" });
+    try unknown.load(&store);
+    try std.testing.expectEqualStrings("TextProjectionProvenanceMismatch", unknown.loadFailure("named_text").?);
 }
 
 test "non-empty text generation without provenance fails closed" {

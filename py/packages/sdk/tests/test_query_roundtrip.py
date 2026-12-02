@@ -128,3 +128,15 @@ def test_decision_message_roundtrip_with_table_image_inside_content_array():
     }
     parsed = DecisionEvidenceMessage.from_dict(body)
     assert parsed.to_dict() == body
+
+
+def test_member_traversal_preserves_positional_artifact():
+    from antfly.client_generated.models.hierarchy_child_parent import HierarchyChildParent
+    from antfly.client_generated.models.hierarchy_children import HierarchyChildren
+    from antfly.client_generated.models.hierarchy_children_level import HierarchyChildrenLevel
+
+    parent = {"id": "doc", "level": "source"}
+    children = HierarchyChildren(HierarchyChildParent.from_dict(parent), HierarchyChildrenLevel.MEMBER, "pages")
+    assert children.to_dict() == {"parent": parent, "level": "member", "artifact": "pages"}
+    hinted = {**children.to_dict(), "literal_hint": {"index": "pages_text", "field": "text", "contains": "word"}}
+    assert HierarchyChildren.from_dict(hinted).to_dict() == hinted

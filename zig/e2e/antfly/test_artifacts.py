@@ -1021,27 +1021,33 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
     assert reader_stats["jpeg_requests"] == 0, reader_stats
 
 
-def test_selected_artifact_field_logical_queries_find_published_pdf_pages(stateful_api):
+@pytest.mark.parametrize("migrate", [False, True], ids=["fresh", "schema-rebuild"])
+def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
+    stateful_api, migrate
+):
     table = f"selected_page_values_{time.time_ns()}"
     path = f"/tables/{table}"
-    mapping = {"type": "string", "x-antfly-types": ["text", "substring", "keyword"]}
-    stateful_api.post(
-        path,
-        {
-            "num_shards": 1,
-            "schema": {
-                "default_type": "doc",
-                "document_schemas": {
-                    "doc": {
-                        "schema": {
-                            "type": "object",
-                            "properties": {"text": mapping, "unit_id": mapping},
-                        }
+
+    def schema(substring):
+        mapping = {
+            "type": "string",
+            "x-antfly-types": ["text", "substring", "keyword"]
+            if substring
+            else ["text", "keyword"],
+        }
+        return {
+            "default_type": "doc",
+            "document_schemas": {
+                "doc": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"text": mapping, "unit_id": mapping},
                     }
-                },
+                }
             },
-        },
-    )
+        }
+
+    stateful_api.post(path, {"num_shards": 1, "schema": schema(not migrate)})
     producer = _document_units_asset_enrichment()
     producer["producer_json"] = json.dumps(producer["producer_json"])
     stateful_api.put(
@@ -1092,6 +1098,89 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(statef
     assert wait_until(
         lambda: len(pages({"match": "PAGE", "field": "text"})) == 2, timeout_s=30
     )
+    if migrate:
+        generation = _manifest_ready(stateful_api, table, "parent")["generation"]
+        before = query({"match": "PAGE", "field": "text"})
+        original = sorted(
+            (h["_id"], h["_source"]["text"]) for h in before["hits"]["hits"]
+        )
+        current = stateful_api.get(path)["schema"]["version"]
+        response = requests.put(
+            stateful_api.url + path + "/schema",
+            json=schema(True),
+            headers={"If-Match": f'"schema-{current}"'},
+            timeout=60,
+        )
+        response.raise_for_status()
+
+        def rebuilt():
+            status = stateful_api.get(path + "/indexes/pages")["status"]["readiness"]
+            return status["complete"] and status["queryable"]
+
+        assert wait_until(rebuilt, timeout_s=90), stateful_api.get(
+            path + "/indexes/pages"
+        )["status"]
+        assert (
+            _manifest_ready(stateful_api, table, "parent")["generation"] == generation
+        )
+        after = query({"match": "PAGE", "field": "text"})
+        assert (
+            sorted((h["_id"], h["_source"]["text"]) for h in after["hits"]["hits"])
+            == original
+        )
+
+    parent = stateful_api.post(
+        path + "/query",
+        {
+            "query": {"match_all": {}},
+            "fields": ["filename"],
+            "limit": 1,
+            "order_by": [{"field": "_id"}],
+        },
+    )["responses"][0]
+    snapshot = parent["remote_snapshot"]
+
+    def members(hint=None, predicate=None):
+        children = {
+            "parent": {"level": "source", "id": "parent"},
+            "level": "member",
+            "artifact": DOCUMENT_UNITS_ARTIFACT,
+        }
+        if hint:
+            children["literal_hint"] = {
+                "index": "pages",
+                "field": "text",
+                "contains": hint,
+            }
+        body = {
+            "hierarchy": {"children": children},
+            "fields": ["unit_id", "text"],
+            "order_by": [{"field": "_hierarchy.position"}],
+            "limit": 1,
+            "remote_snapshot": snapshot,
+        }
+        if predicate:
+            body["filter_query"] = predicate
+        out = []
+        for _ in range(4):
+            page = stateful_api.post(path + "/query", body)["responses"][0]
+            assert page["status"] == 200 and page["remote_snapshot"] == snapshot, page
+            hits = page["hits"]["hits"]
+            if not hits:
+                return out
+            out.append(hits[0]["_source"])
+            body["search_after"] = hits[0]["_sort"]
+        pytest.fail("member pagination did not terminate")
+
+    canonical = members()
+    assert len(canonical) == 2
+    for literal in ["IRS", "SECOND", "PAGE", "MISSING", "first"]:
+        candidates = members(literal)
+        assert [h for h in candidates if literal in h["text"]] == [
+            h for h in canonical if literal in h["text"]
+        ]
+    assert members("MISSING") == []
+    assert members("PAGE", {"equals": "hidden", "field": "source_id"}) == []
     for predicate in [
         {"contains": "IRS", "field": "text"},
         {"matches": "IRS.*PAGE", "field": "text"},

@@ -137,6 +137,7 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
                 const auth = if (token) |value| try std.fmt.allocPrint(state, "Bearer {s}", .{value}) else null;
                 var headers: std.ArrayList([2][]const u8) = .empty;
                 try headers.append(state, .{ "Content-Type", "application/json" });
+                try headers.append(state, .{ "Prefer", "retained-snapshot" });
                 try headers.append(state, .{ "User-Agent", "antfly-grep/" ++ @import("grep_build_options").version });
                 if (auth) |value| try headers.append(state, .{ "Authorization", value });
                 if (policy) |value| try headers.append(state, .{ "X-Antfly-Catalog-Access", value });
@@ -167,13 +168,17 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
         if (wire_bytes > 32 * 1024 * 1024) return error.SourceCatalogBudgetExceeded;
         const Record = struct { version: u32, doc_type: []const u8, source: Source, document_version: u32, published_revision: []const u8 = "" };
         const Hit = struct { _id: []const u8, _source: Record };
-        const Envelope = struct { responses: []const struct { status: u32, remote_snapshot: []const u8, @"error": ?std.json.Value = null, hits: struct { hits: []const Hit } } };
+        const Envelope = struct { responses: []const struct { status: u32, live_read: bool = false, remote_snapshot: ?[]const u8 = null, @"error": ?std.json.Value = null, hits: struct { hits: []const Hit } } };
         const page = try std.json.parseFromSliceLeaky(Envelope, state, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (page.responses.len != 1 or page.responses[0].status != 200 or page.responses[0].remote_snapshot.len == 0 or page.responses[0].@"error" != null) return error.InvalidSourceCatalog;
+        if (page.responses.len == 1 and page.responses[0].status == 200 and page.responses[0].live_read)
+            return error.RetainedSnapshotUnavailable;
+        if (page.responses.len != 1 or page.responses[0].status != 200 or page.responses[0].@"error" != null) return error.InvalidSourceCatalog;
         const result = page.responses[0];
+        const received = result.remote_snapshot orelse return error.InvalidSourceCatalog;
+        if (received.len == 0) return error.InvalidSourceCatalog;
         if (snapshot) |pinned| {
-            if (!std.mem.eql(u8, pinned, result.remote_snapshot)) return error.SourceCatalogChanged;
-        } else snapshot = result.remote_snapshot;
+            if (!std.mem.eql(u8, pinned, received)) return error.SourceCatalogChanged;
+        } else snapshot = received;
         if (result.hits.hits.len > 64) return error.InvalidSourceCatalog;
         for (result.hits.hits) |hit| {
             if (source_id) |id| if (!std.mem.eql(u8, id, hit._id)) return error.InvalidSourceCatalog;

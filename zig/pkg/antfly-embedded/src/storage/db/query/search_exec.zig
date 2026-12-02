@@ -25474,7 +25474,7 @@ fn logicalKeywordProvesEquality(schema: runtime_schema_mod.TableSchema, source: 
     return true;
 }
 
-fn longestAsciiFragment(text: []const u8) ?[]const u8 {
+pub fn longestAsciiFragment(text: []const u8) ?[]const u8 {
     var best: []const u8 = "";
     var start: usize = 0;
     for (text, 0..) |byte, i| {
@@ -25491,7 +25491,7 @@ fn longestAsciiFragment(text: []const u8) ?[]const u8 {
 
 /// Resolve by source mapping and analyzer, never by a guessed suffix. Every
 /// document schema must agree; otherwise use the explicitly permitted scan.
-fn valueRepresentation(a: Allocator, scope: index_manager_mod.ValueProjectionScope, optional_schema: ?runtime_schema_mod.TableSchema, analysis: introducer_mod.TextAnalysisConfig, source: []const u8, analyzer: []const u8) !?[]const u8 {
+pub fn valueRepresentation(a: Allocator, scope: index_manager_mod.ValueProjectionScope, optional_schema: ?runtime_schema_mod.TableSchema, analysis: introducer_mod.TextAnalysisConfig, source: []const u8, analyzer: []const u8) !?[]const u8 {
     const schema = optional_schema orelse return null;
     const field = runtime_schema_mod.resolveLogicalTextRepresentation(schema, source, analyzer) orelse return null;
     if (!scope.permitsRepresentation(source, field) or !fieldUsesAnalyzer(analysis, schema, field, analyzer)) return null;

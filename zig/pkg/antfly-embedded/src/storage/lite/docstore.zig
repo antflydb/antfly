@@ -2386,6 +2386,25 @@ pub const Store = struct {
         return try self.reclamationStatusAssumeLocked();
     }
 
+    pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
+        // Pin the committed checkpoint under writer admission.
+        // The potentially large export runs on its own reader after admission releases.
+        var reader = blk: {
+            while (!self.mutex.tryLock()) {
+                try token.check();
+                @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
+            }
+            defer self.mutex.unlock();
+            try token.check();
+            if (self.secret_store_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
+            if (!self.read_only and self.file.durable_header != null) try self.file.sync();
+            break :blk try self.file.captureFullReadSnapshot();
+        };
+        defer reader.close();
+        const cancel: maintenance.CancelToken = .{ .parent = token };
+        return reader.copyStableSnapshotControlled(dest_path, replace, limit, &cancel);
+    }
+
     pub fn reclamationStatusAssumeLocked(self: *Store) !reclamation.Status {
         return self.reclamationStatusAssumeLockedWithCancel(null);
     }
@@ -4821,6 +4840,29 @@ fn lockStore(store: *Store) void {
 
 fn testPath(allocator: Allocator, tmp: std.testing.TmpDir, name: []const u8) ![]u8 {
     return try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+}
+
+test "lite query snapshot releases the writer during a cancellable export" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "source.aflite");
+    defer a.free(path);
+    const dest = try testPath(a, tmp, "snapshot.aflite");
+    defer a.free(dest);
+    var store = try Store.create(a, path, true);
+    defer store.close();
+    const Probe = struct {
+        fn check(raw: *const anyopaque) !void {
+            const source: *Store = @ptrCast(@alignCast(@constCast(raw)));
+            if (!source.mutex.tryLock()) return;
+            source.mutex.unlock();
+            return error.DeadlineExceeded;
+        }
+    };
+    try std.testing.expectError(error.DeadlineExceeded, store.copyStableSnapshotBounded(dest, false, std.math.maxInt(u64), .{ .ptr = &store, .check_fn = Probe.check }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, dest, .{}));
+    _ = try store.copyStableSnapshotBounded(dest, false, std.math.maxInt(u64), .none);
 }
 
 test "lite native docstore runtime persists atomic batch" {

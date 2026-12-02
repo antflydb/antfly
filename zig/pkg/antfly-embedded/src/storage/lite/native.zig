@@ -10143,6 +10143,11 @@ pub const NativeFile = struct {
     }
 
     pub fn copyStableSnapshotToPath(self: *NativeFile, dest_path: []const u8, replace: bool) !StableSnapshotReport {
+        return self.copyStableSnapshotControlled(dest_path, replace, std.math.maxInt(u64), null);
+    }
+
+    pub fn copyStableSnapshotControlled(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken) !StableSnapshotReport {
+        if (cancel) |token| try token.check();
         const io = self.runtimeIo();
         if (std.mem.eql(u8, self.path, dest_path) or try pathsReferToSameExistingFile(self.allocator, io, self.path, dest_path)) {
             return error.InvalidNativeSnapshotPath;
@@ -10157,6 +10162,7 @@ pub const NativeFile = struct {
 
         const checkpoint = self.activeCheckpoint();
         const snapshot_size = try checkpointPrefixSize(checkpoint, self.header.page_size);
+        if (snapshot_size > limit) return error.QueryCandidateBudgetExceeded;
         const source_size = (try self.file.stat(io)).size;
         if (source_size < snapshot_size) return error.TruncatedNativeSnapshotSource;
 
@@ -10175,6 +10181,7 @@ pub const NativeFile = struct {
 
             var offset: u64 = 0;
             while (offset < snapshot_size) {
+                if (cancel) |token| try token.check();
                 const len: usize = @intCast(@min(@as(u64, buffer.len), snapshot_size - offset));
                 try readExactAt(self.file, io, buffer[0..len], offset);
                 try out_file.writePositionalAll(io, buffer[0..len], offset);
@@ -14341,6 +14348,12 @@ test "lite native stable snapshot preserves pinned reader checkpoint while write
 
     try writer.putDocument("doc:1", "v3");
     try writer.putDocument("doc:1", "v4");
+
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, reader.copyStableSnapshotControlled(snapshot_path, false, 1, null));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, snapshot_path, .{}));
+    var cancelled: maintenance.CancelToken = .{};
+    cancelled.request();
+    try std.testing.expectError(error.MaintenanceCanceled, reader.copyStableSnapshotControlled(snapshot_path, false, std.math.maxInt(u64), &cancelled));
 
     const snapshot_report = try reader.copyStableSnapshotToPath(snapshot_path, false);
     try std.testing.expectEqual(reader_checkpoint.commit_sequence, snapshot_report.checkpoint_sequence);

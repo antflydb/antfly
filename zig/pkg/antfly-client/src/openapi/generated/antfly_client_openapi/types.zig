@@ -28310,12 +28310,15 @@ pub const HierarchyChildren = struct {
     level: []const u8,
     /// Producer name; required for member traversal and omitted for unit traversal.
     artifact: ?[]const u8 = null,
+    /// Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal.
+    literal_hint: ?std.json.Value = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "parent", "parent", false },
         .{ "level", "level", false },
         .{ "artifact", "artifact", true },
+        .{ "literal_hint", "literal_hint", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -28334,6 +28337,10 @@ pub const HierarchyChildren = struct {
         try jw.write(self.level);
         if (self.artifact) |value| {
             try jw.objectField("artifact");
+            try jw.write(value);
+        }
+        if (self.literal_hint) |value| {
+            try jw.objectField("literal_hint");
             try jw.write(value);
         }
         try jw.endObject();

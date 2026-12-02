@@ -9127,7 +9127,12 @@ pub const AntflyApiHandler = struct {
         writer: ?httpx.Context.StreamWriter = null,
         fn sink(self: *@This()) ?@import("antfly_local_sources").api_query_response.Delivery {
             if (self.ctx.stream_delegate == null and self.ctx.h1_sock == null and self.ctx.h2 == null) return null;
-            return .{ .ptr = self, .start_fn = start, .write_fn = write };
+            var preferences = std.mem.splitScalar(u8, self.ctx.header("prefer") orelse "", ',');
+            var retained = false;
+            while (preferences.next()) |value| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "retained-snapshot")) retained = true;
+            }
+            return .{ .ptr = self, .start_fn = start, .write_fn = write, .prefer_retained_snapshot = retained };
         }
         fn start(raw: *anyopaque, _: usize) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));

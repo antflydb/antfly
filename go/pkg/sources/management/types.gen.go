@@ -663,6 +663,9 @@ type Permissions struct {
 // ProcessingDeclaration defines model for ProcessingDeclaration.
 type ProcessingDeclaration struct {
 	Indexes []NativeIndexDeclaration `json:"indexes,omitempty,omitzero"`
+
+	// SubstringFields Table field paths requiring a substring representation for exact grep candidate selection. Affects physical search indexes independently of producer identity.
+	SubstringFields []string `json:"substring_fields,omitempty,omitzero"`
 }
 
 // ProcessingJobRequest defines model for ProcessingJobRequest.
@@ -684,6 +687,9 @@ type ProcessingPreset struct {
 	Metric         ProcessingPresetMetric `json:"metric,omitempty,omitzero"`
 	Name           string                 `json:"name"`
 	ProducerConfig map[string]interface{} `json:"producer_config,omitempty,omitzero"`
+
+	// SubstringIndex Request indexed substring candidates on the emitted text field. Adds index storage and build work.
+	SubstringIndex bool `json:"substring_index,omitempty,omitzero"`
 }
 
 // ProcessingPresetKind defines model for ProcessingPreset.Kind.
@@ -696,6 +702,7 @@ type ProcessingPresetMetric string
 type ProcessingPreview struct {
 	Artifact   ArtifactBinding       `json:"artifact"`
 	Processing ProcessingDeclaration `json:"processing"`
+	SchemaPlan *SubstringSchemaPlan  `json:"schema_plan,omitempty"`
 	Stream     SearchStream          `json:"stream"`
 }
 
@@ -860,6 +867,14 @@ type SourceIdentity struct {
 type SourcePage struct {
 	Data       []Source `json:"data"`
 	NextCursor string   `json:"next_cursor,omitempty,omitzero"`
+}
+
+// SubstringSchemaPlan defines model for SubstringSchemaPlan.
+type SubstringSchemaPlan struct {
+	ChangedFields             []string               `json:"changed_fields"`
+	FullTextRebuildCandidates []string               `json:"full_text_rebuild_candidates,omitempty,omitzero"`
+	IfMatch                   string                 `json:"if_match,omitempty,omitzero"`
+	Schema                    map[string]interface{} `json:"schema,omitempty,omitzero"`
 }
 
 // TextStream defines model for TextStream.

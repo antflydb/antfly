@@ -1344,6 +1344,17 @@
               "$ref": "#/components/schemas/NativeIndexDeclaration"
             },
             "x-go-type-skip-optional-pointer": true
+          },
+          "substring_fields": {
+            "type": "array",
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Table field paths requiring a substring representation for exact grep candidate selection. Affects physical search indexes independently of producer identity.",
+            "x-go-type-skip-optional-pointer": true
           }
         }
       },
@@ -1390,6 +1401,11 @@
               "inner_product",
               "l2_squared"
             ]
+          },
+          "substring_index": {
+            "type": "boolean",
+            "default": false,
+            "description": "Request indexed substring candidates on the emitted text field. Adds index storage and build work."
           }
         }
       },
@@ -1409,6 +1425,10 @@
           },
           "artifact": {
             "$ref": "#/components/schemas/ArtifactBinding"
+          },
+          "schema_plan": {
+            "$ref": "#/components/schemas/SubstringSchemaPlan",
+            "x-go-type-skip-optional-pointer": false
           }
         }
       },
@@ -1699,6 +1719,33 @@
               "failed",
               "ready"
             ]
+          }
+        }
+      },
+      "SubstringSchemaPlan": {
+        "type": "object",
+        "required": [
+          "changed_fields"
+        ],
+        "properties": {
+          "changed_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "full_text_rebuild_candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "if_match": {
+            "type": "string"
+          },
+          "schema": {
+            "type": "object",
+            "additionalProperties": true
           }
         }
       }

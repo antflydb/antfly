@@ -57,6 +57,21 @@ func ValidateProcessing(plan *ProcessingDeclaration) error {
 	if plan == nil {
 		return nil
 	}
+	if len(plan.SubstringFields) > 32 {
+		return fmt.Errorf("too many substring fields")
+	}
+	seen := map[string]bool{}
+	for _, path := range plan.SubstringFields {
+		if !ValidBindingName(path) || seen[path] {
+			return fmt.Errorf("invalid or duplicate substring field")
+		}
+		for _, key := range strings.Split(path, ".") {
+			if key == "" || strings.HasPrefix(key, "$") {
+				return fmt.Errorf("expected a named substring field")
+			}
+		}
+		seen[path] = true
+	}
 	if len(plan.Indexes) > 32 {
 		return fmt.Errorf("too many processing indexes")
 	}
