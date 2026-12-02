@@ -291,6 +291,8 @@ pub struct ProcessingPreview {
     pub processing: ProcessingDeclaration,
     pub stream: SearchStream,
     pub artifact: ArtifactBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_plan: Option<SubstringSchemaPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,4 +383,15 @@ pub struct KnowledgeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconciliationStatus {
     pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubstringSchemaPlan {
+    pub changed_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text_rebuild_candidates: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Map<String, serde_json::Value>>,
 }

@@ -37564,6 +37564,12 @@ components:
       not:
         anyOf:
           - required:
+              - literal_hint
+            properties:
+              level:
+                enum:
+                  - unit
+          - required:
               - artifact
             properties:
               level:
@@ -37612,6 +37618,29 @@ components:
           type: string
           minLength: 1
           description: Producer name; required for member traversal and omitted for unit traversal.
+        literal_hint:
+          type: object
+          additionalProperties: false
+          required:
+            - index
+            - field
+            - contains
+          description: Optional case-sensitive necessary literal for member traversal. The server may
+            omit members only when their published text cannot contain it at the retained cut. Callers
+            verify returned members. Unsupported or unproven plans may return the full traversal.
+          properties:
+            index:
+              type: string
+              minLength: 1
+              maxLength: 256
+            field:
+              type: string
+              minLength: 1
+              maxLength: 256
+            contains:
+              type: string
+              minLength: 3
+              maxLength: 4096
     HierarchyChildrenOrderBy:
       type: array
       minItems: 1

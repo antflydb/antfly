@@ -45,7 +45,13 @@ mkdir -p "$state/models" "$state/ml"
 cat >"$state/config.json" <<JSON
 {"remote_content":{"security":{"block_private_ips":false}},"public_inference":{"enabled":true},"inference":{"models_dir":"$state/models","ml_dir":"$state/ml"}}
 JSON
-"$server" standalone --config "$state/config.json" --host 127.0.0.1 --port "$port" \
+storage_args=()
+case "${ANTFLY_SOURCE_SMOKE_ENGINE:-local}" in
+  local) ;;
+  lite) storage_args=(--storage-engine lite --storage-path "$state/files.aflite") ;;
+  *) echo "Expected a local or lite smoke engine" >&2; exit 2 ;;
+esac
+"$server" standalone ${storage_args[@]+"${storage_args[@]}"} --config "$state/config.json" --host 127.0.0.1 --port "$port" \
   --data-dir "$state/data" --control-tick-ms 5 --health false \
   --replica-root-dir "$state/replicas" --replica-catalog-path "$state/catalog.txt" \
   --snapshot-root-dir "$state/snapshots" >"$state/server.log" 2>&1 &

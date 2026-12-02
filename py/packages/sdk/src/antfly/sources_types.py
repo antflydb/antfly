@@ -209,6 +209,7 @@ class ProcessingPreview(TypedDict):
     processing: ProcessingDeclaration
     stream: SearchStream
     artifact: ArtifactBinding
+    schema_plan: NotRequired[SubstringSchemaPlan]
 
 
 class ProcessingJobRequest(TypedDict):
@@ -275,3 +276,10 @@ class KnowledgeRequest(TypedDict):
 
 class ReconciliationStatus(TypedDict):
     state: Literal["pending", "failed", "ready"]
+
+
+class SubstringSchemaPlan(TypedDict):
+    changed_fields: list[str]
+    full_text_rebuild_candidates: NotRequired[list[str]]
+    if_match: NotRequired[str]
+    schema: NotRequired[dict[str, Any]]

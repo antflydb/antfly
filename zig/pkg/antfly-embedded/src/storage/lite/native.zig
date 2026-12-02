@@ -19989,10 +19989,11 @@ pub const NativeFile = struct {
         }
     }
 
-    fn copySnapshotRange(self: *NativeFile, output: std.Io.File, buffer: []u8, start: u64, end: u64) !void {
+    fn copySnapshotRange(self: *NativeFile, output: std.Io.File, buffer: []u8, start: u64, end: u64, cancel: ?*const maintenance.CancelToken) !void {
         const io = self.runtimeIo();
         var offset = start;
         while (offset < end) {
+            if (cancel) |token| try token.check();
             const len: usize = @intCast(@min(buffer.len, end - offset));
             try readExactAt(self.file, io, buffer[0..len], offset);
             try output.writePositionalAll(io, buffer[0..len], offset);
@@ -20001,6 +20002,11 @@ pub const NativeFile = struct {
     }
 
     pub fn copyStableSnapshotToPath(self: *NativeFile, dest_path: []const u8, replace: bool) !StableSnapshotReport {
+        return self.copyStableSnapshotControlled(dest_path, replace, std.math.maxInt(u64), null);
+    }
+
+    pub fn copyStableSnapshotControlled(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken) !StableSnapshotReport {
+        if (cancel) |token| try token.check();
         const io = self.runtimeIo();
         if (std.mem.eql(u8, self.path, dest_path) or try pathsReferToSameExistingFile(self.allocator, io, self.path, dest_path)) {
             return error.InvalidNativeSnapshotPath;
@@ -20023,9 +20029,10 @@ pub const NativeFile = struct {
             // their reachable records from the overlay and backing file.
             const redo = self.redo orelse return error.TruncatedNativeSnapshotSource;
             if (source_size < self.header.redo_log_offset + self.header.redoReservation()) return error.TruncatedNativeSnapshotSource;
-            return self.copyMaterializedSnapshot(dest_path, redo.syncedSequence(), source_size);
+            return self.copyMaterializedSnapshot(dest_path, redo.syncedSequence(), source_size, limit, cancel);
         }
 
+        if (snapshot_size > limit) return error.QueryCandidateBudgetExceeded;
         var exported_frontier: ?redo_log.Frontier = null;
 
         const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp-aflite-snapshot", .{dest_path});
@@ -20056,21 +20063,21 @@ pub const NativeFile = struct {
                 }
                 const log_start = self.header.redo_log_offset;
                 const reservation_start = if (self.header.protected_redo) redoFrontierSlots(self.header).offsets[0] else log_start;
-                try self.copySnapshotRange(out_file, buffer, 0, reservation_start);
+                try self.copySnapshotRange(out_file, buffer, 0, reservation_start, cancel);
                 if (sequence <= folded) {
                     exported_frontier = .{ .generation = 0, .sequence = folded, .end_offset = 0 };
                 } else {
                     const active = self.header.redoOffset();
                     var output = out_file.writer(io, buffer);
                     try output.seekTo(active);
-                    const scan = redo_log.copyVerifiedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, folded, sequence, slot_sequence, &output) catch |err| return output.err orelse err;
+                    const scan = redo_log.copyVerifiedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, folded, sequence, slot_sequence, &output, if (cancel) |token| token.parent else .none) catch |err| return output.err orelse err;
                     if (scan.last_sequence != sequence or scan.generation == null) break :raw_copy false;
                     output.interface.flush() catch |err| return output.err orelse err;
                     exported_frontier = .{ .generation = scan.generation.?, .sequence = sequence, .end_offset = scan.valid_bytes };
                 }
-                try self.copySnapshotRange(out_file, buffer, log_start + self.header.redoReservation(), snapshot_size);
+                try self.copySnapshotRange(out_file, buffer, log_start + self.header.redoReservation(), snapshot_size, cancel);
             } else {
-                try self.copySnapshotRange(out_file, buffer, 0, snapshot_size);
+                try self.copySnapshotRange(out_file, buffer, 0, snapshot_size, cancel);
             }
             var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
             defer destination.page_cache.deinit(self.allocator);
@@ -20131,7 +20138,7 @@ pub const NativeFile = struct {
         };
         if (!copied) {
             try deleteFilePath(io, tmp_path);
-            return self.copyMaterializedSnapshot(dest_path, self.redo.?.syncedSequence(), source_size);
+            return self.copyMaterializedSnapshot(dest_path, self.redo.?.syncedSequence(), source_size, limit, cancel);
         }
 
         renameFilePath(io, tmp_path, dest_path) catch |err| {
@@ -20154,12 +20161,18 @@ pub const NativeFile = struct {
 
     // Same-process readers can retain the logical view after its extent
     // has been recycled. Export that pinned view as a complete checkpoint.
-    fn copyMaterializedSnapshot(self: *NativeFile, dest_path: []const u8, sequence: u64, source_size: u64) !StableSnapshotReport {
+    fn copyMaterializedSnapshot(self: *NativeFile, dest_path: []const u8, sequence: u64, source_size: u64, limit: u64, cancel: ?*const maintenance.CancelToken) !StableSnapshotReport {
         const io = self.runtimeIo();
         var view = try ReadView.open(self, io);
         defer view.release(io);
         if (view.mark != sequence) return error.FileBusy;
-        var image = try self.prepareCompactImage(dest_path, sequence, null);
+        const previous_limit = self.vacuum_workspace_limit;
+        defer self.vacuum_workspace_limit = previous_limit;
+        if (limit != std.math.maxInt(u64)) self.vacuum_workspace_limit = @min(previous_limit orelse limit, limit);
+        var image = self.prepareCompactImage(dest_path, sequence, cancel) catch |err| {
+            if (err == error.LiteStorageBudgetExceeded and limit != std.math.maxInt(u64) and limit <= (previous_limit orelse std.math.maxInt(u64))) return error.QueryCandidateBudgetExceeded;
+            return err;
+        };
         defer image.deinit();
         try image.prepared.bindPrivateEpochNamespace(dest_path);
         try image.prepared.file.sync(io);
@@ -29197,6 +29210,12 @@ test "lite native stable snapshot preserves pinned reader checkpoint while write
 
     try writer.putDocument("doc:1", "v3");
     try writer.putDocument("doc:1", "v4");
+
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, reader.copyStableSnapshotControlled(snapshot_path, false, 1, null));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, snapshot_path, .{}));
+    var cancelled: maintenance.CancelToken = .{};
+    cancelled.request();
+    try std.testing.expectError(error.MaintenanceCanceled, reader.copyStableSnapshotControlled(snapshot_path, false, std.math.maxInt(u64), &cancelled));
 
     const snapshot_report = try reader.copyStableSnapshotToPath(snapshot_path, false);
     try std.testing.expectEqual(reader_checkpoint.commit_sequence, snapshot_report.checkpoint_sequence);
