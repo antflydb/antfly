@@ -14,13 +14,13 @@
 // _ZZ51antfly_paged_relative_gqa_d128_bf16_parallel_chunksE6scores has been demoted
 // _ZZ51antfly_paged_relative_gqa_d128_bf16_parallel_chunksE5valid has been demoted
 // _ZZ51antfly_paged_relative_gqa_d128_bf16_parallel_chunksE6values has been demoted
-// _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E11single_keys has been demoted
-// _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E13single_values has been demoted
-// _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages has been demoted
-// _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages has been demoted
-// _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages has been demoted
-// _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages has been demoted
-// _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages has been demoted
+// _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E11single_keys has been demoted
+// _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E13single_values has been demoted
+// _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages has been demoted
+// _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages has been demoted
+// _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages has been demoted
+// _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages has been demoted
+// _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages has been demoted
 // _ZZ20page16_shared_decodeILj48ELj12ELb1ELb1EEvRK28PagedRelativeAttentionParamsE6scores has been demoted
 // _ZZ20page16_shared_decodeILj48ELj12ELb1ELb1EEvRK28PagedRelativeAttentionParamsE6values has been demoted
 // _ZZ20page16_shared_decodeILj48ELj12ELb1ELb1EEvRK28PagedRelativeAttentionParamsE5valid has been demoted
@@ -29,7 +29,7 @@
 // _ZZ20page16_shared_decodeILj64ELj24ELb0ELb0EEvRK28PagedRelativeAttentionParamsE6values has been demoted
 // _ZZ20page16_shared_decodeILj64ELj24ELb0ELb0EEvRK28PagedRelativeAttentionParamsE5valid has been demoted
 // _ZZ20page16_shared_decodeILj64ELj24ELb0ELb0EEvRK28PagedRelativeAttentionParamsE7weights has been demoted
-.extern .shared .align 16 .b8 _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE[];
+.extern .shared .align 16 .b8 _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE[];
 
 .visible .entry antfly_paged_relative_gqa_d128_bf16_chunks(
 	.param .align 8 .b8 antfly_paged_relative_gqa_d128_bf16_chunks_param_0[136]
@@ -3121,11 +3121,11 @@ $L__BB3_72:
 	.reg .b32 	%r<2219>;
 	.reg .b64 	%rd<395>;
 	// demoted variable
-	.shared .align 16 .b8 _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E11single_keys[16384];
+	.shared .align 16 .b8 _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E11single_keys[16384];
 	// demoted variable
-	.shared .align 16 .b8 _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E13single_values[16384];
+	.shared .align 16 .b8 _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E13single_values[16384];
 	// demoted variable
-	.shared .align 4 .b8 _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages[16];
+	.shared .align 4 .b8 _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages[16];
 
 	mov.b64 	%rd27, antfly_paged_relative_gqa_d128_bf16_page16_m128n64_chunks_param_0;
 	ld.param.u32 	%r111, [antfly_paged_relative_gqa_d128_bf16_page16_m128n64_chunks_param_1];
@@ -3863,7 +3863,7 @@ $L__BB4_10:
 	setp.lt.u32 	%p33, %r2218, %r151;
 	selp.b32 	%r165, %r2218, -1, %p33;
 	shl.b32 	%r167, %r112, 2;
-	mov.u32 	%r168, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages;
+	mov.u32 	%r168, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages;
 	add.s32 	%r169, %r168, %r167;
 	st.shared.u32 	[%r169], %r165;
 
@@ -3875,7 +3875,7 @@ $L__BB4_11:
 
 	shr.u32 	%r173, %r112, 6;
 	and.b32  	%r174, %r173, 8388604;
-	mov.u32 	%r175, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages;
+	mov.u32 	%r175, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages;
 	add.s32 	%r176, %r175, %r174;
 	ld.shared.u32 	%r60, [%r176];
 	setp.ne.s32 	%p35, %r60, -1;
@@ -3909,11 +3909,11 @@ $L__BB4_14:
 	xor.b32  	%r195, %r193, %r194;
 	shl.b32 	%r196, %r112, 4;
 	and.b32  	%r197, %r196, -256;
-	mov.u32 	%r198, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E13single_values;
+	mov.u32 	%r198, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E13single_values;
 	add.s32 	%r199, %r198, %r197;
 	shl.b32 	%r200, %r195, 1;
 	add.s32 	%r187, %r199, %r200;
-	mov.u32 	%r201, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E11single_keys;
+	mov.u32 	%r201, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E11single_keys;
 	add.s32 	%r202, %r201, %r197;
 	add.s32 	%r185, %r202, %r200;
 	selp.b32 	%r188, 16, 0, %p5;
@@ -4138,7 +4138,7 @@ $L__BB4_27:
 	xor.b32  	%r920, %r919, %r917;
 	shl.b32 	%r921, %r112, 8;
 	and.b32  	%r922, %r921, 1792;
-	mov.u32 	%r923, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E11single_keys;
+	mov.u32 	%r923, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E11single_keys;
 	add.s32 	%r924, %r923, %r922;
 	shl.b32 	%r925, %r920, 1;
 	add.s32 	%r843, %r924, %r925;
@@ -4647,7 +4647,7 @@ $L__BB4_27:
 	mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f642, %f643, %f644, %f645}, {%r33, %r34, %r35, %r36}, {%r904, %r905}, {%f642, %f643, %f644, %f645};
 	// end inline asm
 	add.s32 	%r65, %r2217, %r2213;
-	ld.shared.u32 	%r66, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages];
+	ld.shared.u32 	%r66, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages];
 	setp.ne.s32 	%p54, %r66, -1;
 	setp.lt.u32 	%p55, %r65, %r43;
 	and.pred  	%p10, %p54, %p1;
@@ -4850,7 +4850,7 @@ $L__BB4_71:
 	bra.uni 	$L__BB4_72;
 
 $L__BB4_75:
-	ld.shared.u32 	%r76, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages+4];
+	ld.shared.u32 	%r76, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages+4];
 	setp.ne.s32 	%p112, %r76, -1;
 	add.s32 	%r77, %r65, 16;
 	setp.lt.u32 	%p113, %r77, %r43;
@@ -5044,7 +5044,7 @@ $L__BB4_119:
 	bra.uni 	$L__BB4_120;
 
 $L__BB4_123:
-	ld.shared.u32 	%r87, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages+8];
+	ld.shared.u32 	%r87, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages+8];
 	setp.ne.s32 	%p170, %r87, -1;
 	add.s32 	%r88, %r65, 32;
 	setp.lt.u32 	%p171, %r88, %r43;
@@ -5238,7 +5238,7 @@ $L__BB4_167:
 	bra.uni 	$L__BB4_168;
 
 $L__BB4_171:
-	ld.shared.u32 	%r98, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages+12];
+	ld.shared.u32 	%r98, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages+12];
 	setp.ne.s32 	%p228, %r98, -1;
 	add.s32 	%r99, %r65, 48;
 	setp.lt.u32 	%p229, %r99, %r43;
@@ -5578,7 +5578,7 @@ $L__BB4_221:
 $L__BB4_223:
 	shl.b32 	%r2212, %r112, 8;
 	and.b32  	%r1996, %r2212, 3840;
-	mov.u32 	%r1997, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E13single_values;
+	mov.u32 	%r1997, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E13single_values;
 	add.s32 	%r1998, %r1997, %r1996;
 	shl.b32 	%r1999, %r112, 4;
 	and.b32  	%r2000, %r1999, 112;
@@ -8644,7 +8644,7 @@ $L__BB4_234:
 	.reg .b32 	%r<2431>;
 	.reg .b64 	%rd<481>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages[32];
+	.shared .align 4 .b8 _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages[32];
 
 	mov.b64 	%rd40, antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_param_0;
 	ld.param.u32 	%r169, [antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_param_1];
@@ -8803,7 +8803,7 @@ $L__BB5_7:
 
 	shr.u32 	%r215, %r1, 6;
 	and.b32  	%r216, %r215, 8388604;
-	mov.u32 	%r217, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r217, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r218, %r217, %r216;
 	st.shared.u32 	[%r218], %r58;
 
@@ -8830,7 +8830,7 @@ $L__BB5_11:
 	and.b32  	%r225, %r224, 56;
 	xor.b32  	%r226, %r225, %r52;
 	shl.b32 	%r227, %r51, 8;
-	mov.u32 	%r228, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r228, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	add.s32 	%r229, %r228, %r227;
 	shl.b32 	%r230, %r226, 1;
 	add.s32 	%r220, %r229, %r230;
@@ -8871,7 +8871,7 @@ $L__BB5_14:
 
 	shr.u32 	%r234, %r59, 9;
 	and.b32  	%r235, %r234, 8388604;
-	mov.u32 	%r236, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r236, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r237, %r236, %r235;
 	st.shared.u32 	[%r237], %r66;
 
@@ -8938,7 +8938,7 @@ $L__BB5_21:
 
 	shr.u32 	%r253, %r67, 9;
 	and.b32  	%r254, %r253, 8388604;
-	mov.u32 	%r255, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r255, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r256, %r255, %r254;
 	st.shared.u32 	[%r256], %r74;
 
@@ -9005,7 +9005,7 @@ $L__BB5_28:
 
 	shr.u32 	%r272, %r75, 9;
 	and.b32  	%r273, %r272, 8388604;
-	mov.u32 	%r274, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r274, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r275, %r274, %r273;
 	st.shared.u32 	[%r275], %r82;
 
@@ -9199,7 +9199,7 @@ $L__BB5_43:
 	@%p67 bra 	$L__BB5_45;
 
 	shl.b32 	%r310, %r96, 4;
-	mov.u32 	%r311, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r311, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r312, %r311, %r310;
 	shr.u32 	%r313, %r1, 6;
 	and.b32  	%r314, %r313, 8388604;
@@ -9234,7 +9234,7 @@ $L__BB5_47:
 	and.b32  	%r330, %r300, 120;
 	xor.b32  	%r331, %r329, %r330;
 	shl.b32 	%r332, %r97, 14;
-	mov.u32 	%r333, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r333, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	add.s32 	%r334, %r333, %r332;
 	shl.b32 	%r335, %r1, 4;
 	and.b32  	%r336, %r335, -256;
@@ -9275,7 +9275,7 @@ $L__BB5_50:
 	@%p74 bra 	$L__BB5_52;
 
 	shl.b32 	%r352, %r96, 4;
-	mov.u32 	%r353, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r353, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r354, %r353, %r352;
 	shr.u32 	%r355, %r327, 9;
 	and.b32  	%r356, %r355, 8388604;
@@ -9348,7 +9348,7 @@ $L__BB5_57:
 	@%p81 bra 	$L__BB5_59;
 
 	shl.b32 	%r396, %r96, 4;
-	mov.u32 	%r397, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r397, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r398, %r397, %r396;
 	shr.u32 	%r399, %r370, 9;
 	and.b32  	%r400, %r399, 8388604;
@@ -9421,7 +9421,7 @@ $L__BB5_64:
 	@%p88 bra 	$L__BB5_66;
 
 	shl.b32 	%r440, %r96, 4;
-	mov.u32 	%r441, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r441, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r442, %r441, %r440;
 	shr.u32 	%r443, %r414, 9;
 	and.b32  	%r444, %r443, 8388604;
@@ -9494,7 +9494,7 @@ $L__BB5_71:
 	@%p95 bra 	$L__BB5_73;
 
 	shl.b32 	%r483, %r96, 4;
-	mov.u32 	%r484, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r484, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r485, %r484, %r483;
 	shr.u32 	%r486, %r473, 9;
 	and.b32  	%r487, %r486, 8388604;
@@ -9564,7 +9564,7 @@ $L__BB5_77:
 	and.b32  	%r1092, %r1, 8;
 	xor.b32  	%r1093, %r1091, %r1092;
 	shl.b32 	%r1094, %r2425, 15;
-	mov.u32 	%r1095, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r1095, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	add.s32 	%r1096, %r1095, %r1094;
 	shl.b32 	%r1097, %r1, 8;
 	and.b32  	%r1098, %r1097, 1792;
@@ -10076,7 +10076,7 @@ $L__BB5_77:
 
 $L__BB5_239:
 	shl.b32 	%r1173, %r2425, 4;
-	mov.u32 	%r1174, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r1174, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r1175, %r1174, %r1173;
 	ld.shared.u32 	%r1176, [%r1175];
 	setp.ne.s32 	%p332, %r1176, -1;
@@ -10228,7 +10228,7 @@ $L__BB5_78:
 	mov.f32 	%f3817, 0fFF800000;
 	add.s32 	%r123, %r2424, %r173;
 	shl.b32 	%r1125, %r2425, 4;
-	mov.u32 	%r1126, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r1126, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb0ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r1127, %r1126, %r1125;
 	ld.shared.u32 	%r124, [%r1127];
 	setp.ne.s32 	%p100, %r124, -1;
@@ -11378,7 +11378,7 @@ $L__BB5_244:
 	add.s32 	%r2424, %r2424, %r2414;
 	setp.lt.u32 	%p363, %r2424, %r39;
 	shl.b32 	%r2412, %r2425, 15;
-	mov.u32 	%r2411, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r2411, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	add.s32 	%r2410, %r2411, %r2412;
 	shl.b32 	%r2409, %r1, 8;
 	selp.f32 	%f2541, 0f00000000, %f3983, %p352;
@@ -14449,7 +14449,7 @@ $L__BB5_255:
 	.reg .b32 	%r<2460>;
 	.reg .b64 	%rd<317>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages[16];
+	.shared .align 4 .b8 _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages[16];
 
 	mov.b64 	%rd33, antfly_paged_relative_gqa_d128_bf16_page16_m128n64_fused_relative_param_0;
 	ld.param.u32 	%r167, [antfly_paged_relative_gqa_d128_bf16_page16_m128n64_fused_relative_param_1];
@@ -14677,7 +14677,7 @@ $L__BB6_3:
 	sub.s32 	%r214, %r213, %r1;
 	add.s32 	%r62, %r214, %r50;
 	sub.s32 	%r215, %r212, %r5;
-	mov.u32 	%r216, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r216, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	mad.lo.s32 	%r217, %r4, 144, %r216;
 	add.s32 	%r218, %r217, 32768;
 	shl.b32 	%r219, %r215, 1;
@@ -14726,7 +14726,7 @@ $L__BB6_10:
 	setp.lt.u32 	%p131, %r2441, %r209;
 	selp.b32 	%r232, %r2441, -1, %p131;
 	shl.b32 	%r234, %r168, 2;
-	mov.u32 	%r235, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages;
+	mov.u32 	%r235, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages;
 	add.s32 	%r236, %r235, %r234;
 	st.shared.u32 	[%r236], %r232;
 
@@ -14738,7 +14738,7 @@ $L__BB6_11:
 
 	shr.u32 	%r240, %r168, 6;
 	and.b32  	%r241, %r240, 8388604;
-	mov.u32 	%r242, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages;
+	mov.u32 	%r242, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages;
 	add.s32 	%r243, %r242, %r241;
 	ld.shared.u32 	%r71, [%r243];
 	setp.ne.s32 	%p133, %r71, -1;
@@ -15904,7 +15904,7 @@ $L__BB6_46:
 $L__BB6_47:
 	add.s32 	%r113, %r2440, %r204;
 	not.pred 	%p11, %p452;
-	ld.shared.u32 	%r114, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages];
+	ld.shared.u32 	%r114, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages];
 	setp.ne.s32 	%p169, %r114, -1;
 	and.pred  	%p12, %p169, %p1;
 	sub.s32 	%r115, %r5, %r113;
@@ -16128,7 +16128,7 @@ $L__BB6_79:
 	mul.rn.f32 	%f1140, %f565, %f1;
 	add.rn.f32 	%f1141, %f3671, %f1140;
 	selp.f32 	%f125, %f1141, 0fFF800000, %p460;
-	ld.shared.u32 	%r126, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages+4];
+	ld.shared.u32 	%r126, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages+4];
 	setp.ne.s32 	%p235, %r126, -1;
 	and.pred  	%p38, %p235, %p1;
 	add.s32 	%r127, %r113, 16;
@@ -16352,7 +16352,7 @@ $L__BB6_111:
 	mul.rn.f32 	%f1172, %f581, %f1;
 	add.rn.f32 	%f1173, %f3679, %f1172;
 	selp.f32 	%f149, %f1173, 0fFF800000, %p468;
-	ld.shared.u32 	%r139, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages+8];
+	ld.shared.u32 	%r139, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages+8];
 	setp.ne.s32 	%p301, %r139, -1;
 	and.pred  	%p64, %p301, %p1;
 	add.s32 	%r140, %r113, 32;
@@ -16576,7 +16576,7 @@ $L__BB6_143:
 	mul.rn.f32 	%f1204, %f597, %f1;
 	add.rn.f32 	%f1205, %f3687, %f1204;
 	selp.f32 	%f173, %f1205, 0fFF800000, %p476;
-	ld.shared.u32 	%r152, [_ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E5pages+12];
+	ld.shared.u32 	%r152, [_ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb0ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E5pages+12];
 	setp.ne.s32 	%p367, %r152, -1;
 	and.pred  	%p90, %p367, %p1;
 	add.s32 	%r153, %r113, 48;
@@ -20018,7 +20018,7 @@ $L__BB6_190:
 	.reg .b32 	%r<2680>;
 	.reg .b64 	%rd<403>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages[32];
+	.shared .align 4 .b8 _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages[32];
 
 	mov.b64 	%rd46, antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_fused_relative_param_0;
 	ld.param.u32 	%r211, [antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_fused_relative_param_1];
@@ -20195,7 +20195,7 @@ $L__BB7_7:
 
 	shr.u32 	%r255, %r1, 6;
 	and.b32  	%r256, %r255, 8388604;
-	mov.u32 	%r257, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r257, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r258, %r257, %r256;
 	st.shared.u32 	[%r258], %r65;
 
@@ -20222,7 +20222,7 @@ $L__BB7_11:
 	and.b32  	%r265, %r264, 56;
 	xor.b32  	%r266, %r265, %r59;
 	shl.b32 	%r267, %r58, 8;
-	mov.u32 	%r268, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r268, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	add.s32 	%r269, %r268, %r267;
 	shl.b32 	%r270, %r266, 1;
 	add.s32 	%r260, %r269, %r270;
@@ -20263,7 +20263,7 @@ $L__BB7_14:
 
 	shr.u32 	%r274, %r66, 9;
 	and.b32  	%r275, %r274, 8388604;
-	mov.u32 	%r276, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r276, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r277, %r276, %r275;
 	st.shared.u32 	[%r277], %r73;
 
@@ -20330,7 +20330,7 @@ $L__BB7_21:
 
 	shr.u32 	%r293, %r74, 9;
 	and.b32  	%r294, %r293, 8388604;
-	mov.u32 	%r295, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r295, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r296, %r295, %r294;
 	st.shared.u32 	[%r296], %r81;
 
@@ -20397,7 +20397,7 @@ $L__BB7_28:
 
 	shr.u32 	%r312, %r82, 9;
 	and.b32  	%r313, %r312, 8388604;
-	mov.u32 	%r314, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r314, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r315, %r314, %r313;
 	st.shared.u32 	[%r315], %r89;
 
@@ -20536,7 +20536,7 @@ $L__BB7_34:
 	ld.param.u32 	%r341, [%rd1+8];
 	add.s32 	%r99, %r341, -1;
 	sub.s32 	%r342, %r340, %r6;
-	mov.u32 	%r343, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r343, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	mad.lo.s32 	%r344, %r5, 144, %r343;
 	add.s32 	%r345, %r344, 65536;
 	shl.b32 	%r346, %r342, 1;
@@ -20602,7 +20602,7 @@ $L__BB7_43:
 	@%p80 bra 	$L__BB7_45;
 
 	shl.b32 	%r365, %r105, 4;
-	mov.u32 	%r366, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r366, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r367, %r366, %r365;
 	shr.u32 	%r368, %r1, 6;
 	and.b32  	%r369, %r368, 8388604;
@@ -20677,7 +20677,7 @@ $L__BB7_50:
 	@%p87 bra 	$L__BB7_52;
 
 	shl.b32 	%r407, %r105, 4;
-	mov.u32 	%r408, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r408, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r409, %r408, %r407;
 	shr.u32 	%r410, %r382, 9;
 	and.b32  	%r411, %r410, 8388604;
@@ -20750,7 +20750,7 @@ $L__BB7_57:
 	@%p94 bra 	$L__BB7_59;
 
 	shl.b32 	%r451, %r105, 4;
-	mov.u32 	%r452, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r452, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r453, %r452, %r451;
 	shr.u32 	%r454, %r425, 9;
 	and.b32  	%r455, %r454, 8388604;
@@ -20823,7 +20823,7 @@ $L__BB7_64:
 	@%p101 bra 	$L__BB7_66;
 
 	shl.b32 	%r495, %r105, 4;
-	mov.u32 	%r496, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r496, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r497, %r496, %r495;
 	shr.u32 	%r498, %r469, 9;
 	and.b32  	%r499, %r498, 8388604;
@@ -20896,7 +20896,7 @@ $L__BB7_71:
 	@%p108 bra 	$L__BB7_73;
 
 	shl.b32 	%r538, %r105, 4;
-	mov.u32 	%r539, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r539, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r540, %r539, %r538;
 	shr.u32 	%r541, %r528, 9;
 	and.b32  	%r542, %r541, 8388604;
@@ -21880,7 +21880,7 @@ $L__BB7_97:
 
 $L__BB7_163:
 	shl.b32 	%r1399, %r2656, 4;
-	mov.u32 	%r1400, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r1400, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r1401, %r1400, %r1399;
 	ld.shared.u32 	%r1402, [%r1401];
 	setp.ne.s32 	%p350, %r1402, -1;
@@ -22031,7 +22031,7 @@ $L__BB7_163:
 $L__BB7_98:
 	add.s32 	%r169, %r2655, %r330;
 	shl.b32 	%r1375, %r2656, 4;
-	mov.u32 	%r1376, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r1376, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb0EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r1377, %r1376, %r1375;
 	ld.shared.u32 	%r170, [%r1377];
 	setp.ne.s32 	%p130, %r170, -1;
@@ -25960,7 +25960,7 @@ $L__BB7_179:
 	.reg .b32 	%r<2622>;
 	.reg .b64 	%rd<377>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages[32];
+	.shared .align 4 .b8 _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages[32];
 
 	mov.b64 	%rd39, antfly_paged_relative_gqa_d128_bf16_page16_m192n64_pipeline_fused_relative_param_0;
 	ld.param.u32 	%r185, [antfly_paged_relative_gqa_d128_bf16_page16_m192n64_pipeline_fused_relative_param_1];
@@ -26117,7 +26117,7 @@ $L__BB8_4:
 
 	shr.u32 	%r215, %r1, 6;
 	and.b32  	%r216, %r215, 8388604;
-	mov.u32 	%r217, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r217, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r218, %r217, %r216;
 	st.shared.u32 	[%r218], %r59;
 
@@ -26144,7 +26144,7 @@ $L__BB8_8:
 	and.b32  	%r225, %r224, 56;
 	xor.b32  	%r226, %r225, %r53;
 	shl.b32 	%r227, %r52, 8;
-	mov.u32 	%r228, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r228, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	add.s32 	%r229, %r228, %r227;
 	shl.b32 	%r230, %r226, 1;
 	add.s32 	%r220, %r229, %r230;
@@ -26185,7 +26185,7 @@ $L__BB8_11:
 
 	shr.u32 	%r234, %r60, 9;
 	and.b32  	%r235, %r234, 8388604;
-	mov.u32 	%r236, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r236, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r237, %r236, %r235;
 	st.shared.u32 	[%r237], %r67;
 
@@ -26252,7 +26252,7 @@ $L__BB8_18:
 
 	shr.u32 	%r253, %r68, 9;
 	and.b32  	%r254, %r253, 8388604;
-	mov.u32 	%r255, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r255, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r256, %r255, %r254;
 	st.shared.u32 	[%r256], %r75;
 
@@ -26319,7 +26319,7 @@ $L__BB8_25:
 
 	shr.u32 	%r272, %r76, 9;
 	and.b32  	%r273, %r272, 8388604;
-	mov.u32 	%r274, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r274, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r275, %r274, %r273;
 	st.shared.u32 	[%r275], %r83;
 
@@ -26450,7 +26450,7 @@ $L__BB8_31:
 	add.s32 	%r87, %r294, %r45;
 	add.s32 	%r295, %r290, %r45;
 	sub.s32 	%r296, %r295, %r6;
-	mov.u32 	%r297, _ZN65_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884321double_buffer_storageE;
+	mov.u32 	%r297, _ZN36antfly_paged_relative_attention_bf1621double_buffer_storageE;
 	mad.lo.s32 	%r298, %r3, 144, %r297;
 	add.s32 	%r299, %r298, 65536;
 	shl.b32 	%r300, %r296, 1;
@@ -26511,7 +26511,7 @@ $L__BB8_40:
 	@%p55 bra 	$L__BB8_42;
 
 	shl.b32 	%r329, %r93, 4;
-	mov.u32 	%r330, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r330, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r331, %r330, %r329;
 	shr.u32 	%r332, %r1, 6;
 	and.b32  	%r333, %r332, 8388604;
@@ -26587,7 +26587,7 @@ $L__BB8_47:
 	@%p62 bra 	$L__BB8_49;
 
 	shl.b32 	%r377, %r93, 4;
-	mov.u32 	%r378, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r378, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r379, %r378, %r377;
 	shr.u32 	%r380, %r352, 9;
 	and.b32  	%r381, %r380, 8388604;
@@ -26661,7 +26661,7 @@ $L__BB8_54:
 	@%p69 bra 	$L__BB8_56;
 
 	shl.b32 	%r427, %r93, 4;
-	mov.u32 	%r428, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r428, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r429, %r428, %r427;
 	shr.u32 	%r430, %r401, 9;
 	and.b32  	%r431, %r430, 8388604;
@@ -26735,7 +26735,7 @@ $L__BB8_61:
 	@%p76 bra 	$L__BB8_63;
 
 	shl.b32 	%r477, %r93, 4;
-	mov.u32 	%r478, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r478, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r479, %r478, %r477;
 	shr.u32 	%r480, %r451, 9;
 	and.b32  	%r481, %r480, 8388604;
@@ -27191,7 +27191,7 @@ $L__BB8_67:
 
 $L__BB8_206:
 	shl.b32 	%r1334, %r2599, 4;
-	mov.u32 	%r1335, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r1335, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r1336, %r1335, %r1334;
 	ld.shared.u32 	%r180, [%r1336];
 	setp.eq.s32 	%p250, %r180, -1;
@@ -27617,7 +27617,7 @@ $L__BB8_86:
 	bar.warp.sync 	-1;
 	add.s32 	%r152, %r2598, %r289;
 	shl.b32 	%r1290, %r2599, 4;
-	mov.u32 	%r1291, _ZZN63_INTERNAL_da3b343b_32_paged_relative_attention_bf16_cu_5740884365_GLOBAL__N__da3b343b_32_paged_relative_attention_bf16_cu_5740884319paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S7_E14pipeline_pages;
+	mov.u32 	%r1291, _ZZN36antfly_paged_relative_attention_bf1619paged_relative_tileILb1ELb1ELb1EEEvRK28PagedRelativeAttentionParamsjPK13__nv_bfloat16S6_E14pipeline_pages;
 	add.s32 	%r1292, %r1291, %r1290;
 	ld.shared.u32 	%r153, [%r1292];
 	mov.f32 	%f4078, 0fFF800000;

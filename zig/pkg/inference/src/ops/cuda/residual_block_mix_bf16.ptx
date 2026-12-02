@@ -18,12 +18,12 @@
 // _ZZ35antfly_mix_residual_blocks_rms_bf16E6logits has been demoted
 // _ZZ35antfly_mix_residual_blocks_rms_bf16E7weights has been demoted
 // _ZZ35antfly_mix_residual_blocks_rms_bf16E5mixed has been demoted
-.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6reduce[16];
-.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits[8];
-.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights[8];
-.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d49blend_rmsEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce[16];
-// _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d416blend_rms_cachedEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce has been demoted
-.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d412rms_norm_rowEP13__nv_bfloat16PKvPKS1_jmjfE6reduce[16];
+.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6reduce[16];
+.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits[8];
+.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights[8];
+.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf169blend_rmsEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce[16];
+// _ZZN30antfly_residual_block_mix_bf1616blend_rms_cachedEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce has been demoted
+.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1612rms_norm_rowEP13__nv_bfloat16PKvPKS0_jmjfE6reduce[16];
 // _ZZ45antfly_mix_residual_blocks_input_vjp_bf16_f32E6reduce has been demoted
 // _ZZ45antfly_mix_residual_blocks_input_vjp_bf16_f32E6logits has been demoted
 // _ZZ45antfly_mix_residual_blocks_input_vjp_bf16_f32E7weights has been demoted
@@ -36,12 +36,12 @@
 // _ZZ32antfly_staged_residual_input_vjpE6center has been demoted
 // _ZZ41antfly_controller_blend_rms_input_vjp_f32E6reduce has been demoted
 // _ZZ47antfly_normalized_pair_accumulate_input_vjp_f32E6reduce has been demoted
-// _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S2_S4_S7_jfEUljE0_EEvS2_jfT0_T1_E6shared has been demoted
-// _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S5_S5_PKfS7_S7_S7_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S2_S5_S5_S5_S7_S7_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared has been demoted
-// _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS2_PKfS4_S4_S4_S4_PK13__nv_bfloat16S7_S7_jfjEUljE_Z36antfly_residual_three_normalized_vjpS2_S2_S4_S4_S4_S4_S4_S7_S7_S7_jfjEUljE0_EEvS2_jfT0_T1_E6shared has been demoted
-// _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S5_PKfS7_jjjEUljE_Z32antfly_residual_joint_source_vjpS2_S5_S5_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared has been demoted
-// _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS2_S2_S2_PKfS4_S4_S4_PK13__nv_bfloat16S4_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S2_S2_S2_S2_S4_S4_S4_S4_S7_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared has been demoted
-// _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS2_PKfS4_S4_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S2_S2_S4_S4_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared has been demoted
+// _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S1_S3_S6_jfEUljE0_EEvS1_jfT0_T1_E6shared has been demoted
+// _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S4_S4_PKfS6_S6_S6_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S1_S4_S4_S4_S6_S6_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared has been demoted
+// _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS1_PKfS3_S3_S3_S3_PK13__nv_bfloat16S6_S6_jfjEUljE_Z36antfly_residual_three_normalized_vjpS1_S1_S3_S3_S3_S3_S3_S6_S6_S6_jfjEUljE0_EEvS1_jfT0_T1_E6shared has been demoted
+// _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S4_PKfS6_jjjEUljE_Z32antfly_residual_joint_source_vjpS1_S4_S4_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared has been demoted
+// _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS1_S1_S1_PKfS3_S3_S3_PK13__nv_bfloat16S3_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S1_S1_S1_S1_S3_S3_S3_S3_S6_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared has been demoted
+// _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS1_PKfS3_S3_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S1_S1_S3_S3_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared has been demoted
 // _ZZ43antfly_residual_training_normalized_sourcesPfPK13__nv_bfloat16S2_S2_jjjfE7partial has been demoted
 // _ZZ34antfly_residual_training_mixed_rmsP13__nv_bfloat16PKfPKS_jfE7partial has been demoted
 // _ZZ34antfly_residual_training_group_rmsP13__nv_bfloat16PKfPKS_S4_S4_jjfE7partial has been demoted
@@ -2240,7 +2240,7 @@ $L__BB1_85:
 	and.b32  	%r2, %r228, 31;
 	shr.u32 	%r19, %r228, 3;
 	and.b32  	%r20, %r19, 536870908;
-	mov.u32 	%r21, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6reduce;
+	mov.u32 	%r21, _ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6reduce;
 	add.s32 	%r3, %r21, %r20;
 	shl.b32 	%r22, %r228, 2;
 	and.b32  	%r23, %r22, 124;
@@ -2419,8 +2419,8 @@ $L__BB2_11:
 	rsqrt.approx.f32 	%f97, %f96;
 	mov.b32 	%f98, %r7;
 	mul.rn.f32 	%f99, %f97, %f98;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits], %f99;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights], %f97;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits], %f99;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights], %f97;
 
 $L__BB2_13:
 	mov.f32 	%f261, 0f00000000;
@@ -2594,7 +2594,7 @@ $L__BB2_24:
 	rsqrt.approx.f32 	%f151, %f150;
 	mov.b32 	%f152, %r11;
 	mul.rn.f32 	%f153, %f151, %f152;
-	ld.shared.f32 	%f154, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits];
+	ld.shared.f32 	%f154, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits];
 	mov.f32 	%f155, 0fFF800000;
 	max.f32 	%f156, %f155, %f154;
 	max.f32 	%f157, %f156, %f153;
@@ -2617,7 +2617,7 @@ $L__BB2_24:
 	mov.b32 	%f172, %r155;
 	ex2.approx.ftz.f32 	%f173, %f171;
 	mul.rn.f32 	%f174, %f173, %f172;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits], %f174;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits], %f174;
 	add.rn.f32 	%f175, %f174, 0f00000000;
 	sub.rn.f32 	%f176, %f153, %f157;
 	fma.rn.f32 	%f177, %f176, %f160, %f159;
@@ -2632,15 +2632,15 @@ $L__BB2_24:
 	mov.b32 	%f184, %r157;
 	ex2.approx.ftz.f32 	%f185, %f183;
 	mul.rn.f32 	%f186, %f185, %f184;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits+4], %f186;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits+4], %f186;
 	add.rn.f32 	%f187, %f175, %f186;
 	div.rn.f32 	%f188, %f174, %f187;
-	ld.shared.f32 	%f189, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights];
+	ld.shared.f32 	%f189, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights];
 	mul.rn.f32 	%f190, %f189, %f188;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights], %f190;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights], %f190;
 	div.rn.f32 	%f191, %f186, %f187;
 	mul.rn.f32 	%f192, %f151, %f191;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights+4], %f192;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights+4], %f192;
 
 $L__BB2_26:
 	bar.sync 	0;
@@ -2648,9 +2648,9 @@ $L__BB2_26:
 	mov.f32 	%f268, %f267;
 	@%p2 bra 	$L__BB2_29;
 
-	ld.shared.f32 	%f27, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights];
+	ld.shared.f32 	%f27, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights];
 	mov.f32 	%f196, 0f00000000;
-	ld.shared.f32 	%f28, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights+4];
+	ld.shared.f32 	%f28, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights+4];
 	mov.u32 	%r227, %r228;
 	mov.f32 	%f268, %f196;
 	mov.f32 	%f267, %f196;
@@ -2913,7 +2913,7 @@ $L__BB2_40:
 	and.b32  	%r2, %r229, 31;
 	shr.u32 	%r20, %r229, 3;
 	and.b32  	%r21, %r20, 536870908;
-	mov.u32 	%r22, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6reduce;
+	mov.u32 	%r22, _ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6reduce;
 	add.s32 	%r3, %r22, %r21;
 	shl.b32 	%r23, %r229, 2;
 	and.b32  	%r24, %r23, 124;
@@ -3090,8 +3090,8 @@ $L__BB3_11:
 	rsqrt.approx.f32 	%f97, %f96;
 	mov.b32 	%f98, %r7;
 	mul.rn.f32 	%f99, %f97, %f98;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits], %f99;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights], %f97;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits], %f99;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights], %f97;
 
 $L__BB3_13:
 	mov.f32 	%f261, 0f00000000;
@@ -3263,7 +3263,7 @@ $L__BB3_24:
 	rsqrt.approx.f32 	%f151, %f150;
 	mov.b32 	%f152, %r11;
 	mul.rn.f32 	%f153, %f151, %f152;
-	ld.shared.f32 	%f154, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits];
+	ld.shared.f32 	%f154, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits];
 	mov.f32 	%f155, 0fFF800000;
 	max.f32 	%f156, %f155, %f154;
 	max.f32 	%f157, %f156, %f153;
@@ -3286,7 +3286,7 @@ $L__BB3_24:
 	mov.b32 	%f172, %r156;
 	ex2.approx.ftz.f32 	%f173, %f171;
 	mul.rn.f32 	%f174, %f173, %f172;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits], %f174;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits], %f174;
 	add.rn.f32 	%f175, %f174, 0f00000000;
 	sub.rn.f32 	%f176, %f153, %f157;
 	fma.rn.f32 	%f177, %f176, %f160, %f159;
@@ -3301,15 +3301,15 @@ $L__BB3_24:
 	mov.b32 	%f184, %r158;
 	ex2.approx.ftz.f32 	%f185, %f183;
 	mul.rn.f32 	%f186, %f185, %f184;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE6logits+4], %f186;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE6logits+4], %f186;
 	add.rn.f32 	%f187, %f175, %f186;
 	div.rn.f32 	%f188, %f174, %f187;
-	ld.shared.f32 	%f189, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights];
+	ld.shared.f32 	%f189, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights];
 	mul.rn.f32 	%f190, %f189, %f188;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights], %f190;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights], %f190;
 	div.rn.f32 	%f191, %f186, %f187;
 	mul.rn.f32 	%f192, %f151, %f191;
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights+4], %f192;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights+4], %f192;
 
 $L__BB3_26:
 	bar.sync 	0;
@@ -3317,9 +3317,9 @@ $L__BB3_26:
 	mov.f32 	%f268, %f267;
 	@%p2 bra 	$L__BB3_29;
 
-	ld.shared.f32 	%f27, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights];
+	ld.shared.f32 	%f27, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights];
 	mov.f32 	%f196, 0f00000000;
-	ld.shared.f32 	%f28, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d418mix_normalize_pairEP13__nv_bfloat16PfPKfPKS1_S7_S5_jjjfE7weights+4];
+	ld.shared.f32 	%f28, [_ZZN30antfly_residual_block_mix_bf1618mix_normalize_pairEP13__nv_bfloat16PfPKfPKS0_S6_S4_jjjfE7weights+4];
 	mov.u32 	%r228, %r229;
 	mov.f32 	%f268, %f196;
 	mov.f32 	%f267, %f196;
@@ -3642,7 +3642,7 @@ $L__BB4_3:
 
 	shr.u32 	%r27, %r54, 3;
 	and.b32  	%r28, %r27, 536870908;
-	mov.u32 	%r29, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d49blend_rmsEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce;
+	mov.u32 	%r29, _ZZN30antfly_residual_block_mix_bf169blend_rmsEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce;
 	add.s32 	%r30, %r29, %r28;
 	st.shared.f32 	[%r30], %f4;
 
@@ -3653,7 +3653,7 @@ $L__BB4_5:
 	@%p10 bra 	$L__BB4_7;
 
 	shl.b32 	%r31, %r4, 2;
-	mov.u32 	%r32, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d49blend_rmsEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce;
+	mov.u32 	%r32, _ZZN30antfly_residual_block_mix_bf169blend_rmsEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce;
 	add.s32 	%r33, %r32, %r31;
 	ld.shared.f32 	%f62, [%r33];
 
@@ -3862,7 +3862,7 @@ $L__BB5_3:
 
 	shr.u32 	%r28, %r55, 3;
 	and.b32  	%r29, %r28, 536870908;
-	mov.u32 	%r30, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d49blend_rmsEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce;
+	mov.u32 	%r30, _ZZN30antfly_residual_block_mix_bf169blend_rmsEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce;
 	add.s32 	%r31, %r30, %r29;
 	st.shared.f32 	[%r31], %f4;
 
@@ -3873,7 +3873,7 @@ $L__BB5_5:
 	@%p10 bra 	$L__BB5_7;
 
 	shl.b32 	%r32, %r4, 2;
-	mov.u32 	%r33, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d49blend_rmsEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce;
+	mov.u32 	%r33, _ZZN30antfly_residual_block_mix_bf169blend_rmsEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce;
 	add.s32 	%r34, %r33, %r32;
 	ld.shared.f32 	%f62, [%r34];
 
@@ -4077,7 +4077,7 @@ $L__BB6_6:
 
 	shr.u32 	%r31, %r60, 3;
 	and.b32  	%r32, %r31, 536870908;
-	mov.u32 	%r33, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d412rms_norm_rowEP13__nv_bfloat16PKvPKS1_jmjfE6reduce;
+	mov.u32 	%r33, _ZZN30antfly_residual_block_mix_bf1612rms_norm_rowEP13__nv_bfloat16PKvPKS0_jmjfE6reduce;
 	add.s32 	%r34, %r33, %r32;
 	st.shared.f32 	[%r34], %f6;
 
@@ -4088,7 +4088,7 @@ $L__BB6_8:
 	@%p11 bra 	$L__BB6_10;
 
 	shl.b32 	%r35, %r6, 2;
-	mov.u32 	%r36, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d412rms_norm_rowEP13__nv_bfloat16PKvPKS1_jmjfE6reduce;
+	mov.u32 	%r36, _ZZN30antfly_residual_block_mix_bf1612rms_norm_rowEP13__nv_bfloat16PKvPKS0_jmjfE6reduce;
 	add.s32 	%r37, %r36, %r35;
 	ld.shared.f32 	%f51, [%r37];
 
@@ -4292,7 +4292,7 @@ $L__BB7_6:
 
 	shr.u32 	%r32, %r60, 3;
 	and.b32  	%r33, %r32, 536870908;
-	mov.u32 	%r34, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d412rms_norm_rowEP13__nv_bfloat16PKvPKS1_jmjfE6reduce;
+	mov.u32 	%r34, _ZZN30antfly_residual_block_mix_bf1612rms_norm_rowEP13__nv_bfloat16PKvPKS0_jmjfE6reduce;
 	add.s32 	%r35, %r34, %r33;
 	st.shared.f32 	[%r35], %f4;
 
@@ -4303,7 +4303,7 @@ $L__BB7_8:
 	@%p13 bra 	$L__BB7_10;
 
 	shl.b32 	%r36, %r8, 2;
-	mov.u32 	%r37, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d412rms_norm_rowEP13__nv_bfloat16PKvPKS1_jmjfE6reduce;
+	mov.u32 	%r37, _ZZN30antfly_residual_block_mix_bf1612rms_norm_rowEP13__nv_bfloat16PKvPKS0_jmjfE6reduce;
 	add.s32 	%r38, %r37, %r36;
 	ld.shared.f32 	%f43, [%r38];
 
@@ -4534,7 +4534,7 @@ $L__BB9_2:
 	.reg .b32 	%r<57>;
 	.reg .b64 	%rd<30>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d416blend_rms_cachedEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce[16];
+	.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1616blend_rms_cachedEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce[16];
 
 	ld.param.u64 	%rd5, [antfly_controller_blend_rms_w2304_f32_bf16_param_1];
 	ld.param.u64 	%rd6, [antfly_controller_blend_rms_w2304_f32_bf16_param_2];
@@ -4859,7 +4859,7 @@ $L__BB9_2:
 	cvt.u32.u64 	%r22, %rd1;
 	shr.u32 	%r23, %r22, 3;
 	and.b32  	%r24, %r23, 536870908;
-	mov.u32 	%r25, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d416blend_rms_cachedEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce;
+	mov.u32 	%r25, _ZZN30antfly_residual_block_mix_bf1616blend_rms_cachedEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce;
 	add.s32 	%r26, %r25, %r24;
 	mov.b32 	%f212, %r1;
 	add.rn.f32 	%f213, %f19, %f212;
@@ -4875,7 +4875,7 @@ $L__BB10_2:
 	mov.u32 	%r56, %tid.x;
 	and.b32  	%r55, %r56, 31;
 	shl.b32 	%r27, %r55, 2;
-	mov.u32 	%r28, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d416blend_rms_cachedEP13__nv_bfloat16PKfS4_S4_S4_PKS1_jfE6reduce;
+	mov.u32 	%r28, _ZZN30antfly_residual_block_mix_bf1616blend_rms_cachedEP13__nv_bfloat16PKfS3_S3_S3_PKS0_jfE6reduce;
 	add.s32 	%r29, %r28, %r27;
 	ld.shared.f32 	%f285, [%r29];
 
@@ -9418,7 +9418,7 @@ $L__BB20_58:
 	.reg .b32 	%r<64>;
 	.reg .b64 	%rd<43>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S2_S4_S7_jfEUljE0_EEvS2_jfT0_T1_E6shared[2048];
+	.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S1_S3_S6_jfEUljE0_EEvS1_jfT0_T1_E6shared[2048];
 
 	ld.param.u64 	%rd5, [antfly_row_rms_scaled_input_vjp_vec4_f32_param_0];
 	ld.param.u64 	%rd6, [antfly_row_rms_scaled_input_vjp_vec4_f32_param_1];
@@ -9570,7 +9570,7 @@ $L__BB21_12:
 	add.rn.f32 	%f81, %f80, %f140;
 	add.rn.f32 	%f82, %f81, %f142;
 	shl.b32 	%r20, %r63, 2;
-	mov.u32 	%r21, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S2_S4_S7_jfEUljE0_EEvS2_jfT0_T1_E6shared;
+	mov.u32 	%r21, _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S1_S3_S6_jfEUljE0_EEvS1_jfT0_T1_E6shared;
 	add.s32 	%r9, %r21, %r20;
 	st.shared.f32 	[%r9], %f82;
 	mov.u32 	%r10, %ntid.x;
@@ -9633,11 +9633,11 @@ $L__BB21_17:
 	setp.ne.s32 	%p16, %r63, 0;
 	@%p16 bra 	$L__BB21_20;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S2_S4_S7_jfEUljE0_EEvS2_jfT0_T1_E6shared], %f34;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S1_S3_S6_jfEUljE0_EEvS1_jfT0_T1_E6shared], %f34;
 
 $L__BB21_20:
 	bar.sync 	0;
-	ld.shared.f32 	%f96, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S2_S4_S7_jfEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f96, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S1_S3_S6_jfEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f97, %f33, %f96;
 	add.rn.f32 	%f98, %f97, %f38;
@@ -9703,11 +9703,11 @@ $L__BB21_25:
 	setp.ne.s32 	%p26, %r63, 0;
 	@%p26 bra 	$L__BB21_28;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S2_S4_S7_jfEUljE0_EEvS2_jfT0_T1_E6shared], %f36;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S1_S3_S6_jfEUljE0_EEvS1_jfT0_T1_E6shared], %f36;
 
 $L__BB21_28:
 	bar.sync 	0;
-	ld.shared.f32 	%f115, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S2_S4_S7_jfEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f115, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ40antfly_row_rms_scaled_input_vjp_vec4_f32PfPKfPK13__nv_bfloat16jfEUljE_Z40antfly_row_rms_scaled_input_vjp_vec4_f32S1_S3_S6_jfEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f116, %f115, 0fBF000000;
 	mul.rn.f32 	%f117, %f35, %f35;
@@ -9833,7 +9833,7 @@ $L__BB22_4:
 	.reg .b32 	%r<81>;
 	.reg .b64 	%rd<131>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S5_S5_PKfS7_S7_S7_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S2_S5_S5_S5_S7_S7_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared[2048];
+	.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S4_S4_PKfS6_S6_S6_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S1_S4_S4_S4_S6_S6_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared[2048];
 
 	ld.param.u64 	%rd17, [antfly_residual_weighted_source_vjp_vec4_f32_param_0];
 	ld.param.u64 	%rd12, [antfly_residual_weighted_source_vjp_vec4_f32_param_1];
@@ -10197,7 +10197,7 @@ $L__BB23_24:
 	add.rn.f32 	%f166, %f165, %f261;
 	add.rn.f32 	%f167, %f166, %f260;
 	shl.b32 	%r34, %r79, 2;
-	mov.u32 	%r35, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S5_S5_PKfS7_S7_S7_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S2_S5_S5_S5_S7_S7_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared;
+	mov.u32 	%r35, _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S4_S4_PKfS6_S6_S6_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S1_S4_S4_S4_S6_S6_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared;
 	add.s32 	%r16, %r35, %r34;
 	st.shared.f32 	[%r16], %f167;
 	mov.u32 	%r17, %ntid.x;
@@ -10260,11 +10260,11 @@ $L__BB23_29:
 	setp.ne.s32 	%p25, %r79, 0;
 	@%p25 bra 	$L__BB23_32;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S5_S5_PKfS7_S7_S7_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S2_S5_S5_S5_S7_S7_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared], %f60;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S4_S4_PKfS6_S6_S6_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S1_S4_S4_S4_S6_S6_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared], %f60;
 
 $L__BB23_32:
 	bar.sync 	0;
-	ld.shared.f32 	%f181, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S5_S5_PKfS7_S7_S7_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S2_S5_S5_S5_S7_S7_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f181, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S4_S4_PKfS6_S6_S6_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S1_S4_S4_S4_S6_S6_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f182, %f59, %f181;
 	add.rn.f32 	%f183, %f182, 0f358637BD;
@@ -10330,11 +10330,11 @@ $L__BB23_37:
 	setp.ne.s32 	%p35, %r79, 0;
 	@%p35 bra 	$L__BB23_40;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S5_S5_PKfS7_S7_S7_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S2_S5_S5_S5_S7_S7_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared], %f62;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S4_S4_PKfS6_S6_S6_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S1_S4_S4_S4_S6_S6_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared], %f62;
 
 $L__BB23_40:
 	bar.sync 	0;
-	ld.shared.f32 	%f200, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S5_S5_PKfS7_S7_S7_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S2_S5_S5_S5_S7_S7_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f200, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ44antfly_residual_weighted_source_vjp_vec4_f32PfPK13__nv_bfloat16S4_S4_PKfS6_S6_S6_jjjEUljE_Z44antfly_residual_weighted_source_vjp_vec4_f32S1_S4_S4_S4_S6_S6_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f201, %f200, 0fBF000000;
 	mul.rn.f32 	%f202, %f61, %f61;
@@ -10449,7 +10449,7 @@ $L__BB23_44:
 	.reg .b32 	%r<79>;
 	.reg .b64 	%rd<88>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS2_PKfS4_S4_S4_S4_PK13__nv_bfloat16S7_S7_jfjEUljE_Z36antfly_residual_three_normalized_vjpS2_S2_S4_S4_S4_S4_S4_S7_S7_S7_jfjEUljE0_EEvS2_jfT0_T1_E6shared[2048];
+	.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS1_PKfS3_S3_S3_S3_PK13__nv_bfloat16S6_S6_jfjEUljE_Z36antfly_residual_three_normalized_vjpS1_S1_S3_S3_S3_S3_S3_S6_S6_S6_jfjEUljE0_EEvS1_jfT0_T1_E6shared[2048];
 
 	ld.param.u64 	%rd23, [antfly_residual_three_normalized_vjp_param_0];
 	ld.param.u64 	%rd14, [antfly_residual_three_normalized_vjp_param_1];
@@ -10676,7 +10676,7 @@ $L__BB24_23:
 	add.rn.f32 	%f81, %f80, %f142;
 	add.rn.f32 	%f82, %f81, %f144;
 	shl.b32 	%r32, %r76, 2;
-	mov.u32 	%r33, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS2_PKfS4_S4_S4_S4_PK13__nv_bfloat16S7_S7_jfjEUljE_Z36antfly_residual_three_normalized_vjpS2_S2_S4_S4_S4_S4_S4_S7_S7_S7_jfjEUljE0_EEvS2_jfT0_T1_E6shared;
+	mov.u32 	%r33, _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS1_PKfS3_S3_S3_S3_PK13__nv_bfloat16S6_S6_jfjEUljE_Z36antfly_residual_three_normalized_vjpS1_S1_S3_S3_S3_S3_S3_S6_S6_S6_jfjEUljE0_EEvS1_jfT0_T1_E6shared;
 	add.s32 	%r11, %r33, %r32;
 	st.shared.f32 	[%r11], %f82;
 	mov.u32 	%r12, %ntid.x;
@@ -10739,11 +10739,11 @@ $L__BB24_28:
 	setp.ne.s32 	%p22, %r76, 0;
 	@%p22 bra 	$L__BB24_31;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS2_PKfS4_S4_S4_S4_PK13__nv_bfloat16S7_S7_jfjEUljE_Z36antfly_residual_three_normalized_vjpS2_S2_S4_S4_S4_S4_S4_S7_S7_S7_jfjEUljE0_EEvS2_jfT0_T1_E6shared], %f34;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS1_PKfS3_S3_S3_S3_PK13__nv_bfloat16S6_S6_jfjEUljE_Z36antfly_residual_three_normalized_vjpS1_S1_S3_S3_S3_S3_S3_S6_S6_S6_jfjEUljE0_EEvS1_jfT0_T1_E6shared], %f34;
 
 $L__BB24_31:
 	bar.sync 	0;
-	ld.shared.f32 	%f96, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS2_PKfS4_S4_S4_S4_PK13__nv_bfloat16S7_S7_jfjEUljE_Z36antfly_residual_three_normalized_vjpS2_S2_S4_S4_S4_S4_S4_S7_S7_S7_jfjEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f96, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS1_PKfS3_S3_S3_S3_PK13__nv_bfloat16S6_S6_jfjEUljE_Z36antfly_residual_three_normalized_vjpS1_S1_S3_S3_S3_S3_S3_S6_S6_S6_jfjEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f97, %f33, %f96;
 	add.rn.f32 	%f98, %f97, %f38;
@@ -10809,11 +10809,11 @@ $L__BB24_36:
 	setp.ne.s32 	%p32, %r76, 0;
 	@%p32 bra 	$L__BB24_39;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS2_PKfS4_S4_S4_S4_PK13__nv_bfloat16S7_S7_jfjEUljE_Z36antfly_residual_three_normalized_vjpS2_S2_S4_S4_S4_S4_S4_S7_S7_S7_jfjEUljE0_EEvS2_jfT0_T1_E6shared], %f36;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS1_PKfS3_S3_S3_S3_PK13__nv_bfloat16S6_S6_jfjEUljE_Z36antfly_residual_three_normalized_vjpS1_S1_S3_S3_S3_S3_S3_S6_S6_S6_jfjEUljE0_EEvS1_jfT0_T1_E6shared], %f36;
 
 $L__BB24_39:
 	bar.sync 	0;
-	ld.shared.f32 	%f115, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS2_PKfS4_S4_S4_S4_PK13__nv_bfloat16S7_S7_jfjEUljE_Z36antfly_residual_three_normalized_vjpS2_S2_S4_S4_S4_S4_S4_S7_S7_S7_jfjEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f115, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ36antfly_residual_three_normalized_vjpPfS1_PKfS3_S3_S3_S3_PK13__nv_bfloat16S6_S6_jfjEUljE_Z36antfly_residual_three_normalized_vjpS1_S1_S3_S3_S3_S3_S3_S6_S6_S6_jfjEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f116, %f115, 0fBF000000;
 	mul.rn.f32 	%f117, %f35, %f35;
@@ -10896,7 +10896,7 @@ $L__BB24_47:
 	.reg .b32 	%r<70>;
 	.reg .b64 	%rd<61>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S5_PKfS7_jjjEUljE_Z32antfly_residual_joint_source_vjpS2_S5_S5_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared[2048];
+	.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S4_PKfS6_jjjEUljE_Z32antfly_residual_joint_source_vjpS1_S4_S4_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared[2048];
 
 	ld.param.u64 	%rd7, [antfly_residual_joint_source_vjp_param_0];
 	ld.param.u64 	%rd8, [antfly_residual_joint_source_vjp_param_1];
@@ -11068,7 +11068,7 @@ $L__BB25_12:
 	add.rn.f32 	%f80, %f79, %f139;
 	add.rn.f32 	%f81, %f80, %f141;
 	shl.b32 	%r26, %r69, 2;
-	mov.u32 	%r27, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S5_PKfS7_jjjEUljE_Z32antfly_residual_joint_source_vjpS2_S5_S5_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared;
+	mov.u32 	%r27, _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S4_PKfS6_jjjEUljE_Z32antfly_residual_joint_source_vjpS1_S4_S4_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared;
 	add.s32 	%r9, %r27, %r26;
 	st.shared.f32 	[%r9], %f81;
 	mov.u32 	%r10, %ntid.x;
@@ -11131,11 +11131,11 @@ $L__BB25_17:
 	setp.ne.s32 	%p17, %r69, 0;
 	@%p17 bra 	$L__BB25_20;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S5_PKfS7_jjjEUljE_Z32antfly_residual_joint_source_vjpS2_S5_S5_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared], %f34;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S4_PKfS6_jjjEUljE_Z32antfly_residual_joint_source_vjpS1_S4_S4_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared], %f34;
 
 $L__BB25_20:
 	bar.sync 	0;
-	ld.shared.f32 	%f95, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S5_PKfS7_jjjEUljE_Z32antfly_residual_joint_source_vjpS2_S5_S5_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f95, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S4_PKfS6_jjjEUljE_Z32antfly_residual_joint_source_vjpS1_S4_S4_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f96, %f33, %f95;
 	add.rn.f32 	%f97, %f96, 0f358637BD;
@@ -11201,11 +11201,11 @@ $L__BB25_25:
 	setp.ne.s32 	%p27, %r69, 0;
 	@%p27 bra 	$L__BB25_28;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S5_PKfS7_jjjEUljE_Z32antfly_residual_joint_source_vjpS2_S5_S5_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared], %f36;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S4_PKfS6_jjjEUljE_Z32antfly_residual_joint_source_vjpS1_S4_S4_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared], %f36;
 
 $L__BB25_28:
 	bar.sync 	0;
-	ld.shared.f32 	%f114, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S5_PKfS7_jjjEUljE_Z32antfly_residual_joint_source_vjpS2_S5_S5_S7_S7_jjjEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f114, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ32antfly_residual_joint_source_vjpPfPK13__nv_bfloat16S4_PKfS6_jjjEUljE_Z32antfly_residual_joint_source_vjpS1_S4_S4_S6_S6_jjjEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f115, %f114, 0fBF000000;
 	mul.rn.f32 	%f116, %f35, %f35;
@@ -11595,7 +11595,7 @@ $L__BB26_14:
 	.reg .b32 	%r<67>;
 	.reg .b64 	%rd<84>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS2_S2_S2_PKfS4_S4_S4_PK13__nv_bfloat16S4_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S2_S2_S2_S2_S4_S4_S4_S4_S7_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared[2048];
+	.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS1_S1_S1_PKfS3_S3_S3_PK13__nv_bfloat16S3_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S1_S1_S1_S1_S3_S3_S3_S3_S6_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared[2048];
 
 	ld.param.u64 	%rd15, [antfly_controller_blend_row_rms_input_vjp_f32_param_0];
 	ld.param.u64 	%rd12, [antfly_controller_blend_row_rms_input_vjp_f32_param_1];
@@ -11962,7 +11962,7 @@ $L__BB27_12:
 	add.rn.f32 	%f257, %f256, %f414;
 	add.rn.f32 	%f258, %f257, %f416;
 	shl.b32 	%r22, %r66, 2;
-	mov.u32 	%r23, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS2_S2_S2_PKfS4_S4_S4_PK13__nv_bfloat16S4_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S2_S2_S2_S2_S4_S4_S4_S4_S7_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared;
+	mov.u32 	%r23, _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS1_S1_S1_PKfS3_S3_S3_PK13__nv_bfloat16S3_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S1_S1_S1_S1_S3_S3_S3_S3_S6_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared;
 	add.s32 	%r9, %r23, %r22;
 	st.shared.f32 	[%r9], %f258;
 	mov.u32 	%r10, %ntid.x;
@@ -12025,11 +12025,11 @@ $L__BB27_17:
 	setp.ne.s32 	%p32, %r66, 0;
 	@%p32 bra 	$L__BB27_20;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS2_S2_S2_PKfS4_S4_S4_PK13__nv_bfloat16S4_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S2_S2_S2_S2_S4_S4_S4_S4_S7_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared], %f34;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS1_S1_S1_PKfS3_S3_S3_PK13__nv_bfloat16S3_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S1_S1_S1_S1_S3_S3_S3_S3_S6_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared], %f34;
 
 $L__BB27_20:
 	bar.sync 	0;
-	ld.shared.f32 	%f272, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS2_S2_S2_PKfS4_S4_S4_PK13__nv_bfloat16S4_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S2_S2_S2_S2_S4_S4_S4_S4_S7_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f272, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS1_S1_S1_PKfS3_S3_S3_PK13__nv_bfloat16S3_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S1_S1_S1_S1_S3_S3_S3_S3_S6_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f273, %f33, %f272;
 	add.rn.f32 	%f274, %f273, %f38;
@@ -12095,11 +12095,11 @@ $L__BB27_25:
 	setp.ne.s32 	%p42, %r66, 0;
 	@%p42 bra 	$L__BB27_28;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS2_S2_S2_PKfS4_S4_S4_PK13__nv_bfloat16S4_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S2_S2_S2_S2_S4_S4_S4_S4_S7_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared], %f36;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS1_S1_S1_PKfS3_S3_S3_PK13__nv_bfloat16S3_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S1_S1_S1_S1_S3_S3_S3_S3_S6_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared], %f36;
 
 $L__BB27_28:
 	bar.sync 	0;
-	ld.shared.f32 	%f291, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS2_S2_S2_PKfS4_S4_S4_PK13__nv_bfloat16S4_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S2_S2_S2_S2_S4_S4_S4_S4_S7_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f291, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb0EZ45antfly_controller_blend_row_rms_input_vjp_f32PfS1_S1_S1_PKfS3_S3_S3_PK13__nv_bfloat16S3_jfEUljE_Z45antfly_controller_blend_row_rms_input_vjp_f32S1_S1_S1_S1_S3_S3_S3_S3_S6_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f292, %f291, 0fBF000000;
 	mul.rn.f32 	%f293, %f35, %f35;
@@ -12533,7 +12533,7 @@ $L__BB28_14:
 	.reg .b32 	%r<66>;
 	.reg .b64 	%rd<51>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS2_PKfS4_S4_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S2_S2_S4_S4_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared[2048];
+	.shared .align 4 .b8 _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS1_PKfS3_S3_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S1_S1_S3_S3_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared[2048];
 
 	ld.param.u64 	%rd6, [antfly_normalized_pair_row_rms_accumulate_input_vjp_f32_param_0];
 	ld.param.u64 	%rd7, [antfly_normalized_pair_row_rms_accumulate_input_vjp_f32_param_1];
@@ -12669,7 +12669,7 @@ $L__BB29_12:
 	add.rn.f32 	%f73, %f72, %f132;
 	add.rn.f32 	%f74, %f73, %f134;
 	shl.b32 	%r22, %r65, 2;
-	mov.u32 	%r23, _ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS2_PKfS4_S4_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S2_S2_S4_S4_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared;
+	mov.u32 	%r23, _ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS1_PKfS3_S3_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S1_S1_S3_S3_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared;
 	add.s32 	%r9, %r23, %r22;
 	st.shared.f32 	[%r9], %f74;
 	mov.u32 	%r10, %ntid.x;
@@ -12732,11 +12732,11 @@ $L__BB29_17:
 	setp.ne.s32 	%p17, %r65, 0;
 	@%p17 bra 	$L__BB29_20;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS2_PKfS4_S4_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S2_S2_S4_S4_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared], %f34;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS1_PKfS3_S3_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S1_S1_S3_S3_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared], %f34;
 
 $L__BB29_20:
 	bar.sync 	0;
-	ld.shared.f32 	%f88, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS2_PKfS4_S4_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S2_S2_S4_S4_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f88, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS1_PKfS3_S3_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S1_S1_S3_S3_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f89, %f33, %f88;
 	add.rn.f32 	%f90, %f89, %f38;
@@ -12802,11 +12802,11 @@ $L__BB29_25:
 	setp.ne.s32 	%p27, %r65, 0;
 	@%p27 bra 	$L__BB29_28;
 
-	st.shared.f32 	[_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS2_PKfS4_S4_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S2_S2_S4_S4_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared], %f36;
+	st.shared.f32 	[_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS1_PKfS3_S3_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S1_S1_S3_S3_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared], %f36;
 
 $L__BB29_28:
 	bar.sync 	0;
-	ld.shared.f32 	%f107, [_ZZN57_INTERNAL_8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d459_GLOBAL__N__8a2f54ab_26_residual_block_mix_bf16_cu_0b8c16d411row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS2_PKfS4_S4_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S2_S2_S4_S4_S4_jfEUljE0_EEvS2_jfT0_T1_E6shared];
+	ld.shared.f32 	%f107, [_ZZN30antfly_residual_block_mix_bf1611row_rms_vjpILb1EZ55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32PfS1_PKfS3_S3_jfEUljE_Z55antfly_normalized_pair_row_rms_accumulate_input_vjp_f32S1_S1_S3_S3_S3_jfEUljE0_EEvS1_jfT0_T1_E6shared];
 	bar.sync 	0;
 	mul.rn.f32 	%f108, %f107, 0fBF000000;
 	mul.rn.f32 	%f109, %f35, %f35;

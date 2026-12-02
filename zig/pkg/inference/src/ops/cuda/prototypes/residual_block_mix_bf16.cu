@@ -18,7 +18,7 @@
 #include <math.h>
 #include "../kernels/row_program.cuh"
 
-namespace {
+namespace antfly_residual_block_mix_bf16 {
 __device__ float block_sum(float x, float* shared) {
     const unsigned lane = threadIdx.x % 32u;
     const unsigned warp = threadIdx.x / 32u;
@@ -36,9 +36,11 @@ __device__ float tanh_approx(float x) {
     asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
-} // namespace
+} // namespace antfly_residual_block_mix_bf16
 
-namespace {
+using namespace antfly_residual_block_mix_bf16;
+
+namespace antfly_residual_block_mix_bf16 {
 __device__ void residual_weights(
     const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
     const float* query, unsigned rows, unsigned row, unsigned width, unsigned source_count, float eps,
@@ -94,7 +96,7 @@ __device__ float residual_value(
     }
     return value;
 }
-} // namespace
+} // namespace antfly_residual_block_mix_bf16
 
 extern "C" __global__ void antfly_mix_normalized_residual_blocks_bf16_f32(
     float* output, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
@@ -126,7 +128,7 @@ extern "C" __global__ void antfly_mix_residual_blocks_rms_bf16(
         out[(size_t)row * width + i] = __float2bfloat16_rn((mixed[i] * norm) * __bfloat162float(gamma[i]));
 }
 
-namespace {
+namespace antfly_residual_block_mix_bf16 {
 template<class T> struct SharedRows { const T* values[3]; };
 static_assert(sizeof(SharedRows<float>) == 24, "row pointer group ABI");
 
@@ -198,7 +200,7 @@ __device__ void blend_rms_cached(
     }
 }
 
-} // namespace
+} // namespace antfly_residual_block_mix_bf16
 
 extern "C" __global__ void antfly_mix_two_blocks_normalize_pair_bf16(
     __nv_bfloat16* pair, float* message, const float* dest,
@@ -238,7 +240,7 @@ extern "C" __global__ void antfly_controller_blend_three_rms_f32_bf16(
               gains, gains + width, gammas.values[row], width, eps);
 }
 
-namespace {
+namespace antfly_residual_block_mix_bf16 {
 __device__ __forceinline__ void rms_norm_row(
     __nv_bfloat16* output, const void* source, const __nv_bfloat16* gamma,
     uint32_t width, size_t base, uint32_t input_f32, float eps
@@ -256,7 +258,7 @@ __device__ __forceinline__ void rms_norm_row(
         output[i] = __float2bfloat16_rn((x * norm) * __bfloat162float(gamma[i]));
     }
 }
-} // namespace
+} // namespace antfly_residual_block_mix_bf16
 
 extern "C" __global__ void antfly_rms_norm_to_bf16(
     __nv_bfloat16* output, const void* source, const __nv_bfloat16* gamma,
@@ -360,7 +362,7 @@ extern "C" __global__ void antfly_mix_residual_blocks_input_vjp_bf16_f32(
 }
 
 // The training schedule rounds normalized sources before the score and value products.
-namespace {
+namespace antfly_residual_block_mix_bf16 {
 template<class Read>
 __device__ float inverse_rms(unsigned width, float eps, float* partial, Read read) {
     const unsigned tid = threadIdx.x;
@@ -546,7 +548,7 @@ extern "C" __global__ void antfly_staged_residual_input_vjp(
     }
 }
 
-namespace {
+namespace antfly_residual_block_mix_bf16 {
 __device__ float vector_sum(float(&part)[4], float* shared) {
     const unsigned t=threadIdx.x;
     shared[t]=((part[0]+part[1])+part[2])+part[3];

@@ -11,14 +11,14 @@
 .address_size 64
 
 	// .globl	antfly_count_bf16_exponent_spill_tiles
-.shared .align 8 .b8 _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe12best_partialEPKyjE5warps[64];
-.shared .align 8 .b8 _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps[64];
+.shared .align 8 .b8 _ZZN24antfly_dense_bf16_matvec12best_partialEPKyjE5warps[64];
+.shared .align 8 .b8 _ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps[64];
 // _ZZ45antfly_bf16_projection_refine_candidates_2304E15candidate_count has been demoted
 // _ZZ45antfly_bf16_projection_refine_candidates_2304E14candidate_rows has been demoted
-// _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials has been demoted
-// _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale has been demoted
-// _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials has been demoted
-// _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale has been demoted
+// _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials has been demoted
+// _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale has been demoted
+// _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials has been demoted
+// _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale has been demoted
 
 .visible .entry antfly_count_bf16_exponent_spill_tiles(
 	.param .u64 antfly_count_bf16_exponent_spill_tiles_param_0,
@@ -6618,9 +6618,9 @@ $L__BB18_8:
 	.reg .b32 	%r<190>;
 	.reg .b64 	%rd<98>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials[48];
+	.shared .align 4 .b8 _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials[48];
 	// demoted variable
-	.shared .align 4 .f32 _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale;
+	.shared .align 4 .f32 _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale;
 
 	ld.param.u64 	%rd15, [antfly_pack_q4_projection_bounds_2304_param_0];
 	mov.b64 	%rd16, antfly_pack_q4_projection_bounds_2304_param_1;
@@ -6729,7 +6729,7 @@ $L__BB19_8:
 	max.f32 	%f5, %f30, %f31;
 	shr.u32 	%r41, %r1, 3;
 	and.b32  	%r42, %r41, 536870908;
-	mov.u32 	%r43, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials;
+	mov.u32 	%r43, _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials;
 	add.s32 	%r8, %r43, %r42;
 	setp.ne.s32 	%p19, %r2, 0;
 	@%p19 bra 	$L__BB19_10;
@@ -6741,16 +6741,16 @@ $L__BB19_10:
 	setp.ne.s32 	%p20, %r1, 0;
 	@%p20 bra 	$L__BB19_12;
 
-	ld.shared.f32 	%f32, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+4];
+	ld.shared.f32 	%f32, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+4];
 	max.f32 	%f33, %f5, %f32;
-	ld.shared.f32 	%f34, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+8];
+	ld.shared.f32 	%f34, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+8];
 	max.f32 	%f35, %f33, %f34;
-	ld.shared.f32 	%f36, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+12];
+	ld.shared.f32 	%f36, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+12];
 	max.f32 	%f37, %f35, %f36;
 	setp.eq.f32 	%p21, %f37, 0f00000000;
 	mul.rn.f32 	%f38, %f37, 0f3DDB6DB7;
 	selp.f32 	%f39, 0f3F800000, %f38, %p21;
-	st.shared.f32 	[_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale], %f39;
+	st.shared.f32 	[_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale], %f39;
 
 $L__BB19_12:
 	bar.sync 	0;
@@ -6760,7 +6760,7 @@ $L__BB19_12:
 	mov.f32 	%f324, %f322;
 	@%p22 bra 	$L__BB19_15;
 
-	ld.shared.f32 	%f6, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale];
+	ld.shared.f32 	%f6, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale];
 	shl.b32 	%r187, %r1, 4;
 	or.b32  	%r188, %r187, 15;
 	cvt.u64.u32 	%rd22, %r1;
@@ -7315,25 +7315,25 @@ $L__BB19_17:
 	bar.sync 	0;
 	@%p20 bra 	$L__BB19_19;
 
-	ld.shared.f32 	%f294, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+4];
+	ld.shared.f32 	%f294, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+4];
 	add.rp.f32 	%f295, %f16, %f294;
-	ld.shared.f32 	%f296, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+20];
+	ld.shared.f32 	%f296, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+20];
 	add.rp.f32 	%f297, %f17, %f296;
-	ld.shared.f32 	%f298, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+36];
+	ld.shared.f32 	%f298, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+36];
 	add.rp.f32 	%f299, %f18, %f298;
-	ld.shared.f32 	%f300, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+8];
+	ld.shared.f32 	%f300, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+8];
 	add.rp.f32 	%f301, %f295, %f300;
-	ld.shared.f32 	%f302, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+24];
+	ld.shared.f32 	%f302, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+24];
 	add.rp.f32 	%f303, %f297, %f302;
-	ld.shared.f32 	%f304, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+40];
+	ld.shared.f32 	%f304, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+40];
 	add.rp.f32 	%f305, %f299, %f304;
-	ld.shared.f32 	%f306, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+12];
+	ld.shared.f32 	%f306, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+12];
 	add.rp.f32 	%f307, %f301, %f306;
-	ld.shared.f32 	%f308, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+28];
+	ld.shared.f32 	%f308, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+28];
 	add.rp.f32 	%f309, %f303, %f308;
-	ld.shared.f32 	%f310, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+44];
+	ld.shared.f32 	%f310, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+44];
 	add.rp.f32 	%f311, %f305, %f310;
-	ld.shared.f32 	%f312, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale];
+	ld.shared.f32 	%f312, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb1EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale];
 	sqrt.rp.f32 	%f313, %f307;
 	sqrt.rp.f32 	%f314, %f309;
 	sqrt.rp.f32 	%f315, %f311;
@@ -7373,9 +7373,9 @@ $L__BB19_22:
 	.reg .b32 	%r<183>;
 	.reg .b64 	%rd<49>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials[48];
+	.shared .align 4 .b8 _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials[48];
 	// demoted variable
-	.shared .align 4 .f32 _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale;
+	.shared .align 4 .f32 _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale;
 
 	ld.param.u64 	%rd11, [antfly_quantize_q8_projection_bounds_2304_param_0];
 	ld.param.u64 	%rd9, [antfly_quantize_q8_projection_bounds_2304_param_1];
@@ -7475,7 +7475,7 @@ $L__BB20_8:
 	max.f32 	%f5, %f31, %f32;
 	shr.u32 	%r42, %r182, 3;
 	and.b32  	%r43, %r42, 536870908;
-	mov.u32 	%r44, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials;
+	mov.u32 	%r44, _ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials;
 	add.s32 	%r8, %r44, %r43;
 	setp.ne.s32 	%p19, %r2, 0;
 	@%p19 bra 	$L__BB20_10;
@@ -7488,11 +7488,11 @@ $L__BB20_10:
 	@%p20 bra 	$L__BB20_14;
 
 	mov.u32 	%r179, 0;
-	ld.shared.f32 	%f33, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+4];
+	ld.shared.f32 	%f33, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+4];
 	max.f32 	%f34, %f5, %f33;
-	ld.shared.f32 	%f35, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+8];
+	ld.shared.f32 	%f35, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+8];
 	max.f32 	%f36, %f34, %f35;
-	ld.shared.f32 	%f37, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+12];
+	ld.shared.f32 	%f37, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+12];
 	max.f32 	%f6, %f36, %f37;
 	setp.eq.f32 	%p21, %f6, 0f00000000;
 	@%p21 bra 	$L__BB20_13;
@@ -7532,7 +7532,7 @@ $L__BB20_13:
 	mul.rn.f32 	%f46, %f45, %f42;
 	mul.rn.f32 	%f47, %f46, %f42;
 	mul.rn.f32 	%f48, %f47, %f42;
-	st.shared.f32 	[_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale], %f48;
+	st.shared.f32 	[_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale], %f48;
 
 $L__BB20_14:
 	bar.sync 	0;
@@ -7542,7 +7542,7 @@ $L__BB20_14:
 	mov.f32 	%f332, %f330;
 	@%p27 bra 	$L__BB20_17;
 
-	ld.shared.f32 	%f7, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale];
+	ld.shared.f32 	%f7, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale];
 	shl.b32 	%r180, %r182, 4;
 	or.b32  	%r181, %r180, 15;
 	cvta.to.global.u64 	%rd13, %rd9;
@@ -8036,25 +8036,25 @@ $L__BB20_19:
 	bar.sync 	0;
 	@%p20 bra 	$L__BB20_21;
 
-	ld.shared.f32 	%f303, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+4];
+	ld.shared.f32 	%f303, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+4];
 	add.rp.f32 	%f304, %f17, %f303;
-	ld.shared.f32 	%f305, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+20];
+	ld.shared.f32 	%f305, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+20];
 	add.rp.f32 	%f306, %f18, %f305;
-	ld.shared.f32 	%f307, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+36];
+	ld.shared.f32 	%f307, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+36];
 	add.rp.f32 	%f308, %f19, %f307;
-	ld.shared.f32 	%f309, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+8];
+	ld.shared.f32 	%f309, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+8];
 	add.rp.f32 	%f310, %f304, %f309;
-	ld.shared.f32 	%f311, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+24];
+	ld.shared.f32 	%f311, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+24];
 	add.rp.f32 	%f312, %f306, %f311;
-	ld.shared.f32 	%f313, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+40];
+	ld.shared.f32 	%f313, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+40];
 	add.rp.f32 	%f314, %f308, %f313;
-	ld.shared.f32 	%f315, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+12];
+	ld.shared.f32 	%f315, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+12];
 	add.rp.f32 	%f316, %f310, %f315;
-	ld.shared.f32 	%f317, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+28];
+	ld.shared.f32 	%f317, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+28];
 	add.rp.f32 	%f318, %f312, %f317;
-	ld.shared.f32 	%f319, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE8partials+44];
+	ld.shared.f32 	%f319, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE8partials+44];
 	add.rp.f32 	%f320, %f314, %f319;
-	ld.shared.f32 	%f321, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS0_18QuantizationBoundsEE5scale];
+	ld.shared.f32 	%f321, [_ZZN24antfly_dense_bf16_matvec22quantize_shortlist_rowILb0EEEvPK13__nv_bfloat16P5uint2P5uint4PNS_18QuantizationBoundsEE5scale];
 	sqrt.rp.f32 	%f322, %f316;
 	sqrt.rp.f32 	%f323, %f318;
 	sqrt.rp.f32 	%f324, %f320;
@@ -8340,7 +8340,7 @@ $L__BB21_10:
 	@%p15 bra 	$L__BB21_12;
 
 	shl.b32 	%r192, %r4, 3;
-	mov.u32 	%r193, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps;
+	mov.u32 	%r193, _ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps;
 	add.s32 	%r194, %r193, %r192;
 	st.shared.u64 	[%r194], %rd65;
 
@@ -8349,19 +8349,19 @@ $L__BB21_12:
 	setp.ne.s32 	%p16, %r1, 0;
 	@%p16 bra 	$L__BB21_16;
 
-	ld.shared.u64 	%rd46, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+8];
+	ld.shared.u64 	%rd46, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+8];
 	max.u64 	%rd47, %rd65, %rd46;
-	ld.shared.u64 	%rd48, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+16];
+	ld.shared.u64 	%rd48, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+16];
 	max.u64 	%rd49, %rd47, %rd48;
-	ld.shared.u64 	%rd50, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+24];
+	ld.shared.u64 	%rd50, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+24];
 	max.u64 	%rd51, %rd49, %rd50;
-	ld.shared.u64 	%rd52, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+32];
+	ld.shared.u64 	%rd52, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+32];
 	max.u64 	%rd53, %rd51, %rd52;
-	ld.shared.u64 	%rd54, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+40];
+	ld.shared.u64 	%rd54, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+40];
 	max.u64 	%rd55, %rd53, %rd54;
-	ld.shared.u64 	%rd56, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+48];
+	ld.shared.u64 	%rd56, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+48];
 	max.u64 	%rd57, %rd55, %rd56;
-	ld.shared.u64 	%rd58, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+56];
+	ld.shared.u64 	%rd58, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+56];
 	max.u64 	%rd59, %rd57, %rd58;
 	mul.wide.u32 	%rd60, %r3, 8;
 	add.s64 	%rd61, %rd1, %rd60;
@@ -8472,7 +8472,7 @@ $L__BB22_3:
 
 	shr.u32 	%r122, %r1, 2;
 	and.b32  	%r123, %r122, 1073741816;
-	mov.u32 	%r124, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe12best_partialEPKyjE5warps;
+	mov.u32 	%r124, _ZZN24antfly_dense_bf16_matvec12best_partialEPKyjE5warps;
 	add.s32 	%r125, %r124, %r123;
 	st.shared.u64 	[%r125], %rd6;
 
@@ -8483,7 +8483,7 @@ $L__BB22_5:
 	@%p14 bra 	$L__BB22_7;
 
 	shl.b32 	%r126, %r5, 3;
-	mov.u32 	%r127, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe12best_partialEPKyjE5warps;
+	mov.u32 	%r127, _ZZN24antfly_dense_bf16_matvec12best_partialEPKyjE5warps;
 	add.s32 	%r128, %r127, %r126;
 	ld.shared.u64 	%rd134, [%r128];
 
@@ -9716,7 +9716,7 @@ $L__BB23_38:
 	@%p29 bra 	$L__BB23_40;
 
 	shl.b32 	%r368, %r5, 3;
-	mov.u32 	%r369, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps;
+	mov.u32 	%r369, _ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps;
 	add.s32 	%r370, %r369, %r368;
 	st.shared.u64 	[%r370], %rd129;
 
@@ -9726,19 +9726,19 @@ $L__BB23_40:
 	setp.ne.s32 	%p30, %r371, 0;
 	@%p30 bra 	$L__BB23_42;
 
-	ld.shared.u64 	%rd112, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+8];
+	ld.shared.u64 	%rd112, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+8];
 	max.u64 	%rd113, %rd129, %rd112;
-	ld.shared.u64 	%rd114, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+16];
+	ld.shared.u64 	%rd114, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+16];
 	max.u64 	%rd115, %rd113, %rd114;
-	ld.shared.u64 	%rd116, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+24];
+	ld.shared.u64 	%rd116, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+24];
 	max.u64 	%rd117, %rd115, %rd116;
-	ld.shared.u64 	%rd118, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+32];
+	ld.shared.u64 	%rd118, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+32];
 	max.u64 	%rd119, %rd117, %rd118;
-	ld.shared.u64 	%rd120, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+40];
+	ld.shared.u64 	%rd120, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+40];
 	max.u64 	%rd121, %rd119, %rd120;
-	ld.shared.u64 	%rd122, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+48];
+	ld.shared.u64 	%rd122, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+48];
 	max.u64 	%rd123, %rd121, %rd122;
-	ld.shared.u64 	%rd124, [_ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe23publish_warp_candidatesEPyyE5warps+56];
+	ld.shared.u64 	%rd124, [_ZZN24antfly_dense_bf16_matvec23publish_warp_candidatesEPyyE5warps+56];
 	max.u64 	%rd125, %rd123, %rd124;
 	cvta.to.global.u64 	%rd126, %rd42;
 	mul.wide.u32 	%rd127, %r1, 8;
@@ -9842,7 +9842,7 @@ $L__BB24_3:
 
 	shr.u32 	%r34, %r1, 2;
 	and.b32  	%r35, %r34, 1073741816;
-	mov.u32 	%r36, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe12best_partialEPKyjE5warps;
+	mov.u32 	%r36, _ZZN24antfly_dense_bf16_matvec12best_partialEPKyjE5warps;
 	add.s32 	%r37, %r36, %r35;
 	st.shared.u64 	[%r37], %rd5;
 
@@ -9853,7 +9853,7 @@ $L__BB24_5:
 	@%p14 bra 	$L__BB24_7;
 
 	shl.b32 	%r38, %r5, 3;
-	mov.u32 	%r39, _ZZN51_INTERNAL_0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe53_GLOBAL__N__0c0d439e_20_dense_bf16_matvec_cu_a4fd70fe12best_partialEPKyjE5warps;
+	mov.u32 	%r39, _ZZN24antfly_dense_bf16_matvec12best_partialEPKyjE5warps;
 	add.s32 	%r40, %r39, %r38;
 	ld.shared.u64 	%rd41, [%r40];
 

@@ -20,7 +20,7 @@
 #include "../kernels/quantize_bf16_mxfp8.cuh"
 #include "../kernels/routed_swiglu.cuh"
 
-namespace {
+namespace antfly_routed_block_scaled_matvec_sm120 {
 constexpr unsigned warp_size = 32;
 constexpr unsigned output_tile = 16;
 constexpr unsigned k_partitions = 4;
@@ -452,7 +452,9 @@ __device__ void project_bf16(
         }
     }
 }
-} // namespace
+} // namespace antfly_routed_block_scaled_matvec_sm120
+
+using namespace antfly_routed_block_scaled_matvec_sm120;
 
 extern "C" __global__ void antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as,
@@ -520,7 +522,7 @@ extern "C" __global__ void antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120(
     }
 }
 
-namespace {
+namespace antfly_routed_block_scaled_matvec_sm120 {
 
 // Four lanes encode a 16-element block. The tree matches the scalar candidate.
 constexpr unsigned quant_lanes = 4;
@@ -611,7 +613,7 @@ __device__ void quantize_nvfp4_compact(
     }
 }
 
-} // namespace
+} // namespace antfly_routed_block_scaled_matvec_sm120
 
 extern "C" __global__ __launch_bounds__(128)
 void antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120(
@@ -666,7 +668,7 @@ extern "C" __global__ void antfly_weighted_swiglu_1152_e2m1_e4m3_sm120(
     }
 }
 
-namespace {
+namespace antfly_routed_block_scaled_matvec_sm120 {
 
 // Eight lanes share a 32-element MXFP8 scale. Each lane writes four
 // consecutive bytes, using the native packed conversion for each pair.
@@ -718,7 +720,7 @@ __device__ void quantize_mxfp8(
     }
 }
 
-} // namespace
+} // namespace antfly_routed_block_scaled_matvec_sm120
 
 extern "C" __global__ void antfly_quantize_bf16_tokens_e4m3_e8m0_routes_sm120(
     uint32_t* values, uint8_t* scales, float*, const __nv_bfloat16* input,
@@ -1041,7 +1043,7 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swig
         output, act, as, weights, ws, groups, scale, k, n, experts, count, route_weights, gate_cap, up_cap);
 }
 
-namespace {
+namespace antfly_routed_block_scaled_matvec_sm120 {
 
 struct Nvfp4ExpertTile {
     uint4 weights[4][32];
@@ -1182,7 +1184,7 @@ __device__ __forceinline__ void project_nvfp4_expert_tile(
         }
     }
 }
-} // namespace
+} // namespace antfly_routed_block_scaled_matvec_sm120
 
 extern "C" __global__ __launch_bounds__(256)
 void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120(

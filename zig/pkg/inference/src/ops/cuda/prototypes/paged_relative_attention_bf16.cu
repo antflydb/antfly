@@ -47,7 +47,7 @@ struct PagedRelativeAttentionParams {
 };
 static_assert(sizeof(PagedRelativeAttentionParams) == 136, "paged relative attention ABI");
 
-namespace {
+namespace antfly_paged_relative_attention_bf16 {
 constexpr unsigned head_dim = 128;
 constexpr unsigned partial_width = head_dim + 2;
 constexpr unsigned parallel_chunk_keys = 128;
@@ -87,7 +87,9 @@ __device__ void store_partial(float* dst, unsigned lane, const float (&value)[4]
         dst[head_dim + 1] = denom;
     }
 }
-} // namespace
+} // namespace antfly_paged_relative_attention_bf16
+
+using namespace antfly_paged_relative_attention_bf16;
 
 extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_chunks(
     const __grid_constant__ PagedRelativeAttentionParams p
@@ -198,7 +200,7 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_global_rows4_chun
 
 // Queries sharing the same head reuse the translation of each 16-token
 // page. Each query still consumes its own keys in their original order.
-namespace {
+namespace antfly_paged_relative_attention_bf16 {
 template<unsigned rows, bool sliding>
 __device__ void page16_relative_chunks(const PagedRelativeAttentionParams& p) {
     constexpr unsigned page_tokens = 16;
@@ -275,7 +277,7 @@ __device__ void page16_relative_chunks(const PagedRelativeAttentionParams& p) {
         store_partial(dst, lane, value[r], maximum[r], denom[r]);
     }
 }
-} // namespace
+} // namespace antfly_paged_relative_attention_bf16
 
 extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_page16_global_rows4_chunks(
     const __grid_constant__ PagedRelativeAttentionParams p
@@ -289,7 +291,7 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_page16_sliding_ro
     page16_relative_chunks<4, true>(p);
 }
 
-namespace {
+namespace antfly_paged_relative_attention_bf16 {
 constexpr unsigned mma_keys = 64;
 constexpr unsigned mma_vector = 8;
 
@@ -687,7 +689,7 @@ __device__ __forceinline__ void paged_relative_tile(
         }
     }
 }
-} // namespace
+} // namespace antfly_paged_relative_attention_bf16
 
 // Each warp owns 16 token/head rows and keeps its softmax and MMA
 // accumulators in registers. Warps share the page translations and KV tiles.

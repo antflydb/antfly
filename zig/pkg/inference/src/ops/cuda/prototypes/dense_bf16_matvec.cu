@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include <math.h>
 
-namespace {
+namespace antfly_dense_bf16_matvec {
 constexpr unsigned vectors_per_tile = 32;
 constexpr unsigned high_exponent_base = 54;
 
@@ -205,7 +205,9 @@ __device__ void dense_interleaved(__nv_bfloat16* out, Input input, PackedWeights
         if (lane == 0) out[(size_t)item * n + row] = __float2bfloat16_rn(sum);
     }
 }
-} // namespace
+} // namespace antfly_dense_bf16_matvec
+
+using namespace antfly_dense_bf16_matvec;
 
 extern "C" __global__ void antfly_count_bf16_exponent_spill_tiles(
     const uint4* raw, unsigned tile_count, unsigned* spill_count
@@ -310,7 +312,7 @@ extern "C" __global__ void antfly_dense_interleaved_stream_segmented_matvec_bf16
     dense_interleaved<8, 2304, 1, true>(out, input, weights, n);
 }
 
-namespace {
+namespace antfly_dense_bf16_matvec {
 struct Int8Weights { uint2* codes; float* scales; };
 static_assert(sizeof(Int8Weights) == 16, "INT8 weight ABI");
 
@@ -397,7 +399,7 @@ __device__ void dense_interleaved_int8(__nv_bfloat16* out, Input input, Int8Weig
         result += __shfl_down_sync(__activemask(), result, step, Lanes);
     if (lane == 0) out[row] = __float2bfloat16_rn(result);
 }
-} // namespace
+} // namespace antfly_dense_bf16_matvec
 
 extern "C" __global__ void antfly_pack_interleaved_int8_matvec_tiles(
     const uint4* raw, const __grid_constant__ Int8Weights packed, unsigned n, unsigned k, unsigned lanes, unsigned* invalid
@@ -423,7 +425,7 @@ extern "C" __global__ void antfly_dense_interleaved_int8_segmented_matvec_bf16_2
     dense_interleaved_int8<8, 2304>(out, input, weights, n);
 }
 
-namespace {
+namespace antfly_dense_bf16_matvec {
 constexpr unsigned shortlist_width = 2304;
 constexpr unsigned shortlist_vectors = shortlist_width / 16;
 constexpr unsigned selection_warps = 8;
@@ -598,7 +600,7 @@ __device__ float cap_score(float score, float cap) {
     asm("tanh.approx.f32 %0, %1;" : "=f"(result) : "f"(score / cap));
     return result * cap;
 }
-} // namespace
+} // namespace antfly_dense_bf16_matvec
 
 extern "C" __global__ void antfly_pack_q4_projection_bounds_2304(
     const __nv_bfloat16* raw, const __grid_constant__ ShortlistWeights weights, unsigned* invalid
