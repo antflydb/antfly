@@ -1429,18 +1429,23 @@ pub const DenseReembedder = struct {
     ) anyerror!void,
 };
 
-/// Fields for which every contributing projection can emit schema companions.
+/// Physical value representations shared by every contributing projection.
 pub const ValueProjectionScope = union(enum) {
     all,
     only: []const u8,
+    root_only: []const u8,
     none,
 
     pub fn permits(self: ValueProjectionScope, field: []const u8) bool {
         return switch (self) {
             .all => true,
-            .only => |path| std.mem.eql(u8, path, field),
+            .only, .root_only => |path| std.mem.eql(u8, path, field),
             .none => false,
         };
+    }
+
+    pub fn permitsRepresentation(self: ValueProjectionScope, source: []const u8, physical: []const u8) bool {
+        return self.permits(source) and (self != .root_only or std.mem.eql(u8, source, physical));
     }
 
     pub fn intersect(self: ValueProjectionScope, other: ValueProjectionScope) ValueProjectionScope {
@@ -1448,12 +1453,14 @@ pub const ValueProjectionScope = union(enum) {
             .all => self,
             .none => .none,
             .only => |field| self.restrict(field),
+            .root_only => |field| if (self.permits(field)) other else .none,
         };
     }
 
     fn restrict(self: ValueProjectionScope, field: ?[]const u8) ValueProjectionScope {
         const path = field orelse return self;
-        return if (self.permits(path)) .{ .only = path } else .none;
+        if (!self.permits(path)) return .none;
+        return if (self == .root_only) self else .{ .only = path };
     }
 };
 
@@ -42325,7 +42332,7 @@ const TextProjectionProvenance = struct {
     // Semantic revisions belong to durable generation identity, independently
     // of public schema versions and the metadata codec's envelope version.
     fn fromRuntimeSchemaRevision(alloc: Allocator, cfg: types.IndexConfig, schema: ?schema_mod.TableSchema, named_autocomplete_revision: u32) !TextProjectionProvenance {
-        return fromRuntimeSchemaSemantics(alloc, cfg, schema, named_autocomplete_revision, 6);
+        return fromRuntimeSchemaSemantics(alloc, cfg, schema, named_autocomplete_revision, 7);
     }
     fn fromRuntimeSchemaSemantics(alloc: Allocator, cfg: types.IndexConfig, schema: ?schema_mod.TableSchema, named_autocomplete_revision: u32, semantics_revision: u32) !TextProjectionProvenance {
         // Field-selective projection uses the second semantic witness. Give
@@ -42333,7 +42340,7 @@ const TextProjectionProvenance = struct {
         // existing whole-document posting set cannot be interpreted as if it
         // had been selectively projected. Default projections retain their
         // prior witness and avoid an unnecessary fleet-wide rebuild.
-        const selection = try selectedProjectionPolicy(alloc, cfg.config_json, schema);
+        const selection = try selectedProjectionPolicy(alloc, cfg.config_json, schema, semantics_revision);
         const projection_seed: u64 = if (selection.selects_field)
             0x41545052534d0002
         else
@@ -42487,16 +42494,17 @@ const SelectedProjectionPolicy = struct {
     requires_value_witness: bool = false,
     privacy_field_override: bool = false,
 
-    fn observe(self: *@This(), field: ?[]const u8, schema: ?schema_mod.TableSchema) void {
+    fn observe(self: *@This(), field: ?[]const u8, schema: ?schema_mod.TableSchema, revision: u32) void {
         const path = field orelse return;
         self.selects_field = true;
         if (schema) |v| if (!self.requires_value_witness) {
-            self.requires_value_witness = mapper.SelectedValueFields.resolve(v, path).requiresWitness();
+            const plan = mapper.SelectedValueFields.resolve(v, path);
+            self.requires_value_witness = if (revision < 7) plan.keyword != null or plan.substring != null else plan.changesPostings(v, path);
         };
     }
 };
 
-fn selectedProjectionPolicy(alloc: Allocator, raw: []const u8, schema: ?schema_mod.TableSchema) !SelectedProjectionPolicy {
+fn selectedProjectionPolicy(alloc: Allocator, raw: []const u8, schema: ?schema_mod.TableSchema, revision: u32) !SelectedProjectionPolicy {
     const config = try parseTextConfig(alloc, raw);
     defer config.deinit(alloc);
     var policy: SelectedProjectionPolicy = .{};
@@ -42504,8 +42512,8 @@ fn selectedProjectionPolicy(alloc: Allocator, raw: []const u8, schema: ?schema_m
         if (config.source_selected_fields[0]) |override|
             policy.privacy_field_override = !std.mem.eql(u8, config.selected_field orelse "", override);
     }
-    if (config.source_selected_fields.len == 0) policy.observe(config.selected_field, schema);
-    for (config.source_selected_fields) |override| policy.observe(override orelse config.selected_field, schema);
+    if (config.source_selected_fields.len == 0) policy.observe(config.selected_field, schema, revision);
+    for (config.source_selected_fields) |override| policy.observe(override orelse config.selected_field, schema, revision);
     return policy;
 }
 
@@ -42558,7 +42566,7 @@ fn ensureTextProjectionProvenance(
             // empty-generation paths. Healthy opens never derive old schemas.
             const schemaless = try embeddedSchemalessProjectionWitness(alloc, cfg, runtime_schema, expected);
             if (!schemaless.eql(expected) and witness.eql(schemaless)) return error.TextProjectionUpgradeRequired;
-            inline for (0..6) |minor| {
+            inline for (0..7) |minor| {
                 const prior = try TextProjectionProvenance.fromRuntimeSchemaSemantics(alloc, cfg, runtime_schema, 2, minor);
                 if (!prior.eql(expected) and witness.eql(prior)) return error.TextProjectionUpgradeRequired;
             }
@@ -56917,11 +56925,13 @@ test "selected value postings fence physical generations without rebuilding unre
     const schema: schema_mod.TableSchema = .{ .full_text_documents = &.{.{ .name = "doc", .fields = &.{
         .{ .path = "body", .emitted_name = "body", .analyzer = "standard" },
         .{ .path = "body", .emitted_name = "body._substring", .analyzer = "substring" },
+        .{ .path = "tag", .emitted_name = "tag", .analyzer = "keyword" },
     } }} };
     for ([_][]const u8{
         "{\"field\":\"body\"}",
         "{\"sources\":[{\"artifact\":\"units\",\"field\":\"body\"}]}",
         "{\"field\":\"unrelated\"}",
+        "{\"field\":\"tag\"}",
         "{\"sources\":[{\"artifact\":\"units\"}]}",
         "{\"field\":\"body\",\"sources\":[{\"artifact\":\"units\",\"field\":\"unrelated\"}]}",
     }, 0..) |raw, i| {
@@ -56930,6 +56940,24 @@ test "selected value postings fence physical generations without rebuilding unre
         const current = try TextProjectionProvenance.fromRuntimeSchema(a, cfg, schema);
         try std.testing.expectEqual(i >= 2, previous.eql(current));
     }
+    // Recreate the old selected writer by giving it the index's actual
+    // analyzer configuration and its historical schema-less field emitter.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const analysis = try parseTextAnalysisForIndexConfig(a, "{}", schema);
+    defer introducer_mod.freeTextAnalysisConfig(a, analysis);
+    const doc = (try mapper.buildTextProjectionSourceBatch(scratch, &.{.{ .key = "doc", .value = "{\"tag\":\"Mixed Case\"}" }})).docs[0];
+    var before = mapper.TextProjectionBatchBuilder.initWithSelectedField(scratch, analysis, null, null, "tag");
+    var after = mapper.TextProjectionBatchBuilder.initWithSelectedField(scratch, analysis, schema, null, "tag");
+    try before.appendSourceDoc(doc);
+    try after.appendSourceDoc(doc);
+    const historical = (try mapper.buildTextSegmentFromProjectionBatch(a, before.batch(), analysis)).?;
+    defer a.free(historical);
+    const rebuilt = (try mapper.buildTextSegmentFromProjectionBatch(a, after.batch(), analysis)).?;
+    defer a.free(rebuilt);
+    try std.testing.expectEqualSlices(u8, historical, rebuilt);
+
     var scope: ValueProjectionScope = .all;
     scope = scope.restrict("body").restrict(null);
     try std.testing.expect(scope.permits("body"));

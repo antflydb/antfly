@@ -469,7 +469,7 @@ const Entry = struct {
         if (config == .object) if (config.object.get("field")) |field| {
             if (field == .string) self.selected_field = field.string;
         };
-        self.value_projection_scope = corpus.valueProjectionScope(root.binding.index_config_hash, self.selected_field);
+        self.value_projection_scope = corpus.valueProjectionScope(root.binding.index_config_hash, self.selected_field, self.schema.?);
         self.name = try a.dupe(u8, name);
         const masked = root.physical_documents != null;
         self.masked = masked;

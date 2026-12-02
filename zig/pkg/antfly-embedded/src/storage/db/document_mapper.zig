@@ -1298,8 +1298,15 @@ pub const SelectedValueFields = struct {
         };
     }
 
-    pub fn requiresWitness(self: SelectedValueFields) bool {
-        return self.keyword != null or self.substring != null;
+    pub fn changesPostings(self: SelectedValueFields, schema: runtime_schema.TableSchema, source: []const u8) bool {
+        // Since before selected companions, the writer emits the selected root
+        // for every string. The catalog installs declared root analyzers from
+        // full_text_documents (except _all), with index overrides winning.
+        for ([_]?[]const u8{ self.keyword, self.substring }) |name| {
+            const emitted = name orelse continue;
+            if (schema.full_text_documents.len == 0 or std.mem.eql(u8, source, "_all") or !std.mem.eql(u8, emitted, source)) return true;
+        }
+        return false;
     }
 
     fn append(self: SelectedValueFields, a: Allocator, out: *std.ArrayListUnmanaged(introducer_mod.TextField), field: []const u8, text: []const u8, analysis: introducer_mod.TextAnalysisConfig) !void {

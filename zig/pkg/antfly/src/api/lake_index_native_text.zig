@@ -45,18 +45,33 @@ pub fn supportsBuildMetadata(version: u16) bool {
 }
 const binding_prefix = "native-text-corpus-v12:";
 
-pub fn valueProjectionScope(binding_hash: []const u8, field: ?[]const u8) local.storage_db_catalog_index_manager.ValueProjectionScope {
+pub fn valueProjectionScope(binding_hash: []const u8, field: ?[]const u8, schema: local.storage_schema.TableSchema) local.storage_db_catalog_index_manager.ValueProjectionScope {
     const path = field orelse return .all;
-    return if (std.mem.startsWith(u8, binding_hash, binding_prefix ++ rebuild.selected_value_binding_prefix)) .{ .only = path } else .none;
+    if (std.mem.startsWith(u8, binding_hash, binding_prefix ++ rebuild.selected_value_binding_prefix)) return .{ .only = path };
+    // Legacy selected writers used the configured analyzer on the source
+    // field but did not emit additional named representations.
+    if (std.mem.startsWith(u8, binding_hash, binding_prefix) and schema.full_text_documents.len != 0 and !std.mem.eql(u8, path, "_all")) return .{ .root_only = path };
+    return .none;
 }
 
 test "external lake global frontier selected value postings require a versioned binding" {
-    const current = valueProjectionScope(binding_prefix ++ rebuild.selected_value_binding_prefix ++ "hash", "body");
+    const schema: local.storage_schema.TableSchema = .{ .full_text_documents = &.{.{ .name = "doc", .fields = &.{
+        .{ .path = "body", .emitted_name = "body", .analyzer = "keyword" },
+        .{ .path = "body", .emitted_name = "body.substring", .analyzer = "substring" },
+        .{ .path = "tag", .emitted_name = "tag", .analyzer = "keyword" },
+    } }} };
+    const current = valueProjectionScope(binding_prefix ++ rebuild.selected_value_binding_prefix ++ "hash", "body", schema);
     try std.testing.expect(current.permits("body"));
     try std.testing.expect(!current.permits("other"));
-    const legacy = valueProjectionScope(binding_prefix ++ "hash", "body");
-    try std.testing.expect(!current.intersect(legacy).permits("body"));
-    try std.testing.expect(current.intersect(valueProjectionScope(binding_prefix ++ "hash", null)).permits("body"));
+    const legacy = valueProjectionScope(binding_prefix ++ "hash", "body", schema);
+    try std.testing.expect(current.permitsRepresentation("body", "body.substring"));
+    for ([_]local.storage_db_catalog_index_manager.ValueProjectionScope{ legacy, current.intersect(legacy), legacy.intersect(current) }) |scope| {
+        try std.testing.expect(scope.permitsRepresentation("body", "body"));
+        try std.testing.expect(!scope.permitsRepresentation("body", "body.substring"));
+        try std.testing.expect(!scope.permitsRepresentation("other", "other"));
+    }
+    try std.testing.expect(current.intersect(valueProjectionScope(binding_prefix ++ "hash", null, schema)).permits("body"));
+    try std.testing.expect(valueProjectionScope(binding_prefix ++ "hash", "tag", schema).permits("tag"));
 }
 
 pub const max_root_bytes = 4 * 1024 * 1024;

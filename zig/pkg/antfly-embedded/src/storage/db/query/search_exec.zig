@@ -24755,16 +24755,16 @@ const ValueExecution = struct {
         producer.matcher.work = self.req.value_search_work orelse &self.local_work;
         producer.matcher.policy = self.req.value_search_execution;
         var candidate: ?search_mod.SearchQuery = null;
-        if (self.scope.permits(spec.field) and spec.case_sensitive and spec.text.len != 0) {
+        if (spec.case_sensitive and spec.text.len != 0) {
             if (spec.kind == .equals) {
-                if (try valueRepresentation(arena, schema, analysis, spec.field, "keyword")) |field| {
+                if (try valueRepresentation(arena, self.scope, schema, analysis, spec.field, "keyword")) |field| {
                     candidate = .{ .term = .{ .field = field, .term = spec.text } };
                     producer.exact_keyword = logicalKeywordProvesEquality(schema.?, spec.field, field);
                 }
             } else {
                 const literal = if (spec.kind == .contains) spec.text else producer.matcher.pattern.?.prefilter;
                 if (longestAsciiFragment(literal)) |fragment| {
-                    if (try valueRepresentation(arena, schema, analysis, spec.field, "substring")) |field| {
+                    if (try valueRepresentation(arena, self.scope, schema, analysis, spec.field, "substring")) |field| {
                         const folded = try arena.dupe(u8, fragment);
                         for (folded) |*byte| byte.* = std.ascii.toLower(byte.*);
                         candidate = .{ .prefix = .{ .field = field, .prefix = folded } };
@@ -25501,10 +25501,10 @@ fn longestAsciiFragment(text: []const u8) ?[]const u8 {
 
 /// Resolve by source mapping and analyzer, never by a guessed suffix. Every
 /// document schema must agree; otherwise use the explicitly permitted scan.
-fn valueRepresentation(a: Allocator, optional_schema: ?runtime_schema_mod.TableSchema, analysis: introducer_mod.TextAnalysisConfig, source: []const u8, analyzer: []const u8) !?[]const u8 {
+fn valueRepresentation(a: Allocator, scope: index_manager_mod.ValueProjectionScope, optional_schema: ?runtime_schema_mod.TableSchema, analysis: introducer_mod.TextAnalysisConfig, source: []const u8, analyzer: []const u8) !?[]const u8 {
     const schema = optional_schema orelse return null;
     const field = runtime_schema_mod.resolveLogicalTextRepresentation(schema, source, analyzer) orelse return null;
-    if (!fieldUsesAnalyzer(analysis, schema, field, analyzer)) return null;
+    if (!scope.permitsRepresentation(source, field) or !fieldUsesAnalyzer(analysis, schema, field, analyzer)) return null;
     return try a.dupe(u8, field);
 }
 

@@ -420,7 +420,7 @@ pub fn desiredArtifactsFromTableDefinitionAlloc(
         // This binding feeds both publication planning and incremental file reuse.
         const selected_field = selected.value.object.get("field");
         const selected_values = runtime != null and selected_field != null and selected_field.? == .string and
-            @import("antfly_local_sources").storage_db_document_mapper.SelectedValueFields.resolve(runtime.?, selected_field.?.string).requiresWitness();
+            @import("antfly_local_sources").storage_db_document_mapper.SelectedValueFields.resolve(runtime.?, selected_field.?.string).changesPostings(runtime.?, selected_field.?.string);
         const index_hash = if (selected_values) try std.mem.concat(alloc, u8, &.{ selected_value_binding_prefix, base_hash }) else base_hash;
         defer if (selected_values) alloc.free(index_hash);
         try appendDesiredArtifactAlloc(alloc, &artifacts, source, .{
