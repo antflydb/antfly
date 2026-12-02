@@ -76,9 +76,9 @@ func TestNativeTranscriptSearchEvidence(t *testing.T) {
 	defer fixture.Close()
 	p := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("source_transcript_%d", time.Now().UnixNano())
-	require.NoError(t, p.EnsureTable(ctx, table))
-	preview, err := PreviewProcessing(management.ProcessingPreset{Name: "speech", Kind: "transcription", ProducerConfig: map[string]any{"provider": "openai", "model": "whisper-1", "base_url": fixture.URL + "/v1"}})
+	preview, err := PreviewProcessing(management.ProcessingPreset{Name: "speech", Kind: "transcription", SubstringIndex: true, ProducerConfig: map[string]any{"provider": "openai", "model": "whisper-1", "base_url": fixture.URL + "/v1"}})
 	require.NoError(t, err)
+	require.NoError(t, p.EnsureProcessingTable(ctx, table, &preview.Processing))
 	chunkName := "speech_passages"
 	preview.Processing.Indexes = append(preview.Processing.Indexes, management.NativeIndexDeclaration{Name: "speech_passages_text", Config: map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": chunkName, "field": "text"}}, "enrichments": []any{map[string]any{"kind": "chunk", "name": chunkName, "source_artifact_name": preview.Stream.Artifact, "field": "text", "chunk_size": 16, "chunk_overlap": 8}}}})
 	require.NoError(t, ReconcileProcessing(ctx, p, table, &preview.Processing))
@@ -128,6 +128,26 @@ func TestNativeTranscriptSearchEvidence(t *testing.T) {
 			require.Contains(t, string(evidence), "transcript_spans")
 		}
 	}
+	raw, err := p.call(ctx, "POST", tablePath(table)+"/query", map[string]any{
+		"full_text_index": preview.Stream.Retrieval.FullText.Index, "full_text_search": map[string]any{"contains": "aunch", "field": "text"},
+		"execution": map[string]any{"value_verification": map[string]any{"allow_scan": false}},
+		"fields":    []string{"text"}, "hierarchy": map[string]any{"ancestors": map[string]any{"source": map[string]any{"fields": []string{"source.path"}}}},
+	})
+	require.NoError(t, err)
+	var result struct {
+		Responses []struct {
+			Hits struct {
+				Hits []struct {
+					Source map[string]any `json:"_source"`
+				}
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal(raw, &result))
+	require.Len(t, result.Responses, 1)
+	require.Len(t, result.Responses[0].Hits.Hits, 1)
+	require.Contains(t, result.Responses[0].Hits.Hits[0].Source["text"], "launch")
+
 	require.GreaterOrEqual(t, transcriptions.Load(), int32(1))
 	// Reconciliation observes the existing recipe; it must not invoke STT again.
 	before := transcriptions.Load()

@@ -285,7 +285,11 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		t.Fatal(err)
 	}
 	loadArgs := []string{"--state", root, "--url", endpoint, "--table", "gcs_e2e", "--source-connection", "gcs-e2e", "--reader-config", readerConfig, "--transcriber-config", transcriberConfig, "--inference-secret", inferenceSecret, "--inference-url", inferenceURL}
-	if err := corpusLoadCmd(append(append([]string{}, loadArgs...), "--create-table")); err != nil {
+	createArgs := append(append([]string{}, loadArgs...), "--create-table")
+	if !pictures && !ocr && !hostedSTT {
+		createArgs = append(createArgs, "--substring-index")
+	}
+	if err := corpusLoadCmd(createArgs); err != nil {
 		t.Fatalf("native corpus load: %v", err)
 	}
 	if err := corpusLoadCmd(loadArgs); err != nil {
