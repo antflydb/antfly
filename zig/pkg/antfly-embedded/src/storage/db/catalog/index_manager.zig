@@ -1429,6 +1429,26 @@ pub const DenseReembedder = struct {
     ) anyerror!void,
 };
 
+/// Fields for which every contributing projection can emit schema companions.
+pub const ValueProjectionScope = union(enum) {
+    all,
+    only: []const u8,
+    none,
+
+    pub fn permits(self: ValueProjectionScope, field: []const u8) bool {
+        return switch (self) {
+            .all => true,
+            .only => |path| std.mem.eql(u8, path, field),
+            .none => false,
+        };
+    }
+
+    fn restrict(self: ValueProjectionScope, field: ?[]const u8) ValueProjectionScope {
+        const path = field orelse return self;
+        return if (self.permits(path)) .{ .only = path } else .none;
+    }
+};
+
 pub const IndexManager = struct {
     pub fn tryAcquireCatalogRead(self: *IndexManager) bool {
         const closed: u32 = @as(u32, 1) << 31;
@@ -2027,6 +2047,16 @@ pub const IndexManager = struct {
         pub fn isPrivacyProjection(self: *const TextIndex) bool {
             return self.chunk_name == null and self.source_artifact_names.len == 1 and
                 @import("../../../privacy/document.zig").isProtectedArtifactName(self.source_artifact_names[0]);
+        }
+
+        pub fn valueProjectionScope(self: *const TextIndex) ValueProjectionScope {
+            var scope: ValueProjectionScope = .all;
+            if (self.source_artifact_names.len == 0) return scope.restrict(self.selected_field);
+            for (0..self.source_artifact_names.len) |i| {
+                const selected = if (i < self.source_selected_fields.len) self.source_selected_fields[i] else null;
+                scope = scope.restrict(selected orelse self.selected_field);
+            }
+            return scope;
         }
 
         pub fn coversPrimaryDocuments(self: *const TextIndex) bool {
@@ -42283,15 +42313,16 @@ const TextProjectionProvenance = struct {
     // Semantic revisions belong to durable generation identity, independently
     // of public schema versions and the metadata codec's envelope version.
     fn fromRuntimeSchemaRevision(alloc: Allocator, cfg: types.IndexConfig, schema: ?schema_mod.TableSchema, named_autocomplete_revision: u32) !TextProjectionProvenance {
-        return fromRuntimeSchemaSemantics(alloc, cfg, schema, named_autocomplete_revision, 4);
+        return fromRuntimeSchemaSemantics(alloc, cfg, schema, named_autocomplete_revision, 5);
     }
-    fn fromRuntimeSchemaSemantics(alloc: Allocator, cfg: types.IndexConfig, schema: ?schema_mod.TableSchema, named_autocomplete_revision: u32, exclusion_revision: u32) !TextProjectionProvenance {
+    fn fromRuntimeSchemaSemantics(alloc: Allocator, cfg: types.IndexConfig, schema: ?schema_mod.TableSchema, named_autocomplete_revision: u32, semantics_revision: u32) !TextProjectionProvenance {
         // Field-selective projection uses the second semantic witness. Give
         // only those generations a new durable witness so an
         // existing whole-document posting set cannot be interpreted as if it
         // had been selectively projected. Default projections retain their
         // prior witness and avoid an unnecessary fleet-wide rebuild.
-        const projection_seed: u64 = if (try textConfigSelectsField(alloc, cfg.config_json))
+        const selection = try selectedProjectionPolicy(alloc, cfg.config_json, schema);
+        const projection_seed: u64 = if (selection.selects_field)
             0x41545052534d0002
         else
             0x41545052534d0001;
@@ -42306,7 +42337,7 @@ const TextProjectionProvenance = struct {
             std.mem.writeInt(u32, witness[8..12], named_autocomplete_revision, .little);
             schema_fingerprint = std.hash.Wyhash.hash(0x4154414e414c595a, &witness);
         }
-        if (exclusion_revision != 0 and !try textConfigSelectsField(alloc, cfg.config_json)) {
+        if (semantics_revision != 0 and !selection.selects_field) {
             if (schema) |value| for (value.exact_fields) |root| {
                 if (root.mapping.do_index or !std.mem.eql(u8, root.field, root.source_field)) continue;
                 const source = for (value.full_text_documents) |document| {
@@ -42325,7 +42356,7 @@ const TextProjectionProvenance = struct {
                 break;
             };
         }
-        if (exclusion_revision >= 2 and !try textConfigSelectsField(alloc, cfg.config_json)) {
+        if (semantics_revision >= 2 and !selection.selects_field) {
             if (schema) |value| if (schema_mod.hasHistoricalDeclaredTextExclusions(value)) {
                 var witness: [12]u8 = undefined;
                 std.mem.writeInt(u64, witness[0..8], schema_fingerprint, .little);
@@ -42333,7 +42364,7 @@ const TextProjectionProvenance = struct {
                 schema_fingerprint = std.hash.Wyhash.hash(0x4146444953580001, &witness);
             };
         }
-        if (exclusion_revision >= 3 and !try textConfigSelectsField(alloc, cfg.config_json)) {
+        if (semantics_revision >= 3 and !selection.selects_field) {
             if (schema) |value| if (schema_mod.hasCrossDocumentTextExclusions(value)) {
                 var witness: [12]u8 = undefined;
                 std.mem.writeInt(u64, witness[0..8], schema_fingerprint, .little);
@@ -42348,7 +42379,7 @@ const TextProjectionProvenance = struct {
                 schema_fingerprint = policy.final();
             };
         }
-        if (exclusion_revision >= 4) {
+        if (semantics_revision >= 4) {
             if (schema) |value| for (value.index_sort) |field| {
                 const mapping = schema_mod.resolveDeclaredFieldType(value, field.field) orelse continue;
                 if (mapping.missing_null_policy != .nulls_ordered) continue;
@@ -42357,6 +42388,11 @@ const TextProjectionProvenance = struct {
                 schema_fingerprint = std.hash.Wyhash.hash(0x41464e554c4c0002, &witness);
                 break;
             };
+        }
+        if (semantics_revision >= 5 and selection.requires_value_witness) {
+            var witness: [8]u8 = undefined;
+            std.mem.writeInt(u64, &witness, schema_fingerprint, .little);
+            schema_fingerprint = std.hash.Wyhash.hash(0x415453454c560001, &witness);
         }
         return .{
             .coverage_generation = coverageGenerationForConfig(cfg),
@@ -42429,18 +42465,26 @@ fn usesNamedAutocomplete(alloc: Allocator, cfg: types.IndexConfig, schema: ?sche
     return false;
 }
 
-fn textConfigSelectsField(alloc: Allocator, raw: []const u8) !bool {
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidIndexConfig;
-    if (parsed.value.object.get("field") != null) return true;
-    const sources = parsed.value.object.get("sources") orelse return false;
-    if (sources != .array) return error.InvalidIndexConfig;
-    for (sources.array.items) |source| {
-        if (source != .object) return error.InvalidIndexConfig;
-        if (source.object.get("field") != null) return true;
+const SelectedProjectionPolicy = struct {
+    selects_field: bool = false,
+    requires_value_witness: bool = false,
+
+    fn observe(self: *@This(), field: ?[]const u8, schema: ?schema_mod.TableSchema) void {
+        const path = field orelse return;
+        self.selects_field = true;
+        if (schema) |v| if (!self.requires_value_witness) {
+            self.requires_value_witness = mapper.SelectedValueFields.resolve(v, path).requiresWitness();
+        };
     }
-    return false;
+};
+
+fn selectedProjectionPolicy(alloc: Allocator, raw: []const u8, schema: ?schema_mod.TableSchema) !SelectedProjectionPolicy {
+    const config = try parseTextConfig(alloc, raw);
+    defer config.deinit(alloc);
+    var policy: SelectedProjectionPolicy = .{};
+    if (config.source_selected_fields.len == 0) policy.observe(config.selected_field, schema);
+    for (config.source_selected_fields) |override| policy.observe(override orelse config.selected_field, schema);
+    return policy;
 }
 
 fn saveTextProjectionProvenance(
@@ -42492,7 +42536,7 @@ fn ensureTextProjectionProvenance(
             // empty-generation paths. Healthy opens never derive old schemas.
             const schemaless = try embeddedSchemalessProjectionWitness(alloc, cfg, runtime_schema, expected);
             if (!schemaless.eql(expected) and witness.eql(schemaless)) return error.TextProjectionUpgradeRequired;
-            inline for (0..4) |minor| {
+            inline for (0..5) |minor| {
                 const prior = try TextProjectionProvenance.fromRuntimeSchemaSemantics(alloc, cfg, runtime_schema, 2, minor);
                 if (!prior.eql(expected) and witness.eql(prior)) return error.TextProjectionUpgradeRequired;
             }
@@ -56844,6 +56888,31 @@ test "index_manager bounded native prepared text publication spills before admis
     }
     try std.testing.expectEqual(@as(u32, 2), documents);
     std.debug.print("PREPARED_TEXT_SPILL documents={d} peak_bytes={d}\n", .{ documents, stats.peak_bytes });
+}
+
+test "selected value postings fence physical generations without rebuilding unrelated indexes" {
+    const a = std.testing.allocator;
+    const schema: schema_mod.TableSchema = .{ .full_text_documents = &.{.{ .name = "doc", .fields = &.{
+        .{ .path = "body", .emitted_name = "body", .analyzer = "standard" },
+        .{ .path = "body", .emitted_name = "body._substring", .analyzer = "substring" },
+    } }} };
+    for ([_][]const u8{
+        "{\"field\":\"body\"}",
+        "{\"sources\":[{\"artifact\":\"units\",\"field\":\"body\"}]}",
+        "{\"field\":\"unrelated\"}",
+        "{\"sources\":[{\"artifact\":\"units\"}]}",
+        "{\"field\":\"body\",\"sources\":[{\"artifact\":\"units\",\"field\":\"unrelated\"}]}",
+    }, 0..) |raw, i| {
+        const cfg: types.IndexConfig = .{ .name = "pages", .kind = .full_text, .config_json = raw, .coverage_generation = 3 };
+        const previous = try TextProjectionProvenance.fromRuntimeSchemaSemantics(a, cfg, schema, 2, 4);
+        const current = try TextProjectionProvenance.fromRuntimeSchema(a, cfg, schema);
+        try std.testing.expectEqual(i >= 2, previous.eql(current));
+    }
+    var scope: ValueProjectionScope = .all;
+    scope = scope.restrict("body").restrict(null);
+    try std.testing.expect(scope.permits("body"));
+    try std.testing.expect(!scope.permits("title"));
+    try std.testing.expect(!scope.restrict("title").permits("title"));
 }
 
 test "logical query excluded source upgrade fences historical physical postings" {

@@ -122,6 +122,9 @@ pub const PinnedTextSource = struct {
     owner: ?*anyopaque = null,
     release_owner: ?*const fn (*anyopaque) void = null,
     selected_field: ?[]const u8 = null,
+    // External snapshots may predate schema-aware selected-field projection.
+    // Their selected field alone cannot attest companion postings.
+    value_projection_scope: ?index_manager_mod.ValueProjectionScope = null,
     /// Authenticated source fields present in every stored sidecar document.
     /// Empty means no coverage proof; native document IDs alone are not one.
     stored_projection_fields: []const []const u8 = &.{},
@@ -12874,7 +12877,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
     const snapshot_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const snapshot = text_entry.persistent.acquireSnapshot();
     defer snapshot.release();
-    var values = ValueExecution{ .a = alloc, .snapshot = snapshot, .req = if (logical) |l| l.request else .{}, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
+    var values = ValueExecution{ .a = alloc, .scope = text_entry.valueProjectionScope(), .snapshot = snapshot, .req = if (logical) |l| l.request else .{}, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer values.deinit();
     const search_query = if (logical) |l| try textQueryToSearchQueryWithValues(arena_alloc, l.query, text_entry.text_analysis, text_entry.runtime_schema, &values) else unresolved_query;
 
@@ -16850,7 +16853,7 @@ pub fn searchTextQuery(
     else local_source: {
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
         entry.lockAnalysisShared();
-        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
+        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
     }) orelse return switch (text_query) {
         .match_all => executor.search_match_all(executor.ctx, alloc, effective_req),
         // Match-none is an index-independent empty relation. Requiring a text
@@ -16888,7 +16891,7 @@ pub fn searchTextQuery(
     // The trusted lake coordinator prepared this exact text query once under
     // the pinned index configuration. Borrow its analyzer and syntax identities
     // across windows; subsequent predicate/key transformations remain local.
-    var value_execution = ValueExecution{ .a = alloc, .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
+    var value_execution = ValueExecution{ .a = alloc, .scope = text_source.value_projection_scope orelse (if (text_source.selected_field != null) index_manager_mod.ValueProjectionScope.none else .all), .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer value_execution.deinit();
     var base_search_query = if (effective_req.text_navigation_plan) |prepared| prepared.query else try textQueryToSearchQueryWithValues(arena_alloc, text_query, text_source.text_analysis, text_source.runtime_schema, &value_execution);
     if (executor.native_key) |native_key| base_search_query = try projectTextQueryKeys(arena_alloc, executor.ctx, native_key, base_search_query);
@@ -24435,6 +24438,7 @@ const ValueExecution = struct {
         count: usize,
     };
     const Cohort = struct { known: roaring.RoaringBitmap, members: u64 = 0, literal_group: ?usize = null };
+    scope: index_manager_mod.ValueProjectionScope = .all,
     a: Allocator,
     snapshot: *const index_mod.IndexSnapshot,
     req: types.SearchRequest,
@@ -24747,7 +24751,7 @@ const ValueExecution = struct {
         producer.matcher.work = self.req.value_search_work orelse &self.local_work;
         producer.matcher.policy = self.req.value_search_execution;
         var candidate: ?search_mod.SearchQuery = null;
-        if (spec.case_sensitive and spec.text.len != 0) {
+        if (self.scope.permits(spec.field) and spec.case_sensitive and spec.text.len != 0) {
             if (spec.kind == .equals) {
                 if (try valueRepresentation(arena, schema, analysis, spec.field, "keyword")) |field| {
                     candidate = .{ .term = .{ .field = field, .term = spec.text } };

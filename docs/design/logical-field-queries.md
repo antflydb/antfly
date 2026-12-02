@@ -70,6 +70,14 @@ or use a partially covered index as proof of absence. Short, punctuation-only,
 non-provable regex, or otherwise unsafe patterns use a permitted scan or fail.
 Candidate generation may be absent without changing matching semantics.
 
+A field-selected full-text index emits the selected value and its declared
+keyword and substring representations. A logical predicate may use those
+postings only when every contributing source projects that field. Other fields
+follow the request's original-value verification policy. An older native
+generation that predates the additional postings requires an index rebuild
+from the stored artifacts before the new planner can serve it. Rebuilding
+postings reuses published extraction units, including their existing OCR text.
+
 Verification participates in native boolean membership through request-owned
 producers. It occurs before counts, sort windows, cursor boundaries, aggregations,
 and limits. In particular, negation must subtract verified matches, never a

@@ -1021,6 +1021,94 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
     assert reader_stats["jpeg_requests"] == 0, reader_stats
 
 
+def test_selected_artifact_field_logical_queries_find_published_pdf_pages(stateful_api):
+    table = f"selected_page_values_{time.time_ns()}"
+    path = f"/tables/{table}"
+    mapping = {"type": "string", "x-antfly-types": ["text", "substring", "keyword"]}
+    stateful_api.post(
+        path,
+        {
+            "num_shards": 1,
+            "schema": {
+                "default_type": "doc",
+                "document_schemas": {
+                    "doc": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {"text": mapping, "unit_id": mapping},
+                        }
+                    }
+                },
+            },
+        },
+    )
+    producer = _document_units_asset_enrichment()
+    producer["producer_json"] = json.dumps(producer["producer_json"])
+    stateful_api.put(
+        f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", producer
+    )
+    stateful_api.post(
+        f"{path}/indexes/pages",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": DOCUMENT_UNITS_ARTIFACT, "field": "text"}],
+        },
+    )
+    pdf = (
+        Path(__file__).resolve().parents[2]
+        / "lib/pdf/testdata/two_page_text_fixture.pdf"
+    ).read_bytes()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "parent": {
+                "filename": "two.pdf",
+                "mime_type": "application/pdf",
+                "version": "1",
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+            }
+        },
+        sync_level="full_index",
+    )
+
+    def query(predicate, allow_scan=False):
+        return stateful_api.post(
+            f"{path}/query",
+            {
+                "full_text_index": "pages",
+                "full_text_search": predicate,
+                "execution": {"value_verification": {"allow_scan": allow_scan}},
+                "hierarchy": {"ancestors": {"source": {"fields": ["filename"]}}},
+                "fields": ["unit_id", "text"],
+                "limit": 4,
+            },
+        )["responses"][0]
+
+    def pages(predicate, allow_scan=False):
+        response = query(predicate, allow_scan)
+        assert response["status"] == 200, response
+        return {hit["_source"]["unit_id"] for hit in response["hits"]["hits"]}
+
+    assert wait_until(
+        lambda: len(pages({"match": "PAGE", "field": "text"})) == 2, timeout_s=30
+    )
+    for predicate in [
+        {"contains": "IRS", "field": "text"},
+        {"matches": "IRS.*PAGE", "field": "text"},
+    ]:
+        assert pages(predicate) == {"page:000001"}
+    first = query({"match": "FIRST", "field": "text"})["hits"]["hits"][0]["_source"]
+    assert pages({"equals": first["text"], "field": "text"}) == {"page:000001"}
+    assert pages({"contains": "MISSING", "field": "text"}) == set()
+    # The retained artifact contains unit_id, but only text was projected.
+    # Even with a substring declaration on unit_id, it needs verification.
+    with pytest.raises(requests.HTTPError, match="value_verification_requires_scan"):
+        query({"contains": "000002", "field": "unit_id"})
+    assert pages({"contains": "000002", "field": "unit_id"}, allow_scan=True) == {
+        "page:000002"
+    }
+
+
 def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
     stateful_api,
 ):
