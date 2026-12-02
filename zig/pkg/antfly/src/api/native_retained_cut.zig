@@ -109,7 +109,10 @@ pub fn load(a: A, store: *stores.ArtifactStore, identity: Digest, token: []const
         else => return err,
     };
     defer store.allocator.free(bytes);
-    const descriptor = std.json.parseFromSliceLeaky(Descriptor, a, bytes, .{ .allocate = .alloc_always }) catch return error.CatalogGenerationChanged;
+    const descriptor = std.json.parseFromSliceLeaky(Descriptor, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.CatalogGenerationChanged,
+    };
     if ((descriptor.version != 1 and descriptor.version != 2 and descriptor.version != 3) or descriptor.expires_ms != scope.fencingToken() or descriptor.expires_ms > now +| @import("lake_retained_cut.zig").max_ttl_ms or descriptor.table_id != table.table_id or !std.mem.eql(u8, &descriptor.desired, &recipe(table)) or descriptor.id.len != 64) return error.CatalogGenerationChanged;
     // Legacy capabilities omitted the original routing identity. They cannot
     // safely be resumed once topology may have changed; expire them explicitly.
