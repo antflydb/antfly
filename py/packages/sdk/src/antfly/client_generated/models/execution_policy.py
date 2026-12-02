@@ -25,6 +25,10 @@ class ExecutionPolicy:
             batch_items (int | Unset): Maximum items to process in one batch for this operation.
             batch_bytes (int | Unset): Approximate maximum source bytes to process in one batch for this operation.
             max_document_pages (int | Unset): Maximum PDF pages admitted for one request-atomic document operation.
+            max_ocr_recovery_regions (int | Unset): Opt in to bounded region reads after a pinned PDF reader truncates a
+                page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and
+                corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing
+                this execution limit preserves published generations.
             max_encoded_bytes_per_attachment (int | Unset): Maximum encoded bytes in one inline media attachment before wire
                 framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
                 adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own
@@ -35,6 +39,7 @@ class ExecutionPolicy:
     batch_items: int | Unset = UNSET
     batch_bytes: int | Unset = UNSET
     max_document_pages: int | Unset = UNSET
+    max_ocr_recovery_regions: int | Unset = UNSET
     max_encoded_bytes_per_attachment: int | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
@@ -45,6 +50,8 @@ class ExecutionPolicy:
         batch_bytes = self.batch_bytes
 
         max_document_pages = self.max_document_pages
+
+        max_ocr_recovery_regions = self.max_ocr_recovery_regions
 
         max_encoded_bytes_per_attachment = self.max_encoded_bytes_per_attachment
 
@@ -59,6 +66,8 @@ class ExecutionPolicy:
             field_dict["batch_bytes"] = batch_bytes
         if max_document_pages is not UNSET:
             field_dict["max_document_pages"] = max_document_pages
+        if max_ocr_recovery_regions is not UNSET:
+            field_dict["max_ocr_recovery_regions"] = max_ocr_recovery_regions
         if max_encoded_bytes_per_attachment is not UNSET:
             field_dict["max_encoded_bytes_per_attachment"] = max_encoded_bytes_per_attachment
 
@@ -75,6 +84,8 @@ class ExecutionPolicy:
 
         max_document_pages = d.pop("max_document_pages", UNSET)
 
+        max_ocr_recovery_regions = d.pop("max_ocr_recovery_regions", UNSET)
+
         max_encoded_bytes_per_attachment = d.pop("max_encoded_bytes_per_attachment", UNSET)
 
         execution_policy = cls(
@@ -82,6 +93,7 @@ class ExecutionPolicy:
             batch_items=batch_items,
             batch_bytes=batch_bytes,
             max_document_pages=max_document_pages,
+            max_ocr_recovery_regions=max_ocr_recovery_regions,
             max_encoded_bytes_per_attachment=max_encoded_bytes_per_attachment,
         )
 

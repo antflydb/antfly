@@ -436,6 +436,65 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
+@pytest.mark.parametrize(
+    ("limit", "crop_text", "expected_failures"),
+    [(None, "FIRST PAGE", 1), (2, "FIRST PAGE", 0), (2, "FIRST", 1)],
+)
+def test_pdf_region_recovery_after_reader_truncation(
+    stateful_api, pdf_ocr_e2e_server, limit, crop_text, expected_failures
+):
+    server = pdf_ocr_e2e_server
+    server.recovery_crop_text = crop_text
+    table = f"pdf_region_recovery_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 150},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    if limit is not None:
+        artifact["execution"] = {"max_ocr_recovery_regions": limit}
+    stateful_api.put(
+        f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", artifact
+    )
+    result = stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "two-page.pdf",
+                "mime_type": "application/pdf",
+                "url": server.pdf_url,
+            }
+        },
+        sync_level="write",
+    )
+    assert result["inserted"] == 1
+    path = (
+        f"{_document_artifact_path(table, 'pdf', DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
+    )
+
+    def published():
+        try:
+            manifest = stateful_api.get(path)
+        except requests.HTTPError:
+            return None
+        return manifest if manifest.get("unit_count") == 2 else None
+
+    manifest = wait_until(published, timeout_s=90.0, interval_s=0.25)
+    assert manifest is not None, server.stats()
+    assert manifest["ocr_failed_page_numbers"] == ([1] if expected_failures else [])
+    assert manifest["ocr_selected_count"] == 2 - expected_failures
+    images = [img for call in server.stats()["requests"] for img in call["images"]]
+    assert sum(bool(img.get("crop")) for img in images) == int(limit is not None)
+    assert sum(not img.get("crop", False) for img in images) == 2
+
+
 def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
     stateful_api, pdf_ocr_e2e_server
 ):

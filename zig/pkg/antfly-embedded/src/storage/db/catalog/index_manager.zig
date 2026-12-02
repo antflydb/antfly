@@ -38581,6 +38581,7 @@ fn parsePublicExecutionConfig(alloc: Allocator, execution_json: []const u8) !typ
     return .{
         .max_output_tokens_per_item = policy.max_output_tokens_per_item,
         .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+        .max_ocr_recovery_regions = policy.max_ocr_recovery_regions,
         .batch_items = if (policy.batch_items) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
         .batch_bytes = if (policy.batch_bytes) |value| std.math.cast(u64, value) orelse return error.InvalidEnrichmentConfig else null,
         .max_document_pages = if (policy.max_document_pages) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,

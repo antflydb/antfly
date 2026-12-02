@@ -1817,6 +1817,7 @@ class PdfOcrE2EServer:
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
+        self.recovery_crop_text: str | None = None
         self._requests: list[dict[str, Any]] = []
 
         outer = self
@@ -1827,7 +1828,11 @@ class PdfOcrE2EServer:
                     body = json.dumps(
                         {
                             "readers": {
-                                "antflydb/Florence-2-base": {
+                                (
+                                    "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                    if outer.recovery_crop_text is not None
+                                    else "antflydb/Florence-2-base"
+                                ): {
                                     "inputs": ["text", "image"],
                                     "inference_capabilities": {
                                         "version": 4,
@@ -1895,6 +1900,7 @@ class PdfOcrE2EServer:
                 data: list[dict[str, object]] = []
                 request_images: list[dict[str, object]] = []
                 for index, image in enumerate(images):
+                    status = "complete"
                     url = (
                         str(image.get("url", ""))
                         if isinstance(image, dict)
@@ -1932,7 +1938,13 @@ class PdfOcrE2EServer:
                                 "page": page_number,
                             }
                         )
-                        if page_number == 0:
+                        if outer.recovery_crop_text is not None and height < 120:
+                            request_images[-1]["crop"] = True
+                            text = outer.recovery_crop_text
+                        elif outer.recovery_crop_text is not None and page_number == 1:
+                            status = "truncated"
+                            text = "partial"
+                        elif page_number == 0:
                             text = (
                                 "OfficeQA scanned table transcription.\n"
                                 "Office | Quarter | Revenue\nSeattle | Q1 | $410\nBoston | Q1 | $275\n"
@@ -1973,7 +1985,14 @@ class PdfOcrE2EServer:
                     else:
                         self.send_error(400, "Reader input was not inline image media")
                         return
-                    data.append({"object": "read_result", "index": index, "text": text})
+                    data.append(
+                        {
+                            "object": "read_result",
+                            "index": index,
+                            "text": text,
+                            "status": status,
+                        }
+                    )
 
                 with outer._lock:
                     outer._requests.append({"prompt": prompt, "images": request_images})
