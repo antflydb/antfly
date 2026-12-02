@@ -25503,6 +25503,29 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
     };
 }
 
+fn produceRuntimeOcrCrop(
+    runtime: *EnrichmentRuntime,
+    producer: asset_producer_mod.Producer,
+    alloc: Allocator,
+    request: asset_producer_mod.Request,
+    raster: ?*const antfly_image.BorrowedRasterAttachment,
+) !@FieldType(asset_producer_mod.ProducedItem, "result") {
+    const requests = &.{request};
+    var batch = if (raster) |image| blk: {
+        try checkAssetProviderInvocation(runtime, producer, alloc, requests);
+        break :blk try assetProducerProduceBorrowedRasterBatchReportedGuarded(runtime, producer, alloc, requests, image[0..1]);
+    } else blk: {
+        if (try assetProducerBatchModeGuarded(runtime, producer, alloc, requests) == .none)
+            return .{ .value = try assetProducerProduceGuarded(runtime, producer, alloc, request) };
+        break :blk try assetProducerProduceBatchReportedGuarded(runtime, producer, alloc, requests);
+    };
+    defer batch.deinit(alloc);
+    // Both reported entry points validate the envelope before returning it.
+    const result = batch.items[0].result;
+    batch.items[0].result = .{ .value = &.{} };
+    return result;
+}
+
 /// The original render wave has released its leases before recovery starts.
 /// Hold one admitted page, run its bounded crops serially, and commit the
 /// replacement only after the complete set corroborates the retained text.
@@ -25648,15 +25671,12 @@ fn recoverTruncatedPdfPage(
         var invocation = try PdfWindowConsumerLease.init(window.lease.backing_alloc, window.lease.manager, window.lease, required);
         defer invocation.deinit();
         const invocation_alloc = invocation.allocator();
-        if (borrowed) try checkAssetProviderInvocation(runtime, scoped, invocation_alloc, &.{req});
         retry_after_ms = null;
-        var batch = (if (borrowed) assetProducerProduceBorrowedRasterBatchReportedGuarded(runtime, scoped, invocation_alloc, &.{req}, &raster) else assetProducerProduceBatchReportedGuarded(runtime, scoped, invocation_alloc, &.{req})) catch |err| {
+        const result = produceRuntimeOcrCrop(runtime, scoped, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
             if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
             return invocation.mapError(err);
         };
-        defer batch.deinit(invocation_alloc);
-        batch.validateForRequests(&.{req}) catch return;
-        const value = switch (batch.items[0].result) {
+        const value = switch (result) {
             .value => |v| v,
             .item_error => |e| {
                 const cause = assetProviderFailure(runtime, scoped, e.cause);
@@ -25665,6 +25685,7 @@ fn recoverTruncatedPdfPage(
                 return cause;
             },
         };
+        defer invocation_alloc.free(value);
         var output = parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
             error.InvalidReaderResponseIdentity => return,
             else => return err,
@@ -46279,6 +46300,53 @@ fn testInvocationMemoryForRequests(
         .max_result_bytes_per_item = 1024,
         .max_result_bytes = result_bytes,
     };
+}
+
+test "encoded recovery crop honors a singleton-only reader route" {
+    const Reader = struct {
+        fn single(_: *anyopaque, a: Allocator, req: asset_producer_mod.Request) ![]u8 {
+            try std.testing.expectEqualStrings("crop", req.media[0].bytes);
+            return a.dupe(u8, "recognized");
+        }
+        fn batch(_: *anyopaque, _: Allocator, _: []const asset_producer_mod.Request) !asset_producer_mod.ProducedBatch {
+            return error.UnexpectedBatchDispatch;
+        }
+        fn mode(_: *anyopaque, _: Allocator, _: []const asset_producer_mod.Request) !inference_work.BatchMode {
+            return .none;
+        }
+    };
+    var runtime = EnrichmentRuntime{
+        .alloc = std.testing.allocator,
+        .io_impl = null,
+        .store = undefined,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = undefined,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{},
+        .ownership = undefined,
+    };
+    var reader = Reader{};
+    const producer = asset_producer_mod.Producer{ .ptr = &reader, .vtable = &.{
+        .produce = Reader.single,
+        .produce_batch_reported = Reader.batch,
+        .batch_mode = Reader.mode,
+        .invocation_memory_for_requests = testInvocationMemoryForRequests,
+    } };
+    const result = try produceRuntimeOcrCrop(&runtime, producer, std.testing.allocator, .{
+        .producer_type = .reader,
+        .config_json = "{}",
+        .source_text = "",
+        .content_type = "application/json",
+        .inline_media_trusted = true,
+        .media = &.{.{ .bytes = "crop", .mime_type = "image/png" }},
+    }, null);
+    defer std.testing.allocator.free(result.value);
+    try std.testing.expectEqualStrings("recognized", result.value);
 }
 
 test "document extraction generated OCR rejects malformed envelopes before apply" {
