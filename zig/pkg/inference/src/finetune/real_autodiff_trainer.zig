@@ -957,7 +957,7 @@ pub const RealAutodiffTrainer = struct {
         try self.ensureDeviceOptimizerSlots();
         // Close the initialization stream interval before measured steps.
         // CUDA also uses this safe boundary to recycle its pinned upload ring.
-        try self.compute_backend.trainingSynchronize();
+        try self.compute_backend.synchronize();
     }
 
     fn findInactiveGraph(self: *const RealAutodiffTrainer, signature: GraphSignature) ?usize {
@@ -2699,7 +2699,7 @@ pub const RealAutodiffTrainer = struct {
         });
         try self.compute_backend.decoderRuntimeSubmitAndWaitFrame();
         frame_active = false;
-        try self.compute_backend.trainingSynchronize();
+        try self.compute_backend.synchronize();
         self.commitDeviceAdamWStepCounts();
     }
 

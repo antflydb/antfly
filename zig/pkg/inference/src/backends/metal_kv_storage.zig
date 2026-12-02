@@ -425,13 +425,43 @@ pub const MetalKvStorage = struct {
         self.slot_buffer_capacity_tokens[slot] = target;
     }
 
-    fn requiredTokenCapacity(block_offsets: []const u32, page_size_tokens: usize) !usize {
-        var required: usize = 0;
-        for (block_offsets) |offset| {
-            const end = std.math.add(usize, @as(usize, offset), page_size_tokens) catch return error.KvCapacityTooSmall;
-            required = @max(required, end);
+    const MappedExtent = struct { capacity: usize, contiguous: bool };
+
+    fn mappedExtent(offsets: []const u32, page: u16) !MappedExtent {
+        if (offsets.len == 0 or page == 0) return error.KvCapacityTooSmall;
+        var largest: u32 = offsets[0];
+        var contiguous = true;
+        for (offsets[1..], offsets[0 .. offsets.len - 1]) |current, previous| {
+            largest = @max(largest, current);
+            contiguous = contiguous and current == @as(u64, previous) + page;
         }
-        return required;
+        return .{
+            .capacity = std.math.add(usize, largest, page) catch return error.KvCapacityTooSmall,
+            .contiguous = contiguous,
+        };
+    }
+
+    /// The immediate attention consumer may borrow the suffix writer's map
+    /// until the next storage call. A COW replacement or an interleaved row
+    /// with different physical pages must take the ordinary reconstruction.
+    fn matchingPageOffsets(offsets: []const u32, ids: []const u32, blocks: usize, page: u16) ?[]const u32 {
+        if (page == 0 or blocks == 0 or blocks > ids.len or blocks > offsets.len) return null;
+        for (offsets[0..blocks], ids[0..blocks]) |offset, id| {
+            if (offset != @as(u64, id) * page) return null;
+        }
+        return offsets[0..blocks];
+    }
+
+    pub fn borrowAttentionPageOffsets(storage: *storage_runtime.KvStorageRuntime, layer: storage_runtime.DevicePagedKvLayer, attention: @import("../graph/backend_contracts.zig").AttentionContext) ?[]const u32 {
+        const hook = storage.device_write_hook orelse return null;
+        if (hook.vtable != &hook_vtable or layer.ring_page_count != 0 or layer.key_positions != null) return null;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (layer.runtime != @as(*anyopaque, @ptrCast(self.runtime)) or layer.page_size_tokens != self.page_size_tokens or
+            layer.page_size_tokens == 0 or layer.token_count != attention.kv_sequence_len) return null;
+        const kv = attention.kv_cache orelse return null;
+        const ids = kv.logical_blocks orelse (storage.blockTable(kv.sequence_id) orelse return null).blocks.items;
+        const blocks = std.math.divCeil(usize, layer.token_count, layer.page_size_tokens) catch return null;
+        return matchingPageOffsets(self.cyclic_page_table_cache.offsets.items, ids, blocks, self.page_size_tokens);
     }
 
     /// Remove every binding for `sequence_id`. Full-history page-pool slots
@@ -478,6 +508,28 @@ pub const MetalKvStorage = struct {
         };
     }
 
+    fn adoptedAttentionOwner(storage: *storage_runtime.KvStorageRuntime, runtime: *metal_runtime.RawMetalDecodeRuntime) ?*MetalKvStorage {
+        const hook = storage.device_write_hook orelse return null;
+        if (hook.vtable != &hook_vtable) return null;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (self.runtime != runtime) return null;
+        const bank = self.cold_bank orelse return null;
+        if (!bank.adopted or !bank.published or bank.store != self or bank.adopted_storage_ptr != storage.storage.ptr or bank.adopted_storage_vtable != @as(*const anyopaque, @ptrCast(storage.storage.vtable))) return null;
+        return self;
+    }
+
+    /// Verify the actual writable K/V owner before graph attention borrows
+    /// an independently pooled output. A custom or unpublished slot has no
+    /// comparable backing yet, so its callback keeps its own destination.
+    pub fn allowsAttentionDestination(storage: *storage_runtime.KvStorageRuntime, runtime: *metal_runtime.RawMetalDecodeRuntime, sequence_id: storage_runtime.SequenceId, layer_index: usize, destination: *anyopaque) !bool {
+        const self = adoptedAttentionOwner(storage, runtime) orelse return false;
+        const slot = self.boundSlot(sequence_id, layer_index) orelse return false;
+        const info = try self.slotInfo(slot);
+        const keys = info.encoded_key_handle orelse return false;
+        const values = info.v_handle orelse return false;
+        return keys != destination and values != destination;
+    }
+
     /// Borrowed synchronous recipe from this actual sequence/layer binding.
     /// All offset storage was reserved by ColdKvBank BEFORE numerical entry.
     /// Native setBytes copies <=4096 table bytes while encoding; no host slice
@@ -489,14 +541,8 @@ pub const MetalKvStorage = struct {
         values: *anyopaque,
     };
     pub fn prepareDecodeAttention(storage: *storage_runtime.KvStorageRuntime, expected_runtime: *metal_runtime.RawMetalDecodeRuntime, attention: @import("../graph/backend_contracts.zig").AttentionContext, num_heads: usize, num_kv_heads: usize, head_dim: usize) !?PreparedDecodeAttention {
-        const hook = storage.device_write_hook orelse return null;
-        // Header attestation before opaque context. Custom/copied hooks keep
-        // their original callback and never grant this owned recipe.
-        if (hook.vtable != &hook_vtable) return null;
-        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
-        if (self.runtime != expected_runtime or self.format != .raw_f32 or self.page_size_tokens == 0 or num_heads == 0 or num_kv_heads == 0 or num_heads % num_kv_heads != 0) return null;
-        const bank = self.cold_bank orelse return null;
-        if (!bank.adopted or !bank.published or bank.store != self or bank.adopted_storage_ptr != storage.storage.ptr or bank.adopted_storage_vtable != @as(*const anyopaque, @ptrCast(storage.storage.vtable))) return null;
+        const self = adoptedAttentionOwner(storage, expected_runtime) orelse return null;
+        if (self.format != .raw_f32 or self.page_size_tokens == 0 or num_heads == 0 or num_kv_heads == 0 or num_heads % num_kv_heads != 0) return null;
         if (attention.kv_storage != storage or attention.query_sequence_len != 1 or attention.mode != .paged_decode or attention.kv_batch != null or attention.attn_or_mask != null or attention.attention_sink.hasMetadata() or attention.skip_kv_write or attention.sliding_window != 0 or attention.kv_position_offset != 0 or attention.total_sequence_len == 0 or attention.kv_sequence_len != attention.total_sequence_len) return null;
         const kv = attention.kv_cache orelse return null;
         if (kv.kv_storage != storage or kv.allow_swa_ring or kv.position_offset != 0) return null;
@@ -534,6 +580,78 @@ pub const MetalKvStorage = struct {
         };
         S.cached = enabled;
         return enabled;
+    }
+
+    /// Scatter a packed decode suffix into disjoint rows of an existing layer
+    /// pool. No new binding or slot capacity is created on this fast path.
+    pub fn tryAppendGroupedF16(runtime: *metal_runtime.RawMetalDecodeRuntime, attention: @import("../graph/backend_contracts.zig").AttentionContext, heads: usize, dim: usize, keys: storage_runtime.DeviceKvRef, values: storage_runtime.DeviceKvRef) !bool {
+        const views = attention.kv_batch orelse return false;
+        if (views.len < 2 or views.len > metal_runtime.paged_attention_packet_rows or attention.skip_kv_write or attention.sliding_window != 0 or attention.query_sequence_len != 1) return false;
+        const storage = views[0].kv_storage orelse return false;
+        const hook = storage.device_write_hook orelse return false;
+        if (hook.vtable != &hook_vtable) return false;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (self.runtime != runtime or self.format != .f16 or self.page_size_tokens == 0) return false;
+        const layer = std.math.cast(u32, attention.layer_index) orelse return false;
+        const slot = self.global_layer_slots.get(layer) orelse return false;
+        const kv_heads = std.math.cast(u32, heads) orelse return false;
+        const head_dim = std.math.cast(u32, dim) orelse return false;
+        try self.requirePreparedLayout(layer, kv_heads, head_dim);
+        const count = try std.math.mul(usize, views.len, try std.math.mul(usize, heads, dim));
+        const bytes = try std.math.mul(usize, count, @sizeOf(f32));
+        if (keys.byte_len != bytes or values.byte_len != bytes) return false;
+        const page = self.page_size_tokens;
+        const Row = struct { binding: *SlotBinding, total: usize, position: usize, first: usize = 0, contiguous: bool = false };
+        var rows: [metal_runtime.paged_attention_packet_rows]Row = undefined;
+        var destinations: [metal_runtime.paged_attention_packet_rows]u32 = undefined;
+        for (views, 0..) |view, i| {
+            const kv = view.kv_cache;
+            if (view.kv_storage != storage or kv.pool_id != storage.poolId() or (kv.kv_storage != null and kv.kv_storage != storage) or
+                (view.per_item_query_len orelse 1) != 1 or (view.per_item_mode orelse attention.mode) != .paged_decode) return false;
+            const total = view.per_item_kv_len orelse attention.kv_sequence_len;
+            const pos = view.per_item_kv_position_offset orelse attention.kv_position_offset;
+            const binding = self.slot_map.getPtr(.{ .sequence_id = kv.sequence_id, .layer_index = layer }) orelse return false;
+            if (total == 0 or binding.written_tokens != total - 1 or binding.slot != slot or binding.ownsSlot() or
+                binding.compactable_global or binding.ring_page_count != 0 or binding.selected_positions != null) return false;
+            for (rows[0..i]) |peer| if (peer.binding == binding) return false;
+            rows[i] = .{ .binding = binding, .total = total, .position = pos };
+        }
+        for (views, rows[0..views.len], 0..) |view, *row, i| {
+            // Resolve COW and reservations through the same owner as an
+            // individual append. Keep only integers from its borrowed map.
+            const enriched = try storage.prepareDeviceSuffixWrite(.{
+                .sequence_id = view.kv_cache.sequence_id,
+                .layer_index = layer,
+                .total_token_count = row.total,
+                .suffix_token_count = 1,
+                .position_offset = row.position,
+                .num_kv_heads = kv_heads,
+                .head_dim = head_dim,
+            });
+            const blocks = (row.total - 1) / page + 1;
+            const ids = enriched.logical_blocks.?;
+            if (enriched.page_size_tokens != page or ids.len < blocks) return false;
+            row.first = try std.math.mul(usize, ids[0], page);
+            row.contiguous = true;
+            for (ids[0..blocks], 0..) |id, index| {
+                const start = try std.math.mul(usize, id, page);
+                if (try std.math.add(usize, start, page) > self.slot_buffer_capacity_tokens[slot]) return false;
+                row.contiguous = row.contiguous and @as(u64, id) == @as(u64, ids[0]) + index;
+            }
+            const last = try std.math.mul(usize, ids[blocks - 1], page);
+            destinations[i] = std.math.cast(u32, try std.math.add(usize, last, (row.total - 1) % page)) orelse return false;
+        }
+        const last = rows[views.len - 1];
+        const rc = metal_runtime.antfly_metal_append_f16_kv_rows(runtime, slot, keys.handle, keys.byte_offset, values.handle, values.byte_offset, views.len, heads, dim, &destinations, last.total, last.position);
+        if (rc == 0) return false;
+        if (rc != 1) return error.GroupedKvWriteFailed;
+        for (rows[0..views.len]) |row| {
+            row.binding.logical_contiguous = row.contiguous;
+            row.binding.physical_base_tokens = row.first;
+            row.binding.written_tokens = row.total;
+            row.binding.position_offset = row.position;
+        }
+        return true;
     }
 
     fn writeLayerKvSuffix(
@@ -659,10 +777,11 @@ pub const MetalKvStorage = struct {
                 ) catch break :paged -9999;
             defer block_offsets_result.deinit(self.allocator);
             const block_offsets = block_offsets_result.values();
-            const required_tokens = if (ring_page_count > 0)
-                std.math.mul(usize, ring_page_count, write.page_size_tokens) catch break :paged -9999
+            const extent: MappedExtent = if (ring_page_count > 0)
+                .{ .capacity = std.math.mul(usize, ring_page_count, write.page_size_tokens) catch break :paged -9999, .contiguous = false }
             else
-                requiredTokenCapacity(block_offsets, write.page_size_tokens) catch break :paged -9999;
+                mappedExtent(block_offsets, write.page_size_tokens) catch break :paged -9999;
+            const required_tokens = extent.capacity;
             self.reserveSlotCapacity(
                 slot,
                 required_tokens,
@@ -672,16 +791,7 @@ pub const MetalKvStorage = struct {
                 v_row_stride,
             ) catch break :paged -9999;
             binding.physical_base_tokens = if (ring_page_count > 0) 0 else block_offsets[0];
-            binding.logical_contiguous = ring_page_count == 0;
-            if (ring_page_count == 0) {
-                for (block_offsets, 0..) |offset, block_idx| {
-                    const expected = binding.physical_base_tokens + block_idx * @as(usize, write.page_size_tokens);
-                    if (offset != expected) {
-                        binding.logical_contiguous = false;
-                        break;
-                    }
-                }
-            }
+            binding.logical_contiguous = extent.contiguous;
             // A long cyclic write can cover the same address more than once.
             // Publish only the final turn of the ring so each GPU lane owns a distinct row.
             const suffix_count = if (ring_page_count > 0) @min(write.suffix_token_count, required_tokens) else write.suffix_token_count;
@@ -2333,6 +2443,23 @@ test "Metal compressed cyclic append writes only the newest physical rows" {
     }
 }
 
+test "Metal paged KV reuses only the exact physical mapping after a suffix write" {
+    const offsets = [_]u32{ 32, 0, 64, 16 };
+    const ids = [_]u32{ 2, 0, 4 };
+    const selected = MetalKvStorage.matchingPageOffsets(&offsets, &ids, 3, 16).?;
+    try std.testing.expectEqual(offsets[0..].ptr, selected.ptr);
+    try std.testing.expectEqualSlices(u32, offsets[0..3], selected);
+    try std.testing.expect(MetalKvStorage.matchingPageOffsets(&offsets, &.{ 2, 1, 4 }, 3, 16) == null);
+    try std.testing.expect(MetalKvStorage.matchingPageOffsets(&offsets, &ids, 4, 16) == null);
+    try std.testing.expect(MetalKvStorage.matchingPageOffsets(&.{0}, &.{0x80000000}, 1, 2) == null);
+    const scattered = try MetalKvStorage.mappedExtent(&offsets, 16);
+    try std.testing.expectEqual(@as(usize, 80), scattered.capacity);
+    try std.testing.expect(!scattered.contiguous);
+    const affine = try MetalKvStorage.mappedExtent(&.{ 32, 48, 64 }, 16);
+    try std.testing.expectEqual(scattered.capacity, affine.capacity);
+    try std.testing.expect(affine.contiguous);
+}
+
 test "Metal paged KV hooks sharing a runtime lease disjoint slots" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
@@ -2457,6 +2584,85 @@ test "Metal paged KV keeps layer-global pages across source sequence release" {
         try std.testing.expectEqualSlices(f32, &expected_v, gathered.v);
     }
     try storage.releaseSequence(derived_id);
+}
+
+test "Metal grouped F16 KV append preserves scalar rows, private COW targets and source offsets" {
+    if (comptime !build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const raw = metal_runtime.termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer metal_runtime.termite_metal_decode_runtime_destroy(raw);
+    if (metal_runtime.termite_metal_decode_runtime_ready(raw) == 0) return error.SkipZigTest;
+    var storage = try storage_runtime.KvStorageRuntime.init(a, .{ .backend = .metal, .dtype = .f16, .page_size_tokens = 2, .num_layers_packed = 2, .num_kv_heads = 1, .head_dim = 64, .store_cpu_bytes = false });
+    defer storage.deinit();
+    const owner = try MetalKvStorage.create(a, raw, .f16, 1, 64, 2);
+    storage.setDeviceWriteHook(owner.deviceWriteHook());
+    const n = 8;
+    const width = 64;
+    var input: [n * width + 16]f32 = undefined;
+    for (&input, 0..) |*x, index| x.* = @as(f32, @floatFromInt(index + 1)) / 17;
+    const src = metal_runtime.termite_metal_buffer_alloc(raw, @sizeOf(@TypeOf(input)), 0) orelse return error.MetalBufferAllocFailed;
+    defer metal_runtime.termite_metal_buffer_release(src);
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_upload(raw, src, 0, &input, @sizeOf(@TypeOf(input))));
+    const prefix = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = 0, .byte_len = width * 4 };
+    const contracts = @import("../graph/backend_contracts.zig");
+    var views: [n]contracts.KvBatchView = undefined;
+    for (&views) |*view| {
+        const seq = try storage.attachSequence(storage.poolId());
+        try storage.appendTokens(seq, 1);
+        for (0..2) |layer| try storage.writeLayerKvSuffixDevice(.{ .sequence_id = seq, .layer_index = layer, .total_token_count = 1, .suffix_token_count = 1, .position_offset = 0, .num_kv_heads = 1, .head_dim = width }, prefix, prefix);
+        // Reverse delivery order relative to physical page allocation.
+        view.* = .{ .kv_manager = undefined, .kv_storage = &storage, .kv_cache = .{ .sequence_id = seq, .pool_id = storage.poolId(), .logical_block_count = 1, .tail_tokens = 1, .kv_storage = &storage } };
+    }
+    std.mem.reverse(contracts.KvBatchView, &views);
+    const original = views[0].kv_cache.sequence_id;
+    // A retained prefix contains only complete pages. Materialize the
+    // second row before sharing, then truncate the writer to a partial page.
+    try storage.appendTokens(original, 1);
+    const saved_tail = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = width * 4, .byte_len = width * 4 };
+    for (0..2) |layer| try storage.writeLayerKvSuffixDevice(.{ .sequence_id = original, .layer_index = layer, .total_token_count = 2, .suffix_token_count = 1, .position_offset = 0, .num_kv_heads = 1, .head_dim = width }, saved_tail, saved_tail);
+    const shared = try storage.attachSequenceWithRetainedBlocks(storage.poolId(), storage.blockTable(original).?.blocks.items, 2);
+    _ = try storage.truncateSequence(original, 1);
+    const old_id = storage.blockTable(shared).?.last().?;
+    try storage.reserveTokenCapacity(original, 4);
+    for (0..2) |layer| try owner.reserveSlotCapacity(owner.global_layer_slots.get(@intCast(layer)).?, 2 * (n + 3), 2, 0, width * 2, width);
+    for (views) |view| try storage.appendTokens(view.kv_cache.sequence_id, 1);
+    try std.testing.expect(old_id != storage.blockTable(original).?.last().?);
+    const k = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = 16, .byte_len = n * width * 4 };
+    const v = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = 48, .byte_len = n * width * 4 };
+    for (views, 0..) |view, index| try storage.writeLayerKvSuffixDevice(.{ .sequence_id = view.kv_cache.sequence_id, .layer_index = 1, .total_token_count = 2, .suffix_token_count = 1, .position_offset = 0, .num_kv_heads = 1, .head_dim = width }, .{ .handle = src, .byte_offset = k.byte_offset + index * width * 4, .byte_len = width * 4 }, .{ .handle = src, .byte_offset = v.byte_offset + index * width * 4, .byte_len = width * 4 });
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_decode_runtime_begin_frame(raw));
+    errdefer _ = metal_runtime.termite_metal_decode_runtime_cancel_frame(raw);
+    if (metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_begin(raw) != 0) return error.SkipZigTest;
+    defer metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_abort(raw);
+    var context = contracts.AttentionContext{ .mode = .paged_decode, .query_sequence_len = 1, .kv_sequence_len = 2, .total_sequence_len = 2, .kv_batch = &views };
+    const duplicate = [_]contracts.KvBatchView{ views[1], views[1] };
+    context.kv_batch = &duplicate;
+    try std.testing.expect(!try MetalKvStorage.tryAppendGroupedF16(raw, context, 1, width, .{ .handle = src, .byte_offset = 16, .byte_len = 2 * width * 4 }, .{ .handle = src, .byte_offset = 48, .byte_len = 2 * width * 4 }));
+    context.kv_batch = &views;
+    try std.testing.expect(try MetalKvStorage.tryAppendGroupedF16(raw, context, 1, width, k, v));
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_end(raw));
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_decode_runtime_submit_frame(raw));
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_decode_runtime_wait_frame(raw));
+    const actual = try owner.slotInfo(owner.global_layer_slots.get(0).?);
+    const oracle = try owner.slotInfo(owner.global_layer_slots.get(1).?);
+    try std.testing.expectEqual(@as(usize, 2), actual.tokens);
+    for ([_]?*anyopaque{ actual.encoded_key_handle, actual.v_handle }, [_]?*anyopaque{ oracle.encoded_key_handle, oracle.v_handle }, [_]usize{ 4, 12 }) |result, reference, source_at| {
+        var got: [width]f16 = undefined;
+        var expected: [width]f16 = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, result, old_id * 2 * width * 2, &got, @sizeOf(@TypeOf(got))));
+        for (got, input[0..width]) |x, y| try std.testing.expectEqual(@as(f16, @floatCast(y)), x);
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, result, (old_id * 2 + 1) * width * 2, &got, @sizeOf(@TypeOf(got))));
+        for (got, input[width .. 2 * width]) |x, y| try std.testing.expectEqual(@as(f16, @floatCast(y)), x);
+        for (views, 0..) |view, row| {
+            const physical_page = storage.blockTable(view.kv_cache.sequence_id).?.last().?;
+            const off = (physical_page * 2 + 1) * width * 2;
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, result, off, &got, @sizeOf(@TypeOf(got))));
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, reference, off, &expected, @sizeOf(@TypeOf(expected))));
+            try std.testing.expectEqualSlices(f16, &expected, &got);
+            for (got, input[source_at + row * width ..][0..width]) |x, y| try std.testing.expectEqual(@as(f16, @floatCast(y)), x);
+        }
+    }
 }
 
 test "Metal zero-growth encoded KV COW fences all planes once and preserves exact source pages" {
@@ -3097,6 +3303,8 @@ test "Metal cold KV bank prefunds sparse planes failure atomically and reuses ac
             bank.store.?.allocator = failing.allocator();
             defer bank.store.?.allocator = old_allocator;
             const prepared_attention = (try MetalKvStorage.prepareDecodeAttention(&runtime, raw, attention, 1, 1, 64)) orelse return error.MissingPreparedAttention;
+            try std.testing.expect(!try MetalKvStorage.allowsAttentionDestination(&runtime, raw, longest, attention.layer_index, prepared_attention.keys));
+            try std.testing.expect(!try MetalKvStorage.allowsAttentionDestination(&runtime, raw, longest, attention.layer_index, prepared_attention.values));
             var foreign = runtime; // Non-owning metadata copy, never deinitialized.
             foreign.storage.ptr = @ptrFromInt(16);
             var foreign_attention = attention;
@@ -3105,6 +3313,7 @@ test "Metal cold KV bank prefunds sparse planes failure atomically and reuses ac
             // Genuine canonical hook + identical sequence IDs cannot attest an
             // unrelated host owner. Reject before table/host callback access.
             try std.testing.expect((try MetalKvStorage.prepareDecodeAttention(&foreign, raw, foreign_attention, 1, 1, 64)) == null);
+            try std.testing.expect(!try MetalKvStorage.allowsAttentionDestination(&foreign, raw, longest, attention.layer_index, @ptrCast(raw)));
             var wrong_pool = attention;
             wrong_pool.kv_cache.?.pool_id = runtime.poolId() + 1;
             try std.testing.expectError(error.InvalidPoolId, MetalKvStorage.prepareDecodeAttention(&runtime, raw, wrong_pool, 1, 1, 64));
@@ -3136,10 +3345,20 @@ test "Metal cold KV bank prefunds sparse planes failure atomically and reuses ac
             defer backend.free(k);
             const v = try backend.ensureDeviceResidentOwned(try backend.fromFloat32Shape(values[7 * 64 ..], &.{ 1, 64 }));
             defer backend.free(v);
-            const result = try backend.gqaPagedAttention(q, k, v, null, attention, 1, 1, 1, 64);
-            defer backend.free(result);
+            const Compute = @import("../ops/metal_compute.zig").MetalCompute;
+            try std.testing.expect((try Compute.tryPagedAttentionOutput(&backend, q, k, v, null, attention, 1, 1, 1, 64, q)) == null);
+            const ordinary = try backend.gqaPagedAttention(q, k, v, null, attention, 1, 1, 1, 64);
+            defer backend.free(ordinary);
+            const destination = (try backend.allocUninitF32Shape(&.{ 1, 64 })) orelse return error.TestUnexpectedResult;
+            defer backend.free(destination);
+            const result = (try Compute.tryPagedAttentionOutput(&backend, q, k, v, null, attention, 1, 1, 1, 64, destination)) orelse return error.TestUnexpectedResult;
+            defer if (result != destination) backend.free(result);
+            try std.testing.expectEqual(destination, result);
+            const reference = try backend.toFloat32(ordinary, a);
+            defer a.free(reference);
             const actual = try backend.toFloat32(result, a);
             defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, reference, actual);
             for (actual, 0..) |got, column| {
                 var expected: f64 = 0;
                 for (0..8) |row| expected += values[row * 64 + column];

@@ -56,6 +56,23 @@ fn copyImpl(
     known_shape: ?[]const i64,
     allow_untyped_float32: bool,
 ) !CT {
+    try from.checkExecutionControl();
+    try to.checkExecutionControl();
+    const result = try receive(allocator, value, from, to, known_shape, allow_untyped_float32);
+    errdefer to.free(result);
+    try from.checkExecutionControl();
+    try to.checkExecutionControl();
+    return result;
+}
+
+fn receive(
+    allocator: std.mem.Allocator,
+    value: CT,
+    from: *const ComputeBackend,
+    to: *const ComputeBackend,
+    known_shape: ?[]const i64,
+    allow_untyped_float32: bool,
+) !CT {
     const trace = platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_TRANSFERS", false);
     if (trace) std.debug.print("graph_executor_transfer_stage: begin from={s} to={s}\n", .{ @tagName(from.kind()), @tagName(to.kind()) });
     if (try to.copyTensorFromBackend(from, value)) |copied| return copied;
@@ -106,18 +123,15 @@ fn copyImpl(
     const shape_i32 = try tensorShapeI32(allocator, shape_i64, &inline_dimensions);
     defer if (shape_i64.len > inline_dimensions.len) allocator.free(shape_i32);
     if (trace) std.debug.print("graph_executor_transfer_stage: shape_i32={any}\n", .{shape_i32});
-    const transferred = try copyFloat32(allocator, value, from, to, shape_i32);
-    errdefer to.free(transferred);
-    if (trace) std.debug.print("graph_executor_transfer_stage: from_float32_shape_done\n", .{});
-    if (comptime build_options.enable_metal) if (to.kind() == .metal) {
-        if (try @import("../ops/metal_compute.zig").MetalCompute.makeDeviceResident(to, transferred)) |device_transferred| {
-            if (device_transferred != transferred) to.free(transferred);
-            if (trace) std.debug.print("graph_executor_transfer_stage: made_metal_device_resident\n", .{});
-            return device_transferred;
+    if (to.vtable.receiveFloat32) |receive_float| {
+        var count: usize = 1;
+        for (shape_i32) |dim| {
+            if (dim < 0) return error.InvalidShape;
+            count = std.math.mul(usize, count, @intCast(dim)) catch return error.InvalidShape;
         }
-    };
-    if (trace) std.debug.print("graph_executor_transfer_stage: end host_resident\n", .{});
-    return transferred;
+        if (try receive_float(to, from, value, shape_i32, count)) |tensor| return tensor;
+    }
+    return copyFloat32(allocator, value, from, to, shape_i32);
 }
 
 /// Stage the host F32 operands required by the Metal dynamic projection path.
@@ -226,4 +240,35 @@ test "exact Native integer transfer borrows bytes without allocating temporary s
     const empty_copy = try copyWithKnownShape(failing.allocator(), empty, &source, &target, wide_empty_shape);
     defer target.free(empty_copy);
     try std.testing.expect((try target.tensorShapeMatches(empty_copy, wide_empty_shape)).?);
+}
+
+test "Native takes ownership of the producer's F32 download and rejects a wrong element count" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    var context = try Context.init(a, .native, std.testing.io);
+    defer context.deinit(a);
+    const target = context.computeBackend();
+    const Download = struct {
+        ptr: ?[*]f32 = null,
+        fn read(ctx: *anyopaque, _: CT, allocator: std.mem.Allocator) ![]f32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const data = try allocator.dupe(f32, &.{ -1, 7 });
+            self.ptr = data.ptr;
+            return data;
+        }
+    };
+    var download = Download{};
+    var vt = target.vtable.*;
+    vt.hostFloat32Read = null;
+    vt.kernels = null;
+    vt.toFloat32 = Download.read;
+    const source = ComputeBackend{ .ptr = &download, .vtable = &vt };
+    const receive_float = target.vtable.receiveFloat32.?;
+    const value = (try receive_float(&target, &source, @ptrFromInt(8), &.{2}, 2)).?;
+    defer target.free(value);
+    const host = (try target.hostFloat32Read(value)).?;
+    try std.testing.expectEqual(@intFromPtr(download.ptr.?), @intFromPtr(host.ptr));
+    try std.testing.expectEqualSlices(f32, &.{ -1, 7 }, host);
+    try std.testing.expectError(error.InvalidShape, receive_float(&target, &source, @ptrFromInt(8), &.{3}, 3));
 }

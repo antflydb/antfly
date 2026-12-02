@@ -376,6 +376,9 @@ pub const Context = struct {
     io: Io,
     request: *Request,
     response: ResponseBuilder,
+    /// Listener serving this request. Borrowed only during dispatch. Synthetic
+    /// requests have no transport owner or listener-scoped metrics.
+    serving_listener: ?*const Server = null,
     params: []const RouteParam = &.{},
     /// Borrowed opaque value associated with the matched route.
     route_data: ?*anyopaque = null,
@@ -2444,6 +2447,7 @@ pub const Server = struct {
             }
 
             var ctx = Context.init(self.allocator, self.io, &req);
+            ctx.serving_listener = self;
             ctx.max_file_size = self.config.max_file_size;
             ctx.max_request_body_size = resolveRequestBodyLimit(self, req.method, req.uri.path) orelse self.config.max_body_size;
             req.body_budget = &self.body_budget;
@@ -3227,6 +3231,7 @@ pub const Server = struct {
     /// Shared between normal H2 streams (from HPACK) and h2c upgrade (from HTTP/1.1).
     fn routeAndRespondH2(self: *Self, h2: *H2Connection, sock: *Socket, stream_id: u31, req: *Request, body_reader: ?*Context.H2StreamReader) !void {
         var ctx = Context.init(self.allocator, self.io, req);
+        ctx.serving_listener = self;
         ctx.max_file_size = self.config.max_file_size;
         ctx.max_request_body_size = resolveRequestBodyLimit(self, req.method, req.uri.path) orelse self.config.max_body_size;
         req.body_budget = &self.body_budget;

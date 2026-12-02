@@ -342,6 +342,55 @@ fn validateExpertProjection(header: *const safetensors.Header, config: TextConfi
     }
 }
 
+/// The released layout names a single shard in the index. Preparation and
+/// construction must select the same source even when other files share its directory.
+pub fn resolveShard(allocator: std.mem.Allocator, index: []const u8) ![]u8 {
+    var artifacts = try safetensors.inspectArtifactDependencies(allocator, null, index);
+    defer artifacts.deinit();
+    if (artifacts.paths.len != 2 or !std.mem.eql(u8, std.fs.path.basename(artifacts.paths[1]), shard_name))
+        return error.UnsupportedInkling2Checkpoint;
+    return allocator.dupe(u8, artifacts.paths[1]);
+}
+
+/// Metal copies borrowed mapped spans sequentially into shared weight buffers.
+/// The projection slabs, including vision Q/K/V, receive one source tensor at
+/// a time. Retained device weights are charged separately. Measure the same
+/// parser and interval validation as construction, without touching tensor data.
+pub fn mappedMetalStagingBytes(allocator: std.mem.Allocator, config_path: []const u8, shard_path: []const u8) !?usize {
+    var metadata: @import("../runtime/bounded_allocator.zig").BoundedAllocator = .{ .backing = allocator, .limit = metal_load_metadata_bytes };
+    var source = Checkpoint.openFiles(metadata.allocator(), config_path, shard_path) catch |err| {
+        if (err == error.OutOfMemory and metadata.denied) return null;
+        return err;
+    };
+    defer source.deinit();
+    return try mappedStagingPeak(&source.reader.header, metadata.live, metadata.peak);
+}
+
+fn mappedStagingPeak(header: *const safetensors.Header, live_metadata: usize, peak_metadata: usize) !usize {
+    var largest: usize = 0;
+    var tensors = header.tensors.valueIterator();
+    while (tensors.next()) |tensor| {
+        const extent = std.math.cast(usize, tensor.data_end - tensor.data_start) orelse return error.ResourceLimitExceeded;
+        largest = @max(largest, extent);
+    }
+    const copying = try std.math.add(usize, live_metadata, largest);
+    // Use the same runtime and Metal metadata allowance as the GGUF loader.
+    return std.math.add(usize, @max(copying, peak_metadata), metal_load_metadata_bytes);
+}
+
+pub const metal_load_metadata_bytes = 64 * 1024 * 1024;
+
+test "Metal mapped checkpoint staging counts one live transfer and the parser high water" {
+    const a = std.testing.allocator;
+    var header: safetensors.Header = .{ .allocator = a, .tensors = .empty, .metadata = .empty };
+    defer header.tensors.deinit(a);
+    try header.tensors.put(a, "embedding", .{ .dtype = .bf16, .shape = &.{4}, .data_start = 0, .data_end = 8 });
+    try header.tensors.put(a, "projection", .{ .dtype = .bf16, .shape = &.{3}, .data_start = 8, .data_end = 14 });
+    try std.testing.expectEqual(metal_load_metadata_bytes + 12, try mappedStagingPeak(&header, 4, 6));
+    try std.testing.expectEqual(metal_load_metadata_bytes + 24, try mappedStagingPeak(&header, 4, 24));
+    try std.testing.expectError(error.Overflow, mappedStagingPeak(&header, std.math.maxInt(usize), 0));
+}
+
 pub const Checkpoint = struct {
     config: std.json.Parsed(Config),
     reader: safetensors.MMapReader,

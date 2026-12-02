@@ -452,6 +452,16 @@ pub const ExecutionLane = struct {
         unreachable;
     }
 
+    /// Maintenance never queues, overtakes a waiter, or waits for itself.
+    pub fn tryAcquireIdle(self: *ExecutionLane) ?Lease {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (self.owned or self.head != null) return null;
+        self.owned = true;
+        self.acquisitions += 1;
+        return .{ .lane = self };
+    }
+
     pub fn acquire(self: *ExecutionLane, control: InferenceExecutionControl) !Lease {
         return self.acquireWithPriority(control, false);
     }

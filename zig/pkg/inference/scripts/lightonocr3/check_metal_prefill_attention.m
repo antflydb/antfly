@@ -136,11 +136,12 @@ static int check(termite_metal_decode_runtime *r, size_t n, size_t prefix, size_
             const bool short_shape = n < 128 && kv >= 256 && page % 16 == 0 &&
                 ((heads == 16 && n >= 32) || (heads == 8 && n >= 64));
             const bool short_direct = short_shape && (mode == 1 || mode == 5 || mode == 6);
-            const bool eligible = (n >= 128 || short_direct) && n <= 2048 && kv <= 4096;
+            const bool direct = (mode == 1 || mode == 5 || mode == 6) && page % 16 == 0;
+            const bool eligible = (n >= 128 || short_direct) && (n <= 2048 || direct) && kv <= 4096;
             if (r->lightonocr3_prefill_attention_mpp_dispatches - before !=
                 ((mode == 1 || mode >= 5) && eligible ? 1 : 0))
                 return 8;
-            const bool expected_direct = eligible && (mode == 1 || mode == 5 || mode == 6) && page % 16 == 0;
+            const bool expected_direct = eligible && direct;
             if (r->lightonocr3_prefill_attention_direct_dispatches - before_direct !=
                 (expected_direct ? 1 : 0))
                 return 15;
@@ -251,7 +252,7 @@ int main(int argc, const char **argv) {
             return 2;
         setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP", "1", 1);
         const bool benchmark = argc == 2 && strcmp(argv[1], "--benchmark") == 0;
-        const size_t lengths[] = {8, 17, 65, 127, 128, 129, 432, 662, 1024, 2048};
+        const size_t lengths[] = {8, 17, 65, 127, 128, 129, 432, 662, 1024, 2048, 2049, 4029, 4096};
         for (size_t h = 8; h <= 16; h += 8)
             for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
                 int rc = check(r, lengths[i], 0, h, 128, false, 0, benchmark);
@@ -262,6 +263,8 @@ int main(int argc, const char **argv) {
             }
         if (!benchmark)
             for (size_t h = 8; h <= 16; h += 8) {
+                if (check(r, 4029, 67, h, 16, true, 0, false) || check(r, 4029, 68, h, 16, true, 0, false))
+                    return 37;
                 if (check(r, 129, 63, h, 16, true, 0, false) || check(r, 432, 129, h, 128, true, 0, false))
                     return 30;
                 for (int poison = 1; poison <= 4; poison++)

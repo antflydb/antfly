@@ -19,7 +19,25 @@ const Buffer = @import("buffer.zig").DeviceBuffer;
 const Context = @import("context.zig").CudaContext;
 const Lt = @import("cublaslt.zig").CublasLt;
 const Kernels = @import("kernels.zig").KernelModule;
-pub const Plan = struct { staged: usize, wide: usize, narrow: usize, temporary_bytes: usize, gemm_output_bytes: usize };
+pub const Plan = struct {
+    staged: usize,
+    wide: usize,
+    narrow: usize,
+    temporary_bytes: usize,
+    gemm_output_bytes: usize,
+
+    // The up projection finishes reading the staged input before GELU writes
+    // its activation. GELU finishes reading the first dot before the down
+    // projection writes its result. Each lane is reused in stream order.
+    pub fn bind(self: Plan, bank: Buffer, input_mirror: ?Buffer) ![4]Buffer {
+        return .{
+            input_mirror orelse try bank.borrowRange(0, self.staged),
+            try bank.borrowRange(self.wide, self.gemm_output_bytes),
+            try bank.borrowRange(0, self.wide),
+            try bank.borrowRange(self.wide, self.narrow),
+        };
+    }
+};
 pub fn plan(rows: usize, hidden: usize, intermediate: usize) ?Plan {
     return planWithFloatDot(rows, hidden, intermediate, false);
 }
@@ -29,7 +47,7 @@ pub fn planWithFloatDot(rows: usize, hidden: usize, intermediate: usize, float_d
     const wide = rows * intermediate * 2;
     const narrow = rows * hidden * 4;
     const dot = wide * @as(usize, if (float_dot) 2 else 1);
-    return .{ .staged = staged, .wide = wide, .narrow = narrow, .temporary_bytes = staged + dot + wide + narrow, .gemm_output_bytes = dot };
+    return .{ .staged = staged, .wide = wide, .narrow = narrow, .temporary_bytes = wide + dot, .gemm_output_bytes = dot };
 }
 fn check(buffer: Buffer, bytes: usize) !void {
     if (buffer.ptr == 0 or buffer.len < bytes) return error.InvalidCudaState;
@@ -82,7 +100,7 @@ fn bits16(x: f32) u16 {
 
 test "GLiNER BF16 FFN bounds temporary allocations" {
     const p = plan(4096, 1024, 4096).?;
-    try std.testing.expectEqual(@as(usize, 88 * 1024 * 1024), p.temporary_bytes);
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), p.temporary_bytes);
     try std.testing.expect(plan(4097, 1024, 4096) == null);
     try std.testing.expect(plan(128, 768, 2048) == null);
     const float_dot = planWithFloatDot(4096, 1024, 4096, true).?;
@@ -143,9 +161,10 @@ test "GLiNER BF16 FFN CPU oracle includes bias GELU residual and norm" {
             try v.copyFromHost(&ctx, std.mem.sliceAsBytes(host));
         }
     }
-    var temporary: [4]Buffer = @splat(.{});
-    defer for (&temporary) |*v| v.free(&ctx);
-    for (&temporary, [_]usize{ p.staged, p.wide * 2, p.wide, p.narrow }) |*v, n| v.* = try Buffer.alloc(&ctx, n);
+    const widest = planWithFloatDot(rows, h, intermediate, true).?;
+    var bank = try Buffer.alloc(&ctx, widest.temporary_bytes);
+    defer bank.free(&ctx);
+    const temporary = try widest.bind(bank, null);
     var output = try Buffer.alloc(&ctx, p.narrow);
     defer output.free(&ctx);
     var workspace = try Buffer.alloc(&ctx, @import("gliner25_bf16_attention.zig").workspace_limit);
@@ -159,11 +178,14 @@ test "GLiNER BF16 FFN CPU oracle includes bias GELU residual and norm" {
         try ctx.synchronize();
         if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) {
             const baseline = try temp.dupe(f32, actual);
-            // The first call already staged the exact BF16 input in temporary[0].
-            try run(&ctx, &lt, &kernels, workspace, output, temporary, inputs, true, temporary[0], rows, h, intermediate, 1e-5, exact);
+            var native_input = try Buffer.alloc(&ctx, p.staged);
+            defer native_input.free(&ctx);
+            try kernels.launchF32ToBf16(&ctx, native_input, inputs[0], rows * h);
+            const mirrored = try p.bind(bank, native_input);
+            try run(&ctx, &lt, &kernels, workspace, output, mirrored, inputs, true, native_input, rows, h, intermediate, 1e-5, exact);
             try output.copyToHost(&ctx, std.mem.sliceAsBytes(actual));
             const mirror = try temp.alloc(u16, rows * h);
-            try temporary[0].copyToHost(&ctx, std.mem.sliceAsBytes(mirror));
+            try native_input.copyToHost(&ctx, std.mem.sliceAsBytes(mirror));
             try ctx.synchronize();
             for (actual, baseline, mirror) |got, original, quantized| {
                 try std.testing.expectEqual(@as(u32, @bitCast(original)), @as(u32, @bitCast(got)));

@@ -69,7 +69,13 @@ pub fn finishWithReuseDigest(a: A, io: std.Io, root: []const u8, request: Reques
         if (std.mem.eql(u8, file.path, "query-cut.json") or std.mem.eql(u8, file.path, "query-remote.json")) continue;
         try files.append(pa, file);
     }
-    const bytes = try std.json.Stringify.valueAlloc(pa, Manifest{ .request = request, .namespace = namespace, .sequence = sequence, .files = files.items, .reuse_digest = reuse_digest }, .{});
+    try writeManifest(pa, io, root, .{ .request = request, .namespace = namespace, .sequence = sequence, .files = files.items, .reuse_digest = reuse_digest });
+}
+
+/// The caller supplies an arena and the immutable extents of the checkpoint.
+/// Lite keeps mutable reader registration files beside its sealed image.
+pub fn writeManifest(pa: A, io: std.Io, root: []const u8, manifest: Manifest) !void {
+    const bytes = try std.json.Stringify.valueAlloc(pa, manifest, .{});
     if (bytes.len > backup.max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
     _ = try backup.writeFileDurable(io, try std.fmt.allocPrint(pa, "{s}/query-cut.json", .{root}), bytes);
     try fs_paths.syncDirPortable(io, root);

@@ -139,6 +139,95 @@ pub fn gatherRows(comptime T: type, src: []const T, sv: Rows, ids: []const u32, 
     for (ids, 0..) |id, r| copyRow(T, src, sv, id, dst, dv, r);
 }
 
+/// Copy a logical range from a row-major, strided or broadcast view into
+/// dense storage. A null start requires the whole view. Source and output
+/// are disjoint. Repetition is an explicit host-view representation.
+pub const AffineBounds = enum { strict, repeat_whole_buffer, wrap };
+pub fn copyAffineF32(comptime bounds: AffineBounds, data: []const f32, base: usize, shape: []const i64, strides: []const usize, start: ?usize, output: []align(1) f32) !void {
+    var dense: [8]usize = undefined;
+    if (shape.len > dense.len or shape.len != strides.len or data.len == 0) return error.InvalidTensorShape;
+    var count: usize = 1;
+    var last = base;
+    var axis = shape.len;
+    while (axis > 0) {
+        axis -= 1;
+        const extent = std.math.cast(usize, shape[axis]) orelse return error.InvalidTensorShape;
+        if (extent == 0) return error.InvalidTensorShape;
+        dense[axis] = count;
+        count = std.math.mul(usize, count, extent) catch return error.InvalidTensorShape;
+        last = try std.math.add(usize, last, try std.math.mul(usize, extent - 1, strides[axis]));
+    }
+    const offset = start orelse 0;
+    if ((start == null and output.len != count) or offset > count or output.len > count - offset) return error.InvalidTensorShape;
+    if (last >= data.len) switch (bounds) {
+        .strict => return error.InvalidTensorShape,
+        .repeat_whole_buffer => if (count <= data.len or count % data.len != 0) return error.InvalidTensorShape,
+        .wrap => {},
+    };
+    var axes = shape.len;
+    var span: usize = 1;
+    var step: usize = 1;
+    while (axes > 0) {
+        const d = axes - 1;
+        const extent: usize = @intCast(shape[d]);
+        if (extent > 1) {
+            if (span == 1) step = strides[d] else if (strides[d] != (std.math.mul(usize, span, step) catch break)) break;
+        }
+        span *= extent;
+        axes = d;
+    }
+    var written: usize = 0;
+    while (written < output.len) {
+        var remainder = offset + written;
+        var source = base;
+        for (strides[0..axes], dense[0..axes]) |stride, divisor| {
+            const coordinate = remainder / divisor;
+            remainder %= divisor;
+            source += coordinate * stride;
+        }
+        source += remainder * step;
+        var n = @min(span - remainder, output.len - written);
+        if (bounds != .strict and last >= data.len) {
+            if (source >= data.len) source %= data.len;
+            if (step != 0) n = @min(n, 1 + (data.len - 1 - source) / step);
+        }
+        const dest = output[written..][0..n];
+        switch (step) {
+            0 => @memset(dest, data[source]),
+            1 => @memcpy(dest, data[source..][0..n]),
+            else => for (dest, 0..) |*value, i| {
+                value.* = data[source + i * step];
+            },
+        }
+        written += n;
+    }
+}
+
+test "affine copies preserve slice offsets and distinct repeated backing bounds" {
+    const data = [_]f32{ 1, 2, 3, 4 };
+    var out: [5]f32 = @splat(-1);
+    try std.testing.expectError(error.InvalidTensorShape, copyAffineF32(.strict, &data, 2, &.{ 2, 4 }, &.{ 4, 1 }, 1, &out));
+    try std.testing.expectEqual([_]f32{ -1, -1, -1, -1, -1 }, out);
+    try copyAffineF32(.repeat_whole_buffer, &data, 2, &.{ 2, 4 }, &.{ 4, 1 }, 1, &out);
+    try std.testing.expectEqual([_]f32{ 4, 1, 2, 3, 4 }, out);
+    try std.testing.expectError(error.InvalidTensorShape, copyAffineF32(.repeat_whole_buffer, &data, 1, &.{5}, &.{1}, null, &out));
+    try copyAffineF32(.wrap, &data, 1, &.{5}, &.{1}, null, &out);
+    try std.testing.expectEqual([_]f32{ 2, 3, 4, 1, 2 }, out);
+    try std.testing.expectError(error.Overflow, copyAffineF32(.wrap, &data, std.math.maxInt(usize), &.{5}, &.{1}, null, &out));
+    try std.testing.expectEqual([_]f32{ 2, 3, 4, 1, 2 }, out);
+
+    // Enumerate small dense, transposed, broadcast, and wrapping layouts.
+    // A partial copy can cross both a logical row and the backing boundary.
+    for (0..5) |row_stride| for (0..5) |column_stride| for (0..4) |base| {
+        var actual: [4]f32 = undefined;
+        try copyAffineF32(.wrap, &data, base, &.{ 2, 3 }, &.{ row_stride, column_stride }, 1, &actual);
+        for (actual, 1..) |value, flat| {
+            const index = base + (flat / 3) * row_stride + (flat % 3) * column_stride;
+            try std.testing.expectEqual(data[index % data.len], value);
+        }
+    };
+}
+
 pub const Element = enum { f32, f16, u32, i32 };
 pub const Copy = struct { name: []const u8, element: Element = .f32, gather: bool = false, threads: u32 = 256 };
 

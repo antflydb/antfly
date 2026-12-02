@@ -140,7 +140,69 @@ pub const MappedHostBuffer = struct {
 };
 
 /// Byte range relative to a planned device allocation.
-pub const ByteSpan = struct { offset: usize = 0, bytes: usize = 0 };
+pub const ByteSpan = struct {
+    offset: usize = 0,
+    bytes: usize = 0,
+
+    pub fn append(cursor: *usize, bytes: usize, comptime alignment: usize) !ByteSpan {
+        const offset = try alignedEnd(cursor.*, alignment);
+        cursor.* = try std.math.add(usize, offset, bytes);
+        return .{ .offset = offset, .bytes = bytes };
+    }
+
+    pub fn view(self: ByteSpan, parent: DeviceBuffer) !DeviceBuffer {
+        if (self.bytes == 0) return .{};
+        return parent.borrowRange(self.offset, self.bytes);
+    }
+
+    pub fn alignedEnd(bytes: usize, comptime alignment: usize) !usize {
+        const padded = try std.math.add(usize, bytes, alignment - 1);
+        return std.mem.alignBackward(usize, padded, alignment);
+    }
+};
+
+/// A fixed set of disjoint command workspace ranges. Preserve CUDA allocation
+/// alignment for consumers such as cuBLASLt, including when binding a subarena.
+pub fn WorkspaceLayout(comptime roles: anytype) type {
+    const named = @TypeOf(roles) == type;
+    const count = if (named) std.enums.values(roles).len else roles;
+    const Lengths = if (named) std.EnumArray(roles, usize) else [count]usize;
+    return struct {
+        spans: [count]ByteSpan,
+        bytes: usize,
+        const Self = @This();
+        const Views = [count]DeviceBuffer;
+
+        pub fn init(lengths: Lengths) !Self {
+            var result: Self = .{ .spans = undefined, .bytes = 0 };
+            for (&result.spans, if (named) lengths.values else lengths) |*span, length| {
+                span.* = if (length == 0) .{} else try ByteSpan.append(&result.bytes, length, DeviceBuffer.allocation_alignment);
+            }
+            return result;
+        }
+
+        pub fn bind(self: *const Self, backing: DeviceBuffer) !Views {
+            if (backing.len < self.bytes or backing.ptr % DeviceBuffer.allocation_alignment != 0) return error.InvalidShape;
+            var views: Views = undefined;
+            for (&views, self.spans) |*view, span| view.* = try span.view(backing);
+            return views;
+        }
+    };
+}
+
+test "CUDA command workspace uses aligned, exact, borrowed role views" {
+    const Role = enum { first, absent, last };
+    const layout = try WorkspaceLayout(Role).init(.init(.{ .first = 7, .absent = 0, .last = 4 }));
+    try std.testing.expectEqual(260, layout.bytes);
+    const bank: DeviceBuffer = .{ .ptr = 4096, .len = 260 };
+    const views = try layout.bind(bank);
+    try std.testing.expect(views[0].borrowed and views[2].borrowed);
+    try std.testing.expectEqualDeep(DeviceBuffer{}, views[1]);
+    try std.testing.expectEqual(bank.ptr + 256, views[2].ptr);
+    try std.testing.expectEqual(4, views[2].len);
+    try std.testing.expectError(error.InvalidShape, layout.bind(.{ .ptr = 4096, .len = 259 }));
+    try std.testing.expectError(error.InvalidShape, layout.bind(.{ .ptr = 4097, .len = 260 }));
+}
 
 pub const DeviceBuffer = struct {
     pub const Purpose = @import("allocation_budget.zig").OwnedPurpose;
@@ -168,6 +230,12 @@ pub const DeviceBuffer = struct {
     /// Suballocations of a graph arena cannot be freed through an op's direct
     /// error cleanup. The arena owner alone releases their physical storage.
     borrowed: bool = false,
+    /// Only a descriptor handed out by the periodic workspace owns a lease.
+    /// A borrowed range, including a zero-offset range, carries neither field.
+    periodic_slot: u16 = 0,
+    periodic_ticket: u32 = 0,
+    /// Warm lifetime observations belong only to the allocated root.
+    observation_epoch: u32 = 0,
 
     pub fn alloc(ctx: *context_mod.CudaContext, len: usize) driver_mod.Error!DeviceBuffer {
         return allocWithPurpose(ctx, len, .unclassified);

@@ -156,22 +156,45 @@ pub fn centroid(a: std.mem.Allocator, examples: []const []const f32, dimensions:
     if (examples.len == 0 or !validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
     const out = try a.alloc(f32, dimensions);
     errdefer a.free(out);
+    if (examples.len == 1) {
+        if (examples[0].len < dimensions) return error.InvalidEmbeddingDimensions;
+        @memcpy(out, examples[0][0..dimensions]);
+        try normalizeSingleExample(out);
+        return out;
+    }
     @memset(out, 0);
     for (examples) |example| {
         if (example.len < dimensions) return error.InvalidEmbeddingDimensions;
-        var sq: f64 = 0;
-        for (example[0..dimensions]) |x| {
-            if (!std.math.isFinite(x)) return error.InvalidEmbeddingDecisionOutput;
-            sq += @as(f64, x) * x;
-        }
-        if (sq <= 0) return error.InvalidEmbeddingDecisionOutput;
-        for (out, example[0..dimensions]) |*dest, x| dest.* += @floatCast(@as(f64, x) / @sqrt(sq));
+        const norm = try exampleNorm(example[0..dimensions]);
+        for (out, example[0..dimensions]) |*dest, x| dest.* += @floatCast(@as(f64, x) / norm);
     }
+    try normalizeCentroidSum(out);
+    return out;
+}
+
+/// A single example has two rounding boundaries in centroid(): the
+/// normalized example is published as f32 before normalizing the sum.
+pub fn normalizeSingleExample(row: []f32) !void {
+    const norm = try exampleNorm(row);
+    for (row) |*x| x.* = 0 + @as(f32, @floatCast(@as(f64, x.*) / norm));
+    try normalizeCentroidSum(row);
+}
+
+fn exampleNorm(row: []const f32) !f64 {
+    var squares: f64 = 0;
+    for (row) |x| {
+        if (!std.math.isFinite(x)) return error.InvalidEmbeddingDecisionOutput;
+        squares += @as(f64, x) * x;
+    }
+    if (squares <= 0) return error.InvalidEmbeddingDecisionOutput;
+    return @sqrt(squares);
+}
+
+fn normalizeCentroidSum(out: []f32) !void {
     var sq: f64 = 0;
     for (out) |x| sq += @as(f64, x) * x;
     if (sq <= 1e-20) return error.InvalidEmbeddingDecisionOutput;
     for (out) |*x| x.* = @floatCast(@as(f64, x.*) / @sqrt(sq));
-    return out;
 }
 
 test "embeddinggemma2 decisions abstain on ties and threshold failures" {

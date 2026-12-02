@@ -194,16 +194,27 @@ pub const EncoderDecoderPipeline = struct {
                 try control.update(.executing, @intCast(step), @intCast(max_len));
             const dec_seq_len: usize = output_ids.items.len;
 
-            var row = numerical.step(dec_ids_i64[0..dec_seq_len], step, null, self.batch_dispatch) catch |err| switch (err) {
+            var row = numerical.stepSelecting(dec_ids_i64[0..dec_seq_len], step, null, self.batch_dispatch, .{
+                .context = self,
+                .accepts = struct {
+                    fn any(_: *const anyopaque, _: u32) bool {
+                        return true;
+                    }
+                }.any,
+                .seed_with_first = true,
+            }) catch |err| switch (err) {
                 error.InvalidLogitsShape => return error.LogitsSizeMismatch,
                 else => return err,
             };
             defer row.deinit();
             if (retire_encoder) numerical.retireEncoderAfterPrefill(encoder_outputs);
-            if (self.config.vocab_size == 0 or row.logits.len != self.config.vocab_size) return error.LogitsSizeMismatch;
-            var best: usize = 0;
-            for (row.logits[1..], 1..) |value, index| if (value > row.logits[best]) {
-                best = index;
+            const best: usize = row.token orelse scan: {
+                if (self.config.vocab_size == 0 or row.logits.len != self.config.vocab_size) return error.LogitsSizeMismatch;
+                var index: usize = 0;
+                for (row.logits[1..], 1..) |value, i| if (value > row.logits[index]) {
+                    index = i;
+                };
+                break :scan index;
             };
             const next_token = std.math.cast(i32, best) orelse return error.LogitsSizeMismatch;
             if (next_token == self.config.eos_token_id) break;
@@ -546,7 +557,17 @@ test "encoder decoder task shares actual resident and host route owner without c
         var encoded = try stage_runtime.encode(a, encoder, decoder, &.{pixels}, null, null);
         defer encoded.deinit(a);
         try std.testing.expect(encoded == .resident);
-        var host_encoded = stage_runtime.EncoderOutputs{ .host = try encoder.runWithControl(&.{pixels}, a, null) };
+        var host_diagnostics: @import("../execution/diagnostics.zig").Diagnostics = .{};
+        host_diagnostics.configure(true);
+        var host_encoder = encoder;
+        host_encoder.invocation_diagnostics = .{ .diagnostics = &host_diagnostics };
+        var host_decoder = decoder;
+        host_decoder.shared_compute_context = null;
+        var host_encoded = try stage_runtime.encode(a, host_encoder, host_decoder, &.{pixels}, null, null);
+        const report = host_diagnostics.snapshot().?.report.?.stage_placement.?;
+        try std.testing.expectEqual(.host_publication, report.transfer.?.transport);
+        try std.testing.expectEqual(host_encoded.host[0].data.len, report.transfer.?.logical_bytes);
+        try std.testing.expectEqual(@as(?usize, null), report.transfer.?.temporary_host_bytes);
         defer host_encoded.deinit(a);
         var task = EncoderDecoderPipeline{ .allocator = a, .encoder = encoder, .decoder = decoder, .owns_sessions = false, .config = .{ .vocab_size = 3, .max_length = 1, .decoder_start_token_id = 0, .eos_token_id = 2 } };
         var actual = try task.greedyDecodeOutputs(a, &encoded, &.{1}, 1, false);
@@ -555,6 +576,189 @@ test "encoder decoder task shares actual resident and host route owner without c
         defer expected.deinit();
         try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, actual.text_ids);
         try std.testing.expectEqualSlices(i32, expected.text_ids, actual.text_ids);
+        if (kind != .native) {
+            const independent = try imported.createSessionWithOptions(a, decoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred });
+            defer independent.close();
+            var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
+            diagnostics.configure(true);
+            var observed = encoder;
+            observed.invocation_diagnostics = .{ .diagnostics = &diagnostics };
+            var peer = try stage_runtime.encode(a, observed, independent, &.{pixels}, null, null);
+            const transfer = diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?;
+            try std.testing.expectEqual(.device_copy, transfer.transport);
+            try std.testing.expect(transfer.logical_bytes > 0 and transfer.receiver_backing_bytes.? >= transfer.logical_bytes);
+            try std.testing.expectEqual(0, transfer.temporary_host_bytes);
+            defer peer.deinit(a);
+            try std.testing.expect(peer == .resident);
+            try std.testing.expectEqual(independent.shared_compute_context.?.stableBackend(), peer.resident.values.backend);
+            var peer_task = task;
+            peer_task.decoder = independent;
+            var peer_result = try peer_task.greedyDecodeOutputs(a, &peer, &.{1}, 1, false);
+            defer peer_result.deinit();
+            try std.testing.expectEqualSlices(i32, expected.text_ids, peer_result.text_ids);
+
+            var controller = @import("../runtime/root.zig").tier.memory.AdmissionController{};
+            defer controller.deinit();
+            var budgeted = independent;
+            budgeted.run_admission = .{ .controller = &controller, .backend_class = .gpu, .limits = .{ .backend_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
+            try std.testing.expectError(error.ResourceLimitExceeded, stage_runtime.encode(a, encoder, budgeted, &.{pixels}, null, null));
+            try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
+            budgeted.run_admission.?.limits.backend_limit_bytes = 1024 * 1024;
+            {
+                var retained = try stage_runtime.encode(a, encoder, budgeted, &.{pixels}, null, null);
+                defer retained.deinit(a);
+                try std.testing.expect(retained == .resident and retained.resident.values.resource_lease != null);
+                const bytes = retained.resident.values.resource_lease.?.amounts.backend_scratch_bytes;
+                try std.testing.expect(bytes > 0);
+                try std.testing.expectEqual(bytes, controller.snapshot().backend_scratch_bytes);
+            }
+            try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
+
+            const cpu_decoder = try imported.createSessionWithOptions(a, decoder_path, .native, .{ .graph_runtime_strategy = .compiled_preferred });
+            defer cpu_decoder.close();
+            var downloaded = try stage_runtime.encode(a, observed, cpu_decoder, &.{pixels}, null, null);
+            try std.testing.expectEqual(.download, diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?.transport);
+            defer downloaded.deinit(a);
+            try std.testing.expect(downloaded == .resident);
+            try std.testing.expectEqual(cpu_decoder.shared_compute_context.?.stableBackend(), downloaded.resident.values.backend);
+            peer_task.decoder = cpu_decoder;
+            var cpu_result = try peer_task.greedyDecodeOutputs(a, &downloaded, &.{1}, 1, false);
+            defer cpu_result.deinit();
+            try std.testing.expectEqualSlices(i32, expected.text_ids, cpu_result.text_ids);
+
+            const cpu_encoder = try imported.createSessionWithOptions(a, encoder_path, .native, .{ .graph_runtime_strategy = .compiled_preferred });
+            defer cpu_encoder.close();
+            // A strided host activation cannot be borrowed as a dense slice.
+            // Gather it once in logical order before submitting the upload.
+            const cpu = cpu_encoder.shared_compute_context.?.stableBackend();
+            const raw = try cpu.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 });
+            defer cpu.free(raw);
+            const transposed = try cpu.primTranspose(raw, &.{ 1, 0 }, &.{ 2, 3 });
+            defer cpu.free(transposed);
+            var handles = [_]@import("../ops/ops.zig").CT{transposed};
+            const source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &handles, .backend = cpu, .allocator = a };
+            const transfer_stage = @import("../execution/stage_transfer.zig");
+            const gpu = decoder.shared_compute_context.?.stableBackend();
+            try std.testing.expect(transfer_stage.supported(cpu, gpu) and transfer_stage.supported(gpu, cpu));
+            try std.testing.expect(!transfer_stage.supported(gpu, gpu));
+            var copied_table = gpu.vtable.*;
+            std.mem.doNotOptimizeAway(&copied_table);
+            var foreign = gpu.*;
+            foreign.vtable = &copied_table;
+            foreign.ptr = @ptrFromInt(16);
+            try std.testing.expect(!transfer_stage.supported(cpu, &foreign) and !transfer_stage.supported(&foreign, gpu));
+            var no_receiver = decoder;
+            no_receiver.shared_compute_context = null;
+            const declined = try transfer_stage.copy(a, .{ .resident = &source }, &.{ 3, 2 }, cpu_encoder, no_receiver, null);
+            try std.testing.expectEqual(@import("../execution/diagnostics.zig").StagePlacement.Reason.no_destination_context, declined.declined);
+            var producer = cpu_encoder;
+            producer.invocation_diagnostics = observed.invocation_diagnostics;
+            if (kind == .metal) producer.run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
+            var copied = switch (try transfer_stage.copy(a, .{ .resident = &source }, &.{ 3, 2 }, producer, decoder, null)) {
+                .transferred => |result| result,
+                .declined => return error.TestUnexpectedResult,
+            };
+            {
+                const resident = &copied.values;
+                defer resident.deinit();
+                const movements = copied.transfer.observed_transfers orelse return error.MissingStageTransferObservation;
+                try std.testing.expectEqual(6 * @sizeOf(f32), movements.upload_bytes);
+                if (kind == .metal) {
+                    try std.testing.expectEqual(.upload, copied.transfer.transport);
+                    try std.testing.expectEqual(0, copied.transfer.temporary_host_bytes);
+                } else {
+                    try std.testing.expectEqual(.host_bridge, copied.transfer.transport);
+                    try std.testing.expectEqual(6 * @sizeOf(f32), copied.transfer.temporary_host_bytes);
+                }
+                const values = try resident.backend.toFloat32(resident.outputs[0], a);
+                defer a.free(values);
+                try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, values);
+            }
+            if (kind == .cuda) {
+                // Three DMA ranges cross the staging wrap. Cancellation after
+                // the first range must drain its event before refund and retry.
+                const audit_mod = @import("../execution/transfer_audit.zig");
+                const staging_limit = gpu.vtable.kernels.?.stage_storage.?.gather.?.staging_limit_bytes;
+                const columns = staging_limit / (2 * @sizeOf(f32)) + 3;
+                const data = try a.alloc(f32, 2 * columns);
+                defer a.free(data);
+                for (data, 0..) |*v, i| v.* = @floatFromInt(i);
+                const base = try cpu.fromFloat32Shape(data, &.{ 2, @intCast(columns) });
+                defer cpu.free(base);
+                const logical = try cpu.primTranspose(base, &.{ 1, 0 }, &.{ 2, @intCast(columns) });
+                defer cpu.free(logical);
+                var items = [_]@import("../ops/ops.zig").CT{logical};
+                const large_source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = cpu, .allocator = a };
+                var staging_controller: @import("../runtime/tier/memory.zig").AdmissionController = .{};
+                producer.run_admission = .{ .controller = &staging_controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = staging_limit }, .static_workspace_bytes = 0, .check_live_memory = false };
+                const CancelAfterUpload = struct {
+                    fn check(context: ?*anyopaque) !void {
+                        const audit: *audit_mod.Audit = @ptrCast(@alignCast(context.?));
+                        if (audit.upload_calls != 0) return error.Cancelled;
+                    }
+                };
+                {
+                    var audit: audit_mod.Audit = .{};
+                    try audit_mod.begin(&audit);
+                    defer audit_mod.end();
+                    try std.testing.expectError(error.Cancelled, transfer_stage.copy(a, .{ .resident = &large_source }, &.{ @intCast(columns), 2 }, producer, decoder, .{ .ptr = &audit, .check_fn = CancelAfterUpload.check, .native_call_policy = .in_process }));
+                    try std.testing.expect(audit.upload_bytes > 0 and audit.upload_bytes < data.len * @sizeOf(f32));
+                }
+                try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
+                var uploaded = switch (try transfer_stage.copy(a, .{ .resident = &large_source }, &.{ @intCast(columns), 2 }, producer, decoder, null)) {
+                    .transferred => |result| result,
+                    .declined => return error.TestUnexpectedResult,
+                };
+                defer uploaded.values.deinit();
+                try std.testing.expectEqual(staging_limit, uploaded.transfer.temporary_host_bytes);
+                const measured = uploaded.transfer.observed_transfers orelse return error.MissingStageTransferObservation;
+                try std.testing.expectEqual(3, measured.upload_calls);
+                try std.testing.expectEqual(data.len * @sizeOf(f32), measured.upload_bytes);
+                try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
+                const result = try gpu.toFloat32(uploaded.values.outputs[0], a);
+                defer a.free(result);
+                for (0..columns) |i| {
+                    try std.testing.expectEqual(data[i], result[2 * i]);
+                    try std.testing.expectEqual(data[columns + i], result[2 * i + 1]);
+                }
+            }
+            if (kind == .metal) {
+                const metal = encoder.shared_compute_context.?.stableBackend();
+                for ([_]backends.Session{ cpu_decoder, independent }) |receiver| {
+                    const handoff = copied_view: {
+                        const base = try metal.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 });
+                        defer metal.free(base);
+                        const transposed_view = try metal.primTranspose(base, &.{ 1, 0 }, &.{ 2, 3 });
+                        defer metal.free(transposed_view);
+                        const indexed = try metal.primReshape(transposed_view, &.{ 2, 3 });
+                        defer metal.free(indexed);
+                        var items = [_]@import("../ops/ops.zig").CT{indexed};
+                        const logical = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = metal, .allocator = a };
+                        break :copied_view switch (try transfer_stage.copy(a, .{ .resident = &logical }, &.{ 2, 3 }, encoder, receiver, null)) {
+                            .transferred => |result| result,
+                            .declined => return error.MissingResidentResult,
+                        };
+                    };
+                    var retained = handoff.values;
+                    defer retained.deinit();
+                    if (receiver.backend() == .native)
+                        try std.testing.expectEqual(.download, handoff.transfer.transport)
+                    else
+                        try std.testing.expectEqual(.host_bridge, handoff.transfer.transport);
+                    try std.testing.expectEqual(0, handoff.transfer.temporary_host_bytes);
+                    const host = try retained.backend.toFloat32(retained.outputs[0], a);
+                    defer a.free(host);
+                    try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, host);
+                }
+            }
+            var mixed = try stage_runtime.encode(a, cpu_encoder, decoder, &.{pixels}, null, null);
+            defer mixed.deinit(a);
+            try std.testing.expect(mixed == .resident);
+            try std.testing.expectEqual(decoder.shared_compute_context.?.stableBackend(), mixed.resident.values.backend);
+            var decoded = try task.greedyDecodeOutputs(a, &mixed, &.{1}, 1, false);
+            defer decoded.deinit();
+            try std.testing.expectEqualSlices(i32, expected.text_ids, decoded.text_ids);
+        }
         const Cancel = struct {
             fn check(_: ?*anyopaque) !void {
                 return error.Cancelled;

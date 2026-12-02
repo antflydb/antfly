@@ -46,6 +46,18 @@ pub const Plan = struct {
         return plan;
     }
 
+    /// Consume device choices. A complete packet already has scheduler order;
+    /// only partial prefix packets need a second host buffer.
+    pub fn restoreOwned(self: *const Plan, allocator: std.mem.Allocator, compact: []u32, vocab: usize) ![]u32 {
+        if (self.count != 0 and self.count <= capacity and self.count == self.full_rows and compact.len == self.count) {
+            for (compact, self.items[0..self.count], 0..) |token, item, index| {
+                if (token >= vocab or item != index or self.row_by_item[index] != index) break;
+            } else return compact;
+        }
+        defer allocator.free(compact);
+        return self.scatter(allocator, compact, vocab);
+    }
+
     pub fn scatter(self: *const Plan, allocator: std.mem.Allocator, compact: []const u32, vocab: usize) ![]u32 {
         if (self.full_rows == 0 or self.full_rows > capacity or self.count == 0 or self.count > self.full_rows or compact.len != self.count or vocab == 0) return error.InvalidBatchDecodeState;
         var seen: [capacity]bool = @splat(false);
@@ -95,6 +107,22 @@ test "LightOnOCR3 CUDA packed head rows reject malformed compact choices before 
     try std.testing.expectError(error.InvalidBatchDecodeState, mismatched.scatter(a, &.{ 1, 2 }, 10));
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, good.scatter(failing.allocator(), &.{ 1, 2 }, 10));
+}
+
+test "device greedy packets reuse full choices and return partial choices in page order" {
+    const a = std.testing.allocator;
+    const malformed = try Plan.init(&.{ true, true });
+    try std.testing.expectError(error.InvalidBatchDecodeState, malformed.restoreOwned(a, try a.dupe(u32, &.{ 3, 10 }), 10));
+    const full = try Plan.init(&.{ true, true });
+    const compact = try a.dupe(u32, &.{ 4, 7 });
+    const identity = try full.restoreOwned(a, compact, 8);
+    defer a.free(identity);
+    try std.testing.expect(identity.ptr == compact.ptr);
+    const partial = try Plan.init(&.{ true, false, true });
+    const result = try partial.restoreOwned(a, try a.dupe(u32, &.{ 4, 7 }), 8);
+    defer a.free(result);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 0, 7 }, result);
+    try std.testing.expectError(error.InvalidBatchDecodeState, partial.restoreOwned(a, try a.dupe(u32, &.{4}), 8));
 }
 
 test "packed host packet geometry preserves actual mixed 35028 floor and checked wide logits overlap" {

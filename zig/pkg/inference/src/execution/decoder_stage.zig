@@ -42,14 +42,32 @@ pub const Row = struct {
         self.* = undefined;
     }
 
-    fn selectHostRow(self: *Row, output: backends.Tensor, full_prefix_rows: ?usize) !void {
+    fn selectHostRow(self: *Row, session: backends.Session, output: backends.Tensor, full_prefix_rows: ?usize) !void {
         if (output.dtype != .f32 or output.shape.len < 3 or output.shape[2] <= 0) return error.InvalidLogitsShape;
-        const logits = output.asFloat32();
+        const count = output.denseElementCount() catch return error.InvalidLogitsShape;
         const vocab = std.math.cast(usize, output.shape[2]) orelse return error.InvalidLogitsShape;
-        const end = if (full_prefix_rows) |rows| std.math.mul(usize, rows, vocab) catch return error.InvalidLogitsShape else logits.len;
-        if (end < vocab or end > logits.len) return error.InvalidLogitsShape;
+        const end = if (full_prefix_rows) |rows| std.math.mul(usize, rows, vocab) catch return error.InvalidLogitsShape else count;
+        if (end < vocab or end > count) return error.InvalidLogitsShape;
         self.vocab_size = vocab;
-        self.logits = logits[end - vocab .. end];
+        if (output.asFloat32IfAligned()) |logits| {
+            self.logits = logits[end - vocab .. end];
+            return;
+        }
+        // An external provider may publish an unaligned mapped byte window.
+        // Only the selected row needs aligned storage after dispatch returns.
+        const row_bytes = vocab * @sizeOf(f32);
+        var permit = try session.admitRetainedMedia(try std.math.add(usize, row_bytes, @sizeOf(i64)), 0);
+        defer permit.deinit();
+        const aligned = try self.allocator.alloc(f32, vocab);
+        var result = [_]backends.Tensor{backends.Tensor.initFloat32Owned(self.allocator, "logits", &.{@intCast(vocab)}, aligned) catch |err| {
+            self.allocator.free(aligned);
+            return err;
+        }};
+        errdefer result[0].deinit();
+        @memcpy(std.mem.sliceAsBytes(aligned), output.data[end * @sizeOf(f32) - row_bytes .. end * @sizeOf(f32)]);
+        _ = try permit.attachHostOutputs(&result, self.allocator);
+        self.host_logits = result[0];
+        self.logits = aligned;
     }
 };
 
@@ -78,11 +96,17 @@ pub const Decoder = struct {
     encoder_mask: []const i64,
     vocab_size: usize,
     control: ?Control,
-    native: ?Native.State,
-    options: Options,
-    incremental: ?merged.State,
-    full_prefix: ?stages.DecoderInputPlan,
-    compiled: ?@import("resident_decoder.zig").Decoder = null,
+    route: union(enum) {
+        native_incremental: Native.State,
+        compiled_incremental: @import("resident_decoder.zig").Decoder,
+        merged_incremental: merged.State,
+        full_prefix: stages.DecoderInputPlan,
+    },
+    output_rows: @FieldType(Options, "output_rows"),
+
+    pub fn nativeDecoder(self: *Decoder) ?*Native.State {
+        return if (self.route == .native_incremental) &self.route.native_incremental else null;
+    }
 
     pub fn init(allocator: std.mem.Allocator, session: backends.Session, encoder: *const stages.EncoderOutputs, encoder_length: usize, encoder_mask: []const i64, vocab_size: usize, control: ?Control) !Decoder {
         return initWithOptions(allocator, session, encoder, encoder_length, encoder_mask, vocab_size, control, .{});
@@ -92,11 +116,11 @@ pub const Decoder = struct {
     /// The task supplies its initial-query contract and keeps only token policy.
     pub fn initForEncoder(allocator: std.mem.Allocator, session: backends.Session, encoder: *stages.EncoderOutputs, encoder_length: usize, encoder_mask: []const i64, vocab_size: usize, control: ?Control, options: Options) !Decoder {
         if (control) |active| active.check() catch |err| {
-            observeRoute(session, encoder, options, .failed, err);
+            observeRoute(session, encoder, options, .failed, null, err);
             return err;
         };
         var source = if (options.allow_native) retainIncrementalSource(allocator, encoder, session) catch |err| {
-            observeRoute(session, encoder, options, .failed, err);
+            observeRoute(session, encoder, options, .failed, null, err);
             return err;
         } else null;
         defer if (source) |*value| value.deinit();
@@ -109,7 +133,7 @@ pub const Decoder = struct {
 
     pub fn initWithSource(allocator: std.mem.Allocator, session: backends.Session, encoder: *const stages.EncoderOutputs, encoder_length: usize, encoder_mask: []const i64, vocab_size: usize, control: ?Control, options: Options, source: ?*const Native.Source) !Decoder {
         return prepareSource(allocator, session, encoder, encoder_length, encoder_mask, vocab_size, control, options, source) catch |err| {
-            observeRoute(session, encoder, options, .failed, err);
+            observeRoute(session, encoder, options, .failed, null, err);
             return err;
         };
     }
@@ -119,22 +143,26 @@ pub const Decoder = struct {
             .host => |outputs| if (outputs.len != 0) outputs[0] else return error.NoEncoderOutput,
             .resident => null,
         };
-        var native: ?Native.State = if (source) |resident| blk: {
-            if (!options.allow_native) return error.InvalidIncrementalSource;
-            break :blk try Native.fromResidentPrepared(session, allocator, control, try resident.retained(), .{ .expected_initial_query_rows = options.expected_initial_query_rows });
-        } else if (options.allow_native and host != null) try Native.fromHostPrepared(session, allocator, control, host.?.asFloat32(), encoder_length, .{ .expected_initial_query_rows = options.expected_initial_query_rows }) else null;
-        errdefer if (native) |*value| value.deinit();
-        var compiled = if (native == null and options.allow_native and host != null) try @import("resident_decoder.zig").Decoder.initEncoderDecoder(allocator, session, encoder_length, options.compiled_cache, control) else null;
-        errdefer if (compiled) |*value| value.deinit();
-        const incremental = if (options.allow_merged and native == null and compiled == null)
-            try merged.State.init(allocator, session, try stages.decoderHiddenInput(encoder, encoder_mask.len), encoder_mask, vocab_size)
-        else
-            null;
-        const full_prefix = if (native == null and compiled == null and incremental == null)
-            try stages.DecoderInputPlan.init(allocator, try session.inputInfoForStage(.decoder))
-        else
-            null;
-        observeRoute(session, encoder, options, if (native != null) .native_incremental else if (compiled != null) .compiled_incremental else if (incremental != null) .merged_incremental else .full_prefix, null);
+        const route: @FieldType(Decoder, "route") = selected: {
+            if (source) |resident| {
+                if (!options.allow_native) return error.InvalidIncrementalSource;
+                break :selected .{ .native_incremental = try Native.fromResidentPrepared(session, allocator, control, try resident.retained(), .{ .expected_initial_query_rows = options.expected_initial_query_rows }) };
+            }
+            if (options.allow_native) if (host) |hidden| {
+                if (try Native.fromHostTensorPrepared(session, allocator, control, hidden, encoder_length, .{ .expected_initial_query_rows = options.expected_initial_query_rows })) |value|
+                    break :selected .{ .native_incremental = value };
+                if (try @import("resident_decoder.zig").Decoder.initEncoderDecoder(allocator, session, encoder_length, options.compiled_cache, control)) |value|
+                    break :selected .{ .compiled_incremental = value };
+            };
+            if (options.allow_merged) {
+                if (try merged.State.init(allocator, session, try stages.decoderHiddenInput(encoder, encoder_mask.len), encoder_mask, vocab_size)) |value|
+                    break :selected .{ .merged_incremental = value };
+            }
+            break :selected .{ .full_prefix = try stages.DecoderInputPlan.init(allocator, try session.inputInfoForStage(.decoder)) };
+        };
+        observeRoute(session, encoder, options, switch (route) {
+            inline else => |_, tag| @field(@import("diagnostics.zig").DecoderRoute.Selection, @tagName(tag)),
+        }, if (route == .native_incremental) &route.native_incremental else null, null);
         return .{
             .allocator = allocator,
             .session = session,
@@ -142,19 +170,17 @@ pub const Decoder = struct {
             .encoder_mask = encoder_mask,
             .vocab_size = vocab_size,
             .control = control,
-            .native = native,
-            .compiled = compiled,
-            .options = options,
-            .incremental = incremental,
-            .full_prefix = full_prefix,
+            .route = route,
+            .output_rows = options.output_rows,
         };
     }
 
-    fn observeRoute(session: backends.Session, encoder: *const stages.EncoderOutputs, options: Options, selected: @import("diagnostics.zig").DecoderRoute.Selection, failure: ?anyerror) void {
+    fn observeRoute(session: backends.Session, encoder: *const stages.EncoderOutputs, options: Options, selected: @import("diagnostics.zig").DecoderRoute.Selection, native: ?*const Native.State, failure: ?anyerror) void {
         const binding = session.invocation_diagnostics orelse return;
         if (!binding.diagnostics.isEnabled()) return;
         publishRoute(binding.diagnostics, .{
             .selected = selected,
+            .host_input = if (native) |value| value.host_input else null,
             .backend = session.backend(),
             .encoder_storage = switch (encoder.*) {
                 .host => .host,
@@ -172,81 +198,104 @@ pub const Decoder = struct {
             .compiled_cache_requested = options.compiled_cache,
             .expected_initial_query_rows = options.expected_initial_query_rows,
             .requested_rows = if (options.output_rows == .full_prefix) .full_prefix else .final_available,
-        }, failure);
+        }, if (native) |value| value.stage_placement else null, failure);
     }
-    noinline fn publishRoute(publisher: *@import("diagnostics.zig").Diagnostics, route: @import("diagnostics.zig").DecoderRoute, failure: ?anyerror) void {
+    noinline fn publishRoute(publisher: *@import("diagnostics.zig").Diagnostics, route: @import("diagnostics.zig").DecoderRoute, placement: ?@import("diagnostics.zig").StagePlacement, failure: ?anyerror) void {
         publisher.publish(.{
             .scope = .session_preparation,
             .operation = .decoder_init,
             .decoder_route = route,
+            .stage_placement = placement,
             .outcome = if (failure != null) .failed else .success,
             .error_name = if (failure) |err| @import("diagnostics.zig").Text.init(@errorName(err)) else null,
         });
     }
 
+    pub fn encoderRetirement(self: *Decoder, encoder: *const stages.EncoderOutputs) ?@import("cleanup_context.zig").Context {
+        if (self.encoder != encoder) return null;
+        return switch (self.route) {
+            .native_incremental => |*state| state.encoderRetirementContext(),
+            .compiled_incremental => |*state| if (state.ownsEncoderCache()) .{ .outside_execution = true } else null,
+            .merged_incremental => |*state| if (state.detachEncoderPayload()) .{ .outside_execution = true } else null,
+            .full_prefix => null,
+        };
+    }
+
     pub fn retireEncoderAfterPrefill(self: *Decoder, encoder: *stages.EncoderOutputs) void {
-        if (self.encoder != encoder) return;
-        const state = if (self.incremental) |*value| value else return;
-        if (!state.detachEncoderPayload()) return;
-        encoder.deinit(self.allocator);
+        const current = self.encoderRetirement(encoder) orelse return;
+        encoder.deinitWithCleanup(self.allocator, current);
         encoder.* = .{ .host = &.{} };
     }
 
     pub fn deinit(self: *Decoder) void {
-        if (self.native) |*value| value.deinit();
-        if (self.compiled) |*value| value.deinit();
-        if (self.incremental) |*value| value.deinit();
-        if (self.full_prefix) |*value| value.deinit();
+        switch (self.route) {
+            inline else => |*value| value.deinit(),
+        }
         self.* = undefined;
     }
 
     /// Dispatch stays a synchronous borrowed capability; no task pointer or
     /// tokenizer is retained. Rows preserve provider ownership without copies.
     pub fn stepSuffix(self: *Decoder, suffix: @import("decoder_position.zig").Suffix, stats_request: ?Native.StatsRequest, dispatch: anytype) !Row {
+        return self.stepSuffixSelecting(suffix, stats_request, dispatch, null);
+    }
+
+    fn stepSuffixSelecting(self: *Decoder, suffix: @import("decoder_position.zig").Suffix, stats_request: ?Native.StatsRequest, dispatch: anytype, token_policy: ?stages.FinalTokenPolicy) !Row {
         var row = Row{ .allocator = self.allocator, .vocab_size = self.vocab_size };
         errdefer row.deinit();
-        if (self.native) |*decoder| {
-            _ = try suffix.endAt(decoder.positions());
-            const pending = suffix.tokens;
-            if (stats_request) |request| {
-                switch (try decoder.stepWith(pending, .{ .stats = request })) {
-                    .stats => |stats| row.stats = stats,
-                    .logits => |logits| {
+        switch (self.route) {
+            .native_incremental => |*decoder| {
+                _ = try suffix.endAt(decoder.positions());
+                const pending = suffix.tokens;
+                if (stats_request) |request| {
+                    switch (try decoder.stepWith(pending, .{ .stats = request })) {
+                        .stats => |stats| row.stats = stats,
+                        .logits => |logits| {
+                            row.owned_logits = logits;
+                            row.logits = logits;
+                        },
+                        .none, .encoded => return error.NoDecoderOutput,
+                    }
+                } else {
+                    row.owned_logits = try decoder.step(pending);
+                    row.logits = row.owned_logits.?;
+                }
+                return row;
+            },
+            .compiled_incremental => |*decoder| {
+                const outputs = self.encoder.host;
+                row.host_logits = try decoder.encoderDecoderSuffix(suffix, if (outputs.len == 0) null else outputs[0], self.encoder_mask, self.allocator, self.control);
+                row.logits = row.host_logits.?.asFloat32();
+                return row;
+            },
+            .merged_incremental => |*state| {
+                const adapters = @import("tensor_dispatch.zig");
+                const stage = adapters.stageDispatcher(dispatch);
+                if (adapters.hasDispatcher(dispatch) and stage == null) return error.DecoderDispatchChanged;
+                switch (try state.stepResidentSelecting(suffix, self.control, stage, token_policy)) {
+                    .row => |logits| {
                         row.owned_logits = logits;
                         row.logits = logits;
                     },
-                    .none, .encoded => return error.NoDecoderOutput,
+                    .token => |token| row.token = token,
                 }
-            } else {
-                row.owned_logits = try decoder.step(pending);
-                row.logits = row.owned_logits.?;
-            }
-            return row;
+                return row;
+            },
+            .full_prefix => return error.InvalidDecoderPosition,
         }
-        if (self.compiled) |*decoder| {
-            const outputs = self.encoder.host;
-            row.host_logits = try decoder.encoderDecoderSuffix(suffix, outputs[0], self.encoder_mask, self.allocator, self.control);
-            row.logits = row.host_logits.?.asFloat32();
-            return row;
-        }
-        if (self.incremental) |*state| {
-            const adapters = @import("tensor_dispatch.zig");
-            const stage = adapters.stageDispatcher(dispatch);
-            if (adapters.hasDispatcher(dispatch) and stage == null) return error.DecoderDispatchChanged;
-            row.owned_logits = try state.stepResidentDispatched(suffix, self.control, stage);
-            row.logits = row.owned_logits.?;
-            return row;
-        }
-        return error.InvalidDecoderPosition;
     }
 
     /// Append-only callers already own their history. Full-prefix routes
     /// still need the whole slice, while incremental routes consume only
     /// the explicitly positioned suffix.
     pub fn step(self: *Decoder, prefix: []const i64, position: usize, stats_request: ?Native.StatsRequest, dispatch: anytype) !Row {
+        return self.stepSelecting(prefix, position, stats_request, dispatch, null);
+    }
+
+    pub fn stepSelecting(self: *Decoder, prefix: []const i64, position: usize, stats_request: ?Native.StatsRequest, dispatch: anytype, token_policy: ?stages.FinalTokenPolicy) !Row {
         if (position >= prefix.len) return error.InvalidDecoderPosition;
-        if (self.full_prefix == null) return self.stepSuffix(.{ .position = position, .tokens = prefix[position..] }, stats_request, dispatch);
-        return self.stepFullPrefix(prefix, dispatch);
+        if (self.route != .full_prefix) return self.stepSuffixSelecting(.{ .position = position, .tokens = prefix[position..] }, stats_request, dispatch, token_policy);
+        return self.stepFullPrefixSelecting(prefix, dispatch, token_policy);
     }
 
     pub fn stepFullPrefix(self: *Decoder, prefix: []const i64, dispatch: anytype) !Row {
@@ -257,28 +306,33 @@ pub const Decoder = struct {
         var row = Row{ .allocator = self.allocator, .vocab_size = self.vocab_size };
         errdefer row.deinit();
         var inputs: stages.DecoderInputs = undefined;
-        const plan = if (self.full_prefix) |*value| value else return error.InvalidDecoderInput;
+        const plan = if (self.route == .full_prefix) &self.route.full_prefix else return error.InvalidDecoderInput;
         const hidden = try stages.decoderHiddenInput(self.encoder, self.encoder_mask.len);
         try plan.bind(&inputs, prefix, self.encoder_mask, hidden);
-        switch (hidden) {
-            .resident => {
+        const rows: stages.VocabularyRows = if (self.output_rows == .full_prefix) .{ .prefix = prefix.len } else .last;
+        const selected = switch (hidden) {
+            .resident => resident: {
                 const adapters = @import("tensor_dispatch.zig");
                 const stage = adapters.stageDispatcher(dispatch);
                 if (adapters.hasDispatcher(dispatch) and stage == null) return error.DecoderDispatchChanged;
-                switch (try stages.finalVocabularyResult(self.allocator, self.session, inputs.stageInputs(), prefix.len, self.vocab_size, self.control, stage, token_policy)) {
-                    .row => |logits| {
-                        row.owned_logits = logits;
-                        row.logits = logits;
-                    },
-                    .token => |token| row.token = token,
-                }
+                break :resident try stages.finalVocabularyResult(self.allocator, self.session, inputs.stageInputs(), rows, self.vocab_size, self.control, stage, token_policy);
             },
-            .host => {
+            .host => host: {
                 const host_inputs = try inputs.hostInputs();
+                if (try stages.hostVocabularyResult(self.allocator, self.session, host_inputs, rows, self.vocab_size, self.control, dispatch, token_policy)) |result|
+                    break :host result;
                 row.host_outputs = try @import("tensor_dispatch.zig").run(self.allocator, self.session, null, null, host_inputs, self.control, dispatch);
                 if (row.host_outputs.len == 0) return error.NoDecoderOutput;
-                try row.selectHostRow(row.host_outputs[0], if (self.options.output_rows == .full_prefix) prefix.len else null);
+                try row.selectHostRow(self.session, row.host_outputs[0], if (self.output_rows == .full_prefix) prefix.len else null);
+                return row;
             },
+        };
+        switch (selected) {
+            .row => |logits| {
+                row.owned_logits = logits;
+                row.logits = logits;
+            },
+            .token => |token| row.token = token,
         }
         return row;
     }
@@ -301,12 +355,25 @@ test "decoder route retains actual host output rows without copies and cancels b
     defer if (session_open) session.close();
     var hidden = try backends.Tensor.initFloat32(a, "encoder_hidden_states", &.{ 1, 2, 4 }, &.{ -2, 1, 2, -1, 3, -1, 1, 0 });
     defer hidden.deinit();
+    {
+        var mapped = hidden.borrowedView("logits");
+        var bytes: [33]u8 align(@alignOf(f32)) = undefined;
+        @memcpy(bytes[1..], mapped.data);
+        mapped.data = bytes[1..];
+        var selected = Row{ .allocator = a };
+        defer selected.deinit();
+        try selected.selectHostRow(session, mapped, 1);
+        try std.testing.expectEqualSlices(f32, &.{ -2, 1, 2, -1 }, selected.logits);
+        try std.testing.expectEqual(@as(usize, 4 * @sizeOf(f32)), selected.host_logits.?.data.len);
+        mapped.data = bytes[1..32];
+        try std.testing.expectError(error.InvalidLogitsShape, selected.selectHostRow(session, mapped, null));
+    }
     var tensors = [_]backends.Tensor{hidden};
     var encoder = stages.EncoderOutputs{ .host = &tensors };
     var decoder = try Decoder.init(a, session, &encoder, 2, &.{ 1, 1 }, 4, null);
     var decoder_open = true;
     defer if (decoder_open) decoder.deinit();
-    try std.testing.expect(decoder.native == null and decoder.incremental == null);
+    try std.testing.expect(decoder.route == .full_prefix);
     const route = diagnostics.snapshot().?.report.?.decoder_route.?;
     try std.testing.expectEqual(@import("diagnostics.zig").DecoderRoute.Selection.full_prefix, route.selected);
     try std.testing.expectEqual(backends.BackendType.native, route.backend);

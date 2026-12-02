@@ -327,6 +327,7 @@ pub const Handle = struct {
             .native_single_file => {
                 platform_sync.lockYielding(&self.namespace_mutex);
                 defer self.namespace_mutex.unlock();
+                self.configureQuerySnapshot(opts, "");
                 if (opts.resource_manager == null) {
                     opts.resource_manager = self.native_docstore.?.resource_manager;
                 }
@@ -444,6 +445,7 @@ pub const Handle = struct {
         }
 
         const runtime = selected.?;
+        self.configureQuerySnapshot(opts, runtime.name);
         if (opts.resource_manager == null) opts.resource_manager = self.native_docstore.?.resource_manager;
         opts.primary_backend = .{ .mem = .{} };
         opts.primary_runtime_store = runtime.runtime_store;
@@ -484,6 +486,32 @@ pub const Handle = struct {
         opts.index_open_parallelism = 1;
         opts.physical_root_mode = .external_backend;
         opts.external_root_incarnation = try self.durableRootIncarnationLocked(canonical_namespace);
+    }
+
+    fn configureQuerySnapshot(self: *Handle, opts: *db_mod.OpenOptions, namespace: []const u8) void {
+        opts.lite_query_snapshot = .{ .handle = self.native_docstore.?, .namespace = namespace, .copy = copyQuerySnapshot, .open = openQuerySnapshot, .close = closeQuerySnapshot };
+    }
+
+    fn copyQuerySnapshot(raw: *anyopaque, path: []const u8, limit: u64) !u64 {
+        const store: *docstore.Store = @ptrCast(@alignCast(raw));
+        const report = try store.copyStableSnapshotBounded(path, false, limit);
+        if (report.snapshot_size > limit) return error.QueryCandidateBudgetExceeded;
+        return report.checkpoint_sequence;
+    }
+
+    fn openQuerySnapshot(a: Allocator, io: std.Io, path: []const u8, namespace: []const u8, options: *db_mod.OpenOptions) !*anyopaque {
+        const handle = try a.create(Handle);
+        errdefer a.destroy(handle);
+        handle.* = try Handle.open(a, path, .{ .read_only = true, .io = io });
+        errdefer handle.deinit();
+        if (namespace.len != 0) try handle.configureDbOpenOptionsForNamespace(options, namespace) else try handle.configureDbOpenOptions(options);
+        return handle;
+    }
+
+    fn closeQuerySnapshot(a: Allocator, raw: *anyopaque) void {
+        const handle: *Handle = @ptrCast(@alignCast(raw));
+        handle.deinit();
+        a.destroy(handle);
     }
 
     fn durableRootIncarnationLocked(self: *Handle, namespace: []const u8) !u128 {

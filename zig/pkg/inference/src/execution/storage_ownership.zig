@@ -71,6 +71,9 @@ pub const Plane = struct {
     /// binding requires a canonical backing identity before ownership credit.
     backing: ?Identity = null,
     byte_offset: usize,
+    /// Requested extent of the observed root when the provider can prove it.
+    /// This bounds interior read views and grants no allocation-slot authority.
+    backing_requested_bytes: ?usize = null,
     /// Minimum alignment of the allocation BASE, not this view's address.
     /// Planned facts come from the accepted physical allocator policy; unknown
     /// observed/custom storage stays at one. Consumers account for byte_offset.

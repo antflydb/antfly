@@ -26,7 +26,7 @@ const MediaField = struct { field: []const u8, mode: ?enum { identity } = null, 
 const MediaSelection = struct { fields: []const MediaField };
 const Seen = std.AutoHashMap([32]u8, void);
 pub const CandidateIndex = struct { version: u32, field: []const u8, version_field: []const u8 = "grep_trigrams_version" };
-pub const Table = struct { acquisition_id: ?[]const u8 = null, knowledge: ?std.json.Value = null, search_version: u32 = 1, artifacts: []const std.json.Value = &.{}, fields: ?record_view.Fields = null, streams: []const record_view.Stream = &.{}, selected_stream: ?record_view.Stream = null, published_revision: ?[]const u8 = null, table: ?[]const u8 = null, source_id: ?[]const u8 = null, row_source_id: ?[]const u8 = null, source_filter: ?std.json.Value = null, valid_until: ?i64 = null, access_id: ?[]const u8 = null, status: ?[]const u8 = null, name: []const u8, alias: ?[]const u8 = null, document_field: []const u8 = "grep", candidate_index: ?CandidateIndex = null };
+pub const Table = struct { scan_only: bool = false, acquisition_id: ?[]const u8 = null, knowledge: ?std.json.Value = null, search_version: u32 = 1, artifacts: []const std.json.Value = &.{}, fields: ?record_view.Fields = null, streams: []const record_view.Stream = &.{}, selected_stream: ?record_view.Stream = null, published_revision: ?[]const u8 = null, table: ?[]const u8 = null, source_id: ?[]const u8 = null, row_source_id: ?[]const u8 = null, source_filter: ?std.json.Value = null, valid_until: ?i64 = null, access_id: ?[]const u8 = null, status: ?[]const u8 = null, name: []const u8, alias: ?[]const u8 = null, document_field: []const u8 = "grep", candidate_index: ?CandidateIndex = null };
 pub const ValueVerification = struct {
     allow_scan: bool = true,
     max_documents: u64 = 100_000,
@@ -644,8 +644,8 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
     // Candidate certificates describe indexed terms, while user filters may
     // contain storage-only predicates. Compose acceleration with the text
     // query so it uses the indexed-term executor without rewriting ACL filters.
-    const content_query = try contentQuery(filter_arena, search, table);
-    const candidates = try candidateQuery(filter_arena, search, table);
+    const content_query = if (table.scan_only) null else try contentQuery(filter_arena, search, table);
+    const candidates = if (table.scan_only) null else try candidateQuery(filter_arena, search, table);
     const text_query = if (content_query) |content| (if (candidates) |candidate| try std.json.parseFromSliceLeaky(std.json.Value, filter_arena, try std.json.Stringify.valueAlloc(filter_arena, .{ .conjuncts = .{ content, candidate } }, .{}), .{}) else content) else candidates;
     const filter = user_filter;
     var fetcher = Fetch{ .table = table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = filter, .text_query = text_query, .http = http, .fields = try tableProjectionFields(filter_arena, search.options, table) };
@@ -1502,6 +1502,7 @@ const Fetch = struct {
     fn requestHeaders(self: *Fetch, a: A, credential: ?[]const u8) ![]const [2][]const u8 {
         var headers: std.ArrayList([2][]const u8) = .empty;
         try headers.append(a, .{ "Content-Type", "application/json" });
+        try headers.append(a, .{ "Prefer", "retained-snapshot" });
         if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
         if (self.source_id) |id| {
             try headers.append(a, .{ "X-Antfly-Source-ID", id });
@@ -1659,6 +1660,10 @@ const Fetch = struct {
                 if (result_status == 409) return queryConflict(request.snapshot, failure);
                 if (result_status == 503) return error.IndexTemporarilyUnavailable;
                 if (result_status < 200 or result_status >= 300 or (failure != null and failure.? != .null)) return error.IndexQueryFailed;
+                if (document.field(result, "live_read")) |live| {
+                    if (live == .bool and live.bool)
+                        return error.RetainedSnapshotUnavailable;
+                }
                 if (request.snapshot == null and self.options.sourced()) {
                     const pinned = try document.string(result, "remote_snapshot");
                     if (result_status != 200 or pinned.len == 0) return error.InvalidIndexResponse;

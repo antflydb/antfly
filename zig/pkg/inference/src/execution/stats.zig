@@ -67,7 +67,36 @@ pub const AssignedTransferDeclines = struct {
     }
 };
 
+/// Output views actually passed to Metal compatibility commands in completed
+/// partitions. Only a return of the offered tensor transfers its ownership.
+pub const MetalOutputHintCounts = struct {
+    offered: u64 = 0,
+    consumed: u64 = 0,
+    declined: u64 = 0,
+
+    pub fn record(self: *@This(), consumed: bool) void {
+        self.offered += 1;
+        if (consumed) self.consumed += 1 else self.declined += 1;
+    }
+
+    pub fn accumulate(self: @This(), destination: *?@This()) void {
+        if (destination.*) |*total| {
+            total.offered += self.offered;
+            total.consumed += self.consumed;
+            total.declined += self.declined;
+        } else destination.* = self;
+    }
+};
+
+pub const MetalCommandDestinations = struct {
+    /// An enabled pool with zero offers is distinct from an unobserved pool.
+    chunk_local: ?MetalOutputHintCounts = null,
+    eager_arena: ?MetalOutputHintCounts = null,
+    slot_bound_pool: ?MetalOutputHintCounts = null,
+};
+
 pub const ExecutionStats = struct {
+    metal_command_destinations: MetalCommandDestinations = .{},
     assigned_regions: ?AssignedRegions = null,
     /// Last successfully finished Frame's cold admission coverage metadata.
     /// Compatibility reasons do not mean the numerical path fell back.

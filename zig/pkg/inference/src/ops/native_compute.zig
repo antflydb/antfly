@@ -1105,7 +1105,9 @@ const Buf = struct {
     whole_named_weight: bool = false,
     weight_retirement: ?*WeightRetirement = null,
     dense_storage: ?*DenseStorage = null,
+    writable_kv_plane: bool = false,
     physical_lease: ?*ops.physical_storage.Lease = null,
+    retained_host_root: bool = false,
     // Private synchronous host Source fallback only. One original owning Buf
     // holds the payload root; actual Source B owns the preallocated extra root.
     // Aliases retain their parent, never duplicate this charge or save Epochs.
@@ -1177,7 +1179,7 @@ fn materializeViewData(buf: *Buf) !void {
     const output = try buf.allocator.alloc(f32, out_len);
     errdefer buf.allocator.free(output);
 
-    try copyAffineF32Into(buf.data, buf.view_base_offset, materialized_shape, view_strides, output);
+    try @import("antfly_tile").layout.copyAffineF32(.strict, buf.data, buf.view_base_offset, materialized_shape, view_strides, null, output);
 
     // Publish only after every allocation succeeds. In particular, a failed
     // refcount allocation must leave the original data, strides and shape
@@ -6981,17 +6983,16 @@ pub const NativeCompute = struct {
         return output;
     }
 
-    fn withLogicalShape(self: *NativeCompute, tensor: CT, shape: []const i64) !CT {
+    fn withLogicalShape(_: *NativeCompute, tensor: CT, shape: []const i64) !CT {
         const buf = toBuf(tensor);
-        releaseLogicalShape(buf);
-        if (shape.len <= buf.inline_logical_shape.len) {
-            @memcpy(buf.inline_logical_shape[0..shape.len], shape);
-            buf.logical_shape = buf.inline_logical_shape[0..shape.len];
-            buf.logical_shape_inline = true;
-        } else {
-            buf.logical_shape = try self.allocator.dupe(i64, shape);
-            buf.logical_shape_inline = false;
-        }
+        const inline_shape = shape.len <= buf.inline_logical_shape.len;
+        const old = buf.logical_shape;
+        const reuse_heap = !inline_shape and old != null and !buf.logical_shape_inline and old.?.len == shape.len;
+        const next = if (inline_shape) buf.inline_logical_shape[0..shape.len] else if (reuse_heap) old.? else try buf.allocator.alloc(i64, shape.len);
+        @memmove(next, shape);
+        if (!reuse_heap and !buf.logical_shape_inline) if (old) |dims| buf.allocator.free(dims);
+        buf.logical_shape = next;
+        buf.logical_shape_inline = inline_shape;
         return tensor;
     }
 
@@ -7887,6 +7888,7 @@ const dense_decoder_services = @import("kernel_backend.zig").DenseDecoderService
 };
 
 const kernel_backend_impl: ops.KernelBackend = .{
+    .stage_storage = &.{ .domain = .host, .shared_representation = isCanonicalVTable },
     .denseDecoder = &dense_decoder_services,
     .physicalReplayReshapeViews = true,
     .createMetadataAlias = &createMetadataAliasOp,
@@ -7910,6 +7912,7 @@ const kernel_backend_impl: ops.KernelBackend = .{
     .readFloat32Into = &readFloat32IntoOp,
     .retainImmutableTensor = &retainImmutableTensorOp,
     .standaloneOutputBytes = &standaloneOutputBytesOp,
+    .gatherDeviceColumns = &gatherDeviceColumnsOp,
     .pooledOutputStorage = &pooledOutputStorageOp,
 };
 
@@ -7951,6 +7954,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .drainPrefetchBudget = &drainPrefetchBudget,
     .embeddingLookup = &embeddingLookup,
     .takeRows = &takeRowsOp,
+    .maskedMeanBatch = &maskedMeanBatchOp,
     .linear = &linearOp,
     .linearPlanned = &linearPlannedOp,
     .linearNoBias = &linearNoBiasOp,
@@ -8058,6 +8062,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .gqaPagedAttention = &gqaPagedAttentionOp,
     .fromFloat32 = &fromFloat32Op,
     .fromFloat32Shape = &fromFloat32ShapeOp,
+    .receiveFloat32 = &receiveFloat32Op,
     .fromBorrowedFloat32Shape = &fromBorrowedFloat32ShapeOp,
     .hostFloat32Read = &hostFloat32ReadOp,
     .hostFloat32Write = &hostFloat32WriteOp,
@@ -8254,6 +8259,11 @@ fn releaseTensorStorage(ctx: *anyopaque, tensor: CT) void {
 fn releaseTensorStorageWithCleanup(ctx: *anyopaque, tensor: CT, cleanup: @import("../execution/cleanup_context.zig").Context) void {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const b = toBuf(tensor);
+    if (b.retained_host_root) {
+        const host: *RetainedHostF32 = @fieldParentPtr("header", b);
+        host.release(cleanup);
+        return;
+    }
     const previous = b.tensor_refs.fetchSub(1, .acq_rel);
     std.debug.assert(previous > 0);
     if (previous != 1) return;
@@ -40322,6 +40332,36 @@ fn maskedBceWithLogitsBackwardOp(ctx: *anyopaque, request: *const ops.MaskedBceW
     return self.withLogicalShape(result, request.logits_shape);
 }
 
+/// Immutable host publication. The tensor and any reshaped or sliced views
+/// retain the original allocation independently of the receiving compute.
+pub const RetainedHostF32 = struct {
+    const Destroy = *const fn (*RetainedHostF32, @import("../execution/cleanup_context.zig").Context) void;
+    header: Buf,
+    charged: @FieldType(@import("../execution/storage_ownership.zig").Span, "charged") = null,
+    destroy: Destroy,
+
+    pub fn init(self: *RetainedHostF32, allocator: std.mem.Allocator, data: []f32, shape: []const i64, destroy: Destroy) !void {
+        if (shape.len == 0 or shape.len > 8 or safeShapeNumel(shape) != data.len) return error.InvalidTensorShape;
+        self.* = .{ .header = .{ .allocator = allocator, .owned = false, .data = data, .retained_host_root = true }, .destroy = destroy };
+        const dimensions = self.header.inline_logical_shape[0..shape.len];
+        @memcpy(dimensions, shape);
+        self.header.logical_shape = dimensions;
+        self.header.logical_shape_inline = true;
+    }
+
+    pub fn bind(self: *RetainedHostF32, cb: *const ComputeBackend, shape: []const i64) !CT {
+        if (!isCanonicalVTable(cb.vtable) or !std.mem.eql(i64, self.header.logical_shape.?, shape)) return error.InvalidTensorShape;
+        try retainBufStorage(&self.header);
+        return &self.header;
+    }
+
+    pub fn release(self: *RetainedHostF32, cleanup: @import("../execution/cleanup_context.zig").Context) void {
+        const previous = self.header.tensor_refs.fetchSub(1, .acq_rel);
+        std.debug.assert(previous > 0);
+        if (previous == 1) self.destroy(self, cleanup);
+    }
+};
+
 fn fromBorrowedFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) !CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const result = try self.makeBuf(@constCast(data), false);
@@ -40345,7 +40385,22 @@ fn hostFloat32WriteOp(ctx: *anyopaque, tensor: CT) !?[]f32 {
 
 fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
-    const owned = try self.allocator.dupe(f32, data);
+    return takeFloat32Shape(self, try self.allocator.dupe(f32, data), shape);
+}
+
+fn receiveFloat32Op(receiver: *const ComputeBackend, source: *const ComputeBackend, value: CT, shape: []const i32, count: usize) !?CT {
+    if (!isCanonicalVTable(receiver.vtable)) return null;
+    const self: *NativeCompute = @ptrCast(@alignCast(receiver.ptr));
+    if (try source.hostFloat32Read(value)) |host| {
+        if (host.len != count) return error.InvalidShape;
+        return try fromFloat32ShapeOp(receiver.ptr, host, shape);
+    }
+    // The producer downloads directly into an allocation the receiver owns.
+    const owned = try source.downloadFloat32(value, self.allocator, count);
+    return try takeFloat32Shape(self, owned, shape);
+}
+
+fn takeFloat32Shape(self: *NativeCompute, owned: []f32, shape: []const i32) !CT {
     errdefer self.allocator.free(owned);
     const logical_shape = try self.allocator.alloc(i64, shape.len);
     errdefer self.allocator.free(logical_shape);
@@ -40701,6 +40756,19 @@ fn readFloat32IntoOp(ctx: *anyopaque, tensor: CT, start: ?usize, output: []f32) 
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const source = toBuf(tensor);
     if (source.quantized_storage != null or source.lazy_entry != null) return false;
+    if (source.view_strides) |strides| {
+        if (source.source_tensor == null and (source.declared_dtype == null or source.declared_dtype.? == .f32)) {
+            const shape = source.logical_shape orelse return error.InvalidTensorShape;
+            if (source.view_base_offset > source.data.len) return error.InvalidTensorShape;
+            var resolved: [8]i64 = undefined;
+            const dimensions = if (safeShapeNumel(shape) != null) shape else dims: {
+                resolved = resolveShapeFromDataLen(shape, source.data.len - source.view_base_offset) orelse return error.InvalidTensorShape;
+                break :dims resolved[0..shape.len];
+            };
+            try @import("antfly_tile").layout.copyAffineF32(.strict, source.data, source.view_base_offset, dimensions, strides, start, output);
+            return true;
+        }
+    }
     if (start) |offset| {
         if ((source.declared_dtype != null and source.declared_dtype != .f32) or
             source.view_strides != null or source.source_tensor != null) return false;
@@ -40817,6 +40885,16 @@ test "native splitLastDim3 preserves zero row and zero width outputs" {
     }
 }
 
+fn maskedMeanBatchOp(ctx: *anyopaque, input: CT, mask: ?[]const i64, batch: usize, sequence: usize, width: usize, dimensions: usize, normalize: bool) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const view = try denseTensorView(self, input);
+    defer view.deinit(self.allocator);
+    const data = try @import("../execution/sequence_pool.zig").hostMaskedMeanBatch(self.allocator, view.data, mask, batch, sequence, width, dimensions, normalize);
+    const result = try self.makeOwnedBuf(data);
+    errdefer freeTensor(self, result);
+    return try self.withLogicalShape(result, &.{ @intCast(batch), @intCast(dimensions) });
+}
+
 fn takeRowsOp(ctx: *anyopaque, request: *const ops.TakeRowsRequest) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     if (request.dim == 0 or request.rows != request.row_ids.len) return error.InvalidTensorShape;
@@ -40882,11 +40960,55 @@ fn allocUninitF32ShapeOp(ctx: *anyopaque, shape: []const i32) anyerror!?CT {
     errdefer freeTensor(self, tensor);
     return self.withLogicalShape(tensor, logical[0..shape.len]);
 }
+/// The serving gather owns these fresh, disjoint leased destinations until
+/// all columns are ready. Ordinary copyRows2D still requires an owned tensor.
+fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.DeviceRowColumn) !bool {
+    for (columns) |column| {
+        const target = toBuf(column.output);
+        const lease = target.physical_lease orelse return error.InvalidPhysicalTransferSize;
+        if (lease.backend.ptr != ctx or !isCanonicalVTable(lease.backend.vtable) or lease.accounting_class != .activation or
+            nativeTensorReadOnly(target) or target.view_strides != null or target.view_base_offset != 0 or target.source_tensor != null) return error.InvalidPhysicalTransferSize;
+        const root = toBuf(lease.tensor);
+        const root_start = @intFromPtr(root.data.ptr);
+        const start = @intFromPtr(target.data.ptr);
+        const available = @min(std.mem.sliceAsBytes(root.data).len, lease.byte_size);
+        if (start < root_start or start - root_start > available or
+            std.mem.sliceAsBytes(target.data).len > available - (start - root_start)) return error.InvalidPhysicalTransferSize;
+        var written: usize = 0;
+        for (column.sources) |input| {
+            const buf = toBuf(input);
+            const flat = [_]i64{std.math.cast(i64, buf.data.len) orelse return error.InvalidPhysicalTransferSize};
+            const dims = tensorStoredShape(input) orelse &flat;
+            if (dims.len > 8) return error.InvalidPhysicalTransferSize;
+            const shape = @import("ml").graph.Shape.init(.f32, dims);
+            const count = safeShapeNumel(dims) orelse return error.InvalidPhysicalTransferSize;
+            if (count > target.data.len - written) return error.InvalidPhysicalTransferSize;
+            const output = target.data[written..][0..count];
+            if (buf.view_strides) |strides| {
+                if (buf.source_tensor != null or buf.quantized_storage != null or buf.lazy_entry != null or (buf.declared_dtype orelse .f32) != .f32 or
+                    kernel_geometry.byteRangesOverlap(@intFromPtr(buf.data.ptr), std.mem.sliceAsBytes(buf.data).len, root_start, available)) return error.InvalidPhysicalTransferSize;
+                try @import("antfly_tile").layout.copyAffineF32(.strict, buf.data, buf.view_base_offset, dims, strides, null, output);
+            } else {
+                const data = assignedDenseF32Input(input, shape) orelse return error.InvalidPhysicalTransferSize;
+                if (kernel_geometry.byteRangesOverlap(@intFromPtr(data.ptr), std.mem.sliceAsBytes(data).len, root_start, available)) return error.InvalidPhysicalTransferSize;
+                @memcpy(output, data);
+            }
+            written += count;
+        }
+        if (written != target.data.len) return error.InvalidPhysicalTransferSize;
+    }
+    return true;
+}
+
 fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, cols: usize) anyerror!bool {
-    _ = ctx;
     const target = toBuf(dst);
     // Never mutate immutable weight storage, strided views or shared aliases.
-    if (!target.owned or target.source_tensor != null or target.view_strides != null or target.weight_handle != null or
+    const writable_plane = if (target.physical_lease) |lease|
+        target.writable_kv_plane and lease.backend.ptr == ctx and lease.usage == .kv_state and
+            !lease.isReadOnly() and target.tensor_refs.load(.acquire) == 1
+    else
+        false;
+    if ((!target.owned and !writable_plane) or target.source_tensor != null or target.view_strides != null or target.weight_handle != null or
         (target.dense_storage != null and target.dense_storage.?.references.load(.acquire) != 1)) return error.InvalidTensorShape;
     const source = try getDataChecked(src);
     const region = kernel_geometry.RowCopy.init(target.data.len, source.len, dst_row, src_row, rows, cols) catch |err| switch (err) {
@@ -40897,6 +41019,34 @@ fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usiz
     const input = source[region.source..][0..region.elements];
     if (@intFromPtr(output.ptr) > @intFromPtr(input.ptr)) std.mem.copyBackwards(f32, output, input) else std.mem.copyForwards(f32, output, input);
     return true;
+}
+
+test "Native KV pair writes disjoint original planes and retains held row views" {
+    const a = std.testing.allocator;
+    var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer store.deinitOwned();
+    var compute = NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const pair = (try ops.physical_storage.KvPair.allocate(a, cb, &.{ 2, 2 }, .f32, ops.physical_storage.KvPair.request(16).?)).?;
+    var key: ?CT = pair.k;
+    defer if (key) |value| cb.free(value);
+    defer cb.free(pair.v);
+    try std.testing.expectEqual(toBuf(pair.k).physical_lease, toBuf(pair.v).physical_lease);
+    try std.testing.expect((try physicalTensorViewOp(&compute, .{ .storage = toBuf(pair.k).physical_lease.?, .shape = &.{ 2, 2 }, .kv_plane = true })) == null);
+    const row = try cb.fromFloat32Shape(&.{ 7, 9 }, &.{ 1, 2 });
+    defer cb.free(row);
+    try std.testing.expect(try cb.copyRows2D(a, pair.k, 0, row, 0, 1, 2));
+    const held = try cb.sliceRows2D(a, pair.k, 0, 1, 2);
+    defer cb.free(held);
+    try std.testing.expectError(error.InvalidTensorShape, cb.copyRows2D(a, held, 0, row, 0, 1, 2));
+    try std.testing.expectError(error.InvalidTensorShape, cb.copyRows2D(a, pair.k, 0, row, 0, 1, 2));
+    cb.free(pair.k);
+    key = null;
+    try std.testing.expect(try cb.copyRows2D(a, pair.v, 1, row, 0, 1, 2));
+    const retained = try cb.toFloat32(held, a);
+    defer a.free(retained);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 9 }, retained);
 }
 
 fn concatRows2DOp(ctx: *anyopaque, a: CT, b: CT, rows_a: usize, rows_b: usize, cols: usize) anyerror!CT {
@@ -41033,7 +41183,7 @@ fn exportTensorDataOp(ctx: *anyopaque, tensor: CT, allocator: std.mem.Allocator)
         if (buf.declared_dtype == null or buf.declared_dtype == .f32) if (buf.view_strides) |strides| if (buf.logical_shape) |shape| if (safeShapeNumel(shape)) |count| {
             const bytes = try allocator.alloc(u8, try std.math.mul(usize, count, @sizeOf(f32)));
             errdefer allocator.free(bytes);
-            try copyAffineF32Into(buf.data, buf.view_base_offset, shape, strides, std.mem.bytesAsSlice(f32, bytes));
+            try @import("antfly_tile").layout.copyAffineF32(.strict, buf.data, buf.view_base_offset, shape, strides, null, std.mem.bytesAsSlice(f32, bytes));
             return .{ .dtype = .f32, .payload = .{ .bytes = bytes } };
         };
         const dense = try getDataChecked(tensor);
@@ -49228,6 +49378,28 @@ test "transpose resolves zero metadata shape from view strides" {
     try std.testing.expectEqual(input_data[input_index], out_data[output_index]);
 }
 
+test "Native logical shape survives failed growth and adopts an overlapping slice" {
+    const a = std.testing.allocator;
+    const compute = try a.create(NativeCompute);
+    defer a.destroy(compute);
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var buf = Buf{ .allocator = failing.allocator(), .data = &.{}, .owned = false };
+    defer releaseLogicalShape(&buf);
+    const ct: CT = @ptrCast(&buf);
+    const dims = [_]i64{ 1, 1, 1, 1, 1, 1, 1, 2, 3 };
+    _ = try compute.withLogicalShape(ct, &dims);
+    const original = buf.logical_shape.?;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, compute.withLogicalShape(ct, &(dims ++ .{4})));
+    try std.testing.expectEqual(original.ptr, buf.logical_shape.?.ptr);
+    try std.testing.expectEqualSlices(i64, &dims, original);
+    _ = try compute.withLogicalShape(ct, original);
+    _ = try compute.withLogicalShape(ct, original[1..]);
+    try std.testing.expect(buf.logical_shape_inline);
+    _ = try compute.withLogicalShape(ct, buf.logical_shape.?[6..]);
+    try std.testing.expectEqualSlices(i64, &.{ 2, 3 }, buf.logical_shape.?);
+}
+
 test "materialize view resolves symbolic logical shape" {
     const allocator = std.testing.allocator;
     var weight_store = WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
@@ -53246,7 +53418,7 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
     const storage = if (root.dense_storage) |owner| owner.data else root.data;
     const bytes = try std.math.mul(usize, storage.len, @sizeOf(f32));
     const identity = ownership.Identity{ .kind = .host, .base = @intFromPtr(storage.ptr) };
-    const owned = root.owned or root.dense_storage != null or lease != null;
+    const owned = root.retained_host_root or root.owned or root.dense_storage != null or lease != null;
     if (comptime capture) {
         // assignedDenseF32Input has already proved a contiguous F32 view with
         // zero explicit base offset. Recheck that boundary locally before using
@@ -53272,6 +53444,10 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
         .access = if (lease) |physical| (if (physical.accounting_class == .constant) .read_only else .writable) else (if (nativeTensorReadOnly(root)) .read_only else if (owned) .writable else .unknown),
         .ownership = if (owned) .allocation else if (isCachedWeightBuf(root)) .borrowed_model else .unknown,
     };
+    if (root.retained_host_root) {
+        const host: *const RetainedHostF32 = @fieldParentPtr("header", root);
+        span.charged = host.charged;
+    }
     if (lease) |physical| if (physical.admission) |reserved| {
         span.charged = .{ .identity = reserved.identity, .bytes = physical.admittedBytes() };
     };
@@ -53321,7 +53497,21 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
 }
 
 fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) anyerror!?CT {
-    if (request.byte_offset != 0) return null;
+    return physicalTensorViewForTable(ctx, request, isCanonicalVTable(request.storage.backend.vtable));
+}
+
+/// Instrumented test backends own Native buffers under their own table identity.
+pub fn physicalTensorViewForTestTable(ctx: *anyopaque, request: ops.physical_storage.View, table: *const ComputeBackend.VTable) anyerror!?CT {
+    if (!builtin.is_test) @compileError("only test providers can own instrumented Native buffers");
+    return physicalTensorViewForTable(ctx, request, request.storage.backend.vtable == table);
+}
+
+fn physicalTensorViewForTable(ctx: *anyopaque, request: ops.physical_storage.View, owns_table: bool) anyerror!?CT {
+    // After publication all aliases must retain the original plane, so its
+    // writer can observe them via tensor_refs before modifying any rows.
+    if (request.storage.kv_planes_published) return null;
+    if (request.storage.backend.ptr != ctx or !owns_table) return error.ForeignPhysicalExecutionScope;
+    if (request.byte_offset != 0 and (request.dtype != .f32 or request.layout_source != null)) return null;
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     if (request.dtype != .f32) return typedPhysicalTensorView(self, request);
     const source = toBuf(request.storage.tensor);
@@ -53347,11 +53537,16 @@ fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) any
         count = try std.math.mul(usize, count, @intCast(dim));
         shape[i] = dim;
     }
-    if (count > source.data.len) return error.InvalidShape;
-    const view = try self.makeBuf(source.data[0..count], false);
+    const available = @min(source.data.len, request.storage.byte_size / @sizeOf(f32));
+    const start = request.byte_offset / @sizeOf(f32);
+    if (request.byte_offset % @sizeOf(f32) != 0 or start > available or count > available - start) return error.InvalidShape;
+    if (request.kv_plane and (request.storage.usage != .kv_state or request.storage.isReadOnly() or
+        available % 2 != 0 or count != available / 2 or (start != 0 and start != count))) return error.InvalidPhysicalStorageReservation;
+    const view = try self.makeBuf(source.data[start..][0..count], false);
     errdefer freeTensor(self, view);
     _ = try self.withLogicalShape(view, shape[0..request.shape.len]);
     request.storage.retain();
+    toBuf(view).writable_kv_plane = request.kv_plane;
     toBuf(view).physical_lease = request.storage;
     return view;
 }
@@ -53400,6 +53595,8 @@ fn assignedKernelGeometrySupported(descriptor: *const ops.kernel_descriptor.Desc
         // Reduced DOT weights remain on the existing converting compatibility
         // path until their source staging has an exact assigned-workspace route.
         .dot => descriptor.input_shapes[0].dtype == .f32 and descriptor.input_shapes[1].dtype == .f32,
+        .gelu_backward => descriptor.hasMatchingGradientOperands(),
+        .binary => descriptor.hasFlatBinaryOperands(),
         .transpose, .broadcast => false,
         .add_mul_scalar => descriptor.input_count == 3 and
             descriptor.input_shapes[0].eq(descriptor.output_shape) and descriptor.input_shapes[1].eq(descriptor.output_shape) and
@@ -53722,6 +53919,7 @@ fn runAssignedKernelImpl(comptime authored: bool, ctx: *anyopaque, request: ops.
             },
             inline else => |tag| primitiveUnaryInto(tag, dense_inputs[0], output),
         },
+        .gelu_backward => |gradient| activations_mod.geluBackwardInto(output, dense_inputs[0], dense_inputs[1], gradient.exact),
         .binary => |op| {
             const a = dense_inputs[0];
             const b = dense_inputs[1];
@@ -56431,6 +56629,7 @@ fn isCachedWeightBuf(buf: *const Buf) bool {
 fn nativeTensorReadOnly(buf: *const Buf) bool {
     var current = buf;
     while (true) {
+        if (current.retained_host_root) return true;
         if (current.physical_lease) |lease| if (lease.isReadOnly()) return true;
         if (current.dense_storage) |storage| if (storage.immutable) return true;
         if (current.cached_weight or current.weight_handle != null) return true;
@@ -56507,7 +56706,7 @@ fn copyPhysicalInputOp(ctx: *anyopaque, destination: CT, source: CT) anyerror!vo
             const dst = @intFromPtr(target.data.ptr);
             if (src < dst + target.data.len * @sizeOf(f32) and dst < src + input.data.len * @sizeOf(f32))
                 return error.InvalidPhysicalTransferSize;
-            return copyAffineF32Into(input.data, input.view_base_offset, shape, strides, target.data) catch error.InvalidPhysicalTransferSize;
+            return @import("antfly_tile").layout.copyAffineF32(.strict, input.data, input.view_base_offset, shape, strides, null, target.data) catch error.InvalidPhysicalTransferSize;
         }
     }
     if (target.data.len != input.data.len or target.view_base_offset != input.view_base_offset) return error.InvalidPhysicalTransferSize;
@@ -58921,46 +59120,6 @@ fn createMetadataAliasOp(ctx: *anyopaque, input: CT, request: *const @import("..
 
 /// Copy initialized affine F32 values directly into their declared dense owner.
 /// The destination may be an unaligned byte export. No source mutation occurs.
-fn copyAffineF32Into(data: []const f32, base: usize, shape: []const i64, strides: []const usize, output: []align(1) f32) !void {
-    if (shape.len > 8 or shape.len != strides.len) return error.InvalidTensorShape;
-    const count = safeShapeNumel(shape) orelse return error.InvalidTensorShape;
-    if (output.len != count) return error.InvalidTensorShape;
-    var dense: [8]usize = undefined;
-    computeStrides(shape, dense[0..shape.len]);
-    // Validate the entire source footprint before writing any destination.
-    var last = base;
-    if (count != 0) {
-        for (shape, strides) |dimension, stride| {
-            if (dimension <= 0) return error.InvalidTensorShape;
-            last = try std.math.add(usize, last, try std.math.mul(usize, @intCast(dimension - 1), stride));
-        }
-        if (last >= data.len) return error.InvalidTensorShape;
-    }
-    if (count == 0) return;
-    // Copy the contiguous suffix as a span. Cache views typically retain
-    // dense channels, so recalculate affine coordinates only once per row.
-    var axes = shape.len;
-    var span: usize = 1;
-    while (axes != 0) {
-        const axis = axes - 1;
-        const extent: usize = @intCast(shape[axis]);
-        if (extent > 1 and strides[axis] != span) break;
-        span *= extent;
-        axes = axis;
-    }
-    var index: usize = 0;
-    while (index < count) : (index += span) {
-        var remainder = index;
-        var source = base;
-        for (strides[0..axes], dense[0..axes]) |stride, divisor| {
-            const coordinate = remainder / divisor;
-            remainder %= divisor;
-            source += coordinate * stride; // bounded by the validated footprint
-        }
-        if (span == 1) output[index] = data[source] else @memcpy(output[index..][0..span], data[source..][0..span]);
-    }
-}
-
 fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
     const affine = @import("../execution/metadata_alias.zig");
     const Shape = @import("ml").graph.Shape;
@@ -58980,6 +59139,13 @@ fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
     try std.testing.expectEqual(toBuf(original).data.ptr, toBuf(alias).data.ptr);
     cb.free(original);
     source = null;
+    var row: [2]f32 = undefined;
+    try std.testing.expect(try cb.readFloat32RangeInto(alias, 2, &row));
+    try std.testing.expectEqualSlices(f32, &.{ 2, 5 }, &row);
+    var dense: [6]f32 = undefined;
+    try std.testing.expect(try cb.readFloat32Into(alias, &dense));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, &dense);
+    try std.testing.expect(toBuf(alias).view_strides != null);
     const exported = (try cb.exportTensorData(alias, a)) orelse return error.MissingAffineExport;
     defer a.free(exported.payload.bytes);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@as([]const f32, &.{ 1, 4, 2, 5, 3, 6 })), exported.payload.bytes);
@@ -59002,6 +59168,16 @@ fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
     const broadcast_request = affine.Request{ .input = .{ .shape = Shape.init(.f32, &.{ 1, 1 }), .strides = Strides.init(&.{ 1, 1 }), .readable_bytes = 4 }, .output = .{ .shape = Shape.init(.f32, &.{ 2, 3 }), .strides = Strides.init(&.{ 0, 0 }), .readable_bytes = 4 } };
     const broadcast = (try createMetadataAliasOp(&compute, scalar, &broadcast_request)) orelse return error.ExpectedMetadataAlias;
     defer cb.free(broadcast);
+    // One backing contains an untouched prefix and two independently gathered views.
+    const bank = (try ops.physical_storage.Lease.create(a, cb, 14 * @sizeOf(f32))) orelse return error.MissingPhysicalStorage;
+    defer bank.release();
+    const root = toBuf(bank.tensor).data;
+    @memset(root, -11);
+    const gathered = (try physicalTensorViewOp(&compute, .{ .storage = bank, .byte_offset = 8, .shape = &.{ 6, 2 } })) orelse return error.MissingPhysicalStorage;
+    defer cb.free(gathered);
+    try std.testing.expect(try gatherDeviceColumnsOp(&compute, &.{.{ .output = gathered, .sources = &.{ alias, broadcast } }}));
+    try std.testing.expectEqualSlices(f32, &.{ -11, -11, 1, 4, 2, 5, 3, 6, 7, 7, 7, 7, 7, 7 }, root);
+    try std.testing.expect(toBuf(alias).view_strides != null and toBuf(broadcast).view_strides != null);
     const broadcast_export = (try cb.exportTensorData(broadcast, a)) orelse return error.MissingAffineExport;
     defer a.free(broadcast_export.payload.bytes);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@as([]const f32, &.{ 7, 7, 7, 7, 7, 7 })), broadcast_export.payload.bytes);
@@ -59011,7 +59187,10 @@ fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
 test "Native affine metadata and direct export preserve retained backing without materialization" {
     try nativeAffineMetadataParity(std.testing.allocator);
     var spans: [4]f32 = undefined;
-    try copyAffineF32Into(&.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, &spans);
+    var crossing: [2]f32 = undefined;
+    try @import("antfly_tile").layout.copyAffineF32(.strict, &.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, 1, &crossing);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 5 }, &crossing);
+    try @import("antfly_tile").layout.copyAffineF32(.strict, &.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, null, &spans);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 5, 6 }, &spans);
 }
 test "Native affine metadata and export unwind every allocation failure" {

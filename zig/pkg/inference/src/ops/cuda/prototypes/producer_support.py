@@ -33,7 +33,7 @@ def profiles(family):
     return rows
 
 
-def compile_program(fn, signature, constants, aligned, spec, options=None):
+def compile_program(fn, signature, constants, aligned, spec, options=None, *, divisible=None):
     import triton
     from triton.compiler import ASTSource
     from triton.backends.compiler import GPUTarget
@@ -43,12 +43,15 @@ def compile_program(fn, signature, constants, aligned, spec, options=None):
     triton.knobs.compilation.disable_line_info = True
     opts = dict(options or {})
     opts.update(num_warps=spec["threads"] // 32, ptx_version=90)
+    attrs = {(i,): [["tt.divisibility", 16]] for i in aligned}
+    for index, multiple in (divisible or {}).items():
+        attrs[(index,)] = [["tt.divisibility", multiple]]
     compiled = triton.compile(
         ASTSource(
             fn,
             signature,
             constexprs=constants,
-            attrs={(i,): [["tt.divisibility", 16]] for i in aligned},
+            attrs=attrs,
         ),
         target=GPUTarget("cuda", spec["target"], 32),
         options=opts,
@@ -61,7 +64,12 @@ def compile_program(fn, signature, constants, aligned, spec, options=None):
         or meta.shared != spec["shared"]
         or meta.num_warps * 32 != spec["threads"]
     ):
-        raise RuntimeError("Native program resource contract changed: " + spec["file"])
+        raise RuntimeError(
+            f"Native program resource contract changed: {spec['file']} "
+            f"(shared={meta.shared}, threads={meta.num_warps * 32}, "
+            f"global_scratch={meta.global_scratch_size}, profile_scratch={meta.profile_scratch_size}, "
+            f"ctas={meta.num_ctas})"
+        )
     data = compiled.asm["ptx"].encode()
     if not re.search(
         rb"\.visible\s+\.entry\s+" + re.escape(spec["entry"].encode()) + rb"\s*\(", data

@@ -16,6 +16,25 @@
 //! Hardware/artifact requirements, independent of benchmark coverage.
 const std = @import("std");
 
+pub const EagerGemmRows = struct {
+    pub const max_bucket = 64;
+
+    pub fn enabled() bool {
+        return @import("antfly_platform").env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_GEMM_BUCKET_ROWS");
+    }
+
+    pub fn physical(rows: usize) usize {
+        if (rows < 2 or rows > max_bucket) return rows;
+        return std.math.ceilPowerOfTwoAssert(usize, rows);
+    }
+
+    /// A partial prefill or decode may submit any positive width up to the
+    /// limit. The first width in the largest reachable bucket has the most pad.
+    pub fn maxPadding(limit: usize) usize {
+        return (physical(@min(limit, max_bucket)) / 2) -| 1;
+    }
+};
+
 pub const Device = struct {
     major: i32,
     minor: i32,

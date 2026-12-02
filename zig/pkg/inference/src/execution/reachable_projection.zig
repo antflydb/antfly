@@ -50,8 +50,63 @@ fn original(pool: anytype, required: []usize, id: buffers.AllocationId) !void {
     try mark(required, id, @intCast(pool.plan.allocations[id].byte_size));
 }
 
+/// A replacement kernel can publish a dense value for a node which the
+/// ordinary schedule represented as a view of an internal producer. Create
+/// its primary before recoloring, so aliases of the result follow the new
+/// value and the old parent can retire. The root plan stays unchanged.
+fn materializeRegionViews(pool: anytype, owners: []const *const @import("region_route.zig").Owned) !void {
+    const Pending = struct { slot: buffers.SlotId, bytes: usize, alignment: u32 };
+    var pending: std.ArrayList(Pending) = .empty;
+    defer pending.deinit(pool.allocator);
+    for (owners) |owner| {
+        if (!owner.requirements.replacementEligible()) continue;
+        for (owner.requirements.outputs) |output| {
+            if (output.alias_of != null) continue;
+            const slot = pool.plan.slotForNode(output.node) orelse return error.InvalidBufferPlan;
+            if (slot.kind != .view) continue;
+            const source = slot.source_slot orelse return error.InvalidViewSource;
+            if (source >= pool.plan.slots.len or slot.backend != pool.plan.slots[source].backend or
+                std.mem.indexOfScalar(@TypeOf(output.node), owner.covered_nodes, pool.plan.slots[source].node_id) == null or
+                !slot.desc.shape.eq(output.logical)) return error.PreparedRegionOutputMismatch;
+            try pending.append(pool.allocator, .{ .slot = slot.id, .bytes = output.bytes, .alignment = output.alignment });
+        }
+    }
+    if (pending.items.len == 0) return;
+    const plan = &pool.plan;
+    const old = plan.allocations.len;
+    if (plan.allocation_enabled.len != 0 and plan.allocation_enabled.len != old) return error.InvalidBufferPlan;
+    const length = try std.math.add(usize, old, pending.items.len);
+    if (length > buffers.invalid_allocation) return error.TooManyPhysicalAllocations;
+    const enabled: []bool = if (plan.allocation_enabled.len != 0) try pool.allocator.alloc(bool, length) else &.{};
+    errdefer pool.allocator.free(enabled);
+    if (enabled.len != 0) {
+        @memcpy(enabled[0..old], plan.allocation_enabled);
+        @memset(enabled[old..], true);
+    }
+    plan.allocations = try pool.allocator.realloc(plan.allocations, length);
+    if (enabled.len != 0) {
+        pool.allocator.free(plan.allocation_enabled);
+        plan.allocation_enabled = enabled;
+    }
+    for (pending.items, old..) |item, index| {
+        const slot = &plan.slots[item.slot];
+        slot.kind = .allocation;
+        slot.source_slot = null;
+        slot.roles.view = false;
+        slot.storage = @import("../graph/partition.zig").tensorStorageForBackend(slot.backend);
+        slot.desc.storage = slot.storage;
+        slot.desc.view_source = null;
+        slot.desc.strides = .dense(slot.desc.shape);
+        slot.reusable = !slot.roles.graph_output;
+        slot.allocation = @intCast(index);
+        plan.allocations[index] = .{ .id = slot.allocation, .kind = .tensor, .backend = slot.backend, .storage = slot.storage, .byte_size = item.bytes, .alignment = item.alignment, .first_use = slot.first_use, .last_use = slot.last_use, .reusable = slot.reusable, .slot_count = 1 };
+    }
+}
+
 pub fn retireRegionInternals(pool: anytype, owners: []const *const @import("region_route.zig").Owned) !void {
-    if (pool.plan.execution_reachable == null or owners.len == 0) return;
+    if (owners.len == 0) return;
+    try materializeRegionViews(pool, owners);
+    if (pool.plan.execution_reachable == null) return;
     var retained = try std.DynamicBitSetUnmanaged.initEmpty(pool.allocator, pool.plan.slots.len);
     defer retained.deinit(pool.allocator);
     // Preserve storage for metadata views whose plan still names their source.

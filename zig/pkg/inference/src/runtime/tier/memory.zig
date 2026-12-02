@@ -934,19 +934,40 @@ const AdmissionPlan = struct {
         return plan;
     }
 
-    fn validateDomains(self: *const AdmissionPlan, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
+    fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
         for (0..backend_class_count) |index| {
             if (!self.active_backends[index]) continue;
             if (self.required.by_backend[index].firstLimitExceeded(self.limits_by_backend[index]) catch return error.ResourceLimitExceeded) |exceeded| {
-                failure.* = exceeded;
+                const detail = try self.domainFailureDetail(controller, exceeded);
+                failure.* = detail;
                 for (requests) |request| {
                     if (backendClassIndex(request.backend_class) == index) {
-                        if (request.limit_exceeded) |out| out.* = exceeded;
+                        if (request.limit_exceeded) |out| out.* = detail;
                     }
                 }
                 return error.ResourceLimitExceeded;
             }
         }
+    }
+
+    // One operator cap can apply both to a backend and to the whole process.
+    // Report all required residency for that cap even when the backend alone
+    // already exceeds it. A separately configured backend cap keeps its scope.
+    fn domainFailureDetail(self: *const AdmissionPlan, controller: *AdmissionController, domain: AdmissionAmounts.LimitExceeded) !AdmissionAmounts.LimitExceeded {
+        if (domain.limit == .backend) return domain;
+        const shared = controller.sharedLimitsSnapshot();
+        const single: Limits = switch (domain.limit) {
+            .host => .{ .host_limit_bytes = shared.host_limit_bytes },
+            .combined => .{ .combined_limit_bytes = shared.unified_limit_bytes },
+            .scratch => .{ .scratch_limit_bytes = shared.scratch_limit_bytes },
+            .kv => .{ .kv_limit_bytes = shared.kv_limit_bytes },
+            .backend => unreachable,
+        };
+        const total = self.required.total() catch return error.ResourceLimitExceeded;
+        if (total.firstLimitExceeded(single) catch return error.ResourceLimitExceeded) |aggregate| {
+            if (aggregate.limit_bytes == domain.limit_bytes) return aggregate;
+        }
+        return domain;
     }
 
     fn validateShared(self: *const AdmissionPlan, requests: []const AdmissionRequest, shared: SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
@@ -982,15 +1003,22 @@ pub const ReservedGenerationWorkspace = struct {
         return limits;
     }
 
+    pub fn coveredAmounts(amounts: AdmissionAmounts) AdmissionAmounts {
+        return .{ .backend_kv_bytes = amounts.backend_kv_bytes, .backend_scratch_bytes = amounts.backend_scratch_bytes };
+    }
+
+    /// Unlike a process limit, a zero workspace capacity supplies zero credit.
+    pub fn capacityExceeded(self: *const @This(), covered: AdmissionAmounts) ?AdmissionAmounts.LimitExceeded {
+        if (covered.backend_kv_bytes > self.capacity.backend_kv_bytes)
+            return .{ .limit = .kv, .requested_bytes = covered.backend_kv_bytes, .limit_bytes = self.capacity.backend_kv_bytes };
+        if (covered.backend_scratch_bytes > self.capacity.backend_scratch_bytes)
+            return .{ .limit = .scratch, .requested_bytes = covered.backend_scratch_bytes, .limit_bytes = self.capacity.backend_scratch_bytes };
+        return null;
+    }
+
     pub fn acquire(self: *@This(), amounts: *AdmissionAmounts) !AdmissionLease {
-        const covered = AdmissionAmounts{
-            .backend_kv_bytes = amounts.backend_kv_bytes,
-            .backend_scratch_bytes = amounts.backend_scratch_bytes,
-        };
-        // Zero capacity means no credit, not an unlimited sub-ledger.
-        if (covered.backend_kv_bytes > self.capacity.backend_kv_bytes or
-            covered.backend_scratch_bytes > self.capacity.backend_scratch_bytes)
-            return error.ResourceLimitExceeded;
+        const covered = coveredAmounts(amounts.*);
+        if (self.capacityExceeded(covered) != null) return error.ResourceLimitExceeded;
         const lease = try self.borrowed.tryAcquire(.gpu, .{
             .kv_limit_bytes = self.capacity.backend_kv_bytes,
             .scratch_limit_bytes = self.capacity.backend_scratch_bytes,
@@ -1371,14 +1399,15 @@ pub const AdmissionLease = struct {
             try owner.reduce(released)
         else
             try controller.retainExternalLease(self.external_lease, retained);
-        controller.releaseSingle(backend_class, released);
+        const wake: AdmissionController.LiveWake = if (std.meta.eql(released, AdmissionAmounts{})) .immediate else .with_policy_refund;
         if (self.live_reserved_bytes != 0) {
-            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, retained_live_bytes);
+            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, retained_live_bytes, wake);
             self.live_settled_bytes = retained_live_bytes;
         } else if (retained_live_bytes < self.live_settled_bytes) {
-            controller.releaseSettledResidency(self.live_settled_epoch, self.live_settled_bytes - retained_live_bytes);
+            controller.refundLiveCapacity(0, self.live_settled_epoch, self.live_settled_bytes - retained_live_bytes, wake);
             self.live_settled_bytes = retained_live_bytes;
         }
+        controller.releaseSingle(backend_class, released);
         self.amounts = retained;
         self.amounts_by_backend[backendClassIndex(backend_class)] = retained;
         self.live_reserved_bytes = 0;
@@ -1397,8 +1426,7 @@ pub const AdmissionLease = struct {
             .retain_backend_class = null,
             .live_reserved_bytes = 0,
         };
-        controller.releaseLiveReservation(owned.live_reserved_bytes);
-        controller.releaseSettledResidency(owned.live_settled_epoch, owned.live_settled_bytes);
+        controller.refundLiveCapacity(owned.live_reserved_bytes, owned.live_settled_epoch, owned.live_settled_bytes, if (std.meta.eql(owned.amounts, AdmissionAmounts{})) .immediate else .with_policy_refund);
         if (owned.shared_external) |owner| {
             owner.releaseMember(owned.amounts);
             controller.releaseLocal(owned.amounts_by_backend, owned.amounts);
@@ -1431,7 +1459,7 @@ pub const LiveReservation = struct {
         std.debug.assert(bytes <= self.remaining);
         self.remaining -= bytes;
         if (!self.tracked) return .{};
-        return .{ .controller = self.controller, .epoch = self.controller.settleLiveReservation(bytes, bytes), .bytes = bytes };
+        return .{ .controller = self.controller, .epoch = self.controller.settleLiveReservation(bytes, bytes, .immediate), .bytes = bytes };
     }
 
     pub fn release(self: *@This()) void {
@@ -1448,17 +1476,21 @@ pub const AdmissionController = struct {
     mutex: std.atomic.Mutex = .unlocked,
     capacity_epoch: std.atomic.Value(u32) = .init(0),
     capacity_waiters: std.atomic.Value(u32) = .init(0),
+    capacity_wait_list: std.DoublyLinkedList = .{},
+
     device_queue_head: ?*DeviceWaiter = null,
     device_queue_tail: ?*DeviceWaiter = null,
     device_queue_len: usize = 0,
 
-    /// Serializes reservations against one sampled live-memory capacity. While
-    /// any lease is pending, every concurrent admission consumes the same
-    /// sample instead of independently spending MemAvailable.
+    /// All callers spend the same OS sample. A pressure-limited epoch may
+    /// take a fresh sample, carrying its entire outstanding pending balance.
     live_mutex: std.atomic.Mutex = .unlocked,
     live_capacity_bytes: usize = 0,
     live_pending_bytes: usize = 0,
+    live_settled_bytes: usize = 0,
     live_epoch: u64 = 0,
+    live_refresh_after_ns: ?u64 = null,
+    live_sample_denied: bool = false,
     /// Suppress a warning storm while repeated requests are denied by the
     /// same live-memory pressure condition. A successful new epoch clears it.
     live_denial_reported: bool = false,
@@ -1479,6 +1511,8 @@ pub const AdmissionController = struct {
     // A zero-byte member may still own an opaque partitioned token. Keep its
     // producer installed until the final exactly-once release callback.
     shared_external_owners: usize = 0,
+    local_resource_pins: usize = 0,
+
     /// A zero-byte lease still owns its external receipt. Track receipt
     /// lifetimes independently of bytes so capability replacement cannot route
     /// a pending release to a different budget, including across split owners.
@@ -1486,6 +1520,19 @@ pub const AdmissionController = struct {
     /// Opt-in fault injection for live server regression tests. Production
     /// callers leave this at zero, so normal admission behavior is unchanged.
     forced_run_denials_for_testing: std.atomic.Value(usize) = .init(0),
+
+    const CapacityWaiter = struct {
+        link: std.DoublyLinkedList.Node = .{},
+        io: std.Io,
+
+        fn from(link: *std.DoublyLinkedList.Node) *@This() {
+            return @fieldParentPtr("link", link);
+        }
+
+        fn sameDomain(self: *const @This(), io: std.Io) bool {
+            return self.io.vtable == io.vtable and self.io.userdata == io.userdata;
+        }
+    };
 
     pub fn deinit(self: *AdmissionController) void {
         self.configureResourceBudget(null) catch
@@ -1552,8 +1599,19 @@ pub const AdmissionController = struct {
         spinLockAdmission(&self.mutex);
         defer self.mutex.unlock();
         std.debug.assert(std.meta.eql(self.admitted, AdmissionAmounts{}));
+        spinLockAdmission(&self.live_mutex);
+        defer self.live_mutex.unlock();
+        if (self.process_memory_limit_bytes == limit_bytes and self.process_memory_limit_provenance == provenance) return;
         self.process_memory_limit_bytes = limit_bytes;
         self.process_memory_limit_provenance = provenance;
+        if (self.live_pending_bytes == 0) {
+            self.endLiveEpoch();
+        } else {
+            // A direct physical reservation can predate its policy lease. Its
+            // pending bytes survive, but the old envelope must not fund another.
+            self.live_capacity_bytes = 0;
+            self.live_refresh_after_ns = 0;
+        }
     }
 
     /// Re-sample the authoritative live-memory signal without acquiring a new
@@ -1570,6 +1628,26 @@ pub const AdmissionController = struct {
         return false;
     }
 
+    /// A numerical lane may perform optional local ledger reservations only
+    /// while this pin excludes installing a re-entrant external supplier.
+    pub const LocalResourcePin = struct {
+        controller: *AdmissionController,
+        pub fn release(self: LocalResourcePin) void {
+            spinLockAdmission(&self.controller.mutex);
+            defer self.controller.mutex.unlock();
+            std.debug.assert(self.controller.local_resource_pins > 0);
+            self.controller.local_resource_pins -= 1;
+        }
+    };
+
+    pub fn tryPinLocalResources(self: *AdmissionController) ?LocalResourcePin {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (self.resource_budget != null or self.local_resource_pins == std.math.maxInt(usize)) return null;
+        self.local_resource_pins += 1;
+        return .{ .controller = self };
+    }
+
     pub fn configureResourceBudget(
         self: *AdmissionController,
         resource_budget: ?AdmissionResourceBudget,
@@ -1582,7 +1660,7 @@ pub const AdmissionController = struct {
         }
         errdefer if (resource_budget) |budget| budget.releaseContext();
         spinLockAdmission(&self.mutex);
-        if (!std.meta.eql(self.admitted, AdmissionAmounts{}) or self.shared_external_owners != 0 or self.external_receipts.load(.acquire) != 0) {
+        if (!std.meta.eql(self.admitted, AdmissionAmounts{}) or self.shared_external_owners != 0 or self.local_resource_pins != 0 or self.external_receipts.load(.acquire) != 0) {
             self.mutex.unlock();
             return error.ResourceBudgetInUse;
         }
@@ -1712,7 +1790,7 @@ pub const AdmissionController = struct {
 
     fn validateRequestPlan(self: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(requests, failure);
+        try plan.validateDomains(self, requests, failure);
         try plan.validateShared(requests, self.sharedLimitsSnapshot(), failure);
     }
 
@@ -1747,7 +1825,7 @@ pub const AdmissionController = struct {
     ) !AdmissionLease {
         pressure.* = null;
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(requests, failure);
+        try plan.validateDomains(self, requests, failure);
         const amounts_by_backend = plan.amounts_by_backend;
         const limits_by_backend = plan.limits_by_backend;
         const active_backends = plan.active_backends;
@@ -2020,15 +2098,57 @@ pub const AdmissionController = struct {
         return self.capacity_epoch.load(.seq_cst);
     }
 
+    /// A known refill cannot fit its own bytes even before adding any shared
+    /// peaks. Return an epoch from the same snapshot so a racing refund wakes
+    /// the waiter. Fairness and permanent-limit decisions require a real attempt.
+    pub fn blockedUnifiedRefillEpoch(self: *AdmissionController, requested: usize) ?u32 {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const limit = self.shared_limits.unified_limit_bytes;
+        if (self.device_queue_head != null or requested == 0 or requested > limit) return null;
+        const held = self.admitted.hostTotalBytes() +| self.admitted.backendTotalBytes();
+        return if (held > limit - requested) self.capacityEpoch() else null;
+    }
+
+    /// A live denial remains actionable until a pending refund or the next
+    /// permitted OS probe. Check the sample and the wait epoch together so
+    /// the caller can skip the ordinary local rollback notification.
+    pub fn blockedLiveRefillEpoch(self: *AdmissionController, bytes: usize) ?u32 {
+        spinLockAdmission(&self.live_mutex);
+        defer self.live_mutex.unlock();
+        return self.blockedLiveRefillEpochAt(bytes, platform.time.monotonicNs());
+    }
+
+    fn blockedLiveRefillEpochAt(self: *const AdmissionController, bytes: usize, now: u64) ?u32 {
+        if (bytes <= self.spendableLiveBytes()) return null;
+        const next = self.live_refresh_after_ns orelse return null;
+        return if (now < next) self.capacityEpoch() else null;
+    }
+
     pub fn waitForCapacityChange(
         self: *AdmissionController,
         io: std.Io,
         observed: u32,
         max_wait_ns: u64,
     ) std.Io.Cancelable!void {
-        _ = self.capacity_waiters.fetchAdd(1, .seq_cst);
-        defer _ = self.capacity_waiters.fetchSub(1, .seq_cst);
         if (self.capacityEpoch() != observed or max_wait_ns == 0) return;
+        var waiter = CapacityWaiter{ .io = io };
+        spinLockAdmission(&self.mutex);
+        // Keep each I/O domain contiguous so one wake broadcasts to its waiters.
+        var next = self.capacity_wait_list.first;
+        while (next) |node| : (next = node.next) {
+            if (CapacityWaiter.from(node).sameDomain(io)) break;
+        }
+        if (next) |node| self.capacity_wait_list.insertBefore(node, &waiter.link) else self.capacity_wait_list.prepend(&waiter.link);
+        _ = self.capacity_waiters.fetchAdd(1, .seq_cst);
+        self.mutex.unlock();
+        defer {
+            spinLockAdmission(&self.mutex);
+            self.capacity_wait_list.remove(&waiter.link);
+            _ = self.capacity_waiters.fetchSub(1, .seq_cst);
+            self.mutex.unlock();
+        }
+        if (self.capacityEpoch() != observed) return;
         try io.futexWaitTimeout(u32, &self.capacity_epoch.raw, observed, .{
             .duration = .{ .raw = .fromNanoseconds(@intCast(max_wait_ns)), .clock = .awake },
         });
@@ -2052,9 +2172,20 @@ pub const AdmissionController = struct {
 
     fn signalCapacityChange(self: *AdmissionController) void {
         _ = self.capacity_epoch.fetchAdd(1, .seq_cst);
-        if (self.capacity_waiters.load(.seq_cst) != 0) {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));
+        if (self.capacity_waiters.load(.seq_cst) == 0) return;
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const last = CapacityWaiter.from(self.capacity_wait_list.last orelse return);
+        var next = self.capacity_wait_list.first;
+        while (next) |node| {
+            const waiter = CapacityWaiter.from(node);
+            waiter.io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));
+            // A server normally has one I/O domain, regardless of queue depth.
+            if (last.sameDomain(waiter.io)) break;
+            next = node.next;
+            while (next) |n| : (next = n.next) {
+                if (!CapacityWaiter.from(n).sameDomain(waiter.io)) break;
+            }
         }
     }
 
@@ -2071,15 +2202,9 @@ pub const AdmissionController = struct {
         spinLockAdmission(&self.live_mutex);
         defer self.live_mutex.unlock();
 
-        const info = if (self.live_pending_bytes == 0)
-            currentSystemMemoryInfoForLimit(
-                self.process_memory_limit_bytes,
-                self.process_memory_limit_provenance,
-            )
-        else
-            null;
-        const starts_new_epoch = self.live_pending_bytes == 0;
-        const reserved = self.tryReserveLiveCapacityLocked(incremental_bytes, info) catch |err| {
+        var info: ?SystemMemoryInfo = null;
+        const epoch = self.live_epoch;
+        const reserved = self.tryReserveLiveCapacityLocked(incremental_bytes, LiveProbe{}, &info) catch |err| {
             if (err == error.ResourceTemporarilyUnavailable and !self.live_denial_reported) {
                 if (info) |memory_info| {
                     const available = memory_info.available_bytes orelse 0;
@@ -2103,16 +2228,42 @@ pub const AdmissionController = struct {
                 } else {
                     std.log.warn(
                         "inference live-memory admission denied requested_bytes={d} pending_bytes={d} capacity_bytes={d} basis=shared_epoch",
-                        .{ incremental_bytes, self.live_pending_bytes, self.live_capacity_bytes },
+                        .{ incremental_bytes, self.live_pending_bytes, self.pendingCapacity() },
                     );
                 }
                 self.live_denial_reported = true;
             }
             return err;
         };
-        if (starts_new_epoch) self.live_denial_reported = false;
+        if (epoch != self.live_epoch) self.live_denial_reported = false;
         return reserved;
     }
+
+    const live_refresh_interval_ns = 250 * std.time.ns_per_ms;
+    const LiveProbe = struct {
+        fn now(_: @This()) u64 {
+            return platform.time.monotonicNs();
+        }
+
+        fn read(_: @This(), controller: *const AdmissionController) ?SystemMemoryInfo {
+            return currentSystemMemoryInfoForLimit(controller.process_memory_limit_bytes, controller.process_memory_limit_provenance);
+        }
+    };
+
+    const TestLiveProbe = struct {
+        at: u64,
+        info: ?SystemMemoryInfo,
+        reads: usize = 0,
+
+        fn now(self: *const @This()) u64 {
+            return self.at;
+        }
+
+        fn read(self: *@This(), _: *const AdmissionController) ?SystemMemoryInfo {
+            self.reads += 1;
+            return self.info;
+        }
+    };
 
     fn tryReserveLiveCapacityWithInfo(
         self: *AdmissionController,
@@ -2122,75 +2273,128 @@ pub const AdmissionController = struct {
         if (incremental_bytes == 0) return 0;
         spinLockAdmission(&self.live_mutex);
         defer self.live_mutex.unlock();
-        return self.tryReserveLiveCapacityLocked(incremental_bytes, info);
+        // Older deterministic fixtures hold a fixed sample through settlement.
+        var probe = TestLiveProbe{ .at = std.math.maxInt(u64) - live_refresh_interval_ns, .info = info };
+        var observed: ?SystemMemoryInfo = null;
+        return self.tryReserveLiveCapacityLocked(incremental_bytes, &probe, &observed);
     }
 
-    fn tryReserveLiveCapacityLocked(
-        self: *AdmissionController,
-        incremental_bytes: usize,
-        info: ?SystemMemoryInfo,
-    ) !usize {
-        std.debug.assert(incremental_bytes > 0);
-        if (self.live_pending_bytes == 0) {
-            const memory_info = info orelse return 0;
-            const available = memory_info.available_bytes orelse return 0;
-            const reserve = liveHostAdmissionReserve(memory_info);
-            self.live_epoch = std.math.add(u64, self.live_epoch, 1) catch return error.ResourceTemporarilyUnavailable;
-            self.live_capacity_bytes = available -| reserve;
-        }
-
-        const next_pending = std.math.add(
-            usize,
-            self.live_pending_bytes,
-            incremental_bytes,
-        ) catch {
-            if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
-            return error.ResourceTemporarilyUnavailable;
-        };
-        if (next_pending > self.live_capacity_bytes) {
-            if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
-            return error.ResourceTemporarilyUnavailable;
-        }
-        self.live_pending_bytes = next_pending;
-        return incremental_bytes;
+    fn pendingCapacity(self: *const AdmissionController) usize {
+        return self.live_capacity_bytes -| self.live_settled_bytes;
     }
+
+    fn spendableLiveBytes(self: *const AdmissionController) usize {
+        return self.pendingCapacity() -| self.live_pending_bytes;
+    }
+
+    fn tryReserveLiveCapacityLocked(self: *AdmissionController, bytes: usize, probe: anytype, observed: *?SystemMemoryInfo) !usize {
+        std.debug.assert(bytes > 0);
+        if (self.live_pending_bytes != 0 and bytes <= self.spendableLiveBytes()) {
+            self.live_pending_bytes += bytes;
+            return bytes;
+        }
+        const now = probe.now();
+        const had_sample = self.live_refresh_after_ns != null;
+        if (self.live_refresh_after_ns) |next| {
+            if (now < next) {
+                // A cold denial keeps its sampled limit for the cooldown too.
+                // A smaller request may still fit that same unused balance.
+                if (self.live_pending_bytes == 0 and bytes <= self.pendingCapacity()) {
+                    self.live_pending_bytes = bytes;
+                    return bytes;
+                }
+                self.live_sample_denied = true;
+                return error.ResourceTemporarilyUnavailable;
+            }
+        } else if (self.live_pending_bytes != 0) return error.ResourceTemporarilyUnavailable;
+
+        self.live_refresh_after_ns = now +| live_refresh_interval_ns;
+        observed.* = probe.read(self);
+        const available = if (observed.*) |info| info.available_bytes else null;
+        if (available == null) {
+            // Keep an existing sample authoritative when the OS probe fails.
+            if (had_sample) {
+                self.live_sample_denied = true;
+                return error.ResourceTemporarilyUnavailable;
+            }
+            self.live_refresh_after_ns = null;
+            return 0;
+        }
+        self.live_epoch = std.math.add(u64, self.live_epoch, 1) catch return error.ResourceTemporarilyUnavailable;
+        self.live_capacity_bytes = available.? -| liveHostAdmissionReserve(observed.*.?);
+        // Materialized memory is reflected in the new OS sample. Its old
+        // release receipts cannot refund it again. All pending bytes still
+        // count, even if some have already been touched by their owners.
+        self.live_settled_bytes = 0;
+        self.live_sample_denied = bytes > self.spendableLiveBytes();
+        if (self.live_sample_denied) return error.ResourceTemporarilyUnavailable;
+        self.live_pending_bytes += bytes;
+        return bytes;
+    }
+
+    fn endLiveEpoch(self: *AdmissionController) void {
+        self.live_capacity_bytes = 0;
+        self.live_settled_bytes = 0;
+        self.live_refresh_after_ns = null;
+        self.live_sample_denied = false;
+    }
+
+    const LiveWake = enum { immediate, with_policy_refund };
 
     /// Construction/import peaks are no longer pending once the session is
     /// live. Preserve the capacity consumed by resident physical memory until
-    /// the pressure epoch drains; a subsequent epoch re-samples the kernel.
+    /// the next sample of actual kernel headroom.
     fn settleLiveReservation(
         self: *AdmissionController,
         reserved_bytes: usize,
         retained_bytes: usize,
+        wake: LiveWake,
     ) u64 {
         if (reserved_bytes == 0) return 0;
         std.debug.assert(retained_bytes <= reserved_bytes);
         spinLockAdmission(&self.live_mutex);
-        defer self.live_mutex.unlock();
+        const previous = self.spendableLiveBytes();
         std.debug.assert(reserved_bytes <= self.live_pending_bytes);
         self.live_pending_bytes -= reserved_bytes;
-        self.live_capacity_bytes -|= retained_bytes;
-        if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
-        return self.live_epoch;
+        self.live_settled_bytes += retained_bytes;
+        const epoch = self.live_epoch;
+        self.unlockAfterLiveRefund(previous, wake);
+        return epoch;
     }
 
     fn releaseSettledResidency(self: *AdmissionController, epoch: u64, bytes: usize) void {
-        if (bytes == 0) return;
-        spinLockAdmission(&self.live_mutex);
-        defer self.live_mutex.unlock();
-        if (self.live_pending_bytes != 0 and self.live_epoch == epoch) self.live_capacity_bytes +|= bytes;
+        self.refundLiveCapacity(0, epoch, bytes, .immediate);
     }
 
-    fn releaseLiveReservation(
-        self: *AdmissionController,
-        reserved_bytes: usize,
-    ) void {
-        if (reserved_bytes == 0) return;
+    fn releaseLiveReservation(self: *AdmissionController, bytes: usize) void {
+        self.refundLiveCapacity(bytes, 0, 0, .immediate);
+    }
+
+    fn refundLiveCapacity(self: *AdmissionController, pending: usize, epoch: u64, settled: usize, wake: LiveWake) void {
+        if (pending == 0 and settled == 0) return;
         spinLockAdmission(&self.live_mutex);
-        defer self.live_mutex.unlock();
-        std.debug.assert(reserved_bytes <= self.live_pending_bytes);
-        self.live_pending_bytes -= reserved_bytes;
-        if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
+        const current = if (self.live_epoch == epoch and
+            (self.live_pending_bytes != 0 or self.live_sample_denied)) settled else 0;
+        if (pending == 0 and current == 0) {
+            self.live_mutex.unlock();
+            return;
+        }
+        const previous = self.spendableLiveBytes();
+        std.debug.assert(pending <= self.live_pending_bytes and current <= self.live_settled_bytes);
+        self.live_pending_bytes -= pending;
+        self.live_settled_bytes -= current;
+        self.unlockAfterLiveRefund(previous, wake);
+    }
+
+    fn unlockAfterLiveRefund(self: *AdmissionController, previous: usize, wake: LiveWake) void {
+        // A compound denial can roll back its own final pending prefix. Keep
+        // the sample so the full request cannot repeatedly spend and return
+        // that prefix before another peer releases bytes or the OS is sampled.
+        const drained = self.live_pending_bytes == 0 and !self.live_sample_denied;
+        if (drained) self.endLiveEpoch();
+        const notify = wake == .immediate and (drained or self.spendableLiveBytes() > previous);
+        self.live_mutex.unlock();
+        if (notify) self.signalCapacityChange();
     }
 };
 
@@ -2284,12 +2488,7 @@ fn checkAdmissionLimitWithPressure(
     };
 }
 
-fn checkLiveHostMemory(incremental_bytes: usize) !void {
-    const info = currentSystemMemoryInfo() orelse return;
-    return checkLiveHostMemoryWithInfo(info, incremental_bytes);
-}
-
-fn liveHostBytes(amounts: AdmissionAmounts) !usize {
+pub fn liveHostBytes(amounts: AdmissionAmounts) !usize {
     const host = try amounts.hostTotalBytesChecked();
     if (builtin.os.tag != .macos) return host;
     return std.math.add(
@@ -3530,10 +3729,6 @@ fn saturatingAdd(a: usize, b: usize) usize {
     return std.math.add(usize, a, b) catch std.math.maxInt(usize);
 }
 
-fn saturatingMul(a: usize, b: usize) usize {
-    return std.math.mul(usize, a, b) catch std.math.maxInt(usize);
-}
-
 fn pageAlignTokens(tokens: usize) usize {
     const nonzero = @max(tokens, 1);
     const remainder = nonzero % 16;
@@ -4743,7 +4938,138 @@ test "live memory admissions share one sampled capacity epoch" {
     _ = try controller.tryReserveLiveCapacityWithInfo(gib(2), info);
     controller.releaseLiveReservation(gib(2));
     try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
-    try std.testing.expectEqual(@as(usize, 0), controller.live_capacity_bytes);
+    try std.testing.expectEqual(gib(10), controller.spendableLiveBytes());
+}
+
+test "live memory admissions refresh stale headroom while charging every outstanding page" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    const pending = 96_475_640;
+    const requested = 1_163_698_176;
+    const initial = 1_206_911_872;
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 1,
+        .info = .{ .total_bytes = gib(2), .available_bytes = initial + mib(512), .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    _ = try ctl.tryReserveLiveCapacityLocked(pending, &probe, &sampled);
+    const first_epoch = ctl.live_epoch;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    try std.testing.expectEqual(ctl.capacityEpoch(), ctl.blockedLiveRefillEpochAt(requested, probe.at).?);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(requested, probe.at) == null);
+    // The new sample fits either request individually but misses the joint
+    // physical commitment by a byte. No caller can spend those bytes twice.
+    probe.info.?.available_bytes = mib(512) + pending + requested - 1;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled));
+    try std.testing.expectEqual(pending, ctl.live_pending_bytes);
+    try std.testing.expect(ctl.live_epoch != first_epoch);
+    probe.info.?.available_bytes = mib(512) + pending + requested;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    _ = try ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled);
+    try std.testing.expectEqual(pending + requested, ctl.live_pending_bytes);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    const before = ctl.capacityEpoch();
+    ctl.releaseLiveReservation(requested);
+    try std.testing.expect(ctl.capacityEpoch() != before);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(requested, probe.at) == null);
+    _ = try ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled);
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    // Fixed policy precedes the live check even with ample sampled capacity.
+    try std.testing.expectError(error.ResourceLimitExceeded, ctl.tryAcquire(.cpu, .{ .host_limit_bytes = 8 }, .{ .host_scratch_bytes = 9 }, true));
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, ctl.snapshot());
+    ctl.releaseLiveReservation(pending + requested);
+}
+
+test "live memory admissions cannot refund an earlier OS sample or overspend a falling sample" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 0,
+        .info = .{ .total_bytes = gib(2), .available_bytes = mib(512) + 600, .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    _ = try ctl.tryReserveLiveCapacityLocked(300, &probe, &sampled);
+    const old = ctl.settleLiveReservation(100, 80, .immediate);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    probe.info.?.available_bytes = mib(512) + 50;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(400, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 200), ctl.live_pending_bytes);
+    ctl.releaseSettledResidency(old, 80);
+    const current = ctl.settleLiveReservation(180, 170, .immediate);
+    try std.testing.expect(current != old);
+    const before = ctl.capacityEpoch();
+    ctl.releaseSettledResidency(current, 120);
+    try std.testing.expectEqual(before, ctl.capacityEpoch());
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    ctl.releaseSettledResidency(current, 30);
+    try std.testing.expect(ctl.capacityEpoch() != before);
+    _ = try ctl.tryReserveLiveCapacityLocked(10, &probe, &sampled);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    ctl.releaseSettledResidency(current, 20);
+    ctl.releaseLiveReservation(30);
+}
+
+test "live memory admissions throttle empty pressure epochs and preserve a failed probe" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 20,
+        .info = .{ .total_bytes = gib(2), .available_bytes = mib(512) + 11, .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(12, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 0), ctl.live_pending_bytes);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at) != null);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(11, probe.at) == null);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    probe.info = null;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(12, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at) != null);
+    _ = try ctl.tryReserveLiveCapacityLocked(11, &probe, &sampled);
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+    ctl.configureProcessMemoryLimit(mib(512), .explicit);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(1, probe.at) == null);
+    probe.info = .{ .total_bytes = mib(512), .available_bytes = 0, .live_admission_policy = .explicit_process_envelope };
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    ctl.releaseLiveReservation(11);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at) != null);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at + AdmissionController.live_refresh_interval_ns) == null);
+}
+
+test "live memory admissions keep a denied compound prefix cooldown and coalesce policy refunds" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 0,
+        .info = .{ .total_bytes = gib(2), .available_bytes = mib(512) + 100, .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    var prefix = try ctl.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 40 }, false);
+    defer prefix.release();
+    prefix.live_reserved_bytes = try ctl.tryReserveLiveCapacityLocked(40, &probe, &sampled);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(70, &probe, &sampled));
+    const first = ctl.capacityEpoch();
+    prefix.release();
+    try std.testing.expectEqual(first +% 1, ctl.capacityEpoch());
+    try std.testing.expectEqual(ctl.capacityEpoch(), ctl.blockedLiveRefillEpochAt(110, probe.at).?);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(100, probe.at) == null);
+    try std.testing.expectEqual(@as(usize, 0), ctl.live_pending_bytes);
+    var owner = try ctl.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 80 }, false);
+    defer owner.release();
+    owner.live_reserved_bytes = try ctl.tryReserveLiveCapacityLocked(80, &probe, &sampled);
+    try owner.retain(.{ .host_scratch_bytes = 35 });
+    try std.testing.expectEqual(first +% 2, ctl.capacityEpoch());
+    try std.testing.expectEqual(@as(usize, 65), ctl.spendableLiveBytes());
+    owner.release();
+    try std.testing.expectEqual(first +% 3, ctl.capacityEpoch());
+    try std.testing.expectEqual(@as(usize, 100), ctl.spendableLiveBytes());
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
 }
 
 test "settled live residency remains committed during pressure epoch" {
@@ -4755,10 +5081,10 @@ test "settled live residency remains committed during pressure epoch" {
 
     _ = try controller.tryReserveLiveCapacityWithInfo(gib(3), info);
     _ = try controller.tryReserveLiveCapacityWithInfo(gib(1), info);
-    _ = controller.settleLiveReservation(gib(3), gib(2));
+    _ = controller.settleLiveReservation(gib(3), gib(2), .immediate);
 
     try std.testing.expectEqual(gib(1), controller.live_pending_bytes);
-    try std.testing.expectEqual(gib(8), controller.live_capacity_bytes);
+    try std.testing.expectEqual(gib(8), controller.pendingCapacity());
     try std.testing.expectError(
         error.ResourceTemporarilyUnavailable,
         controller.tryReserveLiveCapacityWithInfo(gib(8), info),
@@ -4766,7 +5092,7 @@ test "settled live residency remains committed during pressure epoch" {
 
     controller.releaseLiveReservation(gib(1));
     try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
-    try std.testing.expectEqual(@as(usize, 0), controller.live_capacity_bytes);
+    try std.testing.expectEqual(gib(8), controller.spendableLiveBytes());
 }
 
 test "unified device discovery preserves existing leases and never loosens capacity" {
@@ -4815,6 +5141,67 @@ test "unified device and CPU bytes share one system-memory domain" {
         AdmissionAmounts{},
         controller.snapshotBackend(.cpu),
     );
+}
+
+test "coincident domain and shared caps report the whole operation even below the domain floor" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    // Dense 4B PAGE residency is split between its Metal request and CPU
+    // tokenizer. Raising the combined limit to the first reported minimum
+    // must not reveal another part of the same operation.
+    const device: usize = 14_262_240_676;
+    const tokenizer: usize = 216_670_646;
+    const total = device + tokenizer;
+    var controller = AdmissionController{};
+    var failure = AdmissionFailure{};
+    var detail: ?AdmissionAmounts.LimitExceeded = null;
+    var request = AdmissionRequest{
+        .backend_class = .gpu,
+        .limits = .{},
+        .amounts = .{ .backend_scratch_bytes = device },
+        .required_residency = .fromAmounts(.cpu, .{ .host_weight_bytes = tokenizer }),
+        .failure = &failure,
+        .limit_exceeded = &detail,
+    };
+    for ([_]usize{ device - 1, device, total - 1 }) |cap| {
+        request.limits.combined_limit_bytes = cap;
+        controller.configureSharedLimits(.{ .unified_limit_bytes = cap });
+        const expected = AdmissionAmounts.LimitExceeded{ .limit = .combined, .requested_bytes = total, .limit_bytes = cap };
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+        try std.testing.expectEqual(expected, detail.?);
+        try std.testing.expectEqual(expected, failure.snapshot().?);
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquireRequests(&.{request}, false));
+        try std.testing.expectEqual(expected, detail.?);
+        try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+    }
+    controller.configureSharedLimits(.{ .unified_limit_bytes = total });
+    request.limits.combined_limit_bytes = device - 1;
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+    try std.testing.expectEqual(device, detail.?.requested_bytes);
+    request.limits.combined_limit_bytes = total;
+    try controller.validateRequests(&.{request});
+    var exact = try controller.tryAcquireRequests(&.{request}, false);
+    defer exact.release();
+}
+
+test "shared category diagnostics retain separately limited backend bytes" {
+    var controller = AdmissionController{};
+    controller.configureSharedLimits(.{ .host_limit_bytes = 10, .scratch_limit_bytes = 10, .kv_limit_bytes = 10 });
+    var detail: ?AdmissionAmounts.LimitExceeded = null;
+    for ([_]struct { limits: Limits, amounts: AdmissionAmounts, pinned: AdmissionAmounts, expected: usize }{
+        .{ .limits = .{ .host_limit_bytes = 10 }, .amounts = .{ .host_weight_bytes = 11 }, .pinned = .{ .host_weight_bytes = 3 }, .expected = 14 },
+        .{ .limits = .{ .scratch_limit_bytes = 10 }, .amounts = .{ .backend_scratch_bytes = 11 }, .pinned = .{ .host_scratch_bytes = 4 }, .expected = 15 },
+        .{ .limits = .{ .kv_limit_bytes = 10 }, .amounts = .{ .backend_kv_bytes = 11 }, .pinned = .{ .host_kv_bytes = 5 }, .expected = 16 },
+        .{ .limits = .{ .backend_limit_bytes = 10 }, .amounts = .{ .backend_weight_bytes = 11 }, .pinned = .{ .host_weight_bytes = 10 }, .expected = 11 },
+    }) |case| {
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{.{
+            .backend_class = .gpu,
+            .amounts = case.amounts,
+            .limits = case.limits,
+            .required_residency = .fromAmounts(.cpu, case.pinned),
+            .limit_exceeded = &detail,
+        }}));
+        try std.testing.expectEqual(case.expected, detail.?.requested_bytes);
+    }
 }
 
 test "multi-domain admission is atomic and uses each domain limits" {
@@ -5500,9 +5887,9 @@ test "embeddinggemma2 live retained admission returns freed residency within its
         defer lease.release();
         lease.live_reserved_bytes = try controller.tryReserveLiveCapacityWithInfo(mib(128), info);
         try lease.retain(.{ .host_scratch_bytes = mib(64) });
-        try std.testing.expectEqual(capacity - mib(64), controller.live_capacity_bytes);
+        try std.testing.expectEqual(capacity - mib(64), controller.pendingCapacity());
         try lease.retain(.{ .host_scratch_bytes = mib(32) });
-        try std.testing.expectEqual(capacity - mib(32), controller.live_capacity_bytes);
+        try std.testing.expectEqual(capacity - mib(32), controller.pendingCapacity());
         lease.release();
         try std.testing.expectEqual(capacity, controller.live_capacity_bytes);
         try std.testing.expectEqual(pending, controller.live_pending_bytes);
@@ -5757,9 +6144,9 @@ test "admission partition splits pending and settled live-memory ownership exact
     try std.testing.expectEqual(@as(usize, 16), resident.live_settled_bytes);
     try std.testing.expectEqual(@as(u64, 17), resident.live_settled_epoch);
     try std.testing.expectEqual(@as(usize, 48), source.live_settled_bytes);
-    const capacity = controller.live_capacity_bytes;
+    const capacity = controller.pendingCapacity();
     resident.release();
-    try std.testing.expectEqual(capacity + 16, controller.live_capacity_bytes);
+    try std.testing.expectEqual(capacity + 16, controller.pendingCapacity());
     source.release();
     child.release();
     try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
@@ -6454,6 +6841,25 @@ test "Gemma4 CUDA host PLE partitions conserve pending and settled live-memory c
     try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
 }
 
+test "local resource pin excludes a reentrant supplier without holding the admission mutex" {
+    var controller: AdmissionController = .{};
+    defer controller.deinit();
+    var supplier = PartitionBudgetFixture{ .controller = &controller };
+    {
+        const pin = controller.tryPinLocalResources() orelse return error.TestUnexpectedResult;
+        defer pin.release();
+        try std.testing.expectError(error.ResourceBudgetInUse, controller.configureResourceBudget(supplier.budget()));
+        var lease = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 256 }, false);
+        defer lease.release();
+        try std.testing.expectEqual(@as(usize, 256), controller.snapshot().backend_scratch_bytes);
+        try std.testing.expect(!lease.hasExternalReceipt());
+    }
+    try controller.configureResourceBudget(supplier.budget());
+    try std.testing.expect(controller.tryPinLocalResources() == null);
+    try std.testing.expectEqual(@as(usize, 0), supplier.reserves);
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
 test "Gemma4 CUDA host PLE external partitions share one receipt through nested splits and zero retention" {
     var controller = AdmissionController{};
     var fixture = PartitionBudgetFixture{ .controller = &controller };
@@ -6623,6 +7029,51 @@ test "capacity waiter observes a released admission lease" {
     try std.testing.expectEqual(@as(u32, 0), controller.capacity_waiters.load(.acquire));
     var next = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
     next.release();
+}
+
+test "capacity refunds broadcast once through each registered I/O domain" {
+    const Domain = struct {
+        controller: *AdmissionController,
+        table: *const std.Io.VTable,
+        nested: ?*@This() = null,
+        waits: usize = 0,
+        wakes: usize = 0,
+
+        fn io(self: *@This()) std.Io {
+            return .{ .userdata = self, .vtable = self.table };
+        }
+
+        fn wait(raw: ?*anyopaque, _: *const u32, observed: u32, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.waits += 1;
+            if (self.nested) |next| {
+                self.nested = null;
+                return self.controller.waitForCapacityChange(next.io(), observed, 1);
+            }
+            self.controller.signalCapacityChange();
+        }
+
+        fn wake(raw: ?*anyopaque, _: *const u32, _: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.wakes += 1;
+        }
+    };
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var table = std.testing.io.vtable.*;
+    table.futexWait = Domain.wait;
+    table.futexWake = Domain.wake;
+    var a = Domain{ .controller = &controller, .table = &table };
+    var b = Domain{ .controller = &controller, .table = &table, .nested = &a };
+    a.nested = &b;
+    const observed = controller.capacityEpoch();
+    try controller.waitForCapacityChange(a.io(), observed, 1);
+    try std.testing.expectEqual(2, a.waits);
+    try std.testing.expectEqual(1, b.waits);
+    try std.testing.expectEqual(1, a.wakes);
+    try std.testing.expectEqual(1, b.wakes);
+    try std.testing.expectEqual(observed +% 1, controller.capacityEpoch());
+    try std.testing.expect(controller.capacity_wait_list.first == null);
 }
 
 test "device admission drains refills and serves ordered starts without blocking continuation" {

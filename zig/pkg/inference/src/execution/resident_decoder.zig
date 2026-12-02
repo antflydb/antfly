@@ -85,7 +85,7 @@ pub const Decoder = struct {
     config: Config,
     encoder_decoder_config: ?@import("../models/whisper.zig").Config = null,
     encoder_rows: usize = 0,
-    encoder_identity: ?[*]const u8 = null,
+    encoder_identity: ?usize = null,
     encoder_mask_digest: u64 = 0,
     capacity: usize,
     limit: usize,
@@ -251,19 +251,31 @@ pub const Decoder = struct {
         return .{ .allocator = a, .source = source, .config = .{}, .encoder_decoder_config = cfg, .encoder_rows = encoder_rows, .capacity = cfg.max_target_positions, .limit = cfg.max_target_positions, .bank_bytes = bytes, .reservation = reservation, .control = control };
     }
 
-    pub fn encoderDecoderSuffix(self: *Decoder, suffix: @import("decoder_position.zig").Suffix, encoder: Tensor, mask: []const i64, a: std.mem.Allocator, control: ?Control) !Tensor {
+    pub fn ownsEncoderCache(self: *const Decoder) bool {
+        if (comptime !enabled) return false;
+        const cfg = self.encoder_decoder_config orelse return false;
+        const state = self.resident orelse return false;
+        return !self.failed and self.position != 0 and self.position == state.position and state.banks().len == @as(usize, cfg.decoder_layers) * 4;
+    }
+
+    pub fn encoderDecoderSuffix(self: *Decoder, suffix: @import("decoder_position.zig").Suffix, encoder: ?Tensor, mask: []const i64, a: std.mem.Allocator, control: ?Control) !Tensor {
         if (self.failed) return error.DecoderRequestFailed;
         const cfg = self.encoder_decoder_config orelse return error.UnsupportedResidentDecode;
         const end = suffix.endAt(self.position) catch return error.InvalidResidentDecodePosition;
         if (end > self.limit or mask.len != self.encoder_rows) return error.InvalidResidentDecodePosition;
         errdefer self.failed = true;
         const mask_digest = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(mask));
-        if (self.encoder_identity) |identity| {
-            if (identity != encoder.data.ptr or mask_digest != self.encoder_mask_digest) return error.ImmutableEncoderContractChanged;
-        } else {
-            self.encoder_identity = encoder.data.ptr;
-            self.encoder_mask_digest = mask_digest;
-        }
+        if (encoder) |hidden| {
+            if (hidden.dtype != .f32 or hidden.shape.len != 3 or hidden.shape[0] != 1 or hidden.shape[1] != self.encoder_rows or hidden.shape[2] != cfg.d_model) return error.InvalidInputShape;
+            const address = @intFromPtr(hidden.data.ptr);
+            if (self.encoder_identity) |identity| {
+                if (identity != address) return error.ImmutableEncoderContractChanged;
+            } else {
+                self.encoder_identity = address;
+                self.encoder_mask_digest = mask_digest;
+            }
+        } else if (!self.ownsEncoderCache()) return error.InvalidResidentState;
+        if (mask_digest != self.encoder_mask_digest) return error.ImmutableEncoderContractChanged;
         // Language detection can expose several already-known forced tokens.
         // Submit the complete new suffix; never drop those intermediate rows.
         const ids = suffix.tokens;
@@ -277,9 +289,10 @@ pub const Decoder = struct {
         const input = Tensor.borrowInt64(a, "input_ids", &suffix_shape, ids);
         const pos = Tensor.borrowInt64(a, "position_ids", &suffix_shape, positions);
         const attention = Tensor.borrowInt64(a, "encoder_attention_mask", &mask_shape, mask);
-        const hidden = encoder.borrowedView("encoder_hidden_states");
-        if (hidden.dtype != .f32 or hidden.shape.len != 3 or hidden.shape[0] != 1 or hidden.shape[1] != self.encoder_rows or hidden.shape[2] != cfg.d_model) return error.InvalidInputShape;
-        const outputs = try self.run(&.{ input, pos, hidden, attention }, a, control);
+        const outputs = if (self.ownsEncoderCache())
+            try self.run(&.{ input, pos, attention }, a, control)
+        else
+            try self.run(&.{ input, pos, encoder.?.borrowedView("encoder_hidden_states"), attention }, a, control);
         defer a.free(outputs);
         errdefer for (outputs) |*output| output.deinit();
         const logits_bytes = try std.math.mul(usize, cfg.vocab_size, @sizeOf(f32));

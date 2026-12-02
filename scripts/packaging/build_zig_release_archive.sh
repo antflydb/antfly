@@ -326,7 +326,7 @@ run_zig_build_steps_with_retry() {
   if [ "$product" = embedded ]; then
     run_zig_build_steps_with_retry archive libantfly
   else
-    run_zig_build_steps_with_retry archive antfly libantfly
+    run_zig_build_steps_with_retry archive antfly libantfly grep
   fi
 )
 
@@ -338,6 +338,8 @@ fi
 if [ "$product" = server ]; then
   test -x "$prefix/bin/antfly"
   cp "$prefix/bin/antfly" "$stage/antfly"
+  test -x "$prefix/bin/antfly-grep"
+  cp "$prefix/bin/antfly-grep" "$stage/antfly-grep"
 fi
 if [ "$apple_providers" = true ] && [ ! -f "$prefix/lib/libantfly-apple.dylib" ]; then
   echo "missing native Apple bridge: $prefix/lib/libantfly-apple.dylib" >&2
@@ -379,6 +381,7 @@ python3 "$repo_root/scripts/packaging/create_reproducible_tar.py" \
   --mtime "$source_date_epoch"
 tar -tzf "$out_dir/$archive_name" > "$work_root/archive-contents.txt"
 if [ "$product" = server ]; then
+  grep -Fx "./antfly-grep" "$work_root/archive-contents.txt" >/dev/null
   grep -Fx "./antfly" "$work_root/archive-contents.txt" >/dev/null
 fi
 
@@ -386,8 +389,8 @@ if [ "$product" = embedded ] && grep -Eq '^\./(antfly|antfly-lite|antfly-inferen
   echo "Library archive unexpectedly contains a CLI executable" >&2
   exit 1
 fi
-if grep -Eq '^\./(antfly-grep|completions/antfly-grep[^/]*|share/antfly-grep(/|$)|share/man/man1/antfly-grep\.1)' "$work_root/archive-contents.txt"; then
-  echo "Grep belongs to its independent release, not a runtime archive" >&2
+if [ "$product" = embedded ] && grep -Eq '^\./(antfly-grep|completions/antfly-grep[^/]*|share/antfly-grep(/|$)|share/man/man1/antfly-grep\.1)' "$work_root/archive-contents.txt"; then
+  echo "Library archive unexpectedly contains grep" >&2
   exit 1
 fi
 grep -Fx "./include/antfly.h" "$work_root/archive-contents.txt" >/dev/null

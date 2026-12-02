@@ -218,6 +218,24 @@ pub fn runWithFactory(backend: *ops.ComputeBackend, comptime supports_layouts: b
     const shape = Shape.init(.f32, &.{ 2, 17 });
     var x: [34]f32 = undefined;
     for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) / 32;
+    for ([_]bool{ false, true }) |exact| {
+        const points = [_]f32{ -3, -2, -1, -0.25, 0, 0.25, 1, 2, 3 };
+        // Exact erf-GELU derivatives at the points above, rounded from f64.
+        const gaussian = [_]f32{ -0.0119456472, -0.08523180108, -0.08331547059, 0.3046266451, 0.5, 0.6953733549, 1.083315471, 1.085231801, 1.011945647 };
+        var inputs: [34]f32 = undefined;
+        var expected: [34]f32 = undefined;
+        for (&inputs, x, &expected, 0..) |*value, upstream, *dst, index| {
+            const point = index % points.len;
+            value.* = points[point];
+            const z: f64 = value.*;
+            const derivative: f64 = if (exact) gaussian[point] else tangent: {
+                const t = std.math.tanh(@sqrt(2.0 / std.math.pi) * (z + 0.044715 * z * z * z));
+                break :tangent 0.5 * ((1.0 + t) + z * (1.0 - t * t) * @sqrt(2.0 / std.math.pi) * (1.0 + 3.0 * 0.044715 * z * z));
+            };
+            dst.* = @floatCast(@as(f64, upstream) * derivative);
+        }
+        try Case.run(backend, .{ .operation = .{ .gelu_backward = .{ .exact = exact } }, .output_shape = shape, .input_shapes = .{ shape, shape, undefined }, .input_count = 2 }, &.{ &inputs, &x }, &expected);
+    }
     inline for (std.meta.tags(K.Unary)) |unary| {
         var expected = x;
         switch (unary) {

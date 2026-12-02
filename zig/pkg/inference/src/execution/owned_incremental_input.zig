@@ -124,6 +124,24 @@ pub const OwnedIncrementalInput = struct {
         return result;
     }
 
+    /// The last temperature attempt can drop both producer references when
+    /// the decoder has finished deriving independent cross-attention state.
+    pub fn retireAfterPrefill(self: *OwnedIncrementalInput, state: *decoder.Decoder) void {
+        const current = state.encoderRetirement(&self.encoder) orelse return;
+        var epoch = self.cleanup.borrowedEpoch() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        defer if (epoch) |*held| held.release();
+        const cleanup = if (epoch) |*root| @import("cleanup_context.zig").Context{ .boundary = root } else current;
+        if (self.source) |*source| {
+            if (cleanup.outside_execution) source.deinit() else {
+                if (source.resources.release_with_boundary_fn == null) return;
+                source.deinitWithBoundary(cleanup.boundary);
+            }
+            self.source = null;
+        }
+        self.encoder.deinitWithCleanup(self.allocator, cleanup);
+        self.encoder = .{ .host = &.{} };
+    }
+
     pub fn deinit(self: *OwnedIncrementalInput) void {
         var epoch = self.cleanup.borrowedEpoch() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         // This actual root epoch covers BOTH siblings. Decoder source clones

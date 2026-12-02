@@ -31,7 +31,7 @@ pub const phases = .{
     ,
     .relative_attention_scores =
     \\    for (uint ki = 0u; ki < p.seq_len; ++ki) {
-    \\        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; if (!allowed) continue;
+    \\        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); if (!allowed) continue;
     \\        uint k_base = (b * p.seq_len + ki) * hidden + head_off; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint rel_base = rel_row * hidden + head_off; float score = 0.0f;
     ++ (@import("antfly_tile").native_projection.Dot{
         .integer = "uint",

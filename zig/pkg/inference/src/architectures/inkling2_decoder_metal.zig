@@ -298,7 +298,13 @@ const TempArena = struct {
         var arena: TempArena = .{};
         for (std.enums.values(Temp), elements, &arena.offsets) |kind, count, *offset| {
             if (kind == .logits) break;
-            offset.* = try arena.reserve(count, tempDtype(kind));
+            // The gate kernel finishes reading gate/up before down projects
+            // from activated. Both projections use the same tracked range.
+            offset.* = switch (kind) {
+                .gate_up => try arena.reserve(@max(count, elements[@backingInt(Temp.projected)]), tempDtype(kind)),
+                .projected => arena.offsets[@backingInt(Temp.gate_up)],
+                else => try arena.reserve(count, tempDtype(kind)),
+            };
         }
         if (groups > 0) arena.groups_offset = try arena.reserve(groups, .i32);
         // Router through expert reduction runs after attention has retired
@@ -1275,6 +1281,11 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     const before_request = @import("../backends/metal_tensor.zig").memoryStatsSnapshot();
     try request.init(a, &model, 3);
     defer request.deinit();
+    const gate_up = request.decode.get(.gate_up);
+    const projected = request.decode.get(.projected);
+    try std.testing.expectEqual(gate_up.deviceHandle(), projected.deviceHandle());
+    try std.testing.expectEqual(gate_up.deviceByteOffset(), projected.deviceByteOffset());
+    try std.testing.expect(request.decode.get(.activated).deviceByteOffset() >= gate_up.deviceByteOffset() + @max(gate_up.deviceByteLen(), projected.deviceByteLen()));
     const request_memory = @import("../backends/metal_tensor.zig").memoryStatsSnapshot();
     // Six state buffers, one residual buffer, one attention buffer,
     // a private temporary arena, and a shared logits buffer.

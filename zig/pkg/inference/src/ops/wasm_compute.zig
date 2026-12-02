@@ -1227,6 +1227,22 @@ pub const WasmCompute = struct {
         return try embeddingLookupOp(ctx, weight, ids, total, dim);
     }
 
+    fn maskedMeanBatchOp(ctx: *anyopaque, input: CT, mask: ?[]const i64, batch: usize, sequence: usize, width: usize, dimensions: usize, normalize: bool) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        const buf = toBuf(input);
+        if (buf.i32_data != null) return error.InvalidTensorShape;
+        const view = try buf.viewF32(self.allocator);
+        defer if (view.allocated) self.allocator.free(view.data);
+        const result = try self.allocator.create(WasmBuf);
+        const data = @import("../execution/sequence_pool.zig").hostMaskedMeanBatch(self.allocator, view.data, mask, batch, sequence, width, dimensions, normalize) catch |err| {
+            self.allocator.destroy(result);
+            return err;
+        };
+        result.* = .{ .allocator = self.allocator, .data = data, .len = data.len, .owned = true };
+        errdefer result.deinit();
+        return fromBuf(try setBufShape2D(result, batch, dimensions));
+    }
+
     fn takeRowsOp(ctx: *anyopaque, request: *const ops.TakeRowsRequest) anyerror!?CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         if (request.rows == 0 or request.dim == 0) {
@@ -5361,6 +5377,7 @@ pub const WasmCompute = struct {
         .embeddingLookup = embeddingLookupOp,
         .embeddingLookupTensor = embeddingLookupTensorOp,
         .takeRows = takeRowsOp,
+        .maskedMeanBatch = maskedMeanBatchOp,
         .splitLastDim3 = splitLastDim3Op,
         .reshape2D = reshape2DOp,
         .concatRows2D = concatRows2DOp,
@@ -5697,6 +5714,27 @@ const DotTestGpu = struct {
         buf.deinit();
     }
 };
+
+test "wasm_compute: pooled projection head respects physical stride, padding and output custody" {
+    const a = std.testing.allocator;
+    var compute = WasmCompute.init(a);
+    compute.use_gpu = false;
+    const cb = compute.computeBackend();
+    defer cb.deinit();
+    const nan = std.math.nan(f32);
+    const input = try cb.fromFloat32Shape(&.{ 3, 4, nan, nan, nan, nan, 5, 12, nan, -5, -12, nan }, &.{ 4, 3 });
+    const run = cb.vtable.maskedMeanBatch.?;
+    const result = blk: {
+        defer cb.free(input);
+        try std.testing.expectError(error.EmptyEmbeddingInput, run(cb.ptr, input, &.{ 1, 0, 0, 0 }, 2, 2, 3, 2, false));
+        try std.testing.expectError(error.InvalidEmbeddingDecisionOutput, run(cb.ptr, input, &.{ 1, 0, 1, 1 }, 2, 2, 3, 2, true));
+        break :blk (try run(cb.ptr, input, &.{ 1, 0, 1, 0 }, 2, 2, 3, 2, true)).?;
+    };
+    defer cb.free(result);
+    const values = try cb.toFloat32(result, a);
+    defer a.free(values);
+    try std.testing.expectEqualSlices(f32, &.{ 0.6, 0.8, 5.0 / 13.0, 12.0 / 13.0 }, values);
+}
 
 test "wasm_compute: activation dot CPU layouts and checked geometry" {
     const allocator = std.testing.allocator;

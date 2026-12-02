@@ -49,7 +49,7 @@ pub fn create(ctx: Context) Suite {
     // bytes. 12,032 MiB retains 10% headroom rounded up to 128 MiB.
     // The broad ARM Linux CUDA suite peaked at 26,424,184,832 bytes.
     // 28 GiB covers that measurement with at least 10% headroom. Other CUDA
-    // hosts retain 24 GiB; Metal retains its measured 20 GiB reservation.
+    // hosts retain 24 GiB. The native Metal configurations are refined below.
     // These bounds schedule compiler memory, not model/runtime admission.
     // Incoming native aarch64 Linux document orchestration peaked at14.26 GB;
     // retain its16 GiB reservation alongside the larger measured GPU bounds.
@@ -72,13 +72,16 @@ pub fn create(ctx: Context) Suite {
     const existing_test_compile_max_rss: usize = if (b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and ctx.target.result.os.tag == .linux and ctx.target.result.cpu.arch == .aarch64 and !ctx.backend.enable_cuda and !ctx.backend.enable_pjrt) @as(usize, if (ctx.optimize == .safe) 24 else 16) * 1024 * 1024 * 1024 else if (native_cpu_macos) @as(usize, if (ctx.optimize == .debug) 12_672 else 12_032) * 1024 * 1024 else @as(usize, if (cuda_arm_linux) 28 else if (ctx.backend.enable_cuda) 24 else if (ctx.target.result.os.tag == .macos and ctx.backend.enable_metal) 20 else 9) * 1024 * 1024 * 1024;
     // Native Apple Silicon Metal ReleaseFast with runtime filtering compiles
     // the full suite. Its unstripped compiler peaked at 30,041,653,248 bytes.
-    const measured_metal_runtime_filter = ctx.runtime_test_filter and !ctx.strip and ctx.optimize == .fast and
+    const native_fast_metal = !ctx.strip and ctx.optimize == .fast and
         b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
         ctx.target.result.os.tag == .macos and ctx.target.result.cpu.arch == .aarch64 and
         ctx.backend.enable_metal and !ctx.backend.enable_cuda and !ctx.backend.enable_pjrt;
     const existing_test_compile_memory_mb = existing_test_compile_max_rss / (1024 * 1024);
-    const default_test_compile_memory_mb: usize = if (measured_metal_runtime_filter)
+    const default_test_compile_memory_mb: usize = if (native_fast_metal and ctx.runtime_test_filter)
         32 * 1024
+    else if (native_fast_metal and main_test_filters.len != 0)
+        // The compiled-filter GPU ownership suite peaked at 22,337,601,536 bytes.
+        24 * 1024
     else if (measured_cuda_pjrt_arm_linux) |profile|
         profile.testMiB(selected_test_filters.len, ctx.runtime_test_filter) orelse existing_test_compile_memory_mb
     else
@@ -490,7 +493,8 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     var microbatch_imports = suite.tests.root_module.import_table.iterator();
     while (microbatch_imports.next()) |entry| microbatch_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     microbatch_root.link_libc = true;
-    // Native ARM macOS peaks: ReleaseSafe CPU 5,713,297,408 bytes and Metal
+    // Native ARM macOS peaks: Debug Metal 5,225,381,888 bytes,
+    // ReleaseSafe CPU 5,713,297,408 bytes and Metal
     // 7,442,055,168 bytes, ReleaseFast CPU 5,376,081,920 bytes and Metal
     // 6,102,368,256 bytes.
     // Native ARM Linux ReleaseFast CUDA peaked at 10,340,761,600 bytes.
@@ -501,7 +505,9 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const measured_microbatch_spark = b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
         ctx.target.result.os.tag == .linux and ctx.target.result.cpu.arch == .aarch64 and
         ctx.backend.enable_cuda and !ctx.backend.enable_metal and !ctx.backend.enable_pjrt and ctx.optimize == .fast;
-    const microbatch_compile_mib: usize = if (measured_microbatch_macos and ctx.optimize == .safe)
+    const microbatch_compile_mib: usize = if (measured_microbatch_macos and ctx.optimize == .debug and ctx.backend.enable_metal)
+        5504
+    else if (measured_microbatch_macos and ctx.optimize == .safe)
         if (ctx.backend.enable_metal) 7808 else 6016
     else if (measured_microbatch_macos and ctx.optimize == .fast)
         if (ctx.backend.enable_metal) 6528 else 5760

@@ -1717,7 +1717,7 @@ test "GLiNER2 CUDA device training primitives: accumulation clipping norm and Ad
         .weight_decay = weight_decay,
         .grad_scale = grad_scale,
     });
-    try cb.trainingSynchronize();
+    try cb.synchronize();
 
     const actual_weight = try cb.toFloat32(weight, allocator);
     defer allocator.free(actual_weight);

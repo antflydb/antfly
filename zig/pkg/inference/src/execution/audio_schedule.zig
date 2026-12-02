@@ -29,6 +29,12 @@ pub fn subsampledRows(frames: usize) usize {
 pub const GroupedRows = struct {
     pub const max_clips = 4;
 
+    /// An existing compacted bank must be split into nonempty, exhaustive rows.
+    pub fn validatePartition(spans: []const usize, rows: usize) error{InvalidAudioPartition}!void {
+        if (spans.len > max_clips) return error.InvalidAudioPartition;
+        @import("../ops/kernel_geometry.zig").validateRowPartition(spans, rows) catch return error.InvalidAudioPartition;
+    }
+
     spans: [max_clips]usize = @splat(0),
     offsets: [max_clips]usize = @splat(0),
     total: usize = 0,
@@ -51,21 +57,28 @@ pub fn attentionContextRows(chunk: usize, left: usize, right: usize) !usize {
     return std.math.add(usize, left_and_chunk, right) catch error.InvalidPreparedAudioRecipe;
 }
 
-/// Grouped CUDA attention needs per-clip validity and its left-context kernel.
-pub fn supportsCudaGroupedGraph(clips: usize, right_context: usize) bool {
-    return clips >= 2 and clips <= GroupedRows.max_clips and right_context == 0;
+/// CUDA attention can retain the unsegmented kernel or its left-context grouped variant.
+pub fn supportsCudaAudioGraph(clips: usize, right_context: usize) bool {
+    return clips >= 1 and clips <= GroupedRows.max_clips and right_context == 0;
 }
 
 /// Ordered inputs shared by audio projection and workspace admission.
 pub const ExecutionInputs = struct {
     pub const hidden = 0;
-    pub const relative = 1;
-    pub const valid = 2;
-    pub const segment_start = 3;
-    pub const segment_valid = 4;
-    pub const scales = 5;
+    pub const valid = 1;
+    pub const segment_start = 2;
+    pub const segment_valid = 3;
+    pub const scales = segment_valid + 1;
     pub const scale_count = 12;
-    pub const count = scales + scale_count;
+    pub const relative = scales + scale_count;
+    pub const count = relative + 1;
+
+    /// CUDA borrows model constants and uses starts for depthwise convolution.
+    pub const cuda_count = segment_valid;
+
+    pub fn cudaCount(clips: usize) usize {
+        return if (clips == 1) valid + 1 else cuda_count;
+    }
 
     pub const Metadata = struct {
         shape: []const i64,
@@ -93,7 +106,7 @@ pub const ExecutionInputs = struct {
         var inputs: [count]Metadata = undefined;
         inputs[hidden] = .{ .shape = &shapes[hidden], .elements = try std.math.mul(usize, rows, width) };
         inputs[relative] = .{ .shape = &shapes[relative], .elements = try std.math.mul(usize, context_left, width) };
-        for (valid..count) |slot| {
+        for (valid..relative) |slot| {
             const elements = if (slot < scales) rows else head_dim;
             shapes[slot][0] = @intCast(elements);
             inputs[slot] = .{ .shape = shapes[slot][0..1], .elements = elements };
@@ -102,10 +115,42 @@ pub const ExecutionInputs = struct {
     }
 };
 
+pub const WorkspaceDeclaration = struct {
+    const Workspace = @import("stream_workspace.zig");
+    const Event = Workspace.Plan.Declaration;
+
+    /// Events remain immutable throughout the synchronous Stage lifetime.
+    events: []const Event,
+    published_slot: u15,
+    fingerprint: u64,
+
+    pub fn init(events: []const Event, published_slot: u15) WorkspaceDeclaration {
+        var hash = std.hash.Wyhash.init(0);
+        hash.update("declared-audio-workspace-v1");
+        std.hash.autoHash(&hash, published_slot);
+        for (events) |event| {
+            std.hash.autoHash(&hash, std.meta.activeTag(event));
+            switch (event) {
+                .allocate, .allocate_scratch => |bytes| std.hash.autoHash(&hash, bytes),
+                .release => |slot| std.hash.autoHash(&hash, slot),
+            }
+        }
+        return .{ .events = events, .published_slot = published_slot, .fingerprint = hash.final() };
+    }
+
+    pub fn cacheKey(self: WorkspaceDeclaration, seed: u64) u64 {
+        return std.hash.Wyhash.hash(seed, std.mem.asBytes(&self.fingerprint));
+    }
+};
+
 /// Copied operation geometry only. The actual Stage certifies the model and
 /// rebuilds mutable backend policy/learned-layout requests after every yield.
 pub const AudioRecipe = struct {
+    workspace: ?WorkspaceDeclaration = null,
     source_bf16: bool = false,
+    projector_signature: u64 = 0,
+    projector_model: u64 = 0,
+    replay_only: bool = false,
     gradient_clipping_bits: u32 = 0,
     frames: [GroupedRows.max_clips]usize = @splat(0),
     count: u3,
@@ -147,17 +192,26 @@ pub const AudioRecipe = struct {
         return self.rowsAndSegments(null);
     }
 
-    pub fn rowsAndSegments(self: AudioRecipe, segments: ?[]usize) !usize {
+    pub fn groupedRows(self: AudioRecipe) !GroupedRows {
         if (self.count > self.frames.len) return error.InvalidPreparedAudioRecipe;
+        return GroupedRows.resolve(self.frames[0..self.count]);
+    }
+
+    pub fn rowsAndSegments(self: AudioRecipe, segments: ?[]usize) !usize {
         if (segments) |output| if (output.len != self.count) return error.InvalidPreparedAudioRecipe;
-        const grouping = try GroupedRows.resolve(self.frames[0..self.count]);
+        const grouping = try self.groupedRows();
         if (segments) |output| @memcpy(output, grouping.spans[0..self.count]);
         return grouping.total;
     }
-    /// Identical to the actual execution key; singleton subsampling has no
-    /// segments and therefore does not enter the CUDA learned execution route.
+    /// A singleton executes without segment metadata, even when admission
+    /// computed its one span to size operation scratch.
+    pub fn dispatchSegments(self: AudioRecipe, grouping: *const GroupedRows) []const usize {
+        return if (self.count == 1) &.{} else grouping.spans[0..self.count];
+    }
+
     pub fn key(self: AudioRecipe, segments: []const usize, start: usize, end: usize) u64 {
         var hash = std.hash.Wyhash.init(0x616e74666c796175);
+        if (self.projector_signature != 0) std.hash.autoHash(&hash, self.projector_signature);
         hash.update(std.mem.sliceAsBytes(segments));
         std.hash.autoHash(&hash, .{ start, end });
         std.hash.autoHash(&hash, .{ self.hidden, self.intermediate, self.heads, self.conv_kernel, self.norm_eps_bits, self.residual_bits, self.chunk, self.context_left, self.logit_cap_bits, self.invalid_logits_bits, self.exclude_farthest });
@@ -171,6 +225,19 @@ pub const AudioRecipe = struct {
         }
         return hash.final();
     }
+    pub fn allowsCudaAudioGraph(self: AudioRecipe) bool {
+        return self.graph_allowed and self.host_ops_empty and supportsCudaAudioGraph(self.count, self.context_right);
+    }
+
+    /// Observed and declared plans both bind the full grouped encoder.
+    pub fn matchesCudaDispatch(self: AudioRecipe, dispatch_key: u64, segments: []const usize, row_count: usize, start: usize, end: usize) !bool {
+        if (!self.allowsCudaAudioGraph() or start != 0 or end != self.blocks) return false;
+        const grouping = try self.groupedRows();
+        const spans = self.dispatchSegments(&grouping);
+        return grouping.total == row_count and
+            std.mem.eql(usize, spans, segments) and self.key(spans, start, end) == dispatch_key;
+    }
+
     pub fn frontendKey(buffer: []u8, kind: []const u8, fft: usize, frame: usize, mel: usize) ![]const u8 {
         return std.fmt.bufPrint(buffer, "audio_tower.prepared.frontend.f32.v1.{s}.{d}.{d}.{d}", .{ kind, fft, frame, mel });
     }
@@ -283,12 +350,9 @@ pub const Constant = struct { id: u16, model: bool, name: [256]u8, len: u16, req
 pub const Plan = struct {
     key: u64 = 0,
     stamp: u64 = 0,
-    warmed: bool = false,
     ready: bool = false,
     disabled: bool = false,
     replays: u64 = 0,
-    eager_ns: u64 = 0,
-    replay_ns: u64 = 0,
     selection: Selection = .{},
     frame_selection: Selection = .{},
     storage: @import("prepared_tensor_storage.zig").Storage = .{ .host_bytes = @sizeOf(Plan) },
