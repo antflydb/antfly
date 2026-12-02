@@ -302,6 +302,18 @@
         "retrieval": {
           "$ref": "#/$defs/RetrievalBindings",
           "x-go-type-skip-optional-pointer": false
+        },
+        "location_projection": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[^.\\x00\\r\\n]+(?:\\.[^.\\x00\\r\\n]+)*$"
+          },
+          "description": "Member paths relative to location_field. Omit to return the complete location."
         }
       }
     },
