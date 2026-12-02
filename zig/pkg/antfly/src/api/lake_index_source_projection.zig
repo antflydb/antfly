@@ -555,7 +555,7 @@ test "external lake bounded window profiles typed source columns project without
         defer parsed.deinit();
         try std.testing.expectEqual(@as(usize, payload.len), parsed.value.object.get("payload").?.string.len);
         const reader = try snapshot.readSegment(0);
-        try std.testing.expectEqual(@as(?u32, 5), try reader.reader.encoded().storedDocLength(0));
+        try std.testing.expectEqual(@as(?u32, 5), try reader.reader.storedDocLength(0));
     }
 }
 
