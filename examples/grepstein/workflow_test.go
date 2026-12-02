@@ -447,6 +447,7 @@ func TestNativeGrepUsesExtractionUnitsWithoutReingestion(t *testing.T) {
 		Tables []struct {
 			Table   string
 			Streams []struct {
+				LocationProjection     []string `json:"location_projection"`
 				Artifact, Index, Field string
 				Default                bool
 			}
@@ -461,5 +462,8 @@ func TestNativeGrepUsesExtractionUnitsWithoutReingestion(t *testing.T) {
 	streams := config.Tables[0].Streams
 	if len(streams) != 2 || streams[0].Artifact != corpusUnits || !streams[0].Default || streams[1].Default {
 		t.Fatal("default lexical evidence must be nonoverlapping native units")
+	}
+	if strings.Join(streams[0].LocationProjection, ",") != "page_number,page_label,page_bbox,page_rotation,char_start,char_end" || len(streams[1].LocationProjection) != 0 {
+		t.Fatal("expected compact PDF page locations")
 	}
 }

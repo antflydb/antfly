@@ -2532,6 +2532,8 @@ from .restore_request import RestoreRequest
 from .restore_routine_mapping import RestoreRoutineMapping
 from .result_extract_document_job_response_200 import ResultExtractDocumentJobResponse200
 from .result_read_document_job_response_200 import ResultReadDocumentJobResponse200
+from .retained_query_snapshot_unavailable_error import RetainedQuerySnapshotUnavailableError
+from .retained_query_snapshot_unavailable_error_error import RetainedQuerySnapshotUnavailableErrorError
 from .retrieval_agent_request import RetrievalAgentRequest
 from .retrieval_agent_result import RetrievalAgentResult
 from .retrieval_agent_steps import RetrievalAgentSteps
@@ -5181,6 +5183,8 @@ __all__ = (
     "RestoreRoutineMapping",
     "ResultExtractDocumentJobResponse200",
     "ResultReadDocumentJobResponse200",
+    "RetainedQuerySnapshotUnavailableError",
+    "RetainedQuerySnapshotUnavailableErrorError",
     "RetrievalAgentRequest",
     "RetrievalAgentResult",
     "RetrievalAgentSteps",

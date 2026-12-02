@@ -307,7 +307,10 @@ class DecisionHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(encoded)
             return
-        if mode == "oversized" and body["limit"] > 1:
+        if (
+            mode == "oversized"
+            or (mode == "temporary-size-limit" and len(self.server.index_requests) <= 6)
+        ) and body["limit"] > 1:
             self.send_response(413)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1976,6 +1979,31 @@ class CliTests(unittest.TestCase):
                 if row[2].get("search_after")
             )
         )
+
+    def test_indexed_page_growth_backs_off_on_repeated_server_limit(self):
+        documents = [self.indexed_doc(f"doc-{i}.txt") for i in range(24)]
+        config = self.table_config(documents, page_size=4)
+        self.server.index_documents.sort(key=lambda row: row["_id"])
+        self.server.index_mode = "oversized"
+        result = self.raw_cli(
+            "--table-config", config, "--max-requests", "32", "-l", "STOP"
+        )
+        self.assertCountEqual(
+            result.stdout.decode().splitlines(), [d["path"] for d in documents]
+        )
+        sizes = [body["limit"] for _, _, body in self.server.index_requests]
+        self.assertEqual(sizes[:3], [4, 2, 1])
+        self.assertIn(2, sizes[3:])
+
+        self.server.index_mode = "temporary-size-limit"
+        self.server.index_requests.clear()
+        result = self.raw_cli(
+            "--table-config", config, "--max-requests", "22", "-l", "STOP"
+        )
+        self.assertCountEqual(
+            result.stdout.decode().splitlines(), [d["path"] for d in documents]
+        )
+        self.assertEqual(self.server.index_requests[-1][2]["limit"], 4)
 
     def test_indexed_search_accepts_unknown_index_timestamp(self):
         doc = self.indexed_doc("a.py")

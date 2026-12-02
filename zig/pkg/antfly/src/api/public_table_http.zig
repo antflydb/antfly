@@ -200,6 +200,7 @@ pub const TableApi = struct {
         GraphExternalAliasSourceUnsupported,
         GraphReverseVariablePathUnsupported,
         HierarchyCursorStale,
+        RetainedQuerySnapshotUnavailable,
         DocumentArtifactPublicationFailed,
         TopologyChanged,
         QueryEmbeddingInputTooLarge,
@@ -1038,6 +1039,8 @@ fn expectQueryTemporarilyUnavailableResponse(
     try std.testing.expect(response.json);
     try std.testing.expectEqual(@as(?u32, 1), response.retry_after_seconds);
 }
+
+pub const retained_snapshot_unavailable_body = "{\"error\":\"retained_query_snapshot_unavailable\"}";
 
 pub fn hierarchyCursorStaleBody(alloc: std.mem.Allocator) ![]u8 {
     return try std.json.Stringify.valueAlloc(alloc, .{
@@ -2210,6 +2213,7 @@ pub fn handleTableQueryRequest(
                 std.log.warn("public table graph reverse variable path lacks exact runtime support table={s}", .{table_name});
                 return .{ .status = 422, .body = try graphQueryCapabilityUnsupportedBody(alloc, body, "reverse_variable_path_not_supported"), .json = true };
             },
+            error.RetainedQuerySnapshotUnavailable => return .{ .status = 409, .body = try alloc.dupe(u8, retained_snapshot_unavailable_body), .json = true },
             error.HierarchyCursorStale => {
                 std.log.info("public hierarchy traversal cursor stale table={s}", .{table_name});
                 return .{ .status = 409, .body = try hierarchyCursorStaleBody(alloc), .json = true };
@@ -4712,6 +4716,7 @@ test "public table query handler preserves retryable failure status" {
         .{ .err = error.EmbedUpstreamFailure, .status = 502, .body = "{\"code\":\"query_embedding_upstream_failure\",\"error\":\"query_embedding_upstream_failure\",\"message\":\"query embedding provider failed\",\"retryable\":false}", .json = true },
         .{ .err = error.IndexRebuilding, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .err = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
+        .{ .err = error.RetainedQuerySnapshotUnavailable, .status = 409, .body = "{\"error\":\"retained_query_snapshot_unavailable\"}", .json = true },
         .{ .err = error.HierarchyCursorStale, .status = 409, .body = "{\"status\":409,\"error\":\"hierarchy_cursor_stale\",\"message\":\"the source hierarchy changed after this cursor was issued\",\"action\":\"restart_hierarchy_traversal\",\"restart_without\":\"search_after\",\"retryable\":false}", .json = true },
         .{ .err = error.InvalidManifest, .status = 500, .body = "{\"code\":\"table_storage_unreadable\",\"error\":\"InvalidManifest\",\"message\":\"table storage unreadable\",\"retryable\":false}", .json = true },
         .{ .err = error.CorruptInput, .status = 500, .body = "{\"code\":\"table_storage_unreadable\",\"error\":\"CorruptInput\",\"message\":\"table storage unreadable\",\"retryable\":false}", .json = true },

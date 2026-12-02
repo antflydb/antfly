@@ -67,14 +67,20 @@ func nativeGrepConfigForProfile(endpoint, table string, profile corpusProfile) m
 		bindingName = table
 	}
 	fields := sources.DocumentFields{URI: "original_url", Path: "filename", Revision: "version", IndexedAt: "indexed_at", Permissions: "permissions", Metadata: "metadata"}
+	type grepStream struct {
+		sources.TextStream
+		LocationProjection []string `json:"location_projection,omitempty"`
+	}
+	units := grepStream{TextStream: sources.TextStream{Name: name, Artifact: corpusUnits, Index: corpusUnitsIndex, Field: "text", Purpose: profile.Purpose, Generated: profile.Name == "images", Default: true, Boundary: "unit", LocationField: "provenance"}}
+	if profile.Name == "pdf" {
+		units.LocationProjection = []string{"page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end"}
+	}
+	chunks := sources.TextStream{Name: "chunks", Artifact: corpusChunks, Index: corpusTextIndex, Field: "text", Purpose: "semantic-chunks", Generated: profile.Name == "images", Boundary: "unit", LocationField: "provenance"}
 	return map[string]any{
 		"version": 1, "endpoint": endpoint, "principals": []string{"user:self"},
 		"tables": []any{map[string]any{
 			"name": bindingName, "table": table, "fields": fields,
-			"streams": []sources.TextStream{
-				{Name: name, Artifact: corpusUnits, Index: corpusUnitsIndex, Field: "text", Purpose: profile.Purpose, Generated: profile.Name == "images", Default: true, Boundary: "unit", LocationField: "provenance"},
-				{Name: "chunks", Artifact: corpusChunks, Index: corpusTextIndex, Field: "text", Purpose: "semantic-chunks", Generated: profile.Name == "images", Boundary: "unit", LocationField: "provenance"},
-			},
+			"streams": []grepStream{units, {TextStream: chunks}},
 		}},
 	}
 }
