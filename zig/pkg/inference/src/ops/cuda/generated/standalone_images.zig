@@ -44,4 +44,8 @@ pub const images = struct {
     pub const @"routed_block_scaled_matvec_sm120.ptx" = @embedFile("../routed_block_scaled_matvec_sm120.ptx") ++ "\x00";
     pub const @"dense_bf16_matvec.ptx" = @embedFile("../dense_bf16_matvec.ptx") ++ "\x00";
     pub const @"block_decoder_bf16.ptx" = @embedFile("../block_decoder_bf16.ptx") ++ "\x00";
+    pub const @"adamw_f32.ptx" = @embedFile("../adamw_f32.ptx") ++ "\x00";
+    pub const @"softcapped_cross_entropy_f32.ptx" = @embedFile("../softcapped_cross_entropy_f32.ptx") ++ "\x00";
+    pub const @"block_scaled_weight_decode_bf16.ptx" = @embedFile("../block_scaled_weight_decode_bf16.ptx") ++ "\x00";
+    pub const @"causal_relative_gqa_training.ptx" = @embedFile("../causal_relative_gqa_training.ptx") ++ "\x00";
 };

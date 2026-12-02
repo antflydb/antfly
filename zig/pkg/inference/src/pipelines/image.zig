@@ -15,7 +15,7 @@
 
 // Image preprocessing for vision models (CLIP, Florence2).
 //
-// Decodes JPEG/PNG/GIF/BMP/WebP through the shared antfly image layer, then routes
+// Decodes JPEG/PNG/GIF/BMP/WebP/TIFF through the shared antfly image layer, then routes
 // decoded pixels through the shared resize/normalize/CHW preprocessing path.
 
 const std = @import("std");
@@ -75,13 +75,18 @@ pub fn sourceDecodeWorkingBytes(width: u32, height: u32) !usize {
     return std.math.mul(usize, pixels, 12);
 }
 
-/// Decode a JPEG/PNG/GIF/BMP/WebP from raw bytes. Always returns 3-channel RGB.
+/// Decode a JPEG/PNG/GIF/BMP/WebP/TIFF from raw bytes. Always returns 3-channel RGB.
 pub fn decode(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {
     try validateEncodedImageDimensions(image_bytes);
     switch (antfly_image.detectFormat(image_bytes)) {
         .png => return decodePng(allocator, image_bytes),
         .jpeg => return decodeJpeg(allocator, image_bytes),
         .gif => return decodeGif(allocator, image_bytes),
+        .tiff => {
+            const decoded = try decodeTiff(allocator, image_bytes);
+            errdefer allocator.free(decoded.rgba);
+            return try imageFromRgba(allocator, decoded.rgba, decoded.width, decoded.height);
+        },
         .bmp => return decodeBmp(allocator, image_bytes),
         .webp => return decodeWebp(allocator, image_bytes),
         else => return error.ImageDecodeFailed,
@@ -138,6 +143,13 @@ fn decodeGif(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {
     };
     defer allocator.free(frame.rgba);
     return try imageFromRgbaNoFree(allocator, frame.rgba, frame.width, frame.height);
+}
+
+fn decodeTiff(allocator: std.mem.Allocator, bytes: []const u8) !antfly_image.png.DecodedImage {
+    return antfly_image.tiff.decodeRgbaLimited(allocator, bytes, antfly_image.DecodeLimits.inference_default) catch |err| switch (err) {
+        error.InvalidImageEncoding, error.UnsupportedImageEncoding, error.ImageTooLarge => error.ImageDecodeFailed,
+        else => return err,
+    };
 }
 
 fn decodeBmp(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {
@@ -204,6 +216,10 @@ pub fn decodeRgba(allocator: std.mem.Allocator, image_bytes: []const u8) !Image 
                 else => return err,
             };
             return try imageFromOwnedRgba(allocator, frame.rgba, frame.width, frame.height);
+        },
+        .tiff => {
+            const decoded = try decodeTiff(allocator, image_bytes);
+            return try imageFromOwnedRgba(allocator, decoded.rgba, decoded.width, decoded.height);
         },
         .bmp => {
             const decoded = antfly_image.bmp.decodeRgbaLimited(allocator, image_bytes, antfly_image.DecodeLimits.inference_default) catch |err| switch (err) {

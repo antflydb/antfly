@@ -39,6 +39,8 @@ const CUBLASLT_MATMUL_DESC_BIAS_POINTER: c_int = 8;
 const CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE: c_int = 26;
 const CUBLASLT_EPILOGUE_BIAS: c_int = 4;
 const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+const CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK: c_int = 3;
+const CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE: u32 = 2;
 const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES: c_int = 5;
 const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES: c_int = 6;
 const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES: c_int = 7;
@@ -93,14 +95,21 @@ pub const MatmulTuning = struct {
     candidate_count: u8 = 8,
     warmups: u8 = 1,
     iterations: u8 = 3,
+    /// Keep BF16-output split-K partial sums in the compute type.
+    bf16_compute_type_reduction: bool = false,
+
+    fn withoutTiming(self: MatmulTuning) MatmulTuning {
+        return .{ .bf16_compute_type_reduction = self.bf16_compute_type_reduction };
+    }
 
     fn normalized(self: MatmulTuning) MatmulTuning {
-        if (!self.enabled) return .{};
+        if (!self.enabled) return self.withoutTiming();
         return .{
             .enabled = true,
             .candidate_count = @max(@min(self.candidate_count, maximum_matmul_heuristics), 1),
             .warmups = @min(self.warmups, maximum_matmul_tuning_warmups),
             .iterations = @max(@min(self.iterations, maximum_matmul_tuning_iterations), 1),
+            .bf16_compute_type_reduction = self.bf16_compute_type_reduction,
         };
     }
 
@@ -137,6 +146,7 @@ const TensorCorePlanKey = struct {
     alignment_d_bytes: u32,
     tuning_fingerprint: u32,
     canonical_rows: u32 = 0,
+    bf16_compute_type_reduction: bool = false,
 };
 
 const TensorCorePlan = struct {
@@ -295,6 +305,13 @@ const AttentionPlan = struct {
 pub const LightOnProjectionProfile = enum { off, sm121 };
 
 pub const CublasLt = struct {
+    pub const ClassicBf16Schedule = struct {
+        blas: *@import("libraries.zig").Cublas,
+        arithmetic: @import("libraries.zig").MatmulArithmetic,
+        workspace: buffer_mod.DeviceBuffer,
+    };
+
+    training_classic_bf16: ?ClassicBf16Schedule = null,
     // Immutable serving policy, scoped by the owning CUDA model profile.
     florence_canonical_f16_decode: bool = false,
     lighton_projection_profile: LightOnProjectionProfile = .off,
@@ -691,6 +708,12 @@ pub const CublasLt = struct {
             .bias = bias,
         };
         try validateWeightOutInvocation(kind, input_type, output_type, rows, in_dim, out_dim, invocation, residual);
+        if (self.training_classic_bf16) |schedule| {
+            if (kind == .dense and input_type == CUDA_R_16BF and output_type == CUDA_R_16BF and bias == null and residual == null) {
+                schedule.blas.linearBf16(ctx.stream, @ptrFromInt(dst.ptr), @ptrFromInt(input.ptr), @ptrFromInt(weight.ptr), rows, in_dim, out_dim, schedule.arithmetic, @ptrFromInt(schedule.workspace.ptr), schedule.workspace.len, ctx.info.compute_major, .{}) catch return error.CublasLtError;
+                return .heuristic;
+            }
+        }
         var plan_lease = try self.tensorCorePlanFor(kind, input_type, output_type, 1, rows, in_dim, out_dim, workspace.len, tuning, ctx, invocation, false);
         defer plan_lease.deinit(self);
         const plan = plan_lease.plan;
@@ -865,6 +888,7 @@ pub const CublasLt = struct {
             .alignment_d_bytes = @min(cappedPointerAlignment(invocation.dst.ptr), cappedPointerAlignment(if (invocation.bias) |value| value.ptr else invocation.dst.ptr)),
             .tuning_fingerprint = effective_tuning.fingerprint(),
             .canonical_rows = self.canonicalDecodeRows(kind, input_type, output_type, batch_count, rows, in_dim, out_dim, effective_tuning),
+            .bf16_compute_type_reduction = effective_tuning.bf16_compute_type_reduction and output_type == CUDA_R_16BF,
         };
     }
 
@@ -1031,7 +1055,23 @@ pub const CublasLt = struct {
             _ = try checkedMatrixBytes(r.rows, r.out_dim, if (r.output_precision == .f32) 4 else 2);
             for (self.alignments) |alignment| if (alignment == 0 or alignment > 256 or !std.math.isPowerOfTwo(alignment)) return error.CublasLtUnsupported;
             const tuning = r.tuning.normalized();
-            return .{ .kind = .dense, .input_type = r.precision.native(), .output_type = r.output_precision.native(), .batch_count = 1, .rows = @intCast(r.rows), .in_dim = @intCast(r.in_dim), .out_dim = @intCast(r.out_dim), .workspace_bytes = self.workspace_bytes, .alignment_a_bytes = self.alignments[0], .alignment_b_bytes = self.alignments[1], .alignment_c_bytes = self.alignments[2], .alignment_d_bytes = self.alignments[3], .tuning_fingerprint = tuning.fingerprint(), .canonical_rows = owner.canonicalDecodeRows(.dense, r.precision.native(), r.output_precision.native(), 1, r.rows, r.in_dim, r.out_dim, tuning) };
+            return .{
+                .kind = .dense,
+                .input_type = r.precision.native(),
+                .output_type = r.output_precision.native(),
+                .batch_count = 1,
+                .rows = @intCast(r.rows),
+                .in_dim = @intCast(r.in_dim),
+                .out_dim = @intCast(r.out_dim),
+                .workspace_bytes = self.workspace_bytes,
+                .alignment_a_bytes = self.alignments[0],
+                .alignment_b_bytes = self.alignments[1],
+                .alignment_c_bytes = self.alignments[2],
+                .alignment_d_bytes = self.alignments[3],
+                .tuning_fingerprint = tuning.fingerprint(),
+                .canonical_rows = owner.canonicalDecodeRows(.dense, r.precision.native(), r.output_precision.native(), 1, r.rows, r.in_dim, r.out_dim, tuning),
+                .bf16_compute_type_reduction = tuning.bf16_compute_type_reduction and r.output_precision == .bf16,
+            };
         }
     };
     /// Algorithms are copied by value in the existing cache/clone protocol.
@@ -1310,7 +1350,7 @@ pub const CublasLt = struct {
         if (metadata_only and effective_tuning.enabled) {
             const candidates = try self.discoverTensorCorePlanFacts(key, effective_tuning, ctx, invocation, true);
             errdefer self.destroyTensorCorePlan(candidates.plan);
-            var baseline = try self.tensorCorePlanFor(kind, input_type, output_type, batch_count, rows, in_dim, out_dim, workspace_bytes, .{}, ctx, invocation, true);
+            var baseline = try self.tensorCorePlanFor(kind, input_type, output_type, batch_count, rows, in_dim, out_dim, workspace_bytes, effective_tuning.withoutTiming(), ctx, invocation, true);
             errdefer baseline.deinit(self);
             const allocator = self.allocator orelse return error.CublasLtUnsupported;
             const metadata = try allocator.create(DeferredTuning);
@@ -1363,6 +1403,10 @@ pub const CublasLt = struct {
         defer _ = self.fns.cublasLtMatmulPreferenceDestroy(pref);
         var max_workspace = key.workspace_bytes;
         try self.checkDiscovery(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, @sizeOf(usize)), cold);
+        if (key.bf16_compute_type_reduction) {
+            const reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+            try self.checkDiscovery(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction, @sizeOf(u32)), cold);
+        }
         var alignment_a = key.alignment_a_bytes;
         var alignment_b = key.alignment_b_bytes;
         var alignment_c = key.alignment_c_bytes;
@@ -2388,6 +2432,9 @@ test "tensor core plan keys distinguish incompatible layouts" {
     var bf16_input = bf16_output;
     bf16_input.input_type = CUDA_R_16BF;
     try std.testing.expect(!std.meta.eql(bf16_output, bf16_input));
+    var bf16_compute_type = bf16_input;
+    bf16_compute_type.bf16_compute_type_reduction = true;
+    try std.testing.expect(!std.meta.eql(bf16_input, bf16_compute_type));
     var batched = common;
     batched.kind = .strided_batched;
     try std.testing.expect(!std.meta.eql(common, batched));
@@ -2399,6 +2446,8 @@ test "tensor core plan keys distinguish incompatible layouts" {
 
 test "matmul tuning fingerprints only normalized tuning behavior" {
     try std.testing.expectEqual(@as(u32, 0), (MatmulTuning{}).fingerprint());
+    const compute_type_reduction = (MatmulTuning{ .bf16_compute_type_reduction = true }).normalized();
+    try std.testing.expect(!compute_type_reduction.enabled and compute_type_reduction.bf16_compute_type_reduction);
     try std.testing.expectEqual(@as(u32, 0), (MatmulTuning{
         .candidate_count = 16,
         .warmups = 7,

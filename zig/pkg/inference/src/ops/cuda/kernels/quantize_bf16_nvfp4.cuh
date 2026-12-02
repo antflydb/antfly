@@ -50,13 +50,13 @@ __device__ inline uint8_t encode_e2m1(float x) {
     return (uint8_t)(mag | ((__float_as_uint(x) >> 28) & 8u));
 }
 
-template<bool Native>
+template<bool Native, unsigned Elements = 16>
 __device__ inline float quantize_e2m1_candidate(
     uint8_t* packed, const float* input, float inverse, float scale, float outer
 ) {
-    float errors[16];
+    float errors[Elements];
     #pragma unroll
-    for (unsigned i = 0; i < 16u; i += 2u) {
+    for (unsigned i = 0; i < Elements; i += 2u) {
         const float left = input[i] * inverse;
         const float right = input[i + 1] * inverse;
         float2 decoded;
@@ -77,9 +77,9 @@ __device__ inline float quantize_e2m1_candidate(
         errors[i + 1] = fabsf((decoded.y * scale) * outer - input[i + 1]);
     }
     #pragma unroll
-    for (unsigned stride = 1; stride < 16u; stride <<= 1) {
+    for (unsigned stride = 1; stride < Elements; stride <<= 1) {
         #pragma unroll
-        for (unsigned i = 0; i < 16u; i += stride * 2u) errors[i] += errors[i + stride];
+        for (unsigned i = 0; i < Elements; i += stride * 2u) errors[i] += errors[i + stride];
     }
     return errors[0];
 }

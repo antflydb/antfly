@@ -79,6 +79,55 @@ fn verifyReplay(allocator: std.mem.Allocator, model: *decoder.Decoder, limit: u3
     std.debug.print("Inkling CUDA Graph logits matched eager serial attention through position {d}, {d} graph submissions\n", .{ limit, ctx.stats.graph_submissions - before });
 }
 
+fn verifyInitialGreedyReplay(allocator: std.mem.Allocator, model: *decoder.Decoder) !void {
+    const ctx = model.ctx;
+    const window = model.text.sliding_window_size;
+    const comparison_steps = 48;
+    const prefix = window - comparison_steps - 3;
+    const limit = window + 32;
+    const chunk_rows = decoder.preferredPrefillRows(prefix, true);
+    const tokens = try allocator.alloc(u32, prefix);
+    defer allocator.free(tokens);
+    for (tokens, 0..) |*token, i| token.* = head_tokens[i % head_tokens.len];
+    var eager: decoder.Request = undefined;
+    try eager.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
+    defer eager.deinit() catch @panic("unable to drain eager Inkling request");
+    eager.replay_enabled = false;
+    var replay: decoder.Request = undefined;
+    try replay.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
+    defer replay.deinit() catch @panic("unable to drain replayed Inkling request");
+    for ([_]*decoder.Request{ &eager, &replay }) |request| {
+        request.use_dense = true;
+        request.use_native_prefill = true;
+        try request.appendTokens(tokens);
+        request.use_native_prefill = false;
+        // Prime the row-one plans before counting graph submissions.
+        try request.append(head_tokens[0]);
+    }
+    const before = ctx.stats.graph_submissions;
+    var token = head_tokens[1];
+    const requests = [2]*decoder.Request{ &eager, &replay };
+    var timings: [2][comparison_steps]u64 = undefined;
+    for (prefix + 1..limit) |position| {
+        var next: [2]u32 = undefined;
+        const first = position % 2;
+        for ([_]usize{ first, 1 - first }) |index| {
+            const start = platform.time.monotonicNs();
+            next[index] = try requests[index].stepGreedy(token);
+            if (position >= window - comparison_steps and position < window)
+                timings[index][position - (window - comparison_steps)] = platform.time.monotonicNs() - start;
+        }
+        try std.testing.expectEqual(next[0], next[1]);
+        try std.testing.expectEqual(position + 1, replay.position());
+        token = next[0];
+    }
+    try std.testing.expectEqual(@as(usize, window - prefix - 1), ctx.stats.graph_submissions - before);
+    for (&timings) |*sample| std.mem.sort(u64, sample, {}, std.sort.asc(u64));
+    std.debug.print("Inkling initial CUDA Graph matched eager across window rollover, paired median eager={d} ns replay={d} ns\n", .{
+        timings[0][comparison_steps / 2], timings[1][comparison_steps / 2],
+    });
+}
+
 fn exportQualificationLogits(allocator: std.mem.Allocator, model: *decoder.Decoder, dir: std.Io.Dir) !void {
     for ([_]bool{ false, true }) |fast| {
         var request: decoder.Request = undefined;
@@ -162,25 +211,141 @@ fn verifyBatchedImagePrefill(allocator: std.mem.Allocator, model: *decoder.Decod
     try std.testing.expect(max_difference <= 4.0);
 }
 
+fn verifyPrefillWidths(allocator: std.mem.Allocator, model: *decoder.Decoder, dir: ?std.Io.Dir) !void {
+    const positions = [_]usize{ 65, 134, 269 };
+    var tokens: [positions[positions.len - 1]]u32 = undefined;
+    for (&tokens, 0..) |*token, index| token.* = head_tokens[(index * 7 + (index / 11) * 5) % head_tokens.len];
+    const vocab = model.text.unpadded_vocab_size;
+    const reference = try allocator.alloc(f32, vocab * positions.len);
+    defer allocator.free(reference);
+    for ([_]u32{ 16, 32, 64, 0 }) |rows| {
+        const alternating = rows == 0;
+        var request: decoder.Request = undefined;
+        try request.initWithPrefill(allocator, model, tokens.len, if (alternating) 64 else rows);
+        defer request.deinit() catch @panic("unable to drain Inkling width fixture");
+        request.use_dense = true;
+        request.replay_enabled = false;
+        var start: usize = 0;
+        for (positions, 0..) |end, sample| {
+            if (alternating) {
+                var offset = start;
+                var width: usize = decoder.prefill_chunk_rows;
+                while (offset < end - 1) {
+                    const next = @min(offset + width, end - 1);
+                    try request.appendTokens(tokens[offset..next]);
+                    offset = next;
+                    width = if (width == decoder.prefill_chunk_rows) 64 else decoder.prefill_chunk_rows;
+                }
+            } else try request.appendTokens(tokens[start .. end - 1]);
+            const logits = try request.step(tokens[end - 1]);
+            try std.testing.expectEqual(end, request.position());
+            const best = try topToken(logits, model.text.final_logit_softcapping);
+            const expected = reference[sample * vocab ..][0..vocab];
+            var max_delta: f32 = 0;
+            if (rows == 16) {
+                @memcpy(expected, logits);
+            } else {
+                try std.testing.expectEqual(try topToken(expected, model.text.final_logit_softcapping), best);
+                for (expected, logits) |a, b| max_delta = @max(max_delta, @abs(a - b));
+                try std.testing.expect(max_delta <= 4.0);
+            }
+            var width_label: [3]u8 = undefined;
+            const label = if (alternating) "mixed" else try std.fmt.bufPrint(&width_label, "{d}", .{rows});
+            if (dir) |output| {
+                var filename: [48]u8 = undefined;
+                const name = try std.fmt.bufPrint(&filename, "cuda-prefill-{s}-{d}.f32", .{ label, end });
+                try output.writeFile(std.testing.io, .{ .sub_path = name, .data = std.mem.sliceAsBytes(logits) });
+            }
+            std.debug.print("Inkling prefill width={s} position={d} argmax={d}, max delta vs width 16={d:.5}\n", .{ label, end, best, max_delta });
+            start = end;
+        }
+    }
+}
+
+fn verifyPagedPrefill(allocator: std.mem.Allocator, model: *decoder.Decoder, dir: ?std.Io.Dir) !void {
+    const positions = [_]usize{ 1153, 1346 };
+    var tokens: [positions[positions.len - 1]]u32 = undefined;
+    for (&tokens, 0..) |*token, index| token.* = head_tokens[(index * 7 + (index / 11) * 5) % head_tokens.len];
+    if (dir) |output| {
+        const data = output.readFileAlloc(std.testing.io, "attention-tokens.u32", allocator, .limited(@sizeOf(@TypeOf(tokens)) + 1)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (data) |raw| {
+            defer allocator.free(raw);
+            try std.testing.expectEqual(@sizeOf(@TypeOf(tokens)), raw.len);
+            for (&tokens, 0..) |*token, i| token.* = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+        }
+    }
+    const vocab = model.text.unpadded_vocab_size;
+    const reference = try allocator.alloc(f32, vocab * positions.len);
+    defer allocator.free(reference);
+    const previous_policy = model.attn.attention.use_page_rows;
+    defer model.attn.attention.use_page_rows = previous_policy;
+    const policies = [_]enum { baseline, paged, serving }{ .baseline, .paged, .serving };
+    for (policies) |policy| {
+        model.attn.attention.use_page_rows = policy != .baseline;
+        var request: decoder.Request = undefined;
+        const width: u32 = switch (policy) {
+            .baseline, .paged => 64,
+            else => @min(decoder.max_prefill_chunk_rows, tokens.len),
+        };
+        try request.initWithPrefill(allocator, model, tokens.len, width);
+        defer request.deinit() catch @panic("unable to drain Inkling paged prefill fixture");
+        request.use_dense = true;
+        request.use_native_prefill = policy == .serving;
+        var start: usize = 0;
+        for (positions, 0..) |end, sample| {
+            try request.appendTokens(tokens[start .. end - 1]);
+            const logits = try request.step(tokens[end - 1]);
+            try std.testing.expectEqual(end, request.position());
+            const best = try topToken(logits, model.text.final_logit_softcapping);
+            const expected = reference[sample * vocab ..][0..vocab];
+            switch (policy) {
+                .baseline => @memcpy(expected, logits),
+                .paged => try std.testing.expectEqualSlices(f32, expected, logits),
+                else => {},
+            }
+            const label = @tagName(policy);
+            if (dir) |output| {
+                var filename: [48]u8 = undefined;
+                const name = try std.fmt.bufPrint(&filename, "cuda-attention-{s}-{d}.f32", .{ label, end });
+                try output.writeFile(std.testing.io, .{ .sub_path = name, .data = std.mem.sliceAsBytes(logits) });
+            }
+            std.debug.print("Inkling prefill attention={s} position={d} argmax={d}\n", .{ label, end, best });
+            start = end;
+        }
+    }
+}
+
 fn verifyDSparkTransactions(allocator: std.mem.Allocator, model: *decoder.Decoder, model_dir: []const u8, config: checkpoint.DraftConfig, limit: u32) !void {
-    var draft = try dspark.Draft.load(allocator, model.ctx, &model.blas, model_dir, config, model.sharedDraftWeights(), limit, decoder.prefill_chunk_rows);
+    const rowwise_verification = !decoder.speculativeBlockContextSupported(model.text, limit);
+    const verification_prefill_rows = 64;
+    const prefill_rows: u32 = if (rowwise_verification) verification_prefill_rows else decoder.prefill_chunk_rows;
+    var draft = try dspark.Draft.load(allocator, model.ctx, &model.blas, model_dir, config, model.sharedDraftWeights(), limit, prefill_rows);
     defer draft.deinit();
     try std.testing.expectError(error.InvalidInkling2DraftContext, draft.beginRequest(limit, 1));
-    try std.testing.expectEqual(dspark.Draft.requestWorkspaceBytes(decoder.prefill_chunk_rows), draft.feature_bank.allocation_bytes);
+    try std.testing.expectEqual(dspark.Draft.requestWorkspaceBytes(prefill_rows), draft.feature_bank.allocation_bytes);
     for (draft.stage, 0..) |plane, i| {
         try std.testing.expect(plane.borrowed);
         try std.testing.expectEqual(draft.feature_bank.ptr + i * plane.len, plane.ptr);
     }
     try std.testing.expectEqual(draft.feature_bank.ptr + draft.feature_bank.len, draft.context_mix.ptr + draft.context_mix.len);
     var reference: decoder.Request = undefined;
-    try reference.init(allocator, model, limit);
+    try reference.initWithPrefill(allocator, model, limit, if (rowwise_verification) prefill_rows else 1);
     defer reference.deinit() catch @panic("unable to drain the serial Inkling request");
     reference.use_dense = true;
     var actual: decoder.Request = undefined;
-    try actual.initWithPrefill(allocator, model, limit, decoder.prefill_chunk_rows);
+    try actual.initWithPrefill(allocator, model, limit, prefill_rows);
     defer actual.deinit() catch @panic("unable to drain the speculative Inkling request");
     actual.use_dense = true;
     try actual.attachDraft(&draft);
+    if (rowwise_verification) {
+        var prefix: [2 * verification_prefill_rows]u32 = undefined;
+        for (&prefix, 0..) |*token, index| token.* = head_tokens[index % head_tokens.len];
+        try reference.appendTokens(&prefix);
+        try actual.appendTokens(&prefix);
+    }
     for (0..14) |i| {
         const token = head_tokens[i % head_tokens.len];
         try reference.append(token);
@@ -206,7 +371,8 @@ fn verifyDSparkTransactions(allocator: std.mem.Allocator, model: *decoder.Decode
         try std.testing.expectEqual(reference.position(), actual.position());
         try std.testing.expectEqual(actual.position(), draft.position);
         if (accepted == 0) {
-            try std.testing.expectEqual(null, actual.kv.sequence.pageId(.full, 1));
+            const next_page = actual.position() / actual.kv.sequence.layout.page_tokens;
+            try std.testing.expectEqual(null, actual.kv.sequence.pageId(.full, next_page));
             const prepared_tail: usize = @intFromBool(decoder.speculativeBlockContextSupported(model.text, limit));
             try std.testing.expectEqual(prepared_tail, actual.kv.full.storage.hostPool().?.freeListBlocks());
         }
@@ -229,7 +395,7 @@ fn verifyLongContext(allocator: std.mem.Allocator, model: *decoder.Decoder) !voi
     var request: decoder.Request = undefined;
     try request.init(allocator, model, limit);
     defer request.deinit() catch @panic("unable to drain long Inkling request");
-    try std.testing.expect(!request.replay_enabled);
+    const graphs_before = model.ctx.stats.graph_submissions;
     request.use_dense = true;
     const start = platform.time.monotonicNs();
     for (0..limit) |i| {
@@ -248,9 +414,45 @@ fn verifyLongContext(allocator: std.mem.Allocator, model: *decoder.Decoder) !voi
     }
     try std.testing.expectError(error.KvCapacityTooSmall, request.step(head_tokens[0]));
     try std.testing.expectEqual(@as(usize, limit), request.position());
+    try std.testing.expectEqual(graphs_before, model.ctx.stats.graph_submissions);
     std.debug.print("Inkling long context completed {d} tokens in {d:.3}s\n", .{
         limit, @as(f64, @floatFromInt(platform.time.monotonicNs() - start)) / 1e9,
     });
+}
+
+fn verifyLongGreedyReplay(allocator: std.mem.Allocator, model: *decoder.Decoder) !void {
+    const ctx = model.ctx;
+    if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return;
+    const min_position = @import("ops/cuda/paged_relative_attention.zig").shared_decode_replay_min_position;
+    const prefix = min_position - 1;
+    const limit = min_position + 48;
+    const chunk_rows = decoder.preferredPrefillRows(limit, true);
+    const tokens = try allocator.alloc(u32, prefix);
+    defer allocator.free(tokens);
+    for (tokens, 0..) |*token, i| token.* = head_tokens[i % head_tokens.len];
+    var eager: decoder.Request = undefined;
+    try eager.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
+    defer eager.deinit() catch @panic("unable to drain eager Inkling request");
+    eager.replay_enabled = false;
+    var replay: decoder.Request = undefined;
+    try replay.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
+    defer replay.deinit() catch @panic("unable to drain replayed Inkling request");
+    for ([_]*decoder.Request{ &eager, &replay }) |request| {
+        request.use_dense = true;
+        request.use_native_prefill = true;
+        try request.appendTokens(tokens);
+        request.use_native_prefill = false;
+    }
+    const before = ctx.stats.graph_submissions;
+    var token = head_tokens[0];
+    for (prefix..limit) |position| {
+        const expected = try eager.stepGreedy(token);
+        try std.testing.expectEqual(expected, try replay.stepGreedy(token));
+        try std.testing.expectEqual(position + 1, replay.position());
+        token = expected;
+    }
+    try std.testing.expectEqual(@as(usize, limit - min_position), ctx.stats.graph_submissions - before);
+    std.debug.print("Inkling long greedy CUDA Graph matched eager across {d} replays and KV rollover\n", .{ctx.stats.graph_submissions - before});
 }
 
 fn verifyOutputHead(allocator: std.mem.Allocator, model: *decoder.Decoder) !void {
@@ -490,6 +692,46 @@ fn verifyBatchedDecode(allocator: std.mem.Allocator, model: *decoder.Decoder) !v
     std.debug.print("Inkling batched decode matched scalar streams at 24 heterogeneous positions with 2 to 4 lanes\n", .{});
 }
 
+fn verifyPrefillAdmission(model: *decoder.Decoder) !void {
+    const memory = @import("runtime/tier/memory.zig");
+    const serving = @import("architectures/inkling2_session.zig");
+    var controller: memory.AdmissionController = .{};
+    var session: @import("backends/session.zig").Session = .{ .ptr = &controller, .vtable = undefined, .run_admission = .{
+        .controller = &controller,
+        .backend_class = .gpu,
+        .limits = .{},
+        .static_workspace_bytes = 0,
+        .check_live_memory = false,
+    } };
+    const context = 8192;
+    const preferred = try decoder.RequestPlan.init(model, context, decoder.preferredPrefillRows(context, true));
+    for ([_]u32{ preferred.chunk_rows, decoder.prefill_chunk_rows }) |rows| {
+        const plan = try decoder.RequestPlan.init(model, context, rows);
+        const amount = try plan.memory(false, false);
+        session.run_admission.?.limits.combined_limit_bytes = amount.host + amount.kv + amount.workspace;
+        var admitted = try serving.admitPrefill(session, preferred, false, false, 0, 0);
+        defer admitted.permit.deinit();
+        try std.testing.expectEqual(rows, admitted.plan.chunk_rows);
+        try std.testing.expectEqual(amount.workspace, controller.snapshot().backend_scratch_bytes);
+    }
+    session.run_admission.?.limits.combined_limit_bytes -= 1;
+    try std.testing.expectError(error.ResourceLimitExceeded, serving.admitPrefill(session, preferred, false, false, 0, 0));
+    // A peer can occupy capacity even when the wide plan fits in isolation.
+    var failure: memory.AdmissionFailure = .{};
+    session = session.withAdmissionFailure(&failure);
+    const wide = try preferred.memory(false, false);
+    session.run_admission.?.limits.combined_limit_bytes = wide.host + wide.kv + wide.workspace;
+    {
+        var peer = try session.admitRetainedStateWithWorkspace(0, 0, 1);
+        defer peer.deinit();
+        var admitted = try serving.admitPrefill(session, preferred, false, false, 0, 0);
+        defer admitted.permit.deinit();
+        try std.testing.expectEqual(decoder.prefill_chunk_rows, admitted.plan.chunk_rows);
+        try std.testing.expect(failure.contentionSnapshot() == null);
+    }
+    try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
+}
+
 test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
@@ -498,12 +740,31 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
     const load_start = platform.time.monotonicNs();
+    if (platform.env.getenv("ANTFLY_INKLING2_INT8_QUALIFICATION")) |path| {
+        const dir_handle = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{});
+        defer dir_handle.close(std.testing.io);
+        var trial = try decoder.Decoder.load(allocator, &ctx, &source, .{
+            .pack_attention_weights = true,
+            .attention_pack_mode = .int8,
+        });
+        defer trial.deinit();
+        try exportQualificationLogits(allocator, &trial, dir_handle);
+        var encoder = try vision.Vision.load(&ctx, &source);
+        defer encoder.deinit();
+        var pixels: [57 * 62 * 3]u8 = undefined;
+        for (&pixels, 0..) |*pixel, i| pixel.* = @truncate(i * 17);
+        var image = try encoder.encodeRgb(&trial.blas, &pixels, 57, 62);
+        defer image.deinit(&ctx);
+        try exportQualificationImage(allocator, &trial, image, dir_handle);
+        return;
+    }
     var model = try decoder.Decoder.load(allocator, &ctx, &source, .{ .pack_attention_weights = true, .retain_raw_head = true, .prepare_greedy = true });
     defer model.deinit();
     std.debug.print("Inkling resident text model loaded in {d:.3}s, {d} weight layers, {d} visits\n", .{
         @as(f64, @floatFromInt(platform.time.monotonicNs() - load_start)) / 1e9, model.loaded_layers, model.schedule.len,
     });
     var request: decoder.Request = undefined;
+    try verifyPrefillAdmission(&model);
     const context_limit = 18;
     const plan = try decoder.RequestPlan.init(&model, context_limit, 1);
     const amounts = try plan.memory(false, false);
@@ -549,6 +810,11 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     try verifyPackedWeights(allocator, &model);
     try verifyGreedyShortlist(allocator, &model);
     if (qualification_dir) |dir_handle| try exportQualificationLogits(allocator, &model, dir_handle);
+    if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
+        try verifyInitialGreedyReplay(allocator, &model);
+        try verifyPrefillWidths(allocator, &model, qualification_dir);
+        try verifyPagedPrefill(allocator, &model, qualification_dir);
+    }
 
     var encoder = try vision.Vision.load(&ctx, &source);
     defer encoder.deinit();
@@ -579,5 +845,8 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
             try verifyDSparkTransactions(allocator, &model, dir, config, model.text.log_scaling_n_floor + 1);
         }
     }
-    if (long_qualification) try verifyLongContext(allocator, &model);
+    if (long_qualification) {
+        try verifyLongContext(allocator, &model);
+        try verifyLongGreedyReplay(allocator, &model);
+    }
 }

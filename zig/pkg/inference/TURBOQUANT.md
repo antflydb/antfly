@@ -90,6 +90,76 @@ head dimensions are 64, 80, 128, 256 and 512. There is no random preconditioner
 in this layout. A rotated codec must use a distinct, versioned representation;
 changing the meaning of these existing codes would break stored data.
 
+### Turbo3 paged CUDA attention on LightOnOCR
+
+Turbo3 uses the existing M16/M32 tensor-core prefill and split-K decode schedules
+for eligible paged requests. Three CUDA entry points specialize these schedules
+for the packed 3-bit key and four residual-sign bytes per KV head. A warp computes
+the 32 query projections once per query head and tile or split. Each visible key
+then uses its sign sketch to correct the attention score. The scalar kernel
+remains the reference and handles unsupported shapes.
+
+On DGX Spark (GB10), using 16 query heads, four KV heads, head dimension 256,
+1,917 cached tokens and int8 values, the following are device times in ms per
+attention call. Split decode includes both the partial and merge kernels.
+
+| Query rows | Window | Schedule | Scalar | Optimized | Maximum absolute output difference |
+|---:|---|---|---:|---:|---:|
+| 97 | Global | M32 prefill | 43.44 | 3.21 | 0.0000420 |
+| 35 | 67 tokens | M16 prefill | 8.09 | 0.095 | 0.0002061 |
+| 1 | Global | Split decode | 4.56 | 0.266 | 0.000000283 |
+| 1 | 65 tokens | Split decode | 1.73 | 0.118 | 0.000000238 |
+
+Run the hardware regression from the inference package directory with
+`python3 scripts/check_cuda_turbo3_attention.py src/ops/cuda/artifacts/inference_cuda_kernels.fatbin`.
+The eight default cases compare against the scalar kernel using reversed
+physical pages, partial tiles and F32, F16, int8 and group-int4 values. On
+sm_121 the F16/Polar4 M16, M32 and general split stage-one kernels retained
+their register counts (47, 64 and 37).
+
+Pass `--large-page` on a GPU with 10 GiB free to compare split decode with a
+compact scalar reference when both physical KV row offsets exceed 4 GiB. On
+GB10 this case exposed a maximum absolute difference of 0.336 with 32-bit
+row addressing and
+0.000000119 with full-width offsets. Split decode now maps 64 physical rows
+cooperatively using 256 bytes of shared memory per block. A 96-key split
+test crosses the tile boundary and a sliding-window boundary. Compute Sanitizer
+racecheck reported zero hazards for this split case and for M16 and M32 prefill
+on GB10, including the scalar reference used for each comparison. All nine
+cases passed memcheck. Compact-page scalar and optimized outputs also matched
+the original PR byte for byte on four cases, including a 4,097-token sequence
+that exceeds the scalar score cache.
+
+On GB10, medians over four interleaved samples of 160 split launches at the
+1,917-token shape were 250 µs global and 115 µs windowed. The initial PR
+measured 251 and 115 µs, and widening the offsets alone measured 265 and
+120 µs in the same run. An earlier trial with separate small- and large-offset
+loops recovered only part of the global timing difference. A second paired
+run on the final fatbin measured 643 µs global and 263 µs windowed, against
+655 and 262 µs for the initial PR in that run.
+
+The warmed HTTP reader on the same Spark and page (`doj-12-1-p1.png`) gave the
+following elapsed seconds at each requested output cap. The one-token time
+includes image processing and prefill. All short requests reached their cap.
+
+| Cache | 1 token | 96 tokens | 256 tokens | Incremental tokens/s (1 to 96) |
+|---|---:|---:|---:|---:|
+| Turbo3 before | 5.66 | 13.66 | — | 11.9 |
+| Turbo3 after | 2.22 | 6.35 | 13.30 | 23.0 |
+| F16 after | 2.34 | 6.23 | 13.39 | 24.4 |
+| Polar4 after | 2.20 | 6.02 | 12.47 | 24.9 |
+
+**OCR output quality.** On the same Grepstein page and direct LightOnOCR-3-4B
+reader, greedy F16 completed in 783 tokens. Polar4 repeated a 147-character span
+and reached the 1,024-token ceiling. When both formats received the F16 prefix
+at every step, Polar4 first chose a different next token at step 20 and differed
+at 32 of 784 positions. Both selected EOS at the final reference prefix. Keeping
+Polar4 keys and using full-precision values still gave 32 disagreements and a
+truncated free-running decode. With the optimized kernels, Turbo3 also reached
+the 1,024-token ceiling (47.08 s). This one-page result supports keeping F16 for this
+workload. Evaluate completed pages, truncation and OCR fidelity alongside
+tokens per second before choosing a compressed cache.
+
 ### Attention-matched caches: rotated4 checkpoints and CUDA
 
 `attention_match_engine.zig` can quantize newly fitted old rows using the

@@ -45,6 +45,8 @@ pub const Ops = struct {
         return switch (format) {
             .png => image.png.decodeRgba(a, bytes),
             .jpeg => image.jpeg.decodeRgba(a, bytes),
+            .tiff => image.tiff.decodeRgbaLimited(a, bytes, limits),
+            .gif => image.decodeStillRgbaLimited(a, bytes, limits),
             .bmp => image.bmp.decodeRgbaLimited(a, bytes, limits),
             .webp => image.webp.decodeRgbaLimited(a, bytes, limits),
             else => error.UnsupportedImageEncoding,

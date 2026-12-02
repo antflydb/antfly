@@ -23,6 +23,7 @@ const Program = embedded.EmbeddedModule(struct {
     pub const image = embedded.profile(catalog.dense_bf16_matvec).image;
 }, catalog.dense_bf16_matvec_entries);
 const threads = 128;
+const stream_threads = 64;
 const tile_values = 256;
 const tiles_per_block = threads / 32;
 const Result = enum { bf16, f32 };
@@ -69,6 +70,9 @@ const PackedPointers = extern struct {
     spill: u64,
 };
 
+const Int8Pointers = extern struct { codes: u64, scales: u64 };
+pub const PackMode = enum { lossless_bf16, int8 };
+
 const InputSegments = extern struct {
     first: u64,
     second: u64,
@@ -82,6 +86,7 @@ pub const Packed = struct {
     k: u32 = 0,
     n: u32 = 0,
     lanes_per_row: u32 = 32,
+    mode: PackMode = .lossless_bf16,
 
     pub fn deinit(self: *Packed, ctx: *Context) void {
         self.storage.free(ctx);
@@ -101,6 +106,15 @@ pub const Packed = struct {
             .high = base + elements + offset / 2,
             .tiles = base + elements + elements / 2 + offset / tile_values * 4,
             .spill = base + spillOffset(elements),
+        };
+    }
+
+    fn int8Pointers(self: Packed, first_row: u32) Int8Pointers {
+        const elements = @as(usize, self.k) * self.n;
+        const offset = @as(usize, self.k) * first_row;
+        return .{
+            .codes = self.storage.ptr + offset,
+            .scales = self.storage.ptr + elements + offset / tile_values * @sizeOf(f32),
         };
     }
 };
@@ -242,6 +256,42 @@ pub const Module = struct {
         return self.run(ctx, dst, input, .{ .raw = weight }, k, n, result);
     }
 
+    pub fn tryPackInt8(self: *Module, ctx: *Context, raw: DeviceBuffer, k: u32, n: u32) !Packed {
+        if (!supported(ctx) or ctx.info.compute_minor != 1 or n < 1024 or (k != 2304 and k != 3072))
+            return .{};
+        var lanes: u32 = if (k == 2304) 8 else 16;
+        if (n % (32 / lanes) != 0) return .{};
+        const elements = @as(usize, k) * n;
+        try buffer.validateRegions(1, .{raw}, .{elements * 2}, .{16}, 1);
+        const tiles = std.math.cast(u32, elements / tile_values) orelse return error.InvalidShape;
+        var matrix: Packed = .{
+            .storage = try DeviceBuffer.allocWithPurpose(ctx, elements + @as(usize, tiles) * @sizeOf(f32), .model_cache),
+            .k = k,
+            .n = n,
+            .lanes_per_row = lanes,
+            .mode = .int8,
+        };
+        errdefer matrix.deinit(ctx);
+        var invalid = try DeviceBuffer.allocWithPurpose(ctx, 4, .command_workspace);
+        defer invalid.free(ctx);
+        var host = try buffer.HostBuffer.alloc(ctx, 4);
+        defer host.free(ctx);
+        errdefer ctx.synchronize() catch {};
+        @memset(host.bytes(), 0);
+        try invalid.copyFromHost(ctx, host.constBytes());
+        try self.program.init(ctx);
+        var raw_address = raw.ptr;
+        var codes = matrix.int8Pointers(0);
+        var rows = n;
+        var width = k;
+        var args = [_]?*anyopaque{ &raw_address, &codes, &rows, &width, &lanes, &invalid.ptr };
+        try self.program.launch(ctx, .pack_int8, (tiles - 1) / tiles_per_block + 1, 1, threads, &args);
+        try invalid.copyToHost(ctx, host.bytes());
+        try ctx.synchronize();
+        if (std.mem.readInt(u32, host.bytes()[0..4], .little) != 0) return error.InvalidMatvecWeight;
+        return matrix;
+    }
+
     pub fn runThreeF32x64(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, weights: [3]DeviceBuffer, n: u32) !void {
         if (!supported(ctx) or n == 0) return error.InvalidShape;
         const row_bytes = 64 * 2;
@@ -260,6 +310,7 @@ pub const Module = struct {
 
     pub fn tryRunPacked(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, matrix: Packed, first_row: u32, n: u32, result: Result) !bool {
         if (matrix.storage.ptr == 0) return false;
+        if (matrix.mode == .int8 and result != .bf16) return false;
         if (first_row > matrix.n or n > matrix.n - first_row) return error.InvalidShape;
         const expected_lanes: u32 = if (result == .f32) 32 else if (matrix.k == 2304) 8 else 16;
         if (matrix.lanes_per_row != expected_lanes or first_row % (32 / expected_lanes) != 0) return false;
@@ -267,7 +318,8 @@ pub const Module = struct {
     }
 
     pub fn tryRunPackedBatch(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, matrix: Packed, rows: u32) !bool {
-        if (!supported(ctx) or matrix.storage.ptr == 0 or matrix.k != 3072 or matrix.lanes_per_row != 16 or matrix.n < 1024 or rows < 2 or rows > 4)
+        if (!supported(ctx) or matrix.storage.ptr == 0 or matrix.mode != .lossless_bf16 or
+            matrix.k != 3072 or matrix.lanes_per_row != 16 or matrix.n < 1024 or rows < 2 or rows > 4)
             return false;
         try buffer.validateRegions(3, .{ input, matrix.storage, dst }, .{
             @as(usize, rows) * matrix.k * 2, matrix.storage.len, @as(usize, rows) * matrix.n * 2,
@@ -303,32 +355,41 @@ pub const Module = struct {
             .first_end = output_widths[0],
             .second_end = second_end,
         };
-        const columns = threads / 8;
-        var args = [_]?*anyopaque{ &address, &segments, &encoded, &n };
-        try self.program.launch(ctx, .segmented_bf16_2304, (n - 1) / columns + 1, 1, threads, &args);
+        const stream = ctx.info.compute_minor == 1;
+        const block_threads: u32 = if (stream) stream_threads else threads;
+        const columns = block_threads / 8;
+        const entry: Program.Entry = if (matrix.mode == .int8) .segmented_int8_bf16_2304 else if (stream) .segmented_stream_bf16_2304 else .segmented_bf16_2304;
+        var encoded_int8 = matrix.int8Pointers(0);
+        const weights: *anyopaque = if (matrix.mode == .int8) &encoded_int8 else &encoded;
+        var args = [_]?*anyopaque{ &address, &segments, weights, &n };
+        try self.program.launch(ctx, entry, (n - 1) / columns + 1, 1, block_threads, &args);
         return true;
     }
 
     fn run(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, weight: Weight, k: u32, n: u32, result: Result) !bool {
         if (!supported(ctx) or n < 1024 or input.ptr % 16 != 0) return false;
+        const stream = result == .bf16 and weight == .encoded and ctx.info.compute_minor == 1;
+        const int8 = weight == .encoded and weight.encoded.matrix.mode == .int8;
+        const block_threads: u32 = if (stream) stream_threads else threads;
         const entry: Program.Entry = switch (result) {
             .f32 => if (k == 64 and weight == .raw) .f32_64 else if (k == 2304 and n >= 32768)
                 if (weight == .encoded) .packed_f32_2304 else .f32_2304
             else
                 return false,
             .bf16 => switch (k) {
-                2304 => if (weight == .encoded) .packed_bf16_2304 else .bf16_2304,
-                3072 => if (weight == .encoded) .packed_bf16_3072 else .bf16_3072,
+                2304 => if (int8) .packed_int8_bf16_2304 else if (stream) .packed_stream_bf16_2304 else if (weight == .encoded) .packed_bf16_2304 else .bf16_2304,
+                3072 => if (int8) .packed_int8_bf16_3072 else if (stream) .packed_stream_bf16_3072 else if (weight == .encoded) .packed_bf16_3072 else .bf16_3072,
                 else => return false,
             },
         };
-        const columns: u32 = switch (entry) {
-            .f32_2304, .packed_f32_2304 => threads / 32,
-            .f32_64 => threads / 4,
-            .bf16_2304, .packed_bf16_2304 => threads / 8,
-            .bf16_3072, .packed_bf16_3072 => threads / 16,
+        const lanes: u32 = switch (entry) {
+            .f32_2304, .packed_f32_2304 => 32,
+            .f32_64 => 4,
+            .bf16_2304, .packed_bf16_2304, .packed_stream_bf16_2304, .packed_int8_bf16_2304 => 8,
+            .bf16_3072, .packed_bf16_3072, .packed_stream_bf16_3072, .packed_int8_bf16_3072 => 16,
             else => unreachable,
         };
+        const columns = block_threads / lanes;
         const input_bytes = @as(usize, k) * 2;
         const output_bytes: usize = if (result == .bf16) 2 else 4;
         if (dst.ptr % output_bytes != 0) return error.InvalidShape;
@@ -341,10 +402,11 @@ pub const Module = struct {
         try self.program.init(ctx);
         var addresses = [_]u64{ dst.ptr, input.ptr, backing.ptr };
         var encoded: PackedPointers = if (weight == .encoded) weight.encoded.matrix.pointers(weight.encoded.first_row) else undefined;
-        const argument: *anyopaque = if (weight == .encoded) &encoded else &addresses[2];
+        var encoded_int8: Int8Pointers = if (int8) weight.encoded.matrix.int8Pointers(weight.encoded.first_row) else undefined;
+        const argument: *anyopaque = if (int8) &encoded_int8 else if (weight == .encoded) &encoded else &addresses[2];
         var count = n;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], argument, &count };
-        try self.program.launch(ctx, entry, (n - 1) / columns + 1, 1, threads, &args);
+        try self.program.launch(ctx, entry, (n - 1) / columns + 1, 1, block_threads, &args);
         return true;
     }
 };
