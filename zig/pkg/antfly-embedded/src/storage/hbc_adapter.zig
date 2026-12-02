@@ -5293,6 +5293,22 @@ fn postingCheckpointRunsInline(storage: lsm_backend.Storage) bool {
     return builtin.os.tag == .freestanding or storage.requiresForegroundPublication();
 }
 
+/// At the format depth limit a small suffix can be folded against the
+/// original base. Count the captured WAL too: a short chain of tiny files
+/// can still be followed by a large mutation. Inspect only retained lengths.
+fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_count: usize, wal_bytes: u64) bool {
+    const root = state orelse return false;
+    const directory = root.vector_directory orelse return false;
+    if (delta_count == 0 or directory.entryCount() == 0) return false;
+    if (@import("dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS")) |enabled| return enabled;
+    if (delta_count != managedPostingMaxDeltaSegments or root.retained_segments.len != 1 + delta_count or
+        root.compact_obsolete_scans) return false;
+    const limit = @min(root.retained_segments[0].bytes().len / managedPostingMaxDeltaSegments, managedPostingIdleCheckpointWalBytes);
+    var suffix_bytes = wal_bytes;
+    for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.bytes().len;
+    return suffix_bytes <= limit;
+}
+
 fn shouldStartExperimentalPostingCheckpoint(wal_bytes: u64, delta_segment_count: usize) bool {
     // A delta writes only changed tree state, while a max-chain checkpoint
     // faults and rewrites the entire visible generation. Amortize that merge,
@@ -9851,10 +9867,9 @@ pub const HBCIndex = struct {
         const source_sequence = source_generation.covered_source_sequence.load(.acquire);
         const root = experimentalPostingRootState(source_generation);
         const compact_obsolete_scans = if (root) |state| state.compact_obsolete_scans else false;
-        const compact_deltas = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS");
         const kind = kind_override orelse if (checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans)
             ExperimentalPostingCheckpointKind.delta
-        else if (compact_deltas and checkpoint.delta_segment_count != 0 and self.nativePostingBaseHasVectors())
+        else if (shouldFoldPostingSuffix(root, checkpoint.delta_segment_count, source_wal_bytes))
             ExperimentalPostingCheckpointKind.compact_deltas
         else
             ExperimentalPostingCheckpointKind.full;
@@ -26962,7 +26977,10 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
         try idx.beginExperimentalPostingMutationCapture();
         try Fixture.insert(&idx, 1);
-        try Fixture.insert(&idx, 2);
+        const base_metadata = try alloc.alloc(u8, 512 * 1024);
+        defer alloc.free(base_metadata);
+        @memset(base_metadata, 'x');
+        try idx.batchInsertWithMetadataOptions(&.{.{ .vector_id = 2, .vector = &Fixture.vectors[1], .metadata = base_metadata }}, .{ .skip_vector_store = true });
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
         try Fixture.checkpoint(&idx, .full);
         try std.testing.expect(idx.nativePostingBaseHasVectors());
@@ -26976,14 +26994,24 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try Fixture.insert(&idx, 4);
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
         try Fixture.checkpoint(&idx, .delta);
-        try std.testing.expectEqual(@as(usize, 2), idx.experimental_posting_write_store.?.deltaSegmentCount());
+        // Physical maintenance can publish repeatedly at one applied sequence.
+        for (2..managedPostingMaxDeltaSegments) |_| {
+            try idx.beginExperimentalPostingMutationCapture();
+            try idx.delete(4);
+            try Fixture.insert(&idx, 4);
+            try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
+            try Fixture.checkpoint(&idx, .delta);
+        }
+        try std.testing.expectEqual(managedPostingMaxDeltaSegments, idx.experimental_posting_write_store.?.deltaSegmentCount());
 
         var pinned = try idx.beginReadTxn();
         defer pinned.abort();
         const before = idx.retainCurrentExperimentalPostingReadGeneration().?;
         defer before.release();
         const retained_base = experimentalPostingRootState(before).?.retained_segments[0].bytes().ptr;
-        try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .compact_deltas));
+        try std.testing.expect(!shouldFoldPostingSuffix(experimentalPostingRootState(before).?, managedPostingMaxDeltaSegments, managedPostingCheckpointHardWalBytes));
+        try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, null));
+        try std.testing.expectEqual(ExperimentalPostingCheckpointKind.compact_deltas, idx.experimental_posting_checkpoint_build.?.kind);
         // Deterministic handoff gate: the source commit below must not race
         // publication and accidentally skip the staged-reader/rebase checks.
         idx.experimental_posting_checkpoint_build.?.awaitCompletion();
