@@ -42,8 +42,9 @@ Search may still use quantized payloads and error bounds:
 - internal-node traversal can use approximate payloads where it is a search
   quality/performance win
 - leaf/member scoring can use approximate distances plus error bounds
-- boundary rerank uses those bounds to decide which candidates require exact
-  vector scoring
+- boundary rerank uses those bounds to select candidates near the cutoff
+- public dense requests with reranking enabled complete source-vector scores for
+  every returned candidate, including hits promoted after an exact score changes
 
 Final rerank must use borrowed/external vector loading where possible. Search
 scratch belongs in `dense.search_working_set`; retained HBC nodes and quantized

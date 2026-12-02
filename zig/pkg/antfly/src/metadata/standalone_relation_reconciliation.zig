@@ -26,6 +26,12 @@ const incarnation = @import("antfly_local_sources").metadata_incarnation;
 pub const Mode = enum { background, startup };
 pub const Outcome = enum { applied, scanning, idle, published };
 
+pub fn startupPublicationReady(work: r.Work) bool {
+    const epoch = work.epoch orelse return false;
+    const published = work.published_epoch orelse return false;
+    return work.root != null and published.eql(epoch) and work.published_coverage == .constraint_names;
+}
+
 pub const Coordinator = struct {
     next_round_at_ns: u64 = 0,
     prefer_gc: bool = false,
@@ -60,8 +66,8 @@ pub const Coordinator = struct {
         }
         const work = try store.relationReconciliationWork(group);
         if (mode == .startup) {
+            if (startupPublicationReady(work)) return .published;
             if (work.epoch) |epoch| {
-                if (work.published_epoch) |published| if (work.root != null and published.eql(epoch)) return .published;
                 if (work.current) |state| if (state.epoch.eql(epoch)) switch (state.failure) {
                     .none => {},
                     .name_conflict => return error.CatalogAlreadyExists,

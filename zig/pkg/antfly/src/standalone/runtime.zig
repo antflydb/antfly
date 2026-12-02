@@ -5835,7 +5835,7 @@ const LocalStandaloneMetadata = struct {
             switch (try self.reconcileRelationsRound(.startup)) {
                 .published => {
                     const work = try store.relationReconciliationWork(group_ids.main_metadata_group_id);
-                    if (work.root != null and work.epoch != null and work.published_epoch != null and work.published_epoch.?.eql(work.epoch.?) and work.published_coverage == .constraint_names) return;
+                    if (RelationCoordinator.startupPublicationReady(work)) return;
                     try io.sleep(.fromMilliseconds(20), .awake);
                 },
                 .applied, .scanning => continue,
@@ -18773,6 +18773,12 @@ test "system catalog standalone startup migrates old relation seals before repor
     }
     const old = try store.relationReconciliationWork(group);
     try std.testing.expectEqual(.relations, old.published_coverage.?);
+    // Bound the regression: a relations-only publication at the current
+    // epoch must make migration progress before the listener can open.
+    for (0..32) |_| {
+        if (try metadata.reconcileRelationsRound(.startup) == .published) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.constraint_names, (try store.relationReconciliationWork(group)).published_coverage.?);
     var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
     try metadata.awaitInitialRelationPublication(std.testing.io, cancellation.token());
     const ready = try store.relationReconciliationWork(group);
