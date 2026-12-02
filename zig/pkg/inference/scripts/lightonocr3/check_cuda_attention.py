@@ -191,6 +191,14 @@ def main():
                 v.reshape(-1, size, kh, 256)[::2].fill_(float("nan"))
                 q = torch.randn(b, h, 256)
                 qg, kg, vg = q.cuda(), k.cuda(), v.cuda()
+                if args.grouped and b == 2:
+                    # Layout permits a half-aligned borrowed cache. Exercise
+                    # the scalar copy and the vector load in the same call.
+                    borrowed = torch.empty(k.numel() + 2, dtype=k.dtype, device="cuda")
+                    borrowed.fill_(123)
+                    kg = borrowed[1:-1].view_as(k)
+                    kg.copy_(k)
+                    assert kg.data_ptr() % 16 == 2 and vg.data_ptr() % 16 == 0
                 chunks = math.ceil(max(lengths) / (128 if args.chunk128 else 32))
 
                 def guarded(n):
@@ -313,6 +321,8 @@ def main():
                 torch.testing.assert_close(qg.cpu(), q, rtol=0, atol=0)
                 torch.testing.assert_close(new_kg.cpu(), new_k, rtol=0, atol=0)
                 torch.testing.assert_close(new_vg.cpu(), new_v, rtol=0, atol=0)
+                if args.grouped and b == 2:
+                    assert borrowed[0].item() == borrowed[-1].item() == 123
                 results.append(
                     dict(
                         items=b,

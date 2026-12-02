@@ -386,9 +386,13 @@ pub const Module = struct {
     }
     pub fn run(self: *Module, ctx: *context.CudaContext, params: *Params, chunk128: bool) !void {
         var args = [_]?*anyopaque{@ptrCast(params)};
-        // Retain main's qualified grouped-CTA eligibility and geometry.
-        const grouped = (params.heads == 8 and !chunk128 and params.items >= 8) or
-            (params.heads == 16 and chunk128 and params.items >= 16);
+        // Long packets expose enough independent chunks to share each K/V read
+        // across a group even when the fixed page table splits off a few rows.
+        const sm121 = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
+        const grouped = (params.heads == 8 and !chunk128 and
+            (params.items >= 8 or (sm121 and params.items >= 2 and params.chunks >= 128))) or
+            (params.heads == 16 and chunk128 and
+                (params.items >= 16 or (sm121 and params.items >= 8 and params.chunks >= 32)));
         const entry: Program.Entry = if (grouped)
             (if (chunk128) .grouped_chunks128_d128 else .grouped_chunks32_d128)
         else if (chunk128) .chunks128_d128 else .chunks_d128;

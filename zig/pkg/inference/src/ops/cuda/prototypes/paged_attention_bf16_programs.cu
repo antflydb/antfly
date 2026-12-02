@@ -226,6 +226,24 @@ attention_chunks(const LightOnAttentionParams &p) {
   }
 }
 
+// Adjacent lanes cover one contiguous 256-element head. Borrowed half arrays
+// retain the scalar path if their base does not satisfy a 128-bit load.
+__device__ __forceinline__ void load_half8(const __half *src, float (&out)[8]) {
+  if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+    const uint4 packed = *reinterpret_cast<const uint4 *>(src);
+    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+      out[2 * i] = __half2float(__ushort_as_half(uint16_t(words[i])));
+      out[2 * i + 1] = __half2float(__ushort_as_half(uint16_t(words[i] >> 16)));
+    }
+  } else {
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+      out[i] = __half2float(src[i]);
+  }
+}
+
 template <unsigned Chunk>
 __device__ __forceinline__ void
 attention_grouped_chunks(const LightOnAttentionParams &p) {
@@ -244,7 +262,7 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
     const unsigned row = (item * p.heads + head) * p.chunks + chunk;
 #pragma unroll
     for (unsigned d = 0; d < 8; ++d)
-      p.partials[row * 256 + lane + d * 32] = 0.f;
+      p.partials[row * 256 + lane * 8 + d] = 0.f;
     if (lane == 0) {
       p.statistics[row * 2] = -INFINITY;
       p.statistics[row * 2 + 1] = 0.f;
@@ -252,27 +270,39 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
     return;
   }
   __shared__ float scores[4][Chunk];
+  // All four query heads use the same physical K/V row. Resolve it once per token.
+  __shared__ uint32_t bases[Chunk];
+  for (unsigned local = threadIdx.x; local < Chunk; local += blockDim.x) {
+    const uint32_t key = chunk * Chunk + local;
+    uint32_t base = UINT32_MAX;
+    if (key < tokens && key <= query_position) {
+      const uint32_t block = key / p.page_size;
+      if (block < page.block_count) {
+        const uint64_t physical = uint64_t((table ? table->blocks : p.blocks)[page.block_offset + block]) * p.page_size + key % p.page_size;
+        if (physical < p.capacity) base = uint32_t(physical * p.row_values + kh * 256);
+      }
+    }
+    bases[local] = base;
+  }
+  __syncthreads();
   float query[8];
 #pragma unroll
   for (unsigned d = 0; d < 8; ++d)
-    query[d] = p.q[(item * p.heads + head) * 256 + lane + d * 32];
+    query[d] = p.q[(item * p.heads + head) * 256 + lane * 8 + d];
 #pragma unroll 1
   for (unsigned local = 0; local < Chunk; ++local) {
-    unsigned key = chunk * Chunk + local, physical = p.capacity;
-    if (key < tokens && key <= query_position &&
-        key / p.page_size < page.block_count)
-      physical =
-          (table ? table->blocks : p.blocks)[page.block_offset + key / p.page_size] * p.page_size + key % p.page_size;
+    const unsigned base = bases[local];
     float score = 0.f;
-    if (physical < p.capacity) {
-      unsigned base = physical * p.row_values + kh * 256;
+    if (base != UINT32_MAX) {
+      float key[8];
+      load_half8(p.k + base + lane * 8, key);
 #pragma unroll
       for (unsigned d = 0; d < 8; ++d)
-        score += query[d] * __half2float(p.k[base + lane + d * 32]);
+        score += query[d] * key[d];
     }
     score = warp_sum(score) * 0.0625f;
     if (lane == 0)
-      scores[warp][local] = physical < p.capacity ? score : -INFINITY;
+      scores[warp][local] = base != UINT32_MAX ? score : -INFINITY;
   }
   __syncwarp();
   float maximum = -INFINITY;
@@ -294,23 +324,20 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
   float values[8] = {};
 #pragma unroll 1
   for (unsigned local = 0; local < Chunk; ++local) {
-    unsigned key = chunk * Chunk + local;
-    if (key < tokens && key <= query_position && scores[warp][local] != 0.f) {
-      unsigned physical =
-          (table ? table->blocks : p.blocks)[page.block_offset + key / p.page_size] * p.page_size + key % p.page_size;
-      if (physical < p.capacity) {
-        unsigned base = physical * p.row_values + kh * 256;
+    const unsigned base = bases[local];
+    const float weight = scores[warp][local];
+    if (base != UINT32_MAX && weight != 0.f) {
+      float value[8];
+      load_half8(p.v + base + lane * 8, value);
 #pragma unroll
-        for (unsigned d = 0; d < 8; ++d)
-          values[d] +=
-              scores[warp][local] * __half2float(p.v[base + lane + d * 32]);
-      }
+      for (unsigned d = 0; d < 8; ++d)
+        values[d] += weight * value[d];
     }
   }
   unsigned row = (item * p.heads + head) * p.chunks + chunk;
 #pragma unroll
   for (unsigned d = 0; d < 8; ++d)
-    p.partials[row * 256 + lane + d * 32] = values[d];
+    p.partials[row * 256 + lane * 8 + d] = values[d];
   if (lane == 0) {
     p.statistics[row * 2] = maximum;
     p.statistics[row * 2 + 1] = denominator;
