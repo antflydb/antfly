@@ -489,17 +489,17 @@ pub const Handle = struct {
     }
 
     fn configureQuerySnapshot(self: *Handle, opts: *db_mod.OpenOptions, namespace: []const u8) void {
-        opts.lite_query_snapshot = .{ .handle = self.native_docstore.?, .namespace = namespace, .copy = copyQuerySnapshot, .open = openQuerySnapshot, .close = closeQuerySnapshot };
+        opts.lite_query_snapshot = .{ .handle = self.native_docstore.?, .namespace = namespace, .copy_fn = copyQuerySnapshot, .open_fn = openQuerySnapshot, .close = closeQuerySnapshot };
     }
 
-    fn copyQuerySnapshot(raw: *anyopaque, path: []const u8, limit: u64) !u64 {
+    fn copyQuerySnapshot(raw: *anyopaque, path: []const u8, limit: u64, token: @import("antfly_cancellation").CancellationToken) !u64 {
         const store: *docstore.Store = @ptrCast(@alignCast(raw));
-        const report = try store.copyStableSnapshotBounded(path, false, limit);
-        if (report.snapshot_size > limit) return error.QueryCandidateBudgetExceeded;
+        const report = try store.copyStableSnapshotBounded(path, false, limit, token);
         return report.checkpoint_sequence;
     }
 
-    fn openQuerySnapshot(a: Allocator, io: std.Io, path: []const u8, namespace: []const u8, options: *db_mod.OpenOptions) !*anyopaque {
+    fn openQuerySnapshot(a: Allocator, io: std.Io, path: []const u8, namespace: []const u8, raw_options: *anyopaque) !*anyopaque {
+        const options: *db_mod.OpenOptions = @ptrCast(@alignCast(raw_options));
         const handle = try a.create(Handle);
         errdefer a.destroy(handle);
         handle.* = try Handle.open(a, path, .{ .read_only = true, .io = io });

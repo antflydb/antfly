@@ -207,7 +207,7 @@ fn scanStream(search: anytype, http: *httpx.Client, config: Config, table: Table
 fn quietArtifactParent(a: A, fetch: *Fetch, matcher: *const @import("matcher.zig").Matcher) !?[]const u8 {
     const o = fetch.options;
     const stream = fetch.table.selected_stream.?;
-    if (!o.quiet or !canPrune(o) or o.ask != null or
+    if (fetch.table.scan_only or !o.quiet or !canPrune(o) or o.ask != null or
         stream.index == null or std.mem.eql(u8, stream.field, "$") or
         fetch.table.source_filter != null or o.table_filter != null or
         fetch.source_id != null or fetch.access_id != null or o.sourced() or o.cloud_session != null) return null;
@@ -282,7 +282,7 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     defer search.summary.index_requests += parents.summary.index_requests;
     var children = Fetch{ .table = table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = null, .http = http, .fields = try tableProjectionFields(a, search.options, table) };
     const finite_requests = search.options.max_requests_explicit and search.options.max_requests != std.math.maxInt(usize);
-    if (!finite_requests and search.options.fixed and canPrune(search.options) and search.options.ask == null and stream.index != null and !std.mem.eql(u8, stream.field, "$")) {
+    if (!table.scan_only and !finite_requests and search.options.fixed and canPrune(search.options) and search.options.ask == null and stream.index != null and !std.mem.eql(u8, stream.field, "$")) {
         if (try search.matcher.requiredLiterals(a)) |literals| {
             if (literals.len == 1 and literals[0].len <= 4096 * 4) {
                 const chars = std.unicode.utf8CountCodepoints(literals[0]) catch 0;

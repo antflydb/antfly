@@ -697,11 +697,26 @@ pub const ArtifactPublicationDispatcher = @import("artifact_publication.zig").Di
 /// Standalone Lite checkpoints are single-file storage images. The storage
 /// owner supplies namespace-aware open and release operations across the DB ABI.
 pub const LiteQuerySnapshot = struct {
+    const Callbacks = struct {
+        copy_fn: *const fn (*anyopaque, []const u8, u64, types.CancellationToken) anyerror!u64,
+        open_fn: *const fn (Allocator, std.Io, []const u8, []const u8, *anyopaque) anyerror!*anyopaque,
+    };
+    const Boundary = @import("../named_callback.zig").Boundary(Callbacks);
+
     handle: *anyopaque,
     namespace: []const u8,
-    copy: *const fn (*anyopaque, []const u8, u64) anyerror!u64,
-    open: *const fn (Allocator, std.Io, []const u8, []const u8, *OpenOptions) anyerror!*anyopaque,
+    dispatch: @import("../named_callback.zig").Dispatch = Boundary.local_dispatch,
+    copy_fn: @FieldType(Callbacks, "copy_fn"),
+    open_fn: @FieldType(Callbacks, "open_fn"),
     close: *const fn (Allocator, *anyopaque) void,
+
+    fn copy(self: LiteQuerySnapshot, path: []const u8, limit: u64, token: types.CancellationToken) !u64 {
+        return Boundary.call("copy_fn", self.dispatch, self.copy_fn, .{ self.handle, path, limit, token });
+    }
+
+    fn open(self: LiteQuerySnapshot, a: Allocator, io: std.Io, path: []const u8, options: *OpenOptions) !*anyopaque {
+        return Boundary.call("open_fn", self.dispatch, self.open_fn, .{ a, io, path, self.namespace, @as(*anyopaque, @ptrCast(options)) });
+    }
 };
 
 pub const OpenOptions = struct {
@@ -27259,7 +27274,7 @@ pub const DB = struct {
             defer self.alloc.free(root);
             if (try snapshotPathExists(io, root)) return cut.validate(self.alloc, io, root, request, self.core.identity_namespace, token);
             const limits: cut.Limits = if (self.backend_runtime.query_cut_repository) |repository| repository.limits else .{};
-            try cut.admit(self.alloc, io, self.core.path, request.id, limits, token);
+            const available = try cut.admitAvailable(self.alloc, io, self.core.path, request.id, limits, token, null);
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -27267,7 +27282,7 @@ pub const DB = struct {
             try fs_paths.createDirPathPortable(io, stage);
             errdefer std.Io.Dir.cwd().deleteTree(io, stage) catch {};
             const image = try std.fs.path.join(a, &.{ stage, "snapshot.aflite" });
-            const sequence = try lite.copy(lite.handle, image, limits.max_bytes);
+            const sequence = try lite.copy(image, available, token);
             try token.check();
             // Keep the initialized sidecars with the image: readonly opens
             // register readers there. Only the database file is immutable.
@@ -27711,7 +27726,10 @@ pub const DB = struct {
         if (self.lite_query_snapshot) |lite| {
             const image = try std.fs.path.join(self.alloc, &.{ path, "snapshot.aflite" });
             defer self.alloc.free(image);
-            handle = try lite.open(self.alloc, io, image, lite.namespace, &options);
+            handle = try lite.open(self.alloc, io, image, &options);
+            // The snapshot handle already configured its own namespace. A
+            // runtime configurator would bind the open back to the live file.
+            options._backend_configuration_resolution = .{ .path_fingerprint = backendConfigurationPathFingerprint(path) };
         }
         var readonly = DB.open(self.alloc, path, options) catch |err| {
             if (handle) |h| self.lite_query_snapshot.?.close(self.alloc, h);
@@ -64895,10 +64913,12 @@ test "db member literal uses a sealed substring generation and declines a stale 
         try db.addIndex(cfg);
         try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{\"text\":\"Needle\"}" }, .{ .key = "b", .value = "{\"text\":\"Other\"}" } }, .sync_level = .enrichments });
         try db.runUntilIdle();
-        var txn = try db.core.store.beginWriteTxn();
-        errdefer txn.abort();
-        try @import("artifact_publication.zig").stageAuthority(&txn, .{ .mode = .activate, .namespace = @splat(1), .authority_epoch = 1, .catalog_digest = @splat(2), .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
-        try txn.commit();
+        {
+            var txn = try db.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("artifact_publication.zig").stageAuthority(&txn, .{ .mode = .activate, .namespace = @splat(1), .authority_epoch = 1, .catalog_digest = @splat(2), .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+            try txn.commit();
+        }
         const rebuilt = try db.rebuildIndexWithShadowReplacement(a, cfg, .{}, null);
         try std.testing.expect(!rebuilt.yielded);
     }

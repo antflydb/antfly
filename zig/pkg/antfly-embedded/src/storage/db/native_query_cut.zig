@@ -306,12 +306,17 @@ pub fn admit(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
     return admitWithDurability(a, io, db_path, id, limits, cancellation, null);
 }
 pub fn admitWithDurability(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !void {
+    _ = try admitAvailable(a, io, db_path, id, limits, cancellation, durability);
+}
+
+/// The publication lock keeps this byte allowance valid until the caller publishes.
+pub fn admitAvailable(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !u64 {
     while (true) {
         try cancellation.check();
-        if (try admitPass(a, io, db_path, id, limits, cancellation, durability)) return;
+        if (try admitPass(a, io, db_path, id, limits, cancellation, durability)) |bytes| return bytes;
     }
 }
-fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !bool {
+fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !?u64 {
     const parent = try std.fmt.allocPrint(a, "{s}.query-pins", .{db_path});
     defer a.free(parent);
     var dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
@@ -402,7 +407,7 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
             bytes_retained = std.math.add(u64, bytes_retained, file.size) catch return error.QueryCandidateBudgetExceeded;
         }
     }
-    if (bytes_retained <= limits.max_bytes and retained <= limits.max_cuts and (existing or retained < limits.max_cuts)) return true;
+    if (bytes_retained <= limits.max_bytes and retained <= limits.max_cuts and (existing or retained < limits.max_cuts)) return limits.max_bytes - bytes_retained;
     const proof = durability orelse return error.QueryCandidateBudgetExceeded;
     // Evict only idle local copies with a matching durable generation. A cursor
     // retains its remote authority and can reopen it without materializing files.
@@ -433,7 +438,7 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
         try cancellation.check();
         try std.Io.Dir.cwd().deleteTree(io, root);
         try std.Io.Dir.cwd().deleteFile(io, lease_path);
-        return false; // Recompute shared-extent accounting after deletion.
+        return null; // Recompute shared-extent accounting after deletion.
     }
     return error.QueryCandidateBudgetExceeded;
 }
@@ -539,6 +544,8 @@ test "external lake native cache recomputes shared extent bytes after idle evict
     var calls: usize = 0;
     var guard = try lock(a, io, db_path, .none);
     defer guard.deinit();
+    const next_id: [64]u8 = @splat('d');
+    try std.testing.expectEqual(@as(u64, 4), try admitAvailable(a, io, db_path, &next_id, .{ .max_bytes = 20 }, .none, null));
     try admitWithDurability(a, io, db_path, &ids[2], .{ .max_cuts = 3, .max_bytes = 8 }, .none, .{ .ptr = &calls, .confirm = Proof.confirm });
     // Removing one of two links cannot release their shared extent's budget.
     try std.testing.expectEqual(@as(usize, 2), calls);

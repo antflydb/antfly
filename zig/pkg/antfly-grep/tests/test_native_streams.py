@@ -356,6 +356,22 @@ class NativeStreams(unittest.TestCase):
             self.assertTrue(children)
             self.assertFalse(any("literal_hint" in child for child in children))
 
+    def test_scan_only_matches_artifact_text_without_index_hints(self):
+        config = json.loads(self.config.read_text())
+        config["tables"][0]["scan_only"] = True
+        self.config.write_text(json.dumps(config))
+        result = self.quiet("Tuesday", "-F")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        posts = [body for method, body in self.requests if method == "POST"]
+        self.assertFalse(any("full_text_search" in body for body in posts))
+        children = [
+            body["hierarchy"]["children"]
+            for body in posts
+            if body.get("hierarchy", {}).get("children")
+        ]
+        self.assertTrue(children)
+        self.assertFalse(any("literal_hint" in child for child in children))
+
     def test_quiet_lexical_hit_verifies_canonical_members_and_coverage(self):
         self.parent_ids = ["earlier", "recording"]
         self.hint_parent = "recording"
