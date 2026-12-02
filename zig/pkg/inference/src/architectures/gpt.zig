@@ -274,15 +274,13 @@ const ReservedHiddenCarrier = struct {
         if (comptime !build_options.enable_metal) return null;
         if (disableReservedHiddenCarrierDebug() or forceLayerCloneDebug()) return null;
         const pair = (try metal_compute_mod.MetalCompute.reserveHiddenStatePair(cb, rows, hidden_size)) orelse return null;
-        if (!(try metal_compute_mod.MetalCompute.copyTensorInto(cb, hidden_input, pair.front))) {
-            cb.free(pair.front);
-            cb.free(pair.back);
+        var carrier = ReservedHiddenCarrier{ .front = pair.front, .back = pair.back };
+        errdefer carrier.deinit(cb);
+        if (!try metal_compute_mod.MetalCompute.copyTensorInto(cb, hidden_input, carrier.front)) {
+            carrier.deinit(cb);
             return null;
         }
-        return .{
-            .front = pair.front,
-            .back = pair.back,
-        };
+        return carrier;
     }
 
     fn active(self: *const ReservedHiddenCarrier) CT {
@@ -305,13 +303,16 @@ const ReservedHiddenCarrier = struct {
         self.active_front = !self.active_front;
     }
 
-    pub fn deinit(self: *ReservedHiddenCarrier, cb: *const ComputeBackend, keep_active: bool) void {
-        if (keep_active) {
-            cb.free(self.inactive());
-        } else {
-            cb.free(self.front);
-            cb.free(self.back);
-        }
+    fn takeActive(owner: *?ReservedHiddenCarrier, cb: *const ComputeBackend) CT {
+        const current = owner.*.?;
+        cb.free(current.inactive());
+        owner.* = null;
+        return current.active();
+    }
+
+    fn deinit(self: *ReservedHiddenCarrier, cb: *const ComputeBackend) void {
+        cb.free(self.front);
+        cb.free(self.back);
         self.* = undefined;
     }
 };
@@ -3712,11 +3713,13 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // buffers. Those copies are useful for per-layer frames, but inside this
     // cross-layer frame they add one blit and a long dependency chain per
     // layer. Let the naturally device-resident result flow directly instead.
-    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns)
+    // A shared-KV suffix can change the row count. An unnormalized return
+    // must also outlive reuse of both runtime-owned banks.
+    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or !final_norm or shared_boundary != null)
         null
     else
         try ReservedHiddenCarrier.init(cb, hidden, total, hidden_size);
-    errdefer if (reserved_hidden) |*carrier| carrier.deinit(cb, false);
+    errdefer if (reserved_hidden) |*carrier| carrier.deinit(cb);
     if (reserved_hidden) |*carrier| {
         cb.free(hidden);
         hidden = carrier.active();
@@ -3776,6 +3779,12 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         if (layer + 1 == config.num_hidden_layers) {
             if (layer_context) |dc| if (dc.packed_terminal_rows) |terminal| {
                 if (terminal.applied) {
+                    // The fixed banks still own the full prefix. Transfer the
+                    // input to ordinary cleanup before publishing fewer rows.
+                    if (reserved_hidden != null) {
+                        hidden = ReservedHiddenCarrier.takeActive(&reserved_hidden, cb);
+                        owns_hidden = true;
+                    }
                     total = terminal.indices.len;
                     if (terminal.discard_output) {
                         // The terminal layer wrote all pages and returned an owned,
@@ -3908,7 +3917,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     }
     const final_hidden = if (final_norm) try applyFinalNormInternal(cb, allocator, config, hidden, null, trace_sink == null and decode_context != null and decode_context.?.prepared_lighton_decode) else hidden;
     if (reserved_hidden) |*carrier| {
-        carrier.deinit(cb, false);
+        carrier.deinit(cb);
         reserved_hidden = null;
         owns_hidden = true;
     } else if (final_hidden != hidden) {
@@ -15305,6 +15314,40 @@ test "LightOnOCR3 Metal terminal discard completes owned writes and preserves bo
     const values = try cb.toFloat32(dest, a);
     defer a.free(values);
     try std.testing.expectEqualSlices(f32, &.{ 2, 5, 7, 11 }, values);
+}
+
+test "Metal packed terminal rows retire full hidden banks after selection or discard" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = @import("../ops/gpu_hosted_store.zig").WeightStore{ .allocator = a, .prefix = "", .lazy_weights = .empty };
+    defer store.lazy_weights.deinit(a);
+    var compute = try metal_compute_mod.MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 2, 5, 7, 11 }, &.{ 2, 2 }));
+    defer cb.free(input);
+    try std.testing.expectError(error.InvalidTensorShape, ReservedHiddenCarrier.init(&cb, input, 1, 2));
+    for ([_]usize{ 1, 0 }) |rows| {
+        var owner = try ReservedHiddenCarrier.init(&cb, input, 2, 2);
+        defer if (owner) |*carrier| carrier.deinit(&cb);
+        var frame = try @import("../execution/submission.zig").Scope.begin(&cb);
+        defer frame.deinit();
+        try owner.?.replaceActive(&cb, try cb.add(input, input));
+        const compact = try cb.sliceRows2D(a, owner.?.active(), 1, rows, 2);
+        defer cb.free(compact);
+        // The same full-row copy that feeds intermediate layers must refuse
+        // this output. The selected view remains live after both banks retire.
+        try std.testing.expectError(error.InvalidTensorShape, owner.?.replaceActive(&cb, compact));
+        cb.free(ReservedHiddenCarrier.takeActive(&owner, &cb));
+        try std.testing.expect(owner == null);
+        try frame.finish();
+        if (rows != 0) {
+            const values = try cb.toFloat32(compact, a);
+            defer a.free(values);
+            try std.testing.expectEqualSlices(f32, &.{ 14, 22 }, values);
+        } else try std.testing.expect(try cb.tensorShapeMatches(compact, &.{ 0, 2 }) orelse false);
+    }
 }
 
 test "LightOnOCR3 packed query bounds reject empty zero overflowing and oversized groups" {
