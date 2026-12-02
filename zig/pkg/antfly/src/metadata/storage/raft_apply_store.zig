@@ -13670,6 +13670,9 @@ pub const TransitionCommand = union(enum) {
         job_id: u64,
     },
     compare_and_set_job_state: struct { key: []const u8, expected_hash: []const u8, value: []const u8 },
+    /// Delete an inactive `documents/` job row (document run or agent job)
+    /// if it still has `expected_hash`. Requires `job_state_delete_version`.
+    remove_job_state_if_matches: struct { key: []const u8, expected_hash: []const u8 },
     upsert_restore_job: RestoreJobWrite,
     create_restore_job: RestoreJobWrite,
     create_restore_job_with_staging: RestoreJobWithStaging,
@@ -13826,6 +13829,10 @@ pub const TransitionCommand = union(enum) {
                 alloc.free(record.key);
                 alloc.free(record.expected_hash);
                 alloc.free(record.value);
+            },
+            .remove_job_state_if_matches => |record| {
+                alloc.free(record.key);
+                alloc.free(record.expected_hash);
             },
             .upsert_restore_job, .create_restore_job => |record| {
                 alloc.free(record.key);
@@ -14116,6 +14123,10 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .compare_and_set_job_state => |record| {
             try @import("../job_state.zig").validateKey(record.key);
             if ((record.expected_hash.len != 0 and record.expected_hash.len != 32) or record.value.len == 0 or record.value.len > 512 * 1024) return error.InvalidDocumentCheckpoint;
+        },
+        .remove_job_state_if_matches => |record| {
+            try @import("../job_state.zig").validateKey(record.key);
+            if (!std.mem.startsWith(u8, record.key, "documents/") or record.expected_hash.len != 32) return error.InvalidDocumentCheckpoint;
         },
         .upsert_restore_job, .create_restore_job => |record| {
             try validateRestoreJobLogicalKey(record.key);
@@ -37177,19 +37188,29 @@ pub const RaftApplyStore = struct {
         var next: ?[]const u8 = null;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
         const first_phase: u8 = if (after) |cursor| cursor[0] - '0' else 0;
+        // Keep the due index and the referenced rows on one snapshot. The
+        // maintenance owner may delete or reschedule a row during this scan.
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var cursor = try txn.openCursor();
+        defer cursor.close();
         for (first_phase..2) |phase| {
             const prefix = try std.fmt.allocPrint(work, "{s}{d}:", .{ base, phase });
-            const cursor = if (after) |value| if (value[0] - '0' == phase) try std.mem.concat(work, u8, &.{ base, value }) else null else null;
-            const page = try self.store.scanPrefixPage(work, prefix, cursor, contract.max_page_rows - rows.items.len);
-            for (page) |entry| {
-                const suffix = entry.key[base.len..];
+            const after_key = if (after) |value| if (value[0] - '0' == phase) try std.mem.concat(work, u8, &.{ base, value }) else null else null;
+            var entry = try cursor.seekAtOrAfter(after_key orelse prefix);
+            while (entry) |item| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, item.key, prefix)) break;
+                if (after_key) |key| if (std.mem.eql(u8, item.key, key)) continue;
+                const suffix = item.key[base.len..];
                 if (suffix.len < 19 or suffix[18] != ':') return error.InvalidDocumentCheckpoint;
                 const due = std.fmt.parseInt(u64, suffix[2..18], 16) catch return error.InvalidDocumentCheckpoint;
                 if (due > now_ms) break;
-                const value = (try self.getJobState(work, group, entry.value)) orelse return error.InvalidDocumentCheckpoint;
-                try rows.append(work, .{ .key = entry.value, .value = value });
+                const key = try work.dupe(u8, item.value);
+                var key_buf: [256]u8 = undefined;
+                const value = (try stagingGet(&txn, try jobStateKeyForGroup(&key_buf, group, key))) orelse return error.InvalidDocumentCheckpoint;
+                try rows.append(work, .{ .key = key, .value = value });
                 if (rows.items.len == contract.max_page_rows) {
-                    next = suffix;
+                    next = try work.dupe(u8, suffix);
                     break;
                 }
             }
@@ -37755,7 +37776,7 @@ pub const RaftApplyStore = struct {
             .upsert_shuffle_join_lease, .remove_shuffle_join_lease => metadataSnapshotProjectionBit(.shuffle_join_lease),
             .upsert_restore_job, .create_restore_job, .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .create_restore_job_with_staging => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.restore_staging),
-            .compare_and_set_job_state => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
+            .compare_and_set_job_state, .remove_job_state_if_matches => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
             .compare_and_set_backup_cohort => metadataSnapshotProjectionBit(.backup_cohort) | metadataSnapshotProjectionBit(.backup_cohort_progress) | metadataSnapshotProjectionBit(.backup_cohort_lock),
             .upsert_reallocation_request, .remove_reallocation_request => metadataSnapshotProjectionBit(.reallocation_request) |
                 metadataSnapshotProjectionBit(.reallocation_request_pending),
@@ -41544,6 +41565,35 @@ pub const RaftApplyStore = struct {
                     self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = quota_key });
                 }
                 if (erase_privacy) try txn.delete(key) else try txn.put(key, record.value);
+                self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = key });
+                self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
+            },
+            .remove_job_state_if_matches => |record| {
+                // Only inactive rows are removable: owner quotas never change
+                // here, and a stale hash (a newer revision) is a no-op.
+                if (!std.mem.startsWith(u8, record.key, "documents/")) return;
+                var key_buf: [256]u8 = undefined;
+                const key = try jobStateKeyForGroup(&key_buf, group_id, record.key);
+                const current = txn.get(key) catch |err| switch (err) {
+                    error.NotFound => return,
+                    else => return err,
+                };
+                const hash = @import("../job_state.zig").digest(current);
+                if (!std.mem.eql(u8, &hash, record.expected_hash)) return;
+                const contract = @import("../job_state.zig");
+                var scratch = std.heap.ArenaAllocator.init(self.alloc);
+                defer scratch.deinit();
+                const state = try contract.ownerState(scratch.allocator(), current);
+                if (contract.active(state)) return;
+                var schedule_buf: [320]u8 = undefined;
+                if (try jobScheduleKeyForGroup(&schedule_buf, group_id, record.key, state)) |schedule_key| {
+                    txn.delete(schedule_key) catch |err| switch (err) {
+                        error.NotFound => {},
+                        else => return err,
+                    };
+                    self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = schedule_key });
+                }
+                try txn.delete(key);
                 self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = key });
                 self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
             },
@@ -55890,6 +55940,7 @@ const TransitionTag = enum(u8) {
     admit_online_merge = 63,
     create_restore_job_with_staging = 64,
     compare_and_set_job_state = 79,
+    remove_job_state_if_matches = 108,
     seal_native_root_producer_cohort = 87,
     publish_native_replication_bootstrap = 86,
 };
@@ -56490,6 +56541,12 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             try appendRequiredString(alloc, &out, record.key);
             try appendRequiredString(alloc, &out, record.expected_hash);
             try appendRequiredString(alloc, &out, record.value);
+        },
+        .remove_job_state_if_matches => |record| {
+            try validateTransitionCommandDataGroupIds(command);
+            try out.append(alloc, @backingInt(TransitionTag.remove_job_state_if_matches));
+            try appendRequiredString(alloc, &out, record.key);
+            try appendRequiredString(alloc, &out, record.expected_hash);
         },
         .upsert_restore_job, .create_restore_job => |record| {
             try out.append(alloc, @backingInt(if (command == .create_restore_job) TransitionTag.create_restore_job else TransitionTag.upsert_restore_job));
@@ -57236,6 +57293,16 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             errdefer alloc.free(value_hash);
             if (value_hash.len != 32 or pos != encoded.len) return error.InvalidMetadataTransitionEncoding;
             break :blk .{ .remove_restore_job_if_matches = .{ .key = key, .value_hash = value_hash } };
+        },
+        .remove_job_state_if_matches => blk: {
+            const key = try readRequiredString(alloc, encoded, &pos);
+            errdefer alloc.free(key);
+            const expected_hash = try readRequiredString(alloc, encoded, &pos);
+            errdefer alloc.free(expected_hash);
+            if (pos != encoded.len) return error.InvalidMetadataTransitionEncoding;
+            const command: TransitionCommand = .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected_hash } };
+            try validateTransitionCommandDataGroupIds(command);
+            break :blk command;
         },
         .remove_restore_job => .{
             .remove_restore_job = .{ .key = try readRequiredString(alloc, encoded, &pos) },
@@ -76470,7 +76537,7 @@ fn jobSchedulePrefixForGroup(buf: []u8, group: u64) ![]const u8 {
 fn jobScheduleKeyForGroup(buf: []u8, group: u64, key: []const u8, state: @import("../job_state.zig").OwnerState) !?[]const u8 {
     const active = @import("../job_state.zig").active(state);
     if (!active and state.expires_at_ms == 0) return null;
-    const execution_due = @max(state.created_at_ms, @max(state.not_before_ms, state.lease_until_ms));
+    const execution_due = @max(state.created_at_ms, state.not_before_ms, state.lease_until_ms, if (@import("../job_state.zig").isAgentStateKey(key)) state.maintenance_not_before_ms else 0);
     const due = if (active) @min(execution_due, if (state.expires_at_ms == 0) std.math.maxInt(u64) else state.expires_at_ms) else @max(state.expires_at_ms, state.maintenance_not_before_ms);
     var prefix_buf: [128]u8 = undefined;
     const prefix = try jobSchedulePrefixForGroup(&prefix_buf, group);
@@ -76508,6 +76575,10 @@ test "metadata durable job state keeps quotas and due indexes atomic and paged" 
     }
     try std.testing.expectEqual(@as(u64, 16), try store.getJobOwnerCount(a, 41, "bounded"));
     try std.testing.expect((try store.getJobState(a, 41, "documents/bounded-16")) == null);
+    // A request-driven agent is active for quota but absent from due pages until expiry.
+    const client_job = "{\"owner\":\"client\",\"state\":\"queued\",\"maintenance_not_before_ms\":9999999999999,\"expires_at_ms\":9999999999999}";
+    try Fixture.apply(&store, 58, "documents/agents:research:client", "", client_job);
+    try std.testing.expectEqual(@as(u64, 1), try store.getJobOwnerCount(a, 41, "client"));
     const contract = @import("../job_state.zig");
     const first_bytes = try store.scanJobState(a, 41, null);
     defer a.free(first_bytes);
@@ -76522,10 +76593,10 @@ test "metadata durable job state keeps quotas and due indexes atomic and paged" 
     const future = try std.fmt.allocPrint(a, "{{\"owner\":\"bounded\",\"state\":\"cancelled\",\"expires_at_ms\":1,\"maintenance_not_before_ms\":{d}}}", .{@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms + 60_000});
     defer a.free(future);
     const hash = contract.digest(queued);
-    try Fixture.apply(&store, 58, "documents/bounded-0", &hash, future);
+    try Fixture.apply(&store, 59, "documents/bounded-0", &hash, future);
     try std.testing.expectEqual(@as(u64, 15), try store.getJobOwnerCount(a, 41, "bounded"));
     // A queued successor uses the released quota in the same authoritative store.
-    try Fixture.apply(&store, 59, "documents/bounded-16", "", queued);
+    try Fixture.apply(&store, 60, "documents/bounded-16", "", queued);
     try std.testing.expectEqual(@as(u64, 16), try store.getJobOwnerCount(a, 41, "bounded"));
     // The old queued index was removed; future retention work is not runnable.
     const after_bytes = try store.scanJobState(a, 41, null);
@@ -87151,4 +87222,58 @@ test "SQL logical replication installation metadata worker discovers the exact c
     try restored.applyStandaloneCommand(group_id, .{ .apply_system_catalog = accepted_body });
     const accepted = try restored.sqlPublicationCaptureWork(scratch, group_id, .{ .slot = .{ .outcome = fenced } }, .{ .setting_admin = true });
     try std.testing.expectEqual(point.lsn, (try std.json.parseFromSliceLeaky(journal.ControlResult, scratch, accepted, .{})).slot.confirmed_flush_lsn);
+}
+
+test "metadata job state removal deletes only inactive documents rows that still match" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/job-remove", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const contract = @import("../job_state.zig");
+    const Fixture = struct {
+        fn apply(s: *RaftApplyStore, index: u64, command: TransitionCommand) !void {
+            const wire = try encodeTransitionCommand(std.testing.allocator, command);
+            defer std.testing.allocator.free(wire);
+            var result = try MetadataReplayTest.apply(s, 41, &.{.{ .term = 1, .index = index, .data = wire }});
+            defer result.deinit();
+        }
+    };
+    const key = "documents/agents:research:rsj_remove";
+    const queued = "{\"owner\":\"alice\",\"state\":\"queued\",\"expires_at_ms\":5}";
+    const done = "{\"owner\":\"alice\",\"state\":\"succeeded\",\"expires_at_ms\":5}";
+    try Fixture.apply(&store, 1, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = queued } });
+    const queued_hash = contract.digest(queued);
+    // Active rows are never removed, so owner quotas cannot drift.
+    try Fixture.apply(&store, 2, .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = &queued_hash } });
+    const still_active = (try store.getJobState(a, 41, key)).?;
+    a.free(still_active);
+    try std.testing.expectEqual(@as(u64, 1), try store.getJobOwnerCount(a, 41, "alice"));
+    try Fixture.apply(&store, 3, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = &queued_hash, .value = done } });
+    try std.testing.expectEqual(@as(u64, 0), try store.getJobOwnerCount(a, 41, "alice"));
+    // A stale revision is a no-op.
+    try Fixture.apply(&store, 4, .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = &queued_hash } });
+    const still_done = (try store.getJobState(a, 41, key)).?;
+    a.free(still_done);
+    const done_hash = contract.digest(done);
+    try Fixture.apply(&store, 5, .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = &done_hash } });
+    try std.testing.expect((try store.getJobState(a, 41, key)) == null);
+    try std.testing.expectEqual(@as(u64, 0), try store.getJobOwnerCount(a, 41, "alice"));
+    // The due index entry left with the row.
+    const page_bytes = try store.scanJobState(a, 41, null);
+    defer a.free(page_bytes);
+    const page = try std.json.parseFromSlice(contract.Page, a, page_bytes, .{});
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 0), page.value.rows.len);
+
+    // The command round-trips and is confined to `documents/` rows.
+    const wire = try encodeTransitionCommand(a, .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = &done_hash } });
+    defer a.free(wire);
+    var decoded = (try decodeTransitionCommand(a, wire)).?;
+    defer decoded.deinit(a);
+    try std.testing.expectEqualStrings(key, decoded.remove_job_state_if_matches.key);
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, encodeTransitionCommand(a, .{ .remove_job_state_if_matches = .{ .key = "privacy/m/x", .expected_hash = &done_hash } }));
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, encodeTransitionCommand(a, .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = "short" } }));
 }

@@ -2474,6 +2474,14 @@ fn metadataJobStateScan(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u
 }
 fn metadataJobStateCas(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    if (@import("job_state.zig").isDeletion(key, value)) {
+        // Decoder admission refuses the proposal until every voter decodes it.
+        _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(.{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected orelse return false } }, term);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const remaining = try store.getJobState(svc.alloc, svc.metadata_group_id, key);
+        defer if (remaining) |bytes| svc.alloc.free(bytes);
+        return remaining == null;
+    }
     if (expected == null and std.mem.startsWith(u8, key, "documents/")) {
         var scratch = std.heap.ArenaAllocator.init(svc.alloc);
         defer scratch.deinit();

@@ -22,6 +22,19 @@ const A = std.mem.Allocator;
 pub const max_value_bytes = 512 * 1024;
 pub const max_page_rows = 32;
 pub const max_active_per_owner: u64 = 16;
+pub const agent_key_prefix = "documents/agents:";
+pub fn isAgentStateKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, agent_key_prefix);
+}
+
+/// A compare-and-swap of a `documents/` row to this value deletes the row
+/// (`remove_job_state_if_matches`): backends translate it before proposing
+/// and never store it. Only inactive rows are removed, and only once every
+/// metadata voter decodes the command (`job_state_delete_version`).
+pub const delete_sentinel = "\x00";
+pub fn isDeletion(key: []const u8, value: []const u8) bool {
+    return std.mem.startsWith(u8, key, "documents/") and std.mem.eql(u8, value, delete_sentinel);
+}
 pub const Row = struct { key: []const u8, value: []const u8 };
 pub const Page = struct { rows: []const Row, next: ?[]const u8 = null };
 pub fn validateKey(key: []const u8) !void {
@@ -94,6 +107,12 @@ pub const Persistence = extern struct {
         try check(self.scan_fn(self.context, &allocator, .fromSlice(after orelse ""), &out));
         return out.slice();
     }
+    /// Delete the row if it still hashes to `expected`. Returns true once the
+    /// row is gone. Fails with `error.TableTopologyProtocolUpgradeRequired`
+    /// while some metadata voter cannot decode deletions; callers defer.
+    pub fn remove(self: Persistence, key: []const u8, expected: *const [32]u8, term: u64) !bool {
+        return self.compareExchange(key, expected, delete_sentinel, term);
+    }
     pub fn compareExchange(self: Persistence, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
         if (!self.valid()) return error.UnsupportedVersion;
         try validateKey(key);
@@ -110,7 +129,10 @@ fn check(status: errors.Status) !void {
 
 pub const OwnerState = struct { owner: []const u8, state: enum { queued, running, succeeded, failed, cancelled }, expires_at_ms: u64 = 0, lease_until_ms: u64 = 0, created_at_ms: u64 = 0, not_before_ms: u64 = 0, maintenance_not_before_ms: u64 = 0 };
 pub fn ownerState(a: A, value: []const u8) !OwnerState {
-    const state = std.json.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidDocumentCheckpoint;
+    const state = std.json.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDocumentCheckpoint,
+    };
     if (state.owner.len == 0 or state.owner.len > 4096) return error.InvalidDocumentCheckpoint;
     return state;
 }
