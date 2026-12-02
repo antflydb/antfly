@@ -204,6 +204,7 @@ export interface ProcessingPreview {
   processing: ProcessingDeclaration;
   stream: SearchStream;
   artifact: ArtifactBinding;
+  schema_plan?: SubstringSchemaPlan;
 }
 
 export interface ProcessingJobRequest {
@@ -270,4 +271,11 @@ export interface KnowledgeRequest {
 
 export interface ReconciliationStatus {
   state: "pending" | "failed" | "ready";
+}
+
+export interface SubstringSchemaPlan {
+  changed_fields: Array<string>;
+  full_text_rebuild_candidates?: Array<string>;
+  if_match?: string;
+  schema?: Record<string, unknown>;
 }

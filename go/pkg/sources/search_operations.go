@@ -152,12 +152,23 @@ func (p *Publisher) ProcessingJob(ctx context.Context, source management.Source,
 	return DecodeProcessingJob(raw)
 }
 func (b localManagement) PreviewProcessing(ctx context.Context, id string, input management.ProcessingPreset) (management.ProcessingPreview, error) {
-	if _, err := b.GetSource(ctx, id); err != nil {
+	source, err := b.GetSource(ctx, id)
+	if err != nil {
 		return management.ProcessingPreview{}, err
 	}
 	result, err := PreviewProcessing(input)
 	if err != nil {
 		return result, management.Failure(400, "invalid_processing_preset")
+	}
+	if len(result.Processing.SubstringFields) > 0 {
+		plan, err := b.searchPublisher().PreviewSubstringSchema(ctx, source.Table, result.Processing.SubstringFields)
+		if status, ok := err.(*PublishHTTPError); ok && status.Status == 404 {
+			return result, nil
+		}
+		if err != nil {
+			return result, err
+		}
+		result.SchemaPlan = &plan
 	}
 	return result, nil
 }

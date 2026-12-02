@@ -22,16 +22,13 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
 // SubstringSchemaPlan describes a table-level schema change. Schema is the
 // complete proposed schema and is absent when the existing mapping suffices.
-type SubstringSchemaPlan struct {
-	ChangedFields             []string       `json:"changed_fields"`
-	FullTextRebuildCandidates []string       `json:"full_text_rebuild_candidates,omitempty"`
-	IfMatch                   string         `json:"if_match,omitempty"`
-	Schema                    map[string]any `json:"schema,omitempty"`
-}
+type SubstringSchemaPlan = management.SubstringSchemaPlan
 
 // PlanSubstringSchema preserves existing lexical analyzers and unrelated
 // declarations. Work on a deep copy so preview and failed plans are read-only.
@@ -275,6 +272,14 @@ func (p *Publisher) PreviewSubstringSchema(ctx context.Context, table string, fi
 	if err != nil {
 		return SubstringSchemaPlan{}, err
 	}
+	return PreviewTableSubstringSchema(raw, fields)
+}
+
+// PreviewTableSubstringSchema plans against one native table response, including its version and rebuild inventory.
+func PreviewTableSubstringSchema(raw []byte, fields []string) (SubstringSchemaPlan, error) {
+	if err := ValidateProcessing(&ProcessingDeclaration{SubstringFields: fields}); err != nil {
+		return SubstringSchemaPlan{}, err
+	}
 	var tableInfo struct {
 		Schema  map[string]any `json:"schema"`
 		Indexes map[string]struct {
@@ -283,7 +288,7 @@ func (p *Publisher) PreviewSubstringSchema(ctx context.Context, table string, fi
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if err = dec.Decode(&tableInfo); err != nil {
+	if err := dec.Decode(&tableInfo); err != nil {
 		return SubstringSchemaPlan{}, err
 	}
 	plan, err := applySubstringFields(tableInfo.Schema, fields)
