@@ -17,7 +17,6 @@
 const std = @import("std");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const MmapRegion = @import("../util/c_file.zig").MmapRegion;
-const safetensors = @import("../models/safetensors.zig");
 const attention = @import("inkling2_attention_cuda.zig");
 const moe = @import("inkling2_moe_cuda.zig");
 const dspark = @import("inkling2_dspark_cuda.zig");
@@ -46,8 +45,6 @@ pub const native_prefill_min_rows = relative.wide_query_rows;
 pub const decode_batch_rows = 4;
 const wide_prefill_min_tokens = 8192;
 const narrow_prefill_prefix_tokens = 64;
-pub const floodgates_proposal_rows = dspark.proposal_rows;
-pub const floodgates_default_width = 4;
 
 pub fn preferredPrefillRows(prompt_tokens: usize, wide_supported: bool) u32 {
     return if (wide_supported and prompt_tokens >= wide_prefill_min_tokens) max_prefill_chunk_rows else prefill_chunk_rows;
@@ -882,45 +879,6 @@ fn relativeScratchBytes(text: checkpoint.TextConfig, max_tokens: u32, chunk_rows
     return relative_bytes;
 }
 
-/// Offline Floodgates adapter exported as merged BF16 projections and a
-/// learned mask embedding. It borrows the resident decoder weights.
-pub const Floodgates = struct {
-    model: *Decoder,
-    projections: [checkpoint.layer_count]attention.DraftProjections = @splat(.{}),
-    deep_visits: [checkpoint.layer_count]cache.Visit = undefined,
-    mask: DeviceBuffer = .{},
-    experts: u8,
-
-    pub fn load(allocator: std.mem.Allocator, model: *Decoder, path: []const u8, experts: u8) !Floodgates {
-        if (experts == 0 or experts > model.text.num_experts_per_tok) return error.InvalidInkling2FloodgatesExperts;
-        const ctx = model.ctx;
-        var reader = try safetensors.MMapReader.openFileAbsolute(allocator, path);
-        defer reader.deinit();
-        try safetensors.validateReader(allocator, &reader);
-        const meta = reader.header.tensors.get("mask_embedding") orelse return error.InvalidInkling2FloodgatesWeights;
-        if (meta.dtype != .bf16 or !std.mem.eql(i64, meta.shape, &.{model.text.hidden_size})) return error.InvalidInkling2FloodgatesWeights;
-        var result: Floodgates = .{ .model = model, .experts = experts };
-        errdefer result.deinit();
-        var arena: Arena = .{};
-        defer arena.deinit(ctx);
-        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        result.mask = try arena.uploadWeight(ctx, try reader.rawTensorBytes("mask_embedding"));
-        for (&result.projections, 0..) |*layer, index| layer.* = try attention.DraftProjections.load(ctx, &arena, &reader, model.text, index);
-        // The last visit is the deepest committed K/V for each weight layer.
-        // Keep the first visit's convolution history, matching the adapter's
-        // training layout.
-        for (model.schedule) |visit| result.deep_visits[visit.weight_layer] = .{ .group = visit.group, .slot = visit.slot };
-        try ctx.synchronize();
-        return result;
-    }
-
-    pub fn deinit(self: *Floodgates) void {
-        const ctx = self.model.ctx;
-        for (&self.projections) |*layer| layer.deinit(ctx);
-        self.mask.free(ctx);
-    }
-};
-
 pub const Request = struct {
     model: *Decoder,
     kv: cache.Cache = undefined,
@@ -946,7 +904,6 @@ pub const Request = struct {
     training_tape: ?*training.Tape = null,
     batched_verification: bool = false,
     draft: ?*dspark.Draft = null,
-    floodgates_drafting: ?*const Floodgates = null,
     command_workspace: DeviceBuffer = .{},
     temps: Weights(Temp) = @splat(.{}),
     history_side: usize = 0,
@@ -1029,14 +986,8 @@ pub const Request = struct {
         }
         self.batched_verification = verification == .batched and speculativeBlockContextSupported(text, self.max_tokens);
         if (self.batched_verification)
-            try self.prepareVerificationHistory();
+            self.verification_history = try DeviceBuffer.allocWithPurpose(self.model.ctx, verificationHistoryBytes(text), .command_workspace);
         self.draft = draft;
-    }
-
-    pub fn prepareVerificationHistory(self: *Request) !void {
-        if (self.verification_history.ptr != 0) return;
-        const text = self.model.text;
-        self.verification_history = try DeviceBuffer.allocWithPurpose(self.model.ctx, verificationHistoryBytes(text), .command_workspace);
     }
 
     pub fn position(self: *const Request) usize {
@@ -1285,22 +1236,16 @@ pub const Request = struct {
         if (grouped) try self.groupControllers(layer, i, gammas);
         const old = self.histories(ordinal, self.history_side);
         const next = self.histories(ordinal, 1 - self.history_side);
-        const draft = self.floodgates_drafting;
-        var draft_weights: attention.Layer = undefined;
-        const attn_weights = if (draft) |active| blk: {
-            draft_weights = active.projections[i].bind(layer.attn);
-            break :blk &draft_weights;
-        } else &layer.attn;
         const trace = if (self.attention_trace != null and self.attention_trace.?.visit == ordinal) self.attention_trace else null;
         const tape = self.training_tape;
-        try m.attn.run(ctx, &m.blas, text, attn_weights, .{
+        try m.attn.run(ctx, &m.blas, text, &layer.attn, .{
             .training_capture = if (tape) |active| active.visits[ordinal].attention else if (trace) |capture| capture.capture else null,
             .training_adapters = if (tape) |active| active.attention_backward.forwardAdapters(active.adapters[i]) else if (trace) |capture| capture.adapters else null,
             .training_attention = if (tape) |active| if (active.attention_backward.tape.bf16_probability_context) .{
                 .module = &active.attention_backward.gqa,
                 .tape = &active.attention_backward.tape,
             } else null else null,
-            .matvec = if (self.use_dense and draft == null) &m.matvec else null,
+            .matvec = if (self.use_dense) &m.matvec else null,
             .use_packed = self.use_packed_weights,
             .use_native_prefill = self.use_native_prefill and self.workspace.rows >= native_prefill_min_rows,
             .input = .{ .q = input[0], .k = input[1], .v = input[2] },
@@ -1310,7 +1255,7 @@ pub const Request = struct {
             .blas_space = self.get(.blas),
             .attention_space = self.get(.relative),
             .cache_owner = &self.kv,
-            .visit = if (draft) |active| active.deep_visits[i] else .{ .group = visit.group, .slot = visit.slot },
+            .visit = .{ .group = visit.group, .slot = visit.slot },
             .page_ids_device = self.pageTable(visit.group),
             .replay = replay,
             .old_history = .{ .key = old[0], .value = old[1] },
@@ -1382,9 +1327,7 @@ pub const Request = struct {
             tape.stack[completed] = ordinal + 1;
             return completed;
         }
-        var text = m.text;
-        if (self.floodgates_drafting) |active| text.num_experts_per_tok = active.experts;
-        try m.ffn.run(m.ctx, &m.blas, text, &m.layers[visit.weight_layer].ffn, self.workspace.rows, self.get(.normalized), self.get(.raw), .{
+        try m.ffn.run(m.ctx, &m.blas, m.text, &m.layers[visit.weight_layer].ffn, self.workspace.rows, self.get(.normalized), self.get(.raw), .{
             .logits = self.get(.router),
             .blas = self.get(.blas),
             .routed = self.get(.routed),
@@ -1559,7 +1502,7 @@ pub const Request = struct {
     /// Record the differentiable full-sequence forward in the actual visit
     /// schedule. The request, tape, and adapters share one CUDA stream.
     pub fn appendTrainingGraph(self: *Request, tokens: []const u32, tape: *training.Tape) !void {
-        if (!self.model.training_graph or self.position() != 0 or self.draft != null or self.floodgates_drafting != null or
+        if (!self.model.training_graph or self.position() != 0 or self.draft != null or
             self.attention_trace != null or tape.ctx != self.model.ctx or tape.rows != tokens.len or tape.width != self.model.text.hidden_size)
             return error.InvalidInkling2TrainingState;
         tape.ready = false;
@@ -1608,55 +1551,18 @@ pub const Request = struct {
     /// input. It has not been appended to the cache.
     pub fn verifyDraft(self: *Request, anchor: u32, proposed: []const u32) !Verification {
         if (self.draft == null) return error.InvalidInkling2DraftContext;
-        return self.verifyProposals(anchor, proposed, self.batched_verification);
-    }
-
-    /// Greedy rows are the exact oracle. Block verification uses the same
-    /// accepted-prefix transaction as DSpark and is available for comparison.
-    pub fn verifyProposals(self: *Request, anchor: u32, proposed: []const u32, use_block: bool) !Verification {
         if (proposed.len == 0 or proposed.len >= dspark.block_rows or
             proposed.len >= self.append_capacity) return error.InvalidInkling2DraftContext;
         var tokens: [dspark.block_rows]u32 = undefined;
         tokens[0] = anchor;
         @memcpy(tokens[1..][0..proposed.len], proposed);
         const input = tokens[0 .. proposed.len + 1];
-        if (!use_block) return self.verifyDraftGreedy(input);
+        if (!self.batched_verification) return self.verifyDraftGreedy(input);
         if (self.verification_history.ptr == 0 or
             !speculativeBlockContextSupported(self.model.text, self.max_tokens)) return error.InvalidInkling2DraftContext;
         var result: Verification = undefined;
         try self.run(.{ .tokens = input }, @intCast(input.len), .{ .verify = &result });
         return result;
-    }
-
-    pub fn proposeFloodgates(self: *Request, draft: *const Floodgates, anchor: u32, count: u32) ![dspark.block_rows]u32 {
-        const m = self.model;
-        if (draft.model != m or self.draft != null or self.use_native_prefill or self.shortlist_workspace.ptr == 0 or
-            !self.use_packed_weights or self.use_reference_head or count == 0 or count > floodgates_proposal_rows or
-            count > self.append_capacity or self.position() == 0 or anchor >= m.text.unpadded_vocab_size)
-            return error.InvalidInkling2DraftContext;
-        self.workspace.rows = count;
-        defer self.workspace.rows = 1;
-        self.floodgates_drafting = draft;
-        defer self.floodgates_drafting = null;
-
-        // Stage into the uncommitted suffix of the same page table. All
-        // speculative writes go beyond the visible target prefix. Aborting
-        // returns temporary pages to the pool and leaves history uncommitted.
-        try self.kv.prepareAppend(count);
-        errdefer self.kv.abortSubmitted() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        try self.publishPages();
-        const text = m.text;
-        const bytes = @as(usize, text.hidden_size) * 2;
-        const one_row: residual.Shape = .{ .width = text.hidden_size };
-        const input = self.block(0);
-        try m.mix.norm(m.ctx, one_row, row(m.weight(.embed), anchor, bytes), .bf16, m.weight(.embed_norm), text.rms_norm_eps, row(input, 0, bytes));
-        // The learned mask was trained in the already-normalized embedding space.
-        for (1..count) |index| try row(input, index, bytes).copyFromDevice(m.ctx, draft.mask, bytes);
-        const depth = try self.runVisits(null);
-        try self.normalizeOutput(depth);
-        const proposed = try self.selectGreedyRows(count);
-        try self.kv.abort();
-        return proposed;
     }
 
     fn verifyDraftGreedy(self: *Request, tokens: []const u32) !Verification {
@@ -1712,7 +1618,6 @@ pub const Request = struct {
         if (self.training_tape) |tape|
             try tape.input.copyFromDevice(self.model.ctx, self.block(0), self.blockBytes());
         for (self.model.schedule, 0..) |visit, ordinal| {
-            if (self.floodgates_drafting != null and visit.pass != 0) continue;
             try self.advanceVisit(visit, ordinal, &cursor);
             cursor.depth = try self.runVisit(visit, ordinal, cursor.depth, replay);
         }
@@ -1844,7 +1749,7 @@ pub const Request = struct {
                 try logits.copyToHost(ctx, self.logits.bytes());
             },
             .verify => |verification| {
-                const best = if (self.draft) |draft| try draft.selectTarget(&m.blas, normalized, rows) else try self.selectGreedyRows(rows);
+                const best = try self.draft.?.selectTarget(&m.blas, normalized, rows);
                 committed = 1;
                 while (committed < rows and best[committed - 1] == input.tokens[committed]) : (committed += 1) {}
                 verification.* = .{ .ids = best, .count = committed };
@@ -1874,22 +1779,6 @@ pub const Request = struct {
     fn submitGreedy(self: *Request) !void {
         const m = self.model;
         try m.matvec.runGreedy(m.ctx, self.get(.normalized), m.packed_head, m.head_shortlist, self.shortlist_workspace, self.logits.bytes()[0..4], m.text.final_logit_softcapping);
-    }
-
-    fn selectGreedyRows(self: *Request, rows: u32) ![dspark.block_rows]u32 {
-        const m = self.model;
-        if (self.shortlist_workspace.ptr == 0 or !self.use_packed_weights or self.use_reference_head)
-            return error.InvalidInkling2DraftContext;
-        const hidden = @as(usize, m.text.hidden_size) * 2;
-        const host = self.logits.bytes();
-        for (0..rows) |index| try m.matvec.runGreedy(m.ctx, row(self.get(.normalized), index, hidden), m.packed_head, m.head_shortlist, self.shortlist_workspace, host[index * 4 ..][0..4], m.text.final_logit_softcapping);
-        try m.ctx.synchronize();
-        var ids: [dspark.block_rows]u32 = @splat(0);
-        for (ids[0..rows], 0..) |*id, index| {
-            id.* = std.mem.readInt(u32, host[index * 4 ..][0..4], .little);
-            if (id.* >= m.text.unpadded_vocab_size) return error.NonFiniteInkling2Logit;
-        }
-        return ids;
     }
 
     fn advanceCommittedState(self: *Request, committed: u32) void {

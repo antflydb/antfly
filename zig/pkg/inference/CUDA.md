@@ -1003,21 +1003,21 @@ accepted 36 of 84 proposals with the wide policy.
 With the 2,304-row policy, greedy and forced DSpark matched on the
 70-token response, with 54 of 105 proposals accepted.
 
-The GB10 CLI also has an offline Floodgates pilot. Export a trained
-`qualify_floodgates.py` run with `scripts/inkling2/export_floodgates.py`
-and pass the resulting safetensors to `--floodgates-adapter PATH`. The
-draft runs one model pass over the anchor and learned mask rows. It reads
-the deepest committed K/V and discards its temporary suffix before the
-target processes the proposals. The default verifier uses ordinary greedy
-steps. `--floodgates-block` measures the experimental parallel verifier
-within the DSpark context limit. `--trace-tokens` emits IDs for exact
-comparisons against plain greedy.
+### Floodgates experiment on GB10
 
-Set `ANTFLY_INKLING2_MODEL_DIR` and `ANTFLY_INKLING2_FLOODGATES_ADAPTER`
-to the local checkpoint directory and exported adapter path, respectively.
-Run the `inference-test-cuda-inkling2-floodgates` build step with
-`-Dcuda=true` from `zig/` to check greedy parity and transactional
-drafting across the sliding-window boundary.
+Floodgates drafted several tokens in one pass through the 24 stored layers,
+using a learned mask and the deepest committed KV state. Inkling 2 Mini
+repeats its 12-layer core three times, for 48 target layer visits. Skipping
+the extra core passes still left 24 draft layer visits per proposal round,
+plus target verification. The pilot author observed higher throughput with
+the released DSpark multi-token predictor, which is the supported path.
+
+A GB10 correctness check used a generated rank-one adapter and four prompts
+of 5, 9, 1,022 and 1,026 tokens. Scalar verification matched all 24 greedy
+output tokens on every prompt and preserved the committed sliding window.
+Parallel verification diverged on the two short prompts. These measurements
+cover verifier behavior. Trained-adapter acceptance and throughput were
+outside this check. The pilot source is available at revision `7fd24fba43`.
 
 ### Global attention and DSpark on GB10
 

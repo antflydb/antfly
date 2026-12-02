@@ -44,10 +44,6 @@ pub fn main(init: std.process.Init) !void {
     var quantized_experts = false;
     var int8_attention = false;
     var draft_enabled = false;
-    var floodgates_path: ?[]const u8 = null;
-    var floodgates_block = false;
-    var floodgates_width: ?u32 = null;
-    var floodgates_experts: ?u8 = null;
     var ignore_eos = false;
     var trace_tokens = false;
     while (arg) |option| : (arg = args.next()) {
@@ -67,22 +63,9 @@ pub fn main(init: std.process.Init) !void {
             trace_tokens = true;
         } else if (std.mem.eql(u8, option, "--dspark") and !draft_enabled) {
             draft_enabled = true;
-        } else if (std.mem.eql(u8, option, "--floodgates-adapter") and floodgates_path == null) {
-            floodgates_path = args.next() orelse return error.InvalidArguments;
-        } else if (std.mem.eql(u8, option, "--floodgates-block") and !floodgates_block) {
-            floodgates_block = true;
-        } else if (std.mem.eql(u8, option, "--floodgates-width") and floodgates_width == null) {
-            floodgates_width = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
-        } else if (std.mem.eql(u8, option, "--floodgates-experts") and floodgates_experts == null) {
-            floodgates_experts = try std.fmt.parseInt(u8, args.next() orelse return error.InvalidArguments, 10);
         } else return error.InvalidArguments;
     }
     if (limit == 0) return error.InvalidArguments;
-    const proposal_width = floodgates_width orelse decoder.floodgates_default_width;
-    if (proposal_width == 0 or proposal_width > decoder.floodgates_proposal_rows) return error.InvalidArguments;
-    if (floodgates_path == null and (floodgates_block or floodgates_width != null or floodgates_experts != null)) return error.InvalidArguments;
-    const speculative = draft_enabled or floodgates_path != null;
-    if (draft_enabled and floodgates_path != null) return error.InvalidArguments;
     const pixels = if (image_path) |path| try readImage(allocator, init.io, path) else null;
     defer if (pixels) |value| value.deinit(allocator);
 
@@ -115,14 +98,11 @@ pub fn main(init: std.process.Init) !void {
     const prompt_count = try std.math.add(usize, prompt_ids.len, prefix_rows + image_rows);
     const tokens = try std.math.add(usize, prompt_count, limit);
     if (tokens - 1 > source.config.value.text_config.model_max_length) return error.InvalidInkling2Context;
-    if (floodgates_block and !decoder.speculativeBlockContextSupported(source.config.value.text_config, tokens - 1))
-        return error.InvalidInkling2DraftContext;
     var ctx = try Context.initDefault();
     defer ctx.deinit();
     const gb10 = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
     const fast_matvec = fast_matvec_override orelse gb10;
     if (int8_attention and (!gb10 or !fast_matvec)) return error.UnsupportedInkling2Int8Attention;
-    if (floodgates_path != null and (!gb10 or !fast_matvec)) return error.UnsupportedInkling2Floodgates;
     const load_start = platform.time.monotonicNs();
     var model = try decoder.Decoder.load(allocator, &ctx, &source, .{
         .pack_attention_weights = fast_matvec,
@@ -134,19 +114,17 @@ pub fn main(init: std.process.Init) !void {
     defer model.deinit();
     var draft: ?dspark.Draft = null;
     defer if (draft) |*drafter| drafter.deinit();
-    var floodgates: ?decoder.Floodgates = null;
-    defer if (floodgates) |*drafter| drafter.deinit();
     var request: decoder.Request = undefined;
     // Short prompts already use the same prepared row-one plans as decoding.
     const batch_prompt = gb10 and fast_matvec and prompt_count > decoder.prefill_chunk_rows;
     const prefill_rows = decoder.preferredPrefillRows(prompt_count, batch_prompt and pixels == null);
-    var chunk_rows: u32 = if (batch_prompt or speculative) @intCast(@min(prefill_rows, tokens - 1)) else 1;
+    var chunk_rows: u32 = if (batch_prompt or draft_enabled) @intCast(@min(prefill_rows, tokens - 1)) else 1;
     while (true) {
         request.initWithPrefill(allocator, &model, @intCast(tokens - 1), chunk_rows) catch |err| {
             if (err != error.CudaMemoryLimitExceeded) return err;
             if (chunk_rows > decoder.prefill_chunk_rows) {
                 chunk_rows = decoder.prefill_chunk_rows;
-            } else if (chunk_rows > 1 and !speculative) {
+            } else if (chunk_rows > 1 and !draft_enabled) {
                 chunk_rows = 1;
             } else return err;
             continue;
@@ -160,10 +138,6 @@ pub fn main(init: std.process.Init) !void {
         const config = source.config.value.mtp_config orelse return error.MissingInkling2DraftConfig;
         draft = try dspark.Draft.load(allocator, &ctx, &model.blas, model_dir, config, model.sharedDraftWeights(), @intCast(tokens - 1), request.append_capacity);
         try request.attachDraft(&draft.?);
-    }
-    if (floodgates_path) |path| {
-        floodgates = try decoder.Floodgates.load(allocator, &model, path, floodgates_experts orelse 4);
-        if (floodgates_block) try request.prepareVerificationHistory();
     }
     const prefill_start = platform.time.monotonicNs();
     if (pixels) |value| {
@@ -189,29 +163,16 @@ pub fn main(init: std.process.Init) !void {
     var verification_passes: usize = 0;
     var total_proposed: usize = 0;
     var total_accepted: usize = 0;
-    var drafting_ns: u64 = 0;
-    var verifying_ns: u64 = 0;
     const eos = source.config.value.eos_token_id;
     decode: while (generated.items.len < limit) {
         if ((!ignore_eos and last == eos) or last == image_stop) break;
         try generated.append(allocator, @intCast(last));
         const remaining = limit - generated.items.len;
         if (remaining == 0) break;
-        if (speculative and remaining > 1 and request.append_capacity > 1) {
-            const width = if (draft_enabled) dspark.proposal_rows else proposal_width;
-            const count: u32 = @intCast(@min(width, remaining - 1, request.append_capacity - 1));
-            const draft_start = platform.time.monotonicNs();
-            const verify_start, const verification = if (draft) |*drafter| blk: {
-                const proposals = try drafter.propose(&model.blas, last, count);
-                const start = platform.time.monotonicNs();
-                break :blk .{ start, try request.verifyDraft(last, proposals[0..count]) };
-            } else blk: {
-                const proposals = try request.proposeFloodgates(&floodgates.?, last, count);
-                const start = platform.time.monotonicNs();
-                break :blk .{ start, try request.verifyProposals(last, proposals[0..count], floodgates_block) };
-            };
-            drafting_ns += verify_start - draft_start;
-            verifying_ns += platform.time.monotonicNs() - verify_start;
+        if (draft != null and remaining > 1 and request.append_capacity > 1) {
+            const count: u32 = @intCast(@min(dspark.proposal_rows, remaining - 1, request.append_capacity - 1));
+            const proposals = try draft.?.propose(&model.blas, last, count);
+            const verification = try request.verifyDraft(last, proposals[0..count]);
             verification_passes += 1;
             total_proposed += count;
             total_accepted += verification.count - 1;
@@ -227,10 +188,6 @@ pub fn main(init: std.process.Init) !void {
     const done = platform.time.monotonicNs();
     if (trace_tokens) std.debug.print("token_ids={any}\n", .{generated.items});
     if (draft_enabled) std.debug.print("dspark_passes={d} dspark_proposed={d} dspark_accepted={d}\n", .{ verification_passes, total_proposed, total_accepted });
-    if (floodgates_path != null) std.debug.print(
-        "floodgates_verifier={s} floodgates_passes={d} floodgates_proposed={d} floodgates_accepted={d} draft_ms={d:.2} verify_ms={d:.2}\n",
-        .{ if (floodgates_block) "block" else "greedy", verification_passes, total_proposed, total_accepted, milliseconds(drafting_ns), milliseconds(verifying_ns) },
-    );
     const text = try tok.decodeText(allocator, generated.items);
     defer allocator.free(text);
     const out = std.Io.File.stdout();
@@ -244,9 +201,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn usage(io: std.Io) !void {
     try std.Io.File.stdout().writeStreamingAll(io, "Usage: antfly-inference-inkling2-cuda MODEL_DIR PROMPT [MAX_NEW_TOKENS] [--image PATH] [--fast-matvec | --no-fast-matvec] [--quantized-experts] [--int8-attention] [--ignore-eos] [--trace-tokens] [--dspark]\n" ++
-        "Fast matvec is enabled by default on NVIDIA GB10 (SM121). INT8 attention is experimental and requires GB10.\n" ++
-        "Floodgates pilot on GB10: --floodgates-adapter PATH [--floodgates-width 1..7] [--floodgates-experts N] [--floodgates-block]\n" ++
-        "The default Floodgates verifier uses exact greedy steps. --floodgates-block is experimental.\n");
+        "Fast matvec is enabled by default on NVIDIA GB10 (SM121). INT8 attention is experimental and requires GB10.\n");
 }
 
 fn inputToken(id: i32) !u32 {

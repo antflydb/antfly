@@ -438,16 +438,12 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         inkling_decoder_root.link_libc = true;
         const inkling_decoder_test = b.addTest(.{
             .root_module = inkling_decoder_root,
-            .filters = &.{ "CUDA Inkling 2 runs the fixed loop", "CUDA BF16 patch norm reads", "CUDA Inkling 2 Floodgates" },
+            .filters = &.{ "CUDA Inkling 2 runs the fixed loop", "CUDA BF16 patch norm reads" },
             .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
         });
         const run_inkling_decoder = ctx.addRunArtifact(inkling_decoder_test);
         run_inkling_decoder.has_side_effects = true;
         ctx.step("test-cuda-inkling2-decoder", "Run Inkling 2 text and vision with the released CUDA weights").dependOn(&run_inkling_decoder.step);
-        const run_inkling_floodgates = ctx.addRunArtifact(inkling_decoder_test);
-        run_inkling_floodgates.addArg("--test-filter=CUDA Inkling 2 Floodgates");
-        run_inkling_floodgates.has_side_effects = true;
-        ctx.step("test-cuda-inkling2-floodgates", "Compare the offline CUDA Floodgates pilot against Inkling 2 greedy decoding").dependOn(&run_inkling_floodgates.step);
         const paged_relative_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_paged_relative_attention.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var paged_relative_imports = suite.tests.root_module.import_table.iterator();
         while (paged_relative_imports.next()) |entry| paged_relative_root.addImport(entry.key_ptr.*, entry.value_ptr.*);

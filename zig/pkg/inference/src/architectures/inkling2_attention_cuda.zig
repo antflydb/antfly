@@ -23,7 +23,6 @@ const Blas = @import("../ops/cuda/cublaslt.zig").CublasLt;
 const dense_matvec = @import("../ops/cuda/dense_bf16_matvec.zig");
 const Dense = dense_matvec.Module;
 const Arena = @import("../ops/cuda/pinned_input_arena.zig").Arena;
-const safetensors = @import("../models/safetensors.zig");
 const cache = @import("../ops/cuda/hybrid_paged_kv.zig");
 const norm = @import("../ops/cuda/head_norm_bf16.zig");
 const conv = @import("../ops/cuda/causal_depthwise4_bf16.zig");
@@ -45,43 +44,6 @@ fn view(parent: DeviceBuffer, offset: usize, bytes: usize) DeviceBuffer {
 }
 
 const WeightArray = [@typeInfo(Weight).@"enum".field_names.len]DeviceBuffer;
-
-/// A draft borrows the target's normalization, convolution, and relative
-/// weights. Only the four tuned projections have separate allocations.
-pub const DraftProjections = struct {
-    const keys = checkpoint_weights.lora_projection_weights;
-    weights: [keys.len]DeviceBuffer = @splat(.{}),
-
-    pub fn load(ctx: *Context, arena: *Arena, reader: *const safetensors.MMapReader, text: model.TextConfig, layer: usize) !DraftProjections {
-        var result: DraftProjections = .{};
-        errdefer result.deinit(ctx);
-        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        for (keys, &result.weights) |key, *weight| {
-            var name_buf: [64]u8 = undefined;
-            const name = try std.fmt.bufPrint(&name_buf, "layers.{d}.{s}", .{ layer, @tagName(key) });
-            const q_width = projectionWidth(text, .q);
-            const in: i64 = if (key == .out) q_width else text.hidden_size;
-            const out: i64 = if (key == .out) text.hidden_size else projectionWidth(text, key);
-            const meta = reader.header.tensors.get(name) orelse return error.InvalidInkling2FloodgatesWeights;
-            if (meta.dtype != .bf16 or !std.mem.eql(i64, meta.shape, &.{ out, in })) return error.InvalidInkling2FloodgatesWeights;
-            weight.* = try arena.uploadWeight(ctx, try reader.rawTensorBytes(name));
-        }
-        return result;
-    }
-
-    pub fn deinit(self: *DraftProjections, ctx: *Context) void {
-        for (&self.weights) |*weight| weight.free(ctx);
-    }
-
-    pub fn bind(self: *const DraftProjections, target: Layer) Layer {
-        var draft = target;
-        draft.packed_projection = .{};
-        draft.packed_input_weights = .{};
-        draft.packed_output_weights = .{};
-        for (keys, self.weights) |key, weight| draft.weights[@backingInt(key)] = weight;
-        return draft;
-    }
-};
 
 pub const Layer = struct {
     weights: WeightArray = @splat(.{}),
