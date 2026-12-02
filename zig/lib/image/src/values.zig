@@ -90,7 +90,7 @@ pub const ImageU8 = struct {
     }
 };
 
-pub const Format = enum { png, jpeg, jpeg2000_jp2, jpeg2000_j2k, gif, bmp, webp, unknown };
+pub const Format = enum { png, jpeg, jpeg2000_jp2, jpeg2000_j2k, gif, bmp, webp, unknown, tiff };
 
 /// Canonical MIME for the linked-process raw raster ABI. This is deliberately
 /// not an encoded-image MIME and must never be sent over HTTP or advertised as
@@ -173,6 +173,10 @@ pub const BorrowedRasterAttachment = struct {
     }
 };
 
+pub fn isClassicTiff(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, "II*\x00") or std.mem.startsWith(u8, bytes, "MM\x00*");
+}
+
 /// Resolve a canonical MIME essence to a format supported by the shared
 /// inference image decoder. Keeping this registry beside `detectFormat` makes
 /// capability advertisement, header inspection, and decoding use one codec
@@ -182,6 +186,7 @@ pub fn inferenceFormatForMimeEssence(essence: []const u8) ?Format {
     if (std.ascii.eqlIgnoreCase(essence, "image/jpeg") or
         std.ascii.eqlIgnoreCase(essence, "image/jpg")) return .jpeg;
     if (std.ascii.eqlIgnoreCase(essence, "image/gif")) return .gif;
+    if (std.ascii.eqlIgnoreCase(essence, "image/tiff")) return .tiff;
     if (std.ascii.eqlIgnoreCase(essence, "image/bmp")) return .bmp;
     if (std.ascii.eqlIgnoreCase(essence, "image/webp")) return .webp;
     return null;
@@ -193,6 +198,7 @@ pub fn inferenceMimeEssenceForFormat(format: Format) ?[]const u8 {
         .jpeg => "image/jpeg",
         .gif => "image/gif",
         .bmp => "image/bmp",
+        .tiff => "image/tiff",
         .webp => "image/webp",
         else => null,
     };

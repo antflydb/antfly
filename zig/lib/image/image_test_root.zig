@@ -101,3 +101,35 @@ test "bounded lossless WebP preserves every RGBA byte across borders, prefix alp
     defer a.free(exact);
     try std.testing.expectEqualSlices(u8, encoded, exact);
 }
+
+test "TIFF strip codecs and predictors share exact RGB pixels and bounded admission" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ @embedFile("src/testdata/rgb-lzw.tif"), @embedFile("src/testdata/rgb-deflate.tif"), @embedFile("src/testdata/rgb-packbits.tif") }) |data| {
+        const info = try antfly_image.inspectEncoded(data);
+        try std.testing.expectEqual(@as(u32, 31), info.width);
+        try std.testing.expectEqual(@as(u32, 17), info.height);
+        try std.testing.expectError(error.ImageTooLarge, antfly_image.decodeStillRgbaLimited(a, data, .{ .max_pixels = 526, .max_rgba_bytes = 4096 }));
+        const image = try antfly_image.decodeStillRgbaLimited(a, data, antfly_image.DecodeLimits.inference_default);
+        defer a.free(image.rgba);
+        for (0..17) |y| for (0..31) |x| {
+            const pixel = image.rgba[4 * (y * 31 + x) ..][0..4];
+            for (0..3) |c| try std.testing.expectEqual(@as(u8, @truncate(x * 31 + y * 17 + c * 53)), pixel[c]);
+            try std.testing.expectEqual(@as(u8, 255), pixel[3]);
+        };
+        try std.testing.expectError(error.InvalidImageEncoding, antfly_image.decodeStillRgbaLimited(a, data[0..16], antfly_image.DecodeLimits.inference_default));
+    }
+}
+
+test "TIFF Group 3 and Group 4 bilevel strips" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ @embedFile("src/testdata/bilevel-g4.tif"), @embedFile("src/testdata/bilevel-g3.tif") }) |data| {
+        const img = try antfly_image.decodeStillRgbaLimited(a, data, antfly_image.DecodeLimits.inference_default);
+        defer a.free(img.rgba);
+        for (0..9) |y| for (0..16) |x| {
+            const black = ((x >= 4 and x < 12) != (y % 2 == 1));
+            const pixel = img.rgba[4 * (y * 16 + x) ..][0..4];
+            try std.testing.expectEqual(@as(u8, if (black) 0 else 255), pixel[0]);
+            try std.testing.expectEqual(@as(u8, 255), pixel[3]);
+        };
+    }
+}

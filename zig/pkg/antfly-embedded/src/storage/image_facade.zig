@@ -36,6 +36,7 @@ pub fn detectFormat(bytes: []const u8) Format {
     if (bytes.len >= 2 and bytes[0] == 0xff and bytes[1] == 0x4f) return .jpeg2000_j2k;
     if (jpeg.hasSignature(bytes)) return .jpeg;
     if (gif.hasSignature(bytes)) return .gif;
+    if (v.isClassicTiff(bytes)) return .tiff;
     if (bmp.hasSignature(bytes)) return .bmp;
     if (webp.hasSignature(bytes)) return .webp;
     return .unknown;
@@ -82,6 +83,16 @@ pub const jpeg = struct {
     }
     pub fn inspectMjpeg(bytes: []const u8) !v.MjpegInfo {
         return c.call("mjpegInfo", .{bytes});
+    }
+};
+pub fn decodeStillRgbaLimited(a: A, bytes: []const u8, limits: DecodeLimits) !v.DecodedRgba {
+    const info = try inspectEncoded(bytes);
+    try limits.validate(info.width, info.height);
+    return c.call("decode", .{ a, detectFormat(bytes), bytes, limits });
+}
+pub const tiff = struct {
+    pub fn decodeRgbaLimited(a: A, bytes: []const u8, limits: DecodeLimits) !v.DecodedRgba {
+        return c.call("decode", .{ a, Format.tiff, bytes, limits });
     }
 };
 pub const bmp = struct {
