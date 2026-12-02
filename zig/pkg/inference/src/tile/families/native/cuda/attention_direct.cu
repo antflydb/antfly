@@ -1279,7 +1279,9 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         __syncthreads();
     }
 
-    if (lane == 0u) shared_denom = 0.0f;
+    // Lane zero owns the running denominator. Publish it only after every
+    // warp has finished reading the adjacent shared score fields.
+    float denom = 0.0f;
     __syncthreads();
     float acc = 0.0f;
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
@@ -1306,7 +1308,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
             __syncthreads();
         }
         float e = (valid && shared_score > neg_inf * 0.5f) ? expf(shared_score - shared_max_score) : 0.0f;
-        if (lane == 0u) shared_denom += e;
+        if (lane == 0u) denom += e;
         if (valid && lane < head_dim) {
             const unsigned char* v_row = v + tq_row_offset(physical_token, value_row_bytes);
             float value = termite_tq_value_at(v_row, kv_head, lane, head_dim, value_format);
@@ -1315,6 +1317,8 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         __syncthreads();
     }
 
+    if (lane == 0u) shared_denom = denom;
+    __syncthreads();
     if (lane < head_dim) {
         unsigned int out_idx = (b * q_seq_len + qi) * q_hidden + head * head_dim + lane;
         dst[out_idx] = shared_denom > 0.0f ? acc / shared_denom : 0.0f;

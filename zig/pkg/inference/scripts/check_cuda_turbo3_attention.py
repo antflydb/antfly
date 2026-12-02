@@ -34,6 +34,7 @@ def compare(
     window,
     dim=256,
     value_format=1,
+    chunk=64,
     *,
     large_page=False,
 ):
@@ -169,7 +170,6 @@ def compare(
             )
 
     else:
-        chunk = 64
         chunks = math.ceil(length / chunk)
         acc = ptr(cuda.alloc(heads * chunks * dim * 4))
         meta = ptr(cuda.alloc(heads * chunks * 8))
@@ -247,7 +247,7 @@ if __name__ == "__main__":
         (17, 16, 131, 0, 512, 0),
         (1, 0, 131, 0, 128, 0),
         (33, 32, 79, 17, 128, 2),
-        (1, 0, 129, 17, 64, 3),
+        (1, 0, 257, 201, 64, 3, 96),
     ]
 
     cuda = Cuda(require_sm89=False)

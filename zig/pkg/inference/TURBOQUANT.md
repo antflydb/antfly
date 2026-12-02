@@ -112,15 +112,31 @@ attention call. Split decode includes both the partial and merge kernels.
 
 Run the hardware regression from the inference package directory with
 `python3 scripts/check_cuda_turbo3_attention.py src/ops/cuda/artifacts/inference_cuda_kernels.fatbin`.
-It compares against the scalar kernel with the same inputs, including a reversed
-physical page table and partial tiles. The six cases also passed CUDA Compute Sanitizer memcheck, including F32 values
-at head dimensions 128 and 512. On sm_121 the F16/Polar4 M16, M32 and
-general split stage-one kernels retained their register counts (47, 64 and 37).
+The eight default cases compare against the scalar kernel using reversed
+physical pages, partial tiles and F32, F16, int8 and group-int4 values. On
+sm_121 the F16/Polar4 M16, M32 and general split stage-one kernels retained
+their register counts (47, 64 and 37).
 
-The harness also covers F16 and group-int4 values. Pass `--large-page` on a
-GPU with 10 GiB free to compare split decode with a compact scalar reference
-when both physical KV row offsets exceed 4 GiB. On GB10 this case exposed a
-maximum absolute difference of 0.336 with 32-bit row addressing.
+Pass `--large-page` on a GPU with 10 GiB free to compare split decode with a
+compact scalar reference when both physical KV row offsets exceed 4 GiB. On
+GB10 this case exposed a maximum absolute difference of 0.336 with 32-bit
+row addressing and
+0.000000119 with full-width offsets. Split decode now maps 64 physical rows
+cooperatively using 256 bytes of shared memory per block. A 96-key split
+test crosses the tile boundary and a sliding-window boundary. Compute Sanitizer
+racecheck reported zero hazards for this split case and for M16 and M32 prefill
+on GB10, including the scalar reference used for each comparison. All nine
+cases passed memcheck. Compact-page scalar and optimized outputs also matched
+the original PR byte for byte on four cases, including a 4,097-token sequence
+that exceeds the scalar score cache.
+
+On GB10, medians over four interleaved samples of 160 split launches at the
+1,917-token shape were 250 µs global and 115 µs windowed. The initial PR
+measured 251 and 115 µs, and widening the offsets alone measured 265 and
+120 µs in the same run. An earlier trial with separate small- and large-offset
+loops recovered only part of the global timing difference. A second paired
+run on the final fatbin measured 643 µs global and 263 µs windowed, against
+655 and 262 µs for the initial PR in that run.
 
 The warmed HTTP reader on the same Spark and page (`doj-12-1-p1.png`) gave the
 following elapsed seconds at each requested output cap. The one-token time

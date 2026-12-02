@@ -11,6 +11,10 @@
     __syncthreads();
 
 #ifdef TERMITE_TQ_SCALAR_SPLIT
+    // Turbo3 cooperatively maps each key tile once, then all lanes consume
+    // its rows in the original online order. The per-key barrier at the end
+    // of the loop retires a tile before its slots are reused.
+    __shared__ unsigned int physical_rows[64];
     float projection = 0.0f;
     if (Residual && lane < 32u)
         projection = tq_query_projection(q + q_base, kv_head, lane, head_dim) * (0.125f / 32.0f);
@@ -22,7 +26,18 @@
     for (unsigned int ki = key_start; ki < key_end; ++ki) {
 #endif
 #ifdef TERMITE_TQ_SCALAR_SPLIT
-        unsigned int physical_token = Identity ? ki : termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+        unsigned int physical_token;
+        if (Residual) {
+            const unsigned int index = (ki - chunk_start) & 63u;
+            if (index == 0u) {
+                if (lane < 64u && lane < chunk_end - ki)
+                    physical_rows[lane] = termite_tq_physical_token(ki + lane, block_table, block_count, page_size_tokens, physical_token_capacity);
+                __syncthreads();
+            }
+            physical_token = physical_rows[index];
+        } else {
+            physical_token = Identity ? ki : termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+        }
 #else
         unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
 #endif
