@@ -78,7 +78,7 @@ pub fn collectSteps(step: *std.Build.Step, steps: *std.AutoHashMap(*std.Build.St
     for (step.dependencies.items) |dep| collectSteps(dep, steps, materialize);
 }
 
-const Claim = struct { bytes: usize, matched: bool = false };
+const Claim = struct { bytes: usize, matches: std.ArrayList(*std.Build.Step.Compile) = .empty };
 const Claims = std.StringHashMap(Claim);
 
 pub fn applyMemoryOverrides(b: *std.Build) void {
@@ -108,12 +108,24 @@ pub fn applyMemoryOverrides(b: *std.Build) void {
     var compilers = steps.keyIterator();
     while (compilers.next()) |step| {
         const artifact = step.*.cast(std.Build.Step.Compile) orelse continue;
-        if (claims.getPtr(artifact.name)) |claim| {
-            artifact.step.max_rss = claim.bytes;
-            claim.matched = true;
-        }
+        if (claims.getPtr(artifact.name)) |claim| claim.matches.append(b.allocator, artifact) catch @panic("OOM");
     }
     var iter = claims.iterator();
-    while (iter.next()) |entry| if (!entry.value_ptr.matched)
-        std.process.fatal("no compiler artifact named '{s}' for -Dmemory-overrides", .{entry.key_ptr.*});
+    while (iter.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const claim = entry.value_ptr;
+        switch (claim.matches.items.len) {
+            0 => std.process.fatal("no compiler artifact named '{s}' for -Dmemory-overrides", .{name}),
+            1 => claim.matches.items[0].step.max_rss = claim.bytes,
+            else => {
+                std.log.err("ambiguous -Dmemory-overrides name '{s}' matches {d} compiler steps:", .{ name, claim.matches.items.len });
+                for (claim.matches.items) |artifact| {
+                    const root = if (artifact.root_module.root_source_file) |path| b.fmt("{f}", .{path}) else "link";
+                    const filter = if (artifact.filters.len > 0) b.fmt(" (filter: {s})", .{artifact.filters[0]}) else "";
+                    std.debug.print("  {s} [{s}]{s}\n", .{ artifact.step.name, root, filter });
+                }
+                std.process.fatal("use a unique compiler artifact name for -Dmemory-overrides", .{});
+            },
+        }
+    }
 }

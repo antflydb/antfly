@@ -285,7 +285,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
             target.result.cpu.arch == .aarch64 and optimize == .debug)
             14 * 1024 * 1024 * 1024
         else
-            shared_library.nativeInferenceCompileMaxRss(b.graph.host.result, target.result, optimize, strip, inference_compile_rss),
+            shared_library.nativeInferenceCompileMaxRss(b.graph.host.result, target.result, optimize, strip, antfly_imports.sanitize_thread, inference_compile_rss),
     );
     native_inference.link_function_sections = true;
     native_inference.link_data_sections = true;

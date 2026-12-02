@@ -30,8 +30,8 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
-pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
-    if (Arm64GnuRelease.matches(host, target, optimize, strip)) return @max(fallback, Arm64GnuRelease.inference);
+pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, sanitize_thread: bool, fallback: u64) u64 {
+    if (!sanitize_thread and Arm64GnuRelease.matches(host, target, optimize, strip)) return @max(fallback, Arm64GnuRelease.inference);
     // Native x86_64 unstripped Debug peaked at 15,781,371,904 bytes.
     if (!strip and nativeLinuxX86Debug(host, target, optimize)) return @max(fallback, 17 * 1024 * 1024 * 1024);
     if (host.os.tag != .linux or host.cpu.arch != .aarch64 or
@@ -49,7 +49,8 @@ pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, optimi
 test "native ARM64 GNU release archives use the same defaults for both products" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
     const gib = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(16 * gib, nativeInferenceCompileMaxRss(linux, linux, .fast, true, 12 * gib));
+    try std.testing.expectEqual(16 * gib, nativeInferenceCompileMaxRss(linux, linux, .fast, true, false, 12 * gib));
+    try std.testing.expectEqual(36 * gib, nativeInferenceCompileMaxRss(linux, linux, .fast, true, true, 12 * gib));
     try std.testing.expectEqual(20 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, true, 16 * gib));
     try std.testing.expect(!Arm64GnuRelease.matches(linux, linux, .debug, true));
     try std.testing.expect(!Arm64GnuRelease.matches(linux, linux, .fast, false));
@@ -122,10 +123,10 @@ test "native Linux Debug provider claims cover archive peaks and fit the heavy r
     try std.testing.expect(claim < 20 * gib);
     production.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
     try std.testing.expectEqual(20 * gib, nativeStorageCompileMaxRss(linux, production, .debug, false, 16 * gib));
-    const inference = nativeInferenceCompileMaxRss(linux, linux, .debug, false, 12 * gib);
+    const inference = nativeInferenceCompileMaxRss(linux, linux, .debug, false, false, 12 * gib);
     try std.testing.expect(inference >= 15_781_371_904 + gib);
     try std.testing.expect(inference <= 20 * gib);
-    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(linux, linux, .debug, true, 12 * gib));
+    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(linux, linux, .debug, true, false, 12 * gib));
     try std.testing.expectEqual(18 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, true, 16 * gib));
     try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
     try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, false, 24 * gib));

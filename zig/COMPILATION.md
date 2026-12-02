@@ -423,8 +423,12 @@ the same reservations regardless of where Zig is installed. For a local build
 with different memory needs, pass `-Dmemory-overrides=inference=36GiB,antfly-storage-engine=24GiB`.
 The names come from `--summary all`, with `inference` as shorthand for
 `antfly-inference-core`. The archive script accepts the same list through
-`--memory-overrides`. Each value sets one compiler's scheduling reservation.
+`--memory-overrides`. Each name must identify one compiler. If a name is
+ambiguous, configuration lists the matching steps and exits.
 `--maxrss` sets the aggregate compiler budget.
+
+On native ARM64 GNU/Linux, stripped fast inference reserves 16 GiB for the
+release build and keeps the 36 GiB fallback when ThreadSanitizer is enabled.
 
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
