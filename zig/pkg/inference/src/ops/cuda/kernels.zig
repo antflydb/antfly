@@ -23087,31 +23087,42 @@ test "paged causal prefill on CUDA preserves logical masking and output bounds" 
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     module.gqa_prefill_profile = .mma;
-    const rows = 2049;
-    const heads = 8;
+    try checkPagedCausalPrefillFixture(&ctx, &module, 8, 2049, 0);
+    try checkPagedCausalPrefillFixture(&ctx, &module, 16, 189, 3840);
+}
+
+fn checkPagedCausalPrefillFixture(
+    ctx: *context_mod.CudaContext,
+    module: *KernelModule,
+    comptime heads: usize,
+    comptime rows: usize,
+    comptime query_start: usize,
+) !void {
+    const total = query_start + rows;
+    const kv_heads = heads / 4;
     const dim = 256;
     const words = rows * heads * dim;
     const Buffer = buffer_mod.DeviceBuffer;
-    var query = try Buffer.alloc(&ctx, words * 4);
-    defer query.free(&ctx);
-    var output = try Buffer.alloc(&ctx, (words + 8) * 4);
-    defer output.free(&ctx);
-    var key = try Buffer.alloc(&ctx, 32 * 2 * dim * 2);
-    defer key.free(&ctx);
-    var value = try Buffer.alloc(&ctx, key.len);
-    defer value.free(&ctx);
-    var pages: [129]u32 = undefined;
+    var query = try Buffer.alloc(ctx, words * 4);
+    defer query.free(ctx);
+    var output = try Buffer.alloc(ctx, (words + 8) * 4);
+    defer output.free(ctx);
+    var key = try Buffer.alloc(ctx, 32 * kv_heads * dim * 2);
+    defer key.free(ctx);
+    var value = try Buffer.alloc(ctx, key.len);
+    defer value.free(ctx);
+    var pages: [(total + 15) / 16]u32 = undefined;
     for (&pages, 0..) |*id, i| id.* = @intCast(i % 2);
     pages[0] = std.math.maxInt(u32);
-    var table = try Buffer.alloc(&ctx, @sizeOf(@TypeOf(pages)));
-    defer table.free(&ctx);
-    try table.copyFromHost(&ctx, std.mem.sliceAsBytes(&pages));
-    var values: [32 * 2 * dim]f16 = undefined;
+    var table = try Buffer.alloc(ctx, @sizeOf(@TypeOf(pages)));
+    defer table.free(ctx);
+    try table.copyFromHost(ctx, std.mem.sliceAsBytes(&pages));
+    var values: [32 * kv_heads * dim]f16 = undefined;
     for (&values, 0..) |*v, i| v.* = @floatFromInt(i / dim);
-    try value.copyFromHost(&ctx, std.mem.sliceAsBytes(&values));
-    try module.launchFillF32(&ctx, query, words, 0);
-    try module.launchFillF32(&ctx, key, key.len / 4, 0);
-    try module.launchFillF32(&ctx, output, words + 8, -777);
+    try value.copyFromHost(ctx, std.mem.sliceAsBytes(&values));
+    try module.launchFillF32(ctx, query, words, 0);
+    try module.launchFillF32(ctx, key, key.len / 4, 0);
+    try module.launchFillF32(ctx, output, words + 8, -777);
     const destination = try output.borrowRange(16, words * 4);
     const request = GqaAttentionRequest{
         .dst = destination,
@@ -23120,43 +23131,45 @@ test "paged causal prefill on CUDA preserves logical masking and output bounds" 
         .v = value,
         .batch = 1,
         .q_seq_len = rows,
-        .kv_seq_len = rows,
-        .total_sequence_len = rows,
+        .kv_seq_len = total,
+        .query_position_offset = query_start,
+        .total_sequence_len = total,
         .num_heads = heads,
-        .num_kv_heads = 2,
+        .num_kv_heads = kv_heads,
         .head_dim = dim,
         .block_table = table,
         .block_count = pages.len,
         .page_size_tokens = 16,
         .physical_token_capacity = 32,
-        .key_row_bytes = 1024,
-        .base_key_row_bytes = 1024,
-        .value_row_bytes = 1024,
+        .key_row_bytes = kv_heads * dim * @sizeOf(f16),
+        .base_key_row_bytes = kv_heads * dim * @sizeOf(f16),
+        .value_row_bytes = kv_heads * dim * @sizeOf(f16),
         .format = 2,
         .value_format = 2,
     };
-    const result = try module.launchGqaAttentionDecodeTurboquantF32(&ctx, &request);
+    const result = try module.launchGqaAttentionDecodeTurboquantF32(ctx, &request);
     try std.testing.expectEqual(GqaAttentionLaunchKind.prefill_paged_f16_d256, result.kind);
     try ctx.synchronize();
     // Zero queries yield a uniform distribution over visible, valid physical rows.
     for ([_]usize{ 0, 15, 16, 31, 32, 63, 128, rows - 1 }) |row| {
+        const absolute_row = query_start + row;
         var sum: f32 = 0;
-        for (16..@max(16, row + 1)) |j| {
+        for (16..@max(16, absolute_row + 1)) |j| {
             const physical_row = @as(usize, pages[j / 16]) * 16 + j % 16;
-            sum += @floatFromInt(physical_row * 2);
+            sum += @floatFromInt(physical_row * kv_heads);
         }
         var actual: [heads * dim]f32 = undefined;
         const slice = try destination.borrowRange(row * heads * dim * 4, @sizeOf(@TypeOf(actual)));
-        try slice.copyToHost(&ctx, std.mem.sliceAsBytes(&actual));
+        try slice.copyToHost(ctx, std.mem.sliceAsBytes(&actual));
         for (actual, 0..) |v, i| {
-            const expected: f32 = if (row < 16) 0 else sum / @as(f32, @floatFromInt(row + 1 - 16)) + @as(f32, @floatFromInt(i / (4 * dim)));
+            const expected: f32 = if (absolute_row < 16) 0 else sum / @as(f32, @floatFromInt(absolute_row + 1 - 16)) + @as(f32, @floatFromInt(i / (4 * dim)));
             try std.testing.expectApproxEqAbs(expected, v, 0.0002);
         }
     }
     for ([_]usize{ 0, 16 + words * 4 }) |offset| {
         var guard: [4]f32 = undefined;
         const slice = try output.borrowRange(offset, 16);
-        try slice.copyToHost(&ctx, std.mem.sliceAsBytes(&guard));
+        try slice.copyToHost(ctx, std.mem.sliceAsBytes(&guard));
         try std.testing.expectEqual(@as([4]f32, @splat(-777)), guard);
     }
 }
