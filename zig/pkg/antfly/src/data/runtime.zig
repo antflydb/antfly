@@ -1437,6 +1437,15 @@ const RaftTableApplyStateMachine = struct {
         ArtifactSeedMissing,
         ArtifactSeedSourceMismatch,
 
+        GraphCycle,
+        GraphConstraintCapacity,
+        GraphConstraintNotReady,
+        GraphConstraintOwnerChanged,
+        GraphConstraintRevisionChanged,
+        GraphConstraintBusy,
+        GraphConstraintAttemptConflict,
+        InvalidDagMutation,
+
         fn fromError(err: anyerror) ?ExpectedApplyFailure {
             inline for (@typeInfo(@import("antfly_local_sources").storage_db_artifact_seeds.Error).error_set.error_names.?) |field| {
                 if (err == @field(@import("antfly_local_sources").storage_db_artifact_seeds.Error, field)) return @field(ExpectedApplyFailure, field);
@@ -1530,6 +1539,9 @@ const RaftTableApplyStateMachine = struct {
             inline for (@typeInfo(@import("../api/relational_integrity_errors.zig").Error).error_set.error_names.?) |field| {
                 if (self == @field(ExpectedApplyFailure, field)) return @field(@import("../api/relational_integrity_errors.zig").Error, field);
             }
+            inline for (@typeInfo(@import("../api/dag_errors.zig").Error).error_set.error_names.?) |field| {
+                if (self == @field(ExpectedApplyFailure, field)) return @field(@import("../api/dag_errors.zig").Error, field);
+            }
             return switch (self) {
                 .InvalidHistoryAdmission => error.InvalidHistoryAdmission,
                 .HistoryResynchronizationRequired => error.HistoryResynchronizationRequired,
@@ -1580,6 +1592,46 @@ const RaftTableApplyStateMachine = struct {
         }
 
         fn forRequest(err: anyerror, req: antfly.db.types.BatchRequest) ?ExpectedApplyFailure {
+            if (req.dag_source_fence != null) switch (err) {
+                error.GraphConstraintAttemptConflict => return .GraphConstraintAttemptConflict,
+                error.GraphConstraintRevisionChanged => return .GraphConstraintRevisionChanged,
+                error.GraphConstraintNotReady => return .GraphConstraintNotReady,
+                error.IntegrityTopologyBusy => return .GraphConstraintBusy,
+                error.GraphConstraintOwnerChanged => return .GraphConstraintOwnerChanged,
+                error.GraphConstraintCapacity => return .GraphConstraintCapacity,
+                error.GraphCycle => return .GraphCycle,
+                error.InvalidDagMutation => return .invalid_batch_request,
+                else => {},
+            };
+            if (req.transaction == null) switch (err) {
+                error.GraphCycle => return .GraphCycle,
+                error.GraphConstraintCapacity => return .GraphConstraintCapacity,
+                error.GraphConstraintNotReady => return .GraphConstraintNotReady,
+                else => {},
+            };
+            if (err == error.GraphConstraintBusy) {
+                if (req.transaction) |control| {
+                    if (control == .resolve and control.resolve.status == .committed) return null;
+                }
+                return .GraphConstraintBusy;
+            }
+            // Source-side prepares can encounter a local DAG binding before
+            // the coordinator has enlisted a separate authority participant.
+            if (req.transaction) |control| if (control == .prepare and err == error.GraphConstraintNotReady)
+                return .GraphConstraintNotReady;
+            if (req.transaction) |control| if (control == .prepare and (control.prepare.dag_domains.len != 0 or
+                control.prepare.dag_source_provisional or control.prepare.dag_source_seal_version != null))
+            {
+                if (control.prepare.dag_publication_upload != null) switch (err) {
+                    // These guards were current during discovery. A change at
+                    // ordered seal invalidates the cohort before its decision.
+                    error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return .GraphConstraintRevisionChanged,
+                    else => {},
+                };
+                inline for (@typeInfo(@import("../api/dag_errors.zig").Error).error_set.error_names.?) |field| {
+                    if (err == @field(@import("../api/dag_errors.zig").Error, field)) return @field(ExpectedApplyFailure, field);
+                }
+            };
             if (req.sql_lock != null) inline for (@typeInfo(@import("antfly_local_sources").storage_pessimistic_lock_control.Rejection).error_set.error_names.?) |name| {
                 if (err == @field(@import("antfly_local_sources").storage_pessimistic_lock_control.Rejection, name)) return @field(ExpectedApplyFailure, name);
             };
@@ -6068,6 +6120,7 @@ pub const DataServer = struct {
     initial_fk_retirement_running: std.atomic.Value(bool) = .init(false),
     graph_cleanup_running: std.atomic.Value(bool) = .init(false),
     graph_cleanup_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
+    dag_activation_cursors: std.AutoHashMapUnmanaged(u64, [32]u8) = .empty,
     graph_cleanup_retry_at_ns: std.atomic.Value(u64) = .init(0),
     graph_cleanup_attempts: std.atomic.Value(u64) = .init(0),
     schema_recovery_running: std.atomic.Value(bool) = .init(false),
@@ -7296,6 +7349,7 @@ pub const DataServer = struct {
         server: *DataServer,
         table: []const u8,
         group_id: u64,
+        declared_dag: bool,
     };
     // Dispatch only: waiting for an applied cleanup entry here would prevent
     // the control/Raft driver from advancing that very entry.
@@ -7325,7 +7379,7 @@ pub const DataServer = struct {
             errdefer self.alloc.destroy(job);
             const name = try self.alloc.dupe(u8, table.name);
             errdefer self.alloc.free(name);
-            job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id };
+            job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id, .declared_dag = table.routing_has_dag and visit.range.start_key.len == 0 };
             try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runGraphCleanupJob, .deinit = deinitGraphCleanupJob });
             scheduled = true;
             return;
@@ -7345,6 +7399,16 @@ pub const DataServer = struct {
         if (server.background_jobs_shutdown.load(.acquire)) return;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
         if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return;
+        // The leader-local cleanup read also discovers unfinished activation
+        // after a declaration is removed. On a failed cleanup read preserve
+        // independent recovery; only a successful negative hint skips the RPC.
+        var probe_dag = true;
+        defer if (!server.background_jobs_shutdown.load(.acquire)) {
+            if (probe_dag) {
+                server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag) catch |err|
+                    std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
+            } else _ = server.dag_activation_cursors.remove(job.group_id);
+        };
         const observed = server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"graph_endpoint_cleanup\"}", .execution_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease) catch |err| {
             if (server.background_jobs_shutdown.load(.acquire)) return;
             if (@import("graph_cleanup_sweep.zig").isDeferredRead(err)) {
@@ -7359,7 +7423,33 @@ pub const DataServer = struct {
         defer response.deinit(server.alloc);
         var status = try std.json.parseFromSlice(antfly.db.types.GraphEndpointCleanupStatus, server.alloc, response.json, .{});
         defer status.deinit();
+        probe_dag = job.declared_dag or status.value.dag_activation_pending;
         if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
+    }
+
+    fn runDiscoveredDagActivation(self: *DataServer, table_name: []const u8, group_id: u64, declared_dag: bool) !void {
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
+        try cancellation.check();
+        const catalog = self.write_source.catalog;
+        const deadline = catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+        const snapshot = try @import("../api/table_catalog.zig").routedGroupIdSnapshotUntil(self.alloc, catalog, table_name, group_id, catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+        const fence = snapshot.fence() orelse return error.TopologyChanged;
+        const identity = fence.route.identity_namespace;
+        var namespace: [24]u8 = undefined;
+        std.mem.writeInt(u64, namespace[0..8], identity.table_id, .big);
+        std.mem.writeInt(u64, namespace[8..16], identity.shard_id, .big);
+        std.mem.writeInt(u64, namespace[16..24], identity.range_id, .big);
+        const route: DagActivationRoute = .{ .namespace = namespace, .fence = fence };
+        const attempts = try self.pendingDagActivationJobsOnRoute(self.alloc, table_name, route, self.dag_activation_cursors.get(group_id), cancellation);
+        defer self.alloc.free(attempts);
+        if (attempts.len == 0) {
+            const wrapped = self.dag_activation_cursors.remove(group_id);
+            if (declared_dag and !wrapped) try self.startDeclaredDagActivation(table_name, route, cancellation);
+            return;
+        }
+        // Advance the enumeration even when a job must retry.
+        try self.dag_activation_cursors.put(self.alloc, group_id, attempts[0]);
+        _ = try self.resumeDagActivationJob(self.alloc, table_name, route, attempts[0], cancellation);
     }
 
     const NativeRelationJob = struct { server: *DataServer };
@@ -9155,6 +9245,8 @@ pub const DataServer = struct {
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
         // Reuse the Raft host's transport unless the caller supplied one.
+        if (api_server_cfg.dag_preparation == null) api_server_cfg.dag_preparation = .{ .ptr = self, .discover = .{ .ptr = self, .discover = discoverExternalDagOwners }, .seal = sealExternalDagSource, .plan = planExternalDagVotes };
+        if (api_server_cfg.dag_source_resolver == null) api_server_cfg.dag_source_resolver = self.dagSourceResolver();
         if (api_server_cfg.session_router == null) api_server_cfg.session_router = self.dataReadGroupRouter();
         if (api_server_cfg.session_executor == null) {
             if (self.data_raft) |raft| {
@@ -9418,6 +9510,7 @@ pub const DataServer = struct {
         upload_root: ?[32]u8 = null,
         publication_digest: [32]u8 = @splat(0),
         next_chunk: usize = 0,
+        graph_publication: bool = false,
         table_name: ?[]u8 = null,
     };
 
@@ -9440,7 +9533,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn resolveArtifactPublicationTable(job: *ArtifactPublicationJob, cancellation: *const antfly.raft.transport.http_common.RequestCancellation) !void {
+    fn resolveArtifactPublicationTable(job: *ArtifactPublicationJob, cancellation: *const antfly.raft.transport.http_common.RequestCancellation) !bool {
         const self = job.server;
         const catalog = self.write_source.catalog;
         var budget = catalog.budget(null);
@@ -9473,7 +9566,7 @@ pub const DataServer = struct {
                 }
                 try budget.checkpoint();
                 if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
-                return;
+                return table.routing_has_dag;
             }
             return error.IdentityNamespaceMismatch;
         }
@@ -9498,6 +9591,7 @@ pub const DataServer = struct {
         }
         try budget.checkpoint();
         if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
+        return antfly.metadata.table_manager.tableRoutingHasDag(self.alloc, table);
     }
 
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
@@ -9511,7 +9605,7 @@ pub const DataServer = struct {
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
-        try resolveArtifactPublicationTable(job, &cancellation);
+        const table_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
         // Until the native publication apply path is installed, do not
@@ -9535,6 +9629,7 @@ pub const DataServer = struct {
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
+            if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag)) and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
@@ -9562,7 +9657,10 @@ pub const DataServer = struct {
             // publication_digest against all command bytes. Reuse that digest
             // instead of hashing a maximum-size payload two more times here.
             if (!std.mem.eql(u8, &command.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            if (job.proposal.command.len <= codec.chunk_bytes) {
+            // The compact routing observation selects transport only. The
+            // ordered writer still checks any binding installed since this cut.
+            job.graph_publication = table_has_dag and command.mode == .publish and command.producer_kind == .graph;
+            if (job.proposal.command.len <= codec.chunk_bytes and !job.graph_publication) {
                 var route = local_route;
                 route.local_proposal = &job.observed;
                 defer if (job.observed.index != 0) {
@@ -9617,9 +9715,120 @@ pub const DataServer = struct {
             job.next_chunk += 1;
             slice_chunks += 1;
         }
+        // The durable recovery hint carries the exact begin index even when
+        // this job retried an upload that another leader had already begun.
+        if (job.graph_publication) return;
         var finalize_route = local_route;
         finalize_route.local_proposal = &job.observed;
         try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
+    }
+
+    fn coordinateStagedDagPublication(
+        self: *DataServer,
+        table: []const u8,
+        group: u64,
+        hint: @import("antfly_local_sources").storage_db_artifact_publication_transport.RecoveryHint,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !bool {
+        const catalog = antfly.public_api.table_catalog;
+        const distributed = @import("../api/distributed_txn.zig");
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const timeout = platform.time.monotonicNs() +| 5 * std.time.ns_per_s;
+        const bridge = antfly.public_api.kernel_bridge;
+        const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
+        const upload = hint.custody();
+        const transaction = upload.transactionId();
+        var input: bridge.GeneratedDagPublicationInput = .{
+            .allocator = a,
+            .context = context,
+            .table = table,
+            .transaction = transaction,
+            .upload = upload,
+        };
+        if (hint.action == .resume_dag) {
+            // A sealed source is owned by a durable metadata transaction.
+            // Drive its recorded routes even if the live DAG catalog changed.
+            const active = if (self.http_server) |*server| server else return error.GraphConstraintNotReady;
+            if (!try bridge.driveGeneratedGraphPublication(active, input)) return error.GraphConstraintNotReady;
+            return true;
+        }
+        const routes = self.write_source.catalog;
+        const deadline = routes.deadlineFrom(.{ .deadline_ns = timeout });
+        var snapshot = (try catalog.authoritativeTableRoutingSnapshot(a, routes, table, deadline)) orelse return error.TopologyChanged;
+        defer snapshot.deinit(a);
+        if (!snapshot.has_dag) return false;
+        if (snapshot.execution != .raft or !snapshot.coversKeyspace()) return error.GraphConstraintNotReady;
+        const range = for (snapshot.ranges) |candidate| {
+            if (candidate.group_id == group) break candidate;
+        } else return error.TopologyChanged;
+        const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
+        if (!std.mem.eql(u8, &source.namespace, &hint.namespace)) return error.GraphConstraintOwnerChanged;
+        const server = if (self.http_server) |*active| active else return error.GraphConstraintNotReady;
+        if (try bridge.driveGeneratedGraphPublication(server, input)) return true;
+        input.source = source.fence;
+
+        const maximum = DagSourceEffects.PreparedSource.max_packet_bytes;
+        var wire_bytes = std.base64.standard.Encoder.calcSize(maximum) + 2;
+        const raw = self.readDagActivationControlBounded(a, table, cancellation, ?[]const u8, source, .{
+            .mode = @as(enum { dag_staged_publication_preview }, .dag_staged_publication_preview),
+            .dag_publication_preview = DagEffects.StagedPublicationPreviewRequest{
+                .namespace = hint.namespace,
+                .publication_digest = hint.publication_digest,
+                .manifest_root = hint.root,
+                .created_index = hint.created_index,
+                .max_packet_bytes = maximum,
+            },
+        }, &wire_bytes) catch |err| switch (err) {
+            // The ordinary ordered writer records a stale producer attempt.
+            // Its DAG bind still forbids any unconstrained remote acceptance.
+            error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return false,
+            else => return err,
+        };
+        const encoded = raw orelse return false;
+        const decoder = std.base64.standard.Decoder;
+        const size = try decoder.calcSizeForSlice(encoded);
+        if (size > maximum) return error.GraphConstraintCapacity;
+        const bytes = try a.alloc(u8, size);
+        try decoder.decode(bytes, encoded);
+        const preview = try DagSourceEffects.PreparedSource.decode(a, bytes);
+        if (!std.mem.eql(u8, &preview.transaction, &transaction) or !std.mem.eql(u8, &preview.namespace, &hint.namespace))
+            return error.GraphConstraintAttemptConflict;
+        if (preview.changes.len == 0) return false;
+
+        var domains: std.AutoHashMapUnmanaged([24]u8, std.ArrayList([32]u8)) = .empty;
+        var count: usize = 0;
+        var previous_domain: ?[32]u8 = null;
+        var previous_owner: ?[24]u8 = null;
+        for (preview.changes) |change| {
+            try cancellation.check();
+            const owner = change.authority_namespace orelse return error.GraphConstraintNotReady;
+            if (previous_domain != null and std.mem.eql(u8, &previous_domain.?, &change.domain)) {
+                if (!std.mem.eql(u8, &previous_owner.?, &owner)) return error.GraphConstraintOwnerChanged;
+                continue;
+            }
+            if (count == 64) return error.GraphConstraintCapacity;
+            count += 1;
+            previous_domain = change.domain;
+            previous_owner = owner;
+            const list = try domains.getOrPut(a, owner);
+            if (!list.found_existing) list.value_ptr.* = .empty;
+            try list.value_ptr.append(a, change.domain);
+        }
+        // Keep co-located effects on the ordinary single-writer authority path.
+        if (domains.count() == 1 and domains.contains(source.namespace)) return false;
+        var authorities: std.ArrayList(distributed.ExternalPreparation.GeneratedAuthority) = .empty;
+        for (snapshot.ranges) |candidate| {
+            const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(candidate)));
+            const owned = domains.fetchRemove(route.namespace) orelse continue;
+            try authorities.append(a, .{ .route = route.fence, .domains = owned.value.items });
+            if (domains.count() == 0) break;
+        }
+        if (domains.count() != 0) return error.GraphConstraintOwnerChanged;
+        input.authorities = authorities.items;
+        input.source_binding_digest = try preview.authorityBindingDigest();
+        return bridge.driveGeneratedGraphPublication(server, input);
     }
 
     fn submitArtifactPublicationSuccessor(job: *ArtifactPublicationJob, runtime: *backend_runtime_mod.BackendRuntime, owner: u64) bool {
@@ -12372,6 +12581,7 @@ pub const DataServer = struct {
         self.group_source_sweep.deinit();
         if (self.group_source_worker) |*worker| worker.deinit();
         self.graph_cleanup_sweep.deinit();
+        self.dag_activation_cursors.deinit(self.alloc);
         self.context_maintenance_sweep.deinit();
         self.schema_recovery_queue.deinit(self.alloc);
         if (self.schema_source_recovery_cursor) |*cursor| cursor.deinit();
@@ -16118,6 +16328,1193 @@ pub const DataServer = struct {
         });
     }
 
+    const DagEffects = @import("antfly_local_sources").storage_db_dag_activation_contract;
+    const DagAuthority = DagEffects.authority;
+    const DagSourceEffects = @import("antfly_local_sources").storage_db_dag_graph_effects;
+
+    pub const DagActivationRoute = struct {
+        namespace: [24]u8,
+        fence: antfly.metadata_api.CatalogRouteFence,
+
+        fn validate(self_route: @This()) !void {
+            try self_route.fence.validate();
+            const identity = self_route.fence.route.identity_namespace;
+            if (std.mem.readInt(u64, self_route.namespace[0..8], .big) != identity.table_id or
+                std.mem.readInt(u64, self_route.namespace[8..16], .big) != identity.shard_id or
+                std.mem.readInt(u64, self_route.namespace[16..24], .big) != identity.range_id)
+                return error.GraphConstraintRevisionChanged;
+        }
+    };
+
+    /// Acquire the authority and all source cuts for a pinned activation.
+    /// Retrying the same manifest reuses acquired cuts. The durable activation
+    /// caller owns cleanup if it abandons a partially acquired attempt.
+    pub fn acquireDagActivationOnRoutes(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        manifest: DagEffects.ScanManifest,
+        authority_route: DagActivationRoute,
+        source_routes: []const DagActivationRoute,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .acquire, null, cancellation);
+    }
+
+    /// Release source cuts after the caller records publication or abandonment.
+    /// Sources are released first so a new attempt cannot claim the authority
+    /// while cleanup still has outstanding source cuts.
+    pub fn releaseDagActivationOnRoutes(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        manifest: DagEffects.ScanManifest,
+        authority_route: DagActivationRoute,
+        source_routes: []const DagActivationRoute,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .release, null, cancellation);
+    }
+
+    fn setDagActivationFencesOnRoutes(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        manifest: DagEffects.ScanManifest,
+        authority_route: DagActivationRoute,
+        source_routes: []const DagActivationRoute,
+        action: enum { acquire, release },
+        bindings: ?DagAuthority.SourceFenceCommand.RemoteBindings,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        try cancellation.check();
+        const ordered = try planDagActivationRoutes(alloc, manifest, authority_route, source_routes);
+        defer alloc.free(ordered);
+        for (0..ordered.len) |index| {
+            const route = ordered[if (action == .acquire) index else ordered.len - 1 - index];
+            try cancellation.check();
+            try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+                .dag_source_fence = .{
+                    .namespace = route.namespace,
+                    .action = if (action == .acquire) .acquire else .release,
+                    .fence = manifest.fence,
+                    .bindings = if (std.mem.eql(u8, &route.namespace, &authority_route.namespace)) null else bindings,
+                },
+            }, cancellation);
+        }
+    }
+
+    fn planDagActivationRoutes(
+        alloc: std.mem.Allocator,
+        manifest: DagEffects.ScanManifest,
+        authority_route: DagActivationRoute,
+        source_routes: []const DagActivationRoute,
+    ) ![]DagActivationRoute {
+        if (!std.mem.eql(u8, &manifest.authority_namespace, &authority_route.namespace))
+            return error.GraphConstraintRevisionChanged;
+        const SourceRoute = struct { route: DagActivationRoute, selected: bool = false };
+        var routes: std.AutoHashMapUnmanaged([24]u8, SourceRoute) = .empty;
+        defer routes.deinit(alloc);
+        for (source_routes) |route| {
+            try route.validate();
+            if (route.fence.table_id != authority_route.fence.table_id or
+                route.fence.metadata_group_id != authority_route.fence.metadata_group_id or
+                !std.meta.eql(route.fence.metadata_incarnation, authority_route.fence.metadata_incarnation) or
+                route.fence.topology_epoch != authority_route.fence.topology_epoch or
+                route.fence.catalog_revision != authority_route.fence.catalog_revision)
+                return error.TopologyChanged;
+            const slot = try routes.getOrPut(alloc, route.namespace);
+            if (slot.found_existing) return error.InvalidArgument;
+            slot.value_ptr.* = .{ .route = route };
+        }
+        // Resolve the entire ordered scan footprint before changing a root.
+        var ordered: std.ArrayList(DagActivationRoute) = .empty;
+        errdefer ordered.deinit(alloc);
+        try authority_route.validate();
+        try ordered.append(alloc, authority_route);
+        for (manifest.domains) |domain| {
+            for (domain.roots) |root| {
+                if (std.mem.eql(u8, &root.namespace, &authority_route.namespace)) continue;
+                const source = routes.getPtr(root.namespace) orelse return error.TopologyChanged;
+                if (source.selected) continue;
+                try ordered.append(alloc, source.route);
+                source.selected = true;
+            }
+        }
+        return ordered.toOwnedSlice(alloc);
+    }
+
+    fn readDagActivationControl(
+        self: *DataServer,
+        allocator: std.mem.Allocator,
+        table: []const u8,
+        cancellation: antfly.db.types.CancellationToken,
+        comptime T: type,
+        route: DagActivationRoute,
+        control: anytype,
+    ) !T {
+        return self.readDagActivationControlBounded(allocator, table, cancellation, T, route, control, null);
+    }
+
+    // Evidence lookups never propose a mutation. Losing the read-index owner
+    // invalidates this proof and lets the caller discover the new leader.
+    fn dagLookupError(err: anyerror) anyerror {
+        return switch (err) {
+            error.NotLeader,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.GenerationTransitionActive,
+            error.ConnectionRefused,
+            error.ConnectionResetByPeer,
+            error.BrokenPipe,
+            error.EndOfStream,
+            error.HttpConnectionClosing,
+            error.NetworkUnreachable,
+            error.ReadIndexTimeout,
+            error.CatalogRoutingSnapshotTimeout,
+            error.TopologyChanged,
+            => error.GraphConstraintNotReady,
+            error.ResponseTooLarge => error.GraphConstraintCapacity,
+            else => err,
+        };
+    }
+
+    fn readDagActivationControlBounded(
+        self: *DataServer,
+        allocator: std.mem.Allocator,
+        table: []const u8,
+        cancellation: antfly.db.types.CancellationToken,
+        comptime T: type,
+        route: DagActivationRoute,
+        control: anytype,
+        remaining_bytes: ?*usize,
+    ) !T {
+        if (remaining_bytes) |remaining| {
+            if (remaining.* == 0) return error.GraphConstraintCapacity;
+        }
+        try cancellation.check();
+        try route.validate();
+        const json = try std.json.Stringify.valueAlloc(allocator, control, .{ .emit_strings_as_arrays = true });
+        defer allocator.free(json);
+        if (self.read_source.distributed_router) |router| {
+            const group_id = route.fence.route.group_id;
+            var budget = antfly.public_api.table_router.RouteBudget.fromTimeoutMs(5_000);
+            budget.cancellation = cancellation;
+            var target = (antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
+            defer target.deinit(allocator);
+            if (target == .remote) {
+                var lane = try self.acquireDataRaftForwardLane();
+                defer lane.release();
+                var executor = antfly.common.http.IoHttpExecutor.init(allocator, lane.io(), .{});
+                defer executor.deinit();
+                var client = antfly.public_api.ApiHttpClient.init(allocator, executor.executor());
+                _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+                var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
+                var response = client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, table, "", null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
+                    .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
+                    .catalog_route_fence = route.fence,
+                    .relational_topology_json = json,
+                }) catch |err| return dagLookupError(err);
+                defer response.deinit(allocator);
+                try chargeDagEvidenceBytes(remaining_bytes, response.body.len);
+                return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
+            }
+        }
+        var reads = self.read_source.source();
+        reads.route_fence = route.fence;
+        var response = (reads.lookupGroupLocal(allocator, route.fence.route.group_id, table, "", .{
+            .relational_topology_json = json,
+            .cancellation = cancellation,
+        }, .read_index) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
+        defer response.deinit(allocator);
+        try chargeDagEvidenceBytes(remaining_bytes, response.json.len);
+        return std.json.parseFromSliceLeaky(T, allocator, response.json, .{ .allocate = .alloc_always });
+    }
+
+    fn chargeDagEvidenceBytes(remaining_bytes: ?*usize, bytes: usize) !void {
+        const remaining = remaining_bytes orelse return;
+        if (bytes > remaining.*) return error.GraphConstraintCapacity;
+        remaining.* -= bytes;
+    }
+
+    /// Pin the accepted base revision on the exact root that will vote.
+    /// The ordered authority prepare rechecks both fields before reserving.
+    pub fn readDagAuthorityRevision(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        domain: DagAuthority.Digest,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !DagEffects.AuthorityRevision {
+        return self.readDagActivationControl(alloc, table_name, cancellation, DagEffects.AuthorityRevision, route, .{
+            .mode = @as(enum { dag_authority_revision }, .dag_authority_revision),
+            .dag_authority = DagEffects.AuthorityRevisionRequest{ .namespace = route.namespace, .domain = domain },
+        });
+    }
+
+    /// Discover the currently active producer domains on a pinned authority
+    /// root. The caller supplies the authority route from the catalog.
+    pub fn discoverDagAuthorityPlan(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, route: DagActivationRoute, transaction: antfly.db.types.TxnId, cancellation: antfly.db.types.CancellationToken) !?@import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare {
+        const domains = try self.readDagActivationControl(scratch, table_name, cancellation, []const DagInventory.ActiveDagDomain, route, .{
+            .mode = @as(enum { dag_active_domains }, .dag_active_domains),
+            .dag_active_namespace = route.namespace,
+        });
+        if (domains.len == 0) return null;
+        if (domains.len > 64) return error.GraphConstraintCapacity;
+        const votes = try scratch.alloc(antfly.db.types.DagDomainPrepare, domains.len);
+        for (domains, votes, 0..) |domain, *vote, index| {
+            if (domain.owner_epoch == 0 or (index != 0 and std.mem.order(u8, &domains[index - 1].id, &domain.id) != .lt))
+                return error.InvalidDagAuthority;
+            vote.* = antfly.db.types.DagDomainPrepare.fromSourceEffects(domain.id, domain.owner_epoch, domain.revision, transaction, @splat(0), &.{});
+        }
+        return .{ .fence = route.fence, .domains = votes };
+    }
+
+    /// Read authority identities on the affected source only. Unrelated
+    /// ranges need no probes before the catalog resolves these identities.
+    pub fn readDagSourceBindings(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, source_route: DagActivationRoute, cancellation: antfly.db.types.CancellationToken) ![]const DagInventory.BoundDagDomain {
+        const domains = try self.readDagActivationControl(scratch, table_name, cancellation, []const DagInventory.BoundDagDomain, source_route, .{
+            .mode = @as(enum { dag_bound_domains }, .dag_bound_domains),
+            .dag_active_namespace = source_route.namespace,
+        });
+        if (domains.len > 64) return error.GraphConstraintCapacity;
+        for (domains, 0..) |entry, index| {
+            if (!std.mem.eql(u8, entry.authority_namespace[0..8], source_route.namespace[0..8]) or
+                (index != 0 and std.mem.order(u8, &domains[index - 1].id, &entry.id) != .lt))
+                return error.InvalidDagAuthority;
+        }
+        return domains;
+    }
+
+    /// Enlist the authority roots named by the affected sources against the
+    /// same catalog generation that routed the writes.
+    pub fn discoverDagOwnersForWrite(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        table_name: []const u8,
+        snapshot: @import("../api/table_catalog.zig").AuthoritativeTableRoutingSnapshot,
+        source_groups: []const u64,
+        transaction: antfly.db.types.TxnId,
+        cancellation: antfly.db.types.CancellationToken,
+    ) ![]const @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare {
+        const Owner = @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare;
+        if (source_groups.len == 0) return &.{};
+        try cancellation.check();
+        if (!snapshot.coversKeyspace() or snapshot.execution != .raft) return error.GraphConstraintNotReady;
+        const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
+        if (source_groups.len > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
+        var groups: std.AutoHashMapUnmanaged(u64, ?usize) = .empty;
+        defer groups.deinit(scratch);
+        for (source_groups) |group_id| try groups.put(scratch, group_id, null);
+        var missing = groups.count();
+        for (snapshot.ranges, 0..) |range, index| {
+            if (deadline.timedOut()) return error.GraphConstraintCapacity;
+            try cancellation.check();
+            const entry = groups.getPtr(range.group_id) orelse continue;
+            if (entry.* != null) return error.TopologyChanged;
+            entry.* = index;
+            missing -= 1;
+        }
+        if (missing != 0) return error.TopologyChanged;
+
+        var requested: std.AutoHashMapUnmanaged(DagAuthority.Digest, [24]u8) = .empty;
+        var authorities: std.AutoHashMapUnmanaged([24]u8, void) = .empty;
+        var expected_bindings: ?[]const DagInventory.BoundDagDomain = null;
+        for (source_groups) |group_id| {
+            const selected = groups.fetchRemove(group_id) orelse continue;
+            const index = selected.value orelse return error.TopologyChanged;
+            const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[index])));
+            const bindings = self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
+                return classifyDagEvidenceError(&deadline, err);
+            if (bindings.len == 0) return error.GraphConstraintNotReady;
+            if (expected_bindings) |expected| {
+                if (expected.len != bindings.len) return error.GraphConstraintNotReady;
+                for (expected, bindings) |left, right| {
+                    if (!std.mem.eql(u8, &left.id, &right.id)) return error.GraphConstraintNotReady;
+                    if (!std.mem.eql(u8, &left.authority_namespace, &right.authority_namespace)) return error.GraphConstraintOwnerChanged;
+                }
+                continue;
+            }
+            expected_bindings = bindings;
+            for (bindings) |binding| {
+                try requested.putNoClobber(scratch, binding.id, binding.authority_namespace);
+                try authorities.put(scratch, binding.authority_namespace, {});
+            }
+        }
+        var owners: std.ArrayList(Owner) = .empty;
+        for (snapshot.ranges) |range| {
+            if (authorities.count() == 0) break;
+            if (deadline.timedOut()) return error.GraphConstraintCapacity;
+            try cancellation.check();
+            const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
+            if (!authorities.remove(route.namespace)) continue;
+            const plan = (self.discoverDagAuthorityPlan(scratch, table_name, route, transaction, deadline.token()) catch |err|
+                return classifyDagEvidenceError(&deadline, err)) orelse return error.GraphConstraintNotReady;
+            var votes: std.ArrayList(antfly.db.types.DagDomainPrepare) = .empty;
+            for (plan.domains) |vote| {
+                const namespace = requested.get(vote.domain) orelse return error.GraphConstraintNotReady;
+                if (!std.mem.eql(u8, &namespace, &route.namespace)) return error.GraphConstraintOwnerChanged;
+                try votes.append(scratch, vote);
+                _ = requested.remove(vote.domain);
+            }
+            if (votes.items.len == 0) return error.GraphConstraintNotReady;
+            try owners.append(scratch, .{ .fence = plan.fence, .domains = try votes.toOwnedSlice(scratch) });
+        }
+        if (authorities.count() != 0) return error.TopologyChanged;
+        if (requested.count() != 0) return error.GraphConstraintNotReady;
+        return owners.toOwnedSlice(scratch);
+    }
+
+    const DagKernelAbi = @import("../api/kernel_abi.zig");
+
+    fn discoverExternalDagOwners(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, cut: @import("../api/table_catalog.zig").AuthoritativeTableRoutingSnapshot, groups: []const u64, transaction: antfly.db.types.TxnId, cancellation: antfly.db.types.CancellationToken, out: *[]const @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare) DagKernelAbi.Status {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        out.* = self.discoverDagOwnersForWrite(a, table, cut, groups, transaction, cancellation) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn readAcceptedDagVotes(
+        self: *DataServer,
+        wire: std.mem.Allocator,
+        table: []const u8,
+        route: DagActivationRoute,
+        query: DagEffects.AcceptedVotesRequest,
+        cancellation: antfly.db.types.CancellationToken,
+    ) ![]const []const u8 {
+        try query.validate();
+        // Each independently padded string adds its routing identity, up to
+        // four base64 bytes of rounding, JSON quotes and an array separator.
+        const encoder = std.base64.standard.Encoder;
+        const overhead = encoder.calcSize(DagAuthority.TransactionParticipant.evidence_identity_bytes) + 7;
+        var wire_limit = encoder.calcSize(query.max_packet_bytes) + overhead * query.domains.len + 2;
+        const archives = try self.readDagActivationControlBounded(wire, table, cancellation, []const []const u8, route, .{
+            .mode = @as(enum { dag_accepted_votes }, .dag_accepted_votes),
+            .dag_accepted_votes = query,
+        }, &wire_limit);
+        if (archives.len != query.domains.len) return error.GraphConstraintAttemptConflict;
+        return archives;
+    }
+
+    /// Order the source seal after its provisional intents are durable.
+    /// A successful reply means the packet and apply receipt are durable.
+    pub fn sealDagSourceOnRoute(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        source_route: DagActivationRoute,
+        transaction: antfly.db.types.TxnId,
+        owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"),
+        commit_version: u64,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        return self.sealDagSourceOnRouteWithUpload(alloc, table_name, source_route, transaction, owner, commit_version, cancellation, null);
+    }
+
+    fn sealDagSourceOnRouteWithUpload(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        source_route: DagActivationRoute,
+        transaction: antfly.db.types.TxnId,
+        owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"),
+        commit_version: u64,
+        cancellation: antfly.db.types.CancellationToken,
+        upload: ?@import("antfly_local_sources").storage_db_artifact_publication_transport.DagSeal,
+    ) !void {
+        if (commit_version == 0) return error.InvalidBatchRequest;
+        try cancellation.check();
+        try source_route.validate();
+        if (source_route.fence.route.execution == .native_local) return error.OrderedApplyRequired;
+        try owner.validate();
+        var admission = source_route.fence;
+        if (cancellation.ptr != null) admission.admission_cancellation = cancellation;
+        try localRaftBatchGroupRoutedWithCancellation(self, alloc, admission, table_name, .{
+            .sync_level = .write,
+            .transaction = .{ .prepare = .{
+                .txn_id = transaction,
+                .topology_epoch = source_route.fence.topology_epoch,
+                .external_decision_owner = owner,
+                .dag_publication_upload = upload,
+                .dag_source_seal_version = commit_version,
+            } },
+        }, cancellation);
+    }
+
+    const DagParticipant = @import("../system_catalog/prepared_transactions.zig").Participant;
+
+    fn sealExternalDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) DagKernelAbi.Status {
+        sealExternalDagSourceImpl(ptr, alloc, participant, transaction, owner, version) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn sealExternalDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        const dag = participant.dag orelse return error.InvalidDagDomain;
+        self.sealDagSourceOnRouteWithUpload(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, budget.token(), dag.publication_upload) catch |err|
+            return classifyDagEvidenceError(&budget, err);
+    }
+
+    fn planExternalDagVotes(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant, out: *[]const antfly.db.types.DagDomainPrepare) DagKernelAbi.Status {
+        out.* = planExternalDagVotesImpl(ptr, scratch, participant, transaction, participants) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn planExternalDagVotesImpl(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant) ![]const antfly.db.types.DagDomainPrepare {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var routes: std.ArrayList(DagActivationRoute) = .empty;
+        for (participants) |member| {
+            const dag = member.dag orelse continue;
+            if (dag.capturesSource() and member.route.table_id == participant.route.table_id)
+                try routes.append(scratch, activationRouteForFence(member.route));
+        }
+        std.mem.sort(DagActivationRoute, routes.items, {}, struct {
+            fn less(_: void, left: DagActivationRoute, right: DagActivationRoute) bool {
+                return std.mem.order(u8, &left.namespace, &right.namespace) == .lt;
+            }
+        }.less);
+        const authority_route = activationRouteForFence(participant.route);
+        const domains = (participant.dag orelse return error.InvalidDagDomain).domains;
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        const sources = self.readDagVoteSources(scratch, participant.table_name, transaction, routes.items, budget.token()) catch |err|
+            return classifyDagEvidenceError(&budget, err);
+        // Capture all selected revisions at one read-index cut on this owner.
+        const current = (self.discoverDagAuthorityPlan(scratch, participant.table_name, authority_route, transaction, budget.token()) catch |err|
+            return classifyDagEvidenceError(&budget, err)) orelse return error.GraphConstraintNotReady;
+        const effects_by_domain = try DagSourceEffects.mergePreparedSourcesForDomains(scratch, domains, transaction, sources);
+        const votes = try scratch.alloc(antfly.db.types.DagDomainPrepare, domains.len);
+        var next: usize = 0;
+        for (domains, votes, effects_by_domain) |domain, *vote, effects| {
+            try budget.token().check();
+            while (next < current.domains.len and std.mem.order(u8, &current.domains[next].domain, &domain) == .lt) : (next += 1) {}
+            if (next == current.domains.len or !std.mem.eql(u8, &current.domains[next].domain, &domain))
+                return error.GraphConstraintNotReady;
+            const revision = current.domains[next];
+            vote.* = antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.epoch, revision.revision, transaction, effects.versions, effects.replacements);
+            next += 1;
+        }
+        return votes;
+    }
+
+    fn classifyDagEvidenceError(budget: *const GraphReadDeadline, err: anyerror) anyerror {
+        // Once a proposal may have reached Raft, preserve its outcome class.
+        // A deadline is only proof of capacity exhaustion at a timed wait.
+        switch (err) {
+            error.Timeout, error.ReadIndexTimeout, error.DeadlineExceeded, error.Cancelled, error.Canceled => {},
+            else => return err,
+        }
+        const classified = budget.classify(err);
+        return switch (classified) {
+            error.Timeout, error.DeadlineExceeded => error.GraphConstraintCapacity,
+            else => classified,
+        };
+    }
+
+    fn abortDurableDagPublication(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, graph_cycle: bool) DagKernelAbi.Status {
+        abortDurableDagPublicationImpl(ptr, a, member, transaction, owner, version, graph_cycle) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn abortDurableDagPublicationImpl(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, graph_cycle: bool) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        var route = member.route;
+        route.admission_cancellation = budget.token();
+        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+            .sync_level = .write,
+            .transaction = .{ .resolve = .{
+                .txn_id = transaction,
+                .status = .aborted,
+                .commit_version = version,
+                .external_decision_owner = owner,
+                .dag_publication_cycle = graph_cycle,
+            } },
+        }, budget.token());
+        if (graph_cycle) return;
+        const seal = (member.dag orelse return error.InvalidDagDomain).publication_upload orelse return error.InvalidDagDomain;
+        const upload = seal.upload;
+        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+            .sync_level = .write,
+            .artifact_publication_transport = .{
+                .action = .discard,
+                .aborted_owner = owner,
+                .namespace = upload.namespace,
+                .publication_digest = upload.digest,
+                .manifest_root = upload.root,
+                .created_index = upload.created_index,
+            },
+        }, budget.token());
+    }
+
+    fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
+        return .{ .ptr = self, .resolve = resolveDurableDagSource, .abort_generated = abortDurableDagPublication };
+    }
+
+    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) DagKernelAbi.Status {
+        resolveDurableDagSourceImpl(ptr, alloc, table, fence, transaction, owner, commit_version, participants) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn resolveDurableDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
+        if (commit_version == 0) return error.InvalidBatchRequest;
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const source_route = activationRouteForFence(fence);
+        try source_route.validate();
+        if (fence.route.execution == .native_local) return error.OrderedApplyRequired;
+        try owner.validate();
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var source_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
+        const cancellation = antfly.db.types.CancellationToken.fromAtomic(&self.background_jobs_shutdown);
+        const source_deadline = GraphReadDeadline.init(self, cancellation, 5_000);
+        // A lost reply can arrive after authority vote retention expired.
+        // Confirm that the exact source decision already landed before probing
+        // any authority or allocating the proof batch.
+        const source = (self.readDagPreparedSource(scratch, table, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &source_bytes, source_deadline.token()) catch |err|
+            return classifyDagEvidenceError(&source_deadline, err)) orelse return;
+        // Prepare bounded the sum of all sealed source packets. The accepted
+        // votes partition those same replacements among domains. Each vote
+        // adds one fixed header and drops the per-replacement domain/route.
+        // Reading this source a second time must not debit that vote allowance.
+        var remaining_bytes: usize = DagEffects.AcceptedVotesRequest.max_bytes;
+        const Span = struct { changes: []const DagSourceEffects.BoundReplacement, slot: usize, verified: bool = false };
+        var spans: std.AutoHashMapUnmanaged(DagAuthority.Digest, Span) = .empty;
+        var change_start: usize = 0;
+        while (change_start < source.changes.len) {
+            if (spans.count() == DagEffects.AcceptedVotesRequest.max_domains) return error.GraphConstraintCapacity;
+            const domain = source.changes[change_start].domain;
+            var change_end = change_start + 1;
+            while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &domain)) : (change_end += 1) {}
+            try spans.putNoClobber(scratch, domain, .{ .changes = source.changes[change_start..change_end], .slot = spans.count() });
+            change_start = change_end;
+        }
+        const acceptances = try scratch.alloc(antfly.db.types.DagSourceAcceptance, spans.count());
+        var verified: usize = 0;
+        for (participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (!dag.votesAsAuthority() or !std.mem.eql(u8, table, participant.table_name)) continue;
+            const route = activationRouteForFence(participant.route);
+            var requested: [DagEffects.AcceptedVotesRequest.max_domains]DagAuthority.Digest = undefined;
+            var count: usize = 0;
+            for (dag.domains) |domain| {
+                const span = spans.get(domain) orelse continue;
+                if (span.verified or count == requested.len) return error.InvalidDagDomain;
+                for (span.changes) |change| if (change.authority_namespace) |expected|
+                    if (!std.mem.eql(u8, &expected, &route.namespace)) return error.GraphConstraintOwnerChanged;
+                requested[count] = domain;
+                count += 1;
+            }
+            if (count == 0) continue;
+            var wire = std.heap.ArenaAllocator.init(self.alloc);
+            defer wire.deinit();
+            const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
+            const archives = self.readAcceptedDagVotes(wire.allocator(), table, route, .{
+                .namespace = route.namespace,
+                .transaction = transaction,
+                .domains = requested[0..count],
+                .max_packet_bytes = remaining_bytes,
+            }, deadline.token()) catch |err| return classifyDagEvidenceError(&deadline, err);
+            for (requested[0..count], archives) |domain, archive| {
+                try cancellation.check();
+                var evidence = std.heap.ArenaAllocator.init(self.alloc);
+                defer evidence.deinit();
+                const saved = try DagAuthority.TransactionParticipant.decodeAcceptedEvidence(evidence.allocator(), transaction, domain, archive, &remaining_bytes);
+                const span = spans.getPtr(domain).?;
+                var selected = source;
+                selected.changes = span.changes;
+                acceptances[span.slot] = try selected.certifyAcceptedVote(.{
+                    .domain = domain,
+                    .epoch = saved.epoch,
+                    .revision = saved.base_revision,
+                    .attempt = saved.receipt.attempt,
+                    .producer_versions = saved.versions,
+                    .replacements = saved.replacements,
+                }, saved.receipt, route.namespace);
+                span.verified = true;
+                verified += 1;
+            }
+        }
+        if (verified != acceptances.len) return error.GraphConstraintNotReady;
+        const budget = GraphReadDeadline.init(self, cancellation, 5_000);
+        var admission = fence;
+        admission.admission_cancellation = budget.token();
+        localRaftBatchGroupRoutedWithCancellation(self, scratch, admission, table, .{
+            .transaction = .{ .resolve = .{
+                .txn_id = transaction,
+                .status = .committed,
+                .commit_version = commit_version,
+                .external_decision_owner = owner,
+                .dag_source_acceptances = acceptances,
+            } },
+        }, budget.token()) catch |err| return classifyDagEvidenceError(&budget, err);
+    }
+
+    fn activationRouteForFence(fence: antfly.metadata_api.CatalogRouteFence) DagActivationRoute {
+        const identity = fence.route.identity_namespace;
+        var namespace: [24]u8 = undefined;
+        std.mem.writeInt(u64, namespace[0..8], identity.table_id, .big);
+        std.mem.writeInt(u64, namespace[8..16], identity.shard_id, .big);
+        std.mem.writeInt(u64, namespace[16..24], identity.range_id, .big);
+        return .{ .namespace = namespace, .fence = fence };
+    }
+
+    /// Fetch the durable packet through a route-fenced read-index lookup.
+    /// The returned replacement slices belong to the caller's arena.
+    fn readDagPreparedSource(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        transaction: antfly.db.types.TxnId,
+        terminal: ?DagEffects.PreparedSourceRequest.Terminal,
+        remaining_bytes: *usize,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !?DagSourceEffects.PreparedSource {
+        var response_memory = std.heap.ArenaAllocator.init(self.alloc);
+        defer response_memory.deinit();
+        const max_decoded_bytes = @min(remaining_bytes.*, DagSourceEffects.PreparedSource.max_packet_bytes);
+        // The wire is either a quoted base64 packet or the terminal null.
+        var wire_bytes = @max(@as(usize, 4), std.base64.standard.Encoder.calcSize(max_decoded_bytes) + 2);
+        const encoded = try self.readDagActivationControlBounded(response_memory.allocator(), table_name, cancellation, ?[]const u8, route, .{
+            .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
+            .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction, .max_packet_bytes = max_decoded_bytes, .terminal = terminal },
+        }, &wire_bytes) orelse return null;
+        const decoder = std.base64.standard.Decoder;
+        const size = try decoder.calcSizeForSlice(encoded);
+        if (size > max_decoded_bytes) return error.GraphConstraintCapacity;
+        remaining_bytes.* -= size;
+        const packet = try scratch.alloc(u8, size);
+        try decoder.decode(packet, encoded);
+        const source = try DagSourceEffects.PreparedSource.decode(scratch, packet);
+        if (!std.mem.eql(u8, &source.transaction, &transaction) or !std.mem.eql(u8, &source.namespace, &route.namespace))
+            return error.GraphConstraintAttemptConflict;
+        return source;
+    }
+
+    pub const DagVotePlanning = struct {
+        server: *DataServer,
+        table: []const u8,
+        source_routes: []const DagActivationRoute,
+        cancellation: antfly.db.types.CancellationToken = .none,
+
+        pub fn planner(self_plan: *@This()) @import("../api/distributed_txn.zig").DagVotePlanner {
+            return .{ .ptr = self_plan, .plan = plan };
+        }
+
+        fn plan(ptr: *anyopaque, scratch: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, template: antfly.db.types.DagDomainPrepare) !antfly.db.types.DagDomainPrepare {
+            const self_plan: *@This() = @ptrCast(@alignCast(ptr));
+            if (!std.mem.eql(u8, table, self_plan.table)) return error.TopologyChanged;
+            return self_plan.server.planDagAuthorityVote(scratch, table, activationRouteForFence(fence), template.domain, transaction, self_plan.source_routes, self_plan.cancellation);
+        }
+    };
+
+    /// Build an authority vote from the complete source roster frozen by the
+    /// coordinator. The returned vote borrows the caller's preparation arena.
+    pub fn planDagAuthorityVote(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        domain: DagAuthority.Digest,
+        transaction: antfly.db.types.TxnId,
+        source_routes: []const DagActivationRoute,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !antfly.db.types.DagDomainPrepare {
+        const sources = try self.readDagVoteSources(scratch, table_name, transaction, source_routes, cancellation);
+        return self.planDagAuthorityVoteFromSources(scratch, table_name, route, domain, transaction, sources, cancellation);
+    }
+
+    fn readDagVoteSources(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, transaction: antfly.db.types.TxnId, source_routes: []const DagActivationRoute, cancellation: antfly.db.types.CancellationToken) ![]DagSourceEffects.PreparedSource {
+        const Source = DagSourceEffects.PreparedSource;
+        if (source_routes.len == 0) return error.InvalidDagMutation;
+        if (source_routes.len > Source.max_sources) return error.GraphConstraintCapacity;
+        var previous: ?[24]u8 = null;
+        for (source_routes) |source_route| {
+            try source_route.validate();
+            if (previous) |prior| {
+                if (std.mem.order(u8, &prior, &source_route.namespace) != .lt) return error.InvalidDagMutation;
+            }
+            previous = source_route.namespace;
+        }
+
+        const sources = try scratch.alloc(Source, source_routes.len);
+        var remaining_bytes = Source.max_packet_bytes;
+        for (sources, source_routes) |*source, source_route| {
+            source.* = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, null, &remaining_bytes, cancellation) orelse return error.GraphConstraintNotReady;
+        }
+        return sources;
+    }
+
+    fn planDagAuthorityVoteFromSources(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, route: DagActivationRoute, domain: DagAuthority.Digest, transaction: antfly.db.types.TxnId, sources: []const DagSourceEffects.PreparedSource, cancellation: antfly.db.types.CancellationToken) !antfly.db.types.DagDomainPrepare {
+        const effects = try DagSourceEffects.mergePreparedSources(scratch, domain, transaction, sources);
+        const revision = try self.readDagAuthorityRevision(scratch, table_name, route, domain, cancellation);
+        return antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.owner_epoch, revision.revision, transaction, effects.versions, effects.replacements);
+    }
+
+    /// Advance an activation whose source fences have already been installed.
+    /// The caller supplies the pinned catalog routes and owns publication of
+    /// the terminal catalog decision.
+    pub fn advanceDagActivationOnRoutes(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        manifest: DagEffects.ScanManifest,
+        authority_route: DagActivationRoute,
+        source_routes: []const DagActivationRoute,
+        domain: DagAuthority.Digest,
+        owner_epoch: u64,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !bool {
+        const Port = struct {
+            server: *DataServer,
+            alloc: std.mem.Allocator,
+            table: []const u8,
+            target: DagActivationRoute,
+            sources: []const DagActivationRoute,
+            cancellation: antfly.db.types.CancellationToken,
+
+            fn read(self_port: @This(), comptime T: type, route: DagActivationRoute, control: anytype) !T {
+                return self_port.server.readDagActivationControl(self_port.alloc, self_port.table, self_port.cancellation, T, route, control);
+            }
+
+            pub fn readSource(self_port: @This(), _: std.mem.Allocator, source: DagEffects.ScanRequest) !DagEffects.ScanPage {
+                const route = for (self_port.sources) |candidate| {
+                    if (std.mem.eql(u8, &candidate.namespace, &source.namespace)) break candidate;
+                } else return error.TopologyChanged;
+                return self_port.read(DagEffects.ScanPage, route, .{
+                    .mode = @as(enum { dag_activation_source_page }, .dag_activation_source_page),
+                    .dag_source_page = source,
+                });
+            }
+
+            pub fn writePage(self_port: @This(), command: DagAuthority.SourceFenceCommand) !void {
+                try self_port.cancellation.check();
+                try localRaftBatchGroupRoutedWithCancellation(self_port.server, self_port.alloc, self_port.target.fence, self_port.table, .{
+                    .dag_source_fence = command,
+                }, self_port.cancellation);
+            }
+        };
+        if (!std.mem.eql(u8, &manifest.authority_namespace, &authority_route.namespace))
+            return error.GraphConstraintRevisionChanged;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const port: Port = .{
+            .server = self,
+            .alloc = scratch,
+            .table = table_name,
+            .target = authority_route,
+            .sources = source_routes,
+            .cancellation = cancellation,
+        };
+        var command = try manifest.beginScanCommand(domain, owner_epoch);
+        const checkpoint = (try port.read(?DagAuthority.Contributions.ScanCheckpoint, authority_route, .{
+            .mode = @as(enum { dag_activation_checkpoint }, .dag_activation_checkpoint),
+            .dag_scan = .{ .namespace = authority_route.namespace, .domain = domain, .fence = manifest.fence },
+        })) orelse {
+            try port.writePage(command);
+            return false;
+        };
+        if (checkpoint.owner_epoch < owner_epoch) {
+            command.scan.?.previous_owner_epoch = checkpoint.owner_epoch;
+            command.scan.?.root_count = null;
+            try port.writePage(command);
+            return false;
+        }
+        return DagEffects.advanceScan(scratch, port, manifest, command, checkpoint);
+    }
+
+    const DagInventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+
+    /// Publish the activated catalog on the authority while source roots are
+    /// fenced. Ordered apply certifies every domain before making it visible.
+    pub fn publishDagActivationOnRoute(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        manifest: DagEffects.ScanManifest,
+        route: DagActivationRoute,
+        catalog: DagInventory.Command,
+        targets: []const DagInventory.DagActivationTarget,
+        owner_epoch: u64,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        if (!std.mem.eql(u8, &manifest.authority_namespace, &route.namespace))
+            return error.GraphConstraintRevisionChanged;
+        try route.validate();
+        try cancellation.check();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const command = try DagInventory.planDagActivationPublication(arena.allocator(), manifest, catalog, targets, owner_epoch);
+        return localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+            .artifact_catalog = command,
+        }, cancellation);
+    }
+
+    /// The leader of the first range owns initial activation. The authority
+    /// and all source routes are frozen in the job before acquiring any cut.
+    fn startDeclaredDagActivation(self: *DataServer, table: []const u8, route: DagActivationRoute, cancellation: antfly.db.types.CancellationToken) !void {
+        const local = @import("antfly_local_sources");
+        const catalog_api = @import("../api/table_catalog.zig");
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const catalog = self.write_source.catalog;
+        var budget = catalog.budget(null);
+        budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+        budget.cancellation = cancellation;
+        var descriptor = (try catalog_api.tableGroupDescriptorProjectionControlled(a, catalog, table, route.fence.route.group_id, budget)) orelse return error.TopologyChanged;
+        defer descriptor.deinit(a);
+        const observation = descriptor.catalog_observation orelse return error.GraphConstraintNotReady;
+        if (observation.revision != route.fence.catalog_revision or observation.metadata_group_id != route.fence.metadata_group_id or
+            !std.meta.eql(observation.metadata_incarnation, route.fence.metadata_incarnation) or descriptor.table_id != route.fence.table_id) return error.TopologyChanged;
+        if (descriptor.restore != null) return error.GraphConstraintNotReady;
+        const indexes = try std.json.parseFromSliceLeaky(std.json.Value, a, descriptor.indexes_json, .{});
+        if (indexes != .object) return error.InvalidIndexConfig;
+        const incarnation = route.fence.metadata_incarnation orelse return error.TopologyChanged;
+        var identity_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        identity_hash.update("antfly/dag/table/v1");
+        identity_hash.update(&incarnation);
+        identity_hash.update(route.namespace[0..8]);
+        const table_id = identity_hash.finalResult()[0..16].*;
+        var entries = indexes.object.iterator();
+        while (entries.next()) |entry| {
+            try budget.checkpoint();
+            const value = entry.value_ptr.*;
+            if (!local.api_index_metadata.declaresDag(value)) continue;
+            const name = entry.key_ptr.*;
+            const config = try local.metadata_local_index_reconcile.extractIndexConfigJsonForKind(a, name, .graph, value);
+            const generation = local.api_coverage_policy.incarnation(value) orelse local.storage_internal_keys.derivedCoverageGeneration(config);
+            var remaining: usize = DagAuthority.ActivationJobUpdate.max_plan_bytes;
+            const candidate = (try self.readDagActivationControlBounded(a, table, cancellation, ?DagInventory.Command, route, .{
+                .mode = @as(enum { dag_activation_candidate }, .dag_activation_candidate),
+                .dag_candidate = DagEffects.CandidateRequest{ .namespace = route.namespace, .index_name = name, .generation = generation, .config_json = config },
+            }, &remaining)) orelse continue;
+            var snapshot = (try catalog_api.authoritativeTableRoutingSnapshot(a, catalog, table, budget.deadline_ns)) orelse return error.TopologyChanged;
+            defer snapshot.deinit(a);
+            if (!snapshot.has_dag or snapshot.execution != .raft or !snapshot.coversKeyspace() or
+                snapshot.ranges[0].group_id != route.fence.route.group_id) return;
+            const authority_route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[0])));
+            if (!std.meta.eql(route, authority_route)) return error.TopologyChanged;
+            const sources = try a.alloc(DagActivationRoute, snapshot.ranges.len);
+            for (snapshot.ranges, sources) |range, *source| source.* = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
+            var types: std.ArrayList([]const u8) = .empty;
+            for (value.object.get("edge_types").?.array.items) |edge| {
+                const topology = edge.object.get("topology") orelse continue;
+                if (topology == .string and std.mem.eql(u8, topology.string, "dag")) try types.append(a, edge.object.get("name").?.string);
+            }
+            if (types.items.len == 0 or types.items.len > 64 or sources.len > 4096 / types.items.len) return error.GraphConstraintCapacity;
+            std.mem.sort([]const u8, types.items, {}, struct {
+                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
+                    return std.mem.lessThan(u8, lhs, rhs);
+                }
+            }.less);
+            // Inspect every source before acquiring any durable cut. The
+            // ordered scan repeats this validation under its source fence.
+            var source_revisions = std.crypto.hash.sha2.Sha256.init(.{});
+            for (sources) |source| {
+                try budget.checkpoint();
+                var reply_bytes: usize = 32;
+                const revision = try self.readDagActivationControlBounded(a, table, cancellation, u64, source, .{
+                    .mode = @as(enum { dag_activation_candidate }, .dag_activation_candidate),
+                    .dag_candidate = DagEffects.CandidateRequest{ .namespace = source.namespace, .index_name = name, .generation = generation, .config_json = "{}", .preflight_source = true, .return_source_revision = true },
+                }, &reply_bytes);
+                source_revisions.update(&source.namespace);
+                var version: [8]u8 = undefined;
+                std.mem.writeInt(u64, &version, revision, .big);
+                source_revisions.update(&version);
+            }
+            const domains = try a.alloc(DagEffects.ScanDomain, types.items.len);
+            for (types.items, domains) |edge, *domain| {
+                const field = for (value.object.get("edge_types").?.array.items) |definition| {
+                    if (std.mem.eql(u8, definition.object.get("name").?.string, edge))
+                        break if (definition.object.get("field")) |item| switch (item) {
+                            .string => item.string,
+                            .null => null,
+                            else => return error.InvalidIndexConfig,
+                        } else null;
+                } else return error.InvalidIndexConfig;
+                const roots = try a.alloc(DagEffects.ScanRoot, sources.len);
+                for (sources, roots) |source, *root| root.* = .{ .namespace = source.namespace, .index_name = name, .edge_type = edge, .field_name = field, .generation = generation };
+                domain.* = .{ .id = try DagAuthority.domain(table_id, generation, name, edge), .roots = roots };
+            }
+            std.mem.sort(DagEffects.ScanDomain, domains, {}, struct {
+                fn less(_: void, lhs: DagEffects.ScanDomain, rhs: DagEffects.ScanDomain) bool {
+                    return std.mem.lessThan(u8, &lhs.id, &rhs.id);
+                }
+            }.less);
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("antfly/dag/catalog-attempt/v2");
+            hash.update(&source_revisions.finalResult());
+            hash.update(&table_id);
+            hash.update(&candidate.binding.digest);
+            hash.update(&route.namespace);
+            var numbers: [16]u8 = undefined;
+            std.mem.writeInt(u64, numbers[0..8], candidate.binding.epoch, .big);
+            std.mem.writeInt(u64, numbers[8..16], route.fence.topology_epoch, .big);
+            hash.update(&numbers);
+            const manifest = try DagEffects.ScanManifest.init(domains, route.namespace, hash.finalResult());
+            const progress = try self.advanceDagActivationJob(a, table, manifest, route, sources, candidate, &.{.{ .table_identity = table_id, .index_name = name, .edge_types = types.items }}, .{
+                .fence = manifest.fence,
+                .catalog_digest = candidate.binding.digest,
+                .catalog_epoch = candidate.binding.epoch,
+                .owner_epoch = 1,
+            }, cancellation);
+            if (progress.phase == .rejected_cycle or progress.phase == .superseded) continue;
+            return;
+        }
+    }
+
+    const StoredDagActivationPlan = struct {
+        domains: []const DagEffects.ScanDomain,
+        authority_route: DagActivationRoute,
+        source_routes: []const DagActivationRoute,
+        catalog: DagInventory.Command,
+        targets: []const DagInventory.DagActivationTarget,
+    };
+
+    /// Discover unfinished jobs on this authority. The returned slice is
+    /// owned by the caller and ordered by attempt ID.
+    pub fn pendingDagActivationJobsOnRoute(
+        self: *DataServer,
+        allocator: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        after: ?DagAuthority.Digest,
+        cancellation: antfly.db.types.CancellationToken,
+    ) ![]DagAuthority.Digest {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const attempts = try self.readDagActivationControl(arena.allocator(), table_name, cancellation, []DagAuthority.Digest, route, .{
+            .mode = @as(enum { dag_activation_pending_jobs }, .dag_activation_pending_jobs),
+            .dag_pending = .{ .namespace = route.namespace, .after = after },
+        });
+        if (attempts.len > DagAuthority.ActivationJobUpdate.pending_page_size) return error.InvalidDagAuthority;
+        return allocator.dupe(DagAuthority.Digest, attempts);
+    }
+
+    /// Recover a known attempt using only its authority route and identity.
+    pub fn resumeDagActivationJob(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        attempt: DagAuthority.Digest,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !DagEffects.JobProgress {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const scope = .{ .namespace = route.namespace, .attempt = attempt };
+        const raw = (try self.readDagActivationControl(scratch, table_name, cancellation, ?[]const u8, route, .{
+            .mode = @as(enum { dag_activation_job_plan }, .dag_activation_job_plan),
+            .dag_job = scope,
+        })) orelse return error.GraphConstraintNotReady;
+        const plan = try std.json.parseFromSliceLeaky(StoredDagActivationPlan, scratch, raw, .{});
+        if (!std.mem.eql(u8, &route.namespace, &plan.authority_route.namespace))
+            return error.GraphConstraintRevisionChanged;
+        const progress = (try self.readDagActivationControl(scratch, table_name, cancellation, ?DagEffects.JobProgress, route, .{
+            .mode = @as(enum { dag_activation_job_status }, .dag_activation_job_status),
+            .dag_job = scope,
+        })) orelse return error.GraphConstraintNotReady;
+        const manifest = try DagEffects.ScanManifest.init(plan.domains, route.namespace, attempt);
+        const pinned = plan.authority_route.fence;
+        if (route.fence.topology_epoch != pinned.topology_epoch or route.fence.table_id != pinned.table_id or
+            route.fence.metadata_group_id != pinned.metadata_group_id or !std.meta.eql(route.fence.metadata_incarnation, pinned.metadata_incarnation))
+            return error.TopologyChanged;
+        if (route.fence.catalog_revision != pinned.catalog_revision and switch (progress.phase) {
+            .acquire, .scan, .publish => true,
+            else => false,
+        }) {
+            const local = @import("antfly_local_sources");
+            const catalog = self.write_source.catalog;
+            var budget = catalog.budget(null);
+            budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+            budget.cancellation = cancellation;
+            var descriptor = (try @import("../api/table_catalog.zig").tableGroupDescriptorProjectionControlled(scratch, catalog, table_name, route.fence.route.group_id, budget)) orelse return error.TopologyChanged;
+            defer descriptor.deinit(scratch);
+            const observation = descriptor.catalog_observation orelse return error.GraphConstraintNotReady;
+            if (observation.revision != route.fence.catalog_revision or observation.metadata_group_id != pinned.metadata_group_id or
+                !std.meta.eql(observation.metadata_incarnation, pinned.metadata_incarnation) or descriptor.table_id != pinned.table_id)
+                return error.TopologyChanged;
+            if (descriptor.restore != null) return error.GraphConstraintNotReady;
+            const indexes = try std.json.parseFromSliceLeaky(std.json.Value, scratch, descriptor.indexes_json, .{});
+            if (indexes != .object) return error.InvalidIndexConfig;
+            const still_declared = for (plan.domains) |domain| {
+                const root = domain.roots[0];
+                const definition = indexes.object.get(root.index_name) orelse break false;
+                if (!local.api_index_metadata.declaresDag(definition)) break false;
+                const config = try local.metadata_local_index_reconcile.extractIndexConfigJsonForKind(scratch, root.index_name, .graph, definition);
+                const generation = local.api_coverage_policy.incarnation(definition) orelse local.storage_internal_keys.derivedCoverageGeneration(config);
+                if (generation != root.generation or !std.mem.eql(u8, config, try plan.catalog.catalogs.graphConfig(root.index_name, root.generation))) break false;
+            } else true;
+            if (!still_declared) {
+                var abandoned = progress;
+                abandoned.phase = .abandon_catalog;
+                try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+                    .dag_source_fence = .{ .namespace = route.namespace, .action = .activation_job, .fence = manifest.fence, .activation_job = .{ .expected = progress, .next = abandoned } },
+                }, cancellation);
+                return abandoned;
+            }
+        }
+        const sources = try scratch.dupe(DagActivationRoute, plan.source_routes);
+        for (sources) |*source| source.fence.catalog_revision = route.fence.catalog_revision;
+        return self.advanceDagActivationJob(alloc, table_name, manifest, route, sources, plan.catalog, plan.targets, progress, cancellation);
+    }
+
+    /// Resume from the authority's ordered job record. The caller provides the
+    /// pinned plan and an initial progress value for a new attempt.
+    pub fn advanceDagActivationJob(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        manifest: DagEffects.ScanManifest,
+        route: DagActivationRoute,
+        source_routes: []const DagActivationRoute,
+        catalog: DagInventory.Command,
+        targets: []const DagInventory.DagActivationTarget,
+        progress: DagEffects.JobProgress,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !DagEffects.JobProgress {
+        const Port = struct {
+            server: *DataServer,
+            allocator: std.mem.Allocator,
+            table: []const u8,
+            manifest: DagEffects.ScanManifest,
+            route: DagActivationRoute,
+            sources: []const DagActivationRoute,
+            catalog: DagInventory.Command,
+            targets: []const DagInventory.DagActivationTarget,
+            published: bool,
+            cancellation: antfly.db.types.CancellationToken,
+
+            pub fn acquire(p: @This()) !void {
+                try p.server.acquireDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.cancellation);
+            }
+
+            pub fn scan(p: @This(), domain: DagAuthority.Digest, epoch: u64) !bool {
+                return p.server.advanceDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, domain, epoch, p.cancellation);
+            }
+
+            pub fn publish(p: @This(), epoch: u64) !void {
+                try p.server.publishDagActivationOnRoute(p.allocator, p.table, p.manifest, p.route, p.catalog, p.targets, epoch, p.cancellation);
+            }
+
+            pub fn release(p: @This()) !void {
+                if (!p.published) {
+                    try p.server.releaseDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.cancellation);
+                    return;
+                }
+                var scratch = std.heap.ArenaAllocator.init(p.allocator);
+                defer scratch.deinit();
+                const a = scratch.allocator();
+                const producers = try a.alloc(DagAuthority.SourceFenceCommand.Producer, p.targets.len);
+                for (p.targets, producers) |target, *producer| {
+                    const generation = for (p.manifest.domains) |domain| {
+                        if (std.mem.eql(u8, domain.roots[0].index_name, target.index_name)) break domain.roots[0].generation;
+                    } else return error.InvalidDagDomain;
+                    const types = try a.dupe([]const u8, target.edge_types);
+                    std.mem.sort([]const u8, types, {}, struct {
+                        fn less(_: void, left: []const u8, right: []const u8) bool {
+                            return std.mem.lessThan(u8, left, right);
+                        }
+                    }.less);
+                    var fields: std.ArrayList(DagAuthority.SourceFenceCommand.Field) = .empty;
+                    for (p.manifest.domains) |domain| {
+                        const root = domain.roots[0];
+                        if (!std.mem.eql(u8, root.index_name, target.index_name)) continue;
+                        if (root.field_name) |field| try fields.append(a, .{ .edge_type = root.edge_type, .field_name = field });
+                    }
+                    std.mem.sort(DagAuthority.SourceFenceCommand.Field, fields.items, {}, DagAuthority.SourceFenceCommand.Field.before);
+                    const config = try p.catalog.catalogs.graphConfig(target.index_name, generation);
+                    producer.* = .{ .config_json = config, .name = target.index_name, .generation = generation, .table_identity = target.table_identity, .edge_types = types, .fields = if (fields.items.len != 0) fields.items else null };
+                }
+                try p.server.setDagActivationFencesOnRoutes(a, p.table, p.manifest, p.route, p.sources, .release, .{ .authority_namespace = p.route.namespace, .producers = producers }, p.cancellation);
+            }
+        };
+        if (!std.mem.eql(u8, &manifest.authority_namespace, &route.namespace) or
+            !std.meta.eql(progress.fence, manifest.fence)) return error.GraphConstraintRevisionChanged;
+        if (!std.mem.eql(u8, &progress.catalog_digest, &catalog.binding.digest) or progress.catalog_epoch != catalog.binding.epoch)
+            return error.GraphConstraintRevisionChanged;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const current = try self.readDagActivationControl(arena.allocator(), table_name, cancellation, ?DagEffects.JobProgress, route, .{
+            .mode = @as(enum { dag_activation_job_status }, .dag_activation_job_status),
+            .dag_job = .{ .namespace = route.namespace, .attempt = manifest.fence.activation },
+        });
+        if (current == null) {
+            const scratch = arena.allocator();
+            _ = try planDagActivationRoutes(scratch, manifest, route, source_routes);
+            _ = try DagInventory.planDagActivationPublication(scratch, manifest, catalog, targets, progress.owner_epoch);
+            const source_catalog = self.write_source.catalog;
+            const deadline = source_catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+            var footprint = try @import("../api/table_catalog.zig").routedSpanSnapshotUntil(scratch, source_catalog, table_name, "", "", source_catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+            defer footprint.deinit(scratch);
+            if (footprint.table_id != route.fence.table_id or footprint.topology_epoch != route.fence.topology_epoch or
+                footprint.catalog_revision != route.fence.catalog_revision or footprint.metadata_group_id != route.fence.metadata_group_id or
+                !std.meta.eql(footprint.metadata_incarnation, route.fence.metadata_incarnation))
+                return error.TopologyChanged;
+            var namespaces: std.AutoHashMapUnmanaged([24]u8, usize) = .empty;
+            defer namespaces.deinit(scratch);
+            for (footprint.routes, 0..) |group, index| {
+                var identity: [24]u8 = undefined;
+                std.mem.writeInt(u64, identity[0..8], group.identity_namespace.table_id, .big);
+                std.mem.writeInt(u64, identity[8..16], group.identity_namespace.shard_id, .big);
+                std.mem.writeInt(u64, identity[16..24], group.identity_namespace.range_id, .big);
+                const slot = try namespaces.getOrPut(scratch, identity);
+                if (slot.found_existing) return error.TopologyChanged;
+                slot.value_ptr.* = index;
+            }
+            const visited = try scratch.alloc(bool, footprint.routes.len);
+            for (manifest.domains) |domain| {
+                if (domain.roots.len != namespaces.count()) return error.TopologyChanged;
+                @memset(visited, false);
+                for (domain.roots) |root| {
+                    const slot = namespaces.get(root.namespace) orelse return error.TopologyChanged;
+                    if (visited[slot]) return error.TopologyChanged;
+                    visited[slot] = true;
+                }
+            }
+        }
+        const next = if (current) |previous|
+            try previous.advance(manifest, catalog.binding.digest, catalog.binding.epoch, Port{
+                .server = self,
+                .allocator = alloc,
+                .table = table_name,
+                .manifest = manifest,
+                .route = route,
+                .sources = source_routes,
+                .catalog = catalog,
+                .targets = targets,
+                .published = previous.phase == .release,
+                .cancellation = cancellation,
+            })
+        else
+            progress;
+        if (!std.meta.eql(current, @as(?DagEffects.JobProgress, next))) {
+            const plan_json = if (current == null) try std.json.Stringify.valueAlloc(arena.allocator(), StoredDagActivationPlan{
+                .domains = manifest.domains,
+                .authority_route = route,
+                .source_routes = source_routes,
+                .catalog = catalog,
+                .targets = targets,
+            }, .{ .emit_strings_as_arrays = true }) else null;
+            try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
+                .dag_source_fence = .{
+                    .namespace = route.namespace,
+                    .action = .activation_job,
+                    .fence = manifest.fence,
+                    .activation_job = .{ .expected = current, .next = next, .plan_json = plan_json },
+                },
+            }, cancellation);
+        }
+        return next;
+    }
+
     fn localRaftBatchGroupRoutedWithCancellation(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -16504,7 +17901,7 @@ pub const DataServer = struct {
         // artifact admission is a catalog-only command with no row timestamp.
         // A wall-clock override would change either command's replay contract.
         if (proposal_req.logical_publication_control != null or proposal_req.logical_publication_gc != null) return proposal_req;
-        if (proposal_req.merge_page != null or proposal_req.online_source != null or proposal_req.artifact_catalog != null or proposal_req.artifact_publication != null or proposal_req.artifact_publication_transport != null or proposal_req.row_policy_publication != null or proposal_req.group_source != null or proposal_req.sql_lock != null or proposal_req.resolver_review != null or proposal_req.leann_record != null or proposal_req.context_dependency != null) return proposal_req;
+        if (proposal_req.dag_source_fence != null or proposal_req.merge_page != null or proposal_req.online_source != null or proposal_req.artifact_catalog != null or proposal_req.artifact_publication != null or proposal_req.artifact_publication_transport != null or proposal_req.row_policy_publication != null or proposal_req.group_source != null or proposal_req.sql_lock != null or proposal_req.resolver_review != null or proposal_req.leann_record != null or proposal_req.context_dependency != null) return proposal_req;
         // DB.batch treats zero as "read realtime now". Materialize that value
         // once before any forwarding or Raft encoding so every replica applies
         // identical document versions and TTL deadlines. Preserve zero as the
@@ -16595,6 +17992,8 @@ pub const DataServer = struct {
     }
 
     fn raftBatchRequestForActiveProtocol(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
+        if (batchRequiresDagConstraintProtocol(req) and active_protocol_version < @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version)
+            return error.Unavailable;
         if (req.transaction) |mutation| if (mutation == .prepare and mutation.prepare.completion_owner != null) {
             // These inputs were frozen before BEGIN. Proposal admission must
             // not choose a new timestamp or document-version interpretation.
@@ -16618,6 +18017,20 @@ pub const DataServer = struct {
         return proposal;
     }
 
+    fn batchRequiresDagConstraintProtocol(req: antfly.db.types.BatchRequest) bool {
+        if (req.artifact_publication_transport) |upload| {
+            if (upload.action == .discard) return true;
+        }
+        if (req.dag_source_fence != null) return true;
+        if (req.artifact_catalog) |catalog| if (catalog.dag_activations != null) return true;
+        if (req.transaction) |txn| switch (txn) {
+            .prepare => |prepare| return prepare.dag_domains.len != 0 or prepare.dag_source_seal_version != null or prepare.dag_source_provisional,
+            .resolve => |resolve| return resolve.dag_source_acceptances.len != 0 or resolve.dag_publication_cycle,
+            else => {},
+        };
+        return false;
+    }
+
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
@@ -16627,6 +18040,7 @@ pub const DataServer = struct {
         if (forwarding.externalTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
         if (req.relational_index_owner_control != null) required = @max(required, data_raft_batch.index_owner_control_protocol_version);
+        if (batchRequiresDagConstraintProtocol(req)) required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version);
         return required;
     }
 
@@ -51849,6 +53263,165 @@ fn consumerTests() type {
                 invalid.writes = &.{.{ .key = "ordinary", .value = "{}" }};
                 try std.testing.expectError(error.InvalidBatchRequest, antfly.db.types.validateGraphEndpointCleanupCommand(invalid));
             }
+        }
+
+        test "DAG write owner discovery skips read-only cohorts and respects cancellation" {
+            var server: DataServer = undefined;
+            const Cancelled = struct {
+                fn check(_: *const anyopaque) bool {
+                    return true;
+                }
+            };
+            const context: u8 = 0;
+            const cancellation: antfly.db.types.CancellationToken = .{ .ptr = &context, .is_cancelled_fn = Cancelled.check };
+            const deadline = DataServer.GraphReadDeadline.init(&server, cancellation, null);
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, DataServer.classifyDagEvidenceError(&deadline, error.RaftBatchWriteOutcomeUnknown));
+            try std.testing.expectEqual(error.GraphCycle, DataServer.classifyDagEvidenceError(&deadline, error.GraphCycle));
+            try std.testing.expectEqual(error.Cancelled, DataServer.classifyDagEvidenceError(&deadline, error.Timeout));
+            const owners = try server.discoverDagOwnersForWrite(std.testing.allocator, "docs", undefined, &.{}, @splat(1), cancellation);
+            try std.testing.expectEqual(@as(usize, 0), owners.len);
+            try std.testing.expectError(error.Canceled, server.discoverDagOwnersForWrite(
+                std.testing.allocator,
+                "docs",
+                undefined,
+                &.{3},
+                @splat(1),
+                cancellation,
+            ));
+        }
+
+        test "hosted DAG activation rejects a route for a different authority root" {
+            const manifest = try DataServer.DagEffects.ScanManifest.init(&.{.{
+                .id = @splat(2),
+                .roots = &.{.{ .namespace = @splat(3), .index_name = "g", .edge_type = "R", .generation = 1 }},
+            }}, @splat(3), @splat(4));
+            var server: DataServer = undefined;
+            const resolver = server.dagSourceResolver();
+            try std.testing.expectError(error.InvalidBatchRequest, server.sealDagSourceOnRoute(
+                std.testing.allocator,
+                "docs",
+                undefined,
+                @splat(4),
+                undefined,
+                0,
+                .none,
+            ));
+            try std.testing.expectEqual(DataServer.DagKernelAbi.statusFromError(error.InvalidBatchRequest), resolver.resolve(
+                resolver.ptr,
+                std.testing.allocator,
+                "docs",
+                undefined,
+                @splat(4),
+                undefined,
+                0,
+                &.{},
+            ));
+            var planning: DataServer.DagVotePlanning = .{ .server = &server, .table = "docs", .source_routes = &.{} };
+            const planner = planning.planner();
+            try std.testing.expectError(error.TopologyChanged, planner.plan(planner.ptr, std.testing.allocator, "other", undefined, @splat(4), undefined));
+            try std.testing.expectError(error.InvalidDagMutation, server.planDagAuthorityVote(
+                std.testing.allocator,
+                "docs",
+                undefined,
+                @splat(2),
+                @splat(4),
+                &.{},
+                .none,
+            ));
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, server.advanceDagActivationJob(
+                std.testing.allocator,
+                "docs",
+                manifest,
+                .{ .namespace = @splat(9), .fence = undefined },
+                &.{},
+                .{ .namespace = @splat(3), .binding = .{ .epoch = 0, .digest = @splat(0), .semantic_digest = @splat(0) }, .catalogs = .{} },
+                &.{},
+                .{ .fence = manifest.fence, .catalog_digest = @splat(0), .catalog_epoch = 0, .owner_epoch = 1 },
+                .none,
+            ));
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, server.acquireDagActivationOnRoutes(
+                std.testing.allocator,
+                "docs",
+                manifest,
+                .{ .namespace = @splat(9), .fence = undefined },
+                &.{},
+                .none,
+            ));
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, server.publishDagActivationOnRoute(
+                std.testing.allocator,
+                "docs",
+                manifest,
+                .{ .namespace = @splat(9), .fence = undefined },
+                undefined,
+                &.{},
+                1,
+                .none,
+            ));
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, server.releaseDagActivationOnRoutes(
+                std.testing.allocator,
+                "docs",
+                manifest,
+                .{ .namespace = @splat(9), .fence = undefined },
+                &.{},
+                .none,
+            ));
+            try std.testing.expectError(error.GraphConstraintRevisionChanged, server.advanceDagActivationOnRoutes(
+                std.testing.allocator,
+                "docs",
+                manifest,
+                .{ .namespace = @splat(9), .fence = undefined },
+                &.{},
+                @splat(2),
+                1,
+                .none,
+            ));
+        }
+
+        test "raft DAG source rejection aborts prepare without discarding a committed resolution" {
+            const Failure = RaftTableApplyStateMachine.ExpectedApplyFailure;
+            const prepare: antfly.db.types.BatchRequest = .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
+            try std.testing.expectEqual(@as(?Failure, .GraphConstraintNotReady), Failure.forRequest(error.GraphConstraintNotReady, prepare));
+            const resolve: antfly.db.types.BatchRequest = .{ .transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .committed, .commit_version = 1 } } };
+            try std.testing.expectEqual(@as(?Failure, null), Failure.forRequest(error.GraphConstraintNotReady, resolve));
+            var seal = prepare;
+            seal.transaction.?.prepare.dag_source_seal_version = 2;
+            seal.transaction.?.prepare.dag_publication_upload = .{
+                .upload = .{ .namespace = @splat(1), .digest = @splat(2), .root = @splat(3), .created_index = 1 },
+                .source_binding_digest = @splat(4),
+            };
+            for ([_]anyerror{ error.GraphConstraintRevisionChanged, error.EnrichmentSourceChanged, error.ArtifactCatalogDrift }) |reason| {
+                try std.testing.expectEqual(@as(?Failure, .GraphConstraintRevisionChanged), Failure.forRequest(reason, seal));
+                try std.testing.expectEqual(@as(?Failure, null), Failure.forRequest(reason, resolve));
+            }
+            try std.testing.expectEqual(@as(?Failure, .GraphConstraintCapacity), Failure.forRequest(error.GraphConstraintCapacity, seal));
+            try std.testing.expectEqual(@as(?Failure, null), Failure.forRequest(error.ArtifactCatalogCorrupt, seal));
+        }
+
+        test "raft DAG source fence waits for a compatible protocol without assigning document versions" {
+            const dag = @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version;
+            const request: antfly.db.types.BatchRequest = .{ .dag_source_fence = .{
+                .namespace = @splat(1),
+                .action = .acquire,
+                .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+            } };
+            try std.testing.expectEqual(dag, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            try std.testing.expectError(error.Unavailable, DataServer.raftBatchRequestForActiveProtocol(request, dag - 1, 999));
+            try std.testing.expectEqualDeep(request, try DataServer.raftBatchRequestForActiveProtocol(request, dag, 999));
+        }
+
+        test "raft DAG upload discard requires the DAG quorum protocol" {
+            const dag = @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version;
+            const request: antfly.db.types.BatchRequest = .{ .artifact_publication_transport = .{
+                .action = .discard,
+                .namespace = @splat(1),
+                .publication_digest = @splat(2),
+                .manifest_root = @splat(3),
+                .created_index = 4,
+                .aborted_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
+            } };
+            try std.testing.expectEqual(dag, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            try std.testing.expectError(error.Unavailable, DataServer.raftBatchRequestForActiveProtocol(request, dag - 1, 999));
+            try std.testing.expectEqualDeep(request, try DataServer.raftBatchRequestForActiveProtocol(request, dag, 999));
         }
 
         test "data raft ordered history completion HTTP treats malformed mutation replies as unknown" {

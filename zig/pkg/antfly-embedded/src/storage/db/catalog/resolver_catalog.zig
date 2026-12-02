@@ -85,7 +85,8 @@ pub const resolver_pin_index_reader_version: u32 = 29;
 pub const decider_cascade_reader_version: u32 = 30;
 pub const cascade_agreement_reader_version: u32 = 31;
 pub const candidate_key_prefix_reader_version: u32 = 32;
-pub const supported_reader_version: u32 = candidate_key_prefix_reader_version;
+pub const dag_constraint_reader_version: u32 = 33;
+pub const supported_reader_version: u32 = dag_constraint_reader_version;
 
 const reader_version_encodings = blk: {
     @setEvalBranchQuota(10000);

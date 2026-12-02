@@ -134,6 +134,7 @@ pub const ForeignSource = types.ForeignSource;
 pub const GlobalStatefulQueryRequest = types.GlobalStatefulQueryRequest;
 pub const GraphAnchorFilterRequiresIndexError = types.GraphAnchorFilterRequiresIndexError;
 pub const GraphCatalogEntry = types.GraphCatalogEntry;
+pub const GraphConstraintWriteError = types.GraphConstraintWriteError;
 pub const GraphDefinition = types.GraphDefinition;
 pub const GraphDefinitionUpdate = types.GraphDefinitionUpdate;
 pub const GraphDistinctBudgetExceededError = types.GraphDistinctBudgetExceededError;

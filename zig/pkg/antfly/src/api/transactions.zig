@@ -4612,6 +4612,10 @@ pub fn confirmedAbortCause(err: anyerror) ?error{ RowPolicyDenied, StorageReadTe
 
 pub fn classifyCommitRejection(first_attempt: bool, err: anyerror) CommitRejection {
     if (confirmedAbortCause(err) != null) return .confirmed;
+    switch (err) {
+        error.TransactionPrepareAbortedGraphCycle, error.TransactionPrepareAbortedGraphCapacity, error.TransactionPrepareAbortedGraphUnavailable => return .confirmed,
+        else => {},
+    }
     if (err == error.CatalogGenerationChanged) return .ambiguous;
     const rejected = switch (err) {
         error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged, error.TransactionTooLarge, error.InvalidBatchRequest, error.InvalidArgument, error.InvalidGraphEdges, error.UnsupportedTransformOperation, error.TopologyChanged, error.DecisionConflict, error.DocIdentityNamespaceMismatch, error.UnsupportedOperation, error.TableNotFound, error.UnknownGroup => true,
@@ -15757,9 +15761,10 @@ test "SQL pgwire native commit rejection requires a fresh execution" {
     }
     inline for (.{ true, false }) |fresh| try std.testing.expectEqual(CommitRejection.ambiguous, classifyCommitRejection(fresh, error.CatalogGenerationChanged));
     inline for (.{ true, false }) |first| {
-        inline for (.{ error.TransactionPrepareAbortedRowPolicyDenied, error.TransactionPrepareAbortedUnavailable }) |err|
+        inline for (.{ error.TransactionPrepareAbortedRowPolicyDenied, error.TransactionPrepareAbortedUnavailable, error.TransactionPrepareAbortedGraphCycle, error.TransactionPrepareAbortedGraphCapacity, error.TransactionPrepareAbortedGraphUnavailable }) |err|
             try std.testing.expectEqual(CommitRejection.confirmed, classifyCommitRejection(first, err));
         try std.testing.expectEqual(CommitRejection.none, classifyCommitRejection(first, error.AbortDecisionNotDurable));
+        try std.testing.expectEqual(CommitRejection.none, classifyCommitRejection(first, error.GraphCycle));
     }
     try std.testing.expectEqual(CommitRejection.none, classifyCommitRejection(true, error.CommitDecisionUnknown));
     const session: Session = .{ .txn_id = @splat(1), .owner_node_id = 0, .begin_timestamp = 1, .last_touched_timestamp = 1, .sync_level = .write, .commit_execution_started = true };

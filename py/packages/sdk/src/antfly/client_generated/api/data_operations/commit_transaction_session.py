@@ -7,6 +7,7 @@ import httpx
 from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.error import Error
+from ...models.graph_constraint_write_error import GraphConstraintWriteError
 from ...models.transaction_commit_request import TransactionCommitRequest
 from ...models.transaction_session_commit_response import TransactionSessionCommitResponse
 from ...models.transaction_write_error import TransactionWriteError
@@ -38,7 +39,7 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Error | TransactionWriteError | TransactionSessionCommitResponse | str | None:
+) -> Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str | None:
     if response.status_code == 200:
         response_200 = TransactionSessionCommitResponse.from_dict(response.json())
 
@@ -98,20 +99,28 @@ def _parse_response(
         if response.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/plain":
             return response.text
 
-        def _parse_response_503(data: object) -> Error | TransactionWriteError:
+        def _parse_response_503(data: object) -> Error | GraphConstraintWriteError | TransactionWriteError:
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                response_503_type_0 = TransactionWriteError.from_dict(data)
+                response_503_type_0 = GraphConstraintWriteError.from_dict(data)
 
                 return response_503_type_0
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                response_503_type_1 = TransactionWriteError.from_dict(data)
+
+                return response_503_type_1
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            response_503_type_1 = Error.from_dict(data)
+            response_503_type_2 = Error.from_dict(data)
 
-            return response_503_type_1
+            return response_503_type_2
 
         response_503 = _parse_response_503(response.json())
 
@@ -125,7 +134,7 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[Error | TransactionWriteError | TransactionSessionCommitResponse | str]:
+) -> Response[Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -139,7 +148,7 @@ def sync_detailed(
     *,
     client: AuthenticatedClient,
     body: TransactionCommitRequest | Unset = UNSET,
-) -> Response[Error | TransactionWriteError | TransactionSessionCommitResponse | str]:
+) -> Response[Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str]:
     """Commit a transaction session
 
     Args:
@@ -160,7 +169,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Error | TransactionWriteError | TransactionSessionCommitResponse | str]
+        Response[Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str]
     """
 
     kwargs = _get_kwargs(
@@ -180,7 +189,7 @@ def sync(
     *,
     client: AuthenticatedClient,
     body: TransactionCommitRequest | Unset = UNSET,
-) -> Error | TransactionWriteError | TransactionSessionCommitResponse | str | None:
+) -> Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str | None:
     """Commit a transaction session
 
     Args:
@@ -201,7 +210,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Error | TransactionWriteError | TransactionSessionCommitResponse | str
+        Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str
     """
 
     return sync_detailed(
@@ -216,7 +225,7 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient,
     body: TransactionCommitRequest | Unset = UNSET,
-) -> Response[Error | TransactionWriteError | TransactionSessionCommitResponse | str]:
+) -> Response[Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str]:
     """Commit a transaction session
 
     Args:
@@ -237,7 +246,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Error | TransactionWriteError | TransactionSessionCommitResponse | str]
+        Response[Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str]
     """
 
     kwargs = _get_kwargs(
@@ -255,7 +264,7 @@ async def asyncio(
     *,
     client: AuthenticatedClient,
     body: TransactionCommitRequest | Unset = UNSET,
-) -> Error | TransactionWriteError | TransactionSessionCommitResponse | str | None:
+) -> Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str | None:
     """Commit a transaction session
 
     Args:
@@ -276,7 +285,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Error | TransactionWriteError | TransactionSessionCommitResponse | str
+        Error | GraphConstraintWriteError | TransactionWriteError | TransactionSessionCommitResponse | str
     """
 
     return (

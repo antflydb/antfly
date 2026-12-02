@@ -3241,6 +3241,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalLookupErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (@import("dag_errors.zig").classify(err)) |reason| return textResponse(ctx, 409, @errorName(reason));
         if (@import("seed_planning.zig").rejectionFromName(@errorName(err))) |reason| return textResponse(ctx, if (reason == error.VersionConflict) 409 else 400, @errorName(reason));
         if (err == error.AuthoritativeLookupMissing) {
             try ctx.setHeader(metadata_api.read_index_absence_header, metadata_api.read_index_absence_value);
@@ -3945,12 +3946,11 @@ pub const AntflyApiHandler = struct {
             lookup_options.opts.row_policy_principal_proof = token;
             lookup_options.opts.row_policy_database = decoded_policy_database.?;
         }
-        if (lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
+        if (lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
         {
-            // A legacy unauthenticated internal peer must never gain the
-            // hidden, unfenced receipt capability merely by setting a query
-            // parameter. Public route middleware is not sufficient here.
+            // These controls require a service credential even on the legacy
+            // internal lookup route.
             const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
             var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
             defer identity.deinit(self.api_server.alloc);
@@ -4651,6 +4651,7 @@ pub const AntflyApiHandler = struct {
         // A Raft apply can reject validation after proposal. Preserve its typed
         // reason, without claiming the operation was never proposed. The
         // coordinator still has to establish an authoritative abort.
+        if (@import("dag_errors.zig").classify(err)) |reason| return textResponse(ctx, 409, @errorName(reason));
         if (@import("external_transaction_errors.zig").classify(err)) |reason| return textResponse(ctx, 409, @errorName(reason));
         if (@import("source_transaction_errors.zig").classify(err)) |reason|
             return textResponse(ctx, @import("source_transaction_errors.zig").status(reason), @errorName(reason));
@@ -5511,9 +5512,10 @@ pub const AntflyApiHandler = struct {
             else => textResponse(ctx, 500, "internal server error"),
         };
         defer input.deinit(ctx.allocator);
-        if (batch_api.requiresCompletionProtocol(input.req)) {
-            // Completion v2 has no released unauthenticated transport. The
-            // legacy rolling-upgrade allowance must not grant this authority.
+        const dag_resolution = if (input.req.transaction) |txn| txn == .resolve and txn.resolve.dag_source_acceptances.len != 0 else false;
+        if (batch_api.requiresCompletionProtocol(input.req) or dag_resolution) {
+            // Completion commands and DAG receipts require service authority
+            // even when legacy Raft forwarding allows unauthenticated peers.
             const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
             var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
             defer identity.deinit(self.api_server.alloc);
@@ -5526,10 +5528,13 @@ pub const AntflyApiHandler = struct {
         var seed_collector = public_table_http.SeedCollector{ .alloc = ctx.allocator };
         defer seed_collector.deinit();
         var routed_req = input.req;
-        if (routed_req.transaction == null) routed_req.seed_report = seed_collector.sink();
+        if (routed_req.transaction == null and (routed_req.writes.len != 0 or routed_req.transforms.len != 0))
+            routed_req.seed_report = seed_collector.sink();
+        var request = operationContext(ctx, null);
+        request.internal_dag_source_resolution = dag_resolution;
         const result = self.internalGroupOperations().routedBatch(
             ctx.allocator,
-            operationContext(ctx, null),
+            request,
             params.group_id,
             params.table_name,
             routed_req,
@@ -5609,6 +5614,8 @@ pub const AntflyApiHandler = struct {
         err: internal_group_operations.Error,
         phase: InternalTxnPhase,
     ) !httpx.Response {
+        if (@import("dag_errors.zig").classify(err)) |reason|
+            return textResponse(ctx, 409, @errorName(reason));
         if (@import("external_transaction_errors.zig").classify(err)) |reason| return textResponse(ctx, 409, @errorName(reason));
         if (@import("source_transaction_errors.zig").classify(err)) |reason|
             return textResponse(ctx, @import("source_transaction_errors.zig").status(reason), @errorName(reason));
@@ -5685,6 +5692,8 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid transaction request");
         };
         defer distributed_txn.freeTxnPrepareRequest(ctx.allocator, &input);
+        if (input.req.dag_domains.len != 0 or input.req.dag_source_provisional)
+            self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
         if (input.route_fence) |fence| if (fence.route.execution == .native_local) {
             if (input.req.asBatch(input.txn_id, input.topology_epoch).externalActivationOwner() != null) {
                 self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
@@ -7029,6 +7038,24 @@ pub const AntflyApiHandler = struct {
         };
     }
 
+    fn commitPublicTransactionMutation(
+        self: *AntflyApiHandler,
+        alloc: std.mem.Allocator,
+        identity: ?AuthenticatedIdentity,
+        context: operation_contract.RequestContext,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync: db_mod.types.SyncLevel,
+        mode: CommitResponseMode,
+        writer: table_writes.TableWriteSource,
+    ) !?distributed_txn.CommitOutcome {
+        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self.api_server, alloc, identity, context, tables, sync)) |outcome|
+            return outcome;
+        return switch (mode) {
+            .transaction => writer.commitTransactionWithCancellation(alloc, tables, sync, context.cancellation),
+            .multi_batch => writer.commitBatchWithCancellation(alloc, tables, sync, context.cancellation),
+        };
+    }
+
     fn executeCommitRequestInner(
         self: *AntflyApiHandler,
         ctx: *httpx.Context,
@@ -7091,10 +7118,7 @@ pub const AntflyApiHandler = struct {
         // as the single-table and SQL-session commit paths already do.
         const signed = self.api_server.signCurrentRowPolicyMutationParticipants(alloc, prepared.tables, commit_request) catch |err|
             return self.transactionPreparationError(ctx, err);
-        const outcome = ((switch (response_mode) {
-            .transaction => source.commitTransactionWithCancellation(alloc, signed, commit_req.sync_level, commit_request.cancellation),
-            .multi_batch => source.commitBatchWithCancellation(alloc, signed, commit_req.sync_level, commit_request.cancellation),
-        }) catch |err| switch (err) {
+        const outcome = (self.commitPublicTransactionMutation(alloc, authenticated_identity, commit_request, signed, commit_req.sync_level, response_mode, source) catch |err| switch (err) {
             error.ChangefeedCapabilityUnsupported => return textResponse(ctx, 503, "transaction capability unavailable"),
             error.TransactionTooLarge => return textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.InvalidBatchRequest,
@@ -7216,6 +7240,9 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
             },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return self.transactionPreparationError(ctx, err),
+            error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return ctx.status(409).json(.{ .status = "aborted", .@"error" = "graph_cycle", .code = "graph_cycle", .message = "The relationship changes would create a cycle.", .retryable = false }),
+            error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_capacity", .code = "graph_constraint_capacity", .message = "Graph validation exceeded its work budget.", .retryable = true }),
+            error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_not_ready", .code = "graph_constraint_not_ready", .message = "Graph validation is temporarily unavailable.", .retryable = true }),
             error.TransactionPrepareAbortedRowPolicyDenied => return ctx.status(403).json(.{ .status = "aborted", .@"error" = "row_policy_denied", .code = "row_policy_denied", .message = "Row policy denied the write.", .retryable = false }),
             error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "transaction_precommit_aborted", .code = "transaction_precommit_aborted", .message = "Transaction admission or preparation unavailable.", .retryable = true }),
             error.AbortDecisionNotDurable, error.TransactionBeginFailed => {
@@ -8058,6 +8085,9 @@ pub const AntflyApiHandler = struct {
                 self.api_server.txn_sessions.publishAbortAndRetireForMutation(alloc, guard, if (rejection == .fresh) execution_plan.?.publication else null) catch return textResponse(ctx, 503, "transaction rejection persistence unavailable; reconcile this transaction id before retrying");
             }
             break :rejected switch (err) {
+                error.TransactionPrepareAbortedGraphCycle => return ctx.status(409).json(.{ .transaction_id = transaction_id, .status = "aborted", .@"error" = "graph_cycle", .code = "graph_cycle", .message = "The relationship changes would create a cycle.", .retryable = false }),
+                error.TransactionPrepareAbortedGraphCapacity => return ctx.status(503).json(.{ .transaction_id = transaction_id, .status = "aborted", .@"error" = "graph_constraint_capacity", .code = "graph_constraint_capacity", .message = "Graph validation exceeded its work budget.", .retryable = true }),
+                error.TransactionPrepareAbortedGraphUnavailable => return ctx.status(503).json(.{ .transaction_id = transaction_id, .status = "aborted", .@"error" = "graph_constraint_not_ready", .code = "graph_constraint_not_ready", .message = "Graph validation is temporarily unavailable.", .retryable = true }),
                 error.TransactionPrepareAbortedRowPolicyDenied => return ctx.status(403).json(.{ .transaction_id = transaction_id, .status = "aborted", .@"error" = "row_policy_denied", .code = "row_policy_denied", .message = "Row policy denied the write.", .retryable = false }),
                 error.PreDispatchDecisionAdmissionUnavailable => return ctx.status(503).json(.{ .transaction_id = transaction_id, .status = "aborted", .@"error" = "transaction_precommit_aborted", .code = "transaction_precommit_aborted", .message = "Metadata decision admission unavailable.", .retryable = true }),
                 error.TransactionPrepareAbortedUnavailable => return ctx.status(503).json(.{ .transaction_id = transaction_id, .status = "aborted", .@"error" = "transaction_precommit_aborted", .code = "transaction_precommit_aborted", .message = "Commit preparation temporarily unavailable.", .retryable = true }),
@@ -15945,7 +15975,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
     defer canceled_transaction_parsed.deinit();
     try std.testing.expectEqualStrings("committed_visibility_pending", canceled_transaction_parsed.value.status);
     try std.testing.expectEqual(@as(usize, 2), writes.cancellation_transaction_calls);
-    for ([_]anyerror{ error.TransactionPrepareAbortedRowPolicyDenied, error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable }, [_]u16{ 403, 503, 503 }) |failure, status_code| {
+    for ([_]anyerror{ error.TransactionPrepareAbortedRowPolicyDenied, error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable, error.GraphCycle, error.GraphConstraintCapacity, error.GraphConstraintNotReady }, [_]u16{ 403, 503, 503, 409, 503, 503 }, [_][]const u8{ "row_policy_denied", "transaction_precommit_aborted", "transaction_precommit_aborted", "graph_cycle", "graph_constraint_capacity", "graph_constraint_not_ready" }) |failure, status_code, code| {
         writes.rejection = failure;
         for ([_][]const u8{ batch_url, transaction_url }, [_][]const u8{ batch_body, transaction_body }) |url, body| {
             var denied = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
@@ -15957,7 +15987,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
             try std.testing.expectEqualStrings("aborted", parsed_error.value.status);
             try std.testing.expectEqualStrings(parsed_error.value.code, parsed_error.value.@"error");
             try std.testing.expectEqual(status_code == 503, parsed_error.value.retryable);
-            try std.testing.expectEqualStrings(if (status_code == 503) "transaction_precommit_aborted" else "row_policy_denied", parsed_error.value.code);
+            try std.testing.expectEqualStrings(code, parsed_error.value.code);
         }
     }
 }

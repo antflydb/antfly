@@ -98,6 +98,7 @@ test "distributed txn range guard wire preserves absent and exact counters" {
 }
 
 const PrepareExtensions = struct {
+    dag_domains: []const db_mod.types.DagDomainPrepare = &.{},
     commit_requires: ?db_mod.types.CommitRequires = null,
     normalized_graph_rows: bool = false,
     graph_writes: []const db_mod.types.GraphEdgeWrite = &.{},
@@ -1285,7 +1286,48 @@ test "distributed txn local participant prepare preserves the guarded catalog ro
 
 pub const ExecuteResult = contract.ExecuteResult;
 
+/// The routed owner can materialize authority votes after the source phase.
+pub const DagVotePlanner = struct {
+    ptr: *anyopaque,
+    plan: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, db_mod.types.DagDomainPrepare) anyerror!db_mod.types.DagDomainPrepare,
+};
+
+// The data runtime and API kernel compile separately. Encode errors in the
+// owning component before returning across a configured callback.
+const dag_port_abi = @import("kernel_abi.zig");
+const DagPortStatus = dag_port_abi.Status;
+
+fn checkDagPort(status: DagPortStatus) !void {
+    if (!status.isOk()) return dag_port_abi.errorFromStatus(status);
+}
+
+pub const DagOwnerDiscovery = struct {
+    ptr: *anyopaque,
+    discover: *const fn (*anyopaque, std.mem.Allocator, []const u8, table_catalog.AuthoritativeTableRoutingSnapshot, []const u64, db_mod.types.TxnId, db_mod.types.CancellationToken, *[]const contract.DagOwnerPrepare) DagPortStatus,
+
+    pub const Request = struct {
+        port: ?DagOwnerDiscovery,
+        transaction: db_mod.types.TxnId,
+        cancellation: db_mod.types.CancellationToken,
+    };
+};
+
+pub const ExternalDagPreparation = struct {
+    ptr: *anyopaque,
+    discover: ?DagOwnerDiscovery = null,
+    seal: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) DagPortStatus,
+    plan: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, []const ExternalParticipant, *[]const db_mod.types.DagDomainPrepare) DagPortStatus,
+};
+
+pub const DagSourceResolver = struct {
+    ptr: *anyopaque,
+    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
+    abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
+};
+
 pub const ExecuteOptions = struct {
+    dag_vote_planner: ?DagVotePlanner = null,
+    dag_source_resolver: ?DagSourceResolver = null,
     external_deadline_ns: ?u64 = null,
     completion: ?@import("completion_admission.zig").Coordinator = null,
     completion_context: @import("antfly_local_sources").api_operation.RequestContext = .{},
@@ -1322,6 +1364,8 @@ const history_completion = completion_admission.Prepared;
 
 pub const ExternalAuthority = struct {
     ptr: *anyopaque,
+    dag_preparation: ?ExternalDagPreparation = null,
+    dag_source_resolver: ?DagSourceResolver = null,
     read: *const fn (*anyopaque, std.mem.Allocator, [16]u8) anyerror!?ExternalRecord,
     admit: *const fn (*anyopaque, std.mem.Allocator, ExternalIdentity, []const ExternalParticipant) anyerror!ExternalRecord,
     advance: *const fn (*anyopaque, std.mem.Allocator, ExternalRecord, ExternalAction) anyerror!ExternalRecord,
@@ -1414,12 +1458,63 @@ pub const ExternalPreparation = struct {
     history: ?history_completion = null,
 
     pub fn init(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest) !ExternalPreparation {
+        return initWithDagDiscovery(a, catalog, tables, null);
+    }
+
+    pub fn initWithDagDiscovery(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, discovery: ?DagOwnerDiscovery.Request) !ExternalPreparation {
         if (try contract.transactionProducer(tables) == .legacy_cdc) return error.ChangefeedCapabilityUnsupported;
-        const participants = try buildParticipantTxns(a, catalog, tables, true);
+        const participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, discovery);
         // The metadata decision owner supplies provenance for this lane.
         // Ordered-history producer flags belong to data-owned completion.
         for (participants.items) |*participant| participant.source_producer = .unlabelled;
         return fromParticipants(a, participants);
+    }
+
+    pub const GeneratedAuthority = struct {
+        route: metadata_api.CatalogRouteFence,
+        domains: []const [32]u8,
+    };
+
+    pub fn initGenerated(
+        a: std.mem.Allocator,
+        table: []const u8,
+        source: metadata_api.CatalogRouteFence,
+        upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagSeal,
+        authorities: []const GeneratedAuthority,
+    ) !ExternalPreparation {
+        if (authorities.len == 0 or authorities.len >= external_registry.max_participants) return error.InvalidDagDomain;
+        var members: std.ArrayListUnmanaged(ParticipantTxn) = .empty;
+        try members.ensureTotalCapacity(a, authorities.len + 1);
+        members.appendAssumeCapacity(.{ .table_name = table, .group_id = source.route.group_id, .topology_epoch = source.topology_epoch, .route_fence = source });
+        for (authorities) |authority| {
+            if (authority.route.route.group_id == source.route.group_id) continue;
+            members.appendAssumeCapacity(.{
+                .table_name = table,
+                .group_id = authority.route.route.group_id,
+                .topology_epoch = authority.route.topology_epoch,
+                .route_fence = authority.route,
+            });
+        }
+        var result = try fromParticipants(a, members);
+        errdefer result.deinit(a);
+        result.manifest[0].dag = .{ .role = .source, .publication_upload = upload };
+        for (authorities) |authority| {
+            if (authority.route.table_id != source.table_id or authority.route.topology_epoch != source.topology_epoch or
+                authority.domains.len == 0 or authority.domains.len > 64) return error.InvalidDagDomain;
+            const entry = for (result.manifest) |*member| {
+                if (member.route.route.group_id == authority.route.route.group_id) break member;
+            } else return error.InvalidDagDomain;
+            if (entry.dag) |existing| {
+                if (existing.role != .source or !std.meta.eql(entry.route.route, authority.route.route))
+                    return error.InvalidDagDomain;
+            }
+            entry.dag = .{
+                .role = if (entry == &result.manifest[0]) .source_and_authority else .authority,
+                .domains = try a.dupe([32]u8, authority.domains),
+                .publication_upload = if (entry == &result.manifest[0]) upload else null,
+            };
+        }
+        return result;
     }
 
     pub fn intentAt(self: *const ExternalPreparation, index: usize) db_mod.types.TransactionIntentRequest {
@@ -1447,17 +1542,56 @@ pub const ExternalPreparation = struct {
             id.* = try participantIdForGroupScoped(a, participant.table_name, participant.group_id, null, null);
             initialized += 1;
         }
-        return .{ .participants = participants, .manifest = manifest, .participant_ids = ids };
+        var result: ExternalPreparation = .{ .participants = participants, .manifest = manifest, .participant_ids = ids };
+        errdefer for (manifest) |member| if (member.dag) |dag| {
+            if (dag.domains.len != 0) a.free(dag.domains);
+        };
+        try result.bindDagRoles(a);
+        return result;
     }
 
     pub fn deinit(self: *ExternalPreparation, a: std.mem.Allocator) void {
         if (self.history) |*plan| plan.deinit();
+        for (self.manifest) |member| if (member.dag) |dag| {
+            if (dag.domains.len != 0) a.free(dag.domains);
+        };
         for (self.participants.items) |*participant| participant.deinit(a);
         self.participants.deinit(a);
         for (self.participant_ids) |id| a.free(id);
         a.free(self.participant_ids);
         a.free(self.manifest);
         self.* = undefined;
+    }
+
+    /// Derive DAG roles from catalog-pinned authority plans and the actual
+    /// mutation participants. Read-only participants do not require a seal.
+    fn bindDagRoles(self: *ExternalPreparation, scratch: std.mem.Allocator) !void {
+        var tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer tables.deinit(scratch);
+        for (self.participants.items, self.manifest) |participant, entry| {
+            if (participant.dag_domains.len != 0) try tables.put(scratch, entry.route.table_id, {});
+        }
+        if (tables.count() == 0) return;
+
+        var source_tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer source_tables.deinit(scratch);
+        for (self.participants.items, self.manifest) |participant, *entry| {
+            if (!tables.contains(entry.route.table_id)) continue;
+            const mutates_source = participant.writes.items.len != 0 or participant.deletes.items.len != 0 or participant.transforms.items.len != 0 or
+                participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0;
+            if (participant.dag_domains.len == 0) {
+                if (mutates_source) {
+                    try source_tables.put(scratch, entry.route.table_id, {});
+                    entry.dag = .{ .role = .source };
+                }
+                continue;
+            }
+            if (mutates_source) try source_tables.put(scratch, entry.route.table_id, {});
+            const domains = try scratch.alloc([32]u8, participant.dag_domains.len);
+            for (participant.dag_domains, domains) |vote, *domain| domain.* = vote.domain;
+            entry.dag = .{ .role = if (mutates_source) .source_and_authority else .authority, .domains = domains };
+        }
+        if (source_tables.count() != tables.count()) return error.GraphConstraintNotReady;
     }
 
     pub fn attachLocks(self: *ExternalPreparation, a: std.mem.Allocator, spec: @import("antfly_local_sources").storage_pessimistic_lock_authority.Data.Spec, admission: @import("antfly_local_sources").storage_pessimistic_lock_participant.Admission) !void {
@@ -1598,6 +1732,11 @@ pub const ExternalPreparation = struct {
             if (Diagnostics.reported.fetchOr(bit, .monotonic) & bit == 0)
                 std.debug.print("SQL participant preparation failed phase={s}\n", .{@tagName(phase)});
         };
+        const has_dag_participants = for (self.manifest) |member| {
+            if (member.dag != null) break true;
+        } else false;
+        if (has_dag_participants and (identity.history_completion != null or authority.dag_preparation == null))
+            return error.GraphConstraintNotReady;
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
@@ -1623,7 +1762,11 @@ pub const ExternalPreparation = struct {
             }
         } else for (record.participants) |part| if (part.sql_locks != null) return error.UnsupportedOperation;
         phase = .vote;
-        if (record.publicationCaptureMask() == 0) {
+        if (has_dag_participants) {
+            if (record.publicationCaptureMask() != 0) return error.InvalidTxnRequest;
+            try runExternalFanout(a, worker, authority, record, self, .vote_dag_source, &slots, options);
+            try runExternalFanout(a, worker, authority, record, self, .vote_dag_authority, &slots, options);
+        } else if (record.publicationCaptureMask() == 0) {
             try runExternalFanout(a, worker, authority, record, self, .vote, &slots, options);
         } else {
             // Persist the ordinary votes before sending captured prepares.
@@ -1660,7 +1803,7 @@ pub const ExternalPreparation = struct {
 };
 
 const ExternalFanoutTask = struct {
-    const Operation = enum { begin, vote, vote_ordinary, vote_capture, activate, resolve, visibility };
+    const Operation = enum { begin, vote, vote_ordinary, vote_capture, vote_dag_source, vote_dag_authority, activate, resolve, visibility };
     const Slot = struct { err: ?anyerror = null, completed: bool = false, repair: bool = false };
 
     fn diagnoseDecisionFailure(operation: Operation) void {
@@ -1673,10 +1816,10 @@ const ExternalFanoutTask = struct {
         }
     }
 
-    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, slot: *Slot) void {
+    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, resolver: ?DagSourceResolver, slot: *Slot) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline) catch |err| {
+        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, resolver) catch |err| {
             if (err == error.ExternalTransactionDecisionChanged) diagnoseDecisionFailure(operation);
             if (operation == .visibility and isTerminalVisibilityRepair(err)) {
                 slot.repair = true;
@@ -1687,7 +1830,7 @@ const ExternalFanoutTask = struct {
         slot.completed = true;
     }
 
-    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64) !void {
+    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, resolver: ?DagSourceResolver) !void {
         if (deadline) |limit| try ensureDecisionRecoveryDeadline(limit);
         // Explicit metadata retirement substitutes no native execution. Its
         // canonical lost-image proof was durably joined to this exact manifest.
@@ -1723,7 +1866,7 @@ const ExternalFanoutTask = struct {
                         batch.transaction.?.begin.document_revision_scope = if (preparation.?.participants.items[index].document_revision_handoff) |handoff| handoff.scope else null;
                         break :blk batch;
                     },
-                    .vote, .vote_ordinary, .vote_capture => blk: {
+                    .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => blk: {
                         const plan = &preparation.?.history.?.plan;
                         prepared_input = try plan.prepare(a, plan_index);
                         var batch = prepared_input.?.req;
@@ -1761,11 +1904,32 @@ const ExternalFanoutTask = struct {
                 .sql_locks = try p.lockReference(record.identity, a),
                 .document_revision_scope = if (preparation.?.participants.items[index].document_revision_handoff) |handoff| handoff.scope else null,
             }),
-            .vote, .vote_ordinary, .vote_capture => {
+            .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => {
                 var intent = preparation.?.participants.items[index].intentRequest();
                 intent.external_decision_owner = owner;
                 intent.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
+                if (operation == .vote_dag_authority) {
+                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+                    const dag = p.dag.?;
+                    if (dag.capturesSource()) {
+                        intent = .{ .external_decision_owner = owner, .schema_version = intent.schema_version };
+                    }
+                    const domains = dag.domains;
+                    try checkDagPort(port.plan(port.ptr, a, p, record.identity.txn_id, record.participants, &intent.dag_domains));
+                    if (intent.dag_domains.len != domains.len) return error.GraphConstraintAttemptConflict;
+                    for (intent.dag_domains, domains) |vote, domain| {
+                        if (!std.mem.eql(u8, &vote.domain, &domain) or !std.mem.eql(u8, &vote.attempt.transaction, &record.identity.txn_id))
+                            return error.GraphConstraintAttemptConflict;
+                    }
+                } else if (p.dag) |dag| {
+                    intent.dag_domains = &.{};
+                    intent.dag_source_provisional = dag.capturesSource();
+                }
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
+                if (intent.dag_source_provisional) {
+                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+                    try checkDagPort(port.seal(port.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp));
+                }
             },
             .activate => try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{
                 .txn_id = record.identity.txn_id,
@@ -1774,6 +1938,20 @@ const ExternalFanoutTask = struct {
                 .req = .{ .external_decision_owner = owner, .external_activation = true },
             }),
             .resolve, .visibility => {
+                if (operation == .resolve and record.decision.?.status == .aborted) {
+                    if (p.dag) |dag| if (dag.publication_upload != null) {
+                        const port = resolver orelse return error.GraphConstraintNotReady;
+                        const abort = port.abort_generated orelse return error.GraphConstraintNotReady;
+                        return checkDagPort(abort(port.ptr, a, p, record.identity.txn_id, owner, record.decision.?.version, record.decision.?.graph_cycle));
+                    };
+                }
+                if (operation == .resolve and record.decision.?.status == .committed) {
+                    const durable_source = if (p.dag) |dag| dag.capturesSource() else false;
+                    if (durable_source) {
+                        const port = resolver orelse return error.GraphConstraintNotReady;
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants));
+                    }
+                }
                 const request: TxnResolveRequest = .{
                     .route_fence = if (p.route.route.execution == .native_local) p.route else null,
                     .txn_id = record.identity.txn_id,
@@ -1782,7 +1960,7 @@ const ExternalFanoutTask = struct {
                     // Private commits separate durable row resolution from
                     // asynchronous index visibility. Only the second barrier
                     // can classify an index failure as terminal repair debt.
-                    .sync_level = if (operation == .resolve and record.identity.kind == .session_commit) .write else record.decision.?.sync_level,
+                    .sync_level = if (operation == .resolve and record.identity.autoCommit()) .write else record.decision.?.sync_level,
                     // Native enlistment and the exact immutable decision owner
                     // authorize phase two. Never replan a durable decision or
                     // wait on a mutable full-catalog projection to deliver it.
@@ -1797,13 +1975,37 @@ const ExternalFanoutTask = struct {
 
 fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: ExternalFanoutTask.Operation, slots: *[external_registry.max_participants]ExternalFanoutTask.Slot, options: ExecuteOptions) !void {
     const owner = try record.identity.owner(a);
+    const dag_source_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
     for (slots) |*slot| slot.* = .{};
     const skip = switch (operation) {
         .vote => record.votes,
+        .vote_dag_source, .vote_dag_authority => mask: {
+            var mask = record.votes;
+            for (record.participants, 0..) |participant, i| {
+                const include = if (participant.dag) |dag|
+                    if (operation == .vote_dag_authority) dag.votesAsAuthority() else dag.capturesSource()
+                else
+                    operation == .vote_dag_source;
+                if (!include) mask |= @as(u64, 1) << @intCast(i);
+            }
+            break :mask mask;
+        },
         .vote_ordinary => record.votes | record.publicationCaptureMask(),
         .vote_capture => record.votes | (record.mask() & ~record.publicationCaptureMask()),
         .activate => record.activations,
-        .resolve => record.resolutions,
+        .resolve => mask: {
+            var mask = record.resolutions;
+            if (record.decision.?.status == .committed) {
+                var sources: u64 = 0;
+                for (record.participants, 0..) |participant, i| {
+                    const source = if (participant.dag) |dag| dag.capturesSource() else false;
+                    if (source) sources |= @as(u64, 1) << @intCast(i);
+                }
+                // Finish all authorities before any source consumes a receipt.
+                if ((record.mask() & ~sources & ~record.resolutions) != 0) mask |= sources;
+            }
+            break :mask mask;
+        },
         .visibility => record.visibility,
         else => 0,
     };
@@ -1816,8 +2018,8 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         for (start..end) |i| {
             if (skip & (@as(u64, 1) << @intCast(i)) != 0) continue;
             if (options.fanout_io) |io| {
-                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, &slots[i]);
-            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, &slots[i]);
+                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i]);
+            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i]);
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
     }
@@ -2015,12 +2217,14 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     record = try releaseExternalHistory(a, authority, record, owner, options.external_deadline_ns);
                     continue;
                 }
-                // Every native image retains its own terminal custody until
+                // Native participants and committed DAG shards retain custody until
                 // metadata has durably recorded resolution and lock release.
                 // Peer records have a local roster; the coordinator below has
                 // the complete roster. Canonically lost images use retirement.
                 for (record.participants, 0..) |participant, index| {
-                    if (index == 0 or participant.route.route.execution != .native_local or
+                    const native = participant.route.route.execution == .native_local;
+                    const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
+                    if (index == 0 or (!native and !dag_handoff) or
                         record.nativeRetirementMask() & (@as(u64, 1) << @intCast(index)) != 0) continue;
                     const id = try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
                     defer a.free(id);
@@ -2029,8 +2233,8 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                         callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
                             .txn_id = record.identity.txn_id,
                             .participant = id,
-                            .route_fence = participant.route,
-                            .external_decision_owner = owner,
+                            .route_fence = if (native) participant.route else null,
+                            .external_decision_owner = if (native) owner else null,
                         }) catch |err| switch (err) {
                             error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion => break :single false,
                             else => return err,
@@ -2042,8 +2246,8 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                         try callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
                             .txn_id = record.identity.txn_id,
                             .participants = &.{id},
-                            .route_fence = participant.route,
-                            .external_decision_owner = owner,
+                            .route_fence = if (native) participant.route else null,
+                            .external_decision_owner = if (native) owner else null,
                         });
                     }
                 }
@@ -2146,7 +2350,7 @@ pub fn executeCrossGroup(
     trace_writer: ?tracing.AntflyTraceWriter,
 ) !ExecuteResult {
     if (req.source_admission != null) return error.UnsupportedOperation;
-    if (req.range_guards.len != 0) return error.InvalidTxnRequest;
+    if (req.range_guards.len != 0 or req.dag_domains.len != 0) return error.InvalidTxnRequest;
     const tables = [_]TableCommitRequest{.{
         .table_name = table_name,
         .commit_requires = req.commit_requires,
@@ -2279,6 +2483,10 @@ const ParticipantRouting = struct {
 };
 
 fn buildParticipantTxns(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool) !std.ArrayListUnmanaged(ParticipantTxn) {
+    return buildParticipantTxnsWithDiscovery(alloc, catalog, tables, freeze_routes, null);
+}
+
+fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool, discovery: ?DagOwnerDiscovery.Request) !std.ArrayListUnmanaged(ParticipantTxn) {
     const producer = try contract.transactionProducer(tables);
     for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
     var reserved_tables = std.StringHashMapUnmanaged(void).empty;
@@ -2408,6 +2616,48 @@ fn buildParticipantTxns(alloc: std.mem.Allocator, catalog: table_catalog.Catalog
             const group_id = routing.resolveGroupForKey(&command.address.routing) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             try participant.integrity_commands.append(alloc, command);
+        }
+        const dag_owners = owners: {
+            if (table.dag_owners.len != 0) break :owners table.dag_owners;
+            const cut = routing.compact orelse break :owners &.{};
+            if (!cut.has_dag) break :owners &.{};
+            var source_groups: std.ArrayList(u64) = .empty;
+            defer source_groups.deinit(alloc);
+            for (groups.values()) |index| {
+                const source = &participants.items[index];
+                if (source.writes.items.len != 0 or source.deletes.items.len != 0 or source.transforms.items.len != 0 or
+                    source.graph_writes.items.len != 0 or source.graph_deletes.items.len != 0)
+                    try source_groups.append(alloc, source.group_id);
+            }
+            if (source_groups.items.len == 0) break :owners &.{};
+            const request = discovery orelse return error.GraphConstraintNotReady;
+            const port = request.port orelse return error.GraphConstraintNotReady;
+            var discovered: []const contract.DagOwnerPrepare = undefined;
+            try checkDagPort(port.discover(port.ptr, alloc, table.table_name, cut, source_groups.items, request.transaction, request.cancellation, &discovered));
+            if (discovered.len == 0) return error.GraphConstraintNotReady;
+            break :owners discovered;
+        };
+        for (dag_owners) |owner| {
+            if (owner.domains.len == 0 or owner.domains.len > 64 or table.restore_staging_scope != null) return error.InvalidTxnRequest;
+            const fence = owner.fence;
+            if (routing.metadata_group_id != fence.metadata_group_id or
+                !std.meta.eql(routing.metadata_incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
+                return error.TopologyChanged;
+            const range = for (routing.ranges) |candidate| {
+                if (candidate.group_id == fence.route.group_id) break candidate;
+            } else return error.TopologyChanged;
+            const manager = @import("../metadata/table_manager.zig");
+            if (range.table_id != fence.table_id or
+                manager.rangeDocIdentityRangeId(range.*) != fence.route.range_id or
+                fence.route.identity_namespace.table_id != range.table_id or
+                fence.route.identity_namespace.shard_id != manager.rangeDocIdentityShardId(range.*) or
+                fence.route.identity_namespace.range_id != manager.rangeDocIdentityRangeId(range.*)) return error.TopologyChanged;
+            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, fence.route.group_id, topology_epoch);
+            if (participant.dag_domains.len != 0) return error.InvalidTxnRequest;
+            if (participant.route_fence) |existing|
+                if (!std.meta.eql(existing.nativeJsonProjection(), fence.nativeJsonProjection())) return error.TopologyChanged;
+            participant.route_fence = fence;
+            participant.dag_domains = owner.domains;
         }
         if (table.relational_activation) |command| {
             const group_id = routing.resolveGroupForKey(command.routing_key) orelse return error.UnknownGroup;
@@ -2663,6 +2913,7 @@ fn executeMultiTableCommitOnce(
     trace_writer: ?tracing.AntflyTraceWriter,
     options: ExecuteOptions,
 ) !CommitOutcome {
+    if (options.dag_vote_planner != null and options.completion != null) return error.InvalidTxnRequest;
     for (tables) |table| if (table.document_revision_handoffs.len != 0) return error.ExternalTransactionDecisionRequired;
     var participants: std.ArrayListUnmanaged(ParticipantTxn) = .empty;
     defer {
@@ -2671,7 +2922,7 @@ fn executeMultiTableCommitOnce(
     }
 
     const special_routes = for (tables) |table| {
-        if (table.trigger_receipts.len != 0 or table.sql_persistence != null or table.restore_staging_scope != null) break true;
+        if (table.dag_owners.len != 0 or table.trigger_receipts.len != 0 or table.sql_persistence != null or table.restore_staging_scope != null) break true;
     } else false;
     const admitted = if (special_routes) special: {
         participants = try buildParticipantTxns(alloc, catalog, tables, false);
@@ -2709,6 +2960,12 @@ fn executeMultiTableCommitOnce(
     for (participants.items) |participant| if (participant.route_fence) |fence| {
         if (fence.route.execution == .native_local) return error.SqlPreparedDurabilityUnavailable;
     };
+
+    for (participants.items) |participant| {
+        for (participant.dag_domains) |domain| {
+            if (!std.mem.eql(u8, &domain.attempt.transaction, &txn_id)) return error.GraphConstraintAttemptConflict;
+        }
+    }
 
     const participant_ids = try alloc.alloc([]const u8, participants.items.len);
     var participant_ids_initialized: usize = 0;
@@ -2907,6 +3164,16 @@ fn executeMultiTableCommitOnce(
         if (firstFanoutError(fanout_slots)) |participant_index| {
             const participant = participants.items[participant_index];
             const err = fanout_slots[participant_index].err.?;
+            if (@import("dag_errors.zig").classify(err)) |reason| {
+                abort_on_error = false;
+                try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
+                return switch (reason) {
+                    error.GraphCycle => error.TransactionPrepareAbortedGraphCycle,
+                    error.GraphConstraintCapacity => error.TransactionPrepareAbortedGraphCapacity,
+                    error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged => error.TransactionPrepareAbortedGraphUnavailable,
+                    else => reason,
+                };
+            }
             switch (err) {
                 error.IntentConflict, error.VersionConflict, error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced => {
                     if (trace_writer) |tw| {
@@ -3290,6 +3557,7 @@ const ParticipantTxn = struct {
     predicates: std.ArrayListUnmanaged(db_mod.types.TransactionVersionPredicate) = .empty,
     integrity: std.ArrayListUnmanaged(db_mod.types.TransactionIntegrityOperation) = .empty,
     integrity_commands: std.ArrayListUnmanaged(integrity_wire.Command) = .empty,
+    dag_domains: []const db_mod.types.DagDomainPrepare = &.{},
     relational_activation: ?integrity_activation.Command = null,
     relational_retirement: ?integrity_retirement.Command = null,
     relational_index_maintenance: ?@import("antfly_local_sources").storage_db_relational_index_maintenance_contract.Command = null,
@@ -3336,6 +3604,7 @@ const ParticipantTxn = struct {
             .integrity = self.integrity.items,
             .integrity_commands = self.integrity_commands.items,
             .range_guards = self.range_guards.items,
+            .dag_domains = self.dag_domains,
             .relational_activation = self.relational_activation,
             .relational_retirement = self.relational_retirement,
             .relational_index_maintenance = self.relational_index_maintenance,
@@ -3457,17 +3726,37 @@ const PrepareFanoutTask = struct {
         participant: *const ParticipantTxn,
         txn_id: db_mod.types.TxnId,
         slot: *ParticipantFanoutSlot,
+        planner: ?DagVotePlanner,
     ) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        worker.prepareGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+        const alloc = arena.allocator();
+        var request = participant.intentRequest();
+        if (planner) |port| if (request.dag_domains.len != 0) {
+            request.dag_domains = planVotes(alloc, port, participant, txn_id) catch |err| {
+                slot.err = err;
+                return;
+            };
+        };
+        worker.prepareGroup(alloc, participant.group_id, participant.table_name, .{
             .route_fence = participant.route_fence,
             .txn_id = txn_id,
             .topology_epoch = participant.topology_epoch,
-            .req = participant.intentRequest(),
+            .req = request,
         }) catch |err| {
             slot.err = err;
         };
+    }
+
+    fn planVotes(alloc: std.mem.Allocator, planner: DagVotePlanner, participant: *const ParticipantTxn, txn_id: db_mod.types.TxnId) ![]db_mod.types.DagDomainPrepare {
+        const fence = participant.route_fence orelse return error.CatalogRouteFenceRequired;
+        const votes = try alloc.alloc(db_mod.types.DagDomainPrepare, participant.dag_domains.len);
+        for (participant.dag_domains, votes) |template, *vote| {
+            vote.* = try planner.plan(planner.ptr, alloc, participant.table_name, fence, txn_id, template);
+            if (!std.mem.eql(u8, &vote.domain, &template.domain) or !std.mem.eql(u8, &vote.attempt.transaction, &txn_id))
+                return error.GraphConstraintAttemptConflict;
+        }
+        return votes;
     }
 };
 
@@ -3481,20 +3770,34 @@ fn runPrepareFanout(
     std.debug.assert(participants.len == slots.len);
     for (slots) |*slot| slot.reset();
     const width = fanoutWidth(options, participants.len);
-    var start: usize = 0;
-    while (start < participants.len) : (start += width) {
-        const end = @min(start + width, participants.len);
-        if (options.fanout_io) |io| {
-            var group: std.Io.Group = .init;
-            for (start..end) |i| {
-                group.concurrent(io, PrepareFanoutTask.run, .{ worker, &participants[i], txn_id, &slots[i] }) catch
-                    PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+    // Authority votes depend on the prepared source images. Keep the
+    // participant roster and outcome slots in their original order.
+    for ([_]bool{ false, true }) |authority_phase| {
+        var start: usize = 0;
+        while (start < participants.len) {
+            var end = start;
+            var selected: usize = 0;
+            while (end < participants.len and selected < width) : (end += 1) {
+                if ((participants[end].dag_domains.len != 0) == authority_phase) selected += 1;
             }
-            awaitFanout(&group, io);
-        } else {
-            for (start..end) |i| PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+            if (selected == 0) break;
+            if (options.fanout_io) |io| {
+                var group: std.Io.Group = .init;
+                for (start..end) |i| {
+                    if ((participants[i].dag_domains.len != 0) != authority_phase) continue;
+                    group.concurrent(io, PrepareFanoutTask.run, .{ worker, &participants[i], txn_id, &slots[i], options.dag_vote_planner }) catch
+                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i], options.dag_vote_planner);
+                }
+                awaitFanout(&group, io);
+            } else {
+                for (start..end) |i| {
+                    if ((participants[i].dag_domains.len != 0) == authority_phase)
+                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i], options.dag_vote_planner);
+                }
+            }
+            if (firstFanoutError(slots[start..end]) != null) return;
+            start = end;
         }
-        if (firstFanoutError(slots[start..end]) != null) break;
     }
 }
 
@@ -3919,13 +4222,13 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
             try participant.deletes.append(alloc, key);
         }
         for (table.graph_writes) |edge| {
-            const routing_key = if (edge.owner_document.len != 0) edge.owner_document else if (edge.owner.len != 0) edge.owner else edge.source;
+            const routing_key = edge.producingDocument();
             const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, routing_key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
             try participant.graph_writes.append(alloc, edge);
         }
         for (table.graph_deletes) |edge| {
-            const routing_key = if (edge.owner_document.len != 0) edge.owner_document else if (edge.owner.len != 0) edge.owner else edge.source;
+            const routing_key = edge.producingDocument();
             const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, routing_key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
             try participant.graph_deletes.append(alloc, edge);
@@ -4242,6 +4545,15 @@ pub fn encodeTxnBeginRequest(alloc: std.mem.Allocator, req: TxnBeginRequest) ![]
 }
 
 pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest) ![]u8 {
+    if (req.req.dag_source_provisional and (req.req.external_decision_owner == null or req.route_fence == null or
+        req.req.external_activation or req.req.restore_staging_scope != null or req.req.publication_capture != null or
+        req.req.document_revision_handoff != null or req.req.trigger_receipts.len != 0 or req.req.commit_requires != null))
+        return error.InvalidTxnRequest;
+    const dag = req.req.dag_domains.len != 0;
+    if (dag and (req.req.dag_domains.len > 64 or req.route_fence == null or
+        req.req.restore_staging_scope != null or req.req.external_activation or req.req.dag_source_provisional or
+        req.req.publication_capture != null or req.req.document_revision_handoff != null or
+        req.req.trigger_receipts.len != 0)) return error.InvalidTxnRequest;
     if (req.req.completion_owner != null or req.req.completion_input_digest != null or req.req.completion_source_purpose != null or req.req.completion_source_scope != null or req.req.completion_source_checkpoint != null or req.req.source_admission != null) return error.InvalidTxnRequest;
     if (req.req.completion_ordinary_producer and req.req.completion_legacy_producer) return error.InvalidTxnRequest;
     const producer: TransactionProducer = if (req.req.completion_ordinary_producer) .ordinary else if (req.req.completion_legacy_producer) .legacy_cdc else .unlabelled;
@@ -4268,13 +4580,19 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     const handoff = @import("antfly_local_sources").api_internal_batch.DomainHandoff;
     const domains = handoff.present(req.req.writes);
     try handoff.requireUniqueKeys(alloc, req.req.writes);
-    if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
+    if (req.req.dag_source_provisional) try out.appendSlice(alloc, "[\"external-dag-source-prepare-v1\",") else if (dag) try out.appendSlice(alloc, if (req.req.external_decision_owner != null) "[\"external-dag-authority-prepare-v1\"," else "[\"dag-prepare-v1\",") else if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
     try out.appendSlice(alloc, "{\"txn_id\":\"");
     try out.appendSlice(alloc, &txn_hex);
     try out.appendSlice(alloc, "\",\"topology_epoch\":");
     const epoch = try std.fmt.allocPrint(alloc, "{d}", .{req.topology_epoch});
     defer alloc.free(epoch);
     try out.appendSlice(alloc, epoch);
+    if (dag) {
+        const bytes = try std.json.Stringify.valueAlloc(alloc, req.req.dag_domains, .{ .emit_strings_as_arrays = true });
+        defer alloc.free(bytes);
+        try out.appendSlice(alloc, ",\"dag_domains\":");
+        try out.appendSlice(alloc, bytes);
+    }
     if (req.req.external_decision_owner) |owner| {
         try out.print(alloc, ",\"_external_prepare\":{f}", .{std.json.fmt(.{ .owner = owner, .activation = req.req.external_activation, .policy = policy, .row_semantics = row_semantics or domains or policy, .domains = domains }, .{})});
     }
@@ -4424,7 +4742,7 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     }
     try appendProducerMarker(alloc, &out, producer);
     try out.append(alloc, '}');
-    if (gated or req.req.external_decision_owner != null or policy or guarded or row_semantics or domains) try out.append(alloc, ']');
+    if (dag or gated or req.req.external_decision_owner != null or policy or guarded or row_semantics or domains) try out.append(alloc, ']');
     if (producer != .unlabelled) try out.append(alloc, ']');
     return try out.toOwnedSlice(alloc);
 }
@@ -4772,21 +5090,29 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     var policy = false;
     var domains = false;
     var gated = false;
+    var dag = false;
+    var dag_provisional = false;
     const root = if (wrapped) blk: {
         const entries = envelope.root.array.items;
         if (entries.len != 2 or entries[0] != .string) return error.InvalidTxnRequest;
         gated = std.mem.eql(u8, entries[0].string, "prepared-enrichments-prepare-v1");
-        external = std.mem.eql(u8, entries[0].string, "external-prepare-v1");
+        const external_dag = std.mem.eql(u8, entries[0].string, "external-dag-authority-prepare-v1");
+        dag = external_dag or std.mem.eql(u8, entries[0].string, "dag-prepare-v1");
+        dag_provisional = std.mem.eql(u8, entries[0].string, "external-dag-source-prepare-v1");
+        external = external_dag or dag_provisional or std.mem.eql(u8, entries[0].string, "external-prepare-v1");
         domains = std.mem.eql(u8, entries[0].string, "row-policy-prepare-v2") or std.mem.eql(u8, entries[0].string, "row-semantics-prepare-v2");
         policy = std.mem.eql(u8, entries[0].string, "row-policy-prepare-v1") or std.mem.eql(u8, entries[0].string, "row-policy-prepare-v2");
         row_semantics = gated or domains or policy or std.mem.eql(u8, entries[0].string, "row-semantics-prepare-v1");
-        if (!external and !row_semantics and !std.mem.eql(u8, entries[0].string, "range-prepare-v1")) return error.InvalidTxnRequest;
+        if (!dag and !external and !row_semantics and !std.mem.eql(u8, entries[0].string, "range-prepare-v1")) return error.InvalidTxnRequest;
         break :blk entries[1];
     } else envelope.root;
     const obj = switch (root) {
         .object => |obj| obj,
         else => return error.InvalidTxnRequest,
     };
+    if (obj.get("dag_domains")) |dag_domains| {
+        if (!dag or dag_domains != .array or dag_domains.array.items.len == 0 or dag_domains.array.items.len > 64) return error.InvalidTxnRequest;
+    } else if (dag) return error.InvalidTxnRequest;
     try requireProducerMarker(obj, envelope.producer);
     if (obj.contains("native_batch") or obj.contains("document_revision_handoff") or obj.contains("publication_capture")) return error.InvalidTxnRequest;
     const ExternalPrepare = struct {
@@ -4796,10 +5122,11 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         row_semantics: bool,
         domains: bool,
     };
-    if (gated) {
-        external = obj.contains("_external_prepare");
+    if (gated) external = obj.contains("_external_prepare");
+    if (gated or dag) {
         domains = obj.contains("_prepared_domain_rows");
         policy = obj.contains("row_policy_principal_proof");
+        row_semantics = true;
     }
     if (external != obj.contains("_external_prepare")) return error.InvalidTxnRequest;
     var external_owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner = null;
@@ -4842,7 +5169,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     var extensions = try std.json.parseFromValue(PrepareExtensions, alloc, root, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer extensions.deinit();
     const ext = extensions.value;
-    if (gated != (ext.commit_requires == .direct_enrichments)) return error.InvalidTxnRequest;
+    if (!dag and gated != (ext.commit_requires == .direct_enrichments)) return error.InvalidTxnRequest;
     const txn_id = try parseTxnIdHex(requireString(obj, "txn_id"));
     const writes = try parseTxnWrites(alloc, obj.get("writes") orelse return error.InvalidTxnRequest);
     errdefer freeTxnWrites(alloc, writes);
@@ -4894,7 +5221,8 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     if (range_guards_owner != null and range_guards_owner.?.value.len != 0 and route_fence == null) return error.InvalidTxnRequest;
     const has_guards = range_guards_owner != null and range_guards_owner.?.value.len != 0;
     if (has_guards and !wrapped) return error.InvalidTxnRequest;
-    if (wrapped and !external and !row_semantics and !has_guards) return error.InvalidTxnRequest;
+    if ((dag or dag_provisional) and (restore_staging_scope != null or route_fence == null or external_activation)) return error.InvalidTxnRequest;
+    if (wrapped and !dag and !external and !row_semantics and !has_guards) return error.InvalidTxnRequest;
     if (@import("antfly_local_sources").api_internal_batch.requiresRowSemanticsEnvelope(writes, predicates) and !row_semantics) return error.InvalidTxnRequest;
     return .{
         .extensions_owner = extensions,
@@ -4902,6 +5230,8 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         .txn_id = txn_id,
         .topology_epoch = try optionalU64(obj, "topology_epoch"),
         .req = .{
+            .dag_domains = ext.dag_domains,
+            .dag_source_provisional = dag_provisional,
             .completion_ordinary_producer = envelope.producer == .ordinary,
             .completion_legacy_producer = envelope.producer == .legacy_cdc,
             .commit_requires = ext.commit_requires,
@@ -7504,6 +7834,7 @@ fn consumerTests() type {
                 active: std.atomic.Value(usize) = .init(0),
                 peak: std.atomic.Value(usize) = .init(0),
                 calls: std.atomic.Value(usize) = .init(0),
+                source_votes: std.atomic.Value(usize) = .init(0),
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{ .ptr = self, .vtable = &.{
@@ -7522,13 +7853,15 @@ fn consumerTests() type {
                 }
 
                 fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnBeginRequest) !void {}
-                fn prepare(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnPrepareRequest) !void {
+                fn prepare(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, request: TxnPrepareRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (request.req.dag_domains.len != 0) try std.testing.expectEqual(@as(usize, 2), self.source_votes.load(.acquire));
                     const current = self.active.fetchAdd(1, .acq_rel) + 1;
                     self.updatePeak(current);
                     _ = self.calls.fetchAdd(1, .monotonic);
                     sleepNs(10 * std.time.ns_per_ms);
                     _ = self.active.fetchSub(1, .acq_rel);
+                    if (request.req.dag_domains.len == 0) _ = self.source_votes.fetchAdd(1, .release);
                 }
                 fn resolve(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnResolveRequest) !void {}
                 fn status(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
@@ -7537,10 +7870,11 @@ fn consumerTests() type {
             };
 
             var recorder = Recorder{};
+            const vote = db_mod.types.DagDomainPrepare.fromSourceEffects(@splat(1), 1, 0, @splat(2), @splat(3), &.{});
             const participants = [_]ParticipantTxn{
-                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 1 },
+                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 1, .dag_domains = &.{vote} },
                 .{ .table_name = "docs", .group_id = 7002, .topology_epoch = 1 },
-                .{ .table_name = "docs", .group_id = 7003, .topology_epoch = 1 },
+                .{ .table_name = "docs", .group_id = 7003, .topology_epoch = 1, .dag_domains = &.{vote} },
                 .{ .table_name = "docs", .group_id = 7004, .topology_epoch = 1 },
             };
             var slots: [participants.len]ParticipantFanoutSlot = undefined;
@@ -7962,6 +8296,13 @@ fn consumerTests() type {
                         self.bound_prepares += 1;
                     }
                     try std.testing.expect(req.req.writes.len + req.req.deletes.len + req.req.predicates.len + req.req.integrity.len + req.req.range_guards.len > 0);
+                    if (req.req.graph_writes.len != 0 or req.req.graph_deletes.len != 0) {
+                        try std.testing.expectEqual(@as(u64, 7002), group_id);
+                        try std.testing.expectEqual(@as(usize, 1), req.req.graph_writes.len);
+                        try std.testing.expectEqual(@as(usize, 1), req.req.graph_deletes.len);
+                        try std.testing.expectEqualStrings("doc:z", req.req.graph_writes[0].producingDocument());
+                        try std.testing.expectEqualStrings("doc:z", req.req.graph_deletes[0].producingDocument());
+                    }
                     if (req.req.range_guards.len != 0) {
                         try std.testing.expectEqual(@as(usize, 1), req.req.range_guards.len);
                         try std.testing.expectEqual(@as(u64, 7002), group_id);
@@ -8072,6 +8413,21 @@ fn consumerTests() type {
                         .{ .key = "doc:a", .value = "{\"title\":\"a\"}" },
                         .{ .key = "doc:z", .value = "{\"title\":\"z\"}" },
                     },
+                    .graph_writes = &.{.{
+                        .index_name = "links",
+                        .source = "doc:a",
+                        .target = "doc:z",
+                        .edge_type = "cites",
+                        .edge_id = "new",
+                        .owner_document = "doc:z",
+                    }},
+                    .graph_deletes = &.{.{
+                        .index_name = "links",
+                        .source = "doc:a",
+                        .target = "doc:z",
+                        .edge_type = "cites",
+                        .owner = "doc:z",
+                    }},
                     .predicates = &.{
                         .{ .key = "doc:a", .expected_version = 1 },
                         .{ .key = "doc:z", .expected_version = 2 },
@@ -8760,12 +9116,18 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(usize, 2), recorder.resolves.items.len);
                 for (recorder.resolves.items) |status| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, status);
             }
-            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired }) |failure| {
+            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.GraphCycle, error.GraphConstraintNotReady, error.GraphConstraintCapacity, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged }) |failure| {
                 recorder.prepare_failure = failure;
                 recorder.abort_failure = false;
                 recorder.observed_status = .aborted;
                 recorder.resolves.clearRetainingCapacity();
-                const expected = if (failure == error.RowPolicyDenied) error.TransactionPrepareAbortedRowPolicyDenied else failure;
+                const expected = switch (failure) {
+                    error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
+                    error.GraphCycle => error.TransactionPrepareAbortedGraphCycle,
+                    error.GraphConstraintCapacity => error.TransactionPrepareAbortedGraphCapacity,
+                    error.GraphConstraintNotReady, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged => error.TransactionPrepareAbortedGraphUnavailable,
+                    else => failure,
+                };
                 try std.testing.expectError(expected, executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null));
                 try std.testing.expectEqual(@as(usize, 2), recorder.resolves.items.len);
                 for (recorder.resolves.items) |status| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, status);
@@ -10501,6 +10863,123 @@ test "distributed txn prepare retains signed graph mutations and normalized rows
     var decoded = try parseTxnPrepareRequest(alloc, encoded);
     defer freeTxnPrepareRequest(alloc, &decoded);
     try std.testing.expectEqualDeep(request.req, decoded.req);
+}
+
+test "distributed txn DAG prepare preserves binary contributions on both private transports" {
+    const alloc = std.testing.allocator;
+    const id: db_mod.types.TxnId = @splat(6);
+    const domains: []const db_mod.types.DagDomainPrepare = &.{.{
+        .domain = @splat(1),
+        .epoch = 2,
+        .revision = 3,
+        .attempt = .{ .id = @splat(4), .transaction = id, .candidate = @splat(5) },
+        .producer_versions = @splat(7),
+        .replacements = &.{.{ .owner = @splat(8), .source = "\xff\x00", .targets = &.{"\x00\xfe"} }},
+    }};
+    const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .catalog_revision = 2,
+        .table_id = 3,
+        .topology_epoch = 9,
+        .route = .{ .group_id = 4, .range_id = 5, .identity_namespace = .{ .table_id = 3, .shard_id = 4, .range_id = 5 } },
+    };
+    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .req = .{ .dag_domains = domains } }));
+    const encoded = try encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .route_fence = fence, .req = .{ .dag_domains = domains } });
+    defer alloc.free(encoded);
+    var parsed = try parseTxnPrepareRequest(alloc, encoded);
+    defer freeTxnPrepareRequest(alloc, &parsed);
+    try std.testing.expectEqualDeep(domains, parsed.req.dag_domains);
+    try std.testing.expectEqualDeep(fence.nativeJsonProjection(), parsed.route_fence.?.nativeJsonProjection());
+    const policy_wire = try encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .route_fence = fence, .req = .{
+        .dag_domains = domains,
+        .row_policy_principal_proof = "proof",
+        .row_policy_database = "main",
+        .row_policy_admitted_at_seconds = 1,
+        .writes = &.{.{ .key = "doc", .value = "{\"field\":null}", .json_null_fields = &.{"field"} }},
+    } });
+    defer alloc.free(policy_wire);
+    var parsed_policy = try parseTxnPrepareRequest(alloc, policy_wire);
+    defer freeTxnPrepareRequest(alloc, &parsed_policy);
+    try std.testing.expectEqualDeep(domains, parsed_policy.req.dag_domains);
+    try std.testing.expectEqualStrings("proof", parsed_policy.req.row_policy_principal_proof);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"field"}), parsed_policy.req.writes[0].json_null_fields);
+    const head = "[\"dag-prepare-v1\",";
+    try std.testing.expect(std.mem.startsWith(u8, encoded, head));
+    try std.testing.expectError(error.InvalidTxnRequest, parseTxnPrepareRequest(alloc, encoded[head.len .. encoded.len - 1]));
+
+    const batch = @import("antfly_local_sources").api_internal_batch;
+    const batch_wire = try batch.encodeBatchRequest(alloc, .{
+        .transaction = .{ .prepare = .{ .txn_id = id, .topology_epoch = 9, .dag_domains = domains } },
+    });
+    defer alloc.free(batch_wire);
+    var batch_parsed = try batch.parseInternalBatchRequest(alloc, batch_wire);
+    defer batch_parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(domains, batch_parsed.req.transaction.?.prepare.dag_domains);
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, batch_wire));
+    const acceptances: []const db_mod.types.DagSourceAcceptance = &.{.{
+        .vote = domains[0],
+        .remote_receipt = .{ .domain = domains[0].domain, .attempt = domains[0].attempt, .revision = 4, .outcome = .accepted },
+    }};
+    const resolve_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .resolve = .{
+        .txn_id = id,
+        .status = .committed,
+        .commit_version = 20,
+        .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+        .dag_source_acceptances = acceptances,
+    } } });
+    defer alloc.free(resolve_wire);
+    var resolve_parsed = try batch.parseInternalBatchRequest(alloc, resolve_wire);
+    defer resolve_parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(acceptances, resolve_parsed.req.transaction.?.resolve.dag_source_acceptances);
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, resolve_wire));
+    const seal_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .prepare = .{
+        .txn_id = id,
+        .topology_epoch = 9,
+        .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+        .dag_source_seal_version = 20,
+    } } });
+    defer alloc.free(seal_wire);
+    var seal_parsed = try batch.parseInternalBatchRequest(alloc, seal_wire);
+    defer seal_parsed.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 20), seal_parsed.req.transaction.?.prepare.dag_source_seal_version);
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, seal_wire));
+    var generated = seal_parsed.req.transaction.?.prepare;
+    generated.dag_publication_upload = .{ .upload = .{ .namespace = @splat(1), .digest = @splat(2), .root = @splat(3), .created_index = 7 }, .source_binding_digest = @splat(4) };
+    const generated_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .prepare = generated } });
+    defer alloc.free(generated_wire);
+    var generated_parsed = try batch.parseInternalBatchRequest(alloc, generated_wire);
+    defer generated_parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(generated.dag_publication_upload, generated_parsed.req.transaction.?.prepare.dag_publication_upload);
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, generated_wire));
+    const provisional = db_mod.types.TransactionIntentRequest{
+        .external_decision_owner = seal_parsed.req.transaction.?.prepare.external_decision_owner,
+        .dag_source_provisional = true,
+        .writes = &.{.{ .key = "doc", .value = "{}" }},
+    };
+    const provisional_rpc = try encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .route_fence = fence, .req = provisional });
+    defer alloc.free(provisional_rpc);
+    var rpc = try parseTxnPrepareRequest(alloc, provisional_rpc);
+    defer freeTxnPrepareRequest(alloc, &rpc);
+    try std.testing.expect(rpc.req.dag_source_provisional);
+    const provisional_wire = try batch.encodeBatchRequest(alloc, rpc.req.asBatch(id, 9));
+    defer alloc.free(provisional_wire);
+    var provisional_parsed = try batch.parseInternalBatchRequest(alloc, provisional_wire);
+    defer provisional_parsed.deinit(alloc);
+    try std.testing.expect((try db_mod.types.TransactionIntentRequest.fromBatch(provisional_parsed.req)).dag_source_provisional);
+    const external_vote = db_mod.types.TransactionIntentRequest{
+        .external_decision_owner = provisional.external_decision_owner,
+        .dag_domains = domains,
+    };
+    const vote_rpc = try encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .route_fence = fence, .req = external_vote });
+    defer alloc.free(vote_rpc);
+    var prepared_vote = try parseTxnPrepareRequest(alloc, vote_rpc);
+    defer freeTxnPrepareRequest(alloc, &prepared_vote);
+    const vote_wire = try batch.encodeBatchRequest(alloc, prepared_vote.req.asBatch(id, 9));
+    defer alloc.free(vote_wire);
+    var parsed_vote = try batch.parseInternalBatchRequest(alloc, vote_wire);
+    defer parsed_vote.deinit(alloc);
+    try std.testing.expectEqualDeep(domains, parsed_vote.req.transaction.?.prepare.dag_domains);
+    try std.testing.expectEqualDeep(external_vote.external_decision_owner, parsed_vote.req.transaction.?.prepare.external_decision_owner);
 }
 
 test "distributed txn document revision begin preserves routed adoption and refuses downgrade" {
