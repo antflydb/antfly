@@ -119,11 +119,11 @@ func (c *CollaborationConnector) microsoftVerifyHydrationItem(ctx context.Contex
 	if err = c.microsoftRootAccess(ctx, snapshot, config); err != nil {
 		return err
 	}
-	remote, err := c.microsoftSelectedItem(ctx, snapshot, r, config, item)
+	remote, path, err := c.microsoftSelectedItem(ctx, snapshot, r, config, item)
 	if err != nil {
 		return err
 	}
-	current, err := c.microsoftCurrentSourceItem(ctx, snapshot, r, config, remote)
+	current, err := c.microsoftSourceItem(r, config, remote, path)
 	if err != nil {
 		return err
 	}

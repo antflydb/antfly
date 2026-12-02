@@ -135,24 +135,12 @@ func (c *CollaborationConnector) microsoftPreviewInventory(ctx context.Context, 
 			candidate.ObjectIndex = len(inventory.Objects) + 1
 			inventory.Objects = append(inventory.Objects, candidate)
 		}
-		if page.Next != "" {
-			next, parseErr := microsoftGraphURL(c.microsoftGraphBase(), page.Next)
-			parsed, urlErr := url.Parse(next)
-			base, _ := url.Parse(c.microsoftGraphBase())
-			if parseErr != nil || urlErr != nil || parsed.Path != strings.TrimRight(base.Path, "/")+path {
-				return Inventory{}, ErrInventoryIncomplete
-			}
-			query, queryErr := url.ParseQuery(parsed.RawQuery)
-			tokens := append(query["$skipToken"], query["$skiptoken"]...)
-			if queryErr != nil || len(tokens) != 1 || tokens[0] == "" || len(tokens[0]) > 4096 || tokens[0] == current.cursor {
-				return Inventory{}, ErrInventoryIncomplete
-			}
-			for _, r := range tokens[0] {
-				if unicode.IsControl(r) {
-					return Inventory{}, ErrInventoryIncomplete
-				}
-			}
-			current.cursor = tokens[0]
+		next, err := microsoftChildrenCursor(c.microsoftGraphBase(), path, page.Next, current.cursor)
+		if err != nil {
+			return Inventory{}, err
+		}
+		if next != "" {
+			current.cursor = next
 			queue = append([]node{current}, queue...)
 		}
 	}

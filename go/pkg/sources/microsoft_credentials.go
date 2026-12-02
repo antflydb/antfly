@@ -146,6 +146,13 @@ func NewMicrosoftCredentialConnector(ctx context.Context, ref string, store Micr
 			requested = []string{readScope}
 			result, err := client.token(ctx, current.TenantID, url.Values{"grant_type": {"refresh_token"}, "client_id": {current.ClientID}, "refresh_token": {current.RefreshToken}, "scope": {"openid profile offline_access " + readScope}})
 			if err != nil {
+				// A concurrent reconnect or refresh may have rotated the grant
+				// while the token request was in flight. Revalidate its winner.
+				if microsoftConfirmedDenial(err) {
+					if latest, loadErr := store.Load(ctx, ref); loadErr == nil && latest.Generation > current.Generation {
+						continue
+					}
+				}
 				return TokenSnapshot{}, err
 			}
 			if result.IDToken != "" {

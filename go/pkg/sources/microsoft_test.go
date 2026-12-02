@@ -183,9 +183,11 @@ func TestM365PublicConnectorRoundTripAndStableIdentity(t *testing.T) {
 	require.Equal(t, ProviderMicrosoft365, item.SourceKind)
 	require.True(t, ownedID(item.ID, r.SourceNamespace))
 	before := fixture.tokenCalls
+	graphCalls := fixture.graphCalls
 	text, err := c.Read(t.Context(), r, item)
 	require.NoError(t, err)
 	require.Equal(t, "abc", string(text))
+	require.Equal(t, 7, fixture.graphCalls-graphCalls, "root probe, metadata and ancestry before and after one content request")
 	require.Equal(t, before+1, fixture.tokenCalls, "one snapshot covers the entire read")
 	require.NoError(t, c.CheckAccess(t.Context(), r, item))
 	require.NoError(t, c.ValidateInventory(t.Context(), r, inventory))

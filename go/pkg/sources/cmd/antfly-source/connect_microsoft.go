@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/antflydb/antfly/go/pkg/sources"
@@ -111,13 +112,18 @@ func connectMicrosoft(ctx context.Context, args []string, out, diagnostics io.Wr
 				if err != nil {
 					return fmt.Errorf("existing Microsoft credential is unavailable; choose a new connection")
 				}
-				explicitClient := false
-				flags.Visit(func(f *flag.Flag) {
-					if f.Name == "client-id" {
-						explicitClient = true
+				explicit := map[string]bool{}
+				flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+				if !explicit["service"] {
+					scopes := prior.RequestedScopes
+					if len(scopes) == 0 {
+						scopes = prior.Scopes
 					}
-				})
-				if explicitClient && *clientID != prior.ClientID {
+					if slices.Contains(scopes, "Files.Read") && !slices.Contains(scopes, "Sites.Read.All") {
+						*service = "onedrive"
+					}
+				}
+				if explicit["client-id"] && *clientID != prior.ClientID {
 					return fmt.Errorf("a different client ID requires a new connection name")
 				}
 				*clientID = prior.ClientID

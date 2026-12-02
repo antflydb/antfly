@@ -283,7 +283,7 @@ func (c *CollaborationConnector) readMicrosoft(ctx context.Context, r Request, c
 		if err = c.microsoftRootAccess(ctx, snapshot, config); err != nil {
 			return nil, err
 		}
-		if _, err = c.microsoftSelectedItem(ctx, snapshot, r, config, item); err != nil {
+		if _, _, err = c.microsoftSelectedItem(ctx, snapshot, r, config, item); err != nil {
 			return nil, err
 		}
 		if r.Preview {

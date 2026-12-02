@@ -149,8 +149,6 @@ func TestM365PinnedReadVerifiesRevisionMembershipAndIntegrity(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			data := []byte("abc")
 			item := microsoftFixture(t, `{"id":"file","name":"report.txt","size":3,"eTag":"etag1","webUrl":"https://contoso.sharepoint.com/sites/team/report.txt","parentReference":{"id":"root","driveId":"drive"},"file":{"mimeType":"text/plain","hashes":{"quickXorHash":"YRDDGAAAAAAAAAAAAwAAAAAAAAA="}}}`)
-			revision, err := microsoftContentRevision(item)
-			require.NoError(t, err)
 			snapshot := TokenSnapshot{Bearer: "pinned-secret", Expiry: time.Now().Add(time.Hour)}
 			config := CollaborationConfig{DriveID: "drive", FolderItemID: "root"}
 			reads, downloads := 0, 0
@@ -210,7 +208,10 @@ func TestM365PinnedReadVerifiesRevisionMembershipAndIntegrity(t *testing.T) {
 				}
 				return microsoftTestResponse(200, body), nil
 			})
-			actual, _, err := c.microsoftPinnedContent(t.Context(), snapshot, config, "file", revision)
+			request := Request{SourceNamespace: "job/test"}
+			pinned, err := c.microsoftSourceItem(request, config, item, item.Name)
+			require.NoError(t, err)
+			actual, _, err := c.microsoftPinnedContent(t.Context(), snapshot, request, config, pinned)
 			if scenario == "success" {
 				require.NoError(t, err)
 				require.Equal(t, data, actual)

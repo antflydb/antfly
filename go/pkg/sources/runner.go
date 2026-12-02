@@ -102,6 +102,8 @@ const projectedPageBatchCount = 64
 const projectedPageBatchBytes = 2 << 20
 
 type runState struct {
+	MicrosoftRowNamespace string `json:",omitempty"`
+	MicrosoftRekeyPending bool   `json:",omitempty"`
 	// Set when an owned plaintext row becomes protected. A later partial scan
 	// can omit that file, so only complete reconciliation may clear this fence.
 	MicrosoftRequiresFull                 bool `json:",omitempty"`
@@ -317,6 +319,9 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 			return err
 		}
 		receipt := completedPublication{Identity: identity, Revision: revision, Endpoint: r.Profile.Endpoint, Table: source.Table, SourceID: source.ID}
+		if connection.Provider == ProviderMicrosoft365 {
+			receipt.MicrosoftAuditedAt = started
+		}
 		if connection.Provider == ProviderMicrosoft365 && r.MicrosoftGraphKey != nil {
 			receipt.MicrosoftGraph, err = r.microsoftGraphPublicationReference(source, connection)
 			if err != nil {
@@ -568,6 +573,12 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		state.Pending = nil
 		state.PublicationProofs = nil
 	}
+	if connection.Provider == ProviderMicrosoft365 && state.MicrosoftRowNamespace != s.Identity.Namespace {
+		// An interrupted rekey may leave rows in both namespaces. Only a full
+		// scoped reconciliation can retire the old keys, even after --restart.
+		state.MicrosoftRekeyPending = state.MicrosoftRekeyPending || len(state.Owned) > 0
+		state.MicrosoftRowNamespace = s.Identity.Namespace
+	}
 	phase = "enumerate"
 	if state.Pending == nil {
 		enumerationStarted := time.Now().Unix()
@@ -583,6 +594,9 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		}
 		if err != nil {
 			return 0, "", err
+		}
+		if state.MicrosoftRekeyPending && !inventory.Authoritative {
+			return 0, "", ErrInventoryIncomplete
 		}
 		if state.MicrosoftRequiresFull && !inventory.Authoritative {
 			return 0, "", errMicrosoftProtectedRetained
@@ -624,6 +638,9 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 
 	var additivePublication *Inventory
 	if state.Pending.AdditiveOnly {
+		if state.MicrosoftRekeyPending {
+			return 0, "", ErrInventoryIncomplete
+		}
 		merged, err := mergeAdditiveInventory(state.Published, *state.Pending, sourceInventoryLimit(connection.Provider))
 		if err != nil {
 			return 0, "", err
@@ -634,6 +651,9 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		audited := map[string]bool{}
 		for _, item := range merged.Objects {
 			audited[item.ID] = true
+			if !seenPending[item.ID] && state.Owned[item.ID] != item.Revision {
+				return 0, "", ErrInventoryIncomplete
+			}
 		}
 		for id := range state.Owned {
 			if !audited[id] {
@@ -941,6 +961,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	state.Pending = nil
 	state.PublicationProofs = nil
 	state.AcquisitionID = ""
+	state.MicrosoftRekeyPending = false
 	state.MicrosoftRequiresFull = false
 	state.RecordFormat = 2
 	if err := writeJSON(statePath, state, 256<<20); err != nil {

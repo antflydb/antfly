@@ -23,12 +23,18 @@ import (
 	"time"
 )
 
+func microsoftDeltaSelection(config CollaborationConfig) string {
+	raw, _ := json.Marshal(config)
+	return microsoftGraphHash(raw)
+}
+
 type microsoftDeltaRuntime struct {
-	scope    microsoftGraphScope
-	store    microsoftDeltaStore
-	key      []byte
-	prior    string
-	baseline *microsoftInventoryScan
+	selection string
+	scope     microsoftGraphScope
+	store     microsoftDeltaStore
+	key       []byte
+	prior     string
+	baseline  *microsoftInventoryScan
 }
 
 func (r *Runner) microsoftDeltaRuntime(ctx context.Context, source Source, connection Connection, c *CollaborationConnector) (*microsoftDeltaRuntime, error) {
@@ -56,7 +62,7 @@ func (r *Runner) microsoftDeltaRuntime(ctx context.Context, source Source, conne
 	if err != nil || len(key) != 32 {
 		return nil, errMicrosoftGraphState
 	}
-	return &microsoftDeltaRuntime{scope: scope, store: microsoftFileGraphStore{Directory: filepath.Join(r.StateDir, "microsoft-graphs")}, key: key}, nil
+	return &microsoftDeltaRuntime{selection: microsoftDeltaSelection(config), scope: scope, store: microsoftFileGraphStore{Directory: filepath.Join(r.StateDir, "microsoft-graphs")}, key: key}, nil
 }
 func (r *Runner) microsoftGraphPublicationReference(source Source, connection Connection) (*MicrosoftGraphReference, error) {
 	var state runState

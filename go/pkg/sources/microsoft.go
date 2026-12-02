@@ -196,12 +196,16 @@ func (c *CollaborationConnector) scanMicrosoftInventory(ctx context.Context, r R
 	if err != nil {
 		return Inventory{}, err
 	}
+	var baseline *microsoftInventoryScan
+	if runtime := c.microsoftDelta; runtime != nil {
+		scope := runtime.scope
+		if r.SourceNamespace != "job/"+scope.SourceID || snapshot.TenantID != scope.TenantID || snapshot.ObjectID != scope.ObjectID || c.microsoftGraphBase() != scope.GraphBase || microsoftDeltaSelection(config) != runtime.selection {
+			return Inventory{}, errMicrosoftGraphState
+		}
+		baseline = runtime.baseline
+	}
 	if err = c.microsoftRootAccess(ctx, snapshot, config); err != nil {
 		return Inventory{}, err
-	}
-	var baseline *microsoftInventoryScan
-	if c.microsoftDelta != nil {
-		baseline = c.microsoftDelta.baseline
 	}
 	scan, scanErr := microsoftDeltaFrom(ctx, c.microsoftGraphClient(), c.microsoftGraphBase(), config.DriveID, snapshot.Bearer, microsoftMaxScanItems, baseline)
 	var resync *ProviderHTTPError
@@ -294,22 +298,20 @@ func (c *CollaborationConnector) scanMicrosoftInventory(ctx context.Context, r R
 	return inventory, nil
 }
 
-func (c *CollaborationConnector) microsoftSelectedItem(ctx context.Context, snapshot TokenSnapshot, r Request, config CollaborationConfig, item Item) (microsoftDriveItem, error) {
+func (c *CollaborationConnector) microsoftSelectedItem(ctx context.Context, snapshot TokenSnapshot, r Request, config CollaborationConfig, item Item) (microsoftDriveItem, string, error) {
 	id := configString(item.Metadata, "file_id")
 	if !microsoftID(id) || item.SourceKind != ProviderMicrosoft365 || configString(item.Metadata, "drive_id") != config.DriveID || item.ID != microsoftRecordID(r, config, id) {
-		return microsoftDriveItem{}, ErrInvalidInput
+		return microsoftDriveItem{}, "", ErrInvalidInput
 	}
 	remote, err := c.microsoftItem(ctx, snapshot, config.DriveID, id)
 	if err != nil {
-		return remote, err
+		return remote, "", err
 	}
 	if remote.File == nil {
-		return remote, ErrInventoryIncomplete
+		return remote, "", ErrInventoryIncomplete
 	}
-	if err = c.microsoftItemInSelection(ctx, snapshot, config, remote); err != nil {
-		return remote, err
-	}
-	return remote, nil
+	path, err := c.microsoftSelectedPath(ctx, snapshot, config, remote)
+	return remote, path, err
 }
 
 func (c *CollaborationConnector) readMicrosoftCurrent(ctx context.Context, r Request, config CollaborationConfig, item Item) ([]byte, error) {
@@ -323,48 +325,11 @@ func (c *CollaborationConnector) readMicrosoftCurrent(ctx context.Context, r Req
 	if err = c.microsoftRootAccess(ctx, snapshot, config); err != nil {
 		return nil, err
 	}
-	if _, err = c.microsoftSelectedItem(ctx, snapshot, r, config, item); err != nil {
-		return nil, err
-	}
-	data, remote, err := c.microsoftPinnedContent(ctx, snapshot, config, configString(item.Metadata, "file_id"), configString(item.Metadata, "content_revision"))
+	data, remote, err := c.microsoftPinnedContent(ctx, snapshot, r, config, item)
 	if err != nil {
 		return nil, err
-	}
-
-	current, err := c.microsoftCurrentSourceItem(ctx, snapshot, r, config, remote)
-	if err != nil {
-		return nil, err
-	}
-	if current.Revision != item.Revision {
-		return nil, &RevisionChangedError{Expected: item.Revision, Actual: current.Revision}
 	}
 	return c.microsoftExtract(ctx, remote, data)
-}
-
-func (c *CollaborationConnector) microsoftCurrentSourceItem(ctx context.Context, snapshot TokenSnapshot, r Request, config CollaborationConfig, remote microsoftDriveItem) (Item, error) {
-	var err error
-	// Reconstruct current ancestry to detect a renamed/moved parent as well as
-	// leaf changes, while keeping IDs stable across those metadata changes.
-	graph := microsoftInventoryScan{Items: map[string]microsoftDriveItem{remote.ID: remote}}
-	parent := remote
-	for parent.ID != config.FolderItemID {
-		if _, seen := graph.Items[parent.Parent.ID]; seen || len(graph.Items) >= microsoftMaxScanItems {
-			return Item{}, ErrInventoryIncomplete
-		}
-		parent, err = c.microsoftItem(ctx, snapshot, config.DriveID, parent.Parent.ID)
-		if err != nil || parent.Folder == nil {
-			if err != nil {
-				return Item{}, err
-			}
-			return Item{}, ErrInventoryIncomplete
-		}
-		graph.Items[parent.ID] = parent
-	}
-	path, err := graph.microsoftPath(config.FolderItemID, remote)
-	if err != nil {
-		return Item{}, err
-	}
-	return c.microsoftSourceItem(r, config, remote, path)
 }
 
 func (c *CollaborationConnector) authorizeMicrosoft(ctx context.Context, r Request, config CollaborationConfig, items []Item) error {
@@ -376,7 +341,7 @@ func (c *CollaborationConnector) authorizeMicrosoft(ctx context.Context, r Reque
 		return err
 	}
 	for _, item := range items {
-		if _, err = c.microsoftSelectedItem(ctx, snapshot, r, config, item); err != nil {
+		if _, _, err = c.microsoftSelectedItem(ctx, snapshot, r, config, item); err != nil {
 			return err
 		}
 	}

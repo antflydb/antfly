@@ -167,7 +167,8 @@ The connection contains only `provider`, `services` and the opaque
 as JSON. A locked or unavailable keystore has no plaintext fallback. Refresh-token
 rotation is persisted with generation-based compare-and-swap. Reconnect must keep
 the same account and public client; changing either requires a new connection.
-An existing custom client ID is reused automatically unless explicitly overridden.
+Reconnect reuses the original client ID and requested service by default. Use
+`--service` to change the requested access explicitly.
 
 Profile updates are locked, written atomically with mode 0600 and preserve source
 config JSON numbers. If the profile changes during sign-in, the command keeps the

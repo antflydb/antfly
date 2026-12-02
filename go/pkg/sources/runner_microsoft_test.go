@@ -262,3 +262,43 @@ func TestM365RunnerExplicitScopeLossWithdrawsPriorLease(t *testing.T) {
 	require.Equal(t, "stale", binding.Status)
 	require.Nil(t, binding.ValidUntil)
 }
+
+func TestM365ShorterTTLUsesTimeOfPermissionAudit(t *testing.T) {
+	runner, fixture, backend := microsoftRunnerFixture(t)
+	require.NoError(t, runner.Sync(t.Context()))
+	receipt := microsoftRunnerGraphReceipt(t, runner)
+	receipt.MicrosoftAuditedAt = time.Now().Add(-2 * time.Minute).Unix()
+	require.NoError(t, writeJSON(filepath.Join(runner.StateDir, testSourceID+".publication.json"), receipt, 1<<20))
+	runner.Profile.Sources[0].PermissionTTLSeconds = 60
+	fixture.deltaStatus = 429
+	require.Error(t, runner.Sync(t.Context()))
+	require.Equal(t, "stale", microsoftRemoteCatalog(t, backend).Source.Status)
+}
+
+func TestM365PartialCannotRekeyOrOmitInterruptedUpdate(t *testing.T) {
+	for _, scenario := range []string{"rekey", "lost_update"} {
+		t.Run(scenario, func(t *testing.T) {
+			runner, fixture, backend := microsoftRunnerFixture(t)
+			microsoftDocumentSet(t, fixture, 2)
+			require.NoError(t, runner.Sync(t.Context()))
+			fixture.partial = true
+			if scenario == "rekey" {
+				runner.Profile.Sources[0].Identity.Namespace = "new"
+			} else {
+				microsoftSetDocument(fixture, "d000", "d000.txt", "text/plain", "changed")
+				backend.failAfterWrite = true
+				require.Error(t, runner.Sync(t.Context()))
+				runner.Restart = true
+			}
+			fixture.deltaOmit = map[string]bool{"d000": true}
+			require.ErrorIs(t, runner.Sync(t.Context()), ErrInventoryIncomplete)
+			fixture.partial = false
+			fixture.deltaOmit = nil
+			runner.Restart = true
+			require.NoError(t, runner.Sync(t.Context()))
+			backend.mu.Lock()
+			defer backend.mu.Unlock()
+			require.Len(t, backend.records, 2)
+		})
+	}
+}

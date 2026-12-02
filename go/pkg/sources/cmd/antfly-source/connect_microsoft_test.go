@@ -60,7 +60,7 @@ func connectTestCredential() sources.MicrosoftCredential {
 }
 
 func TestConnectMicrosoftPersistsBeforeReportingAndPreservesProfile(t *testing.T) {
-	for _, scenario := range []string{"print", "profile", "profile-changed", "keystore-fails", "device", "browser-unavailable", "denied", "no-browser", "reconnect", "wrong-account"} {
+	for _, scenario := range []string{"print", "profile", "profile-changed", "keystore-fails", "device", "browser-unavailable", "denied", "no-browser", "reconnect", "onedrive-reconnect", "wrong-account"} {
 		t.Run(scenario, func(t *testing.T) {
 			var out, diagnostics bytes.Buffer
 			store := &connectCredentialStore{records: map[string]sources.MicrosoftCredential{}, fail: scenario == "keystore-fails"}
@@ -68,7 +68,11 @@ func TestConnectMicrosoftPersistsBeforeReportingAndPreservesProfile(t *testing.T
 			path := filepath.Join(t.TempDir(), "sources.json")
 			profile := sources.Profile{Version: 1, Endpoint: "http://localhost:8080/api/v1", Connections: map[string]sources.Connection{}, Sources: []sources.Source{{ID: "11111111-1111-4111-8111-111111111111", Alias: "docs", Connection: "work", Table: "knowledge", URL: "https://contoso.sharepoint.com/sites/research/Documents", Config: json.RawMessage(`{"large_number":9007199254740993}`), Permissions: &sources.Permissions{}}}}
 			const existingRef = "55555555-5555-4555-8555-555555555555"
-			if scenario == "reconnect" || scenario == "wrong-account" {
+			if scenario == "reconnect" || scenario == "onedrive-reconnect" || scenario == "wrong-account" {
+				if scenario == "onedrive-reconnect" {
+					credential.RequestedScopes = []string{"Files.Read"}
+					credential.Scopes = []string{"Files.Read"}
+				}
 				prior := credential
 				prior.ClientID = "22222222-2222-4222-8222-222222222222"
 				prior.Generation = 5
@@ -82,7 +86,11 @@ func TestConnectMicrosoftPersistsBeforeReportingAndPreservesProfile(t *testing.T
 			deps := microsoftConnectDependencies{store: store, open: func(string) error { opened++; return nil }}
 			deps.browser = func(ctx context.Context, client, service string, open func(string) error) (sources.MicrosoftCredential, error) {
 				browserCalls++
-				require.Equal(t, "sharepoint", service)
+				if scenario == "onedrive-reconnect" {
+					require.Equal(t, "onedrive", service)
+				} else {
+					require.Equal(t, "sharepoint", service)
+				}
 				if scenario == "browser-unavailable" {
 					return sources.MicrosoftCredential{}, sources.ErrMicrosoftBrowserUnavailable
 				}
@@ -147,7 +155,11 @@ func TestConnectMicrosoftPersistsBeforeReportingAndPreservesProfile(t *testing.T
 				connection := updated.Connections["work"]
 				require.NotEmpty(t, connection.MicrosoftCredential)
 				require.Equal(t, sources.ProviderMicrosoft365, connection.Provider)
-				require.Equal(t, []string{"onedrive", "sharepoint"}, connection.Services)
+				if scenario == "onedrive-reconnect" {
+					require.Equal(t, []string{"onedrive"}, connection.Services)
+				} else {
+					require.Equal(t, []string{"onedrive", "sharepoint"}, connection.Services)
+				}
 				if scenario == "reconnect" {
 					require.Equal(t, existingRef, connection.MicrosoftCredential)
 					require.Equal(t, int64(6), store.records[existingRef].Generation)

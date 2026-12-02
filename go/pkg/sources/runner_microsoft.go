@@ -61,6 +61,9 @@ func MergeAdditiveInventory(previous *Inventory, current Inventory, limit int) (
 		if inventory == nil {
 			continue
 		}
+		if len(inventory.Objects) > limit || (inventory.Coverage != nil && len(inventory.Coverage.Entries) > limit) {
+			return Inventory{}, errMicrosoftSelectionLimit
+		}
 		seen := map[string]bool{}
 		for _, item := range inventory.Objects {
 			if item.SourceKind != ProviderMicrosoft365 || item.ID == "" || seen[item.ID] {
@@ -136,6 +139,9 @@ func mergeAdditiveInventory(previous *Inventory, current Inventory, limit int) (
 			coverage.Entries = append(coverage.Entries, entry)
 			if !entry.Retained {
 				coverage.NotIncluded++
+				if coverage.NotIncluded+coverage.Included > limit {
+					return Inventory{}, errMicrosoftSelectionLimit
+				}
 			}
 			if microsoftFailureReason(entry.Reason) {
 				failures++
@@ -145,6 +151,7 @@ func mergeAdditiveInventory(previous *Inventory, current Inventory, limit int) (
 			}
 		}
 		sort.Slice(coverage.Entries, func(i, j int) bool { return coverage.Entries[i].Item.ID < coverage.Entries[j].Item.ID })
+		coverage.FailureRate = 0
 		if coverage.Eligible > 0 {
 			coverage.FailureRate = float64(failures) / float64(coverage.Eligible)
 		}
@@ -168,7 +175,14 @@ func (r *Runner) retainedMicrosoftBinding(source Source, connection Connection, 
 	if loadJSON(filepath.Join(r.StateDir, source.ID+".publication.json"), &receipt, 1<<20) != nil || receipt.Identity != identity || receipt.Revision != binding.PublishedRevision || receipt.Endpoint != r.Profile.Endpoint || receipt.Table != source.Table || receipt.SourceID != source.ID {
 		return Binding{}, false
 	}
-	until := min(*binding.ValidUntil, time.Now().Unix()+int64(sourcePermissionTTL(source, connection.Provider)))
+	now := time.Now().Unix()
+	if receipt.MicrosoftAuditedAt <= 0 || receipt.MicrosoftAuditedAt > now {
+		return Binding{}, false
+	}
+	until := min(*binding.ValidUntil, receipt.MicrosoftAuditedAt+int64(sourcePermissionTTL(source, connection.Provider)))
+	if until <= now {
+		return Binding{}, false
+	}
 	binding.ValidUntil = &until
 	return binding, true
 }

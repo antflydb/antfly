@@ -247,3 +247,17 @@ func TestMicrosoftSharedGraphExplicitRestartReplacesDamagedRecords(t *testing.T)
 	_, err = c.Enumerate(t.Context(), r)
 	require.Error(t, err, "restart still requires current host admission")
 }
+
+func TestMicrosoftConfiguredGraphCannotStageAnotherSelection(t *testing.T) {
+	f, backend, options := microsoftBackendFixture(t)
+	require.NoError(t, f.connector.ConfigureMicrosoftGraph(t.Context(), f.request, options))
+	request := f.request
+	request.Config = []byte(`{"drive_id":"drive","folder_item_id":"root","patterns":["*.md"]}`)
+	_, err := f.connector.Enumerate(t.Context(), request)
+	require.ErrorIs(t, err, errMicrosoftGraphState)
+	request = f.request
+	request.SourceNamespace = "job/other"
+	_, err = f.connector.Enumerate(t.Context(), request)
+	require.ErrorIs(t, err, errMicrosoftGraphState)
+	require.Zero(t, backend.stages)
+}

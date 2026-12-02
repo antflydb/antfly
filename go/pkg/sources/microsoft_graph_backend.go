@@ -214,7 +214,7 @@ func (c *CollaborationConnector) ConfigureMicrosoftGraph(ctx context.Context, r 
 	if err != nil {
 		return err
 	}
-	runtime := &microsoftDeltaRuntime{scope: scope, store: store, key: key, prior: prior}
+	runtime := &microsoftDeltaRuntime{selection: microsoftDeltaSelection(config), scope: scope, store: store, key: key, prior: prior}
 	if found {
 		runtime.baseline = &graph
 	}

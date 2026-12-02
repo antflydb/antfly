@@ -27,6 +27,7 @@ import (
 // catalog publication succeed. Keeping it separate avoids decoding the inventory
 // for processing-only edits. Legacy checkpoints require one sync to establish it.
 type completedPublication struct {
+	MicrosoftAuditedAt                            int64                    `json:",omitempty"`
 	MicrosoftGraph                                *MicrosoftGraphReference `json:",omitempty"`
 	Identity, Revision, Endpoint, Table, SourceID string
 }

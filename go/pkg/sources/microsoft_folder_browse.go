@@ -18,7 +18,6 @@ package sources
 import (
 	"context"
 	"net/url"
-	"strings"
 	"unicode"
 )
 
@@ -96,24 +95,35 @@ func (c *CollaborationConnector) BrowseMicrosoftFolders(ctx context.Context, con
 		child.SourceURL = web.String()
 		result.Folders = append(result.Folders, MicrosoftSelection{Name: item.Name, Config: child})
 	}
-	if page.Next != "" {
-		next, parseErr := microsoftGraphURL(c.microsoftGraphBase(), page.Next)
-		parsed, urlErr := url.Parse(next)
-		base, _ := url.Parse(c.microsoftGraphBase())
-		if parseErr != nil || urlErr != nil || parsed.Path != strings.TrimRight(base.Path, "/")+path {
-			return MicrosoftFolderPage{}, ErrInventoryIncomplete
-		}
-		query, queryErr := url.ParseQuery(parsed.RawQuery)
-		tokens := append(query["$skipToken"], query["$skiptoken"]...)
-		if queryErr != nil || len(tokens) != 1 || tokens[0] == "" || len(tokens[0]) > 4096 || tokens[0] == cursor {
-			return MicrosoftFolderPage{}, ErrInventoryIncomplete
-		}
-		for _, r := range tokens[0] {
-			if unicode.IsControl(r) {
-				return MicrosoftFolderPage{}, ErrInventoryIncomplete
-			}
-		}
-		result.NextCursor = tokens[0]
+	result.NextCursor, err = microsoftChildrenCursor(c.microsoftGraphBase(), path, page.Next, cursor)
+	if err != nil {
+		return MicrosoftFolderPage{}, err
 	}
 	return result, nil
+}
+
+func microsoftChildrenCursor(base, path, next, current string) (string, error) {
+	if next == "" {
+		return "", nil
+	}
+	checked, err := microsoftGraphURL(base, next)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(checked)
+	expected, expectedErr := url.Parse(base + path)
+	if err != nil || expectedErr != nil || parsed.Path != expected.Path {
+		return "", ErrInventoryIncomplete
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	tokens := append(query["$skipToken"], query["$skiptoken"]...)
+	if err != nil || len(tokens) != 1 || tokens[0] == "" || len(tokens[0]) > 4096 || tokens[0] == current {
+		return "", ErrInventoryIncomplete
+	}
+	for _, r := range tokens[0] {
+		if unicode.IsControl(r) {
+			return "", ErrInventoryIncomplete
+		}
+	}
+	return tokens[0], nil
 }

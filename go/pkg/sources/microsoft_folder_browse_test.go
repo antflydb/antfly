@@ -98,20 +98,20 @@ func TestMicrosoftFolderBrowseFilesReadPinsOwnDriveAndEscapesPaging(t *testing.T
 					if !own {
 						return microsoftTestResponse(200, `{"id":"other","driveType":"business"}`), nil
 					}
-					return microsoftTestResponse(200, `{"id":"drive","driveType":"business"}`), nil
-				case "/v1.0/drives/drive/items/root":
+					return microsoftTestResponse(200, `{"id":"b!drive","driveType":"business"}`), nil
+				case "/v1.0/drives/b!drive/items/root":
 					require.True(t, own)
 					return microsoftTestResponse(200, `{"id":"root","name":"Documents","folder":{},"webUrl":"https://contoso-my.sharepoint.com/personal/alice/Documents"}`), nil
-				case "/v1.0/drives/drive/items/root/children":
+				case "/v1.0/drives/b!drive/items/root/children":
 					require.Equal(t, "opaque&token=", r.URL.Query().Get("$skipToken"))
 					require.Empty(t, r.URL.Query().Get("token"))
-					return microsoftTestResponse(200, `{"value":[]}`), nil
+					return microsoftTestResponse(200, `{"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/drives/b!drive/items/root/children?$skiptoken=next"}`), nil
 				default:
 					t.Fatalf("unexpected request %s", r.URL.Path)
 					return nil, nil
 				}
 			})}
-			result, err := c.BrowseMicrosoftFolders(t.Context(), CollaborationConfig{DriveID: "drive", FolderItemID: "root"}, "opaque&token=")
+			result, err := c.BrowseMicrosoftFolders(t.Context(), CollaborationConfig{DriveID: "b!drive", FolderItemID: "root"}, "opaque&token=")
 			if !own {
 				require.Error(t, err)
 				require.Equal(t, 1, calls)
@@ -120,6 +120,7 @@ func TestMicrosoftFolderBrowseFilesReadPinsOwnDriveAndEscapesPaging(t *testing.T
 			require.NoError(t, err)
 			require.Equal(t, 3, calls)
 			require.Empty(t, result.Folders)
+			require.Equal(t, "next", result.NextCursor)
 			require.Equal(t, "root", result.Folder.Config.FolderItemID)
 			require.Equal(t, "drive", result.Folder.Config.Resource)
 		})

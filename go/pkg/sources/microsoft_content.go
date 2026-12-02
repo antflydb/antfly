@@ -131,42 +131,33 @@ func (c *CollaborationConnector) microsoftItem(ctx context.Context, snapshot Tok
 
 // Check membership both before and after content acquisition. Missing ancestry
 // and cycles are inconclusive and never confer deletion authority.
-func (c *CollaborationConnector) microsoftItemInSelection(ctx context.Context, snapshot TokenSnapshot, config CollaborationConfig, item microsoftDriveItem) error {
+func (c *CollaborationConnector) microsoftSelectedPath(ctx context.Context, snapshot TokenSnapshot, config CollaborationConfig, item microsoftDriveItem) (string, error) {
 	seen := map[string]bool{}
-	filtered := len(config.Suffixes)+len(config.Patterns)+len(config.ExcludePatterns) > 0
 	var parts []string
-	for {
-		if item.ID == config.FolderItemID {
-			if filtered {
-				slices.Reverse(parts)
-				if !sourceObjectAllowed(strings.Join(parts, "/"), config.Suffixes, config.Patterns, config.ExcludePatterns) {
-					return &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "outside_selection"}
-				}
-			}
-			return nil
-		}
+	for item.ID != config.FolderItemID {
 		if item.Root != nil {
-			return &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "outside_selection"}
+			return "", &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "outside_selection"}
 		}
-		if filtered {
-			if !microsoftPathName(item.Name) {
-				return ErrInventoryIncomplete
-			}
-			parts = append(parts, item.Name)
-		}
-		if item.Parent.ID == "" || seen[item.ID] || len(seen) >= microsoftMaxScanItems {
-			return ErrInventoryIncomplete
+		if !microsoftPathName(item.Name) || !microsoftID(item.Parent.ID) || seen[item.ID] || len(seen) >= microsoftMaxScanItems {
+			return "", ErrInventoryIncomplete
 		}
 		seen[item.ID] = true
+		parts = append(parts, item.Name)
 		parent, err := c.microsoftItem(ctx, snapshot, config.DriveID, item.Parent.ID)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if parent.Folder == nil {
-			return ErrInventoryIncomplete
+			return "", ErrInventoryIncomplete
 		}
 		item = parent
 	}
+	slices.Reverse(parts)
+	path := strings.Join(parts, "/")
+	if !sourceObjectAllowed(path, config.Suffixes, config.Patterns, config.ExcludePatterns) {
+		return "", &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "outside_selection"}
+	}
+	return path, nil
 }
 
 func microsoftContentRevision(item microsoftDriveItem) (string, error) {
@@ -353,8 +344,9 @@ func (c *CollaborationConnector) microsoftDownload(ctx context.Context, raw stri
 
 // One snapshot supplies all metadata and Graph requests for the operation.
 // Preauthenticated download URLs never leave this call in state or errors.
-func (c *CollaborationConnector) microsoftPinnedContent(ctx context.Context, snapshot TokenSnapshot, config CollaborationConfig, itemID, revision string) ([]byte, microsoftDriveItem, error) {
-	before, err := c.microsoftItem(ctx, snapshot, config.DriveID, itemID)
+func (c *CollaborationConnector) microsoftPinnedContent(ctx context.Context, snapshot TokenSnapshot, r Request, config CollaborationConfig, item Item) ([]byte, microsoftDriveItem, error) {
+	before, _, err := c.microsoftSelectedItem(ctx, snapshot, r, config, item)
+	revision := configString(item.Metadata, "content_revision")
 	if err != nil {
 		return nil, before, err
 	}
@@ -368,14 +360,11 @@ func (c *CollaborationConnector) microsoftPinnedContent(ctx context.Context, sna
 	if before.Size > maxImportSourceObjectBytes {
 		return nil, before, &microsoftItemFailure{Reason: microsoftTooLarge}
 	}
-	if err = c.microsoftItemInSelection(ctx, snapshot, config, before); err != nil {
-		return nil, before, err
-	}
 	web, err := microsoftWebURL(before.WebURL)
 	if err != nil {
 		return nil, before, err
 	}
-	response, err := c.microsoftGraphResponse(ctx, snapshot, "/drives/"+url.PathEscape(config.DriveID)+"/items/"+url.PathEscape(itemID)+"/content")
+	response, err := c.microsoftGraphResponse(ctx, snapshot, "/drives/"+url.PathEscape(config.DriveID)+"/items/"+url.PathEscape(before.ID)+"/content")
 	if err != nil {
 		return nil, before, err
 	}
@@ -389,7 +378,7 @@ func (c *CollaborationConnector) microsoftPinnedContent(ctx context.Context, sna
 	if err != nil {
 		return nil, before, err
 	}
-	after, err := c.microsoftItem(ctx, snapshot, config.DriveID, itemID)
+	after, path, err := c.microsoftSelectedItem(ctx, snapshot, r, config, item)
 	if err != nil {
 		return nil, after, err
 	}
@@ -400,8 +389,12 @@ func (c *CollaborationConnector) microsoftPinnedContent(ctx context.Context, sna
 	if next != revision || before.ETag != after.ETag {
 		return nil, after, &RevisionChangedError{Expected: revision, Actual: next}
 	}
-	if err = c.microsoftItemInSelection(ctx, snapshot, config, after); err != nil {
+	current, err := c.microsoftSourceItem(r, config, after, path)
+	if err != nil {
 		return nil, after, err
+	}
+	if current.Revision != item.Revision {
+		return nil, after, &RevisionChangedError{Expected: item.Revision, Actual: current.Revision}
 	}
 	if int64(len(data)) != after.Size || (after.File.Hashes.QuickXorHash != "" && microsoftQuickXor(data) != after.File.Hashes.QuickXorHash) {
 		return nil, after, &microsoftItemFailure{Reason: microsoftUnreadable}

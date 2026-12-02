@@ -65,7 +65,7 @@ func (s *memoryMicrosoftCredentials) CompareAndSwap(_ context.Context, _ string,
 }
 
 func TestMicrosoftStandaloneRefreshPersistsRotationAndFencesRaces(t *testing.T) {
-	for _, scenario := range []string{"refresh", "cached", "missing-scope", "save-fails", "refresh-denied", "late-refresh", "account-replaced", "no-rotation", "audit-refresh", "audit-late-refresh"} {
+	for _, scenario := range []string{"refresh", "cached", "missing-scope", "save-fails", "refresh-denied", "late-refresh", "account-replaced", "no-rotation", "audit-refresh", "audit-late-refresh", "rotated-grant-denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			store := &memoryMicrosoftCredentials{value: standaloneMicrosoftCredential(), saveError: scenario == "save-fails"}
 			if scenario == "cached" || scenario == "audit-refresh" || scenario == "audit-late-refresh" {
@@ -85,13 +85,16 @@ func TestMicrosoftStandaloneRefreshPersistsRotationAndFencesRaces(t *testing.T) 
 				if scenario == "refresh-denied" {
 					return microsoftTestResponse(400, `{"error":"invalid_grant","error_description":"secret-token-url"}`), nil
 				}
-				if scenario == "late-refresh" || scenario == "audit-late-refresh" {
+				if scenario == "late-refresh" || scenario == "audit-late-refresh" || scenario == "rotated-grant-denied" {
 					store.mu.Lock()
 					store.value.Generation++
 					store.value.AccessToken = "winning-bearer"
 					store.value.RefreshToken = "winning-refresh"
 					store.value.ExpiresAt = time.Now().Add(time.Hour)
 					store.mu.Unlock()
+					if scenario == "rotated-grant-denied" {
+						return microsoftTestResponse(400, `{"error":"invalid_grant"}`), nil
+					}
 				}
 				body := map[string]any{"access_token": "new-bearer-secret", "refresh_token": "new-refresh-secret", "token_type": "Bearer", "expires_in": 3600, "scope": "openid https://graph.microsoft.com/Sites.Read.All"}
 				if scenario == "missing-scope" {
@@ -133,7 +136,7 @@ func TestMicrosoftStandaloneRefreshPersistsRotationAndFencesRaces(t *testing.T) 
 			case "account-replaced":
 				require.ErrorContains(t, err, "identity changed")
 				require.Zero(t, requests)
-			case "late-refresh", "audit-late-refresh":
+			case "late-refresh", "audit-late-refresh", "rotated-grant-denied":
 				require.NoError(t, err)
 				require.Equal(t, "winning-bearer", snapshot.Bearer)
 				require.Equal(t, "winning-refresh", store.value.RefreshToken)

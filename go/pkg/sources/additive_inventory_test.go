@@ -38,3 +38,10 @@ func TestPublicAdditiveInventoryRetainsCoverageWithoutFreshReport(t *testing.T) 
 	_, err = MergeAdditiveInventory(&prior, current, 10)
 	require.Error(t, err)
 }
+
+func TestAdditiveCoverageCannotAccumulateUnboundedOmittedFailures(t *testing.T) {
+	prior := Inventory{Coverage: &CoverageReport{Entries: []CoverageEntry{{Item: Item{ID: "old"}}}}}
+	current := Inventory{AdditiveOnly: true, Coverage: &CoverageReport{Entries: []CoverageEntry{{Item: Item{ID: "new"}}}}}
+	_, err := MergeAdditiveInventory(&prior, current, 1)
+	require.ErrorIs(t, err, errMicrosoftSelectionLimit)
+}
