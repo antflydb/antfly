@@ -20,6 +20,11 @@ on:
         type: string
         default: ''
   workflow_dispatch:
+    inputs:
+      partition_ab:
+        description: Compare direct and partitioned ARM64 GNU server archives
+        type: boolean
+        default: false
 permissions:
   contents: read
   checks: read
@@ -50,7 +55,13 @@ jobs:
       (inputs.pr_number == '' ||
       github.run_attempt == 1) }}
     needs: admission
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        trial: ${{ inputs.partition_ab && fromJSON('["control","partitioned"]') || fromJSON('[""]') }}
     uses: ./.github/workflows/qualify-release-archives.yml
     with:
       source_commit: ${{ inputs.head_sha || github.sha }}
       archive_os: Linux
+      partition_trial: ${{ matrix.trial }}

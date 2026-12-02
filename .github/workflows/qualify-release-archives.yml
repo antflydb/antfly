@@ -9,6 +9,10 @@ on:
       archive_os:
         type: string
         required: true
+      partition_trial:
+        description: Optional native ARM64 GNU server packaging comparison (control or partitioned)
+        type: string
+        default: ''
 permissions:
   contents: read
 
@@ -31,9 +35,17 @@ jobs:
         id: platforms
         env:
           ARCHIVE_OS: ${{ inputs.archive_os }}
+          PARTITION_TRIAL: ${{ inputs.partition_trial }}
         run: |
-          echo "matrix=$(python3 scripts/release/release_platforms.py github-matrix --archive-os "$ARCHIVE_OS")" >> "$GITHUB_OUTPUT"
-          echo "products=$(jq -c .runtime_products scripts/release/build-contract.json)" >> "$GITHUB_OUTPUT"
+          matrix=$(python3 scripts/release/release_platforms.py github-matrix --archive-os "$ARCHIVE_OS")
+          products=$(jq -c .runtime_products scripts/release/build-contract.json)
+          if [[ -n "$PARTITION_TRIAL" ]]; then
+            [[ "$PARTITION_TRIAL" == control || "$PARTITION_TRIAL" == partitioned ]]
+            matrix=$(jq -ce --arg trial "$PARTITION_TRIAL" '.include |= map(select(.zig_target == "aarch64-linux-gnu.2.28") | .artifact_name += ("-" + $trial)) | select(.include | length == 1)' <<< "$matrix")
+            products='["server"]'
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "products=$products" >> "$GITHUB_OUTPUT"
           if [ "$ARCHIVE_OS" = Darwin ] && [ "$(jq -r .schema_version scripts/release/build-contract.json)" -ge 7 ]; then
             echo 'apple_provider_bundle=true' >> "$GITHUB_OUTPUT"
           else
@@ -140,6 +152,17 @@ jobs:
         with:
           mirror-only: 'true'
 
+      - name: Install matching LLVM partition tools
+        if: inputs.partition_trial == 'partitioned'
+        run: |
+          llvm_path="$(nix-build '<nixpkgs>' -A llvmPackages_22.llvm --no-out-link)"
+          test -x "$llvm_path/bin/llvm-split"
+          echo "ANTFLY_PARTITION_LLVM_BIN=$llvm_path/bin" >> "$GITHUB_ENV"
+
+      - name: Verify partition exports and shared state
+        if: inputs.partition_trial == 'partitioned'
+        run: python3 -m unittest zig.tools.test_partition_release_bitcode
+
       - name: Build source-declared runtime archives
         env:
           RELEASE_TAG: v0.0.0-qualification
@@ -180,6 +203,15 @@ jobs:
 
       - name: Verify native archive contents
         run: python3 scripts/packaging/verify_native_archives.py --archive-dir dist/release-archives --platform '${{ toJSON(matrix) }}' --products '${{ needs.plan.outputs.products }}'
+
+      - name: Exercise the packaged server and record shipped sizes
+        if: inputs.partition_trial != ''
+        run: |
+          archive=(dist/release-archives/*.tar.gz)
+          mkdir -p "$RUNNER_TEMP/packaged-server"
+          tar -xzf "${archive[0]}" -C "$RUNNER_TEMP/packaged-server"
+          stat -c '%n %s bytes' "${archive[0]}" "$RUNNER_TEMP/packaged-server"/{antfly,lib/libantfly.so} >> "$GITHUB_STEP_SUMMARY"
+          bash scripts/ci/zig-production-runtime-smoke.sh "$RUNNER_TEMP/packaged-server/antfly"
 
       - name: Upload qualified archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

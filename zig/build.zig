@@ -222,6 +222,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("wasm-test", "Build the Antfly WASM bundle and run its Node smoke test").dependOn(&wasm.smoke.step);
     const embedded = antfly_embedded_build.addEmbedded(b, .{
         .version = shared.antfly_version,
+        .partition_llvm_bin = shared.partition_llvm_bin,
         .server_integration_tests = true,
         .lmdb_engine = lmdb_engine_mod,
         .vopr = vopr_mod,
@@ -1043,6 +1044,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     const recall_ci_test_step = benchmarks.recall_ci_test_step;
 
     const runtime = antfly_runtime_build.addRuntime(b, .{
+        .partition_llvm_bin = shared.partition_llvm_bin,
         .target = target,
         .optimize = optimize,
         .strip = strip,

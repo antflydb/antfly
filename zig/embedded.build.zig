@@ -42,6 +42,7 @@ pub fn buildDependency(b: *std.Build, comptime asking_build_zig: type) void {
     shared.production_antfly_imports.configureEmbedded(b, local_module, shared.link_libc);
     const embedded = embedded_owner.addEmbedded(b, .{
         .version = shared.antfly_version,
+        .partition_llvm_bin = shared.partition_llvm_bin,
         .vopr = shared.vopr_mod,
         .lmdb_engine = shared.lmdb_engine_mod,
         .optimize = shared.optimize,
