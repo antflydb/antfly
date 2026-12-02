@@ -5064,7 +5064,8 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
-            if ((self.kind == .full and value.result.segment_len >= managedPostingIdleCheckpointWalBytes) or
+            if ((self.kind == .full and value.result.segment_len >= managedPostingIdleCheckpointWalBytes and
+                !postingCheckpointRunsInline(self.staging_store.storage)) or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
@@ -5290,6 +5291,10 @@ pub const TopologyRebuildStats = struct {
     workspace_bytes: u64,
     elapsed_ns: u64,
 };
+
+fn postingCheckpointRunsInline(storage: lsm_backend.Storage) bool {
+    return builtin.os.tag == .freestanding or storage.requiresForegroundPublication();
+}
 
 fn shouldStartExperimentalPostingCheckpoint(wal_bytes: u64, delta_segment_count: usize) bool {
     // A delta writes only changed tree state, while a max-chain checkpoint
@@ -10170,7 +10175,7 @@ pub const HBCIndex = struct {
             // The browser has one execution thread; captured immutable inputs
             // keep the same publication protocol with synchronous preparation.
             ExperimentalPostingCheckpointBuild.run(build);
-        } else if (posting_store.storage.requiresForegroundPublication()) {
+        } else if (postingCheckpointRunsInline(posting_store.storage)) {
             // Native embedded staging writes into the same .aflite namespace.
             // Finish it while the caller still owns the connection path lease.
             ExperimentalPostingCheckpointBuild.run(build);
@@ -10463,12 +10468,14 @@ pub const HBCIndex = struct {
         if (!self.servingCheckpointDue()) return false;
         if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
             self.experimental_posting_maintenance_capture_active) return true;
+        if (self.experimental_posting_write_store == null)
+            self.experimental_posting_write_store = try self.openExperimentalPostingStore();
+        const posting_store = &self.experimental_posting_write_store.?;
+        if (postingCheckpointRunsInline(posting_store.storage)) return false;
         if (self.experimentalPostingCheckpointBuildPresent()) {
             _ = try self.publishReadyExperimentalPostingCheckpointForRecovery();
         } else {
-            if (self.experimental_posting_write_store == null)
-                self.experimental_posting_write_store = try self.openExperimentalPostingStore();
-            _ = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
+            _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
         }
         return self.servingCheckpointDue();
     }
@@ -10529,6 +10536,7 @@ pub const HBCIndex = struct {
             }
         }
         if (posting_store.wal_committed_bytes >= managedPostingIdleCheckpointWalBytes and
+            !postingCheckpointRunsInline(posting_store.storage) and
             !self.experimentalPostingCheckpointBuildPresent() and self.servingCheckpointDue())
             _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
     }
@@ -28691,6 +28699,17 @@ test "native posting initial acceleration is distinct from later consolidation" 
     defer results.deinit();
     try std.testing.expectEqual(@as(usize, 2), results.items.items.len);
     try std.testing.expect(idx.nativePostingAccelerationPending());
+    var storage = idx.experimental_posting_write_store.?.storage;
+    var vtable = storage.vtable.*;
+    storage.vtable = &vtable;
+    vtable.requires_foreground_publication = null;
+    try std.testing.expectEqual(builtin.os.tag == .freestanding, postingCheckpointRunsInline(storage));
+    vtable.requires_foreground_publication = struct {
+        fn required(_: *anyopaque) bool {
+            return true;
+        }
+    }.required;
+    try std.testing.expect(postingCheckpointRunsInline(storage));
     try std.testing.expect(!idx.servingCheckpointDue());
     try std.testing.expect(!try idx.advanceServingCheckpoint());
     try std.testing.expect(try idx.requestNativePostingAcceleration());
