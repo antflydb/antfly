@@ -421,7 +421,9 @@ or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit 
 It checks the parent permissions and runs the local matcher on its published
 pages. A stale hint, a lexical miss, or a substring inside a larger word can
 still lead to a match elsewhere. Grep continues the normal scan when needed.
-The usual extraction-coverage exit status applies even after a verified hit.
+An explicit finite `--max-requests` reserves the budget for the normal scan
+and coverage checks. The usual extraction-coverage exit status applies even
+after a verified hit.
 
 To find indexed OCR pages by word, send this body to
 `POST /db/v1/tables/<table>/query`. The response includes the member ID, parent

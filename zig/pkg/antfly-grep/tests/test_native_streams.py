@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -18,13 +17,13 @@
 
 import io
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 
@@ -42,6 +41,9 @@ class NativeStreams(unittest.TestCase):
         self.requests = []
         self.hint_status = 200
         self.hint_parent = None
+        self.parent_filter_status = 200
+        self.ignore_parent_filter = False
+        self.filtered_snapshot = "retained-1"
         self.parent_ids = ["recording"]
         self.readers = ["user:self"]
         owner = self
@@ -145,13 +147,19 @@ class NativeStreams(unittest.TestCase):
                     self.reply({"responses": [{"status": 200, "hits": {"hits": hits}}]})
                     return
                 if children is None:
+                    if "filter_query" in body and owner.parent_filter_status != 200:
+                        self.reply(
+                            {"error": "filtered lookup failed"},
+                            owner.parent_filter_status,
+                        )
+                        return
                     after = (body.get("search_after") or [""])[0]
+                    ids = body.get("filter_query", {}).get("ids")
                     records = [
                         {"_id": key, "_sort": [key], "_source": parent}
                         for key in owner.parent_ids
                         if key > after
-                        and key
-                        in body.get("filter_query", {}).get("ids", owner.parent_ids)
+                        and (ids is None or owner.ignore_parent_filter or key in ids)
                     ][: body["limit"]]
                     query = json.dumps(body.get("query"))
                     if (
@@ -166,7 +174,11 @@ class NativeStreams(unittest.TestCase):
                             "responses": [
                                 {
                                     "status": 200,
-                                    "remote_snapshot": "retained-1",
+                                    "remote_snapshot": (
+                                        owner.filtered_snapshot
+                                        if ids is not None
+                                        else "retained-1"
+                                    ),
                                     "hits": {"hits": records},
                                 }
                             ]
@@ -206,7 +218,7 @@ class NativeStreams(unittest.TestCase):
                 ]
                 if "recording" not in children["parent"]["ids"]:
                     records = []
-                if artifact == "summary":
+                if artifact == "summary" and records:
                     records = records[:1]
                     records[0]["_source"] = {"$": "Tuesday summary"}
                 project(records, body)
@@ -282,21 +294,20 @@ class NativeStreams(unittest.TestCase):
         self.thread.join()
         self.tmp.cleanup()
 
-    def run_grep(self, pattern, *flags):
+    def cli(self, pattern, *flags):
         return subprocess.run(
-            [BINARY, "--table-config", str(self.config), "--json", *flags, pattern],
+            [BINARY, "--table-config", str(self.config), *flags, pattern],
+            check=False,
             capture_output=True,
             text=True,
             timeout=20,
         )
 
+    def run_grep(self, pattern, *flags):
+        return self.cli(pattern, "--json", *flags)
+
     def quiet(self, pattern, *flags):
-        return subprocess.run(
-            [BINARY, "--table-config", str(self.config), "-q", *flags, pattern],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        return self.cli(pattern, "-q", *flags)
 
     def test_quiet_lexical_hit_verifies_canonical_members_and_coverage(self):
         self.parent_ids = ["earlier", "recording"]
@@ -309,6 +320,8 @@ class NativeStreams(unittest.TestCase):
             posts[0]["full_text_search"], {"match": "Tuesday", "field": "text"}
         )
         self.assertEqual(posts[0]["limit"], 1)
+        self.assertEqual(posts[0]["hierarchy"], {})
+        self.assertEqual(posts[0]["fields"], [])
         self.assertEqual(posts[1]["filter_query"]["ids"], ["recording"])
         self.assertEqual(
             posts[2]["hierarchy"]["children"]["parent"]["ids"], ["recording"]
@@ -384,6 +397,45 @@ class NativeStreams(unittest.TestCase):
             self.assertFalse(
                 any("full_text_search" in b for m, b in self.requests if m == "POST")
             )
+
+    def test_quiet_parent_lookup_capability_and_authorization(self):
+        self.hint_parent = "recording"
+        for status, expected in [(422, 0), (403, 2)]:
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.parent_filter_status = status
+                result = self.quiet("Tuesday")
+                self.assertEqual(result.returncode, expected, result.stderr)
+                posts = [b for m, b in self.requests if m == "POST"]
+                self.assertEqual(posts[1]["filter_query"], {"ids": ["recording"]})
+                if status == 403:
+                    self.assertIn("IndexAuthorizationFailed", result.stderr)
+                    self.assertEqual(len(posts), 2)
+                else:
+                    self.assertNotIn("filter_query", posts[2])
+
+    def test_quiet_unusable_filtered_parent_page_resumes_from_the_start(self):
+        self.parent_ids = ["earlier", "recording"]
+        self.hint_parent = "recording"
+        for ignore, snapshot in [(True, "retained-1"), (False, None)]:
+            with self.subTest(ignore=ignore, snapshot=snapshot):
+                self.requests.clear()
+                self.ignore_parent_filter = ignore
+                self.filtered_snapshot = snapshot
+                result = self.quiet("Tuesday")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                posts = [b for m, b in self.requests if m == "POST"]
+                self.assertEqual(posts[1]["filter_query"], {"ids": ["recording"]})
+                self.assertNotIn("filter_query", posts[2])
+                self.assertNotIn("search_after", posts[2])
+                self.assertEqual(posts[2].get("remote_snapshot"), snapshot)
+
+    def test_quiet_explicit_request_budget_preserves_exhaustive_miss(self):
+        # One readiness check at each end, three parent pages and five member pages.
+        self.parent_ids = ["earlier", "recording"]
+        result = self.quiet("absent", "--max-requests", "10")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(self.requests), 10)
 
     def test_pagination_identity_and_boundaries(self):
         result = self.run_grep("Tuesday")
@@ -573,12 +625,7 @@ class NativeStreams(unittest.TestCase):
             config["tables"][0]["streams"] = [source] + extra
             self.config.write_text(json.dumps(config))
             for flags in [[], ["--json"]]:
-                result = subprocess.run(
-                    [BINARY, "--table-config", str(self.config), *flags, "Tuesday"],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
+                result = self.cli("Tuesday", *flags)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("NativeArtifactStreamRequired", result.stderr)
         queries = [
@@ -688,12 +735,7 @@ class NativeStreams(unittest.TestCase):
         }
         self.config.write_text(json.dumps(config))
         # Plain output enables candidate pruning; JSON mode deliberately does not.
-        result = subprocess.run(
-            [BINARY, "--table-config", str(self.config), "Tuesday"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        result = self.cli("Tuesday")
         self.assertEqual(result.returncode, 0, result.stderr)
         parents = [
             body

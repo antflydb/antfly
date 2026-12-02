@@ -431,6 +431,16 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 				t.Fatal(err)
 			}
 			before := reads.Load()
+			if profile == "pdf" && !ocr {
+				// A native identity-only lexical hit must carry the source key
+				// needed to verify this match against the published PDF pages.
+				cmd := exec.CommandContext(ctx, grepBinary, "--table-config", filepath.Join(root, "grep.json"), "-qF", "--trace", "evidence")
+				cmd.Dir = root
+				output, err := cmd.CombinedOutput()
+				if err != nil || !bytes.Contains(output, []byte("artifact candidate verified_match=true")) {
+					t.Fatalf("quiet grep did not verify a native index hit: %v\n%s", err, output)
+				}
+			}
 			for _, stream := range []string{"extracted", "chunks"} {
 				args := []string{"--table-config", filepath.Join(root, "grep.json"), "--json"}
 				if stream == "chunks" {
