@@ -66,6 +66,7 @@ const Plane = extern struct {
 const Pair = extern struct { planes: [2]Plane };
 
 pub const Module = struct {
+    reference_arithmetic: bool = false,
     program: Program = .{},
 
     pub fn deinit(self: *Module, ctx: *Context) void {
@@ -86,19 +87,38 @@ pub const Module = struct {
         var eps = r.eps;
         var alpha = r.log_alpha;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &heads, &dim, &position, &log_floor, &clip, &eps, &alpha };
-        try self.program.launch(ctx, .run, f.items, 1, 32, &args);
+        try self.program.launch(ctx, if (self.reference_arithmetic) .run_training else .run, f.items, 1, 32, &args);
+    }
+
+    /// Reuse the forward geometry and frozen scale. Output and upstream are F32.
+    pub fn inputVjp(self: *Module, ctx: *Context, r: Request, upstream: DeviceBuffer) !void {
+        const f = try footprint(r);
+        try buffer.validateRegions(4, .{ r.input, r.gamma, upstream, r.output }, .{ f.bytes, f.gamma, f.bytes * 2, f.bytes * 2 }, .{ 2, 2, 4, 4 }, 3);
+        if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
+        try self.program.init(ctx);
+        var ptr = [_]u64{ r.output.ptr, r.input.ptr, r.gamma.ptr, upstream.ptr };
+        var heads = r.heads;
+        var dim = r.dim;
+        var position = r.position;
+        var floor = r.log_floor;
+        var clip = r.clip;
+        var eps = r.eps;
+        var alpha = r.log_alpha;
+        var args = [_]?*anyopaque{ &ptr[0], &ptr[1], &ptr[2], &ptr[3], &heads, &dim, &position, &floor, &clip, &eps, &alpha };
+        try self.program.launch(ctx, if (self.reference_arithmetic) .input_vjp_training else .input_vjp, f.items, 1, 32, &args);
     }
 
     /// Group independent head dimensions and scales on the same position schedule.
-    pub fn runPair(self: *Module, ctx: *Context, a: Request, b: Request) !void {
+    pub fn runPair(self: *Module, ctx: *Context, a: Request, b: Request, position_device: DeviceBuffer) !void {
         if (a.rows != b.rows or a.heads != b.heads or a.position != b.position or a.log_floor != b.log_floor or
             a.log_alpha != b.log_alpha or a.eps != b.eps)
             return error.InvalidShape;
         const fa = try footprint(a);
         const fb = try footprint(b);
-        try buffer.validateRegions(6, .{ a.input, a.gamma, b.input, b.gamma, a.output, b.output }, .{
-            fa.bytes, fa.gamma, fb.bytes, fb.gamma, fa.bytes, fb.bytes,
-        }, @splat(2), 4);
+        const position_bytes: usize = if (position_device.ptr == 0) 0 else @sizeOf(u32);
+        try buffer.validateRegions(7, .{ a.input, a.gamma, b.input, b.gamma, position_device, a.output, b.output }, .{
+            fa.bytes, fa.gamma, fb.bytes, fb.gamma, position_bytes, fa.bytes, fb.bytes,
+        }, .{ 2, 2, 2, 2, 4, 2, 2 }, 5);
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         try self.program.init(ctx);
         var pair: Pair = .{ .planes = .{
@@ -111,6 +131,16 @@ pub const Module = struct {
         var eps = a.eps;
         var alpha = a.log_alpha;
         var args = [_]?*anyopaque{ &pair, &heads, &position, &log_floor, &eps, &alpha };
-        try self.program.launch(ctx, .pair, fa.items, 2, 32, &args);
+        if (position_bytes != 0) {
+            var address = position_device.ptr;
+            args[2] = &address;
+            try self.program.launch(ctx, .pair_at_position, fa.items, 2, 32, &args);
+        } else if (a.rows >= 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
+            var items = fa.items;
+            var packed_args = args ++ [_]?*anyopaque{&items};
+            try self.program.launch(ctx, if (self.reference_arithmetic) .pair_warp4_training else .pair_warp4, (items - 1) / 4 + 1, 2, 128, &packed_args);
+        } else {
+            try self.program.launch(ctx, if (self.reference_arithmetic) .pair_training else .pair, fa.items, 2, 32, &args);
+        }
     }
 };

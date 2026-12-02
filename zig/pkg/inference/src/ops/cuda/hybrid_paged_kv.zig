@@ -96,6 +96,18 @@ const Pending = struct {
     failed: bool = false,
 };
 
+const StagedWrite = struct {
+    pending: *Pending,
+    bank: *Bank,
+    start: usize,
+    end: usize,
+
+    fn finish(self: StagedWrite, slot: usize) void {
+        self.bank.written[slot] = true;
+        self.pending.remaining_slots -= 1;
+    }
+};
+
 const CopyDirection = enum { to_cache, from_cache };
 
 pub const Usage = struct {
@@ -189,9 +201,7 @@ pub const Cache = struct {
         self.pending = .{ .append = append, .remaining_slots = self.full.written.len + self.sliding.written.len };
     }
 
-    /// Sources must stay live until the ordered batch is committed or aborted.
-    /// Each visit supplies the entire staged suffix once.
-    pub fn queueWrite(self: *Cache, visit: Visit, source: Planes) !void {
+    fn prepareWrite(self: *Cache, visit: Visit, source: Planes) !StagedWrite {
         const pending = if (self.pending) |*value| value else return error.KvAppendMissing;
         if (pending.failed) return error.KvAppendFailed;
         const selected = self.bank(visit.group);
@@ -201,12 +211,31 @@ pub const Cache = struct {
         const end = pending.append.next_tokens;
         const bytes = (end - start) * self.row_bytes;
         try buffer.validateRegions(3, .{ source.key, source.value, selected.device }, .{ bytes, bytes, selected.device.len }, .{ 2, 2, 2 }, 2);
+        return .{ .pending = pending, .bank = selected, .start = start, .end = end };
+    }
 
-        pending.submitted = true;
-        errdefer pending.failed = true;
-        try self.copyRows(selected.planes(visit.slot), source, visit.group, start, end, &pending.append, .to_cache);
-        selected.written[visit.slot] = true;
-        pending.remaining_slots -= 1;
+    /// Sources must stay live until the ordered batch is committed or aborted.
+    /// Each visit supplies the entire staged suffix once.
+    pub fn queueWrite(self: *Cache, visit: Visit, source: Planes) !void {
+        const write = try self.prepareWrite(visit, source);
+        write.pending.submitted = true;
+        errdefer write.pending.failed = true;
+        try self.copyRows(write.bank.planes(visit.slot), source, visit.group, write.start, write.end, &write.pending.append, .to_cache);
+        write.finish(visit.slot);
+    }
+
+    /// Scatter the entire staged suffix using this group's published page IDs.
+    pub fn queueWriteWithPages(self: *Cache, visit: Visit, source: Planes, device_page_ids: DeviceBuffer, program: anytype) !StagedView {
+        const write = try self.prepareWrite(visit, source);
+        const destination: StagedView = .{
+            .planes = write.bank.planes(visit.slot),
+            .range = try write.pending.append.stagedRange(visit.group),
+        };
+        write.pending.submitted = true;
+        errdefer write.pending.failed = true;
+        try program.appendStaged(self.ctx, destination, device_page_ids, source, write.start, self.row_bytes);
+        write.finish(visit.slot);
+        return destination;
     }
 
     /// Queue a read of committed rows on the same stream. Callers own the
@@ -248,25 +277,28 @@ pub const Cache = struct {
         };
     }
 
-    /// A stable binding for GPU replay while the configured context fits
-    /// inside the sliding window. Replay consumes the live page IDs and token
-    /// position supplied for each append rather than the maximum visible end.
-    pub fn replayBinding(self: *Cache, visit: Visit) !StagedView {
+    /// Bounds for capture. The replay kernels derive the live range and
+    /// rolling page origin from the device position supplied for each append.
+    pub fn replayBinding(self: *Cache, visit: Visit, end: u32) !StagedView {
         const layout = self.sequence.layout;
         const pending = self.pending orelse return error.KvAppendMissing;
-        if (layout.max_tokens > layout.window_tokens or pending.append.next_tokens != self.committedTokens() + 1)
+        if (pending.append.next_tokens != self.committedTokens() + 1 or
+            end < pending.append.next_tokens or end > layout.max_tokens)
             return error.InvalidKvShape;
         const selected = self.bank(visit.group);
         if (visit.slot >= selected.written.len) return error.InvalidKvRange;
+        const last = end - 1;
+        const start = if (visit.group == .sliding) last -| layout.window_tokens else 0;
+        const first_page = start / layout.page_tokens;
         return .{
             .planes = selected.planes(visit.slot),
             .range = .{
-                .first_page = 0,
-                .page_count = (layout.max_tokens - 1) / layout.page_tokens + 1,
+                .first_page = first_page,
+                .page_count = last / layout.page_tokens + 1 - first_page,
                 .physical_pages = try layout.pageCapacity(visit.group),
                 .page_tokens = layout.page_tokens,
-                .visible_start = 0,
-                .visible_end = layout.max_tokens,
+                .visible_start = start,
+                .visible_end = end,
             },
         };
     }

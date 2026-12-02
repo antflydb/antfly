@@ -386,3 +386,204 @@ test "CUDA routed block scaled projection against released Inkling tensors" {
         try check(&ctx, &module, &source, layer, .w2);
     }
 }
+
+fn checkFrozenAdjoint(
+    ctx: *Context,
+    blas: *@import("ops/cuda/cublaslt.zig").CublasLt,
+    module: *@import("ops/cuda/block_scaled_projection_training.zig").Module,
+    model: *const checkpoint.Checkpoint,
+    layer: usize,
+    kind: checkpoint.Projection,
+) !void {
+    const allocator = std.testing.allocator;
+    const training = @import("ops/cuda/block_scaled_projection_training.zig");
+    const tensor = try model.experts(layer, kind);
+    const text = model.config.value.text_config;
+    const gate_up = kind == .w13;
+    const fp4 = tensor.format == .nvfp4;
+    const geometry: training.Geometry = .{
+        .format = if (fp4) .nvfp4 else .mxfp8,
+        .experts = 2,
+        .in_dim = if (gate_up) text.hidden_size else text.intermediate_size,
+        .out_dim = if (gate_up) @as(u32, text.intermediate_size) * 2 else text.hidden_size,
+        .split_pairs = gate_up,
+    };
+    const k: usize = geometry.in_dim;
+    const n: usize = geometry.out_dim;
+    const elements = k * n;
+    const packed_bytes = if (fp4) elements / 2 else elements;
+    const scale = elements / @as(usize, if (fp4) 16 else 32);
+    var weights: projection.PackedWeights = .{ .values = try upload(ctx, tensor.weights[0 .. packed_bytes * 2]), .scales = .{} };
+    defer weights.values.free(ctx);
+    weights.scales = try upload(ctx, tensor.block_scales[0 .. scale * 2]);
+    defer weights.scales.free(ctx);
+    defer weights.amax.free(ctx);
+    defer weights.denominator.free(ctx);
+    const outer: f32 = if (fp4) blk: {
+        const amax = tensor.outer_amax.?[0..8];
+        const denom = tensor.outer_denominator.?;
+        weights.amax = try upload(ctx, amax);
+        weights.denominator = try upload(ctx, denom);
+        const factor: f32 = @bitCast(std.mem.readInt(u32, amax[4..8], .little));
+        const divisor: f32 = @bitCast(std.mem.readInt(u32, denom[0..4], .little));
+        break :blk factor / divisor;
+    } else 1;
+
+    const x = try allocator.alloc(u16, k);
+    defer allocator.free(x);
+    const dy = try allocator.alloc(u16, n);
+    defer allocator.free(dy);
+    for (x, 0..) |*v, i| v.* = bf16(@as(f64, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) / 16);
+    for (dy, 0..) |*v, i| v.* = bf16(@as(f64, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 16);
+    var input = try upload(ctx, std.mem.sliceAsBytes(x));
+    defer input.free(ctx);
+    var upstream = try upload(ctx, std.mem.sliceAsBytes(dy));
+    defer upstream.free(ctx);
+    var output = try buffer.DeviceBuffer.alloc(ctx, n * 2);
+    defer output.free(ctx);
+    var dx = try buffer.DeviceBuffer.alloc(ctx, k * 4);
+    defer dx.free(ctx);
+    var workspace = try buffer.DeviceBuffer.alloc(ctx, 8 * 1024 * 1024);
+    defer workspace.free(ctx);
+    var decoded = try buffer.DeviceBuffer.alloc(ctx, try geometry.expansionBytes());
+    defer decoded.free(ctx);
+    var request: training.Request = .{
+        .geometry = geometry,
+        .weight = weights,
+        .expert = 1,
+        .rows = 1,
+        .input = input,
+        .output = output,
+        .expansion = decoded,
+        .workspace = workspace,
+    };
+    try module.run(ctx, blas, request, .forward);
+    request.input = upstream;
+    request.output = dx;
+    try module.run(ctx, blas, request, .input_gradient);
+
+    var host_y = try buffer.HostBuffer.alloc(ctx, output.len);
+    defer host_y.free(ctx);
+    var host_dx = try buffer.HostBuffer.alloc(ctx, dx.len);
+    defer host_dx.free(ctx);
+    try output.copyToHost(ctx, host_y.bytes());
+    try dx.copyToHost(ctx, host_dx.bytes());
+    try ctx.synchronize();
+
+    const raw = tensor.weights[packed_bytes .. packed_bytes * 2];
+    const scales = tensor.block_scales[scale .. scale * 2];
+    for ([_]usize{ 0, 1, n / 2 - 1, n / 2, n / 2 + 1, n - 1 }) |row| {
+        const physical_row = if (gate_up) (row % (n / 2)) * 2 + row / (n / 2) else row;
+        var sum: f64 = 0;
+        for (x, 0..) |input_bits, i| {
+            const w = widen(bf16(expand(geometry.format, raw, scales, physical_row * k + i) * outer));
+            sum += @as(f64, widen(input_bits)) * w;
+        }
+        const actual = widen(std.mem.readInt(u16, host_y.constBytes()[row * 2 ..][0..2], .little));
+        try std.testing.expectApproxEqAbs(@as(f64, widen(bf16(sum))), @as(f64, actual), @abs(sum) * 0.01 + 0.0001);
+    }
+    for ([_]usize{ 0, 1, 15, 16, k / 2, k - 1 }) |col| {
+        var sum: f64 = 0;
+        for (dy, 0..) |grad_bits, row| {
+            const physical_row = if (gate_up) (row % (n / 2)) * 2 + row / (n / 2) else row;
+            const w = widen(bf16(expand(geometry.format, raw, scales, physical_row * k + col) * outer));
+            sum += @as(f64, widen(grad_bits)) * w;
+        }
+        const actual: f32 = @bitCast(std.mem.readInt(u32, host_dx.constBytes()[col * 4 ..][0..4], .little));
+        try std.testing.expectApproxEqAbs(sum, @as(f64, actual), 0.0001);
+    }
+    std.debug.print("Frozen training projection {s} {s}: BF16 forward and F32 input adjoint matched CPU dots\n", .{ @tagName(geometry.format), @tagName(kind) });
+}
+
+test "CUDA routed block scaled projection training adjoints against released Inkling tensors" {
+    const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
+    var source = try checkpoint.Checkpoint.open(std.testing.allocator, dir);
+    defer source.deinit();
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try @import("ops/cuda/cublaslt.zig").CublasLt.openWithAllocator(std.testing.allocator, &ctx);
+    defer blas.deinit();
+    var module: @import("ops/cuda/block_scaled_projection_training.zig").Module = .{};
+    defer module.deinit(&ctx);
+    for ([_]usize{ 0, 20 }) |layer| {
+        try checkFrozenAdjoint(&ctx, &blas, &module, &source, layer, .w13);
+        try checkFrozenAdjoint(&ctx, &blas, &module, &source, layer, .w2);
+    }
+}
+
+test "CUDA routed block scaled projection full Inkling MoE adjoint" {
+    const env = @import("antfly_platform").env;
+    const dir = env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
+    const export_dir = env.getenv("ANTFLY_INKLING2_MOE_BACKWARD_DIR");
+    var source = try checkpoint.Checkpoint.open(std.testing.allocator, dir);
+    defer source.deinit();
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try @import("ops/cuda/cublaslt.zig").CublasLt.openWithAllocator(std.testing.allocator, &ctx);
+    defer blas.deinit();
+    var staging: @import("ops/cuda/pinned_input_arena.zig").Arena = .{};
+    defer staging.clear(&ctx) catch @panic("unable to drain routed training fixture uploads");
+    const text = source.config.value.text_config;
+    const rows = 4;
+    const count = @as(usize, rows) * text.hidden_size;
+    const x = try std.testing.allocator.alloc(u16, count);
+    defer std.testing.allocator.free(x);
+    const dy = try std.testing.allocator.alloc(f32, count);
+    defer std.testing.allocator.free(dy);
+    for (x, dy, 0..) |*value, *grad, i| {
+        // Two nearby token rows exercise expert groups with multiple routes.
+        const col = i % text.hidden_size;
+        const row = i / text.hidden_size;
+        const sample: f64 = @floatFromInt(@as(i32, @intCast((col * 59 + col / 17 + (row / 2) * 47) % 251)) - 125);
+        value.* = bf16(sample / 96 + @as(f64, @floatFromInt(row % 2)) / 64);
+        const seed: f32 = @floatFromInt(@as(i32, @intCast((i * 29 + i / 13) % 193)) - 96);
+        grad.* = seed / 256;
+    }
+    var input = try upload(&ctx, std.mem.sliceAsBytes(x));
+    defer input.free(&ctx);
+    var upstream = try upload(&ctx, std.mem.sliceAsBytes(dy));
+    defer upstream.free(&ctx);
+    var result = try buffer.DeviceBuffer.alloc(&ctx, count * @sizeOf(f32));
+    defer result.free(&ctx);
+    var host_dx = try buffer.HostBuffer.alloc(&ctx, result.len);
+    defer host_dx.free(&ctx);
+    var forward = try buffer.DeviceBuffer.alloc(&ctx, count * @sizeOf(u16));
+    defer forward.free(&ctx);
+    var host_forward = try buffer.HostBuffer.alloc(&ctx, forward.len);
+    defer host_forward.free(&ctx);
+    var host_ids = try buffer.HostBuffer.alloc(&ctx, rows * @as(usize, text.num_experts_per_tok) * @sizeOf(u32));
+    defer host_ids.free(&ctx);
+    for ([_]usize{ 0, 20 }) |layer_index| {
+        var layer = try @import("architectures/inkling2_moe_cuda.zig").Layer.load(&ctx, &source, &staging, layer_index);
+        defer layer.deinit(&ctx);
+        var backward = try @import("architectures/inkling2_moe_backward_cuda.zig").Workspace.init(&ctx, text, rows, layer.format);
+        defer backward.deinit();
+        try backward.forward(&blas, &layer, input, forward);
+        try backward.run(&blas, &layer, input, upstream, result);
+        try result.copyToHost(&ctx, host_dx.bytes());
+        try forward.copyToHost(&ctx, host_forward.bytes());
+        try backward.selectedExperts().copyIndexMetadataToHost(&ctx, host_ids.bytes());
+        try ctx.synchronize();
+        var norm: f64 = 0;
+        for (std.mem.bytesAsSlice(f32, host_dx.constBytes())) |value| {
+            try std.testing.expect(std.math.isFinite(value));
+            norm += @as(f64, value) * value;
+        }
+        try std.testing.expect(norm > 0);
+        if (export_dir) |path| {
+            const io = std.testing.io;
+            var root = try std.Io.Dir.cwd().openDir(io, path, .{});
+            defer root.close(io);
+            var name_buf: [24]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "layer-{d}", .{layer_index});
+            var output = try root.createDirPathOpen(io, name, .{});
+            defer output.close(io);
+            try output.writeFile(io, .{ .sub_path = "input.bf16", .data = std.mem.sliceAsBytes(x) });
+            try output.writeFile(io, .{ .sub_path = "upstream.f32", .data = std.mem.sliceAsBytes(dy) });
+            try output.writeFile(io, .{ .sub_path = "input_gradient.f32", .data = host_dx.constBytes() });
+            try output.writeFile(io, .{ .sub_path = "output.bf16", .data = host_forward.constBytes() });
+            try output.writeFile(io, .{ .sub_path = "selected_experts.u32", .data = host_ids.constBytes() });
+        }
+        std.debug.print("Routed input adjoint: layer {d} {s}, gradient L2 {d:.6}\n", .{ layer_index, @tagName(layer.format), @sqrt(norm) });
+    }
+}

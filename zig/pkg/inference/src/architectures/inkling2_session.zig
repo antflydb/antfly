@@ -41,6 +41,33 @@ const observation = @import("../execution/invocation_observation.zig");
 const diagnostics = @import("../execution/diagnostics.zig");
 const batch_observation = @import("../execution/shared_batch_observation.zig");
 
+const AdmittedPrefill = struct {
+    plan: decoder.RequestPlan,
+    permit: @import("../backends/session.zig").RunPermit,
+};
+
+pub fn admitPrefill(session: backends.Session, preferred: decoder.RequestPlan, speculative: bool, batched_verification: bool, media_host: usize, image_workspace: usize) !AdmittedPrefill {
+    const draft_kv = if (speculative) dspark.Draft.requestKvBytes(preferred.max_tokens) else 0;
+    var plan = preferred;
+    while (true) {
+        const amount = try plan.memory(speculative, batched_verification);
+        const host = try std.math.add(usize, amount.host, media_host);
+        const kv = try std.math.add(usize, amount.kv, draft_kv);
+        const workspace = try std.math.add(usize, amount.workspace, image_workspace);
+        const narrow = plan.chunk_rows <= decoder.prefill_chunk_rows;
+        if (narrow or try session.fitsRetainedStateWithWorkspace(host, kv, workspace)) {
+            // Only the final candidate may publish a request-level failure.
+            const attempt = if (narrow) session else session.withAdmissionFailure(null);
+            if (attempt.admitRetainedStateWithWorkspace(host, kv, workspace)) |permit| {
+                return .{ .plan = plan, .permit = permit };
+            } else |err| {
+                if (narrow or (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded)) return err;
+            }
+        }
+        plan = try decoder.RequestPlan.init(plan.model, plan.max_tokens, decoder.prefill_chunk_rows);
+    }
+}
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     ctx: Context,
@@ -55,6 +82,7 @@ pub const Runtime = struct {
     steps: StepScheduler,
     batch_lock: std.atomic.Mutex,
     unmatched_decode: ?*DecodeStep,
+    active_decodes: std.atomic.Value(u32),
     active_greedy: std.atomic.Value(u32),
     batch_steps: [max_active_requests - 1]std.atomic.Value(u64),
 
@@ -72,6 +100,7 @@ pub const Runtime = struct {
         self.steps = .{};
         self.batch_lock = .unlocked;
         self.unmatched_decode = null;
+        self.active_decodes = .init(0);
         self.active_greedy = .init(0);
         self.batch_steps = @splat(.init(0));
         self.invocation_diagnostics = .{};
@@ -153,7 +182,7 @@ pub const Runtime = struct {
     fn decodeGreedy(self: *Runtime, request: *decoder.Request, token: u32, control: Control, binding: ?observation.Binding) !u32 {
         try control.check();
         const lanes = @min(request.append_capacity, max_active_requests, self.active_greedy.load(.acquire));
-        if (!self.fast_matvec or !request.canBatchGreedy() or control.io == null or lanes < 2) {
+        if (!self.fast_matvec or request.use_native_prefill or !request.canBatchGreedy() or control.io == null or lanes < 2) {
             var turn: StepScheduler.Waiter = .{};
             try self.enterStep(&turn, control);
             defer StepScheduler.leave(&turn);
@@ -307,8 +336,10 @@ pub const Pipeline = struct {
         if (speculate and (model.draft == null or !usesGreedy(config) or config.speculative_k == 0 or
             config.speculative_k > dspark.proposal_rows)) return error.UnsupportedInkling2Speculation;
         if (speculate and context > model.draft.?.max_capacity) return error.InvalidInkling2Context;
-        const batch_prompt = model.fast_matvec and prompt.count() > decoder.prefill_chunk_rows;
-        const prefill_rows: u32 = if (batch_prompt) @intCast(@min(decoder.prefill_chunk_rows, context)) else 1;
+        const prompt_tokens = prompt.count();
+        const batch_prompt = model.fast_matvec and prompt_tokens > decoder.prefill_chunk_rows;
+        const preferred_rows = decoder.preferredPrefillRows(prompt_tokens, batch_prompt and prompt.media.len == 0);
+        const prefill_rows: u32 = if (batch_prompt) @intCast(@min(preferred_rows, context)) else 1;
         const draft_verification: decoder.Request.DraftVerification = if (block_verification and
             @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_INKLING_BATCHED_SPECULATION"))
             .batched
@@ -366,7 +397,7 @@ pub const Pipeline = struct {
         if (!binding.diagnostics.isEnabled()) return self.prefillPrompt(request, suffix, null);
         var progress: diagnostics.PrefillProgress = .{};
         binding.planned_prefill = .{
-            .max_append_rows = self.prefill_rows,
+            .max_append_rows = @min(self.prefill_rows, request.append_capacity),
             .attention_workspace_rows = request.append_capacity,
             .cache_capacity_tokens = request.max_tokens,
         };
@@ -378,17 +409,18 @@ pub const Pipeline = struct {
         var offset: usize = 0;
         while (offset < input.len) {
             try self.check();
-            var tokens: [decoder.prefill_chunk_rows]u32 = undefined;
-            const count = @min(self.prefill_rows, input.len - offset);
-            for (input[offset..][0..count], tokens[0..count]) |id, *token| token.* = @intCast(id);
             var turn: StepScheduler.Waiter = .{};
             try self.model.enterStep(&turn, self.control);
             defer StepScheduler.leave(&turn);
             defer if (progress) |actual| actual.commitThrough(@intCast(request.position()));
-            if (count == 1)
-                try request.append(tokens[0])
-            else
-                try request.appendTokens(tokens[0..count]);
+            const capacity = @min(self.prefill_rows, request.append_capacity);
+            const contested = capacity > decoder.prefill_chunk_rows and
+                (self.model.active_decodes.load(.acquire) != 0 or StepScheduler.hasPeer(&turn));
+            const rows = decoder.prefillRowsAtPosition(request.position(), if (contested) decoder.prefill_chunk_rows else capacity);
+            const count = @min(rows, input.len - offset);
+            var tokens: [decoder.max_prefill_chunk_rows]u32 = undefined;
+            for (input[offset..][0..count], tokens[0..count]) |id, *token| token.* = @intCast(id);
+            if (count == 1) try request.append(tokens[0]) else try request.appendTokens(tokens[0..count]);
             offset += count;
         }
     }
@@ -402,6 +434,7 @@ pub const Pipeline = struct {
         try request.initWithPlan(self.allocator, plan);
         errdefer request.deinit() catch @panic("unable to drain the Inkling CUDA stream");
         request.use_dense = self.model.fast_matvec;
+        request.use_native_prefill = request.append_capacity >= decoder.native_prefill_min_rows;
         if (draft) |active| {
             try active.beginRequest(self.context_tokens, request.append_capacity);
             errdefer active.endRequest();
@@ -484,19 +517,14 @@ pub const Pipeline = struct {
             image_pixels = @max(image_pixels, pixels);
             image_workspace = @max(image_workspace, try vision.requestWorkspaceBytes(item.image.width, item.image.height));
         }
-        const plan = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
-        const amount = try plan.memory(self.speculate, self.draft_verification == .batched);
-        const draft_kv = if (self.speculate) dspark.Draft.requestKvBytes(self.context_tokens) else 0;
-        var admission = try session.admitRetainedStateWithWorkspace(
-            try std.math.add(usize, amount.host, try std.math.mul(usize, image_pixels, 11)),
-            try std.math.add(usize, amount.kv, draft_kv),
-            try std.math.add(usize, amount.workspace, image_workspace),
-        );
-        defer admission.deinit();
+        const media_host = try std.math.mul(usize, image_pixels, 11);
+        const preferred = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
+        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host, image_workspace);
+        defer admitted.permit.deinit();
 
         var request: decoder.Request = undefined;
         const draft: ?*dspark.Draft = if (self.speculate) &model.draft.? else null;
-        try self.initializeRequest(&request, plan, draft);
+        try self.initializeRequest(&request, admitted.plan, draft);
         defer self.deinitializeRequest(&request, draft);
         const after = self.prompt.suffix;
         try self.publishPrefill(&request, after[0 .. after.len - 1]);
@@ -511,6 +539,8 @@ pub const Pipeline = struct {
         const turn_end = try chat.turnEndToken(self.allocator, self.tokenizer);
         const channels: ?ChannelTokens = if (self.prompt.initial_channel != null) try .init(self.allocator, self.tokenizer, turn_end) else null;
         const limit: usize = @intCast(config.max_tokens);
+        _ = model.active_decodes.fetchAdd(1, .acq_rel);
+        defer _ = model.active_decodes.fetchSub(1, .acq_rel);
         const batch_eligible = usesGreedy(config) and request.canBatchGreedy();
         if (batch_eligible) _ = model.active_greedy.fetchAdd(1, .acq_rel);
         defer if (batch_eligible) {
@@ -530,6 +560,7 @@ pub const Pipeline = struct {
         defer output.deinit();
         var stats: generation.SpeculativeDecodeStats = .{ .speculation_policy = config.speculation_policy, .speculation_policy_decision = if (config.speculation_policy == .force) .forced else .active, .mtp_enabled = draft != null };
         var last = try self.next(&request, config, &history, @intCast(after[after.len - 1]));
+        request.use_native_prefill = false;
         decode_loop: while (true) {
             try self.check();
             if (!config.ignore_eos and (last == model.eos or (channels == null and last == turn_end))) break;

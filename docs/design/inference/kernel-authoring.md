@@ -9,7 +9,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 
 | Operation | Existing owner | Static choices to preserve |
 |---|---|---|
-| Causal depthwise stencil | `src/ops/gpu/depthwise_program.h` | Weight order, history, fixed/dynamic kernel size, activation, separate product rounding and index width |
+| Causal depthwise stencil | `src/ops/gpu/depthwise_program.h`, `cuda/kernels/causal_depthwise4_f32_train.cu`, `cuda/prototypes/causal_depthwise4_bf16.cu` | Weight order, history, dynamic taps, activation, separate product rounding, and input/tap gradient ownership |
 | Masked token-major pooling | `src/ops/gpu/masked_pool_program.h` | Mask optionality, independent coordinate/address widths, count ownership and per-term versus post-sum division; callers retain row normalization |
 | Prefix L2 normalization and accumulated VJP | `cuda/prefix_normalization.zig`, `kernels/prefix_normalization_program.cuh` | Explicit input stride, dense output, untouched gradient suffix, four-accumulator reduction, clamp and division boundaries; static 768-stride compatibility schedule |
 | Spatial depthwise residual | `src/ops/cuda/prototypes/vision_f16_programs.cu` | Native 3x3 traversal and explicit FMA/add boundaries |
@@ -28,6 +28,11 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | Segmented inference tile attention | `ANTFLY_MSL_SEGMENT_*` phases in `metal_kernels.m` | Wide/blocked row ownership, 8/16-key MMA and softmax schedules, explicit scales and GQA storage |
 | Range/segment training attention | `range_attention_reference.zig`, `segment_training_attention.zig`, Metal segment fragments | Mask/control layout, replay/dropout, orientation, tile geometry and gradient ownership |
 | Relative training attention | `kernels/relative_attention_training.cuh`, `relative_attention_tensor_*` and the GPU training renderer | Relative terms, bucket layout, deterministic replay and distinct tensor-core schedules |
+| Causal relative GQA with sinks | `kernels/causal_relative_gqa.cuh`, `prototypes/causal_relative_gqa_training.cu` | Window and distance semantics shared with paged inference, F32 normalizers, query/key ownership and ordered warp reduction, single-tile BF16 weight and context publication with per-query-head value gradients |
+| Frozen residual mix and head normalization adjoints | `prototypes/residual_block_mix_bf16.cu`, `prototypes/head_norm_bf16.cu` | Scaled and normalized source values, softmax and controller-gate cotangents, interleaved RMS pairs, clipping branches, F32 gradient publication and frozen BF16 scales |
+| Frozen block-scaled expert training | `kernels/block_scaled_weight_decode_bf16.cuh`, `kernels/routed_swiglu.cuh`, `prototypes/routed_block_scaled_projection.cu` | Bounded BF16 weight expansion, NVFP4/MXFP8 scale ordering, gate/up row order, fixed top-k IDs, and router and expert input adjoints |
+| Fused FP32 AdamW | `prototypes/adamw_f32.cu` | FP32 weights, moments, bias corrections and decoupled weight decay for native adapter updates |
+| Softcapped sparse cross-entropy | `prototypes/softcapped_cross_entropy_f32.cu` | F32 log-sum-exp, vocabulary target indexing, mean reduction and tanh VJP |
 | Dense attention physical storage | `src/ops/kernel_geometry.zig` (`DenseAttentionLayout`) | Token-major 2D and head-major 3D/4D contracts; reject mixed layouts and preserve backend compatibility defaults |
 | CPU online attention rows | `linalg.attention.updateOnlineRow` | Conditional/scalar/SIMD maxima, empty-tile handling, rescale guards, vector width and statistic read/store order |
 | CPU causal query tiles | `linalg.attention.flashCausalAttentionHostInto` | Original tile sizes, packed strides, alignment and reduction order; explicit scratch and destination; ordinary empty shapes retain compatibility |
@@ -37,6 +42,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | F32 attention input normalization and partial M-RoPE | `src/ops/cuda/attention_inputs_f32.zig` | Separate Q/K norms, gate extraction, coordinate axes and partial rotary width |
 | BF16 encoder block phases | `src/ops/cuda/encoder_block_bf16.zig` | BF16/F32 publication boundaries, image segmentation, normalization and rotary schedules |
 | BF16 projection epilogues | `src/ops/cuda/projection_epilogues_bf16.zig`, `prototypes/projection_dot_bias_bf16.py` | SM121 tiles, explicit FP32 bias rounding, GELU versus residual epilogue and input/output precision |
+| cuBLASLt tensor-core projections | `src/ops/cuda/cublaslt.zig` | Split-K compute-type reduction policy and shape, workspace, alignment and precision in plan identity |
 | BF16 projection with top-1 reduction | `src/ops/cuda/projection_top1_bf16.zig` | Fixed K1024/N248320 schedule, suppression policy, two-stage reduction and 32768/16-byte shared memory |
 | Embedded CUDA program ownership | `src/ops/cuda/embedded_module.zig` | Transactional entry lookup, lazy per-image ownership and direct caller-owned launches |
 | Q4_0/Q8_1 singleton projections | `src/tile/families/native/cuda/projection_direct.cu`, `src/ops/cuda/kernels.zig` | Exact K/N geometry, single-row admission, column ownership, 4/5/8-warp schedules, F32 publication and immutable ordinary/prepared launch identity |
@@ -302,7 +308,7 @@ On the qualified Linux toolchain, run:
 python3 -B zig/pkg/inference/scripts/regen_cuda_standalone.py --report RECEIPT.json
 ```
 
-The default checks all seventeen catalog images byte-for-byte. `--write` publishes images
+The default checks every catalog image byte-for-byte. `--write` publishes images
 only after every image's export contract passes. Scratch and compiler caches
 stay in the worktree. This path requires NVCC 13.0.88 and Triton 3.7.1; canonical
 multi-architecture fatbin generation separately uses NVCC 13.2.86.
