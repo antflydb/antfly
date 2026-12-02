@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -38,6 +39,8 @@ func (e *ResponseBudgetError) Error() string {
 	return fmt.Sprintf("Antfly response exceeds budget (%d bytes)", e.LimitBytes)
 }
 func (*ResponseBudgetError) AntflyResponseBudgetExceeded() bool { return true }
+
+const maxPublisherResponseBytes = 8 << 20
 
 type responseLimitKey struct{}
 
@@ -105,7 +108,7 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
 	}
-	limit := 8 << 20
+	limit := maxPublisherResponseBytes
 	if requested, ok := ctx.Value(responseLimitKey{}).(int); ok && requested > 0 && requested < limit {
 		limit = requested
 	}
@@ -134,6 +137,18 @@ func (e *PublishHTTPError) Error() string {
 }
 func tablePath(table string) string { return "/tables/" + url.PathEscape(table) }
 func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
+	return p.EnsureProcessingTable(ctx, table, nil)
+}
+
+// EnsureProcessingTable installs the declared field mappings when creating a table.
+// Existing tables are checked before processing indexes can be reconciled.
+func (p *Publisher) EnsureProcessingTable(ctx context.Context, table string, plan *ProcessingDeclaration) error {
+	return p.EnsureProfileTable(ctx, table, []Source{{Table: table, Processing: plan}})
+}
+
+// EnsureProfileTable collects all known owners' field requirements before the
+// first source creates a shared table. Existing tables require explicit migration.
+func (p *Publisher) EnsureProfileTable(ctx context.Context, table string, sources []Source) error {
 	_, err := p.call(ctx, "GET", tablePath(table), nil)
 	if err == nil {
 		return nil
@@ -141,7 +156,33 @@ func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
 	if status, ok := err.(*PublishHTTPError); !ok || status.Status != 404 {
 		return err
 	}
-	_, err = p.call(ctx, "POST", tablePath(table), SourceTableConfig())
+	var fields []string
+	for _, source := range sources {
+		if source.Table != table || source.Processing == nil {
+			continue
+		}
+		if err := ValidateProcessing(source.Processing); err != nil {
+			return err
+		}
+		fields = append(fields, source.Processing.SubstringFields...)
+	}
+	config := SourceTableConfig()
+	if len(fields) > 0 {
+		slices.Sort(fields)
+		fields = slices.Compact(fields)
+		schema, err := planSubstringSchema(config["schema"].(map[string]any), fields)
+		if err != nil {
+			return err
+		}
+		if schema.Schema != nil {
+			config["schema"] = schema.Schema
+		}
+	}
+	_, err = p.call(ctx, "POST", tablePath(table), config)
+	if status, ok := err.(*PublishHTTPError); ok && status.Status == http.StatusConflict {
+		// A concurrent creator may have won. Reconciliation checks its schema.
+		_, err = p.call(ctx, "GET", tablePath(table), nil)
+	}
 	return err
 }
 func (p *Publisher) Batch(ctx context.Context, table string, inserts map[string]any, deletes []string) error {

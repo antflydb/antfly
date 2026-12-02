@@ -31,7 +31,7 @@ import (
 // calls. Provider-specific model/prompt settings remain ordinary native config.
 func PreviewProcessing(input management.ProcessingPreset) (management.ProcessingPreview, error) {
 	var out management.ProcessingPreview
-	preset := TextProcessingPreset{Name: input.Name, Purpose: string(input.Kind), Field: "content.text"}
+	preset := TextProcessingPreset{SubstringIndex: input.SubstringIndex, Name: input.Name, Purpose: string(input.Kind), Field: "content.text"}
 	switch input.Kind {
 	case "content":
 		if len(input.ProducerConfig) > 0 {

@@ -266,6 +266,8 @@ pub struct NativeIndexDeclaration {
 pub struct ProcessingDeclaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes: Option<Vec<NativeIndexDeclaration>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substring_fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +282,8 @@ pub struct ProcessingPreset {
     pub dimension: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substring_index: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
