@@ -652,6 +652,52 @@ JSON `transforms` array (with `expected_version` and seed paths) after the
 binary writes; version 1 bodies are still accepted
 (`go/pkg/embedded`: `EncodeBatchWireWithTransforms`).
 
+## Repairing selected PDF pages
+
+On local and Lite tables, a page repair uses the artifact seed write path. Read
+the extraction's raw manifest and the source lookup's `X-Antfly-Version`.
+Submit a seed-only transform for the existing document. Its value identifies
+the observed publication and the replacement pages:
+
+```json
+{
+  "value": {
+    "repair": {"generation": 12, "source_fingerprint": "<from the raw manifest>"},
+    "units": [{
+      "page_number": 9,
+      "text": "First line\nSecond line",
+      "reader_model": "reader-name",
+      "reader_revision": "pinned-revision",
+      "page_bbox": [0, 0, 612, 792],
+      "text_regions": [
+        {"span": [0, 10], "bbox": [30, 700, 180, 730]},
+        {"span": [11, 22], "bbox": [30, 660, 180, 685]}
+      ]
+    }]
+  }
+}
+```
+
+Page numbers start at one within the stored PDF object, including when that
+object is a window of a larger PDF. Region spans count UTF-8 bytes in the
+supplied text. Use the published page box and source-page coordinates. For a
+whole-page read, omit the regions. Model and revision are asserted by the
+caller. A repair creates no change to the table's configured reader.
+
+A successful write accepts the repair for replay. An explicit
+`commit_requires: direct_enrichments` conflicts with deferred publication and
+rejects the batch. Verify the next published
+generation, the repaired unit and its downstream search index separately.
+Replay verifies source identity, streams retained siblings through normal
+materialization and recomputes coverage. A different failed page still
+contributes to the failure count. Repairs on the same source accumulate by
+page number. On subsequent full extraction a repair follows the same source
+fingerprint and recipe. Dropping the seed or replacing the extraction's seed
+set clears these overrides. The accumulated repair record is limited to 8 MiB
+per document and extraction. Repair requires a converged generation with
+versioned unit fingerprints. Reprocess an older extraction first if its
+published pages predate those fingerprints.
+
 ## Not yet accepted
 
 These fail with `ArtifactSeedNotAccepted` rather than regenerating:

@@ -11973,6 +11973,14 @@ export interface components {
          *       write and uses these pages in place of its own, so only the other
          *       pages are extracted, OCRed or transcribed. Unit-scoped chunks and
          *       vectors cannot be seeded in that write.
+         *       For an already published PDF, use `{"repair": {"generation": N,
+         *       "source_fingerprint": "..."}, "units": [...]}` with the values from
+         *       its raw manifest. Each listed page requires nonempty text, its local
+         *       one-based page number, and the caller-asserted `reader_model` and
+         *       `reader_revision`. Optional text_regions identify the accepted region
+         *       outputs in source page points. Receipt of this write queues replay.
+         *       The native local and Lite engines retain the other published pages
+         *       and their coverage when publishing the repair.
          *     - Document embedding: an array of finite numbers.
          *     - Chunk-derived embedding: an array of `ChunkVectorSeed`.
          *     - Sparse embedding: `{ "indices": [...], "values": [...] }` with
@@ -12090,6 +12098,9 @@ export interface components {
          * @description One unit of a rich document extraction seed. Only data the caller has
          *     is recorded; nothing absent (coordinates, timing) is fabricated. Unit
          *     ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+         *     A page repair retains the published unit id and original page geometry.
+         *     Its additional string fields `reader_model` and `reader_revision` name
+         *     the reader that produced the replacement text.
          */
         ExtractionUnitSeed: {
             text: string;
@@ -12106,6 +12117,10 @@ export interface components {
             text_regions?: components["schemas"]["TextBoxSeed"][];
             /** @description Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`. */
             text_blocks?: components["schemas"]["TextBoxSeed"][];
+            /** @description Required only for page repair. Caller-asserted reader model. */
+            reader_model?: string;
+            /** @description Required only for page repair. Caller-asserted immutable reader revision. */
+            reader_revision?: string;
         };
         /**
          * @description Geometry of a span of unit text on its page. `span` holds UTF-8 byte
