@@ -16,6 +16,8 @@
 //! Source input versions are captured at the physical transaction boundary,
 //! including coordinated transaction resolution, rather than at one API path.
 const std = @import("std");
+const dag_effects = @import("db/dag_graph_effects.zig");
+const DagSourceFence = @import("../graph/dag_authority.zig").SourceFence;
 const keys = @import("internal_keys.zig");
 const publication = @import("db/artifact_publication.zig");
 const authority = @import("source_authority.zig");
@@ -52,6 +54,16 @@ pub const Capture = struct {
     replay_sequence: ?u64 = null,
     replay_next: ?u64 = null,
     replay_ambiguous: bool = false,
+    dag_bindings: ?bool = null,
+    dag_field_bindings: ?bool = null,
+    dag_publication_fenced: ?bool = null,
+    dag_publication: ?publication.Digest = null,
+    dag_expected_source: ?dag_effects.PreparedSource.Image = null,
+    dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
+    dag_graph_key_bytes: usize = 0,
+    dag_rows: dag_effects.FieldPreimages = .empty,
+    dag_source_mutation: bool = false,
+    dag_fence_changed: bool = false,
     staging: bool = false,
     staged: bool = false,
     poisoned: bool = false,
@@ -87,6 +99,15 @@ pub const Capture = struct {
         var owners = self.artifact_owners.keyIterator();
         while (owners.next()) |key| alloc.free(key.*);
         self.artifact_owners.deinit(alloc);
+        var graph_keys = self.dag_graph_preimages.keyIterator();
+        while (graph_keys.next()) |key| alloc.free(key.*);
+        self.dag_graph_preimages.deinit(alloc);
+        var rows = self.dag_rows.iterator();
+        while (rows.next()) |row| {
+            alloc.free(row.key_ptr.*);
+            if (row.value_ptr.*) |before| alloc.free(before);
+        }
+        self.dag_rows.deinit(alloc);
         self.invalidate_empty_windows.deinit(alloc);
     }
 
@@ -118,7 +139,9 @@ pub const Capture = struct {
         self.replay_meta_previous_hint = null;
         errdefer self.poisoned = true;
         if (self.participant) |participant| if (participant.charge) |charge| try charge(participant.ptr, key, value);
+        try @import("db/dag_publication_fence.zig").checkMutation(txn, key, &self.dag_publication_fenced);
         if (self.staging) return;
+        if (std.mem.eql(u8, key, DagSourceFence.key)) self.dag_fence_changed = true;
         if (self.participant) |participant| participant.observe(participant.ptr, key, value);
         self.allocator = alloc;
         errdefer self.poisoned = true;
@@ -180,8 +203,47 @@ pub const Capture = struct {
             }
             return;
         }
-        const artifact = publication.guardedArtifactKey(key);
-        if (!artifact and !keys.isStoredSourceRowKey(key) and !keys.isTtlKey(key)) return;
+        if (keys.isStoredDocumentRowKey(key)) {
+            const bound = self.dag_field_bindings orelse try publication.LocalDagBinding.hasFieldBindings(txn);
+            self.dag_field_bindings = bound;
+            if (bound and !self.dag_rows.contains(key)) {
+                const limits: @import("../graph/dag_validation.zig").Limits = .{};
+                if (self.dag_rows.count() + self.dag_graph_preimages.count() >= limits.requests or key.len > limits.bytes -| self.dag_graph_key_bytes)
+                    return error.GraphConstraintCapacity;
+                const owned = try alloc.dupe(u8, key);
+                errdefer alloc.free(owned);
+                const raw = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
+                const size = if (raw) |bytes| bytes.len else 0;
+                if (size > limits.bytes -| (self.dag_graph_key_bytes + key.len)) return error.GraphConstraintCapacity;
+                const previous = if (raw) |bytes| try alloc.dupe(u8, bytes) else null;
+                errdefer if (previous) |bytes| alloc.free(bytes);
+                try self.dag_rows.put(alloc, owned, previous);
+                self.dag_graph_key_bytes += key.len + size;
+            }
+        }
+        if (keys.isGraphEdgeArtifactKey(key)) {
+            const bound = self.dag_bindings orelse try publication.LocalDagBinding.hasBindings(txn);
+            self.dag_bindings = bound;
+            if (bound and !self.dag_graph_preimages.contains(key)) {
+                const limits: @import("../graph/dag_validation.zig").Limits = .{};
+                if (self.dag_rows.count() + self.dag_graph_preimages.count() >= limits.requests or key.len > limits.bytes -| self.dag_graph_key_bytes)
+                    return error.GraphConstraintCapacity;
+
+                const raw: ?[]const u8 = txn.get(key) catch |err| blk: {
+                    if (err != error.NotFound) return err;
+                    break :blk null;
+                };
+                const generation = try dag_effects.artifactGeneration(raw);
+                const owned_key = try alloc.dupe(u8, key);
+                errdefer alloc.free(owned_key);
+                try self.dag_graph_preimages.put(alloc, owned_key, generation);
+                self.dag_graph_key_bytes += key.len;
+            }
+        }
+        const artifact = publication.guardedOutputKey(key);
+        const source = keys.isStoredSourceRowKey(key) or keys.isTtlKey(key) or @import("db/artifact_seed_chunks.zig").isProducerInputKey(key);
+        self.dag_source_mutation = self.dag_source_mutation or artifact or source or keys.isInternalUserKey(key);
+        if (!artifact and !source) return;
         if (self.staged) return error.RetainedEffectsMixedControl;
         if (!self.checked) {
             self.selected = try publication.authority(txn);
@@ -242,12 +304,117 @@ pub const Capture = struct {
         if (result.found_existing) alloc.free(document);
     }
 
+    /// Collect the final topology-relevant preimages and afterimages from
+    /// the staged writer. Returned keys borrow the capture's storage.
+    fn collectDagArtifactChanges(self: *const Capture, alloc: std.mem.Allocator, txn: anytype, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.ArtifactChange {
+        if (self.poisoned) return error.RetainedEffectsTransactionFailed;
+        try budget.consume(.requests, self.dag_graph_preimages.count());
+        try budget.consume(.bytes, self.dag_graph_key_bytes);
+        const changes = try alloc.alloc(dag_effects.ArtifactChange, self.dag_graph_preimages.count());
+        errdefer alloc.free(changes);
+        var graph = self.dag_graph_preimages.iterator();
+        for (changes) |*change| {
+            const item = graph.next().?;
+            const raw: ?[]const u8 = txn.get(item.key_ptr.*) catch |err| blk: {
+                if (err != error.NotFound) return err;
+                break :blk null;
+            };
+            change.* = .{ .key = item.key_ptr.*, .before = item.value_ptr.*, .after = try dag_effects.artifactGeneration(raw) };
+        }
+        return changes;
+    }
+
+    /// Materialize canonical replacements before consulting the authority
+    /// ledger. The caller retains the writer snapshot until voting.
+    fn collectDagSourceEffects(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, mode: dag_effects.FieldEffects, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.BoundReplacement {
+        const changes = try self.collectDagArtifactChanges(scratch, txn, budget);
+        defer scratch.free(changes);
+        const physical = try dag_effects.collectBoundArtifactChanges(scratch, txn, namespace, changes, budget);
+        return dag_effects.withFieldChanges(scratch, txn, namespace, &self.dag_rows, physical, mode, budget);
+    }
+
+    /// Materialize a source vote from the same staged writer used to plan
+    /// the physical effects. The caller owns the arena and its snapshot.
+    pub fn prepareDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, transaction: [16]u8, budget: *@import("../graph/dag_validation.zig").Budget) !dag_effects.PreparedSource {
+        return self.prepareDagSourceForImage(scratch, txn, transaction, .canonical, budget);
+    }
+
+    fn prepareDagSourceForImage(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, transaction: [16]u8, mode: dag_effects.FieldEffects, budget: *@import("../graph/dag_validation.zig").Budget) !dag_effects.PreparedSource {
+        if (self.dag_fence_changed) return error.GraphConstraintBusy;
+        try DagSourceFence.requireWritable(txn);
+        const raw_namespace = try txn.get(&keys.identity_namespace_key);
+        if (raw_namespace.len != 24) return error.InvalidDagAuthority;
+        const namespace = raw_namespace[0..24].*;
+        const effects = try self.collectDagSourceEffects(scratch, txn, namespace, mode, budget);
+        var source = try dag_effects.PreparedSource.init(transaction, namespace, effects);
+        source.field_effects = mode;
+        return source;
+    }
+
+    /// The committing writer must produce the entire frozen image, including
+    /// retirements and effects from other producers in the same transaction.
+    pub fn requirePreparedDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, prepared: dag_effects.PreparedSource.Image, budget: *@import("../graph/dag_validation.zig").Budget) !void {
+        const actual = try self.prepareDagSourceForImage(scratch, txn, prepared.transaction, prepared.field_effects, budget);
+        if (!std.mem.eql(u8, &actual.namespace, &prepared.namespace) or
+            !std.mem.eql(u8, &actual.digest, &prepared.digest))
+            return error.GraphConstraintAttemptConflict;
+        if (prepared.authority_binding_digest) |expected| {
+            const current = try actual.authorityBindingDigest();
+            if (!std.mem.eql(u8, &expected, &current)) return error.GraphConstraintOwnerChanged;
+        }
+    }
+
+    const OrderedClock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+
+    const NativeClock = struct {
+        fn now(_: *anyopaque) u64 {
+            return @import("antfly_platform").time.monotonicNs();
+        }
+    };
+
     /// Called after retained capture; its native clock advance, if any, is
     /// reused. The caller temporarily suppresses retained metadata observation
     /// while this helper stages only the revision sidecars and native clock.
     pub fn stage(self: *Capture, txn: anytype, retained_advanced: bool) !void {
         if (self.poisoned) return error.RetainedEffectsTransactionFailed;
         if (self.staged) return;
+        if (self.dag_source_mutation) {
+            if (self.dag_fence_changed) return error.GraphConstraintBusy;
+            try DagSourceFence.requireWritable(txn);
+        }
+        if (self.dag_expected_source) |expected| {
+            var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
+            defer arena.deinit();
+            var budget: @import("../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
+            try self.requirePreparedDagSource(arena.allocator(), txn, expected, &budget);
+        } else if (self.dag_graph_preimages.count() != 0 or self.dag_rows.count() != 0) {
+            var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const owner = (try authority.load(txn)) orelse return error.GraphConstraintNotReady;
+            const validation = @import("../graph/dag_validation.zig");
+            var budget: validation.Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
+            // Replicas must reach the same ordered result. A local primary
+            // can additionally bound the time its writer spends proving it.
+            if (owner.kind == .native) {
+                budget.clock.now = NativeClock.now;
+                budget.limits.deadline_ns = NativeClock.now(self) +| 5 * std.time.ns_per_s;
+            }
+            self.staging = true;
+            defer self.staging = false;
+            const Handle = switch (@typeInfo(@TypeOf(txn))) {
+                .pointer => |pointer| pointer.child,
+                else => @TypeOf(txn),
+            };
+            if (comptime @hasDecl(Handle, "openCursor")) {
+                const effects = try self.collectDagSourceEffects(scratch, txn, owner.namespace, .canonical, &budget);
+                try dag_effects.stageLocalArtifactChanges(scratch, txn, owner.namespace, effects, self.dag_publication, &budget);
+            } else return error.GraphConstraintNotReady;
+        }
         // Prepared primary writers freeze the retirement footprint too.
         // Background producers may not expand the old postimage after a yes
         // vote. Resolution removes its own intent locks in this same writer,
@@ -640,6 +807,35 @@ test "ordered artifact inventory input capture requires same transaction authori
         }
         try replacement.stage(&txn, false);
         try std.testing.expectError(error.NotFound, txn.get(&keys.primary_source_revision_key));
+
+        // Seed-only replacement and removal leave the primary row unchanged.
+        // An ordered producer which captured the preceding revision must lose
+        // its fence for both transitions.
+        const seeds = @import("db/artifact_seed_chunks.zig");
+        const seed_key = try seeds.keyAlloc(alloc, "doc", "chunks");
+        defer alloc.free(seed_key);
+        const origin_key = try seeds.assetKeyAlloc(alloc, "doc", "asset");
+        defer alloc.free(origin_key);
+        var previous = (try publication.inputRevision(&txn, namespace, "doc")).?;
+        for ([_]?[]const u8{ "accepted", null }, 15..) |value, index| {
+            var seed_capture: Capture = .{};
+            defer seed_capture.deinit(alloc);
+            try seed_capture.touch(alloc, &txn, origin_key, "origin");
+            try std.testing.expectEqual(@as(usize, 0), seed_capture.documents.count());
+            try seed_capture.touch(alloc, &txn, seed_key, value);
+            if (value) |bytes| try txn.put(seed_key, bytes) else try txn.delete(seed_key);
+            if (kind == .raft) {
+                var marker: [16]u8 = undefined;
+                std.mem.writeInt(u64, marker[0..8], 2, .little);
+                std.mem.writeInt(u64, marker[8..16], @intCast(index), .little);
+                try seed_capture.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
+            }
+            try seed_capture.stage(&txn, false);
+            const next = (try publication.inputRevision(&txn, namespace, "doc")).?;
+            try std.testing.expect(!std.meta.eql(previous, next));
+            try std.testing.expectEqualStrings("replacement", try txn.get(document));
+            previous = next;
+        }
     }
 }
 

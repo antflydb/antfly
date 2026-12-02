@@ -245,6 +245,24 @@ retries. Pages that still truncate at the allowed ceiling require inspection and
 an explicitly qualified extraction strategy; never discard their warnings or
 mark them repaired merely because a manifest exists.
 
+For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
+on its extraction artifact to a number from 1 to 8. After a pinned reader
+reports `ReadOutputTruncated`, Antfly can make up to that many additional
+one-image reads for the affected page. It groups visible marks into
+top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
+locates text by accounting for long, thin rulings between cell intersections.
+Crops keep the original pixels, including punctuation and rules that touch text.
+The automatic retry uses the PDF's declared image interpolation. An explicit
+sampling policy still takes precedence. Other layouts use the bounded band
+planner. Antfly keeps each accepted band's bounding box in the original PDF coordinate system. It accepts the combined
+result only when every band succeeds and the tokens, including case and
+punctuation, agree with the embedded text in order. This deliberately leaves
+pages with ambiguous layouts, rotated pages, image-only scans, and divergent
+transcriptions available for manual review. Omission disables the fallback.
+Updating the execution setting preserves completed artifacts. Use a targeted
+reprocess to try it on previously failed work. Qualification on individual
+pages does not establish the recovery rate for the corpus.
+
 The LightOnOCR models return
 Markdown, including table structure, through the same native reader API.
 `ocr.render.sampling` defaults to `auto`: smooth continuous-tone PDF images
@@ -927,3 +945,48 @@ Changing a reader file alone does not update an existing table's execution
 policy. Use artifact PUT to set `execution.max_output_tokens_per_item`, preserving
 the stored producer, then an explicit incomplete-only reprocess job if needed.
 The loader's binding migration performs no table writes or OCR.
+
+### Repair a truncated OCR page
+
+Use a database build that supports extraction page repair. Fetch the raw
+extraction manifest and source row version. Render the pinned PDF window at
+its verified source revision. Use one PNG for the whole page, or crop several
+regions and list them in reading order. Each cropped PNG needs its box in
+source PDF points. The page number is relative to that window.
+
+Save a plan beside the images, for example:
+
+```json
+{
+  "document": "document-key",
+  "document_version": "4182",
+  "artifact": "document_units_v1",
+  "generation": 12,
+  "source_fingerprint": "<copy from the raw manifest>",
+  "page_number": 9,
+  "page_bbox": [0, 0, 612, 792],
+  "reader": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+  "max_tokens": 512,
+  "images": [
+    {"file": "top.png", "bbox": [25, 690, 450, 750]},
+    {"file": "bottom.png", "bbox": [25, 120, 450, 210]}
+  ]
+}
+```
+
+Run the reader and inspect the resulting batch before submitting it. For a
+whole-page retry, choose a pinned 0.8B reader and supply one image without
+a box. The helper reads the inference credential from `ANTFLY_INFERENCE_TOKEN`.
+
+```sh
+python3 repair_ocr_page.py plan.json --read-url https://platform.antfly.io/ai/v1/read > repair.json
+```
+
+The reader must return the pinned model name and a completion status or finish
+reason for every image. Aggregate token usage cannot establish that each crop
+finished.
+
+After checking the transcription against the image, submit `repair.json` to
+the table's ordinary batch endpoint. Wait for the artifact generation to
+advance, compare the status of any other failed pages, and run
+`antfly-grep --table-config grep.json 'repaired phrase'`.

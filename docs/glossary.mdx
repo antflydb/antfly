@@ -170,7 +170,7 @@ Algorithms that find the K most similar vectors to a query vector, trading perfe
 
 **Key techniques used in Antfly's AKNN implementation:**
 
-- **HBC (Hierarchical Balanced Clustering)**: Vectors are organized into a tree of balanced clusters whose leaves are posting lists. A query runs a beam search down the centroid tree, scans the selected leaves, then exact-scores only the candidates whose quantization error bounds overlap the result cutoff. Large indexes route through a flat exact-centroid directory instead of the tree. The only public tuning knob is `search_effort` (0 to 1, default 0.5).
+- **HBC (Hierarchical Balanced Clustering)**: Vectors are organized into a tree of balanced clusters whose leaves are posting lists. A query runs a beam search down the centroid tree, scans the selected leaves, and uses quantization error bounds to select candidates near the result cutoff. The default reranker computes source-vector scores for the returned hits. Large indexes route through a flat exact-centroid directory instead of the tree. The only public tuning knob is `search_effort` (0 to 1, default 0.5).
 - **RaBitQ**: A quantization method with a theoretical error bound. Antfly stores each vector as a 1-bit-per-dimension code of its residual from the leaf centroid and keeps full-precision vectors for the final rerank.
 - **SPFresh**: Antfly applies SPFresh-style maintenance policies to HBC, such as lazy centroid refresh and local posting split and merge, so routine inserts and deletes stay local and never trigger a full rebuild. It is not a separate index type.
 

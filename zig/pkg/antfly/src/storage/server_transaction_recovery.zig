@@ -281,6 +281,13 @@ fn runRecoveryPageWithConfig(
 
         const unresolved = try manager.getUnresolvedParticipants(alloc, txn.txn_id);
         defer transactions_mod.freeParticipantList(alloc, unresolved);
+        // Only the external registry has the complete source roster. A peer
+        // replaying its own terminal decision cannot acknowledge the other
+        // sources that still depend on this participant's DAG evidence.
+        if (txn.dag_metadata_handoff and unresolved.len != 0) {
+            summary.recovery.deferred_unresolved += 1;
+            continue;
+        }
         var all_resolved = local_effects_resolved;
         const retained_cutoff = now_ns -| config.retained_terminal_ns;
 

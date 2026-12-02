@@ -601,6 +601,8 @@ fn parseSseEventsAlloc(alloc: std.mem.Allocator, body: []const u8) ![]TestSseEve
 
 pub const public_api_max_request_body_bytes: usize = public_limits.max_request_body_bytes;
 const max_concurrent_restore_jobs: usize = 2;
+/// Research and retrieval job passes queued or running in the background lane.
+const max_scheduled_agent_jobs: usize = 8;
 const max_pending_backup_maintenance_targets: usize = 128;
 const max_pending_table_reclaims_per_target: usize = 128;
 /// Retain a repository long enough for a crashed attempt to become eligible
@@ -1895,6 +1897,8 @@ pub const ApiHttpServerConfig = struct {
     /// Global external decisions belong to the metadata leader, independently
     /// of which node leads a particular table's data group.
     prepared_transaction_leadership: ?@import("group_work_ownership.zig").Source = null,
+    dag_preparation: ?@import("distributed_txn.zig").ExternalDagPreparation = null,
+    dag_source_resolver: ?@import("distributed_txn.zig").DagSourceResolver = null,
     prepared_transaction_group_id: u64 = @import("antfly_local_sources").common_group_ids.main_metadata_group_id,
     session_executor: ?http_common.RequestExecutor = null,
     /// Optional externally admitted SQL transport. Its owner is responsible
@@ -4385,6 +4389,14 @@ pub const ApiHttpServer = struct {
     document_cursor: usize = 0,
     document_schedule_mutex: std.atomic.Mutex = .unlocked,
     research_job_store: research_jobs.Store = .{ .alloc = undefined, .cfg = .{} },
+    /// Durable retrieval agent jobs, run as MCP tasks.
+    retrieval_job_store: research_jobs.Store = .{ .alloc = undefined, .cfg = .{ .namespace = .retrieval } },
+    /// Background lane owner for research and retrieval job passes,
+    /// allocated on first use and closed before the stores are freed.
+    agent_job_owner_id: std.atomic.Value(u64) = .init(0),
+    agent_job_mutex: std.atomic.Mutex = .unlocked,
+    scheduled_agent_jobs: [max_scheduled_agent_jobs]?ScheduledAgentJob = @splat(null),
+    agent_jobs_closing: std.atomic.Value(bool) = .init(false),
     research_state_key: [32]u8 = undefined,
     research_state_key_ready: std.atomic.Value(bool) = .init(false),
     research_state_key_mutex: std.atomic.Mutex = .unlocked,
@@ -4714,6 +4726,10 @@ pub const ApiHttpServer = struct {
             .document_job_store = research_jobs.Store.init(owner_alloc, .{ .namespace = .documents }),
             .research_job_store = research_jobs.Store.init(owner_alloc, .{
                 .path = cfg.research_job_store_path,
+                .retention_ms = cfg.research_job_retention_ms,
+            }),
+            .retrieval_job_store = research_jobs.Store.init(owner_alloc, .{
+                .namespace = .retrieval,
                 .retention_ms = cfg.research_job_retention_ms,
             }),
             .repair_job_store = repair_jobs.Store.init(owner_alloc, .{
@@ -5268,6 +5284,18 @@ pub const ApiHttpServer = struct {
             errdefer opened.deinit();
             try server.research_job_store.attachOpenedStore(opened);
         }
+        if (cfg.research_job_store) |store| {
+            // One engine-owned root holds both namespaces under distinct prefixes.
+            try server.retrieval_job_store.attachRuntime(store);
+        } else if (cfg.research_job_store_path orelse cfg.session_store_path) |base_path| {
+            const job_path = try std.fmt.allocPrint(alloc, "{s}.retrieval_jobs", .{base_path});
+            defer alloc.free(job_path);
+            const opened = try alloc.create(research_jobs.OpenedStore);
+            errdefer alloc.destroy(opened);
+            opened.* = try research_jobs.OpenedStore.open(alloc, job_path);
+            errdefer opened.deinit();
+            try server.retrieval_job_store.attachOpenedStore(opened);
+        }
         if (cfg.repair_job_store) |store| {
             try server.repair_job_store.attachRuntime(store);
         } else if (cfg.repair_job_store_path orelse cfg.session_store_path) |base_path| {
@@ -5361,6 +5389,12 @@ pub const ApiHttpServer = struct {
     pub fn deinit(self: *ApiHttpServer) void {
         self.stopPgwireIngress();
         self.stopSqlCommandUpkeep();
+        // Join agent query workers before releasing any of their query dependencies.
+        platform_sync.lockYielding(&self.agent_job_mutex);
+        self.agent_jobs_closing.store(true, .release);
+        const agent_owner = self.agent_job_owner_id.load(.acquire);
+        self.agent_job_mutex.unlock();
+        if (agent_owner != 0) self.cfg.backend_runtime.?.durable_jobs.closeOwner(agent_owner);
         if (self.sql_peer_transport) |transport| {
             transport.executor.deinit();
             self.owner_alloc.destroy(transport);
@@ -5410,6 +5444,7 @@ pub const ApiHttpServer = struct {
         self.join_job_store.deinit();
         self.artifact_reprocess_job_store.deinit();
         self.research_job_store.deinit();
+        self.retrieval_job_store.deinit();
         self.document_job_store.deinit();
         if (self.subscription_capture) |capture| capture.deinit();
         if (self.document_artifact_files) |*files| files.deinit();
@@ -5584,7 +5619,11 @@ pub const ApiHttpServer = struct {
 
     pub fn attachReplicatedRestoreJobStore(self: *ApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
         try self.restore_job_store.attachReplicated(persistence);
-        if (persistence.job_state.valid()) try self.document_job_store.attachReplicated(persistence.job_state);
+        if (persistence.job_state.valid()) {
+            try self.document_job_store.attachReplicated(persistence.job_state);
+            try self.research_job_store.attachReplicated(persistence.job_state);
+            try self.retrieval_job_store.attachReplicated(persistence.job_state);
+        }
     }
 
     /// Rotates worker ownership and rebuilds the runnable queue from replicated
@@ -5635,6 +5674,11 @@ pub const ApiHttpServer = struct {
         };
         self.document_cursor = 0;
         if (document_ready) self.document_job_owner_id.store(try runtime.allocOwnerId(), .release);
+        // Agent passes from the previous term cannot publish (every write is
+        // term-fenced) and abandon their leases; the new leader's driver
+        // reclaims those jobs immediately.
+        try self.research_job_store.prepareReplicatedLeadership(leadership_term);
+        try self.retrieval_job_store.prepareReplicatedLeadership(leadership_term);
         self.restore_job_owner_id.store(try runtime.allocOwnerId(), .release);
         self.restore_leadership_term.store(leadership_term, .release);
         self.restore_dispatch_paused.store(false, .release);
@@ -6601,6 +6645,12 @@ pub const ApiHttpServer = struct {
         self.join_job_store.cleanupExpiredJoinJobs();
         self.artifact_reprocess_job_store.cleanupExpiredJobs();
         self.research_job_store.cleanupExpiredJobs();
+        self.retrieval_job_store.cleanupExpiredJobs();
+        self.scheduleAgentJobsOnce() catch |err| switch (err) {
+            // A follower or a node between terms simply does not drive.
+            error.NotLeader => {},
+            else => std.log.warn("agent job scheduling failed err={s}", .{@errorName(err)}),
+        };
         try self.scheduleDocumentsOnce();
         self.repair_job_store.cleanupExpiredJobs();
         if (self.cfg.backend_runtime) |runtime| {
@@ -10463,7 +10513,7 @@ pub const ApiHttpServer = struct {
         return try writer.toOwnedSlice();
     }
 
-    fn ardExtensionCatalogContext(self: *ApiHttpServer, snapshot_opt: ?metadata_api.AdminSnapshot, authenticated_identity: ?AuthenticatedIdentity) ?ard_catalog.ExtensionCatalogContext {
+    pub fn ardExtensionCatalogContext(self: *ApiHttpServer, snapshot_opt: ?metadata_api.AdminSnapshot, authenticated_identity: ?AuthenticatedIdentity) ?ard_catalog.ExtensionCatalogContext {
         _ = self;
         const snapshot = snapshot_opt orelse return null;
         return .{
@@ -10474,7 +10524,7 @@ pub const ApiHttpServer = struct {
         };
     }
 
-    fn ardCatalogOptions(self: *ApiHttpServer, alloc: std.mem.Allocator, mode: ard_catalog.CatalogMode, query: []const u8, authenticated_identity: ?AuthenticatedIdentity) !ard_catalog.CatalogOptions {
+    pub fn ardCatalogOptions(self: *ApiHttpServer, alloc: std.mem.Allocator, mode: ard_catalog.CatalogMode, query: []const u8, authenticated_identity: ?AuthenticatedIdentity) !ard_catalog.CatalogOptions {
         return .{
             .mode = mode,
             .base_url = self.cfg.ard_base_url,
@@ -10885,6 +10935,660 @@ pub const ApiHttpServer = struct {
         return self.executeA2aAgent(.research, alloc, body, task_id, context_id, queue, query_embedding_security_scope, authenticated_identity);
     }
 
+    // --- Durable agent jobs (research, retrieval) --------------------------
+    //
+    // MCP tasks and REST share one job store per agent. A job advances in
+    // bounded passes, each claimed with a lease and checkpointed.
+    //
+    // Jobs admitted with a locally managed credential (a database user or an
+    // API key) carry a delegation: the credential's name, the user
+    // incarnation, the admitted metadata and the tables the request named.
+    // The server-owned driver runs such jobs with no live request. Every
+    // pass rebuilds the identity from the live user manager and intersects
+    // it with the admitted tables, so deletion, expiry or revocation of the
+    // key, or recreation of the user, fails the job, and a later grant
+    // cannot widen it. No secret is ever stored.
+    //
+    // Jobs admitted with an upstream trusted-principal token have no
+    // delegation: Antfly cannot rebuild or revoke that identity, so those
+    // jobs advance only while their owner polls, under the poll's identity.
+    //
+    // In a cluster the stores are replicated through metadata Raft and the
+    // driver runs only on the metadata leader. Every write is fenced by the
+    // leadership term, so a deposed leader cannot publish a late pass.
+
+    pub const AgentJobKind = enum { research, retrieval };
+
+    pub fn agentJobStore(self: *ApiHttpServer, kind: AgentJobKind) *research_jobs.Store {
+        return switch (kind) {
+            .research => &self.research_job_store,
+            .retrieval => &self.retrieval_job_store,
+        };
+    }
+
+    pub fn agentJobOwner(identity: ?AuthenticatedIdentity) []const u8 {
+        return if (identity) |value| value.username else "";
+    }
+
+    pub fn agentJobAttribution(arena: std.mem.Allocator, scope: QueryEmbeddingSecurityScope) !?research_jobs.Attribution {
+        const principal = scope.attribution_principal orelse return null;
+        const attribution = try common_config.inferenceScopeFromAuthenticatedMetadata(arena, scope.attribution_metadata_json);
+        return .{
+            .principal = principal,
+            .tenant = if (attribution) |value| value.tenant else null,
+            .project = if (attribution) |value| value.project else null,
+        };
+    }
+
+    /// HMAC key for MCP multi round-trip `requestState`. It derives from the
+    /// research state key, so a cluster with an internal service secret
+    /// shares it and a retry may land on any node.
+    pub fn mcpRequestStateKey(self: *ApiHttpServer, io: std.Io) ![32]u8 {
+        const base = try self.researchStateKey(io);
+        var key: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&key, "antfly mcp request_state v1", &base);
+        return key;
+    }
+
+    pub fn retryableNotLeaderResponse(self: *ApiHttpServer) !contextual_operations.OwnedResponse {
+        return contextualRetryableJsonErrorResponse(self.alloc, 503, "metadata leader unavailable");
+    }
+
+    fn authorizeAgentJobTable(identity: ?AuthenticatedIdentity, table: []const u8) !void {
+        const value = identity orelse return;
+        if (!permissionsAllow(value.permissions, .table, table, .read)) return error.Forbidden;
+    }
+
+    /// The delegation a job needs to run without its owner, or null when the
+    /// admitting credential cannot be rebuilt later (upstream tokens,
+    /// internal services) and the job must stay request-driven.
+    fn agentJobDelegation(self: *ApiHttpServer, arena: std.mem.Allocator, identity: ?AuthenticatedIdentity, tables: []const []const u8) !?research_jobs.Delegation {
+        const value = identity orelse {
+            if (self.cfg.auth_enabled or self.cfg.trusted_principal_secret != null) return null;
+            return .{ .principal = stored_destination_authorization.auth_disabled_principal, .tables = tables };
+        };
+        if (value.is_internal_service) return null;
+        const principal = value.credential_principal;
+        if (!std.mem.startsWith(u8, principal, "basic:") and !std.mem.startsWith(u8, principal, "api-key:")) return null;
+        const instance = (try sqlPrincipalInstance(self, identity)) orelse return error.Unauthorized;
+        return .{
+            .principal = try arena.dupe(u8, principal),
+            .username = try arena.dupe(u8, value.username),
+            .instance = try arena.dupe(u8, &std.fmt.bytesToHex(instance, .lower)),
+            .tables = tables,
+        };
+    }
+
+    /// Rebuild the owner's identity for a background pass from the live user
+    /// manager. The result is owned by `self.alloc`; null means auth is
+    /// disabled. Any change that would have rejected the original request
+    /// fails with `error.StoredDestinationAuthorizationRevoked`.
+    pub fn delegatedAgentIdentity(self: *ApiHttpServer, delegation: research_jobs.Delegation) !?AuthenticatedIdentity {
+        const revoked = error.StoredDestinationAuthorizationRevoked;
+        if (std.mem.eql(u8, delegation.principal, stored_destination_authorization.auth_disabled_principal)) {
+            if (!self.cfg.auth_enabled and self.cfg.trusted_principal_secret == null) return null;
+            return revoked;
+        }
+        const manager = self.cfg.user_manager orelse return revoked;
+        if (delegation.instance.len != 32) return revoked;
+        var instance: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&instance, delegation.instance) catch return revoked;
+        var authority = manager.delegatedCredentialSnapshot(delegation.username, instance, delegation.principal) catch |err| switch (err) {
+            error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return revoked,
+            else => return err,
+        };
+        defer authority.deinit(manager.alloc);
+        var identity = try cloneAuthenticatedIdentity(self.alloc, authority.username, delegation.principal, authority.permissions, authority.row_filter, authority.metadata_json, authority.roles);
+        identity.live_user_manager = manager;
+        identity.user_instance_id = instance;
+        return identity;
+    }
+
+    /// Validate, authorize and durably create a job. The job exists before
+    /// this returns, so an MCP task id can be handed out immediately.
+    pub fn createAgentJob(
+        self: *ApiHttpServer,
+        kind: AgentJobKind,
+        arena: std.mem.Allocator,
+        request: std.json.Value,
+        identity: ?AuthenticatedIdentity,
+        background: bool,
+    ) !research_jobs.Record {
+        if (self.table_reads == null) return error.TableNotFound;
+        try research_jobs.validateRequest(arena, request);
+        var query_text: []const u8 = "";
+        var tables: std.ArrayListUnmanaged([]const u8) = .empty;
+        const request_json = switch (kind) {
+            .research => blk: {
+                const normalized = try research_jobs.normalizeRequest(arena, request);
+                const parsed = try research_agent.parseRequest(arena, normalized);
+                _ = try research_agent.Budget.fromRequest(parsed.request.budget);
+                try research_agent.verifyRequestState(arena, parsed, try self.researchStateKey(self.inferenceIo()));
+                for (parsed.request.queries) |query| {
+                    const table = query.table orelse return error.InvalidResearchAgentRequest;
+                    try authorizeAgentJobTable(identity, table);
+                    try tables.append(arena, table);
+                }
+                query_text = parsed.request.query;
+                break :blk normalized;
+            },
+            .retrieval => blk: {
+                var object = try request.object.clone(arena);
+                try object.put(arena, "stream", .{ .bool = false });
+                const queries = object.get("queries") orelse return error.InvalidRetrievalAgentRequest;
+                if (queries != .array or queries.array.items.len == 0) return error.InvalidRetrievalAgentRequest;
+                for (queries.array.items) |query| {
+                    if (query != .object) return error.InvalidRetrievalAgentRequest;
+                    const table = query.object.get("table") orelse return error.InvalidRetrievalAgentRequest;
+                    if (table != .string or table.string.len == 0) return error.InvalidRetrievalAgentRequest;
+                    try authorizeAgentJobTable(identity, table.string);
+                    try tables.append(arena, table.string);
+                }
+                if (object.get("query")) |query| if (query == .string) {
+                    query_text = query.string;
+                };
+                break :blk try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = object }, .{});
+            },
+        };
+
+        var entropy: [16]u8 = undefined;
+        try self.inferenceIo().randomSecure(&entropy);
+        const id_buf = try arena.create([36]u8);
+        const job_id = research_jobs.formatJobId(id_buf, entropy);
+        const owner = agentJobOwner(identity);
+        const attribution = try agentJobAttribution(arena, queryEmbeddingSecurityScope(identity));
+        var delegation = try self.agentJobDelegation(arena, identity, tables.items);
+        if (delegation) |*value| value.background = background;
+        const store = self.agentJobStore(kind);
+        const record = store.queuedRecord(job_id, owner, query_text, request_json, attribution, delegation);
+        try store.admitQueued(record);
+        return record;
+    }
+
+    pub fn loadAgentJob(self: *ApiHttpServer, kind: AgentJobKind, arena: std.mem.Allocator, job_id: []const u8, identity: ?AuthenticatedIdentity) !?research_jobs.Record {
+        if (!research_jobs.validJobId(job_id)) return null;
+        const record = (try self.agentJobStore(kind).load(arena, job_id, agentJobOwner(identity))) orelse return null;
+        if (record.attribution) |expected| {
+            const current = (try agentJobAttribution(arena, queryEmbeddingSecurityScope(identity))) orelse return null;
+            if (!expected.matches(current)) return null;
+        }
+        if (record.delegation) |delegation| {
+            if (identity) |caller| {
+                if (!std.mem.eql(u8, caller.credential_principal, delegation.principal)) return null;
+                const instance = (sqlPrincipalInstance(self, identity) catch return null) orelse return null;
+                if (!std.mem.eql(u8, &std.fmt.bytesToHex(instance, .lower), delegation.instance)) return null;
+            } else if (self.cfg.auth_enabled or self.cfg.trusted_principal_secret != null or
+                !std.mem.eql(u8, delegation.principal, stored_destination_authorization.auth_disabled_principal)) return null;
+        }
+        return record;
+    }
+
+    pub fn cancelAgentJob(self: *ApiHttpServer, kind: AgentJobKind, arena: std.mem.Allocator, job_id: []const u8, identity: ?AuthenticatedIdentity) !?research_jobs.Record {
+        // Credentials and incarnation are immutable for the lifetime of a job.
+        _ = (try self.loadAgentJob(kind, arena, job_id, identity)) orelse return null;
+        return self.agentJobStore(kind).requestCancel(arena, job_id, agentJobOwner(identity));
+    }
+
+    /// Whether this node may run background agent passes now. A standalone
+    /// node owns its local stores. A cluster node must hold metadata
+    /// leadership and have its replicated stores prepared for that term.
+    pub fn agentJobDriverPermitted(self: *const ApiHttpServer) bool {
+        if (self.agent_jobs_closing.load(.acquire)) return false;
+        return switch (self.cfg.deployment_mode) {
+            .standalone => !self.research_job_store.agentReplicated() or self.agentStoresLeading(),
+            .distributed => self.agentStoresLeading(),
+            else => false,
+        };
+    }
+
+    fn agentStoresLeading(self: *const ApiHttpServer) bool {
+        const term = self.restore_leadership_term.load(.acquire);
+        if (term == 0) return false;
+        inline for (.{ &self.research_job_store, &self.retrieval_job_store }) |store| {
+            if (!store.agentReplicated() or store.replicated_term.load(.acquire) != term) return false;
+        }
+        return true;
+    }
+
+    pub const AgentJobKick = enum { scheduled, ran_inline, not_needed, busy };
+
+    /// Start the next pass of a job in the background lane, unless the job
+    /// is terminal, leased by a live pass, backing off, or already queued.
+    /// Delegated passes rebuild the owner's identity; request-driven passes
+    /// use a snapshot of `identity`, the poll that caused them. Without a
+    /// threaded lane the pass runs on the caller's stack, bounded to one
+    /// research phase so a poll stays short.
+    pub fn kickAgentJob(self: *ApiHttpServer, kind: AgentJobKind, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !AgentJobKick {
+        if (self.agent_jobs_closing.load(.acquire)) return .not_needed;
+        if (record.terminal()) return .not_needed;
+        const now = research_jobs.nowMillis();
+        if (record.state == .running and now < record.lease_until_ms and record.lease_term == self.agentJobStore(kind).replicated_term.load(.acquire)) return .busy;
+        if (record.not_before_ms > now) return .busy;
+        const runtime = self.cfg.backend_runtime orelse {
+            try self.runAgentJobPass(kind, record.job_id, identity, 1);
+            return .ran_inline;
+        };
+        if (runtime.threaded_jobs == null) {
+            try self.runAgentJobPass(kind, record.job_id, identity, 1);
+            return .ran_inline;
+        }
+        return if (try self.submitAgentJobPass(runtime, kind, record, if (record.delegation == null) identity else null)) .scheduled else .busy;
+    }
+
+    fn submitAgentJobPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, kind: AgentJobKind, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !bool {
+        const tenant = agentJobTenant(record);
+        platform_sync.lockYielding(&self.agent_job_mutex);
+        defer self.agent_job_mutex.unlock();
+        if (self.agent_jobs_closing.load(.acquire)) return false;
+        var tenant_passes: usize = 0;
+        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
+            if (std.mem.eql(u8, scheduled.job_id, record.job_id)) return false;
+            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
+        };
+        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return false;
+        const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
+            if (entry == null) break index;
+        } else return false;
+        if (self.agent_job_owner_id.load(.acquire) == 0) {
+            self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
+        }
+        const work = try self.alloc.create(AgentJobWork);
+        errdefer self.alloc.destroy(work);
+        const job_id = try self.alloc.dupe(u8, record.job_id);
+        errdefer self.alloc.free(job_id);
+        const owned_tenant = try self.alloc.dupe(u8, tenant);
+        errdefer self.alloc.free(owned_tenant);
+        var cloned = try cloneCatalogIdentity(self.alloc, identity);
+        errdefer if (cloned) |*value| value.deinit(self.alloc);
+        work.* = .{ .server = self, .kind = kind, .job_id = job_id, .tenant = owned_tenant, .identity = cloned, .slot = slot };
+        self.scheduled_agent_jobs[slot] = .{ .job_id = job_id, .tenant = owned_tenant };
+        runtime.durable_jobs.submit(.{
+            .owner_id = self.agent_job_owner_id.load(.acquire),
+            .class = .maintenance,
+            .ptr = work,
+            .run = AgentJobWork.run,
+            .deinit = AgentJobWork.deinit,
+        }) catch |err| {
+            self.scheduled_agent_jobs[slot] = null;
+            return err;
+        };
+        return true;
+    }
+
+    /// Concurrency is bounded per tenant: the attributed tenant when the
+    /// credential carries one, else the owner.
+    fn agentJobTenant(record: research_jobs.Record) []const u8 {
+        if (record.attribution) |attribution| if (attribution.tenant) |tenant| return tenant;
+        return record.owner;
+    }
+
+    pub const ScheduledAgentJob = struct { job_id: []const u8, tenant: []const u8 };
+
+    const AgentJobWork = struct {
+        server: *ApiHttpServer,
+        kind: AgentJobKind,
+        job_id: []u8,
+        tenant: []u8,
+        /// Snapshot of the poll that caused a request-driven pass; null for
+        /// delegated passes, which rebuild the owner's identity themselves.
+        identity: ?AuthenticatedIdentity,
+        slot: usize,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *AgentJobWork = @ptrCast(@alignCast(raw));
+            self.server.runAgentJobPass(self.kind, self.job_id, self.identity, 10) catch |err| {
+                std.log.warn("agent job pass failed kind={s} job={s} err={s}", .{ @tagName(self.kind), self.job_id, @errorName(err) });
+            };
+        }
+
+        fn deinit(raw: *anyopaque) void {
+            const self: *AgentJobWork = @ptrCast(@alignCast(raw));
+            const server = self.server;
+            platform_sync.lockYielding(&server.agent_job_mutex);
+            server.scheduled_agent_jobs[self.slot] = null;
+            server.agent_job_mutex.unlock();
+            if (self.identity) |*identity| identity.deinit(server.alloc);
+            server.alloc.free(self.job_id);
+            server.alloc.free(self.tenant);
+            server.alloc.destroy(self);
+        }
+    };
+
+    /// Driver tick: submit due delegated jobs from both agent stores. On a
+    /// cluster leader the replicated schedule index supplies due work and
+    /// expired rows are tombstoned while sweeping it.
+    pub fn scheduleAgentJobsOnce(self: *ApiHttpServer) !void {
+        if (!self.agentJobDriverPermitted()) return;
+        const runtime = self.cfg.backend_runtime orelse return;
+        if (runtime.threaded_jobs == null) return;
+        var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+        const now = research_jobs.nowMillis();
+        inline for (.{ AgentJobKind.research, AgentJobKind.retrieval }) |kind| {
+            const store = self.agentJobStore(kind);
+            const due = if (store.agentReplicated()) try store.dueReplicated(arena, now, max_scheduled_agent_jobs) else try store.runnableLocal(arena, now, max_scheduled_agent_jobs);
+            for (due) |record| {
+                if (!record.backgroundEnabled() or record.not_before_ms > now) continue;
+                if (record.state == .running and now < record.lease_until_ms and record.lease_term == store.replicated_term.load(.acquire)) continue;
+                _ = self.submitAgentJobPass(runtime, kind, record, null) catch |err| {
+                    std.log.warn("agent job submit failed job={s} err={s}", .{ record.job_id, @errorName(err) });
+                };
+            }
+        }
+    }
+
+    /// Claim and run one pass. Research runs up to `max_phases` phases and
+    /// checkpoints after each; retrieval runs to completion. A delegated job
+    /// runs as its rebuilt owner, limited to its admitted tables; a
+    /// request-driven job runs as `poll_identity`, which must be its owner.
+    /// A pass that cannot start (busy, terminal, capacity) is a no-op.
+    pub fn runAgentJobPass(
+        self: *ApiHttpServer,
+        kind: AgentJobKind,
+        job_id: []const u8,
+        poll_identity: ?AuthenticatedIdentity,
+        max_phases: usize,
+    ) !void {
+        if (self.agent_jobs_closing.load(.acquire)) return;
+        const source = self.table_reads orelse return;
+        var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+        const store = self.agentJobStore(kind);
+        const stored = (try store.loadForDriver(arena, job_id)) orelse return;
+        if (stored.terminal()) return;
+
+        var delegated: ?AuthenticatedIdentity = null;
+        defer if (delegated) |*value| value.deinit(self.alloc);
+        var scope_tables: ?[]const []const u8 = null;
+        const identity: ?AuthenticatedIdentity = if (stored.delegation) |delegation| blk: {
+            delegated = self.delegatedAgentIdentity(delegation) catch |err| switch (err) {
+                error.StoredDestinationAuthorizationRevoked => {
+                    try self.failAgentJob(store, arena, stored, "authorization_revoked");
+                    return;
+                },
+                else => return err,
+            };
+            scope_tables = delegation.tables;
+            break :blk delegated;
+        } else blk: {
+            // Request-driven: only the owner's own poll may advance it.
+            if (!std.mem.eql(u8, agentJobOwner(poll_identity), stored.owner)) return;
+            break :blk poll_identity;
+        };
+        const scope = queryEmbeddingSecurityScope(identity);
+        if (stored.attribution) |expected| {
+            const current = try agentJobAttribution(arena, scope);
+            if (current == null or !expected.matches(current.?)) {
+                if (stored.delegation != null) try self.failAgentJob(store, arena, stored, "authorization_revoked");
+                return;
+            }
+        }
+        if (!self.tryAcquireQuery()) return;
+        defer self.releaseQuery();
+
+        const lease_ms = research_agent.max_deadline_ms + 60_000;
+        const claim = (try store.begin(arena, job_id, stored.owner, lease_ms)) orelse return;
+        const claimed = switch (claim) {
+            .started => |record| record,
+            .terminal, .busy => return,
+        };
+        const deadline_ms: u64 = switch (kind) {
+            .research => research_agent.deadlineMs(arena, claimed.request) orelse research_agent.max_deadline_ms,
+            .retrieval => 5 * std.time.ms_per_min,
+        };
+        var generation_runner = ServerAgentGenerationRunner{
+            .antfly_provider = self.antfly_provider,
+            .secret_store = self.cfg.secret_store,
+            .inference_api_key = self.cfg.inference_api_key,
+            .managed_connections = self.managedGenerationConnections(scope),
+            .io = self.inferenceIo(),
+            .deadline_ns = platform_time.monotonicNs() +| deadline_ms *| std.time.ns_per_ms,
+            .closing = &self.agent_jobs_closing,
+        };
+        var query_runner = ServerAgentQueryRunner{
+            .server = self,
+            .deadline_ns = generation_runner.deadline_ns,
+            .source = source,
+            .query_embedding_security_scope = scope,
+            .authenticated_identity = identity,
+            .scope_tables = scope_tables,
+        };
+        var diagnostic_context: query_request_diagnostics.Context = .{};
+        const diagnostic_scope = query_request_diagnostics.Scope.init(&diagnostic_context);
+        defer diagnostic_scope.deinit();
+        query_request_diagnostics.reset();
+        _ = switch (kind) {
+            .research => try research_jobs.advanceClaimed(store, arena, query_runner.iface(), generation_runner.iface(), claimed, max_phases, generation_runner.deadline_ns, lease_ms),
+            .retrieval => try research_jobs.advanceRetrievalClaimed(store, arena, query_runner.iface(), generation_runner.iface(), claimed),
+        };
+    }
+
+    /// End a job whose stored delegation no longer authorizes it.
+    fn failAgentJob(self: *ApiHttpServer, store: *research_jobs.Store, arena: std.mem.Allocator, stored: research_jobs.Record, reason: []const u8) !void {
+        _ = self;
+        const claim = (try store.begin(arena, stored.job_id, stored.owner, 60_000)) orelse return;
+        const claimed = switch (claim) {
+            .started => |record| record,
+            .terminal, .busy => return,
+        };
+        _ = try store.finish(arena, claimed, .{
+            .state = .failed,
+            .phase = claimed.phase,
+            .request = claimed.request,
+            .result = claimed.result orelse "{}",
+            .last_error = reason,
+        });
+    }
+
+    // --- MCP task ids ------------------------------------------------------
+    //
+    // `<kind>:<job id>`. Agent and restore jobs are replicated in a cluster,
+    // so any node can resolve an id; followers answer with the retryable
+    // metadata-not-leader response.
+
+    pub const AgentTaskKind = enum { research, retrieval, restore };
+
+    pub const ParsedAgentTask = struct {
+        kind: AgentTaskKind,
+        job_id: []const u8,
+    };
+
+    pub fn agentTaskIdAlloc(_: *ApiHttpServer, arena: std.mem.Allocator, kind: AgentTaskKind, job_id: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(arena, "{s}:{s}", .{ @tagName(kind), job_id });
+    }
+
+    pub fn parseAgentTaskId(task_id: []const u8) ?ParsedAgentTask {
+        const colon = std.mem.indexOfScalar(u8, task_id, ':') orelse return null;
+        const kind = std.meta.stringToEnum(AgentTaskKind, task_id[0..colon]) orelse return null;
+        const rest = task_id[colon + 1 ..];
+        if (rest.len == 0 or std.mem.indexOfScalar(u8, rest, ':') != null) return null;
+        return .{ .kind = kind, .job_id = rest };
+    }
+
+    fn containsTable(tables: []const []const u8, name: []const u8) bool {
+        for (tables) |table| if (std.mem.eql(u8, table, name)) return true;
+        return false;
+    }
+
+    /// Query runner for native agents executed by the server itself (A2A and
+    /// durable agent jobs). Every query re-checks the identity's grants.
+    pub const ServerAgentQueryRunner = struct {
+        server: *ApiHttpServer,
+        deadline_ns: u64,
+        source: table_reads.TableReadSource,
+        query_embedding_security_scope: QueryEmbeddingSecurityScope,
+        authenticated_identity: ?AuthenticatedIdentity,
+        /// Delegated background passes may read only the tables named when the
+        /// job was admitted, whatever the credential can read today.
+        scope_tables: ?[]const []const u8 = null,
+
+        fn scopeAllows(runner: *const @This(), table_name: []const u8) bool {
+            const tables = runner.scope_tables orelse return true;
+            return containsTable(tables, table_name);
+        }
+
+        pub fn iface(runner: *@This()) retrieval_agent.QueryRunner {
+            return .{
+                .ptr = runner,
+                .vtable = &.{
+                    .authorize_query = authorizeQuery,
+                    .build_query = buildQuery,
+                    .run_query = runQuery,
+                    .prepare_web_search = prepareWebSearch,
+                    .web_search = searchWeb,
+                    .scan_key_page = scanKeyPage,
+                    .probe_incoming_edges = probeIncomingEdges,
+                },
+                .io = runner.server.agentConcurrencyIo(),
+            };
+        }
+
+        fn prepareWebSearch(ptr: *anyopaque, arena: std.mem.Allocator, options: web_search.Options) !web_search.Config {
+            const runner: *@This() = @ptrCast(@alignCast(ptr));
+            return web_search.resolve(arena, runner.server.cfg.node_config, options);
+        }
+
+        fn searchWeb(ptr: *anyopaque, arena: std.mem.Allocator, config: web_search.Config, query: []const u8) ![]const metadata_openapi.QueryHit {
+            const runner: *@This() = @ptrCast(@alignCast(ptr));
+            var client = httpx.Client.initWithConfig(arena, runner.server.inferenceIo(), .{ .retry_policy = .{ .max_retries = 0 } });
+            defer client.deinit();
+            return web_search.search(arena, &client, runner.server.cfg.secret_store, config, query, runner.deadline_ns, null);
+        }
+
+        fn authorizeQuery(
+            ptr_inner: *anyopaque,
+            table_name: []const u8,
+            discovers_tree_roots: bool,
+        ) !void {
+            const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(table_name)) return error.Forbidden;
+            const identity = runner.authenticated_identity orelse return;
+            if (!permissionsAllow(identity.permissions, .table, table_name, .read))
+                return error.Forbidden;
+            // Root discovery probes the physical reverse index, which
+            // cannot yet distinguish parents hidden by a row filter.
+            if (discovers_tree_roots and hasEffectiveRowFilter(identity, table_name))
+                return error.Forbidden;
+        }
+
+        fn buildQuery(ptr: *anyopaque, a: std.mem.Allocator, request: metadata_openapi.QueryBuilderRequest, generator: query_builder_agent.GenerationRunner) !metadata_openapi.QueryBuilderResult {
+            const runner: *@This() = @ptrCast(@alignCast(ptr));
+            if (request.table) |table| if (!runner.scopeAllows(table)) return error.Forbidden;
+            return runner.server.buildRetrievalQuery(a, request, runner.authenticated_identity, .{ .io = runner.server.inferenceIo(), .deadline_ns = runner.deadline_ns }, generator);
+        }
+
+        fn runQuery(
+            ptr_inner: *anyopaque,
+            inner_alloc: std.mem.Allocator,
+            logical_name: []const u8,
+            query_json: []const u8,
+        ) !query_api.QueryResponse {
+            const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(logical_name)) return error.Forbidden;
+            _ = try system_catalog.Target.literal(logical_name);
+            return runner.server.executeBoundRetrievalQuery(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, query_json, runner.authenticated_identity, null, runner.scope_tables);
+        }
+
+        fn scanKeyPage(
+            ptr_inner: *anyopaque,
+            inner_alloc: std.mem.Allocator,
+            logical_name: []const u8,
+            after_key: []const u8,
+            limit: u32,
+            filter_query_json: ?[]const u8,
+            exclusion_query_json: ?[]const u8,
+        ) !retrieval_agent.QueryRunner.KeyPage {
+            const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(logical_name)) return error.Forbidden;
+            var catalog_identity = try cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
+            defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
+            const table_name = try runner.server.resolveCatalogNameAlloc(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, &catalog_identity);
+            defer inner_alloc.free(table_name);
+            if (catalog_identity) |identity| {
+                if (!permissionsAllow(identity.permissions, .table, table_name, .read))
+                    return error.Forbidden;
+            }
+            return try runner.server.scanRetrievalKeyPage(
+                inner_alloc,
+                runner.source,
+                table_name,
+                after_key,
+                limit,
+                filter_query_json,
+                exclusion_query_json,
+                catalog_identity,
+            );
+        }
+
+        fn probeIncomingEdges(
+            ptr_inner: *anyopaque,
+            inner_alloc: std.mem.Allocator,
+            logical_name: []const u8,
+            index_name: []const u8,
+            keys: []const []const u8,
+        ) ![]bool {
+            const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(logical_name)) return error.Forbidden;
+            var catalog_identity = try cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
+            defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
+            const table_name = try runner.server.resolveCatalogNameAlloc(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, &catalog_identity);
+            defer inner_alloc.free(table_name);
+            if (catalog_identity) |identity| {
+                if (!permissionsAllow(identity.permissions, .table, table_name, .read))
+                    return error.Forbidden;
+                if (hasEffectiveRowFilter(identity, table_name))
+                    return error.Forbidden;
+            }
+            return try runner.server.probeRetrievalIncomingEdges(
+                inner_alloc,
+                runner.source,
+                table_name,
+                index_name,
+                keys,
+            );
+        }
+    };
+
+    /// Generation runner for server-executed agents. `closing` lets durable
+    /// job passes stop at the next generation boundary during shutdown.
+    pub const ServerAgentGenerationRunner = struct {
+        antfly_provider: ?managed_embedder.AntflyProvider,
+        secret_store: ?*common_secrets.FileStore,
+        inference_api_key: ?[]const u8,
+        managed_connections: ?generating_runtime.ManagedConnections,
+        io: std.Io,
+        deadline_ns: u64,
+        closing: ?*const std.atomic.Value(bool) = null,
+
+        pub fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
+            return .{
+                .ptr = runner,
+                .vtable = &.{ .execute_chain = executeChain, .check = check },
+            };
+        }
+
+        fn check(raw: *anyopaque) !void {
+            const runner: *@This() = @ptrCast(@alignCast(raw));
+            try runner.io.checkCancel();
+            if (runner.closing) |closing| if (closing.load(.acquire)) return error.Cancelled;
+            if (platform_time.monotonicNs() >= runner.deadline_ns) return error.RequestDeadlineExceeded;
+        }
+
+        fn executeChain(
+            runner_ptr: *anyopaque,
+            inner_alloc: std.mem.Allocator,
+            chain: []const generating_runtime.ChainLink,
+            messages: []const generating_runtime.ChatMessage,
+        ) !generating_runtime.GenerateResult {
+            const runner: *@This() = @ptrCast(@alignCast(runner_ptr));
+            var client = httpx.Client.initWithConfig(inner_alloc, runner.io, .{ .keep_alive = false });
+            defer client.deinit();
+            return try generating_runtime.executeChainWithOptions(inner_alloc, &client, chain, .{ .antfly_provider = runner.antfly_provider, .secret_store = runner.secret_store, .inference_api_key = runner.inference_api_key, .managed_connections = runner.managed_connections, .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns } }, messages);
+        }
+    };
+
     fn executeA2aAgent(
         self: *ApiHttpServer,
         comptime kind: enum { retrieval, research },
@@ -10912,162 +11616,9 @@ pub const ApiHttpServer = struct {
         }
         defer self.releaseQuery();
 
-        const RetrievalQueryRunner = struct {
-            server: *ApiHttpServer,
-            deadline_ns: u64,
-            source: table_reads.TableReadSource,
-            query_embedding_security_scope: QueryEmbeddingSecurityScope,
-            authenticated_identity: ?AuthenticatedIdentity,
+        const RetrievalQueryRunner = ServerAgentQueryRunner;
+        const RetrievalGenerationRunner = ServerAgentGenerationRunner;
 
-            fn iface(runner: *@This()) retrieval_agent.QueryRunner {
-                return .{
-                    .ptr = runner,
-                    .vtable = &.{
-                        .authorize_query = authorizeQuery,
-                        .build_query = buildQuery,
-                        .run_query = runQuery,
-                        .prepare_web_search = prepareWebSearch,
-                        .web_search = searchWeb,
-                        .scan_key_page = scanKeyPage,
-                        .probe_incoming_edges = probeIncomingEdges,
-                    },
-                    .io = runner.server.agentConcurrencyIo(),
-                };
-            }
-
-            fn prepareWebSearch(ptr: *anyopaque, arena: std.mem.Allocator, options: web_search.Options) !web_search.Config {
-                const runner: *@This() = @ptrCast(@alignCast(ptr));
-                return web_search.resolve(arena, runner.server.cfg.node_config, options);
-            }
-
-            fn searchWeb(ptr: *anyopaque, arena: std.mem.Allocator, config: web_search.Config, query: []const u8) ![]const metadata_openapi.QueryHit {
-                const runner: *@This() = @ptrCast(@alignCast(ptr));
-                var client = httpx.Client.initWithConfig(arena, runner.server.inferenceIo(), .{ .retry_policy = .{ .max_retries = 0 } });
-                defer client.deinit();
-                return web_search.search(arena, &client, runner.server.cfg.secret_store, config, query, runner.deadline_ns, null);
-            }
-
-            fn authorizeQuery(
-                ptr_inner: *anyopaque,
-                table_name: []const u8,
-                discovers_tree_roots: bool,
-            ) !void {
-                const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
-                const identity = runner.authenticated_identity orelse return;
-                if (!permissionsAllow(identity.permissions, .table, table_name, .read))
-                    return error.Forbidden;
-                // Root discovery probes the physical reverse index, which
-                // cannot yet distinguish parents hidden by a row filter.
-                if (discovers_tree_roots and hasEffectiveRowFilter(identity, table_name))
-                    return error.Forbidden;
-            }
-
-            fn buildQuery(ptr: *anyopaque, a: std.mem.Allocator, request: metadata_openapi.QueryBuilderRequest, generator: query_builder_agent.GenerationRunner) !metadata_openapi.QueryBuilderResult {
-                const runner: *@This() = @ptrCast(@alignCast(ptr));
-                return runner.server.buildRetrievalQuery(a, request, runner.authenticated_identity, .{ .io = runner.server.inferenceIo(), .deadline_ns = runner.deadline_ns }, generator);
-            }
-
-            fn runQuery(
-                ptr_inner: *anyopaque,
-                inner_alloc: std.mem.Allocator,
-                logical_name: []const u8,
-                query_json: []const u8,
-            ) !query_api.QueryResponse {
-                const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
-                return runner.server.executeCatalogRetrievalQuery(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, query_json, runner.authenticated_identity);
-            }
-
-            fn scanKeyPage(
-                ptr_inner: *anyopaque,
-                inner_alloc: std.mem.Allocator,
-                logical_name: []const u8,
-                after_key: []const u8,
-                limit: u32,
-                filter_query_json: ?[]const u8,
-                exclusion_query_json: ?[]const u8,
-            ) !retrieval_agent.QueryRunner.KeyPage {
-                const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
-                var catalog_identity = try cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
-                defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
-                const table_name = try runner.server.resolveCatalogNameAlloc(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, &catalog_identity);
-                defer inner_alloc.free(table_name);
-                if (catalog_identity) |identity| {
-                    if (!permissionsAllow(identity.permissions, .table, table_name, .read))
-                        return error.Forbidden;
-                }
-                return try runner.server.scanRetrievalKeyPage(
-                    inner_alloc,
-                    runner.source,
-                    table_name,
-                    after_key,
-                    limit,
-                    filter_query_json,
-                    exclusion_query_json,
-                    catalog_identity,
-                );
-            }
-
-            fn probeIncomingEdges(
-                ptr_inner: *anyopaque,
-                inner_alloc: std.mem.Allocator,
-                logical_name: []const u8,
-                index_name: []const u8,
-                keys: []const []const u8,
-            ) ![]bool {
-                const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
-                var catalog_identity = try cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
-                defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
-                const table_name = try runner.server.resolveCatalogNameAlloc(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, &catalog_identity);
-                defer inner_alloc.free(table_name);
-                if (catalog_identity) |identity| {
-                    if (!permissionsAllow(identity.permissions, .table, table_name, .read))
-                        return error.Forbidden;
-                    if (hasEffectiveRowFilter(identity, table_name))
-                        return error.Forbidden;
-                }
-                return try runner.server.probeRetrievalIncomingEdges(
-                    inner_alloc,
-                    runner.source,
-                    table_name,
-                    index_name,
-                    keys,
-                );
-            }
-        };
-
-        const RetrievalGenerationRunner = struct {
-            antfly_provider: ?managed_embedder.AntflyProvider,
-            secret_store: ?*common_secrets.FileStore,
-            inference_api_key: ?[]const u8,
-            managed_connections: ?generating_runtime.ManagedConnections,
-            io: std.Io,
-            deadline_ns: u64,
-
-            fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
-                return .{
-                    .ptr = runner,
-                    .vtable = &.{ .execute_chain = executeChain, .check = check },
-                };
-            }
-
-            fn check(raw: *anyopaque) !void {
-                const runner: *@This() = @ptrCast(@alignCast(raw));
-                try runner.io.checkCancel();
-                if (platform_time.monotonicNs() >= runner.deadline_ns) return error.RequestDeadlineExceeded;
-            }
-
-            fn executeChain(
-                runner_ptr: *anyopaque,
-                inner_alloc: std.mem.Allocator,
-                chain: []const generating_runtime.ChainLink,
-                messages: []const generating_runtime.ChatMessage,
-            ) !generating_runtime.GenerateResult {
-                const runner: *@This() = @ptrCast(@alignCast(runner_ptr));
-                var client = httpx.Client.initWithConfig(inner_alloc, runner.io, .{ .keep_alive = false });
-                defer client.deinit();
-                return try generating_runtime.executeChainWithOptions(inner_alloc, &client, chain, .{ .antfly_provider = runner.antfly_provider, .secret_store = runner.secret_store, .inference_api_key = runner.inference_api_key, .managed_connections = runner.managed_connections, .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns } }, messages);
-            }
-        };
         var generation_runner = RetrievalGenerationRunner{
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
@@ -16466,7 +17017,20 @@ pub const ApiHttpServer = struct {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         const signed = self.signRowPolicyMutationParticipants(arena_state.allocator(), tables, catalog_tables, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.sign, err);
-        return source.commitBatchWithCancellation(alloc, signed, sync_level, request.cancellation) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.commit, err);
+        return self.commitPreparedPublicBatch(alloc, source, signed, sync_level, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.commit, err);
+    }
+
+    fn commitPreparedPublicBatch(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        source: table_writes.TableWriteSource,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        request: api_operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
+        const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
+        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
+        return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
     }
 
     /// Only use at read-only preparation boundaries, never around commit.
@@ -16517,9 +17081,9 @@ pub const ApiHttpServer = struct {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
                 raw_api.finishPreparation(&raw, &retained_preparation.*.?) catch |err| return raw_api.captureFailure(.finish, err);
-                return source.commitBatchWithCancellation(alloc, retained_preparation.*.?.tables, sync_level, request.cancellation);
+                return self.commitPreparedPublicBatch(alloc, source, retained_preparation.*.?.tables, sync_level, request);
             }
-            return source.commitBatchWithCancellation(alloc, incoming, sync_level, request.cancellation);
+            return self.commitPreparedPublicBatch(alloc, source, incoming, sync_level, request);
         };
         var snapshot = selected.snapshot;
         defer self.source.freeAdminSnapshot(&snapshot);
@@ -16665,6 +17229,7 @@ pub const ApiHttpServer = struct {
         const tables = [_]distributed_txn.TableCommitRequest{.{
             .table_name = table_name,
             .source_producer = .ordinary,
+            .seed_report = req.seed_report,
             .bound_catalog_incarnation = request.bound_catalog_incarnation,
             .commit_requires = req.commit_requires,
             .writes = txn_writes,
@@ -16685,6 +17250,9 @@ pub const ApiHttpServer = struct {
         var retained_preparation: ?@import("antfly_local_sources").api_relational_integrity_commit.Prepared = null;
         defer if (retained_preparation) |*prepared| prepared.deinit();
         const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
+            error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
+            error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
+            error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return error.GraphConstraintNotReady,
             error.ChangefeedCapabilityUnsupported => return error.Unavailable,
             error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
             error.CommitRequirementUnavailable => return error.WriteUnavailable,
@@ -16711,6 +17279,14 @@ pub const ApiHttpServer = struct {
             error.InvalidGraphEdges,
             error.UnsupportedTransformOperation,
             error.TransactionTooLarge,
+            error.InvalidArtifactSeed,
+            error.UnknownArtifactSeed,
+            error.ArtifactSeedNotAccepted,
+            error.ArtifactSeedDocumentNotFound,
+            error.ArtifactSeedSourceBindingRequired,
+            error.ArtifactSeedConflict,
+            error.ArtifactSeedMissing,
+            error.ArtifactSeedSourceMismatch,
             => return error.InvalidBatchRequest,
             error.TableNotFound, error.UnknownGroup => return error.NotFound,
             error.TopologyChanged,
@@ -17218,12 +17794,25 @@ pub const ApiHttpServer = struct {
         borrowed_identity: ?AuthenticatedIdentity,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
+        return self.executeBoundRetrievalQuery(alloc, context, logical_name, body, borrowed_identity, delivery, null);
+    }
+
+    fn executeBoundRetrievalQuery(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        context: api_operation.RequestContext,
+        logical_name: []const u8,
+        body: []const u8,
+        borrowed_identity: ?AuthenticatedIdentity,
+        delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+        scope_tables: ?[]const []const u8,
+    ) !query_api.QueryResponse {
         _ = try system_catalog.Target.parse(logical_name);
         var identity = try cloneCatalogIdentity(self.alloc, borrowed_identity);
         defer if (identity) |*owned| owned.deinit(self.alloc);
         var catalog_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer catalog_arena.deinit();
-        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator() };
+        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator(), .scope_tables = scope_tables };
         var binding = try self.bindCatalogQuery(alloc, context, logical_name, body, &identity, &resolver);
         defer binding.deinit();
         const bound_body = binding.bound_body orelse body;
@@ -18943,12 +19532,20 @@ pub const ApiHttpServer = struct {
         }
         var local_statuses = self.localTableRuntimeStatusesWithSnapshot(table_name, snapshot) catch return error.InternalFailure;
         defer if (local_statuses) |*status| status.deinit(self.alloc);
-        const artifacts = (indexes_api.encodeIndexList(
+        var dag_arena = std.heap.ArenaAllocator.init(alloc);
+        defer dag_arena.deinit();
+        var dag_queries: indexes_api.DagStatusQueries = .{ .arena = dag_arena.allocator() };
+        const physical = (indexes_api.encodeIndexListWithDagStatus(
             alloc,
             snapshot,
             table_name,
             if (local_statuses) |*status| status else null,
-        ) catch return error.InternalFailure) orelse return error.NotFound;
+            &dag_queries,
+        ) catch |err| return if (err == error.GraphConstraintCapacity) error.Unavailable else error.InternalFailure) orelse return error.NotFound;
+        const artifacts = self.withDagListStatus(alloc, table.name, request, physical, dag_queries) catch |err| {
+            alloc.free(physical);
+            return mapDagStatusError(err);
+        };
         errdefer alloc.free(artifacts);
         if (table.schema_json.len == 0) return artifacts;
         var parsed = schema_mod.parseValidatedTableSchema(alloc, table.schema_json) catch return error.InternalFailure;
@@ -19092,7 +19689,7 @@ pub const ApiHttpServer = struct {
         };
         var local_statuses = self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
         defer if (local_statuses) |*status| status.deinit(self.alloc);
-        return indexes_api.encodeSingleIndexLookupForTable(
+        const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,
             table,
@@ -19101,6 +19698,83 @@ pub const ApiHttpServer = struct {
             target.identity,
             if (local_statuses) |*status| status else null,
         ) catch return error.InternalFailure;
+        if (!@import("antfly_local_sources").api_index_metadata.declaresDag(lookup.config)) return body;
+        errdefer alloc.free(body);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const config = table_index_config.extractIndexConfigJson(a, index_name, lookup.config) catch return error.InternalFailure;
+        const query = DagStatusContract.IndexStatusRequest{ .table_id = table.table_id, .name = index_name, .generation = target.identity.?.incarnation, .config = config };
+        const observations = self.readDagStatuses(a, table.name, &.{query}, request) catch |err| return mapDagStatusError(err);
+        if (observations[0] == .active) return body;
+        var resource = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return error.InternalFailure;
+        applyDagIndexStatus(a, &resource, observations[0]) catch return error.InternalFailure;
+        const updated = std.json.Stringify.valueAlloc(alloc, resource, .{}) catch return error.InternalFailure;
+        alloc.free(body);
+        return updated;
+    }
+
+    const DagStatusContract = @import("antfly_local_sources").storage_db_dag_activation_contract;
+
+    fn mapDagStatusError(err: anyerror) public_table_http.TableApi.ExecuteGetIndexError {
+        return switch (err) {
+            error.OutOfMemory => error.InternalFailure,
+            error.Canceled, error.Cancelled => error.Canceled,
+            error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
+            else => error.Unavailable,
+        };
+    }
+
+    fn readDagStatuses(self: *ApiHttpServer, a: std.mem.Allocator, table_name: []const u8, indexes: []const DagStatusContract.IndexStatusRequest, request: api_operation.RequestContext) ![]const DagStatusContract.IndexStatus {
+        const reads = self.table_reads orelse return error.GraphConstraintNotReady;
+        const control = try std.json.Stringify.valueAlloc(a, .{
+            .mode = @as(enum { dag_activation_index_status }, .dag_activation_index_status),
+            .dag_indexes = indexes,
+        }, .{});
+        if (control.len > DagStatusContract.max_lookup_control_bytes) return error.GraphConstraintCapacity;
+        var result = (try reads.lookup(a, table_name, "", .{ .relational_topology_json = control, .execution_deadline_ns = request.deadline_ns, .execution_io = request.deadline_io, .cancellation = request.cancellation }, .read_index)) orelse return error.GraphConstraintNotReady;
+        defer result.deinit(a);
+        const observations = try std.json.parseFromSliceLeaky([]const DagStatusContract.IndexStatus, a, result.json, .{});
+        if (observations.len != indexes.len) return error.GraphConstraintRevisionChanged;
+        return observations;
+    }
+
+    fn withDagListStatus(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, request: api_operation.RequestContext, body: []u8, queries: indexes_api.DagStatusQueries) ![]u8 {
+        if (queries.items.items.len == 0) return body;
+        const a = queries.arena;
+        const observations = try self.readDagStatuses(a, table_name, queries.items.items, request);
+        for (observations) |observed| {
+            if (observed != .active) break;
+        } else return body;
+        var positions: std.StringHashMapUnmanaged(usize) = .empty;
+        for (queries.items.items, 0..) |query, index| try positions.put(a, query.name, index);
+        const resources = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        if (resources != .array) return error.InvalidTableIndexMetadata;
+        for (resources.array.items) |*resource| {
+            const name = resource.object.get("config").?.object.get("name").?.string;
+            const index = positions.get(name) orelse continue;
+            if (observations[index] != .active) try applyDagIndexStatus(a, resource, observations[index]);
+        }
+        const updated = try std.json.Stringify.valueAlloc(alloc, resources, .{});
+        alloc.free(body);
+        return updated;
+    }
+
+    fn applyDagIndexStatus(a: std.mem.Allocator, resource: *std.json.Value, observed: DagStatusContract.IndexStatus) !void {
+        const status = try resource.object.getOrPut(a, "status");
+        if (!status.found_existing or status.value_ptr.* != .object) status.value_ptr.* = .{ .object = .empty };
+        const fields = &status.value_ptr.object;
+        const cyclic = observed == .graph_cycle;
+        const readiness = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{
+            .state = if (cyclic) @as([]const u8, "failed") else "pending",
+            .queryable = false,
+            .complete = false,
+            .pending_reasons = [_][]const u8{if (cyclic) "load_failure" else "publication"},
+        }, .{}), .{});
+        try fields.put(a, "readiness", readiness);
+        const milestone = .{ .reached = false, .blockers = [_][]const u8{if (cyclic) "graph_cycle" else "dag_activation"} };
+        try fields.put(a, "milestones", try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .queryable = milestone, .complete = milestone }, .{}), .{}));
+        if (cyclic) try fields.put(a, "error", .{ .string = "graph_cycle: existing relationships violate the declared DAG constraint" });
     }
 
     fn relationalIndexResource(self: *ApiHttpServer, alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, parsed: *const schema_mod.ParsedTableSchema, definition: anytype, request: api_operation.RequestContext) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
@@ -25439,6 +26113,7 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        scope_tables: ?[]const []const u8 = null,
         query_embedding_retry_not_before_ns: u64 = 0,
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
@@ -25525,6 +26200,24 @@ pub const ApiHttpServer = struct {
             if (!permissionsAllow(value.permissions, .table, primary_key, .read)) return error.Forbidden;
             if (join) |*value_join| try applyAuthenticatedIdentityToJoinRequest(a, value, &value_join.join);
         }
+        const graph_binding = @import("graph_primary_table_binding.zig");
+        var graph_document: ?std.json.Value = if (parsed_request.value.graph_queries != null)
+            try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false })
+        else
+            null;
+        const graph_qualifiers = if (graph_document) |*root| try graph_binding.qualifiersValueAlloc(a, root) else &.{};
+        if (shared_resolver) |resolver| if (resolver.scope_tables) |tables| {
+            // Enforce the admission scope before aliases are rewritten, also
+            // on local deployments that do not have a catalog resolver.
+            if (!containsTable(tables, logical)) return error.Forbidden;
+            if (join) |*value| {
+                var node: ?*distributed_join.SupportedJoinRequest = &value.join;
+                while (node) |rhs| : (node = rhs.nested_join) {
+                    if (!containsTable(tables, rhs.right_table)) return error.Forbidden;
+                }
+            }
+            for (graph_qualifiers) |name| if (!containsTable(tables, name)) return error.Forbidden;
+        };
         const label = try target.displayNameAlloc(a);
         if (self.source.vtable.system_catalog == null) {
             const owned_result_physical = try a.dupe(u8, logical);
@@ -25545,12 +26238,6 @@ pub const ApiHttpServer = struct {
             }
         }
         const join_target_count = targets.items.len;
-        const graph_binding = @import("graph_primary_table_binding.zig");
-        var graph_document: ?std.json.Value = if (parsed_request.value.graph_queries != null)
-            try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false })
-        else
-            null;
-        const graph_qualifiers = if (graph_document) |*root| try graph_binding.qualifiersValueAlloc(a, root) else &.{};
         for (graph_qualifiers) |name| {
             // Existing internal qualifiers remain explicit native identities.
             if (std.mem.startsWith(u8, name, "table:")) continue;
@@ -43822,13 +44509,15 @@ test "api http server serves document lookup through mcp tool" {
     var table_write_source = table_writes.BoundTableWriteSource.init("docs", &db);
 
     const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
+        tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs", .placement_role = "data" }},
+        fn iface(self: *@This()) StatusSource {
             return .{
-                .ptr = undefined,
+                .ptr = self,
                 .vtable = &.{
                     .status = status,
                     .admin_snapshot = adminSnapshot,
                     .free_admin_snapshot = freeAdminSnapshot,
+                    .system_catalog = catalog,
                 },
             };
         }
@@ -43837,16 +44526,32 @@ test "api http server serves document lookup through mcp tool" {
             return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
         }
 
-        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{
                 .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs", .placement_role = "data" }})[0..]),
+                .tables = &self.tables,
                 .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{.{ .group_id = 10, .table_id = 1, .start_key = "", .end_key = "" }})[0..]),
                 .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
                 .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
                 .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                 .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
             };
+        }
+
+        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (input == .policy_publication_status) {
+                try std.testing.expectEqual(self.tables[0].table_id, input.policy_publication_status);
+                try std.testing.expect(context.row_policy_install_authority);
+                return a.dupe(u8, "null");
+            }
+            if (input == .resolve) {
+                const target = input.resolve;
+                const table = if (std.mem.eql(u8, target.table, "docs")) system_catalog.ResolvedTable.fromTable(self.tables[0]) else null;
+                return std.json.Stringify.valueAlloc(a, table, .{});
+            }
+            return SessionMaintenanceFixtureCatalog(@This()).call(ptr, a, context, input);
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
@@ -68692,4 +69397,345 @@ test "api http query binding generation races return retryable unavailable" {
         try std.testing.expect(parsed.value.object.get("retryable").?.bool);
         try std.testing.expectEqualStrings("storage_read_temporarily_unavailable", parsed.value.object.get("code").?.string);
     }
+}
+
+test "api agent task ids carry kind and job id" {
+    const plain = ApiHttpServer.parseAgentTaskId("research:rsj_0123456789abcdef0123456789abcdef").?;
+    try std.testing.expectEqual(ApiHttpServer.AgentTaskKind.research, plain.kind);
+    try std.testing.expectEqualStrings("rsj_0123456789abcdef0123456789abcdef", plain.job_id);
+    const restore = ApiHttpServer.parseAgentTaskId("restore:17").?;
+    try std.testing.expectEqual(ApiHttpServer.AgentTaskKind.restore, restore.kind);
+    try std.testing.expectEqualStrings("17", restore.job_id);
+    try std.testing.expect(ApiHttpServer.parseAgentTaskId("unknown:1") == null);
+    try std.testing.expect(ApiHttpServer.parseAgentTaskId("research:") == null);
+    // Ids no longer name an owner node; a node-qualified id is invalid.
+    try std.testing.expect(ApiHttpServer.parseAgentTaskId("retrieval:n42:rsj_0123456789abcdef0123456789abcdef") == null);
+}
+
+fn statelessMcpBody(alloc: std.mem.Allocator, method: []const u8, params_tail: []const u8, capabilities: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{{{s}\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{s}}}}}}}", .{ method, params_tail, capabilities });
+}
+
+test "api http server serves stateless mcp discovery skills tasks and confirmations" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("antfly-api-http-mcp-stateless");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path();
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
+
+    var db = try db_mod.DB.open(alloc, path, .{});
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
+    }
+    try db.batch(.{
+        .writes = &.{.{ .key = "docs/a.md", .value = "{\"title\":\"alpha\",\"body\":\"hello world\"}" }},
+        .timestamp_ns = 4321,
+    });
+    var table_source = table_reads.BoundTableReadSource.init("docs", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
+    var table_write_source = table_writes.BoundTableWriteSource.init("docs", &db);
+
+    const FakeSource = struct {
+        fn iface(_: *@This()) StatusSource {
+            return .{
+                .ptr = undefined,
+                .vtable = &.{ .status = status, .admin_snapshot = adminSnapshot, .free_admin_snapshot = freeAdminSnapshot },
+            };
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs", .placement_role = "data" }})[0..]),
+                .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{.{ .group_id = 10, .table_id = 1, .start_key = "", .end_key = "" }})[0..]),
+                .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
+                .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
+                .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
+                .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
+            };
+        }
+        fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+    };
+    var source = FakeSource{};
+    var server = ApiHttpServer.init(std.testing.allocator, .{}, source.iface(), table_source.source(), table_write_source.source());
+    defer server.deinit();
+
+    const Call = struct {
+        fn post(s: *ApiHttpServer, method: []const u8, name: ?[]const u8, body: []const u8) !http_common.HttpResponse {
+            const headers = [_]http_common.RequestHeader{
+                .{ .name = mcp.protocol_version_header, .value = mcp.modern_protocol_version },
+                .{ .name = mcp.method_header, .value = method },
+                .{ .name = mcp.name_header, .value = name orelse "" },
+            };
+            return executeHttpxTestRequest(s, .{ .method = .POST, .uri = routes.Routes.mcp_v1, .headers = headers[0..if (name == null) @as(usize, 2) else 3], .content_type = "application/json", .body = body });
+        }
+        fn json(a: std.mem.Allocator, response: http_common.HttpResponse) !std.json.Parsed(std.json.Value) {
+            return std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+        }
+    };
+
+    // Discovery needs no session and advertises both extensions.
+    const discover_body = try statelessMcpBody(alloc, "server/discover", "", "{}");
+    defer alloc.free(discover_body);
+    var discover = try Call.post(&server, "server/discover", null, discover_body);
+    defer discover.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), discover.status);
+    try mcp.testing.expectResultSubset(alloc, discover.body, "{\"resultType\":\"complete\",\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/skills\":{},\"io.modelcontextprotocol/tasks\":{}}}}");
+
+    var missing_header = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = routes.Routes.mcp_v1, .content_type = "application/json", .body = discover_body });
+    defer missing_header.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 400), missing_header.status);
+
+    // Built-in skills come from the ARD sources, with supporting files.
+    const list_body = try statelessMcpBody(alloc, "skills/list", "", "{}");
+    defer alloc.free(list_body);
+    var listed = try Call.post(&server, "skills/list", null, list_body);
+    defer listed.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"skill://antfly/antfly-retrieval/SKILL.md\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"skill://antfly/antfly-research/SKILL.md\"") != null);
+    const read_body = try statelessMcpBody(alloc, "resources/read", "\"uri\":\"skill://antfly/antfly-retrieval/references/hierarchy.md\",", "{}");
+    defer alloc.free(read_body);
+    var read = try Call.post(&server, "resources/read", "skill://antfly/antfly-retrieval/references/hierarchy.md", read_body);
+    defer read.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, read.body, "hierarchy_cursor_stale") != null);
+
+    // Destructive tools ask an eliciting client to type the name. A wrong
+    // name, a decline and a forged requestState all leave the table alone.
+    const elicit = "{\"elicitation\":{}}";
+    const drop_body = try statelessMcpBody(alloc, "tools/call", "\"name\":\"drop_table\",\"arguments\":{\"tableName\":\"docs\"},", elicit);
+    defer alloc.free(drop_body);
+    var asked = try Call.post(&server, "tools/call", "drop_table", drop_body);
+    defer asked.deinit(alloc);
+    try mcp.testing.expectResultSubset(alloc, asked.body, "{\"resultType\":\"input_required\",\"inputRequests\":{\"confirm\":{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\"}}}}");
+    var asked_json = try Call.json(alloc, asked);
+    defer asked_json.deinit();
+    const state = asked_json.value.object.get("result").?.object.get("requestState").?.string;
+
+    const Retry = struct {
+        fn body(a: std.mem.Allocator, request_state: []const u8, response: []const u8) ![]u8 {
+            const tail = try std.fmt.allocPrint(a, "\"name\":\"drop_table\",\"arguments\":{{\"tableName\":\"docs\"}},\"requestState\":\"{s}\",\"inputResponses\":{{\"confirm\":{s}}},", .{ request_state, response });
+            defer a.free(tail);
+            return statelessMcpBody(a, "tools/call", tail, "{\"elicitation\":{}}");
+        }
+    };
+    for ([_]struct { state: []const u8, response: []const u8, text: []const u8 }{
+        .{ .state = state, .response = "{\"action\":\"accept\",\"content\":{\"confirm\":\"other\"}}", .text = "did not match" },
+        .{ .state = state, .response = "{\"action\":\"decline\"}", .text = "cancelled by the user" },
+        .{ .state = "mrtr1.e30.AAAA", .response = "{\"action\":\"accept\",\"content\":{\"confirm\":\"docs\"}}", .text = "does not match this request" },
+    }) |case| {
+        const retry_body = try Retry.body(alloc, case.state, case.response);
+        defer alloc.free(retry_body);
+        var retried = try Call.post(&server, "tools/call", "drop_table", retry_body);
+        defer retried.deinit(alloc);
+        try mcp.testing.expectResultSubset(alloc, retried.body, "{\"resultType\":\"complete\",\"isError\":true}");
+        try std.testing.expect(std.mem.indexOf(u8, retried.body, case.text) != null);
+    }
+    const declined = try Retry.body(alloc, state, "{\"action\":\"decline\"}");
+    defer alloc.free(declined);
+    const changed_caps = try std.mem.replaceOwned(u8, alloc, declined, elicit, "{}");
+    defer alloc.free(changed_caps);
+    var changed = try Call.post(&server, "tools/call", "drop_table", changed_caps);
+    defer changed.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, changed.body, "requires form elicitation") != null);
+    const kept = (try db.get(alloc, "docs/a.md")) orelse return error.TestUnexpectedResult;
+    alloc.free(kept);
+
+    // Research needs the tasks extension; without it the tool explains the
+    // REST alternative and creates nothing.
+    const research_body = try statelessMcpBody(alloc, "tools/call", "\"name\":\"research\",\"arguments\":{\"query\":\"what is alpha\",\"tableName\":\"docs\"},", "{}");
+    defer alloc.free(research_body);
+    var research_refused = try Call.post(&server, "tools/call", "research", research_body);
+    defer research_refused.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 400), research_refused.status);
+    var missing = try mcp.testing.parseJsonRpcResponse(alloc, research_refused.body);
+    defer missing.deinit();
+    try std.testing.expectEqual(mcp.error_missing_client_capability, missing.value.@"error".?.code);
+    try std.testing.expect(std.mem.indexOf(u8, research_refused.body, "/db/v1/agents/research/jobs") != null);
+
+    // Retrieval runs as a task for a task-capable client.
+    const tasks_caps = "{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}";
+    const retrieval_body = try statelessMcpBody(alloc, "tools/call", "\"name\":\"retrieval\",\"arguments\":{\"query\":\"hello\",\"tableName\":\"docs\"},", tasks_caps);
+    defer alloc.free(retrieval_body);
+    var created = try Call.post(&server, "tools/call", "retrieval", retrieval_body);
+    defer created.deinit(alloc);
+    var created_json = try Call.json(alloc, created);
+    defer created_json.deinit();
+    const created_result = created_json.value.object.get("result").?.object;
+    try std.testing.expectEqualStrings("task", created_result.get("resultType").?.string);
+    const task_id = created_result.get("taskId").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, task_id, "retrieval:rsj_"));
+
+    const get_tail = try std.fmt.allocPrint(alloc, "\"taskId\":\"{s}\",", .{task_id});
+    defer alloc.free(get_tail);
+    const get_body = try statelessMcpBody(alloc, "tasks/get", get_tail, tasks_caps);
+    defer alloc.free(get_body);
+    var polled = try Call.post(&server, "tasks/get", null, get_body);
+    defer polled.deinit(alloc);
+    var polled_json = try Call.json(alloc, polled);
+    defer polled_json.deinit();
+    const polled_status = polled_json.value.object.get("result").?.object.get("status").?.string;
+    // Without a threaded lane the pass runs inline, so the retrieval is
+    // finished (successfully or with a tool error) by the first poll.
+    try std.testing.expectEqualStrings("completed", polled_status);
+
+    const unknown_body = try statelessMcpBody(alloc, "tasks/get", "\"taskId\":\"retrieval:rsj_00000000000000000000000000000000\",", tasks_caps);
+    defer alloc.free(unknown_body);
+    var unknown = try Call.post(&server, "tasks/get", null, unknown_body);
+    defer unknown.deinit(alloc);
+    try mcp.testing.expectError(alloc, unknown.body, -32602, "unknown task");
+
+    const cancel_body = try statelessMcpBody(alloc, "tasks/cancel", get_tail, tasks_caps);
+    defer alloc.free(cancel_body);
+    var cancelled = try Call.post(&server, "tasks/cancel", null, cancel_body);
+    defer cancelled.deinit(alloc);
+    try mcp.testing.expectResultSubset(alloc, cancelled.body, "{\"resultType\":\"complete\"}");
+}
+
+test "api agent jobs delegate only rebuildable credentials and stop when they are revoked" {
+    const a = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("antfly-api-agent-delegation");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path();
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
+    var db = try db_mod.DB.open(a, path, .{});
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
+    }
+    var table_source = table_reads.BoundTableReadSource.init("docs", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
+    var table_write_source = table_writes.BoundTableWriteSource.init("docs", &db);
+    const FakeSource = struct {
+        fn iface(_: *@This()) StatusSource {
+            return .{ .ptr = undefined, .vtable = &.{ .status = status, .admin_snapshot = adminSnapshot, .free_admin_snapshot = freeAdminSnapshot } };
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.NotFound;
+        }
+        fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+    };
+    var source = FakeSource{};
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var read_docs = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer read_docs.deinit(a);
+    const user_metadata = "{\"team\":\"search\"}";
+    var user = try auth.manager.createUserWithMetadata("alice", "password", &.{read_docs}, user_metadata);
+    defer user.deinit(a);
+    var key = try auth.manager.createApiKey("alice", "agent", &.{read_docs}, &.{}, null);
+    defer key.deinit(a);
+
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), table_source.source(), table_write_source.source());
+    defer server.deinit();
+    var arena_impl = std.heap.ArenaAllocator.init(a);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const key_principal = try std.fmt.allocPrint(arena, "api-key:{s}", .{key.key.key_id});
+    var permissions = [_]usermgr.Permission{read_docs};
+    const api_key_identity: ?AuthenticatedIdentity = .{ .username = @constCast("alice"), .credential_principal = key_principal, .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"query\":\"hello\",\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"hello\"}}]}", .{});
+
+    // A database credential is delegated by name, limited to the named tables.
+    const job = try server.createAgentJob(.retrieval, arena, body, api_key_identity, true);
+    const delegation = job.delegation.?;
+    try std.testing.expectEqualStrings(key_principal, delegation.principal);
+    try std.testing.expectEqual(@as(usize, 1), delegation.tables.len);
+    try std.testing.expectEqualStrings("docs", delegation.tables[0]);
+    var rebuilt = (try server.delegatedAgentIdentity(delegation)).?;
+    try std.testing.expect(permissionsAllow(rebuilt.permissions, .table, "docs", .read));
+    try std.testing.expectEqualStrings(user_metadata, rebuilt.metadata_json);
+    rebuilt.deinit(a);
+
+    // The background runner cannot leave the admitted tables.
+    const runner: ApiHttpServer.ServerAgentQueryRunner = .{ .server = &server, .deadline_ns = 0, .source = table_source.source(), .query_embedding_security_scope = queryEmbeddingSecurityScopeForTest(), .authenticated_identity = null, .scope_tables = delegation.tables };
+    try std.testing.expect(runner.scopeAllows("docs"));
+    try std.testing.expect(!runner.scopeAllows("payroll"));
+    var resolver = ApiHttpServer.CatalogQueryResolver{ .arena = arena, .scope_tables = delegation.tables };
+    var unfiltered: ?AuthenticatedIdentity = null;
+    try std.testing.expectError(error.Forbidden, server.bindCatalogQuery(arena, .{}, "docs",
+        \\{"join":{"right_table":"payroll","on":{"left_field":"id","right_field":"id"}}}
+    , &unfiltered, &resolver));
+
+    // An upstream token cannot be rebuilt: its jobs stay request-driven.
+    const token_identity: ?AuthenticatedIdentity = .{ .username = @constCast("bob"), .credential_principal = @constCast("trusted:bob"), .permissions = &permissions };
+    try std.testing.expect((try server.createAgentJob(.retrieval, arena, body, token_identity, true)).delegation == null);
+
+    // Deleting the key fails the job at its next pass instead of retrying.
+    try auth.manager.deleteApiKey("alice", key.key.key_id);
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, server.delegatedAgentIdentity(delegation));
+    try server.runAgentJobPass(.retrieval, job.job_id, null, 1);
+    const failed = (try server.retrieval_job_store.loadForDriver(arena, job.job_id)).?;
+    try std.testing.expectEqual(research_jobs.JobState.failed, failed.state);
+    try std.testing.expectEqualStrings("authorization_revoked", failed.last_error.?);
+
+    // A user deleted and recreated under the same name is a new incarnation.
+    const basic_identity: ?AuthenticatedIdentity = .{ .username = @constCast("alice"), .credential_principal = @constCast("basic:alice"), .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
+    const basic_job = try server.createAgentJob(.retrieval, arena, body, basic_identity, true);
+    try auth.manager.deleteUser("alice");
+    var recreated = try auth.manager.createUser("alice", "password", &.{read_docs});
+    defer recreated.deinit(a);
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, server.delegatedAgentIdentity(basic_job.delegation.?));
+    var replacement = basic_identity.?;
+    replacement.user_instance_id = recreated.instance_id;
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, basic_job.job_id, replacement)) == null);
+    try std.testing.expect((try server.cancelAgentJob(.retrieval, arena, basic_job.job_id, replacement)) == null);
+}
+
+fn queryEmbeddingSecurityScopeForTest() ApiHttpServer.QueryEmbeddingSecurityScope {
+    return ApiHttpServer.queryEmbeddingSecurityScope(null);
+}
+
+test "api agent job driver runs only where it owns the job stores" {
+    const a = std.testing.allocator;
+    const FakeSource = struct {
+        fn iface(_: *@This()) StatusSource {
+            return .{ .ptr = undefined, .vtable = &.{ .status = status } };
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+    };
+    var source = FakeSource{};
+    var standalone = ApiHttpServer.init(a, .{ .deployment_mode = .standalone }, source.iface(), null, null);
+    defer standalone.deinit();
+    try std.testing.expect(standalone.agentJobDriverPermitted());
+    standalone.agent_jobs_closing.store(true, .release);
+    try std.testing.expect(!standalone.agentJobDriverPermitted());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/agent-driver", .{tmp.sub_path});
+    defer a.free(path);
+    var backend_owner = try research_jobs.OpenedStore.open(a, path);
+    defer backend_owner.deinit();
+    var backend = @import("document_run_storage.zig").SharedJobStateTestBackend{ .store = backend_owner.docstore };
+    var clustered = ApiHttpServer.init(a, .{ .deployment_mode = .distributed }, source.iface(), null, null);
+    defer clustered.deinit();
+    // A cluster node without replicated stores never drives.
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
+    try clustered.research_job_store.attachReplicated(backend.capability());
+    try clustered.retrieval_job_store.attachReplicated(backend.capability());
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
+    // Leading requires both stores prepared for the current metadata term.
+    try clustered.research_job_store.prepareReplicatedLeadership(3);
+    clustered.restore_leadership_term.store(3, .release);
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
+    try clustered.retrieval_job_store.prepareReplicatedLeadership(3);
+    try std.testing.expect(clustered.agentJobDriverPermitted());
+    // Losing leadership (or moving to a new term) stops the driver.
+    clustered.restore_leadership_term.store(4, .release);
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
 }

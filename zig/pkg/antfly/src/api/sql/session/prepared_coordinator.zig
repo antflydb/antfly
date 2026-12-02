@@ -39,13 +39,14 @@ pub const Registry = struct {
     actor: registry.Actor = .{ .session_user = .bootstrap, .credential = "" },
     database_id: u64,
     native_admin: bool = false,
+    graph_admission: ?transactions.ExternalPreparationSeal = null,
     // A head is an admission window, not an equality precondition. Reuse it
     // across this bounded controller pass instead of adding a quorum read for
     // every phase. Durable CAS still fences the exact job revision.
     anchor: ?struct { incarnation: [16]u8, standalone: bool, head: u64 } = null,
 
     pub fn authority(self: *@This()) distributed.ExternalAuthority {
-        return .{ .ptr = self, .read = read, .admit = admit, .advance = advance, .next_version = nextVersion, .prepare_locks = prepareLocks, .resolve_locks = resolveLocks, .retire_native = retireNative, .reserve_capture = reserveCapture, .observe_capture = observeCapture, .observe_terminal = observeTerminal, .drive_catalog = driveCatalog, .publish_history = publishHistory, .dispatch_history = dispatchHistory };
+        return .{ .ptr = self, .dag_preparation = self.server.cfg.dag_preparation, .dag_source_resolver = self.server.cfg.dag_source_resolver, .read = read, .admit = admit, .advance = advance, .next_version = nextVersion, .prepare_locks = prepareLocks, .resolve_locks = resolveLocks, .retire_native = retireNative, .reserve_capture = reserveCapture, .observe_capture = observeCapture, .observe_terminal = observeTerminal, .drive_catalog = driveCatalog, .publish_history = publishHistory, .dispatch_history = dispatchHistory };
     }
 
     const Publication = @import("../../logical_replication_capture_worker.zig");
@@ -201,11 +202,14 @@ pub const Registry = struct {
 
     fn admit(raw: *anyopaque, a: A, identity: registry.Identity, participants: []const registry.Participant) anyerror!registry.Record {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        // This is a production check, not a caller's assertion. The purpose,
-        // signed plan and participant digest were committed together locally.
-        const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id)) orelse return error.InvalidTransactionSessionRecord;
-        defer self.server.alloc.free(bytes);
-        const sealed = try std.json.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
+        const sealed = if (identity.kind == .graph_commit)
+            self.graph_admission orelse return error.InvalidTransactionSessionRecord
+        else session: {
+            // SQL admission must match the plan committed in the local session.
+            const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id)) orelse return error.InvalidTransactionSessionRecord;
+            defer self.server.alloc.free(bytes);
+            break :session try std.json.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
+        };
         const owner = try identity.owner(a);
         if (!(try sealed.identity.owner(a)).eql(owner) or !std.mem.eql(u8, &identity.manifest_digest, &try registry.manifestDigest(a, participants, identity.metadata_incarnation))) return error.ExternalTransactionDecisionChanged;
         const cut = try self.snapshot(a, .{ .operation = identity.operation_id });
@@ -1227,6 +1231,215 @@ const ParticipantTransport = struct {
     }
 };
 
+/// Commit an already authorized public mutation through the DAG authority.
+pub fn commitGraphMutation(
+    server: *http.ApiHttpServer,
+    a: A,
+    user: ?http.AuthenticatedIdentity,
+    context: local.api_operation.RequestContext,
+    tables: []const distributed.TableCommitRequest,
+    sync: local.storage_db_types.SyncLevel,
+) !?distributed.CommitOutcome {
+    if (tables.len == 0 or server.cfg.dag_preparation == null) return null;
+    const catalog_mod = @import("../../table_catalog.zig");
+    const catalog = server.catalogSource();
+    const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+    try context.ensureActive();
+    var routes = try catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline);
+    defer routes.deinit();
+    var route_budget = catalog.budget(deadline);
+    route_budget.cancellation = context.cancellation;
+    var has_dag = false;
+    for (tables) |table| {
+        const view = routes.tableRoutingView(table.table_name, route_budget) catch |err| switch (err) {
+            error.TableNotFound => continue,
+            else => return err,
+        };
+        if (view.has_dag) {
+            has_dag = true;
+            break;
+        }
+    }
+    if (!has_dag) return null;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var id: [16]u8 = undefined;
+    try server.embedding_provider_runtime.io.randomSecure(&id);
+    var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, catalog, tables, dagDiscovery(server, id, context));
+    defer cohort.deinit(scratch);
+    for (cohort.manifest) |part| {
+        if (part.dag != null) break;
+    } else return null;
+
+    const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
+    const cut = try source.snapshot(scratch, .{ .operation = id });
+    if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
+    try source.bindPublication(scratch, cut, id, &cohort);
+    for (cohort.manifest) |part| if (part.publication_capture != null) return error.GraphConstraintNotReady;
+    const time = @import("antfly_platform").time;
+    const now = time.realtimeNs();
+    const encoded = try transactions.encodeExecutionPlan(scratch, tables);
+    const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);
+    const identity: registry.Identity = .{
+        .kind = .graph_commit,
+        .commit_sync_level = if (sync == .propose) .write else sync,
+        .gid = "",
+        .database_id = source.database_id,
+        .principal = actor.principal(),
+        .txn_id = id,
+        .operation_id = id,
+        .metadata_incarnation = incarnation,
+        .begin_timestamp = now,
+        .expires_at_unix_ns = now +| 5 * std.time.ns_per_min,
+        .plan_digest = try registry.planDigest(encoded),
+        .manifest_digest = try registry.manifestDigest(scratch, cohort.manifest, incarnation),
+    };
+    source.graph_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
+    var transport: ParticipantTransport = undefined;
+    try transport.init(server);
+    const worker = transport.worker();
+    const authority = source.authority();
+    const normalized = try context.platformDeadline();
+    const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
+    _ = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
+        // Abort only a still-undecided preparation. A lost metadata response
+        // may already have made PREPARED irrevocably commit-bound.
+        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
+        if (pending.phase != .preparing) return error.CommitDecisionUnknown;
+        _ = Registry.advance(&source, scratch, pending, .{ .abort = try distributed.commitVersion(now) }) catch return error.CommitDecisionUnknown;
+        // Release every provisional row intent before replying. A durable
+        // abort alone leaves an immediately following reparent blocked until
+        // the next recovery sweep. Failed deliveries remain in the registry.
+        _ = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |delivery_err| {
+            std.log.warn("DAG abort delivery deferred err={s}", .{@errorName(delivery_err)});
+        };
+        return if (err == error.IntentConflict) error.GraphConstraintBusy else err;
+    };
+    const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch {
+        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
+        if (pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
+        return error.CommitPropagationIncomplete;
+    };
+    if (record.phase != .retired or record.decision == null or record.decision.?.status != .committed) return error.CommitDecisionUnknown;
+    return .{ .committed = .{
+        .participant_count = cohort.manifest.len,
+        .visibility_pending = record.visibility_repairs != 0,
+        .visibility_repair_required = record.visibility_repairs != 0,
+    } };
+}
+
+pub fn driveGeneratedGraphPublication(server: *http.ApiHttpServer, input: @import("../../kernel_abi.zig").GeneratedDagPublicationInput) !bool {
+    if (input.authorities) |authorities| {
+        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source orelse return error.InvalidDagDomain, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, authorities);
+        defer cohort.deinit(input.allocator);
+        try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort);
+        return true;
+    }
+    return resumeGeneratedGraphPublication(server, input.allocator, input.context, input.table, input.transaction, input.upload);
+}
+
+pub fn resumeGeneratedGraphPublication(
+    server: *http.ApiHttpServer,
+    a: A,
+    context: local.api_operation.RequestContext,
+    table: []const u8,
+    transaction: [16]u8,
+    upload: local.storage_db_artifact_publication_transport.DagCustody,
+) !bool {
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
+    const prior = (try Registry.read(&source, a, transaction)) orelse return false;
+    if (prior.identity.kind != .graph_commit) return error.ExternalTransactionDecisionChanged;
+    var seal: ?local.storage_db_artifact_publication_transport.DagSeal = null;
+    var owner: ?local.metadata_catalog_route_contract.CatalogRouteFence = null;
+    var authorities: std.ArrayList(distributed.ExternalPreparation.GeneratedAuthority) = .empty;
+    defer authorities.deinit(a);
+    for (prior.participants) |participant| {
+        if (!std.mem.eql(u8, participant.table_name, table)) return error.ExternalTransactionDecisionChanged;
+        const dag = participant.dag orelse return error.ExternalTransactionDecisionChanged;
+        if (dag.publication_upload) |held| {
+            if (!std.meta.eql(held.upload, upload) or owner != null) return error.ExternalTransactionDecisionChanged;
+            owner = participant.route;
+            seal = held;
+        }
+        if (dag.votesAsAuthority()) try authorities.append(a, .{ .route = participant.route, .domains = dag.domains });
+    }
+    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, seal orelse return error.ExternalTransactionDecisionChanged, authorities.items);
+    defer cohort.deinit(a);
+    try commitGeneratedGraphPublication(server, a, context, transaction, &cohort);
+    return true;
+}
+
+/// The internal producer submits only a catalog-routed cohort backed by a
+/// staged upload. No artifact bytes enter the metadata decision log.
+pub fn commitGeneratedGraphPublication(
+    server: *http.ApiHttpServer,
+    a: A,
+    context: local.api_operation.RequestContext,
+    transaction: [16]u8,
+    cohort: *const distributed.ExternalPreparation,
+) !void {
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
+    var transport: ParticipantTransport = undefined;
+    try transport.init(server);
+    const worker = transport.worker();
+    const authority = source.authority();
+    const normalized = try context.platformDeadline();
+    const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
+    const cut = try source.snapshot(a, .{ .operation = transaction });
+    const now = @import("antfly_platform").time.realtimeNs();
+    const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);
+    const manifest_digest = try registry.manifestDigest(a, cohort.manifest, incarnation);
+    const identity: registry.Identity = if (cut.records.len != 0) existing: {
+        const installed = cut.records[0].identity;
+        if (installed.kind != .graph_commit or !std.mem.eql(u8, &installed.manifest_digest, &manifest_digest))
+            return error.ExternalTransactionDecisionChanged;
+        break :existing installed;
+    } else new: {
+        if (cut.receipts.len != 0) return error.ExternalTransactionDecisionChanged;
+        const plan = try std.json.Stringify.valueAlloc(a, manifest_digest, .{ .emit_strings_as_arrays = true });
+        defer a.free(plan);
+        break :new .{
+            .kind = .graph_commit,
+            .gid = "",
+            .database_id = source.database_id,
+            .principal = source.actor.principal(),
+            .txn_id = transaction,
+            .operation_id = transaction,
+            .metadata_incarnation = incarnation,
+            .begin_timestamp = now,
+            .expires_at_unix_ns = now +| 5 * std.time.ns_per_min,
+            .plan_digest = try registry.planDigest(plan),
+            .manifest_digest = manifest_digest,
+        };
+    };
+    source.graph_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = source.actor, .participants = cohort.manifest };
+    if (cut.records.len == 0 or cut.records[0].phase == .preparing) {
+        _ = cohort.prepare(a, worker, authority, identity, options) catch |err| {
+            if (err == error.GraphCycle or err == error.GraphConstraintRevisionChanged) {
+                const pending = (try Registry.read(&source, a, transaction)) orelse return error.CommitDecisionUnknown;
+                if (pending.phase != .preparing) return error.CommitDecisionUnknown;
+                const version = try distributed.commitVersion(now);
+                const abort: registry.Action = if (err == error.GraphCycle) .{ .reject_graph_cycle = version } else .{ .abort = version };
+                _ = try Registry.advance(&source, a, pending, abort);
+                const recovered = try distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options);
+                if (recovered.phase != .retired) return error.CommitPropagationIncomplete;
+                // Recovery has installed the rejection at the source and retired
+                // its staged bytes. The background delivery job is complete.
+                if (recovered.decision) |decision| if (decision.graph_cycle) return;
+            }
+            return err;
+        };
+    }
+    const record = try distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options);
+    if (record.phase != .retired) return error.CommitPropagationIncomplete;
+    const decision = record.decision orelse return error.GraphConstraintNotReady;
+    if (decision.graph_cycle) return;
+    if (decision.status != .committed) return error.GraphConstraintNotReady;
+}
+
 /// Empty cohorts still have a durable decision and scope-release barrier.
 /// They require no storage transport and must remain recoverable on nodes
 /// without a local table writer. At most one decision and one handoff per pass.
@@ -1272,6 +1485,14 @@ pub fn retirePopulationRead(server: *http.ApiHttpServer, user: ?http.Authenticat
     return completeScoped(server, user, context, id, &.{}, false, true);
 }
 
+fn dagDiscovery(server: *http.ApiHttpServer, transaction: sql_session.Id, context: local.api_operation.RequestContext) distributed.DagOwnerDiscovery.Request {
+    return .{
+        .port = if (server.cfg.dag_preparation) |preparation| preparation.discover else null,
+        .transaction = transaction,
+        .cancellation = context.cancellation,
+    };
+}
+
 fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool) !sql_session.CommitResult {
     const frame = context.sql_command_fence orelse return error.InvalidLockScope;
     if (abort and tables.len != 0) return error.InvalidTxnRequest;
@@ -1293,7 +1514,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     var source: Registry = .{ .server = server, .context = context, .database_id = try databaseIdentity(&root, a) };
     if (source.database_id != frame.database) return error.InvalidLockScope;
     const captured_tables = try @import("../catalog/relation_lifetimes.zig").attachOwnerMinters(server, a, context, tables);
-    var cohort = distributed.ExternalPreparation.init(a, server.catalogSource(), captured_tables) catch |err| {
+    var cohort = distributed.ExternalPreparation.initWithDagDiscovery(a, server.catalogSource(), captured_tables, dagDiscovery(server, id, context)) catch |err| {
         diagnoseScopedFailure(.cohort, err, @errorReturnTrace());
         return err;
     };
@@ -1594,7 +1815,7 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     var prepared = try server.preparePublicCommitWithIntegrity(scratch, tables, commit_context);
     defer prepared.deinit();
     const signed = try server.signCurrentRowPolicyMutationParticipants(scratch, prepared.tables, commit_context);
-    var cohort = try distributed.ExternalPreparation.init(scratch, server.catalogSource(), signed);
+    var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, server.catalogSource(), signed, dagDiscovery(server, id, commit_context));
     defer cohort.deinit(scratch);
     try @import("data_locks.zig").attachPreparation(server, scratch, root.context, id, &cohort);
     var transport: ParticipantTransport = undefined;

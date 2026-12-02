@@ -43180,7 +43180,10 @@ test "CUDA assigned RoPE capture retains guarded storage and reads fresh inputs 
 test "LightOnOCR3 CUDA paged F16 prefill matches dense attention at actual head geometry" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.testing.init(a);
+    var compute = CudaCompute.initWithKernelJitForProfile(a, .{}, .lightonocr3) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     const cb = compute.computeBackend();
     try compute.requireProfile(.lightonocr3);
@@ -43216,8 +43219,13 @@ test "LightOnOCR3 CUDA paged F16 prefill matches dense attention at actual head 
         defer cb.free(kt);
         const vt = try cb.fromFloat32Shape(v, &.{ @intCast(n), 512 });
         defer cb.free(vt);
+        // Keep the scalar dense reference independent of automatic prefill selection.
+        compute.kernels.gqa_prefill_profile = .off;
         const expected = try cb.gqaCausalAttention(qt, kt, vt, null, 1, n, 8, 2, 256);
         defer cb.free(expected);
+        compute.kernels.gqa_prefill_profile = .automatic;
+        const fast_before = compute.stats.launch_attention_gqa_prefill_fast;
+        const paged_before = compute.stats.device_kv_successes;
         const actual = try cb.gqaPagedAttention(qt, kt, vt, null, .{
             .mode = .paged_prefill,
             .total_sequence_len = n,
@@ -43227,6 +43235,8 @@ test "LightOnOCR3 CUDA paged F16 prefill matches dense attention at actual head 
             .kv_cache = .{ .sequence_id = sequence, .pool_id = 0, .logical_block_count = table.len(), .tail_tokens = table.tail_tokens, .logical_blocks = table.blocks.items, .kv_storage = &storage },
         }, 1, 8, 2, 256);
         defer cb.free(actual);
+        try std.testing.expectEqual(fast_before + 1, compute.stats.launch_attention_gqa_prefill_fast);
+        try std.testing.expectEqual(paged_before + 1, compute.stats.device_kv_successes);
         const expected_host = try cb.toFloat32(expected, a);
         defer a.free(expected_host);
         const actual_host = try cb.toFloat32(actual, a);

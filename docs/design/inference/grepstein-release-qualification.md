@@ -36,6 +36,45 @@ multiple filters as a union. `-Druntime-test-filter=true` deliberately compiles 
 expensive. Require named cases and nonzero runtime matches; declaration-wrapper
 checks alone do not establish numerical or policy coverage.
 
+### LightOnOCR-3-0.8B single-page parity
+
+The full-resolution EFTA00000830 page distinguishes two CUDA decoder prefill
+routes. Render at 150 DPI using PDF-declared sampling. The 1801 × 1278 PNG's
+SHA-256 is `f9e23875d7cf9568f89e1b5d2ef684657ef06f76f09d9d442545b583d7ee3ea0`.
+Use checkpoint `36d8636925327c671bd8e479c517a004f7566bd9` and compare the
+entire greedy output with `EFTA00000830`. The Transformers BF16 reference
+selected the first token `E` over its runner-up by 0.125 logit. The former
+automatic CUDA tensor-core prefill selected that runner-up and the document
+read reached its output cap. Lossless re-encoding the page reproduced the
+failure. Changing only the CUDA prefill profile recovered the reference text.
+
+Two successive native HTTP reads per backend used the same PNG, default OCR
+prompt and 32-token output limit. All six reads returned the exact identifier
+with 2,254 prompt and 10 completion tokens. Times include HTTP and page
+processing. The first read also includes model loading.
+
+| Backend | Host | First read | Second read |
+| --- | --- | ---: | ---: |
+| Native CPU | DGX Spark | 46.76 s | 39.84 s |
+| CUDA, cooperative prefill | DGX Spark GB10 | 4.40 s | 1.87 s |
+| Metal | Apple M4 Max, 36 GiB | 6.83 s | 1.56 s |
+
+In a separate single-output-token comparison on the Spark, median warm
+request time was 1.773 s with cooperative prefill and 1.251 s with the former
+tensor-core route. The faster route produced the wrong first token. These
+measurements cover one page and one stream. L4/A100 throughput and corpus-wide
+accuracy require separate measurements.
+
+For the opt-in `LightOnOCR3 real checkpoint transcribes the invoice fixture`
+test, set `ANTFLY_TEST_LIGHTONOCR3_MODEL_DIR`, `ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH`
+and `ANTFLY_TEST_LIGHTONOCR3_EXPECTED_TEXT` to assert exact output with a
+locally available checkpoint and page. To reproduce the CUDA comparison, build
+the test binary with `-Dcuda=true` and run it with
+`ANTFLY_INFERENCE_PREFERRED_BACKEND=cuda`, `ANTFLY_INFERENCE_REQUIRED_BACKEND=cuda`
+and `ANTFLY_TEST_LIGHTONOCR3_MAX_TOKENS=32`. Requiring the backend makes CUDA
+initialization failure visible. For the Metal and CPU controls, set both
+backend variables to `metal` and `native`, respectively.
+
 ## Reader execution and completeness
 
 1. Run the placement, recurrent numerical oracle, ownership, and admission
@@ -146,6 +185,61 @@ not proof of full-corpus accuracy or of a deployed server containing the
 rendering change. Inspect actual visible text, not only completion status.
 The corpus artifact definition and pool limits need not change for this fix;
 retry native extraction only after deploying a runtime with the rendering fix.
+
+## Qualify an OCR output limit and a reader change separately
+
+The PNG sent to a remote reader has its own byte limit. A page can fit the PDF
+decoder's scratch budget and still exceed that limit before any inference runs.
+Reproduce the encoded transport with the release's `lib-pdf-bench`:
+
+```sh
+lib-pdf-bench render-ocr-window page.pdf auto 8388608 1
+lib-pdf-bench render-ocr-window page.pdf pdf 8388608 1
+lib-pdf-bench render-ocr-window page.pdf auto 8388608 4
+```
+
+The command renders the first page at 150 requested DPI. One attempt preserves
+the planned geometry and reports `RenderedPageOutputTooLarge` if encoding cannot
+fit. Multiple attempts exercise bounded resampling from the original pixels.
+The database uses one attempt for `requested_dpi` and four for `model_input`.
+Both the command and the database use a 512-pixel resampling floor.
+Adaptive OCR recipes now record render policy version 2 because bounding the
+encoder can change the pixels sent to the reader. For a model-adaptive recipe,
+check the effective DPI and legibility of small text before accepting its output.
+Changing sampling or the reader revision can change artifact identity. Qualify
+those changes on a sample table before altering a populated corpus.
+
+For the 23 Grepstein render failures examined on 2026-11-30, PDF-declared
+sampling fit the 8 MiB limit at 150 DPI on every page. Automatic sampling at that
+DPI exceeded the limit on every page. These are encoded-size results. Measure OCR
+quality separately by sending **identical encoded bytes** to both pinned readers
+and recording the image hash, HTTP outcome, token counts and wall time.
+
+An offline lossless WebP comparison preserved the decoded RGBA SHA-256 on all
+23 automatic-sampling rasters and fit 20 under 8 MiB. This is a possible way
+to retain the original sampling and resolution on remote transport. It still
+requires an encoder, reader capability negotiation, and end-to-end qualification;
+the current remote render path uses PNG.
+
+Three paired requests at an 8,192-token ceiling illustrate the tradeoff. On
+`EFTA00003387`, both readers returned the expected identifier in 10 tokens. On
+`EFTA00000830`, the 0.8B reader exhausted the ceiling and the 4B reader returned
+242 tokens including the identifier. Apple Vision found only the identifier on
+that identical PNG, so the additional 4B text needs verification. On a synthetic 12-row inventory
+table, both recovered all 39 expected cell values including the headers.
+Validate row and column associations separately on complex tables. Record CPU
+completion under the client deadline and cost per accepted page before enabling
+a CPU fallback. On the existing 4-vCPU trials the synthetic-table connections
+closed after 158 seconds on Arm64 and 167 seconds on AMD64. Neither pod restarted. Hardware failover should preserve the pinned reader identity.
+
+The raw manifest records a page’s `error_code` alongside its message and a
+representative retryable unit error independently of its bounded page sample.
+For a deferred request, correlate the artifact retry code and timestamp with the
+database's `remote reader failure` log. It records the HTTP status, classified
+cause, validated upstream request ID when supplied, and server retry delay when
+available. A published extraction manifest can retain embedded text alongside a
+terminal page failure. Check incomplete-unit counts and index-specific evidence
+before retiring repair debt.
 
 ## Model preprocessing and provider guidance
 

@@ -13,6 +13,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import type React from "react";
 import { useMemo } from "react";
 import FieldValueDisplay from "./FieldValueDisplay";
+import { microsoftSourceResult } from "./microsoft-source-result";
 
 interface QueryResultItemProps {
   hit: QueryHit;
@@ -21,6 +22,7 @@ interface QueryResultItemProps {
   onToggle: () => void;
   visibleFields?: Set<string>;
   previewFields?: string[];
+  searchText?: string;
 }
 
 const QueryResultItem: React.FC<QueryResultItemProps> = ({
@@ -30,8 +32,10 @@ const QueryResultItem: React.FC<QueryResultItemProps> = ({
   onToggle,
   visibleFields,
   previewFields = ["title", "name", "description", "text", "content"],
+  searchText = "",
 }) => {
   const { _id, _source, _score } = hit;
+  const microsoft = useMemo(() => microsoftSourceResult(hit, searchText), [hit, searchText]);
 
   // Calculate score display
   const scoreDisplay = useMemo(() => {
@@ -77,6 +81,7 @@ const QueryResultItem: React.FC<QueryResultItemProps> = ({
 
   // Get preview text
   const previewText = useMemo(() => {
+    if (microsoft?.snippet) return microsoft.snippet;
     if (previewData.length === 0) return "No preview available";
 
     const firstField = previewData[0];
@@ -95,7 +100,7 @@ const QueryResultItem: React.FC<QueryResultItemProps> = ({
     }
 
     return String(value);
-  }, [previewData]);
+  }, [previewData, microsoft?.snippet]);
 
   return (
     <Collapsible
@@ -120,8 +125,9 @@ const QueryResultItem: React.FC<QueryResultItemProps> = ({
               {/* Header: ID and Score */}
               <div className="flex items-center gap-2 flex-wrap">
                 <code className="text-sm font-mono bg-muted px-2 py-0.5 rounded-sm">
-                  {_id || `Result #${index + 1}`}
+                  {microsoft?.title || _id || `Result #${index + 1}`}
                 </code>
+                {microsoft?.fileType && <Badge>{microsoft.fileType}</Badge>}
 
                 {scoreDisplay && (
                   <Tooltip>
@@ -140,6 +146,16 @@ const QueryResultItem: React.FC<QueryResultItemProps> = ({
                   </Tooltip>
                 )}
               </div>
+              {microsoft?.path && (
+                <p className="text-xs text-muted-foreground break-words">
+                  {microsoft.location || microsoft.path}
+                </p>
+              )}
+              {microsoft?.modified && (
+                <p className="text-xs text-muted-foreground">
+                  Modified {microsoft.modified.toLocaleString()}
+                </p>
+              )}
 
               {/* Preview Text */}
               {!isExpanded && (
@@ -149,6 +165,18 @@ const QueryResultItem: React.FC<QueryResultItemProps> = ({
           </div>
         </Button>
       </CollapsibleTrigger>
+      {microsoft?.openUrl && (
+        <div className="px-4 pb-3 pl-11">
+          <a
+            className="text-sm underline"
+            href={microsoft.openUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {microsoft.openLabel}
+          </a>
+        </div>
+      )}
 
       <CollapsibleContent className="px-4 pb-4">
         <div className="pl-7 space-y-3 mt-2">

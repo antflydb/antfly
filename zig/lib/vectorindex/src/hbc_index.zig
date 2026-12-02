@@ -603,17 +603,20 @@ fn loadNativeQuantizedReadView(
     };
 }
 
-fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.FlatCentroidProbe) !?hbc_runtime.NativeLeafScanView {
+fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.FlatCentroidProbe, profile: *search_types.SearchProfile) !?hbc_runtime.NativeLeafScanView {
     if (comptime @hasDecl(childType(@TypeOf(self)), "loadNativeLeafScanViewFromHandle")) {
         if (probe.native_scan_resolved) {
-            const handle = probe.native_scan_handle orelse return try loadNativeLeafScanReadView(self, txn, probe.posting_id);
+            const handle = probe.native_scan_handle orelse return try loadNativeLeafScanReadView(self, txn, probe.posting_id, profile);
             return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
-                if (err == error.Corrupted) return null;
+                if (err == error.Corrupted) {
+                    profile.native_leaf_misses.getPtr(.invalid).* += 1;
+                    return null;
+                }
                 return err;
             };
         }
     }
-    return try loadNativeLeafScanReadView(self, txn, probe.posting_id);
+    return try loadNativeLeafScanReadView(self, txn, probe.posting_id, profile);
 }
 
 fn admitAndLoadTreeLeafScan(
@@ -633,7 +636,7 @@ fn admitAndLoadTreeLeafScan(
         profile.scan_admission_wait_ns += elapsed_fn_u64(start);
         self.noteSearchAdmissionProfile(admission, profile);
     }
-    return loadNativeLeafScanForProbe(self, txn, probe);
+    return loadNativeLeafScanForProbe(self, txn, probe, profile);
 }
 
 pub fn finishCandidateScan(self: anytype, admission: anytype, req: search_types.SearchRequest, profile: *search_types.SearchProfile, now: fn () u64, elapsed: fn (u64) u64) !void {
@@ -648,16 +651,29 @@ fn loadNativeLeafScanReadView(
     self: anytype,
     txn: anytype,
     node_id: u64,
+    profile: *search_types.SearchProfile,
 ) !?hbc_runtime.NativeLeafScanView {
     const Index = comptime childType(@TypeOf(self));
-    if (comptime !@hasDecl(Index, "loadNativeLeafScanView")) return null;
-    return self.loadNativeLeafScanView(txn, node_id) catch |err| {
+    var reason: search_types.NativeLeafMiss = .ineligible;
+    const view = (if (comptime @hasDecl(Index, "loadNativeLeafScanViewDiagnosed"))
+        self.loadNativeLeafScanViewDiagnosed(txn, node_id, &reason)
+    else if (comptime @hasDecl(Index, "loadNativeLeafScanView"))
+        self.loadNativeLeafScanView(txn, node_id)
+    else {
+        profile.native_leaf_misses.getPtr(.ineligible).* += 1;
+        return null;
+    }) catch |err| {
         // A stale or structurally inconsistent acceleration must preserve the
         // established packed-node path. Complete-snapshot validation still
         // checks the authoritative membership/assignment relation there.
-        if (err == error.Corrupted) return null;
+        if (err == error.Corrupted) {
+            profile.native_leaf_misses.getPtr(.invalid).* += 1;
+            return null;
+        }
         return err;
     };
+    if (view == null) profile.native_leaf_misses.getPtr(reason).* += 1;
+    return view;
 }
 
 pub fn loadQuantizedReadHandleProfiled(
@@ -2977,7 +2993,7 @@ fn searchProfiledRequestAttempt(
             if (i % 64 == 0) try search_types.checkCancelled(req);
             profile.nodes_visited += 1;
             const native_lookup_start = now_fn_u64();
-            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe);
+            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe, &profile);
             profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start);
             if (native_leaf) |native_scan| {
                 profile.native_leaf_scan_hits += 1;
@@ -5196,7 +5212,18 @@ fn rerankResultsWithCachePolicy(
     profile.projection_completion_ns += elapsed_fn_u64(projection_start);
     search_mod.sortApproxResultsByDistance(ranked_items);
 
-    const rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
+    var rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
+
+    const complete_scores = req.exact_result_scores and self.config.rerank_policy != .never;
+    // Postprocessing may select any returned row. Use the full window for
+    // exact completion and its stop proof, keeping pairwise diagnostics at
+    // the requested rerank boundary.
+    const score_count = if (complete_scores) @min(req.k, ranked_items.len) else rerank_selection.top_k_count;
+    if (complete_scores) rerank_selection.rerank_candidate_count += selectEstimatedPrefix(
+        ranked_items,
+        rerank_selection.flags,
+        score_count,
+    );
 
     profile.approx_candidate_count = ranked_items.len;
     profile.top_k_count = rerank_selection.top_k_count;
@@ -5222,8 +5249,9 @@ fn rerankResultsWithCachePolicy(
     profile.approx_top = rerank_selection.approx_top;
     profile.rerank_prepare_ns += elapsed_fn_u64(prepare_start);
 
-    const rerank_count = rerank_selection.rerank_candidate_count;
-    if (rerank_count > 0) {
+    var rerank_count = rerank_selection.rerank_candidate_count;
+    var completing_promoted = false;
+    while (rerank_count > 0) {
         const select_start = now_fn_u64();
         var rerank_positions = selectedRerankCandidatePositionsInto(ranked_items, rerank_selection.flags, scratch.positions[0..rerank_count]);
         profile.rerank_select_positions_ns += elapsed_fn_u64(select_start);
@@ -5237,6 +5265,7 @@ fn rerankResultsWithCachePolicy(
         var external_scored = false;
         const Index = comptime childType(@TypeOf(self));
         if (indexHasExternalVectorLoader(self) and comptime @hasDecl(Index, "scoreExternalRerankCandidatesSortedWithScratch")) bounded: {
+            if (completing_promoted) break :bounded;
             if (comptime @hasDecl(Index, "externalBoundedScoringAvailable")) {
                 // Posting-local bounds require no source load. Preserve their
                 // full-shell boundary refinement even without native f16.
@@ -5268,10 +5297,11 @@ fn rerankResultsWithCachePolicy(
                 unresolved_count += 1;
             }
             rerank_positions = rerank_positions[0..unresolved_count];
-            const max_external_rerank_batch = rerank_positions.len;
+            const max_external_rerank_batch = externalRerankBatchSize(self.config.dims, rerank_positions.len);
             try scratch.ensureVectorDecodeCapacity(self.alloc, max_external_rerank_batch);
             var offset: usize = 0;
             while (offset < rerank_positions.len) {
+                try search_types.checkCancelled(req);
                 const batch_end = @min(offset + max_external_rerank_batch, rerank_positions.len);
                 const batch_positions = rerank_positions[offset..batch_end];
                 const batch_distances = exact_distances[0..batch_positions.len];
@@ -5318,13 +5348,19 @@ fn rerankResultsWithCachePolicy(
                         scratch.score_bounds[batch_positions.len .. 2 * batch_positions.len],
                         profile,
                     );
-                if (!handled) break :bounded;
+                if (!handled) {
+                    // Include posting-local rows that were compacted out of
+                    // the projection reads when falling back to exact scores.
+                    rerank_positions = selectedRerankCandidatePositionsInto(ranked_items, rerank_selection.flags, scratch.positions[0..rerank_count]);
+                    break :bounded;
+                }
                 var batch_is_authoritative = true;
                 for (batch_positions, 0..) |index, slot| {
                     const item = &ranked_items[index];
                     item.distance = batch_distances[slot];
                     item.error_bound = batch_bounds[slot];
                     item.bounded_projection = true;
+                    item.source_scored = item.error_bound == 0;
                     if (!std.math.isFinite(item.distance)) {
                         if (coverage_policy == .complete_snapshot) return error.IncompletePublishedSnapshot;
                         item.distance = std.math.inf(f32);
@@ -5362,30 +5398,13 @@ fn rerankResultsWithCachePolicy(
                     profile.rerank_max_batch_size = @max(profile.rerank_max_batch_size, batch_positions.len);
                 }
                 offset = batch_end;
-                if (offset < rerank_positions.len) {
-                    const top_k_upper = approxTopKUpperBound(
-                        ranked_items,
-                        rerank_selection.top_k_count,
-                        scratch.distances,
-                    ) orelse continue;
-                    const next = ranked_items[rerank_positions[offset]];
-                    if (next.distance - next.error_bound > top_k_upper) {
-                        profile.rerank_candidates_skipped_by_bound += rerank_positions.len - offset;
-                        for (rerank_positions[offset..]) |index| {
-                            rerank_selection.flags[index] = false;
-                            ranked_items[index].distance = std.math.inf(f32);
-                            ranked_items[index].error_bound = 0;
-                        }
-                        break;
-                    }
-                }
             }
             external_scored = true;
             search_mod.sortApproxResultsByDistance(ranked_items);
             const completion_count = markAuthoritativeCompletionCandidates(
                 rerank_selection.flags,
                 ranked_items,
-                rerank_selection.top_k_count,
+                score_count,
                 req,
                 scratch.score_bounds,
             );
@@ -5405,6 +5424,7 @@ fn rerankResultsWithCachePolicy(
             try scratch.ensureVectorDecodeCapacity(self.alloc, max_external_rerank_batch);
             var offset: usize = 0;
             while (offset < rerank_positions.len) {
+                try search_types.checkCancelled(req);
                 const batch_end = @min(offset + max_external_rerank_batch, rerank_positions.len);
                 const batch_positions = rerank_positions[offset..batch_end];
                 const batch_distances = exact_distances[0..batch_positions.len];
@@ -5481,6 +5501,7 @@ fn rerankResultsWithCachePolicy(
                     }
                     item.distance = dist;
                     item.error_bound = 0;
+                    item.source_scored = true;
                     profile.exact_vectors_scored += 1;
                     profile.reranked_vectors += 1;
                 }
@@ -5490,7 +5511,8 @@ fn rerankResultsWithCachePolicy(
                 if (offset < rerank_positions.len and remainingRerankCandidatesCannotEnter(
                     ranked_items,
                     rerank_selection.flags,
-                    rerank_selection.top_k_count,
+                    score_count,
+                    complete_scores,
                     scratch.distances,
                 )) {
                     profile.rerank_candidates_skipped_by_bound += rerank_positions.len - offset;
@@ -5501,85 +5523,101 @@ fn rerankResultsWithCachePolicy(
         }
 
         if (!external_scored) {
-            const preload_start = now_fn_u64();
-            // The generic authoritative loader keeps all returned views alive
-            // until distance evaluation. Unlike native completion batches it
-            // therefore still needs the entire selected fallback matrix.
-            try scratch.ensureVectorDecodeCapacity(self.alloc, rerank_positions.len);
-            try loadRerankVectorsSortedWithScratch(
-                self,
-                txn,
-                ranked_items,
-                rerank_positions,
-                vector_views,
-                scratch.vector_ids,
-                scratch.lookups,
-                scratch.key_views,
-                scratch.values,
-                scratch.vector,
-                scratch.vector_batch,
-                use_search_cache,
-            );
-            const preload_elapsed = elapsed_fn_u64(preload_start);
-            profile.rerank_prefetch_ns += preload_elapsed;
-            profile.rerank_vector_load_ns += preload_elapsed;
+            const batch_size = externalRerankBatchSize(self.config.dims, rerank_positions.len);
+            try scratch.ensureVectorDecodeCapacity(self.alloc, batch_size);
+            var offset: usize = 0;
+            while (offset < rerank_positions.len) {
+                try search_types.checkCancelled(req);
+                const positions = rerank_positions[offset..][0..@min(batch_size, rerank_positions.len - offset)];
+                offset += positions.len;
+                const preload_start = now_fn_u64();
+                try loadRerankVectorsSortedWithScratch(
+                    self,
+                    txn,
+                    ranked_items,
+                    positions,
+                    vector_views,
+                    scratch.vector_ids,
+                    scratch.lookups,
+                    scratch.key_views,
+                    scratch.values,
+                    scratch.vector,
+                    scratch.vector_batch,
+                    use_search_cache,
+                );
+                const preload_elapsed = elapsed_fn_u64(preload_start);
+                profile.rerank_prefetch_ns += preload_elapsed;
+                profile.rerank_vector_load_ns += preload_elapsed;
 
-            var loaded_count: usize = 0;
-            for (rerank_positions, 0..) |index, slot| {
-                const item = &ranked_items[index];
-                const member_vec = vector_views[slot];
-                if (member_vec.len == 0) {
-                    if (coverage_policy == .complete_snapshot) return error.IncompletePublishedSnapshot;
-                    item.distance = std.math.inf(f32);
-                    item.error_bound = 0;
-                    continue;
+                var loaded_count: usize = 0;
+                for (positions, 0..) |index, slot| {
+                    const item = &ranked_items[index];
+                    if (!std.math.isFinite(item.distance)) continue;
+                    const member_vec = vector_views[slot];
+                    if (member_vec.len == 0) {
+                        if (coverage_policy == .complete_snapshot) return error.IncompletePublishedSnapshot;
+                        item.distance = std.math.inf(f32);
+                        item.error_bound = 0;
+                        continue;
+                    }
+                    vector_views[loaded_count] = member_vec;
+                    loaded_count += 1;
                 }
-                vector_views[loaded_count] = member_vec;
-                loaded_count += 1;
-            }
-            const dist_start = now_fn_u64();
-            try search_types.checkCancelled(req);
-            try search_runtime.exactDistancesToStoredVectorsCancellable(self.config, query, query_measure, vector_views[0..loaded_count], exact_distances[0..loaded_count], req.cancellation);
-            try search_types.checkCancelled(req);
-            profile.rerank_distance_ns += elapsed_fn_u64(dist_start);
-        }
+                const dist_start = now_fn_u64();
+                try search_types.checkCancelled(req);
+                try search_runtime.exactDistancesToStoredVectorsCancellable(self.config, query, query_measure, vector_views[0..loaded_count], exact_distances[0..loaded_count], req.cancellation);
+                try search_types.checkCancelled(req);
+                profile.rerank_distance_ns += elapsed_fn_u64(dist_start);
 
-        if (!external_scored) {
-            profile.rerank_batches += 1;
-            profile.rerank_max_batch_size = @max(profile.rerank_max_batch_size, rerank_positions.len);
-            const apply_start = now_fn_u64();
-            var exact_idx: usize = 0;
-            for (rerank_positions, 0..) |index, slot| {
-                if (slot % 256 == 0) try search_types.checkCancelled(req);
-                const item = &ranked_items[index];
-                if (!std.math.isFinite(item.distance)) continue;
-                const dist = exact_distances[exact_idx];
-                exact_idx += 1;
-                if (!std.math.isFinite(dist)) {
-                    item.distance = std.math.inf(f32);
+                profile.rerank_batches += 1;
+                profile.rerank_max_batch_size = @max(profile.rerank_max_batch_size, positions.len);
+                const apply_start = now_fn_u64();
+                var exact_idx: usize = 0;
+                for (positions, 0..) |index, slot| {
+                    if (slot % 256 == 0) try search_types.checkCancelled(req);
+                    const item = &ranked_items[index];
+                    if (!std.math.isFinite(item.distance)) continue;
+                    const dist = exact_distances[exact_idx];
+                    exact_idx += 1;
+                    if (!std.math.isFinite(dist)) {
+                        item.distance = std.math.inf(f32);
+                        item.error_bound = 0;
+                        continue;
+                    }
+                    if (has_extra_filters and !try memberMatchesRequestWithCachePolicy(self, txn, item.vector_id, dist, 0, req, filter_state, false, use_search_cache)) {
+                        item.distance = std.math.inf(f32);
+                        item.error_bound = 0;
+                        continue;
+                    }
+                    item.distance = dist;
                     item.error_bound = 0;
-                    continue;
+                    item.source_scored = true;
+                    profile.exact_vectors_scored += 1;
+                    profile.reranked_vectors += 1;
                 }
-                if (has_extra_filters and !try memberMatchesRequestWithCachePolicy(self, txn, item.vector_id, dist, 0, req, filter_state, false, use_search_cache)) {
-                    item.distance = std.math.inf(f32);
-                    item.error_bound = 0;
-                    continue;
-                }
-                item.distance = dist;
-                item.error_bound = 0;
-                profile.exact_vectors_scored += 1;
-                profile.reranked_vectors += 1;
+                profile.rerank_apply_ns += elapsed_fn_u64(apply_start);
             }
-            profile.rerank_apply_ns += elapsed_fn_u64(apply_start);
         }
 
         const resort_start = now_fn_u64();
         search_mod.sortApproxResultsByDistance(ranked_items);
         profile.rerank_resort_ns += elapsed_fn_u64(resort_start);
+        if (!complete_scores) break;
+        // Exact scores can promote previously unselected estimates into the
+        // returned prefix. Each pass completes or removes every selected row.
+        @memset(rerank_selection.flags, false);
+        rerank_count = selectEstimatedPrefix(ranked_items, rerank_selection.flags, score_count);
+        profile.rerank_candidate_count += rerank_count;
+        completing_promoted = true;
     }
 
     const finalize_start = now_fn_u64();
-    var exact_results = try search_results.SearchResults.fromSortedApproxSlice(self.alloc, req.k, ranked_items);
+    // Missing vectors and failed residual filters sort to the end. A short
+    // result must not expose those sentinels as public hits.
+    var keep = @min(req.k, ranked_items.len);
+    while (keep > 0 and !std.math.isFinite(ranked_items[keep - 1].distance)) keep -= 1;
+    var exact_results = try search_results.SearchResults.fromSortedApproxSlice(self.alloc, req.k, ranked_items[0..keep]);
+    errdefer exact_results.deinit();
     profile.rerank_finalize_ns += elapsed_fn_u64(finalize_start);
 
     if (req.load_metadata) {
@@ -5588,6 +5626,36 @@ fn rerankResultsWithCachePolicy(
         profile.rerank_metadata_ns += elapsed_fn_u64(metadata_start);
     }
     return exact_results;
+}
+
+fn selectEstimatedPrefix(items: []const search_results.ApproxSearchResult, flags: []bool, prefix: usize) usize {
+    var added: usize = 0;
+    for (items[0..prefix], flags[0..prefix]) |item, *flag| {
+        if (flag.* or item.source_scored or !std.math.isFinite(item.distance)) continue;
+        flag.* = true;
+        added += 1;
+    }
+    return added;
+}
+
+test "public rerank completes estimated prefix members and newly promoted hits" {
+    var items = [_]search_results.ApproxSearchResult{
+        .{ .vector_id = 7, .distance = 1, .error_bound = 0.1 },
+        .{ .vector_id = 8, .distance = 2, .source_scored = true },
+        .{ .vector_id = 9, .distance = 3, .error_bound = 0 }, // Clipped RaBitQ estimate.
+    };
+    var flags = [_]bool{ false, false, false };
+    try std.testing.expectEqual(@as(usize, 1), selectEstimatedPrefix(&items, &flags, 2));
+    try std.testing.expectEqualSlices(bool, &.{ true, false, false }, &flags);
+    try std.testing.expectEqual(@as(usize, 0), selectEstimatedPrefix(&items, &flags, 2));
+    items[0].distance = 4;
+    items[0].error_bound = 0;
+    items[0].source_scored = true;
+    search_mod.sortApproxResultsByDistance(&items);
+    @memset(&flags, false);
+    try std.testing.expectEqual(@as(usize, 1), selectEstimatedPrefix(&items, &flags, 2));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &flags);
+    try std.testing.expectEqual(@as(u64, 9), items[1].vector_id);
 }
 
 const external_rerank_locality_target_bytes: usize = 2 * 1024 * 1024;
@@ -5926,6 +5994,7 @@ fn remainingRerankCandidatesCannotEnter(
     ranked_items: []const search_results.ApproxSearchResult,
     pending_flags: []const bool,
     top_k: usize,
+    require_source_witnesses: bool,
     upper_storage: []f32,
 ) bool {
     if (top_k == 0 or upper_storage.len < ranked_items.len) return false;
@@ -5936,6 +6005,9 @@ fn remainingRerankCandidatesCannotEnter(
             pending_lower = @min(pending_lower, item.distance - item.error_bound);
             continue;
         }
+        // An estimated hit can still disappear when its source or residual
+        // predicate is checked. It cannot witness a full public page yet.
+        if (require_source_witnesses and !item.source_scored) continue;
         const upper = item.distance + item.error_bound;
         if (!std.math.isFinite(upper)) continue;
         upper_storage[retained_count] = upper;
@@ -5958,13 +6030,20 @@ test "progressive rerank stops only beyond retained kth upper bound" {
         .{ .vector_id = 4, .distance = 6.0, .error_bound = 0.5 },
     };
     var storage: [items.len]f32 = undefined;
-    try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, &storage));
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true, true, true }, 2, &storage));
+    try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, false, &storage));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true, true, true }, 2, false, &storage));
 
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, true, &storage));
+    var verified = items;
+    for (verified[0..2]) |*item| {
+        item.source_scored = true;
+        item.error_bound = 0;
+    }
+    try std.testing.expect(remainingRerankCandidatesCannotEnter(&verified, &.{ false, false, true, true }, 2, true, &storage));
     var overlapping = items;
     overlapping[2].distance = 2.0;
     overlapping[2].error_bound = 0.5;
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&overlapping, &.{ false, false, true, true }, 2, &storage));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&overlapping, &.{ false, false, true, true }, 2, false, &storage));
 }
 
 fn selectedRerankCandidatePositions(

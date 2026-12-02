@@ -20,7 +20,11 @@ pub fn enabled(name: [*:0]const u8) bool {
 }
 
 pub fn enabledDefault(name: [*:0]const u8, default: bool) bool {
-    if (!@import("builtin").link_libc) return default;
-    const value = std.c.getenv(name) orelse return default;
+    return enabledOverride(name) orelse default;
+}
+
+pub fn enabledOverride(name: [*:0]const u8) ?bool {
+    if (!@import("builtin").link_libc) return null;
+    const value = std.c.getenv(name) orelse return null;
     return std.mem.eql(u8, std.mem.span(value), "1");
 }

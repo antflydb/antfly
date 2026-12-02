@@ -54,7 +54,7 @@ pub const max_manifest_len: usize = manifest_header_len + codec.max_chunks * 32;
 /// The value is still authenticated by the signed internal Raft proposal and
 /// by the durable manifest's per-chunk digest at deterministic apply.
 pub const Request = struct {
-    action: enum { begin, chunk, finalize, prune, abandon },
+    action: enum { begin, chunk, finalize, prune, abandon, discard },
     namespace: Namespace = @splat(0),
     publication_digest: Digest = @splat(0),
     manifest_root: Digest = @splat(0),
@@ -67,12 +67,18 @@ pub const Request = struct {
     /// Incarnation fence; required for abandonment, optional for finalization.
     created_index: u64 = 0,
     observed_progress: Digest = @splat(0),
+    aborted_owner: ?@import("../transaction_decision_owner.zig").External = null,
 
     pub fn validate(self: Request) !void {
         if (self.action != .begin and self.control) return error.InvalidBatchRequest;
-        if (self.action != .finalize and self.action != .abandon and self.created_index != 0) return error.InvalidBatchRequest;
+        if (self.action != .finalize and self.action != .abandon and self.action != .discard and self.created_index != 0) return error.InvalidBatchRequest;
         if (self.action != .abandon and !std.mem.allEqual(u8, &self.observed_progress, 0)) return error.InvalidBatchRequest;
         if (self.action == .abandon and (self.created_index == 0 or std.mem.allEqual(u8, &self.observed_progress, 0))) return error.InvalidBatchRequest;
+        if ((self.action == .discard) != (self.aborted_owner != null)) return error.InvalidBatchRequest;
+        if (self.aborted_owner) |owner| {
+            if (self.created_index == 0) return error.InvalidBatchRequest;
+            try owner.validate();
+        }
         switch (self.action) {
             .begin => {
                 if (self.ordinal != 0 or self.chunk_base64.len != 0 or
@@ -89,7 +95,7 @@ pub const Request = struct {
                     self.chunk_base64.len == 0 or
                     self.chunk_base64.len > std.base64.standard.Encoder.calcSize(codec.chunk_bytes)) return error.InvalidBatchRequest;
             },
-            .finalize, .abandon => {
+            .finalize, .abandon, .discard => {
                 if (std.mem.allEqual(u8, &self.namespace, 0) or
                     std.mem.allEqual(u8, &self.publication_digest, 0) or
                     std.mem.allEqual(u8, &self.manifest_root, 0) or
@@ -426,11 +432,10 @@ const Quota = struct {
         self.bytes += charge;
     }
 
-    fn remove(self: *Quota, manifest: Manifest) !void {
+    fn remove(self: *Quota, manifest: Manifest, expected_root: Digest) !void {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (!std.mem.eql(u8, &entry.namespace, &manifest.namespace) or
                 !std.mem.eql(u8, &entry.publication_digest, &manifest.publication_digest)) continue;
-            const expected_root = manifest.root();
             if (!std.mem.eql(u8, &entry.root, &expected_root) or entry.control != manifest.control) return error.ArtifactPublicationUploadChanged;
             self.bytes -= reservedBytes(entry.encoded_len);
             const remaining = self.count - i - 1;
@@ -523,7 +528,7 @@ test "ordered artifact inventory upload quota preserves authenticated control he
     const full_bytes = encodeQuota(reopened);
     reopened = try decodeQuota(&full_bytes);
     control.publication_digest[0] = 100;
-    try reopened.remove(control);
+    try reopened.remove(control, control.root());
     try std.testing.expectError(error.ResourceLimitExceeded, reopened.add(producer));
     try reopened.add(control);
     const manifest_bytes = try encodeManifestAlloc(std.testing.allocator, control);
@@ -601,9 +606,13 @@ pub const RecoveryHint = struct {
     publication_digest: Digest,
     root: Digest,
     created_index: u64,
-    action: enum { finalize, abandon } = .finalize,
+    action: enum { finalize, abandon, resume_dag } = .finalize,
     observed_progress: Digest = @splat(0),
     pub const encoded_len = 133;
+
+    pub fn custody(self: RecoveryHint) DagCustody {
+        return .{ .namespace = self.namespace, .digest = self.publication_digest, .root = self.root, .created_index = self.created_index };
+    }
 
     pub fn encode(self: RecoveryHint) [encoded_len]u8 {
         var raw: [encoded_len]u8 = undefined;
@@ -627,7 +636,7 @@ pub const RecoveryHint = struct {
     }
 
     pub fn request(self: RecoveryHint) Request {
-        return .{ .action = if (self.action == .finalize) .finalize else .abandon, .namespace = self.namespace, .publication_digest = self.publication_digest, .manifest_root = self.root, .created_index = self.created_index, .observed_progress = self.observed_progress };
+        return .{ .action = if (self.action == .abandon) .abandon else .finalize, .namespace = self.namespace, .publication_digest = self.publication_digest, .manifest_root = self.root, .created_index = self.created_index, .observed_progress = self.observed_progress };
     }
 };
 
@@ -640,6 +649,113 @@ pub fn isReady(txn: anytype, namespace: Namespace, digest: Digest) !bool {
         !std.mem.eql(u8, &digest, &manifest.publication_digest)) return error.ArtifactCatalogCorrupt;
     const progress = try Progress.load(txn, manifest);
     return progress.received == Progress.mask(manifest);
+}
+
+/// A prepared DAG source owns this exact upload until transaction resolution.
+pub const DagSeal = struct {
+    upload: DagCustody,
+    source_binding_digest: Digest,
+};
+
+pub const DagCustody = struct {
+    namespace: Namespace,
+    digest: Digest,
+    root: Digest,
+    created_index: u64,
+
+    const TxnId = [16]u8;
+    const prefix = "\x00\x00__artifact_publication_upload__:dag_custody:";
+    const encoded_len = 24 + 32 + 32 + 8;
+
+    fn key(transaction: TxnId) [prefix.len + 16]u8 {
+        return prefix.* ++ transaction;
+    }
+
+    pub fn read(txn: anytype, transaction: TxnId) !?DagCustody {
+        const raw = (try optionalGet(txn, &key(transaction))) orelse return null;
+        if (raw.len != encoded_len) return error.ArtifactCatalogCorrupt;
+        const custody: DagCustody = .{
+            .namespace = raw[0..24].*,
+            .digest = raw[24..56].*,
+            .root = raw[56..88].*,
+            .created_index = std.mem.readInt(u64, raw[88..96], .little),
+        };
+        if (custody.created_index == 0 or !std.mem.eql(u8, &transaction, &custody.transactionId()))
+            return error.ArtifactCatalogCorrupt;
+        return custody;
+    }
+
+    pub fn transactionId(self: DagCustody) TxnId {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/dag-artifact-upload-transaction/v1");
+        hash.update(&self.namespace);
+        hash.update(&self.digest);
+        hash.update(&self.root);
+        var index: [8]u8 = undefined;
+        std.mem.writeInt(u64, &index, self.created_index, .big);
+        hash.update(&index);
+        var id: TxnId = undefined;
+        hash.final(&id);
+        return id;
+    }
+
+    pub fn stage(self: DagCustody, txn: anytype, transaction: TxnId) !void {
+        if (!std.mem.eql(u8, &transaction, &self.transactionId())) return error.GraphConstraintAttemptConflict;
+        if (try read(txn, transaction)) |current| {
+            if (!std.meta.eql(current, self)) return error.GraphConstraintAttemptConflict;
+            return;
+        }
+        _ = try readyIncarnationBytes(txn, self.namespace, self.digest, self.root, self.created_index);
+        var raw: [encoded_len]u8 = undefined;
+        raw[0..24].* = self.namespace;
+        raw[24..56].* = self.digest;
+        raw[56..88].* = self.root;
+        std.mem.writeInt(u64, raw[88..96], self.created_index, .little);
+        try txn.put(&key(transaction), &raw);
+    }
+
+    pub fn discard(txn: anytype, transaction: TxnId) !void {
+        const held = (try read(txn, transaction)) orelse return;
+        _ = try readyIncarnationBytes(txn, held.namespace, held.digest, held.root, held.created_index);
+        const manifest = try decodeManifest(try txn.get(&manifestKey(held.namespace, held.digest)));
+        try retireUpload(txn, manifest, held.root);
+        try txn.delete(&key(transaction));
+    }
+
+    /// The caller stages accepted artifact effects in this same writer.
+    pub fn complete(self: DagCustody, txn: anytype, transaction: TxnId, decided_index: u64) !void {
+        const current = (try read(txn, transaction)) orelse return error.GraphConstraintNotReady;
+        if (!std.meta.eql(current, self)) return error.GraphConstraintAttemptConflict;
+        _ = try readyIncarnationBytes(txn, self.namespace, self.digest, self.root, self.created_index);
+        try txn.delete(&key(transaction));
+        try stageCompletion(txn, self.namespace, self.digest, self.root, self.created_index, decided_index);
+    }
+
+    pub fn holdsUpload(txn: anytype, namespace: Namespace, digest: Digest) !bool {
+        const raw = (try optionalGet(txn, &manifestKey(namespace, digest))) orelse return false;
+        const manifest = try decodeManifest(raw);
+        if (!std.mem.eql(u8, &manifest.namespace, &namespace) or !std.mem.eql(u8, &manifest.publication_digest, &digest))
+            return error.ArtifactCatalogCorrupt;
+        const expected: DagCustody = .{ .namespace = namespace, .digest = digest, .root = manifest.root(), .created_index = manifest.created_index };
+        const current = (try read(txn, expected.transactionId())) orelse return false;
+        if (!std.meta.eql(expected, current)) return error.ArtifactCatalogCorrupt;
+        return true;
+    }
+};
+
+/// Certify an exact, complete upload using only durable metadata. The
+/// returned size can be charged before assembling the command.
+pub fn readyIncarnationBytes(txn: anytype, namespace: Namespace, digest: Digest, root: Digest, created_index: u64) !u32 {
+    if (created_index == 0) return error.InvalidBatchRequest;
+    const raw = (try optionalGet(txn, &manifestKey(namespace, digest))) orelse return error.ArtifactPublicationUploadMissing;
+    const manifest = try decodeManifest(raw);
+    if (!std.mem.eql(u8, &namespace, &manifest.namespace) or
+        !std.mem.eql(u8, &digest, &manifest.publication_digest)) return error.ArtifactCatalogCorrupt;
+    if (manifest.created_index != created_index or !std.mem.eql(u8, &manifest.root(), &root))
+        return error.ArtifactPublicationUploadChanged;
+    if ((try Progress.load(txn, manifest)).received != Progress.mask(manifest))
+        return error.ArtifactPublicationUploadIncomplete;
+    return manifest.encoded_len;
 }
 
 /// At most eight manifest/progress pairs, no payload reads or allocations.
@@ -680,9 +796,17 @@ pub fn recoveryInventory(txn: anytype, namespace: Namespace) !RecoveryInventory 
             !std.mem.eql(u8, &manifest.namespace, &entry.namespace) or !std.mem.eql(u8, &manifest.publication_digest, &entry.publication_digest) or
             !std.mem.eql(u8, &manifest.root(), &entry.root)) return error.ArtifactCatalogCorrupt;
         const progress = try Progress.load(txn, manifest);
-        const hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index };
+        var hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index };
+        const complete = progress.received == Progress.mask(manifest);
+        if (complete) {
+            const expected = hint.custody();
+            if (try DagCustody.read(txn, expected.transactionId())) |held| {
+                if (!std.meta.eql(held, expected)) return error.ArtifactCatalogCorrupt;
+                hint.action = .resume_dag;
+            }
+        }
         const encoded = progress.encode(manifest);
-        result.entries[result.count] = .{ .hint = hint, .complete = progress.received == Progress.mask(manifest), .progress = encoded.checksum() };
+        result.entries[result.count] = .{ .hint = hint, .complete = complete, .progress = encoded.checksum() };
         result.count += 1;
     }
     return result;
@@ -702,13 +826,28 @@ pub fn stageAbandon(txn: anytype, request: Request) !bool {
     const encoded = progress.encode(manifest);
     if (progress.received == Progress.mask(manifest) or !std.mem.eql(u8, &encoded.checksum(), &request.observed_progress)) return false;
     var quota = try decodeQuota(try optionalGet(txn, quota_key));
-    try quota.remove(manifest);
+    try quota.remove(manifest, request.manifest_root);
     const chunk_count = manifest.chunk_hashes.len;
     const quota_raw = encodeQuota(quota);
     for (0..chunk_count) |ordinal| try txn.delete(&try chunkKey(request.namespace, request.publication_digest, ordinal));
     try txn.delete(&manifestKey(request.namespace, request.publication_digest));
     try txn.delete(&progressKey(request.namespace, request.publication_digest));
     try txn.put(quota_key, &quota_raw);
+    return true;
+}
+
+/// The metadata coordinator has resolved an aborted attempt. Retire only
+/// its complete unclaimed upload so the producer can retry the candidate.
+pub fn stageDiscardAborted(txn: anytype, request: Request) !bool {
+    try request.validate();
+    if (request.action != .discard) return error.InvalidBatchRequest;
+    _ = readyIncarnationBytes(txn, request.namespace, request.publication_digest, request.manifest_root, request.created_index) catch |err| switch (err) {
+        error.ArtifactPublicationUploadMissing, error.ArtifactPublicationUploadIncomplete, error.ArtifactPublicationUploadChanged => return false,
+        else => return err,
+    };
+    if (try DagCustody.holdsUpload(txn, request.namespace, request.publication_digest)) return false;
+    const manifest = try decodeManifest(try txn.get(&manifestKey(request.namespace, request.publication_digest)));
+    try retireUpload(txn, manifest, request.manifest_root);
     return true;
 }
 
@@ -816,6 +955,7 @@ pub fn stageCompletion(txn: anytype, namespace: Namespace, publication_digest: D
         if (!std.mem.eql(u8, &previous.root, &root)) return error.ArtifactPublicationUploadChanged;
         return;
     }
+    if (try DagCustody.holdsUpload(txn, namespace, publication_digest)) return error.GraphConstraintBusy;
     const manifest_key = manifestKey(namespace, publication_digest);
     const manifest = try decodeManifest((try optionalGet(txn, &manifest_key)) orelse return error.ArtifactPublicationUploadMissing);
     const actual_root = manifest.root();
@@ -824,19 +964,19 @@ pub fn stageCompletion(txn: anytype, namespace: Namespace, publication_digest: D
     // Chunks are immutable in this incarnation; the only removal path also
     // removes its manifest atomically. Rechecking the root AND incarnation
     // therefore certifies the off-lock assembly without 68 MiB of point IO.
+    try stageTerminal(txn, namespace, publication_digest, .{ .root = root, .command_digest = manifest.command_digest, .decided_index = decided_index });
+    try retireUpload(txn, manifest, root);
+}
+
+fn retireUpload(txn: anytype, manifest: Manifest, root: Digest) !void {
     var quota = try decodeQuota(try optionalGet(txn, quota_key));
-    try quota.remove(manifest);
-    const command_digest = manifest.command_digest;
-    const chunk_count = manifest.chunk_hashes.len;
+    try quota.remove(manifest, root);
     const quota_raw = encodeQuota(quota);
-    try stageTerminal(txn, namespace, publication_digest, .{ .root = root, .command_digest = command_digest, .decided_index = decided_index });
     try txn.put(quota_key, &quota_raw);
-    for (0..chunk_count) |ordinal| {
-        const key = try chunkKey(namespace, publication_digest, ordinal);
-        try txn.delete(&key);
-    }
-    try txn.delete(&manifest_key);
-    try txn.delete(&progressKey(namespace, publication_digest));
+    for (0..manifest.chunk_hashes.len) |ordinal|
+        try txn.delete(&try chunkKey(manifest.namespace, manifest.publication_digest, ordinal));
+    try txn.delete(&manifestKey(manifest.namespace, manifest.publication_digest));
+    try txn.delete(&progressKey(manifest.namespace, manifest.publication_digest));
 }
 
 /// A separate ordered maintenance entry reclaims at most one abandoned
@@ -847,6 +987,7 @@ pub fn pruneOneExpired(txn: anytype, applied_index: u64) !bool {
     var quota = try decodeQuota(try optionalGet(txn, quota_key));
     for (quota.entries[0..quota.count]) |entry| {
         if (applied_index < entry.created_index or applied_index - entry.created_index < max_upload_age_entries) continue;
+        if (try DagCustody.holdsUpload(txn, entry.namespace, entry.publication_digest)) continue;
         const key = manifestKey(entry.namespace, entry.publication_digest);
         const manifest = try decodeManifest((try optionalGet(txn, &key)) orelse return error.ArtifactCatalogCorrupt);
         const actual_root = manifest.root();
@@ -854,7 +995,7 @@ pub fn pruneOneExpired(txn: anytype, applied_index: u64) !bool {
         // The manifest borrows transaction bytes. Consume its hashes before
         // deleting any records: a backend may invalidate borrowed values on
         // mutation (and deleting the manifest necessarily retires them).
-        try quota.remove(manifest);
+        try quota.remove(manifest, actual_root);
         for (0..manifest.chunk_hashes.len) |ordinal| {
             const chunk_key = try chunkKey(entry.namespace, entry.publication_digest, ordinal);
             try txn.delete(&chunk_key);
@@ -951,9 +1092,12 @@ test "artifact publication upload stages exact retries and atomically retires qu
     const stored_key = manifestKey(proposal.namespace, proposal.publication_digest);
     const stored = try decodeManifest(try txn.get(&stored_key));
     try std.testing.expectEqual(@as(u64, 7), stored.created_index);
+    try std.testing.expectError(error.ArtifactPublicationUploadIncomplete, readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7));
     try stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "bytes");
     try stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "bytes");
     txn.deny_payload_reads = true;
+    try std.testing.expectEqual(@as(u32, 5), try readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7));
+    try std.testing.expectError(error.ArtifactPublicationUploadChanged, readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 8));
     const recovery = (try nextRecovery(&txn, proposal.namespace, 0)).?;
     txn.deny_payload_reads = false;
     try std.testing.expectEqual(@as(u64, 7), recovery.created_index);
@@ -964,7 +1108,32 @@ test "artifact publication upload stages exact retries and atomically retires qu
     try std.testing.expectError(error.ArtifactCatalogCorrupt, stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "other"));
     try std.testing.expectEqual(reservedBytes(5), (try decodeQuota(try optionalGet(&txn, quota_key))).bytes);
     try std.testing.expectError(error.ArtifactPublicationUploadChanged, stageCompletion(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 8, 9));
-    try stageCompletion(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7, 9);
+    var aborted = proposal;
+    aborted.publication_digest = @splat(27);
+    try stageBegin(alloc, &txn, aborted, 12);
+    try stageChunk(&txn, aborted.namespace, aborted.publication_digest, aborted.root(), 0, "bytes");
+    var discard: Request = .{
+        .action = .discard,
+        .namespace = aborted.namespace,
+        .publication_digest = aborted.publication_digest,
+        .manifest_root = aborted.root(),
+        .created_index = 11,
+        .aborted_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
+    };
+    try std.testing.expect(!try stageDiscardAborted(&txn, discard));
+    discard.created_index = 12;
+    try std.testing.expect(try stageDiscardAborted(&txn, discard));
+    try std.testing.expect(!try stageDiscardAborted(&txn, discard));
+    try std.testing.expect((try terminal(&txn, aborted.namespace, aborted.publication_digest)) == null);
+    const custody: DagCustody = .{ .namespace = proposal.namespace, .digest = proposal.publication_digest, .root = proposal.root(), .created_index = 7 };
+    const transaction = custody.transactionId();
+    try custody.stage(&txn, transaction);
+    var other = custody;
+    other.created_index += 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, other.complete(&txn, transaction, 9));
+    try std.testing.expectError(error.GraphConstraintBusy, stageCompletion(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7, 9));
+    try custody.complete(&txn, transaction, 9);
+    try std.testing.expect((try DagCustody.read(&txn, transaction)) == null);
     try std.testing.expectEqual(@as(usize, 0), (try decodeQuota(try optionalGet(&txn, quota_key))).bytes);
     try std.testing.expect((try optionalGet(&txn, &stored_key)) == null);
     try std.testing.expect((try optionalGet(&txn, &progressKey(proposal.namespace, proposal.publication_digest))) == null);
@@ -1010,7 +1179,9 @@ test "artifact publication upload stages exact retries and atomically retires qu
     txn.deny_payload_reads = true;
     txn.reads = 0;
     try std.testing.expectEqual(@as(u64, 20_000), (try nextRecovery(&txn, ready.namespace, 0)).?.created_index);
-    try std.testing.expectEqual(@as(usize, 7), txn.reads);
+    // One quota read, three manifest/progress pairs, and a custody lookup
+    // for each of the two complete uploads. No chunk payload was read.
+    try std.testing.expectEqual(@as(usize, 1 + 2 * 3 + 2), txn.reads);
     try std.testing.expectEqual(@as(u64, 20_002), (try nextRecovery(&txn, ready.namespace, 20_000)).?.created_index);
     try std.testing.expectEqual(@as(u64, 20_000), (try nextRecovery(&txn, ready.namespace, 20_002)).?.created_index);
     const inventory = try recoveryInventory(&txn, ready.namespace);

@@ -3085,7 +3085,7 @@ test "prepared pattern filters address large authenticated payloads without scra
     @memset(vector, 0);
     std.mem.writeInt(u32, vector[vector.len - 4 ..][0..4], @bitCast(@as(f32, 7)), .little);
     const columns = [_]runtime_schema.RelationalColumn{
-        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true },
+        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any },
         .{ .name = "embedding", .path = "embedding", .column_type = .dense_vector },
     };
     const schema: runtime_schema.TableSchema = .{ .version = 1, .storage_mode = .relational, .relational_columns = &columns };
@@ -3160,7 +3160,7 @@ test "prepared pattern filters preserve dense vector logical array semantics" {
 
 test "prepared pattern filters preserve document numeric semantics in lazy ordinal cells" {
     const alloc = std.testing.allocator;
-    const columns = [_]runtime_schema.RelationalColumn{.{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true }};
+    const columns = [_]runtime_schema.RelationalColumn{.{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any }};
     const table = runtime_schema.TableSchema{ .version = 1, .storage_mode = .relational, .relational_columns = &columns };
     var layout = try relational_row_codec.PhysicalLayout.init(alloc, table);
     defer layout.deinit();
@@ -3192,7 +3192,7 @@ test "prepared pattern filters evaluate scalar and nested ordinal cells" {
     const columns = [_]runtime_schema.RelationalColumn{
         .{ .name = "tenant", .path = "tenant", .column_type = .string, .required = true },
         .{ .name = "count", .path = "count", .column_type = .integer, .required = true },
-        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true },
+        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any },
     };
     const schema: runtime_schema.TableSchema = .{
         .version = 3,

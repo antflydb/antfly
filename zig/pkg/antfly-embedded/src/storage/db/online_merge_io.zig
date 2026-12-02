@@ -841,6 +841,9 @@ fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: 
         const footprint = @import("../artifact_footprint.zig");
         var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
+        // A fenced or certified DAG can precede any materialized graph row.
+        // This handoff carries no enrollment for the successor source.
+        if (try @import("artifact_inventory.zig").requiresDagCohort(alloc, &read)) return false;
         const facts = try footprint.load(&read);
         // Protocol 14 carries direct vectors, never latent graph/generated/
         // resolver records. A graph-free catalog is not evidence of absence.

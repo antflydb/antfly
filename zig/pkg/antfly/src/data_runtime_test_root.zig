@@ -64,3 +64,43 @@ test "data runtime commit requirements activate prepared effects before source a
     try std.testing.expect(std.mem.indexOf(u8, encoded, "prepared-enrichments-batch-v1") != null);
     try std.testing.expectEqual(protocol.batch_prepared_enrichments_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, prepared));
 }
+
+test "data runtime commit requirements prepare seeds only where a packet is safe" {
+    const Request = @import("antfly_local_sources").storage_db_selected_root.db.types.BatchRequest;
+    const Server = runtime.DataServer;
+    const seeded: Request = .{ .writes = &.{.{ .key = "doc", .value = "{\"n\":1,\"_artifacts\":{\"notes\":{\"value\":\"x\"}}}" }} };
+    const plain: Request = .{ .writes = &.{.{ .key = "doc", .value = "{\"n\":1}" }} };
+    try std.testing.expect(try Server.seedPreparationEligible(std.testing.allocator, seeded));
+    // A mapped table's plain write is a candidate; only its owner can tell.
+    try std.testing.expect(!try Server.seedPreparationEligible(std.testing.allocator, plain));
+    try std.testing.expect(Server.seedPreparationCandidate(plain));
+    try std.testing.expect(!Server.seedPreparationCandidate(.{ .deletes = &.{"doc"} }));
+    inline for (.{ .write, .full_text, .enrichments, .full_index }) |level| {
+        var leveled = seeded;
+        leveled.sync_level = level;
+        try std.testing.expect(try Server.seedPreparationEligible(std.testing.allocator, leveled));
+    }
+    // `propose` acknowledges before a packet's guards are checked.
+    var proposed = seeded;
+    proposed.sync_level = .propose;
+    try std.testing.expect(!try Server.seedPreparationEligible(std.testing.allocator, proposed));
+    const seed_floor = @import("common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
+    try std.testing.expectEqual(seed_floor, try Server.requiredRaftBatchProtocolVersion(std.testing.allocator, proposed));
+    const escaped: Request = .{ .writes = &.{.{ .key = "doc", .value = "{\"\\u005fchunks\":{}}" }} };
+    try std.testing.expectEqual(seed_floor, try Server.requiredRaftBatchProtocolVersion(std.testing.allocator, escaped));
+    const nested: Request = .{ .writes = &.{.{ .key = "doc", .value = "{\"other\":{\"_chunks\":{}}}" }} };
+    try std.testing.expectEqual(try Server.requiredRaftBatchProtocolVersion(std.testing.allocator, plain), try Server.requiredRaftBatchProtocolVersion(std.testing.allocator, nested));
+    var direct = seeded;
+    direct.commit_requires = .direct_enrichments;
+    try std.testing.expect(!try Server.seedPreparationEligible(std.testing.allocator, direct));
+    var prepared = seeded;
+    prepared.prepared_enrichments_json = "{}";
+    try std.testing.expect(!try Server.seedPreparationEligible(std.testing.allocator, prepared));
+    var vote = seeded;
+    vote.transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } };
+    try std.testing.expect(try Server.seedPreparationEligible(std.testing.allocator, vote));
+    vote.transaction.?.prepare.source_purpose = @splat(2);
+    try std.testing.expect(!try Server.seedPreparationEligible(std.testing.allocator, vote));
+    vote.transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .committed, .commit_version = 1 } };
+    try std.testing.expect(!try Server.seedPreparationEligible(std.testing.allocator, vote));
+}

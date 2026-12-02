@@ -1702,6 +1702,8 @@ pub const IndexManager = struct {
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
+    /// Some enrichment maps a record field to its artifact seed.
+    cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
     status_only_index_configs: []types.IndexConfig,
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
@@ -6374,6 +6376,8 @@ pub const IndexManager = struct {
         const Entry = struct {
             name: []u8,
             content_type: []u8,
+            /// `enrichment_catalog.externallyMaintained`.
+            external: bool = false,
         };
 
         alloc: Allocator,
@@ -6400,6 +6404,11 @@ pub const IndexManager = struct {
                 }
             }
             return try alloc.dupe(u8, "application/octet-stream");
+        }
+
+        pub fn isExternal(self: AssetContentTypeSnapshot, name: []const u8) bool {
+            for (self.entries) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.external;
+            return false;
         }
     };
 
@@ -6431,7 +6440,7 @@ pub const IndexManager = struct {
                 u8,
                 if (entry.content_type.len > 0) entry.content_type else "text/plain",
             );
-            entries[initialized] = .{ .name = name, .content_type = content_type };
+            entries[initialized] = .{ .name = name, .content_type = content_type, .external = enrichment_catalog.externallyMaintained(entry) };
             initialized += 1;
         }
         std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
@@ -6484,6 +6493,7 @@ pub const IndexManager = struct {
         /// publication fence. Worker authorization never joins this epoch to
         /// generation numbers borrowed from the mutable manager.
         artifact_catalogs: ?@import("../artifact_inventory.zig").Catalogs = null,
+        seed_catalog: enrichment_catalog.SeedCatalog = .{},
         catalog_empty: [3]bool = @splat(false),
         publication_catalog_digests: [8][32]u8 = undefined,
         publication_catalog_digest_count: usize = 0,
@@ -6519,6 +6529,7 @@ pub const IndexManager = struct {
                 self.alloc.free(entry.value_ptr.*);
             }
             self.external_vector_spaces.deinit(self.alloc);
+            self.seed_catalog.deinit(self.alloc);
             if (self.group_sources) |*plan| plan.deinit();
             if (self.completion_plan) |*plan| plan.deinit();
             if (self.artifact_catalogs) |*catalogs| catalogs.deinit(self.alloc);
@@ -7168,10 +7179,13 @@ pub const IndexManager = struct {
                 return std.mem.lessThan(u8, lhs, rhs);
             }
         }.less);
+        var seed_catalog = try enrichment_catalog.SeedCatalog.init(alloc, self.enrichments.items);
+        errdefer seed_catalog.deinit(alloc);
         var result: WritePlanSnapshot = .{
             .alloc = alloc,
             .generation = self.writePlanGeneration(),
             .external_vector_spaces = external_spaces,
+            .seed_catalog = seed_catalog,
             .artifact_catalogs = .{ .indexes = catalog_indexes, .enrichments = catalog_enrichments, .resolvers = catalog_resolvers },
             .catalog_empty = .{ self.count() == 0, self.enrichments.items.len == 0, self.resolvers.items.len == 0 and self.retired_resolvers.items.len == 0 },
             .has_text_consumers = blk: {
@@ -7308,6 +7322,24 @@ pub const IndexManager = struct {
         try std.testing.expectEqual(first.generation() + 1, next.generation());
         try std.testing.expectEqual(@as(usize, 0), first.plan().dense_fields.len);
         try std.testing.expect(!first.plan().has_text_consumers);
+    }
+
+    test "seed catalog retains external source bindings across a producer replacement" {
+        const a = std.testing.allocator;
+        var manager = try IndexManager.init(a, ".");
+        defer manager.deinit();
+        try manager.enrichments.ensureUnusedCapacity(a, 1);
+        manager.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(a, .{ .name = "notes", .kind = .asset, .source_field = "", .content_type = "text/plain" }));
+        var before = try manager.acquireWritePlanSnapshot();
+        defer before.release();
+        manager.truncateEnrichments(0);
+        manager.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(a, .{ .name = "notes", .kind = .asset, .source_field = "body", .content_type = "text/plain" }));
+        _ = manager.write_plan_generation.fetchAdd(1, .release);
+        var after = try manager.acquireWritePlanSnapshot();
+        defer after.release();
+        try std.testing.expectEqualStrings("notes", before.plan().seed_catalog.external_assets.items[0].name);
+        try std.testing.expectEqual(@as(usize, 0), after.plan().seed_catalog.external_assets.items.len);
+        try std.testing.expectEqualStrings("body", after.plan().seed_catalog.getEnrichment(.asset, "notes").?.source_field);
     }
 
     test "schema view set reuses transient epoch without consulting the registry" {
@@ -7476,7 +7508,9 @@ pub const IndexManager = struct {
         return manager.hbcCachePolicy().target_bytes > 0;
     }
 
-    fn reopenDenseIndexStorage(self: *IndexManager, entry: *DenseIndex, path: []const u8) !void {
+    const DenseReopen = enum { existing, fresh };
+
+    fn reopenDenseIndexStorage(self: *IndexManager, entry: *DenseIndex, path: []const u8, reopen: DenseReopen) !void {
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
 
@@ -7520,7 +7554,7 @@ pub const IndexManager = struct {
             .cache = self.lsm_cache,
             .root_generation = self.lsm_root_generation,
             .native_catalog_sink = self.dense_main_native_catalog_sink,
-            .require_native_posting_authority = entry.native_physical_v2,
+            .require_native_posting_authority = entry.native_physical_v2 and reopen == .existing,
         });
         errdefer entry.index.close();
 
@@ -7596,7 +7630,10 @@ pub const IndexManager = struct {
         deleteIndexDirIfPresent(path);
         entry.ordinal_vector_ids.clearRetainingCapacity();
         entry.vector_ordinals.clearRetainingCapacity();
-        try self.reopenDenseIndexStorage(entry, path);
+        // The directory, and with it any native posting authority, is gone:
+        // a v2 index rebuilds that authority from this empty root, through
+        // the compatibility store, like any repair candidate.
+        try self.reopenDenseIndexStorage(entry, path, .fresh);
     }
 
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
@@ -12152,6 +12189,17 @@ pub const IndexManager = struct {
     // resumes on the next maintenance pass.
     const dense_link_repair_max_nodes: usize = 4096;
 
+    /// The caller has pinned a clean catalog entry with serving checkpoint debt.
+    /// Sealing the WAL and publishing CURRENT both change the files a native
+    /// backup must pin. Keep the backup -> index lock order of completion.
+    pub fn advanceDenseServingCheckpoint(self: *IndexManager, entry: *DenseIndex) !bool {
+        if (!self.native_backup_pin_mu.tryLock()) return true;
+        defer self.native_backup_pin_mu.unlock();
+        if (!entry.apply_mutex.tryLock()) return true;
+        defer entry.apply_mutex.unlock();
+        return entry.index.advanceServingCheckpoint();
+    }
+
     /// Completion-only lane: never admits a new build or performs optional
     /// tree repair. A busy mutation owner keeps the notification pending.
     pub fn publishCompletedDensePostingCheckpoints(self: *IndexManager) !OnlineVectorBlockPublicationResult {
@@ -13224,10 +13272,60 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, false, admission, null, null);
     }
 
+    /// A certified integrity-only promotion reuses the open physical graph and
+    /// every accepted contribution. Its physical adjacency rules are identical.
+    pub fn promoteDagPolicy(self: *IndexManager, store: anytype, cfg: types.IndexConfig) !bool {
+        self.catalog_mutex.lockExclusive();
+        defer self.catalog_mutex.unlockExclusive();
+        const entry = self.graphIndex(cfg.name) orelse return false;
+        if (coverageGenerationForConfig(entry.config) != coverageGenerationForConfig(cfg) or
+            !try @import("../../../api/index_metadata.zig").isDagPromotion(self.alloc, entry.config.config_json, cfg.config_json)) return false;
+        var runtime_store = try initRuntimeStore(self.alloc, store);
+        defer runtime_store.deinit();
+        {
+            var read = try runtime_store.store.beginRead();
+            defer read.abort();
+            try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&read);
+            const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) orelse return error.GraphConstraintNotReady;
+            try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+        }
+        const old = entry.config;
+        const json = try self.alloc.dupe(u8, cfg.config_json);
+        errdefer self.alloc.free(json);
+        entry.config.config_json = json;
+        entry.config.coverage_config_fingerprint = null;
+        errdefer entry.config = old;
+        try populateCoverageConfigFingerprint(self.alloc, &entry.config);
+        try self.persistCatalog(store);
+        self.alloc.free(old.config_json);
+        return true;
+    }
+
     /// Construct the new graph privately, then publish ownership transfer,
     /// old retirement and cleanup debt in the same transaction as admission.
     pub fn replaceGraphWithAtomicMutation(self: *IndexManager, store: anytype, old: []const u8, cfg: types.IndexConfig, admission: ?AtomicCatalogMutation, prepared: ?*?DetachedIndex) !void {
         try self.addWithOptions(store, cfg, true, admission, old, prepared);
+    }
+
+    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig) !void {
+        for (graph.edge_type_configs) |edge| {
+            if (edge.topology == .dag) break;
+        } else return;
+        var runtime_store = try initRuntimeStore(self.alloc, store);
+        defer runtime_store.deinit();
+        var read = try runtime_store.store.beginRead();
+        defer read.abort();
+        if (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) |namespace| {
+            if (@import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
+                return;
+            } else |err| if (err != error.GraphConstraintNotReady) return err;
+        }
+        // Hosted admission can wait for its metadata activation job. A native
+        // owner without a certificate has no such job to retry.
+        if (try @import("../../source_authority.zig").load(&read)) |owner| {
+            if (owner.kind == .native) return error.UnsupportedOperation;
+        }
+        return error.GraphConstraintNotReady;
     }
 
     /// Reserve only the unpublished physical namespace. Corpus construction
@@ -13261,6 +13359,7 @@ pub const IndexManager = struct {
         errdefer self.truncateResolvers(resolver_checkpoint);
         var stored = try indexConfigWithCoverageGeneration(self.alloc, self.io, cfg);
         errdefer stored.deinit(self.alloc);
+        try self.requireGraphAdmission(store, stored, validated);
         try self.stageGraphReplacementResolvers(old, stored, pending.value);
         const needs_producer_replay = validated.artifact_sources.len > 0 or for (self.resolvers.items[resolver_checkpoint..]) |resolver| {
             if (self.getEnrichmentByName(resolver.source_artifact) != null) break true;
@@ -16541,7 +16640,17 @@ pub const IndexManager = struct {
             if (entry.group_source_json.len > 0) break true;
         } else false;
         self.cached_has_group_sources.store(grouped, .release);
+        const mapped = for (self.enrichments.items) |entry| {
+            if (entry.seed_json.len > 0) break true;
+        } else false;
+        self.cached_has_seed_mappings.store(mapped, .release);
         self.cached_has_generated_enrichment_targets.store(value, .release);
+    }
+
+    /// Whether writes must run producer preparation to apply enrichment
+    /// field mappings (`seed: {field, ...}`), even at `sync_level: write`.
+    pub fn hasSeedMappings(self: *const IndexManager) bool {
+        return self.cached_has_seed_mappings.load(.acquire);
     }
     pub fn hasGroupSources(self: *const IndexManager) bool {
         return self.cached_has_group_sources.load(.acquire);
@@ -17173,6 +17282,11 @@ pub const IndexManager = struct {
                 const privacy = @import("../../../privacy/document.zig");
                 if (std.mem.eql(u8, entry.name, privacy.state_artifact_name) and
                     std.mem.eql(u8, entry.source_field, privacy.state_field)) continue;
+                // Externally maintained: only seeds write it.
+                if (enrichment_catalog.externallyMaintained(entry)) {
+                    asset_emitted[entry_index] = true;
+                    continue;
+                }
                 if (!emit_final_pass and entry.source_artifact_name.len > 0) {
                     var upstream_pending = false;
                     for (self.enrichments.items, 0..) |candidate, candidate_index| {
@@ -17523,6 +17637,32 @@ pub const IndexManager = struct {
             var retained: usize = 0;
             for (requests.items) |request| {
                 if (!enrichment_types.appliesToDocument(request, doc_key)) {
+                    enrichment_types.freeGeneratedRequest(alloc, request);
+                    continue;
+                }
+                requests.items[retained] = request;
+                retained += 1;
+            }
+            requests.shrinkRetainingCapacity(retained);
+        }
+        // Artifact seed field mappings ride with the request so preparation
+        // can derive seeds from the pinned catalog without live lookups.
+        for (requests.items) |*request| {
+            if (request.seed_mapping_json.len != 0) continue;
+            const cfg = switch (request.kind) {
+                .asset => self.getEnrichment(.asset, enrichment_types.requestArtifactName(request.*)),
+                .chunk_text => self.getEnrichment(.chunk, enrichment_types.requestArtifactName(request.*)),
+                .dense_embedding, .sparse_embedding => self.getEnrichment(.embedding, enrichment_types.requestEmbeddingName(request.*)),
+            } orelse continue;
+            if (cfg.seed_json.len == 0) continue;
+            request.seed_mapping_json = try alloc.dupe(u8, cfg.seed_json);
+        }
+        // An output whose mapping waits for its seed (`on_missing: pending`)
+        // is never planned while the document lacks the mapped field.
+        if (doc_key.len > 0) {
+            var retained: usize = 0;
+            for (requests.items) |request| {
+                if (try @import("../artifact_seeds.zig").pendingMappingUnsatisfied(alloc, request.seed_mapping_json, doc_value)) {
                     enrichment_types.freeGeneratedRequest(alloc, request);
                     continue;
                 }
@@ -21796,7 +21936,8 @@ pub const IndexManager = struct {
                     .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
                     .profile_timings = false,
                     .profile_working_set = false,
-                    .store_documents = false,
+                    // A versioned index resolves liveness by stored id.
+                    .store_documents = entry.persistent.versioned,
                 },
             };
             _ = try entry.persistent.indexSegmentFromSinkBuilder(&build_ctx, buildTextSegmentIntoSink);
@@ -23441,7 +23582,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var mapped_docs = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
@@ -23656,7 +23797,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var mapped_docs = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
@@ -25868,6 +26009,7 @@ pub const IndexManager = struct {
                 var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
                 var graph_cfg_moved = false;
                 errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
+                try self.requireGraphAdmission(store, cfg, graph_cfg);
                 // Fence legacy writers before backfill or any prepared source
                 // can publish the new private expiry accelerator namespace.
                 if (!read_only and graph_cfg.ttl_duration_ns != 0)
@@ -25911,7 +26053,7 @@ pub const IndexManager = struct {
                 var cloned_cfg_moved = false;
                 errdefer if (!cloned_cfg_moved) cloned_cfg.deinit(self.alloc);
 
-                var index = try graph_mod.GraphIndex.openWithPrivateStores(self.alloc, zforward, zreverse, cloned_cfg.name, .{
+                var index = try graph_mod.GraphIndex.openCatalogProjection(self.alloc, zforward, zreverse, cloned_cfg.name, .{
                     .managed_ownership_range = true,
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
@@ -27308,6 +27450,17 @@ pub const IndexManager = struct {
             try enrichment_config_validation.validatePublicConfig(self.alloc, public);
             if (cfg.group_source_json.len > 0) return;
         }
+        if (enrichment_catalog.externallyMaintained(cfg)) {
+            // Nothing derives it: no producer options, generation policy or
+            // full-text projection apply.
+            if (cfg.execution_json.len > 0 or cfg.full_text_index) return error.InvalidEnrichmentConfig;
+            if (cfg.seed_json.len > 0) {
+                var arena = std.heap.ArenaAllocator.init(self.alloc);
+                defer arena.deinit();
+                _ = try @import("../artifact_seeds.zig").parseMapping(arena.allocator(), cfg.seed_json);
+            }
+            return;
+        }
         const consumes_asset_artifact = cfg.source_artifact_name.len > 0;
         if (cfg.source_field.len == 0 and cfg.source_template.len == 0 and !consumes_asset_artifact) return error.InvalidEnrichmentConfig;
         if (cfg.execution_json.len > 0) _ = try enrichment_types.parseExecutionPolicyJson(self.alloc, cfg.execution_json);
@@ -27318,6 +27471,9 @@ pub const IndexManager = struct {
                 if (cfg.source_artifact_name.len > 0 and self.getEnrichment(.asset, cfg.source_artifact_name) == null) {
                     return error.InvalidEnrichmentConfig;
                 }
+                // An externally maintained asset has no publication receipt;
+                // its chunks bind to the output's content digest instead
+                // (`requireLocalAssetSource`, `readExternalUpstream`).
             },
             .embedding => {
                 if (cfg.source_artifact_name.len > 0 and self.getEnrichment(.chunk, cfg.source_artifact_name) == null and self.assetGroupRoot(cfg.source_artifact_name).len == 0) {
@@ -27334,6 +27490,9 @@ pub const IndexManager = struct {
                     try validateContextSourcesConfig(self.alloc, cfg);
                     try self.rejectContextSourceFeedback(cfg);
                 }
+                // An externally maintained upstream has no publication
+                // receipt; its consumers bind to its output bytes instead
+                // (`readExternalUpstream`, `validateLocalSourceFence`).
                 if (cfg.source_artifact_name.len > 0) {
                     // Asset-consumes-asset: the upstream chain must resolve
                     // to admitted assets and terminate without revisiting
@@ -29027,7 +29186,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var cursor = try self.alloc.dupe(u8, lower);
@@ -29130,7 +29289,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var writes = std.ArrayListUnmanaged(sparse_mod.SparseWrite).empty;
@@ -37518,6 +37677,41 @@ fn appendCatalogConfig(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: 
     try appendU64(out, alloc, coverageGenerationForConfig(cfg));
 }
 
+/// Build the proposed index catalog from one snapshot without opening the
+/// new projection. Preserve the generations and order of unrelated indexes.
+pub fn catalogWithGraphDeclaration(alloc: Allocator, existing: []const u8, candidate: types.IndexConfig) ![]u8 {
+    if (candidate.kind != .graph or candidate.coverage_generation == 0) return error.InvalidIndexConfig;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "AIDX");
+    try appendU32(&out, alloc, 2);
+    try appendU32(&out, alloc, 0);
+    var count: u32 = 0;
+    var found = false;
+    if (existing.len != 0) {
+        var entries = try @import("../artifact_catalog_view.zig").Iterator.init(existing);
+        while (entries.remaining != 0) {
+            const start = entries.offset;
+            const entry = (try entries.next()).?;
+            count += 1;
+            if (!std.mem.eql(u8, entry.name, candidate.name)) {
+                try out.appendSlice(alloc, existing[start..entries.offset]);
+                continue;
+            }
+            if (found or entry.kind != @backingInt(types.IndexKind.graph)) return error.InvalidIndexConfig;
+            try appendCatalogConfig(&out, alloc, candidate);
+            found = true;
+        }
+        _ = try entries.next();
+    }
+    if (!found) {
+        count += 1;
+        try appendCatalogConfig(&out, alloc, candidate);
+    }
+    std.mem.writeInt(u32, out.items[8..12], count, .little);
+    return out.toOwnedSlice(alloc);
+}
+
 fn serializeCatalog(alloc: Allocator, manager: *const IndexManager) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
@@ -38397,11 +38591,13 @@ fn enrichmentFromPublic(alloc: Allocator, cfg: types.EnrichmentConfig) !enrichme
         .neighbor_context_json = neighbor_context_json,
         .context_sources_json = context_sources_json,
         .execution_json = execution_json,
+        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
     };
 }
 
 fn internalEnrichmentConfigsEqual(alloc: Allocator, a: enrichment_catalog.EnrichmentConfig, b: enrichment_catalog.EnrichmentConfig) !bool {
     return a.kind == b.kind and
+        std.mem.eql(u8, a.seed_json, b.seed_json) and
         std.mem.eql(u8, a.group_source_json, b.group_source_json) and
         std.mem.eql(u8, a.prior_context_json, b.prior_context_json) and
         std.mem.eql(u8, a.name, b.name) and
@@ -38461,6 +38657,7 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         .producer_json = if (cfg.group_source_json.len > 0) "" else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
         .neighbor_context = neighbor_context,
         .context_sources_json = if (cfg.context_sources_json.len > 0) try alloc.dupe(u8, cfg.context_sources_json) else "",
+        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
         .execution = execution,
     };
     errdefer out.deinit(alloc);
@@ -38481,6 +38678,8 @@ fn parsePublicExecutionConfig(alloc: Allocator, execution_json: []const u8) !typ
     const policy = try enrichment_types.parseExecutionPolicyJson(alloc, execution_json);
     return .{
         .max_output_tokens_per_item = policy.max_output_tokens_per_item,
+        .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+        .max_ocr_recovery_regions = policy.max_ocr_recovery_regions,
         .batch_items = if (policy.batch_items) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
         .batch_bytes = if (policy.batch_bytes) |value| std.math.cast(u64, value) orelse return error.InvalidEnrichmentConfig else null,
         .max_document_pages = if (policy.max_document_pages) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
@@ -39811,6 +40010,15 @@ pub fn graphConfigConsumesArtifact(alloc: Allocator, raw: []const u8, artifact_n
 }
 
 pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
+    return parseGraphConfigInternal(alloc, raw, false);
+}
+
+/// Reject duplicate type names before deriving immutable constraint domains.
+pub fn parseGraphActivationConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
+    return parseGraphConfigInternal(alloc, raw, true);
+}
+
+fn parseGraphConfigInternal(alloc: Allocator, raw: []const u8, require_unique_names: bool) !GraphConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = false });
     defer parsed.deinit();
     const root = parsed.value;
@@ -39879,6 +40087,7 @@ pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
     };
     if (edge_types != .array) return error.InvalidIndexConfig;
 
+    const check_names = require_unique_names or @import("../../../api/index_metadata.zig").hasDagEdgeType(edge_types);
     const configs = try alloc.alloc(graph_mod.EdgeTypeConfig, edge_types.array.items.len);
     var initialized: usize = 0;
     errdefer {
@@ -39889,6 +40098,8 @@ pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
         alloc.free(configs);
     }
 
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(alloc);
     for (edge_types.array.items, 0..) |item, i| {
         if (item != .object) return error.InvalidIndexConfig;
         var fields = item.object.iterator();
@@ -39901,20 +40112,24 @@ pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
         const name = item.object.get("name") orelse return error.InvalidIndexConfig;
         if (name != .string) return error.InvalidIndexConfig;
 
+        if (check_names and (try names.getOrPut(alloc, name.string)).found_existing) return error.InvalidIndexConfig;
         const topology = if (item.object.get("topology")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             if (std.mem.eql(u8, value.string, "graph")) break :blk graph_mod.TopologyMode.graph;
             if (std.mem.eql(u8, value.string, "tree")) break :blk graph_mod.TopologyMode.tree;
+            if (name.string.len != 0 and std.mem.eql(u8, value.string, "dag")) break :blk graph_mod.TopologyMode.dag;
             return error.InvalidIndexConfig;
         } else graph_mod.TopologyMode.graph;
 
+        const owned_name = try alloc.dupe(u8, name.string);
+        errdefer alloc.free(owned_name);
         const field_name = if (item.object.get("field")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             break :blk try alloc.dupe(u8, value.string);
         } else null;
 
         configs[i] = .{
-            .name = try alloc.dupe(u8, name.string),
+            .name = owned_name,
             .field_name = field_name,
             .topology = topology,
         };
@@ -40346,6 +40561,28 @@ fn parseGraphAlgebraicSemiringTraversal(root: std.json.Value) !bool {
         return enabled.bool;
     }
     return true;
+}
+
+test "graph config parses DAG declarations while standalone projections reject them" {
+    const alloc = std.testing.allocator;
+    const config =
+        \\{"edge_types":[{"name":"mentions","field":"refs","topology":"dag"},{"name":"parent","topology":"tree"},{"name":"related"}]}
+    ;
+    var declared = try parseGraphConfig(alloc, config);
+    defer declared.deinit(alloc);
+    try std.testing.expectEqual(graph_mod.TopologyMode.dag, declared.edge_type_configs[0].topology);
+    var activation = try parseGraphActivationConfig(alloc, config);
+    defer activation.deinit(alloc);
+    try std.testing.expectEqual(graph_mod.TopologyMode.dag, activation.edge_type_configs[0].topology);
+    try std.testing.expectEqualStrings("refs", activation.edge_type_configs[0].field_name.?);
+    try std.testing.expectEqual(graph_mod.TopologyMode.tree, activation.edge_type_configs[1].topology);
+    try std.testing.expectEqual(graph_mod.TopologyMode.graph, activation.edge_type_configs[2].topology);
+    try std.testing.expectError(error.GraphConstraintNotReady, graph_mod.GraphIndex.openWithPrivateStores(alloc, "unused-out", "unused-in", "g", .{
+        .edge_type_configs = activation.edge_type_configs,
+    }));
+    try std.testing.expectError(error.InvalidIndexConfig, parseGraphActivationConfig(alloc,
+        \\{"edge_types":[{"name":"mentions","topology":"dag"},{"name":"mentions"}]}
+    ));
 }
 
 test "graph config declares algebraic provenance semiring traversal law" {
@@ -50224,6 +50461,29 @@ test "production external scorers use bounded cache-first artifact batches" {
         );
         try std.testing.expectEqual(expected.vector_id, hit.vector_id);
         try std.testing.expectApproxEqRel(expected.distance, hit.distance, 0.000001);
+    }
+
+    // A hit can be far from the membership boundary and still need its
+    // public score completed. Check the hot and cold external scorer paths.
+    for ([_]usize{ 1, 100, 1, candidate_count }) |limit| {
+        var scored = try entry.index.searchProfiledRequest(.{
+            .query = &early_stop_query,
+            .k = limit,
+            .rerank_k = 1, // Residual filters can promote any returned candidate.
+            .exact_result_scores = true,
+            .search_width = @intCast(candidate_count),
+            .load_metadata = false,
+            .filter_ids = candidate_ids,
+        });
+        defer scored.results.deinit();
+        try std.testing.expectEqual(@min(limit, candidate_count - 1), scored.results.getHits().len);
+        try std.testing.expect(scored.profile.rerank_max_batch_size <= 128);
+        for (scored.results.getHits()) |hit| {
+            const row = std.mem.indexOfScalar(u64, candidate_ids, hit.vector_id) orelse return error.UnexpectedMember;
+            const expected = vector_mod.distance(&early_stop_query, vectors[row * dims ..][0..dims], .l2_squared);
+            try std.testing.expectEqual(@as(f32, 0), hit.error_bound);
+            try std.testing.expectApproxEqRel(expected, hit.distance, 0.000001);
+        }
     }
 
     const Residual = struct {

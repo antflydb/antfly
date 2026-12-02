@@ -141,17 +141,26 @@ pub const Context = struct {
         _ = try std.fmt.hexToBytes(&digest, metadata.checksum);
         return .{ .id = try a.dupe(u8, metadata.artifact_id), .bytes = std.math.cast(usize, metadata.byte_len) orelse return error.DocumentOutputTooLarge, .sha256 = digest };
     }
-    pub const Collection = struct { deleted: usize, more: bool };
+    pub const Collection = struct { deleted: usize, more: bool, removed: bool = false };
+
+    /// Delay before installing the artifact-store retirement fence and
+    /// collecting the marker. In-flight storage IO can outlast a worker lease.
+    pub const late_upload_quarantine_ms: u64 = 2 * std.time.ms_per_hour;
 
     /// Called by the maintenance owner, with a bounded payload deletion budget.
-    /// Persist the tombstone before touching any artifact. Never delete the
-    /// metadata marker: a stale uploader may still finish after this pass.
+    /// Persist the retirement before touching any artifact. The metadata
+    /// marker stays while a stale uploader may still finish; after the
+    /// quarantine, a sweep that finds nothing deletes it. Run ids are random
+    /// and never reused, so nothing else needs the marker.
     pub fn collectExpired(self: *Context, a: A, id: []const u8, owner: []const u8, limit: usize) !Collection {
         if (limit == 0 or limit > 65536) return error.InvalidArtifactEnumerationLimit;
         try self.checkAuthority();
         const store = try self.interface();
         const record = try store.retire(a, id, owner, self.now_fn());
+        const quarantined = self.now_fn() >= record.retention_until_ms +| late_upload_quarantine_ms;
         if (record.attempt == 0) {
+            // Never claimed, so nothing was uploaded.
+            if (quarantined) return .{ .deleted = 0, .more = false, .removed = try self.removeOrDefer(id, owner) };
             try self.metadata.deferDocumentCollection(id, owner, self.leadership_term, self.now_fn() +| 60_000);
             return .{ .deleted = 0, .more = false };
         }
@@ -170,6 +179,15 @@ pub const Context = struct {
             }
         };
         var collector: Collector = .{ .context = self, .domain = domain(id, owner), .cutoff = cutoff };
+        // An empty inventory cannot exclude an already authorized upload.
+        // Fence its attempt at the storage boundary before the final sweep.
+        const fenced = if (quarantined) blk: {
+            self.artifacts.retireScopedUploads(collector.domain, record.attempt, self.cancellation) catch |err| switch (err) {
+                error.ArtifactUploadRetirementUnsupported => break :blk false,
+                else => return err,
+            };
+            break :blk true;
+        } else false;
         var more = false;
         self.artifacts.visitScopedUploads(collector.domain, .{
             .ptr = &collector,
@@ -185,9 +203,25 @@ pub const Context = struct {
             try self.checkAuthority();
             try self.artifacts.cleanupRetiredScopedTemporaries(collector.domain, cutoff, self.cancellation);
             try self.artifacts.reclaimRetiredScopedInventory(collector.domain, 0, cutoff, self.cancellation);
+            if (fenced and collector.deleted == 0) return .{ .deleted = 0, .more = false, .removed = try self.removeOrDefer(id, owner) };
             try self.metadata.deferDocumentCollection(id, owner, self.leadership_term, self.now_fn() +| 60_000);
         }
         return .{ .deleted = collector.deleted, .more = more };
+    }
+
+    /// Delete the retired marker, or defer while the cluster cannot decode
+    /// job-state deletion (or the row changed under us).
+    fn removeOrDefer(self: *Context, id: []const u8, owner: []const u8) !bool {
+        try self.checkAuthority();
+        const removed = self.metadata.removeRetiredDocument(id, owner, self.leadership_term) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => {
+                try self.metadata.deferDocumentCollection(id, owner, self.leadership_term, self.now_fn() +| jobs.deletion_retry_ms);
+                return false;
+            },
+            else => return err,
+        };
+        if (!removed) try self.metadata.deferDocumentCollection(id, owner, self.leadership_term, self.now_fn() +| 60_000);
+        return removed;
     }
     fn get(raw: *anyopaque, a: A, ref: runs.Ref, max_bytes: usize) ![]u8 {
         const self: *Context = @ptrCast(@alignCast(raw));
@@ -373,6 +407,23 @@ test "document artifact run retention collects bounded namespaces after restart 
         defer late.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), (try context.collectExpired(work, "expiring", "alice", 1)).deleted);
         try std.testing.expectError(error.DocumentRunExpired, store.claim(work, "expiring", "alice", identity, Clock.value, 1000));
+        // Inside the quarantine an empty sweep keeps the marker.
+        const kept = try context.collectExpired(work, "expiring", "alice", 1);
+        try std.testing.expect(!kept.removed);
+        try std.testing.expect((try metadata.load(work, "expiring", "alice")) != null);
+        // After it, an empty sweep deletes the marker; the id stays unusable.
+        Clock.value = expires + Context.late_upload_quarantine_ms;
+        const full_store = context.artifacts;
+        var unfenced = full_store.vtable.*;
+        unfenced.retire_scoped_uploads = null;
+        context.artifacts.vtable = &unfenced;
+        try std.testing.expect(!(try context.collectExpired(work, "expiring", "alice", 1)).removed);
+        context.artifacts = full_store;
+        const final = try context.collectExpired(work, "expiring", "alice", 1);
+        try std.testing.expect(final.removed);
+        try std.testing.expectError(error.ArtifactUploadAttemptRetired, context.artifacts.putScoped(upload, "delayed", .none));
+        try std.testing.expect((try metadata.load(work, "expiring", "alice")) == null);
+        try std.testing.expectError(error.DocumentRunNotFound, store.claim(work, "expiring", "alice", identity, Clock.value, 1000));
     }
 }
 
@@ -451,6 +502,8 @@ pub const SharedJobStateTestBackend = struct {
     term: u64 = 1,
     partitioned: bool = false,
     lose_receipt: bool = false,
+    /// Models a cluster whose voters do not all decode job-state deletion.
+    deletions_unsupported: bool = false,
     fn get(raw: *anyopaque, a: A, key: []const u8) !?[]u8 {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.partitioned) return error.NotLeader;
@@ -484,7 +537,10 @@ pub const SharedJobStateTestBackend = struct {
             const hash = @import("../metadata/job_state.zig").digest(bytes);
             if (expected == null or !std.mem.eql(u8, &hash, expected.?)) return false;
         } else if (expected != null) return false;
-        try txn.put(key, value);
+        if (@import("../metadata/job_state.zig").isDeletion(key, value)) {
+            if (self.deletions_unsupported) return error.TableTopologyProtocolUpgradeRequired;
+            try txn.delete(key);
+        } else try txn.put(key, value);
         try txn.commit();
         committed = true;
         if (self.lose_receipt) {

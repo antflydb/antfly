@@ -763,6 +763,7 @@ pub const CatalogService = struct {
             .rerank_terms => {
                 out.rerank_terms = plan.derived_output_actions.rerank_terms == .recompute;
             },
+            .named => {},
         }
         return out;
     }
@@ -913,6 +914,11 @@ pub const CatalogService = struct {
         const namespace = try self.resolveTableNamespaceAlloc(table_name);
         defer self.alloc.free(namespace);
         return try self.buildNamespaceWithCancellation(namespace, cancellation);
+    }
+
+    /// See `namedEnrichmentCountsJsonImpl`.
+    pub fn namedEnrichmentCountsJsonAlloc(self: *CatalogService, alloc: Allocator, namespace: []const u8, indexes_json: []const u8, from_key: []const u8, limit: usize) ![]u8 {
+        return namedEnrichmentCountsJsonImpl(self, alloc, namespace, indexes_json, from_key, limit);
     }
 
     pub fn tableBuildStatus(self: *CatalogService, table_name: []const u8) !catalog_types.BuildStatus {
@@ -2429,6 +2435,8 @@ const EnrichmentCompletion = struct {
     chunk_embeddings_pending_documents: u64 = 0,
     rerank_terms_complete: bool = true,
     rerank_terms_pending_documents: u64 = 0,
+    named_complete: bool = true,
+    named_pending_documents: u64 = 0,
 };
 
 fn chooseActiveEnrichmentStage(
@@ -2438,6 +2446,8 @@ fn chooseActiveEnrichmentStage(
     for (pipeline.slice()) |spec| {
         if (!isStageComplete(completion, spec.stage)) return spec.stage;
     }
+    // Named enrichments are declared per table, not by namespace policy.
+    if (!completion.named_complete) return .named;
     return null;
 }
 
@@ -2458,6 +2468,7 @@ fn pendingDocumentsForStage(completion: EnrichmentCompletion, active_stage: ?cat
         .chunk_preview => completion.chunk_preview_pending_documents,
         .chunk_embeddings => completion.chunk_embeddings_pending_documents,
         .rerank_terms => completion.rerank_terms_pending_documents,
+        .named => completion.named_pending_documents,
     };
 }
 
@@ -2467,6 +2478,7 @@ fn isStageComplete(completion: EnrichmentCompletion, stage: catalog_types.Enrich
         .chunk_preview => completion.chunk_preview_complete,
         .chunk_embeddings => completion.chunk_embeddings_complete,
         .rerank_terms => completion.rerank_terms_complete,
+        .named => completion.named_complete,
     };
 }
 
@@ -2523,6 +2535,100 @@ fn enrichmentCompletionAlloc(
     return result;
 }
 
+/// Named enrichment counts for migration and readiness (#1791): one page
+/// of the published HEAD's documents in key order from `from_key`, with
+/// per-declaration origin and pending counts, plus the table-wide count of
+/// documents awaiting generation. Unpublished WAL writes are not included.
+fn namedEnrichmentCountsJsonImpl(self: *CatalogService, alloc: Allocator, namespace: []const u8, indexes_json: []const u8, from_key: []const u8, limit: usize) ![]u8 {
+    const named_outputs = @import("../enrichment/named_outputs.zig");
+    var declarations = try @import("named_enrichments.zig").parseAlloc(alloc, indexes_json);
+    defer declarations.deinit(alloc);
+    const tallies = try alloc.alloc(named_outputs.Tally, declarations.configs.len);
+    defer alloc.free(tallies);
+    @memset(tallies, .{});
+    var next: ?[]u8 = null;
+    defer if (next) |key| alloc.free(key);
+    var documents: u64 = 0;
+    var pending_documents: u64 = 0;
+    const head_version = self.progress.getHead(namespace) catch |err| switch (err) {
+        error.FileNotFound => 0,
+        else => return err,
+    };
+    if (head_version != 0) scan: {
+        const pin = try self.facts_read_leases.acquire(self.progress, namespace, head_version);
+        const ReadCheck = struct {
+            pin: read_lease.Lease,
+            fn check(ptr: *const anyopaque) !void {
+                try @as(*const @This(), @ptrCast(@alignCast(ptr))).pin.check();
+            }
+            fn cancelled(ptr: *const anyopaque) bool {
+                check(ptr) catch return true;
+                return false;
+            }
+        };
+        const check = ReadCheck{ .pin = pin };
+        const token = CancellationToken{ .ptr = &check, .check_fn = ReadCheck.check, .is_cancelled_fn = ReadCheck.cancelled };
+        var manifest = try self.manifests.getAlloc(namespace, head_version);
+        defer manifest.deinit(self.alloc);
+        if (isExternalManifest(manifest)) break :scan;
+        const idx = findArtifactIndex(manifest, .document_facts) orelse return error.DocumentFactsNotFound;
+        var reads: u64 = (builder_mod.GraphBuildLimits{}).max_input_bytes;
+        var writes: u64 = 0;
+        var pages = graph_page_store.PageStore{
+            .domain = graph_page_store.PageStore.namespaceDomain(namespace),
+            .artifacts = self.artifacts,
+            .remaining_read_bytes = &reads,
+            .remaining_write_bytes = &writes,
+            .cancellation = token,
+        };
+        const root = try document_facts.loadRoot(alloc, &pages, manifest.artifacts[idx]);
+        pending_documents = if (root.named_format) root.named_pending_count else 0;
+        var cursor = try graph_page_tree.Cursor.init(alloc, pages.store(), root.page, from_key, null);
+        defer cursor.deinit();
+        const page_limit = @max(limit, 1);
+        while (try cursor.next()) |record| {
+            try token.check();
+            if (documents == page_limit) {
+                next = try alloc.dupe(u8, record.key);
+                break;
+            }
+            const body = try document_facts.readRecordBodyAlloc(alloc, &pages, record);
+            defer alloc.free(body);
+            try named_outputs.tally(alloc, declarations, body, tallies);
+            documents += 1;
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    try json.beginObject();
+    try json.objectField("head_version");
+    try json.write(head_version);
+    try json.objectField("documents");
+    try json.write(documents);
+    try json.objectField("next");
+    try json.write(next);
+    try json.objectField("pending_documents");
+    try json.write(pending_documents);
+    try json.objectField("enrichments");
+    try json.beginArray();
+    for (declarations.configs, tallies) |cfg, count| {
+        try json.beginObject();
+        try json.objectField("name");
+        try json.write(cfg.name);
+        try json.objectField("kind");
+        try json.write(@tagName(cfg.kind));
+        inline for (.{ "seeded", "generated", "external", "pending", "failed" }) |field| {
+            try json.objectField(field);
+            try json.write(@field(count, field));
+        }
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+    return out.toOwnedSlice();
+}
+
 fn isExternalManifest(manifest: manifest_mod.Manifest) bool {
     const source = manifest.base_source orelse return false;
     return switch (source) {
@@ -2538,14 +2644,19 @@ fn enrichmentCompletionFromFactsAlloc(
     policy: catalog_types.NamespacePolicy,
     indexes_json: []const u8,
 ) !EnrichmentCompletion {
-    if (!policy.enrichment_enabled and !policy.chunk_preview_enabled and
-        !policy.chunk_embeddings_enabled and !policy.rerank_terms_enabled) return .{};
-    var pending: [4]u64 = root.counts[3..7].*;
+    const builtin_enabled = policy.enrichment_enabled or policy.chunk_preview_enabled or
+        policy.chunk_embeddings_enabled or policy.rerank_terms_enabled;
+    // Tables without named enrichments carry no named facts; skip the parse.
+    const named_declared = std.mem.indexOf(u8, indexes_json, "\"enrichments\"") != null;
+    if (!builtin_enabled and !named_declared) return .{};
+    var pending: [4]u64 = if (builtin_enabled) root.counts[3..7].* else @splat(0);
+    var named_pending: u64 = if (root.named_format) root.named_pending_count else 0;
     if (try document_facts_builder.needsRebuild(alloc, root, policy, indexes_json)) {
         // Only a real change to facts semantics needs bodies. Stream that
         // exceptional read with bounded memory and the same admission budget
         // as publication, rather than rebuilding a second document array.
         pending = @splat(0);
+        named_pending = 0;
         var context = try document_facts_builder.Context.init(alloc, policy, indexes_json);
         defer context.deinit();
         var cursor = try graph_page_tree.Cursor.init(alloc, pages.store(), root.page, "", null);
@@ -2562,9 +2673,12 @@ fn enrichmentCompletionFromFactsAlloc(
                 .last_lsn = fact.last_lsn,
                 .last_timestamp_ns = fact.last_timestamp_ns,
             });
-            for (&pending, 0..) |*value, bit| {
-                if (flags.pending & (@as(u4, 1) << @intCast(bit)) != 0) value.* += 1;
+            if (builtin_enabled) {
+                for (&pending, 0..) |*value, bit| {
+                    if (flags.pending & (@as(u4, 1) << @intCast(bit)) != 0) value.* += 1;
+                }
             }
+            if (flags.named_pending) named_pending += 1;
             count += 1;
         }
         if (count != root.document_count) return error.InvalidDocumentFactsRoot;
@@ -2578,7 +2692,50 @@ fn enrichmentCompletionFromFactsAlloc(
         .chunk_embeddings_pending_documents = pending[2],
         .rerank_terms_complete = pending[3] == 0,
         .rerank_terms_pending_documents = pending[3],
+        .named_complete = named_pending == 0,
+        .named_pending_documents = named_pending,
     };
+}
+
+test "serverless catalog schedules named enrichments from facts after builtin stages" {
+    const alloc = std.testing.allocator;
+    const pipeline = enrichment_pipeline.builtinPipelineForPolicy(.{ .enrichment_enabled = true });
+    try std.testing.expectEqual(catalog_types.EnrichmentStage.lexical_sparse, chooseActiveEnrichmentStage(pipeline, .{ .lexical_sparse_complete = false, .named_complete = false }).?);
+    try std.testing.expectEqual(catalog_types.EnrichmentStage.named, chooseActiveEnrichmentStage(pipeline, .{ .named_complete = false }).?);
+    try std.testing.expect(chooseActiveEnrichmentStage(pipeline, .{}) == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/named-completion", .{tmp.sub_path});
+    defer alloc.free(path);
+    var fs = try artifacts_mod.FsStore.init(alloc, path);
+    var artifacts = fs.artifactStore();
+    defer artifacts.deinit();
+    var reads: u64 = 1024 * 1024;
+    var writes: u64 = 1024 * 1024;
+    var pages = graph_page_store.PageStore{
+        .domain = graph_page_store.PageStore.namespaceDomain("docs"),
+        .attempt = @splat(1),
+        .artifacts = &artifacts,
+        .remaining_read_bytes = &reads,
+        .remaining_write_bytes = &writes,
+    };
+    const indexes = "{\"enrichments\":[{\"name\":\"title_copy\",\"kind\":\"asset\",\"field\":\"title\",\"content_type\":\"text/plain\"}]}";
+    const docs = [_]query_mod.QueryMaterializedDocument{
+        .{ .doc_id = @constCast("a"), .body = @constCast("{\"title\":\"alpha\"}"), .last_lsn = 1, .last_timestamp_ns = 1 },
+        .{ .doc_id = @constCast("b"), .body = @constCast("{\"other\":1}"), .last_lsn = 2, .last_timestamp_ns = 2 },
+    };
+    const published = try document_facts_builder.publishAlloc(alloc, &pages, null, &docs, null, .{}, indexes, 2);
+    defer alloc.free(published.artifact_id);
+    defer alloc.free(published.checksum);
+    const root = try document_facts.loadRoot(alloc, &pages, published);
+    try std.testing.expect(root.named_format);
+    const completion = try enrichmentCompletionFromFactsAlloc(alloc, &pages, root, .{}, indexes);
+    // Only the document with an input is pending; no builtin stage is enabled.
+    try std.testing.expect(!completion.named_complete);
+    try std.testing.expectEqual(@as(u64, 1), completion.named_pending_documents);
+    try std.testing.expect(completion.lexical_sparse_complete);
+    try std.testing.expectEqual(catalog_types.EnrichmentStage.named, chooseActiveEnrichmentStage(enrichment_pipeline.builtinPipelineForPolicy(.{}), completion).?);
 }
 
 test "serverless catalog facts completion uses exact counters and authoritative policy refresh" {

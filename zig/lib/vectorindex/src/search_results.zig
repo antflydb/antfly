@@ -51,6 +51,9 @@ pub const ApproxSearchResult = struct {
     vector_id: u64,
     distance: f32,
     error_bound: f32 = 0,
+    /// RaBitQ can clamp an estimated interval to zero at a metric endpoint.
+    /// Only an authoritative scorer can complete a public result.
+    source_scored: bool = false,
     /// The score interval comes from the deterministic float16 projection
     /// plane, so rerank need not fetch that same projection again.
     bounded_projection: bool = false,
@@ -270,6 +273,7 @@ pub const ApproxSearchResults = struct {
 
     pub fn addResult(self: *ApproxSearchResults, vector_id: u64, dist: f32, error_bound: f32) void {
         const candidate = ApproxSearchResult{
+            .source_scored = error_bound == 0,
             .vector_id = vector_id,
             .distance = dist,
             .error_bound = error_bound,

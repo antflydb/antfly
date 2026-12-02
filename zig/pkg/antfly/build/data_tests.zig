@@ -45,6 +45,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_data_runtime_default_filters = [_][]const u8{
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
+        "raft DAG",
+        "DAG write owner discovery",
+        "hosted DAG activation",
         "data raft ordered history",
         "data raft source plan",
         "data raft source scope",

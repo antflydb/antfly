@@ -567,31 +567,7 @@ const ModelExecutionIdentity = struct {
     }
 };
 
-fn immutableAntflyModel(model: ?[]const u8) bool {
-    const raw = model orelse return false;
-    const name = if (std.mem.startsWith(u8, raw, "hf:")) raw[3..] else raw;
-    const separator = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
-    const revision = name[separator + 1 ..];
-    if (revision.len != 40 and revision.len != 64) return false;
-    for (revision) |c| if (!std.ascii.isHex(c)) return false;
-    // Only registry references enforce the revision at model selection. A
-    // mutable directory or friendly alias named "model@<sha>" is not a pin.
-    const reference = name[0..separator];
-    const slash = std.mem.indexOfScalar(u8, reference, '/') orelse return false;
-    const owner = reference[0..slash];
-    const rest = reference[slash + 1 ..];
-    const model_end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
-    for ([_][]const u8{ owner, rest[0..model_end] }) |component| {
-        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-        for (component) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
-    }
-    if (model_end < rest.len) {
-        const variant = rest[model_end + 1 ..];
-        if (variant.len == 0) return false;
-        for (variant) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return false;
-    }
-    return true;
-}
+const immutableAntflyModel = asset_producer.immutableAntflyModel;
 
 pub const Runtime = struct {
     alloc: Allocator,
@@ -4136,6 +4112,7 @@ pub const Runtime = struct {
         }
         var transport = try protocol.Owner.init(a, http.io, binding.view(), bytes);
         defer transport.deinit();
+        transport.retry_after_ms = self.retry_after_ms;
         var response = http.requestToWriter(.POST, url, .{
             .headers = headers[0..count],
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
@@ -5171,6 +5148,7 @@ pub const Runtime = struct {
             },
             .{
                 .credential_manager = self.googleCredentialManager(),
+                .max_encoded_bytes_per_attachment = request.max_encoded_bytes_per_attachment,
                 .resolved_audio = if (request.media.len == 1) request.media[0].bytes else null,
                 .resolved_audio_content_type = if (request.media.len == 1) request.media[0].mime_type else null,
                 .source_table = self.execution.routing.source_table,
@@ -10925,6 +10903,7 @@ test "index document checkpoint producer uses duplex remote execution with table
                 try ctx.setHeader("Retry-After", "17");
                 return ctx.status(503).json(.{ .@"error" = "SERVICE_UNAVAILABLE", .reason = "inference_admission", .retryable = true });
             }
+            if (rejection == 429) try ctx.setHeader("Retry-After", "23");
             if (rejection != 0) return ctx.status(rejection).text("document execution rejected");
             try std.testing.expectEqualStrings("source_table", ctx.header("X-Antfly-Source-Table").?);
             try std.testing.expectEqualStrings("agent", ctx.header("X-Antfly-Document-Model").?);
@@ -11002,6 +10981,10 @@ test "index document checkpoint producer uses duplex remote execution with table
     peer.reject_status.store(405, .release);
     try std.testing.expectError(error.DocumentStorageNotConfigured, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, null), delay);
+    peer.reject_status.store(429, .release);
+    try std.testing.expectError(error.InferenceUpstreamRateLimited, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 23_000), delay);
+    delay = null;
     peer.reject_status.store(503, .release);
     try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 17000), delay);
@@ -11017,7 +11000,7 @@ test "index document checkpoint producer uses duplex remote execution with table
     const replay = try producer.produce(a, request);
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
-    try std.testing.expectEqual(@as(usize, 6), peer.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
 }
 
 test "index document checkpoint producer preserves source part prompt and locator precedence" {

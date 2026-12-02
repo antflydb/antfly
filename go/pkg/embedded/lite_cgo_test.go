@@ -361,6 +361,20 @@ func TestLiteCAPIBatchWire(t *testing.T) {
 		t.Fatalf("lookup JSON %q did not contain the binary-batch-written document", lookup)
 	}
 
+	for _, transforms := range [][]byte{nil, []byte(`[{"key":"doc:wire-a","operations":[{"op":"$set","path":"title","value":"transformed"}]}]`)} {
+		wire, err := EncodeBatchWireWithTransforms(nil, transforms, SyncWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.BatchWire(wire); err != nil {
+			t.Fatalf("apply v2 batch with transforms %s: %v", transforms, err)
+		}
+	}
+	lookup, err = db.LookupJSON("doc:wire-a")
+	if err != nil || !bytes.Contains(lookup, []byte("transformed")) {
+		t.Fatalf("lookup after wire transform: %s, %v", lookup, err)
+	}
+
 	// A write and a delete in the same wire batch, matching BatchJSON's
 	// combined inserts+deletes shape.
 	deletePayload, err := EncodeBatchWire([]WriteIntent{

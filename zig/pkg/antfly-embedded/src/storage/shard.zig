@@ -735,7 +735,7 @@ pub const ShardManager = struct {
     fn physicalRangeUpperBoundAlloc(self: *ShardManager, key: []const u8) !?[]u8 {
         if (key.len == 0) return null;
         if (!(try self.storeUsesInternalUserKeys())) return try self.alloc.dupe(u8, key);
-        return try internal_keys.documentRangeUpperAlloc(self.alloc, key);
+        return try internal_keys.documentRangeEndAlloc(self.alloc, key);
     }
 
     /// Rollback: restore original range, clear state + deltas.

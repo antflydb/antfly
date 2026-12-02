@@ -710,6 +710,30 @@ pub fn documentRangeLowerAlloc(alloc: Allocator, prefix: []const u8) ![]u8 {
     return try list.toOwnedSlice(alloc);
 }
 
+/// Exclusive physical bound for a half-open document range ending at `end`:
+/// every key of a document at or after `end` sorts at or above it. Null when
+/// the range is unbounded.
+pub fn documentRangeEndAlloc(alloc: Allocator, end: []const u8) !?[]u8 {
+    if (end.len == 0) return null;
+    return try documentRangeLowerAlloc(alloc, end);
+}
+
+test "document range end excludes the end document and its prefix" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try documentRangeEndAlloc(alloc, "") == null);
+    for ([_][]const u8{ "m", "m\x00" }) |end| {
+        const bound = (try documentRangeEndAlloc(alloc, end)).?;
+        defer alloc.free(bound);
+        for ([_][]const u8{ "", "a", "l\xff", "m", "m\x00", "m\x00\x00", "m0", "mm", "n" }) |doc| {
+            const key = try documentKeyAlloc(alloc, doc);
+            defer alloc.free(key);
+            try std.testing.expectEqual(std.mem.order(u8, doc, end) == .lt, std.mem.order(u8, key, bound) == .lt);
+        }
+    }
+}
+
+/// Exclusive upper bound of every document whose key begins with `prefix`.
+/// A range end is not a prefix: use `documentRangeEndAlloc` for one.
 pub fn documentRangeUpperAlloc(alloc: Allocator, prefix: []const u8) !?[]u8 {
     const lower = try documentRangeLowerAlloc(alloc, prefix);
     errdefer alloc.free(lower);

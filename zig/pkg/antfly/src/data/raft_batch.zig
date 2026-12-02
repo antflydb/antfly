@@ -469,6 +469,20 @@ fn consumerTests() type {
             const gated_received = try batch_api.completionPrepareInput(alloc, gated_replay);
             defer alloc.free(gated_received);
             try std.testing.expectEqualStrings(gated_input, gated_received);
+
+            // A seed preparation joins an ordinary PREPARE after admission
+            // froze its input, so it may not change the frozen bytes.
+            var seeded = request;
+            seeded.prepared_enrichments_json = "{\"request_digest\":[],\"mode\":\"seeds\"}";
+            const seeded_entry = try encode(alloc, "docs", seeded);
+            defer alloc.free(seeded_entry);
+            var seeded_decoded = try decodeForApply(alloc, seeded_entry);
+            defer seeded_decoded.deinit(alloc);
+            const seeded_replay = seeded_decoded.batch.batch.req;
+            try std.testing.expectEqualStrings(seeded.prepared_enrichments_json.?, seeded_replay.prepared_enrichments_json.?);
+            const seeded_received = try batch_api.completionPrepareInput(alloc, seeded_replay);
+            defer alloc.free(seeded_received);
+            try std.testing.expectEqualStrings(frozen, seeded_received);
         }
 
         test "ordered artifact merge adoption uses private raft batch encoding" {

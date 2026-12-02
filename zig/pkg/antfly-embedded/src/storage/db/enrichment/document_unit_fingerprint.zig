@@ -26,16 +26,17 @@ pub const current_prefix = "duf7:";
 pub const current_state_version: u8 = 7;
 const current_domain = "antfly-document-unit-fingerprint-v7";
 
-/// Versions whose persisted units can still be authenticated. Only v7 is
-/// emitted by current writers or accepted as completed-state reuse evidence.
-pub const PersistedVersion = enum { v5, v6, v7 };
+/// Current writers retain v7 for ordinary units and use v8 for reader identity.
+/// Older persisted versions remain readable for authenticated migration.
+pub const PersistedVersion = enum { v5, v6, v7, v8 };
 
 pub fn persistedVersion(fingerprint: []const u8) ?PersistedVersion {
-    inline for (.{ PersistedVersion.v5, PersistedVersion.v6, PersistedVersion.v7 }) |version| {
+    inline for (.{ PersistedVersion.v5, PersistedVersion.v6, PersistedVersion.v7, PersistedVersion.v8 }) |version| {
         const prefix = switch (version) {
             .v5 => "duf5:",
             .v6 => "duf6:",
             .v7 => current_prefix,
+            .v8 => "duf8:",
         };
         if (fingerprint.len == prefix.len + Sha256.digest_length * 2 and std.mem.startsWith(u8, fingerprint, prefix) and isLowerHex(fingerprint[prefix.len..])) return version;
     }
@@ -47,7 +48,8 @@ pub fn persistedVersion(fingerprint: []const u8) ?PersistedVersion {
 pub fn matchesPersistedFingerprint(alloc: Allocator, unit: document_extraction.Unit, fingerprint: []const u8) !bool {
     const version = persistedVersion(fingerprint) orelse return false;
     if (version == .v5 and unit.ocr_render_policy != null) return false;
-    if (version != .v7 and unit.tables_json != null) return false;
+    if (version != .v8 and (unit.reader_model != null or unit.reader_revision != null)) return false;
+    if ((version == .v5 or version == .v6) and unit.tables_json != null) return false;
     const computed = try fingerprintForVersionAlloc(alloc, unit, version);
     defer alloc.free(computed);
     return std.mem.eql(u8, fingerprint, computed);
@@ -56,7 +58,7 @@ pub fn matchesPersistedFingerprint(alloc: Allocator, unit: document_extraction.U
 // Adding extraction metadata is a persisted-format change: update the encoder,
 // assign a new stable tag, and bump the fingerprint version deliberately.
 comptime {
-    if (@typeInfo(document_extraction.Unit).@"struct".field_names.len != 38) {
+    if (@typeInfo(document_extraction.Unit).@"struct".field_names.len != 40) {
         @compileError("document_extraction.Unit changed; update and version document_unit_fingerprint");
     }
 }
@@ -100,6 +102,8 @@ const Field = enum(u8) {
     text_blocks = 36,
     ocr_render_policy = 37,
     tables = 38,
+    reader_model = 39,
+    reader_revision = 40,
 };
 
 /// Computes the current document-unit fingerprint without constructing an
@@ -108,7 +112,8 @@ const Field = enum(u8) {
 /// a fixed byte order. The result is therefore unambiguous and portable while
 /// retaining one allocation for the returned persisted value.
 pub fn fingerprintAlloc(alloc: Allocator, unit: document_extraction.Unit) ![]u8 {
-    return fingerprintForVersionAlloc(alloc, unit, .v7);
+    // Keep existing fingerprints for pages that carry no repair metadata.
+    return fingerprintForVersionAlloc(alloc, unit, if (unit.reader_model != null or unit.reader_revision != null) .v8 else .v7);
 }
 
 fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, version: PersistedVersion) ![]u8 {
@@ -117,6 +122,7 @@ fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, 
         .v5 => "antfly-document-unit-fingerprint-v5",
         .v6 => "antfly-document-unit-fingerprint-v6",
         .v7 => current_domain,
+        .v8 => "antfly-document-unit-fingerprint-v8",
     });
     hashTaggedBytes(&hasher, .unit_id, unit.unit_id);
     hashTaggedBytes(&hasher, .unit_type, unit.unit_type);
@@ -160,7 +166,9 @@ fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, 
     hashTaggedOptionalI32(&hasher, .page_rotation, unit.page_rotation);
     hashTaggedTextRegions(&hasher, unit.text_regions);
     hashTaggedTextBlocks(&hasher, unit.text_blocks);
-    if (version == .v7) hashTaggedOptionalBytes(&hasher, .tables, unit.tables_json);
+    if (unit.reader_model) |model| hashTaggedBytes(&hasher, .reader_model, model);
+    if (unit.reader_revision) |revision| hashTaggedBytes(&hasher, .reader_revision, revision);
+    if (version == .v7 or version == .v8) hashTaggedOptionalBytes(&hasher, .tables, unit.tables_json);
     // Transcript timing retains its established tag and remains omitted when
     // absent, while the versioned domain separates this encoding from older units.
     if (unit.transcript_spans.len > 0) hashTaggedTranscriptSpans(&hasher, unit.transcript_spans);
@@ -173,6 +181,7 @@ fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, 
         .v5 => "duf5:",
         .v6 => "duf6:",
         .v7 => current_prefix,
+        .v8 => "duf8:",
     }, &digest);
 }
 
@@ -301,6 +310,8 @@ pub fn storedPayloadLegacyFingerprintAlloc(alloc: Allocator, stored: []const u8)
         .ocr_rendered_width = try optionalInteger(u32, object, "ocr_rendered_width"),
         .ocr_rendered_height = try optionalInteger(u32, object, "ocr_rendered_height"),
         .ocr_rendered_bytes = try optionalInteger(u64, object, "ocr_rendered_bytes"),
+        .reader_model = if (try optionalString(object, "reader_model")) |v| @constCast(v) else null,
+        .reader_revision = if (try optionalString(object, "reader_revision")) |v| @constCast(v) else null,
         .ocr_failure_stage = if (try optionalString(object, "ocr_failure_stage")) |value| @constCast(value) else null,
         .ocr_failure_retryable = try optionalBool(object, "ocr_failure_retryable"),
         .ocr_trigger_reasons = if (try optionalString(object, "ocr_trigger_reasons")) |value| @constCast(value) else null,
@@ -420,7 +431,7 @@ fn integerValue(comptime T: type, value: std.json.Value) !T {
 
 pub fn isCurrent(fingerprint: []const u8) bool {
     return fingerprint.len == current_prefix.len + Sha256.digest_length * 2 and
-        std.mem.startsWith(u8, fingerprint, current_prefix) and
+        (std.mem.startsWith(u8, fingerprint, current_prefix) or std.mem.startsWith(u8, fingerprint, "duf8:")) and
         isLowerHex(fingerprint[current_prefix.len..]);
 }
 

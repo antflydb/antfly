@@ -1314,6 +1314,17 @@ components:
           minimum: 1
           format: uint32
           description: "Maximum PDF pages admitted for one request-atomic document operation."
+        max_encoded_bytes_per_attachment:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+          minimum: 1
+          description: "Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts."
+        max_ocr_recovery_regions:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: "Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations."
     IndexExecutionConfig:
       type: object
       additionalProperties: false
@@ -1327,7 +1338,7 @@ components:
           description: "Embedding producer batching for shorthand-created embedding enrichments."
     EnrichmentConfig:
       type: object
-      description: "Inline managed enrichment definition. Enrichments materialize generated artifacts before indexing and may target source rows or previously generated artifact streams."
+      description: "Inline managed enrichment definition. Enrichments materialize generated artifacts before indexing and may target source rows or previously generated artifact streams. An asset enrichment with no producer and no input (no field, template or source artifact) is maintained outside Antfly: only artifact seeds write it (`_artifacts.<name>` or its `seed` field mapping). Its seeds bind to no input, so they are accepted unconditionally, a differing value always replaces the stored one, a seed-only transform needs no `expected_version`, and source rewrites keep it. Reads report it with `origin: external`. Chunk collections and asset producers may consume it: they bind to its seeded bytes and are regenerated when a seed changes them. Full-text projection of the asset itself may not."
       required:
         - name
         - kind
@@ -1419,6 +1430,8 @@ components:
             $ref: "#/components/schemas/EnrichmentContextSource"
           maxProperties: 16
           description: "Named cross-document context consumed by this asset producer, rendered as a canonical `{\"context\":{<name>:...}}` block appended to the producer input and folded into its skip state. Changes to consumed inputs (projected fields, query membership, insertion of a first match, deletion, TTL expiry, or a missing optional document becoming present) invalidate and rebuild the artifact; unrelated rows and unconsumed fields do not. Only valid on asset enrichments whose producer consumes prompt text. Supported by embedded runtimes (single-table and multi-table Lite) and by distributed tables, where context sources are declared through the artifact enrichment endpoint (not inline at table creation) and admission resolves table names and rejects cross-table generated-input cycles. Context reads execute as the declaring principal: it must be able to read every source table, and its row filter on each is conjoined into query sources (filters, traversals, and ranked queries) at declaration (document sources, ranked graph operations, and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the enrichment to re-capture changed policies."
+        seed:
+          $ref: "#/components/schemas/EnrichmentSeedMapping"
         refresh:
           $ref: "#/components/schemas/EnrichmentRefreshConfig"
         execution:
@@ -1427,6 +1440,43 @@ components:
         transcriber:
           $ref: "#/components/schemas/TranscriberEnrichmentConfig"
           description: "Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer_json; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json."
+    EnrichmentSeedMapping:
+      type: object
+      additionalProperties: false
+      required: [field]
+      description: |
+        Accepts an existing result for this enrichment from an ordinary field
+        of the written record instead of invoking its producer (artifact
+        seeding). The mapped field stays an ordinary document field; its value
+        is decoded like an explicit `_artifacts.<name>` or `_chunks.<name>`
+        seed and bound to the same source version. An explicit seed in the
+        write wins over the mapping. The mapping is not part of the
+        enrichment's artifact identity: adding or changing it never rebuilds
+        existing output.
+      properties:
+        field:
+          type: string
+          minLength: 1
+          description: Dotted path of the record field holding the existing result.
+        format:
+          type: string
+          enum: [auto, text, json, vector, chunk_vectors, chunks]
+          default: auto
+          description: |
+            How the field value is read. `text` and `json` are asset values,
+            `vector` is a dense document embedding, `chunk_vectors` is an array
+            of per-chunk vectors in chunk order, and `chunks` is an array of
+            `ChunkSeed`. `auto` infers the format from the enrichment kind.
+        on_missing:
+          type: string
+          enum: [generate, fail, pending]
+          default: generate
+          description: |
+            When the field is absent: `generate` runs the producer as usual;
+            `fail` rejects the write (`ArtifactSeedMissing`); `pending` runs no
+            producer, now or on later edits and replays, and the output stays
+            absent (reported `pending`) until a write supplies a seed,
+            explicitly or through this field.
     GroupedArtifactSource:
       type: object
       additionalProperties: false
@@ -4119,17 +4169,19 @@ components:
           description: |
             Document field containing target node key(s) for automatic edge creation.
             Supports string (single target) or array of strings (multiple targets).
-            When omitted, edges must be provided explicitly via _edges.
+            Explicit writes and configured artifact sources can also contribute edges.
         topology:
           x-go-type-skip-optional-pointer: true
           type: string
           enum:
             - tree
+            - dag
             - graph
           default: graph
           description: |
             Topology constraint for this edge type:
             - tree: Single parent per node, no cycles
+            - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges of this type must be acyclic across the index.
             - graph: No constraints (default)
       required:
         - name

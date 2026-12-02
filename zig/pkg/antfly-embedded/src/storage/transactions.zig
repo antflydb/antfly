@@ -574,6 +574,8 @@ pub const TxnSummary = struct {
     source_scope: ?source_scope.Reference = null,
     source_purpose: ?[32]u8 = null,
     txn_id: TxnId,
+    dag_prepared: bool = false,
+    dag_metadata_handoff: bool = false,
     status: TxnStatus,
     begin_timestamp: u64,
     commit_version: u64,
@@ -624,7 +626,19 @@ const SourceRetirement = struct {
 /// Internal recovery of an already durable terminal decision. This can never
 /// decide pending work: the native writer rechecks the exact original record.
 pub const LegacyTerminalResolution = @import("source_producer_policy.zig").LegacyTerminalResolution;
+pub const DagUploadCompletion = struct {
+    upload: @import("db/artifact_publication_transport.zig").DagCustody,
+    ordered_index: u64,
+    context: *anyopaque,
+    stage_metadata: *const fn (*anyopaque, Allocator, *backend_erased.Batch) anyerror!void,
+};
+
 pub const ResolutionExtraBatch = struct {
+    /// Internal phase-two evidence obtained from the pinned authority route.
+    dag_source_acceptances: []const DagPreparedSource.Acceptance = &.{},
+    /// Present only when the trusted publication writer supplies the artifact
+    /// effects, semantic receipt and replay for this committed resolution.
+    dag_upload_completion: ?DagUploadCompletion = null,
     replication_resolution: ?ReplicationOrderedPhase = null,
     publication_ordered_position: ?@FieldType(@import("db/receipt_position.zig").Position, "raft") = null,
     publication_terminal_sink: ?@import("publication_prepare_sink.zig").TerminalSink = null,
@@ -675,6 +689,63 @@ pub const ResolutionExtraBatch = struct {
 /// entry without a crash window between the transaction and its replay marker.
 const prepared_enrichments_prefix = "\x00\x00__txn_prepared_enrichments__:";
 
+const dag = @import("../graph/dag_authority.zig");
+const dag_validation = @import("../graph/dag_validation.zig");
+
+pub const DagDomainPrepare = struct {
+    domain: dag.Digest,
+    epoch: u64,
+    revision: u64,
+    attempt: dag.Attempt,
+    producer_versions: dag.Digest,
+    replacements: []const dag.Contributions.Replacement,
+
+    /// Bind an exact replacement set to the coordinator transaction. A
+    /// routing retry may change the owner epoch without changing the attempt.
+    pub fn fromSourceEffects(domain: dag.Digest, epoch: u64, revision: u64, transaction: TxnId, versions: dag.Digest, replacements: []const dag.Contributions.Replacement) DagDomainPrepare {
+        const candidate = dag.Contributions.candidate(versions, replacements);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/graph-publication-dag-attempt/v1");
+        hash.update(&domain);
+        hash.update(&transaction);
+        hash.update(&candidate);
+        var id: dag.Digest = undefined;
+        hash.final(&id);
+        return .{
+            .domain = domain,
+            .epoch = epoch,
+            .revision = revision,
+            .attempt = .{ .id = id, .transaction = transaction, .candidate = candidate },
+            .producer_versions = versions,
+            .replacements = replacements,
+        };
+    }
+
+    /// Stage a co-located authority decision in the publication writer.
+    /// The caller must abort this writer on any failure and stage the source
+    /// guards and publication effects in the same transaction.
+    pub fn stagePublication(self: DagDomainPrepare, alloc: Allocator, writer: anytype, budget: *dag_validation.Budget, witness: *dag_validation.Witness) !dag.Receipt {
+        witness.* = .{};
+        switch (try dag.Storage.beginUnreserved(writer, self.domain, self.epoch, self.revision, self.attempt)) {
+            .terminal => return self.requireAccepted(writer),
+            .reserved => |token| return dag.Contributions.prepareAndAccept(alloc, writer, token, self.producer_versions, self.replacements, budget, witness),
+        }
+    }
+
+    /// Resolve only against a trusted read of the authority ledger.
+    pub fn requireAccepted(self: DagDomainPrepare, authority_txn: anytype) !dag.Receipt {
+        const candidate = dag.Contributions.candidate(self.producer_versions, self.replacements);
+        if (!std.mem.eql(u8, &candidate, &self.attempt.candidate)) return error.GraphConstraintAttemptConflict;
+        return dag.Storage.requireAccepted(authority_txn, self.domain, self.revision, self.attempt);
+    }
+};
+
+pub const DagPrepare = struct {
+    domains: []const DagDomainPrepare,
+    budget: *dag_validation.Budget,
+    witness: *dag_validation.Witness,
+};
+
 const source_apply = @import("db/replication_source_apply_store.zig");
 
 pub const ReplicationPrepare = struct {
@@ -697,6 +768,9 @@ pub const MutationExtraBatch = struct {
     /// Private native owner hook. The sink journals the materialized first
     /// PREPARE in the same backend batch, before the durability ticket exists.
     publication_prepare_sink: ?@import("publication_prepare_sink.zig").Sink = null,
+    dag_source: ?DagPreparedSource = null,
+    dag_source_provisional: bool = false,
+    dag_source_input_digest: ?dag.Digest = null,
     document_revision_scope: ?document_revision_reservation.Scope = null,
     document_revision_references: []const document_revision_reservation.Reference = &.{},
     external_decision_owner: ?ExternalDecisionOwner = null,
@@ -712,6 +786,7 @@ pub const MutationExtraBatch = struct {
     /// Immutable source-command fingerprint installed with BEGIN and required
     /// by PREPARE. Ordinary sessions cannot adopt a source transaction ID.
     source_purpose: ?[32]u8 = null,
+    dag_prepare: ?DagPrepare = null,
     prepared_enrichments_json: ?[]const u8 = null,
     document_revisions: ?bool = null,
     writes: []const docstore.KVPair = &.{},
@@ -819,6 +894,9 @@ pub const IntentBatch = struct {
 };
 
 const TxnRecord = struct {
+    dag_prepared: bool = false,
+    dag_source_required: bool = false,
+    dag_vote_archived: bool = false,
     publication_capture_required: bool = false,
     replication_source_required: bool = false,
     ordinary_producer: bool = false,
@@ -895,6 +973,7 @@ comptime {
             @compileError("external transaction records must have distinct durable sizes");
     }
 }
+const txn_record_dag_size = 56;
 
 // ============================================================================
 // TxnManager
@@ -1623,6 +1702,7 @@ pub const TxnManager = struct {
         if (extra_batch.document_revision_scope == null and extra_batch.document_revision_references.len != 0) return error.InvalidTxnRecord;
         if (extra_batch.index_span_digests.len > max_read_guards_per_transaction) return error.TransactionTooLarge;
         for (intents) |intent| {
+            if (isDagAuthorityKey(intent.key)) return error.InvalidIntegrityOperation;
             if (intent.prepared_graph_effects) |effects| {
                 var parsed_effects = try @import("db/prepared_graph_effects.zig").decode(extra_batch.preparation_allocator orelse self.alloc, effects, intent.key);
                 defer parsed_effects.deinit();
@@ -1665,8 +1745,69 @@ pub const TxnManager = struct {
             try @import("committed_history.zig").requireCompletionReservation(&probe, namespace[0..24].*, frozen.value.admission);
         } else if (extra_batch.completion_owner != null) return error.SourceTransactionIdentityConflict else if (try self.keyExists(@import("committed_history.zig").policy_key)) return error.ChangefeedCapabilityUnsupported;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
-        if (record.publication_capture_required) return error.PreparedIntentRequiresMaterialization;
-        if (record.replication_source_required) return error.PreparedIntentRequiresMaterialization;
+        const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
+        if (record.dag_source_required and !extra_batch.dag_source_provisional) {
+            const vote = extra_batch.dag_prepare orelse return error.GraphConstraintAttemptConflict;
+            if (intents.len != 0 or predicates.len != 0 or extra_batch.graph_sources.len != 0 or
+                extra_batch.index_span_digests.len != 0 or extra_batch.prepared_enrichments_json != null or
+                extra_batch.dag_source != null or extra_batch.dag_source_input_digest != null or
+                extra_batch.replication_prepare != null or extra_batch.publication_capture != null or
+                extra_batch.publication_prepare_sink != null or extra_batch.document_revision_scope != null or
+                record.external_commit_started)
+                return error.GraphConstraintAttemptConflict;
+            if (record.dag_prepared) return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, .{
+                .previous = 0,
+                .next = 0,
+                .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = vote } },
+            }, null);
+
+            // Add the authority reservation to the existing sealed source
+            // vote without changing its intent revision or admission charge.
+            record.dag_prepared = true;
+            const encoded = try self.encodeRecord(record);
+            defer self.alloc.free(encoded);
+            const key = makeRecordKey(txn_id);
+            var writes: std.ArrayList(docstore.KVPair) = .empty;
+            defer writes.deinit(self.alloc);
+            try writes.appendSlice(self.alloc, extra_batch.writes);
+            try writes.append(self.alloc, .{ .key = &key, .value = encoded });
+            const ticket = try self.applyBatchStaged(writes.items, extra_batch.deletes, null, .{
+                .previous = 0,
+                .next = 0,
+                .dag_batch = .{ .attach_vote = .{ .id = txn_id, .payload = vote } },
+            }, null);
+            try ticket.wait();
+            return backend_erased.Ticket.alreadyDurable();
+        }
+        if (extra_batch.dag_source_provisional) {
+            const digest = extra_batch.dag_source_input_digest orelse return error.InvalidTxnRecord;
+            const owner = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+            if (record.native_pin != null or
+                extra_batch.dag_source != null or extra_batch.dag_prepare != null or extra_batch.publication_capture != null or
+                extra_batch.replication_prepare != null or extra_batch.completion_owner != null)
+                return error.InvalidTxnRecord;
+            if (record.dag_source_required) {
+                if (!try self.dagSourcePrepareStatus(txn_id, owner, digest)) return error.IntentSnapshotChanged;
+                return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, null, null);
+            }
+            if (!first_prepare) return error.GraphConstraintAttemptConflict;
+            record.dag_source_required = true;
+        } else if (record.dag_source_required or extra_batch.dag_source_input_digest != null) return error.GraphConstraintAttemptConflict;
+        if (extra_batch.dag_source) |source| {
+            if (!first_prepare or !std.mem.eql(u8, &source.transaction, &txn_id)) return error.GraphConstraintAttemptConflict;
+        }
+        if (record.publication_capture_required or record.replication_source_required) return error.PreparedIntentRequiresMaterialization;
+        if (record.dag_prepared) {
+            const replay = extra_batch.dag_prepare orelse return error.GraphConstraintAttemptConflict;
+            if (intents.len != 0 or predicates.len != 0 or extra_batch.graph_sources.len != 0 or
+                extra_batch.index_span_digests.len != 0 or extra_batch.prepared_enrichments_json != null or
+                try self.hasIntents(txn_id)) return error.GraphConstraintAttemptConflict;
+            return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, .{ .previous = 0, .next = 0, .dag_batch = .{
+                .repeat_vote = .{ .id = txn_id, .payload = replay },
+            } }, null);
+        }
+        if (!first_prepare and extra_batch.dag_prepare != null) return error.GraphConstraintAttemptConflict;
+        record.dag_prepared = extra_batch.dag_prepare != null;
         if (extra_batch.replication_prepare) |source| {
             try source.preparation.validate();
             try source.position.validate();
@@ -1788,6 +1929,10 @@ pub const TxnManager = struct {
         if (first_prepare) if (extra_batch.prepared_enrichments_json) |packet| {
             admission.bytes = std.math.add(u64, admission.bytes, packet.len + prepared_enrichments_prefix.len + 16) catch return error.TransactionTooLarge;
         };
+        if (extra_batch.dag_source) |source| {
+            const bytes = try source.encodedSize();
+            admission.bytes = std.math.add(u64, admission.bytes, bytes + DagPreparedSource.storage_prefix.len + @sizeOf(TxnId)) catch return error.TransactionTooLarge;
+        }
         var pending_costs = std.StringHashMapUnmanaged(IntentCost).empty;
         defer pending_costs.deinit(self.alloc);
         var last_intents = std.StringHashMapUnmanaged(usize).empty;
@@ -1959,6 +2104,8 @@ pub const TxnManager = struct {
         try appendOwnedBytes(self.alloc, &write_vals, record_value);
         try writes.append(self.alloc, .{ .key = &record_key, .value = record_value });
 
+        if (extra_batch.dag_source_input_digest != null)
+            try writes.append(self.alloc, .{ .key = &source_input_key, .value = &extra_batch.dag_source_input_digest.? });
         const intent_keys_key = makeSidecarKey(intent_admission_prefix, txn_id);
         const intent_keys_value = try self.alloc.alloc(u8, 32);
         std.mem.writeInt(u64, intent_keys_value[0..8], admission.count, .little);
@@ -2004,9 +2151,11 @@ pub const TxnManager = struct {
         }
         try writes.appendSlice(self.alloc, extra_batch.writes);
 
+        const changes_sources = intents.len != 0 or extra_batch.graph_sources.len != 0 or extra_batch.prepared_enrichments_json != null;
         const ticket = try self.applyBatchStaged(writes.items, extra_batch.deletes, null, .{
             .previous = if (previous_admission) |old| old.reservation() else 0,
             .next = admission.reservation(),
+            .dag_batch = if (changes_sources or extra_batch.dag_prepare != null or extra_batch.dag_source != null or extra_batch.dag_source_provisional) .{ .prepare = .{ .id = txn_id, .payload = extra_batch.dag_prepare, .source = extra_batch.dag_source, .changes_sources = changes_sources, .first_prepare = first_prepare, .source_provisional = extra_batch.dag_source_provisional } } else null,
             .capture = if (extra_batch.publication_prepare_sink) |sink| .{ .id = txn_id, .sink = sink } else null,
             .publication = .{ .source = extra_batch.replication_prepare, .input = extra_batch.publication_capture, .id = txn_id, .revision = record.intent_revision, .intents = intents },
         }, null);
@@ -2047,9 +2196,15 @@ pub const TxnManager = struct {
         if (install_barrier) {
             var read = try self.store.beginProbe();
             defer read.abort();
+            if (record.dag_source_required and (try DagPreparedSource.readPacket(&read, txn_id)) == null) return error.GraphConstraintNotReady;
             const count = std.math.add(u64, try externalReadBarrierCount(&read), 1) catch return error.InvalidTxnRecord;
             std.mem.writeInt(u64, &barrier_value, count, .little);
         }
+        // Co-located sources need accepted authority receipts before any
+        // source can resolve. Record the authority outcome in the same
+        // writer as the irrevocable external commit and its read barrier.
+        const settle_authority = install_barrier and record.dag_source_required and record.dag_prepared;
+        if (settle_authority) record.dag_prepared = false;
         record.external_commit_started = true;
         const encoded = try self.encodeRecord(record);
         defer self.alloc.free(encoded);
@@ -2060,7 +2215,14 @@ pub const TxnManager = struct {
         if (install_barrier) try writes.append(self.alloc, .{ .key = external_read_barrier_count_key, .value = &barrier_value });
         if (activation) |write| try writes.append(self.alloc, write);
         try writes.appendSlice(self.alloc, extra.writes);
-        try self.applyBatch(writes.items, extra.deletes, null);
+        if (settle_authority) {
+            const ticket = try self.applyBatchStaged(writes.items, extra.deletes, null, .{
+                .previous = 0,
+                .next = 0,
+                .dag_batch = .{ .resolve = .{ .id = txn_id, .status = .committed, .retain_vote = true } },
+            }, null);
+            try ticket.wait();
+        } else try self.applyBatch(writes.items, extra.deletes, null);
     }
 
     fn externalExpiryFloor(self: *TxnManager) !u64 {
@@ -2399,6 +2561,11 @@ pub const TxnManager = struct {
                 return self.fenceMissingExternalAbort(txn_id, timestamp, extra_batch);
             return err;
         };
+        if (extra_batch.dag_upload_completion) |generated| {
+            if (status == .pending or extra_batch.external_decision_owner == null or !record.dag_source_required or
+                generated.ordered_index <= generated.upload.created_index or (status == .committed) != (extra_batch.replay != null))
+                return error.InvalidTxnRecord;
+        }
         if (record.replication_source_required and extra_batch.replication_resolution == null) return error.ReplicationCutoverAuthorityLost;
         if (extra_batch.publication_terminal_sink != null and !record.publication_capture_required)
             return error.LogicalCaptureReceiptMissing;
@@ -2450,7 +2617,13 @@ pub const TxnManager = struct {
         }
         if (status == .aborted and record.document_revisions and record.external_decision_owner == null and extra_batch.external_decision_owner != null)
             return self.fenceReservedExternalAbort(txn_id, timestamp, record, extra_batch);
-        const retain_metadata_ack = (record.native_pin != null or record.publication_capture_required or record.replication_source_required) and record.external_decision_owner != null;
+        // A resolved peer can outlive the original admission deadline while a
+        // different source is offline. Only the global handoff may release
+        // the local roster and allow GC of its vote archive or terminal source.
+        if (status == .committed and record.dag_prepared and record.external_decision_owner != null)
+            record.dag_vote_archived = true;
+        const dag_handoff = status == .committed and (record.dag_source_required or record.dag_vote_archived);
+        const retain_metadata_ack = (dag_handoff or record.native_pin != null or record.publication_capture_required or record.replication_source_required) and record.external_decision_owner != null;
         if (record.status == .pending or extra_batch.source_purpose != null or extra_batch.source_scope != null or record.source_scope != null) {
             if (!samePurpose(record.source_purpose, extra_batch.source_purpose) or !sameSourceScope(record.source_scope, extra_batch.source_scope)) return error.SourceTransactionIdentityConflict;
         }
@@ -2542,6 +2715,9 @@ pub const TxnManager = struct {
             }, .ticket = ticket };
         }
 
+        const dag_batch: ?DagBatch = if (record.dag_prepared) .{ .resolve = .{ .id = txn_id, .status = status, .retain_vote = record.external_decision_owner != null } } else null;
+        record.dag_prepared = false;
+
         // Scan all intents for this txn
         var intent_prefix_buf: [intents_prefix.len + 17]u8 = undefined;
         @memcpy(intent_prefix_buf[0..intents_prefix.len], intents_prefix);
@@ -2602,7 +2778,7 @@ pub const TxnManager = struct {
             try completion_deletes.append(self.alloc, &prepared_key);
             try completion_deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
             const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0 }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
+            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
             return .{ .outcome = .{
                 .applied = false,
                 .replay_sequence = record.replay_sequence,
@@ -2689,7 +2865,9 @@ pub const TxnManager = struct {
             break :blk try document_revision_reservation.load(&read, txn_id);
         } else null;
         if (reservation) |held| {
-            if (status == .committed and (extra_batch.skip_all_intent_application or extra_batch.skip_intent_keys.len != 0)) return error.PreparedIntentRequiresMaterialization;
+            if (status == .committed and (extra_batch.skip_all_intent_application or
+                (extra_batch.skip_intent_keys.len != 0 and !extra_batch.prepared_graph_effects_checked)))
+                return error.PreparedIntentRequiresMaterialization;
             if (record.external_decision_owner) |owner| {
                 if (!(held.owner orelse return error.ExternalTransactionDecisionRequired).eql(owner)) return error.InvalidTxnRecord;
             } else if (held.owner != null or status != .aborted or record.prepared or record.intent_revision != 0) return error.ExternalTransactionDecisionRequired;
@@ -2716,7 +2894,13 @@ pub const TxnManager = struct {
             if (status == .committed) for (intent_entries) |entry| {
                 const key = entry.key[intents_prefix.len + 17 ..];
                 if (isRawMetadataIntentKey(key)) continue;
-                const assigned = (try IntentValue.decode(entry.value)).document_revision orelse return error.InvalidTxnRecord;
+                const intent = try IntentValue.decode(entry.value);
+                if (skipped_intent_keys.contains(key)) {
+                    const bytes = intent.value orelse return error.PreparedIntentRequiresMaterialization;
+                    const logical = try std.json.parseFromSliceLeaky(std.json.Value, revision_alloc, bytes, .{});
+                    if (!@import("db/document_mapper.zig").isArtifactOnlyUpdate(logical)) return error.PreparedIntentRequiresMaterialization;
+                }
+                const assigned = intent.document_revision orelse return error.InvalidTxnRecord;
                 const receipt_key = try document_revision_reservation.rowKey(revision_alloc, txn_id, key);
                 const receipt = try read.get(receipt_key);
                 if (!try document_revision_reservation.rowUsed(receipt) or try document_revision_reservation.rowVersion(receipt) != assigned) return error.InvalidTxnRecord;
@@ -2820,6 +3004,14 @@ pub const TxnManager = struct {
         const ticket = try self.applyBatchStagedWithHistory(writes.items, deletes.items, extra_batch.replay, .{
             .previous = if (admission) |value| value.reservation() else 0,
             .next = 0,
+            .dag_batch = dag_batch,
+            .dag_source_resolution = .{
+                .id = txn_id,
+                .status = status,
+                .required = record.dag_source_required,
+                .acceptances = extra_batch.dag_source_acceptances,
+                .upload_completion = extra_batch.dag_upload_completion,
+            },
             .terminal = if (was_terminal) null else publication_terminal_sink,
             .source_resolution = if (was_terminal or extra_batch.replication_resolution == null) null else .{
                 .input = extra_batch.replication_resolution.?,
@@ -2901,6 +3093,130 @@ pub const TxnManager = struct {
             }
         }
         return .{ .ordinary_producer = record.ordinary_producer, .legacy_producer = record.legacy_producer, .document_revision_references = try references.toOwnedSlice(alloc), .prepared_enrichments_json = prepared_json, .writes = writes, .deletes = deletes, .prepared_rows = prepared_rows, .prepared_graph_effects = graph_effects, .revision = record.intent_revision, .schema_binding = schema_binding, .owned_entries = intent_entries, .document_revisions = record.document_revisions };
+    }
+
+    pub fn dagSourcePrepareStatus(self: *TxnManager, txn_id: TxnId, owner: ExternalDecisionOwner, digest: dag.Digest) !bool {
+        var read = try self.store.beginProbe();
+        defer read.abort();
+        const raw = read.get(&makeRecordKey(txn_id)) catch |err| return if (err == error.NotFound) TxnError.TxnNotFound else err;
+        const record = try decodeRecord(raw);
+        const expected = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+        if (!expected.eql(owner)) return error.ExternalTransactionDecisionChanged;
+        if (record.status != .pending) return TxnError.DecisionConflict;
+        if (!record.dag_source_required) return false;
+        const stored = try read.get(&makeSidecarKey(dag_source_input_prefix, txn_id));
+        if (!std.mem.eql(u8, stored, &digest)) return error.GraphConstraintAttemptConflict;
+        return true;
+    }
+
+    /// Return evidence only while this snapshot still contains the source's
+    /// unresolved prepare vote. The returned bytes borrow the pinned view.
+    pub fn readPreparedDagSourcePacket(read: anytype, txn_id: TxnId) !?[]const u8 {
+        const raw = read.get(&makeRecordKey(txn_id)) catch |err| if (err == error.NotFound) return null else return err;
+        const record = try decodeRecord(raw);
+        if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved)
+            return null;
+        return DagPreparedSource.readPacket(read, txn_id);
+    }
+
+    pub fn replayDagPublicationSeal(
+        self: *TxnManager,
+        transaction: TxnId,
+        owner: ExternalDecisionOwner,
+        seal: @import("db/artifact_publication_transport.zig").DagSeal,
+        marker: docstore.KVPair,
+    ) !bool {
+        var writer = try self.store.beginBatch();
+        errdefer writer.abort();
+        const transport = @import("db/artifact_publication_transport.zig");
+        const held = (try transport.DagCustody.read(&writer, transaction)) orelse {
+            writer.abort();
+            return false;
+        };
+        if (!std.meta.eql(held, seal.upload)) return error.GraphConstraintAttemptConflict;
+        const record = try decodeRecord(try writer.get(&makeRecordKey(transaction)));
+        const expected = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+        if (!expected.eql(owner)) return error.ExternalTransactionDecisionChanged;
+        if (!record.dag_source_required) return error.GraphConstraintNotReady;
+        const packet = (try readPreparedDagSourcePacket(&writer, transaction)) orelse return error.GraphConstraintNotReady;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const source = try DagPreparedSource.decode(arena.allocator(), packet);
+        if (!std.mem.eql(u8, &seal.source_binding_digest, &try source.authorityBindingDigest()))
+            return error.GraphConstraintAttemptConflict;
+        try writer.put(marker.key, marker.value);
+        try writer.commit();
+        return true;
+    }
+
+    /// Seal a preview while the DB apply fence still pins its physical
+    /// preimages. Check the revision again in the accepting writer.
+    pub fn sealDagSource(self: *TxnManager, source: DagPreparedSource, expected_revision: u64, marker: ?docstore.KVPair, owner: ?ExternalDecisionOwner) !void {
+        return self.sealDagSourceWithCustody(source, expected_revision, marker, owner, null, &.{});
+    }
+
+    pub fn sealDagSourceWithCustody(
+        self: *TxnManager,
+        source: DagPreparedSource,
+        expected_revision: u64,
+        marker: ?docstore.KVPair,
+        owner: ?ExternalDecisionOwner,
+        custody: ?@import("db/artifact_publication_transport.zig").DagCustody,
+        fenced_inputs: []const dag.Digest,
+    ) !void {
+        if ((custody != null) != (fenced_inputs.len != 0)) return error.InvalidBatchRequest;
+        if (custody) |upload| {
+            if (owner == null or !std.mem.eql(u8, &source.namespace, &upload.namespace))
+                return error.GraphConstraintAttemptConflict;
+        }
+        var writer = try self.store.beginBatch();
+        errdefer writer.abort();
+        const raw = try writer.get(&makeRecordKey(source.transaction));
+        const record = try decodeRecord(raw);
+        if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved or
+            record.intent_revision != expected_revision)
+            return error.IntentSnapshotChanged;
+        if (owner) |expected| {
+            const actual = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+            if (!actual.eql(expected) or record.external_commit_started or !record.dag_source_required) return error.ExternalTransactionDecisionChanged;
+        }
+        const already_sealed = (try DagPreparedSource.readPacket(&writer, source.transaction)) != null;
+        if (already_sealed) {
+            const sealed = try @import("db/artifact_publication_transport.zig").DagCustody.read(&writer, source.transaction);
+            if (!std.meta.eql(sealed, custody)) return error.GraphConstraintAttemptConflict;
+        }
+        if (custody) |upload| {
+            try upload.stage(&writer, source.transaction);
+            try @import("db/dag_publication_fence.zig").stage(&writer, source.transaction, fenced_inputs);
+        }
+        try source.stage(self.alloc, &writer);
+        if (marker) |entry| try writer.put(entry.key, entry.value);
+        if (already_sealed) {
+            if (marker != null) try writer.commit() else writer.abort();
+            return;
+        }
+        const admission_key = makeSidecarKey(intent_admission_prefix, source.transaction);
+        const admission = try writer.get(&admission_key);
+        if (admission.len != 16 and admission.len != 32) return error.InvalidTxnRecord;
+        var storage: [32]u8 = undefined;
+        const updated = storage[0..admission.len];
+        @memcpy(updated, admission);
+        const bytes = try source.encodedSize();
+        const old_bytes = std.mem.readInt(u64, updated[8..16], .little);
+        const next_bytes = std.math.add(u64, old_bytes, bytes + DagPreparedSource.storage_prefix.len + @sizeOf(TxnId)) catch return error.TransactionTooLarge;
+        std.mem.writeInt(u64, updated[8..16], next_bytes, .little);
+        try writer.put(&admission_key, updated);
+        try writer.commit();
+    }
+
+    pub fn isResolvedDagSource(read: anytype, txn_id: TxnId, owner: ExternalDecisionOwner, commit_version: u64) !bool {
+        const raw = read.get(&makeRecordKey(txn_id)) catch |err| if (err == error.NotFound) return false else return err;
+        const record = try decodeRecord(raw);
+        const saved_owner = record.external_decision_owner orelse return false;
+        if (!saved_owner.eql(owner)) return error.ExternalTransactionDecisionChanged;
+        if (record.status == .pending) return false;
+        if (record.status != .committed or record.commit_version != commit_version) return TxnError.DecisionConflict;
+        return record.intents_resolved_known and record.intents_resolved;
     }
 
     pub fn loadPreparedEnrichments(self: *TxnManager, alloc: Allocator, txn_id: TxnId) !?[]u8 {
@@ -3163,6 +3479,25 @@ pub const TxnManager = struct {
         return readHasPrefix(&read, intents_prefix);
     }
 
+    /// Check drain and install the source fence in one serialized writer.
+    /// Idle transactions can remain open. A transaction with a durable vote
+    /// must have its coordinator resolve it before activation can proceed.
+    pub fn stageDagSourceFence(txn: anytype, fence: dag.SourceFence) !void {
+        try @import("db/relational/integrity/topology.zig").requireUnfenced(txn);
+        if (try hasPreparedGraphWriters(txn)) return error.GraphConstraintBusy;
+        try fence.acquire(txn);
+    }
+
+    /// These sidecars are installed atomically with source effects and survive
+    /// reopen. A schema lease by itself can represent a read-only vote.
+    pub fn hasPreparedGraphWriters(txn: anytype) !bool {
+        return try txn.hasPrefix(intents_prefix) or
+            try txn.hasPrefix(intent_locks_prefix) or
+            try txn.hasPrefix(prepared_enrichments_prefix) or
+            try txn.hasPrefix(dag_domains_prefix) or
+            try txn.hasPrefix(DagPreparedSource.storage_prefix);
+    }
+
     /// Returns whether a topology transition would strand transaction state.
     /// This stays allocation-free and uses a single backend read snapshot:
     /// transitions are cold-path operations, but retained terminal decisions
@@ -3282,8 +3617,11 @@ pub const TxnManager = struct {
         // Resolution normally removes intents and HA outboxes atomically before
         // a transaction becomes quiescent. Check the global prefixes once rather
         // than opening an intent cursor for every retained terminal record.
+        if (try dag.SourceFence.read(read) != null) return true;
         if (try readHasPrefix(read, intents_prefix) or
             try readHasPrefix(read, intent_locks_prefix) or
+            try readHasPrefix(read, dag_domains_prefix) or
+            try readHasPrefix(read, DagPreparedSource.storage_prefix) or
             try readHasPrefix(read, read_guards_prefix) or
             try readHasPrefix(read, read_members_prefix) or
             try readHasPrefix(read, hot_standby_batch_outbox_prefix) or
@@ -3390,6 +3728,8 @@ pub const TxnManager = struct {
                 .source_purpose = record.source_purpose,
                 .source_scope = record.source_scope,
                 .txn_id = txn_id,
+                .dag_prepared = record.dag_prepared,
+                .dag_metadata_handoff = record.status == .committed and (record.dag_source_required or record.dag_vote_archived),
                 .status = record.status,
                 .begin_timestamp = record.begin_timestamp,
                 .commit_version = record.commit_version,
@@ -3701,7 +4041,7 @@ pub const TxnManager = struct {
                     stats.kept_recent_pending += 1;
                     continue;
                 }
-                if (summary.source_purpose != null) {
+                if (summary.source_purpose != null or summary.dag_prepared) {
                     // Source-control recovery owns this original reservation;
                     // elapsed time cannot invalidate an acknowledged source vote.
                     stats.kept_recent_pending += 1;
@@ -3743,7 +4083,7 @@ pub const TxnManager = struct {
                 continue;
             }
 
-            if (!(summary.intents_resolved_known and summary.intents_resolved) and try self.hasAnyIntents(txn_id)) {
+            if (!(summary.intents_resolved_known and summary.intents_resolved) and (summary.dag_prepared or try self.hasAnyIntents(txn_id))) {
                 const resolve_ts = switch (summary.status) {
                     .committed => if (summary.commit_version > 0) summary.commit_version else summary.begin_timestamp,
                     .aborted => if (summary.finalized_at > 0) summary.finalized_at else resolution_timestamp,
@@ -4557,7 +4897,11 @@ pub const TxnManager = struct {
             (record.legacy_producer or record.source_purpose != null or record.source_scope != null or
                 (record.ordinary_producer and (record.native_pin != null or record.replication_source_required or !record.retain_terminal))))
             return error.InvalidTxnRecord;
-        const size: usize = if (record.native_pin != null)
+        if (record.dag_source_required and (record.external_decision_owner == null or record.native_pin != null or
+            record.publication_capture_required or record.replication_source_required or !record.prepared))
+            return error.InvalidTxnRecord;
+        if (record.dag_prepared and (record.source_purpose != null or record.source_scope != null or !record.prepared or record.intents_resolved)) return error.InvalidTxnRecord;
+        const size: usize = if (record.dag_prepared and record.external_decision_owner == null) txn_record_dag_size else if (record.native_pin != null)
             txn_record_external_pinned_size
         else if (record.external_decision_owner != null)
             txn_record_external_size
@@ -4584,12 +4928,20 @@ pub const TxnManager = struct {
         buf[50] = @intFromBool(record.coordinator);
         buf[51] = @intFromBool(record.retain_terminal);
         buf[52] = @intFromBool(record.intents_resolved);
-        if (record.external_decision_owner) |owner| {
-            // Data Raft protocol 72 owns the external completion provenance bit.
+        if (size == txn_record_dag_size) {
+            buf[53] = @intFromBool(record.document_revisions);
+            buf[54] = 0xd9;
+            buf[55] = if (record.ordinary_producer) 2 else if (record.legacy_producer) 3 else 1;
+        } else if (record.external_decision_owner) |owner| {
+            // Protocol 72 owns the completion provenance bit. Protocol 78
+            // permits a DAG authority vote on an externally owned transaction.
             buf[txn_record_v6_size] = @as(u8, @intFromBool(record.document_revisions)) |
                 (@as(u8, @intFromBool(record.publication_capture_required)) << 2) |
                 (@as(u8, @intFromBool(record.replication_source_required)) << 3) |
-                (@as(u8, @intFromBool(record.ordinary_producer)) << 4);
+                (@as(u8, @intFromBool(record.ordinary_producer)) << 4) |
+                (@as(u8, @intFromBool(record.dag_prepared)) << 5) |
+                (@as(u8, @intFromBool(record.dag_source_required)) << 6) |
+                (@as(u8, @intFromBool(record.dag_vote_archived)) << 7);
             if ((record.external_commit_started and !record.prepared) or !record.coordinator_known or
                 (record.status == .committed and !record.external_commit_started) or
                 (record.status == .aborted and record.external_commit_started)) return error.InvalidTxnRecord;
@@ -4678,7 +5030,7 @@ pub const TxnManager = struct {
             false
         else
             try self.hasAnyIntents(txn_id);
-        if (record.status == .pending or has_intents or try self.hasReplicationOutbox(txn_id)) {
+        if (record.status == .pending or record.dag_prepared or has_intents or try self.hasReplicationOutbox(txn_id)) {
             try self.applyMutationExtraBatch(extra_batch);
             return false;
         }
@@ -4937,6 +5289,23 @@ pub const TxnManager = struct {
         try deletes.append(self.alloc, &completion_admission_key);
         try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key });
         try deletes.appendSlice(self.alloc, extra_batch.deletes);
+        const accepted_prefix = dag.TransactionParticipant.accepted_prefix.* ++ txn_id;
+        var accepted_keys: [max_dag_domains_per_participant][accepted_prefix.len + 32]u8 = undefined;
+        if (record.external_decision_owner != null and record.status == .committed) {
+            var scan = try self.store.beginCurrentScan();
+            defer scan.abort();
+            var cursor = try scan.openCursor();
+            defer cursor.close();
+            var entry = try cursor.seekAtOrAfter(&accepted_prefix);
+            var count: usize = 0;
+            while (entry) |row| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, row.key, &accepted_prefix)) break;
+                if (row.key.len != accepted_keys[0].len or count == accepted_keys.len) return error.InvalidTxnRecord;
+                @memcpy(&accepted_keys[count], row.key);
+                try deletes.append(self.alloc, &accepted_keys[count]);
+                count += 1;
+            }
+        }
         const member_prefix = makeSidecarKey(participant_index_prefix, txn_id);
         const resolution_prefix = makeSidecarKey(resolved_index_prefix, txn_id);
         const members = try self.scanPrefix(self.alloc, &member_prefix);
@@ -5044,6 +5413,14 @@ pub const TxnManager = struct {
 
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
+        dag_batch: ?DagBatch = null,
+        dag_source_resolution: ?struct {
+            id: TxnId,
+            status: TxnStatus,
+            required: bool,
+            acceptances: []const DagPreparedSource.Acceptance,
+            upload_completion: ?DagUploadCompletion = null,
+        } = null,
         previous: u64,
         next: u64,
         capture: ?Capture = null,
@@ -5118,6 +5495,18 @@ pub const TxnManager = struct {
             .maximum = capture.sink.max_bytes,
         } else {};
         const batch = if (recording) &recorder else &raw_batch;
+        if (reservation) |change| if (change.dag_source_resolution) |resolve| if (resolve.upload_completion) |generated| {
+            const transport = @import("db/artifact_publication_transport.zig");
+            const held = (try transport.DagCustody.read(batch, resolve.id)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(held, generated.upload)) return error.GraphConstraintAttemptConflict;
+            // Release only inside the writer that applies the verified
+            // postimage and completes this exact upload.
+            if (recording) return error.InvalidCommitMetadata;
+            try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
+            try generated.stage_metadata(generated.context, self.alloc, &raw_batch);
+            if (resolve.status == .aborted) try generated.upload.complete(batch, resolve.id, generated.ordered_index);
+        };
+
         if (recording) try stagePrepareRoster(arena.allocator(), batch, capture.id);
         var directory = try topology_debt.load(batch);
         const CommitGuard = struct {
@@ -5141,7 +5530,8 @@ pub const TxnManager = struct {
                     const guard: *@This() = @ptrCast(@alignCast(raw));
                     // Final callbacks cannot change transaction evidence
                     // after its directory update or mint a ready marker.
-                    if (std.mem.startsWith(u8, key, "\x00\x00__txn_") or std.mem.startsWith(u8, key, topology_debt.family_prefix)) return error.InvalidCommitMetadata;
+                    if (std.mem.startsWith(u8, key, "\x00\x00__txn_") or std.mem.startsWith(u8, key, topology_debt.family_prefix) or
+                        isDagAuthorityKey(key)) return error.InvalidCommitMetadata;
                     try guard.original.put(key, value);
                 }
             };
@@ -5351,6 +5741,46 @@ pub const TxnManager = struct {
             try ordered_retirement.stage(scope_arena.allocator(), batch, ordered.command, reply);
         }
         if (replay) |entry| try batch.setReplayOpaque(entry.sequence, entry.payload);
+        if (if (reservation) |change| change.dag_batch else null) |op| switch (op) {
+            .prepare => |prepare| {
+                try dag.SourceFence.requireWritable(&raw_batch);
+                if (!prepare.first_prepare) try DagPreparedSource.requireUnprepared(&raw_batch, prepare.id);
+                // A source participant must prove its final contribution before
+                // voting yes. Authority-only reservations carry no source writes.
+                if (prepare.changes_sources and !prepare.source_provisional and try @import("db/artifact_publication.zig").LocalDagBinding.hasBindings(&raw_batch))
+                    return error.GraphConstraintNotReady;
+                if (prepare.source) |source| try source.stage(self.alloc, batch);
+                if (prepare.payload) |payload| try stageDagPrepare(self.alloc, batch, prepare.id, payload);
+            },
+            .attach_vote => |vote| {
+                try dag.SourceFence.requireWritable(&raw_batch);
+                if ((try DagPreparedSource.readPacket(&raw_batch, vote.id)) == null)
+                    return error.GraphConstraintNotReady;
+                try stageDagPrepare(self.alloc, batch, vote.id, vote.payload);
+            },
+            .repeat_vote => |repeat| try requireSameDagVote(&raw_batch, repeat.id, repeat.payload),
+            .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status, resolve.retain_vote),
+        };
+        if (reservation) |change| if (change.dag_source_resolution) |resolve| {
+            if (resolve.required) {
+                const custody = @import("db/artifact_publication_transport.zig").DagCustody;
+                if (resolve.status == .committed) {
+                    if (resolve.upload_completion == null and try custody.read(batch, resolve.id) != null)
+                        return error.GraphConstraintNotReady;
+                } else {
+                    try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
+                    try custody.discard(batch, resolve.id);
+                }
+                try batch.delete(&makeSidecarKey(dag_source_input_prefix, resolve.id));
+            }
+            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image| {
+                try raw_batch.setDagSourceImage(image);
+                if (resolve.upload_completion) |generated| {
+                    if (!std.mem.eql(u8, &image.namespace, &generated.upload.namespace)) return error.GraphConstraintOwnerChanged;
+                    try generated.upload.complete(batch, resolve.id, generated.ordered_index);
+                }
+            }
+        };
         if (recording) {
             const view = @import("commit_participant.zig").View.from(&raw_batch);
             var journal: CommitGuard.GuardedView = .{ .original = view };
@@ -5409,6 +5839,113 @@ pub const TxnManager = struct {
         return @import("ttl.zig").writeVersion(val);
     }
 };
+
+const DagPreparedSource = @import("db/dag_graph_effects.zig").PreparedSource;
+const dag_source_input_prefix = "\x00\x00__txn_dag_source_input__:";
+const dag_domains_prefix = "\x00\x00__txn_dag_domains__:";
+pub fn isDagAuthorityKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, dag_source_input_prefix) or
+        std.mem.startsWith(u8, key, dag_domains_prefix) or
+        std.mem.startsWith(u8, key, DagPreparedSource.storage_prefix) or
+        std.mem.startsWith(u8, key, "\x00\x00__metadata__:dag-");
+}
+
+const max_dag_domains_per_participant = 64;
+const DagBatch = union(enum) {
+    prepare: struct { id: TxnId, payload: ?DagPrepare, source: ?DagPreparedSource, changes_sources: bool, first_prepare: bool, source_provisional: bool },
+    attach_vote: struct { id: TxnId, payload: DagPrepare },
+    repeat_vote: struct { id: TxnId, payload: DagPrepare },
+    resolve: struct { id: TxnId, status: TxnStatus, retain_vote: bool },
+};
+
+const dag_vote_magic = "DAGV\x01";
+const dag_vote_bytes = 32 + 32 + 32 + 8;
+
+fn stageDagPrepare(alloc: Allocator, batch: anytype, id: TxnId, prepare: DagPrepare) !void {
+    const key = makeSidecarKey(dag_domains_prefix, id);
+    if (batch.get(&key)) |_| {
+        return error.GraphConstraintAttemptConflict;
+    } else |err| if (err != error.NotFound) return err;
+    if (prepare.domains.len == 0 or prepare.domains.len > max_dag_domains_per_participant) return error.InvalidDagMutation;
+    var packet: [dag_vote_magic.len + max_dag_domains_per_participant * dag_vote_bytes]u8 = undefined;
+    @memcpy(packet[0..dag_vote_magic.len], dag_vote_magic);
+    var previous: ?dag.Digest = null;
+    for (prepare.domains, 0..) |domain, index| {
+        if (!std.mem.eql(u8, &domain.attempt.transaction, &id)) return error.GraphConstraintAttemptConflict;
+        if (previous) |prior| if (std.mem.order(u8, &prior, &domain.domain) != .lt) return error.InvalidDagMutation;
+        previous = domain.domain;
+        const row = packet[dag_vote_magic.len + index * dag_vote_bytes ..][0..dag_vote_bytes];
+        row[0..32].* = domain.domain;
+        row[32..64].* = domain.attempt.id;
+        row[64..96].* = domain.attempt.candidate;
+        std.mem.writeInt(u64, row[96..104], domain.revision, .big);
+        const result = try dag.Storage.begin(batch, domain.domain, domain.epoch, domain.revision, domain.attempt);
+        const token = switch (result) {
+            .reserved => |token| token,
+            .terminal => return error.GraphConstraintAttemptConflict,
+        };
+        try dag.TransactionParticipant.prepare(alloc, batch, token, domain.producer_versions, domain.replacements, prepare.budget, prepare.witness);
+    }
+    try batch.put(&key, packet[0 .. dag_vote_magic.len + prepare.domains.len * dag_vote_bytes]);
+}
+
+// Retry a lost authority-only prepare acknowledgement without reserving or
+// validating the graph again. The ordered receipt shares this same writer.
+fn requireSameDagVote(batch: *backend_erased.Batch, id: TxnId, prepare: DagPrepare) !void {
+    if (prepare.domains.len == 0 or prepare.domains.len > max_dag_domains_per_participant) return error.InvalidDagMutation;
+    const raw = batch.get(&makeSidecarKey(dag_domains_prefix, id)) catch |err| if (err == error.NotFound) return error.InvalidTxnRecord else return err;
+    if (raw.len != dag_vote_magic.len + prepare.domains.len * dag_vote_bytes or
+        !std.mem.startsWith(u8, raw, dag_vote_magic)) return error.GraphConstraintAttemptConflict;
+    for (prepare.domains, 0..) |domain, index| {
+        const row = raw[dag_vote_magic.len + index * dag_vote_bytes ..][0..dag_vote_bytes];
+        if (!std.mem.eql(u8, row[0..32], &domain.domain) or
+            !std.mem.eql(u8, row[32..64], &domain.attempt.id) or
+            !std.mem.eql(u8, row[64..96], &domain.attempt.candidate) or
+            !std.mem.eql(u8, &domain.attempt.transaction, &id) or
+            std.mem.readInt(u64, row[96..104], .big) != domain.revision) return error.GraphConstraintAttemptConflict;
+        const candidate = dag.Contributions.candidate(domain.producer_versions, domain.replacements);
+        if (!std.mem.eql(u8, &candidate, &domain.attempt.candidate)) return error.GraphConstraintAttemptConflict;
+    }
+}
+
+fn stageDagResolution(alloc: Allocator, batch: *backend_erased.Batch, id: TxnId, status: TxnStatus, retain_vote: bool) !void {
+    const key = makeSidecarKey(dag_domains_prefix, id);
+    const raw = batch.get(&key) catch |err| {
+        if (err == error.NotFound) return error.InvalidTxnRecord;
+        return err;
+    };
+    const legacy = raw.len % @sizeOf(dag.Digest) == 0;
+    if (!legacy and !std.mem.startsWith(u8, raw, dag_vote_magic)) return error.InvalidTxnRecord;
+    const body = if (legacy) raw else raw[dag_vote_magic.len..];
+    const row_bytes: usize = if (legacy) @sizeOf(dag.Digest) else dag_vote_bytes;
+    if (body.len == 0 or body.len % row_bytes != 0 or body.len / row_bytes > max_dag_domains_per_participant) return error.InvalidTxnRecord;
+    // The backend may invalidate the borrowed record on another read.
+    var scratch: [max_dag_domains_per_participant * dag_vote_bytes]u8 = undefined;
+    @memcpy(scratch[0..body.len], body);
+    const outcome: dag.Outcome = switch (status) {
+        .committed => .accepted,
+        .aborted => .aborted,
+        .pending => return error.InvalidTxnRecord,
+    };
+    var previous: ?dag.Digest = null;
+    for (0..body.len / row_bytes) |index| {
+        const row = scratch[index * row_bytes ..][0..row_bytes];
+        const domain = row[0..32].*;
+        if (previous) |prior| if (std.mem.order(u8, &prior, &domain) != .lt) return error.InvalidTxnRecord;
+        previous = domain;
+        const state = try dag.Storage.load(batch, domain);
+        const token = (try state.recoveryToken(state.owner_epoch)) orelse return error.GraphConstraintAttemptConflict;
+        if (!std.mem.eql(u8, &token.attempt.transaction, &id)) return error.GraphConstraintAttemptConflict;
+        if (!legacy and (!std.mem.eql(u8, row[32..64], &token.attempt.id) or
+            !std.mem.eql(u8, row[64..96], &token.attempt.candidate) or
+            std.mem.readInt(u64, row[96..104], .big) != token.revision)) return error.GraphConstraintAttemptConflict;
+        _ = if (retain_vote)
+            try dag.TransactionParticipant.resolveRetainingVote(alloc, batch, domain, state.owner_epoch, token.attempt, outcome)
+        else
+            try dag.TransactionParticipant.resolve(alloc, batch, domain, state.owner_epoch, token.attempt, outcome);
+    }
+    try batch.delete(&key);
+}
 
 fn emitWriteIntentTrace(
     alloc: std.mem.Allocator,
@@ -5892,21 +6429,38 @@ pub fn completionAcknowledgmentsPending(read: anytype, admission: completion.Adm
 }
 
 fn decodeRecord(raw: []const u8) !TxnRecord {
+    if (raw.len == txn_record_dag_size) {
+        if (raw[53] > 1 or raw[54] != 0xd9 or raw[55] < 1 or raw[55] > 3) return error.InvalidTxnRecord;
+        var record = try decodeRecord(raw[0..txn_record_v6_size]);
+        if (!record.prepared or record.intents_resolved) return error.InvalidTxnRecord;
+        record.document_revisions = raw[53] == 1;
+        record.dag_prepared = true;
+        record.ordinary_producer = raw[55] == 2;
+        record.legacy_producer = raw[55] == 3;
+        return record;
+    }
     if (raw.len == 0 or raw[0] > @backingInt(TxnStatus.aborted)) return TxnError.InvalidTxnRecord;
     if (raw.len == txn_record_external_pinned_size) {
         var record = try decodeRecord(raw[0..txn_record_external_size]);
-        if (record.publication_capture_required or record.replication_source_required or record.ordinary_producer) return error.InvalidTxnRecord;
+        if (record.publication_capture_required or record.replication_source_required or record.ordinary_producer or record.dag_source_required) return error.InvalidTxnRecord;
         record.native_pin = NativePhysicalPin.decode(raw[txn_record_external_size..]) catch return error.InvalidTxnRecord;
         return record;
     }
     if (raw.len == txn_record_external_size) {
         var record = try decodeRecord(raw[0..txn_record_v6_size]);
         const flags = raw[txn_record_v6_size];
-        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 29) != 0) return error.InvalidTxnRecord;
+        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 253) != 0) return error.InvalidTxnRecord;
         record.document_revisions = flags & 1 != 0;
         record.publication_capture_required = flags & 4 != 0;
         record.replication_source_required = flags & 8 != 0;
         record.ordinary_producer = flags & 16 != 0;
+        record.dag_prepared = flags & 32 != 0;
+        record.dag_source_required = flags & 64 != 0;
+        record.dag_vote_archived = flags & 128 != 0;
+        if (record.dag_vote_archived and (record.status != .committed or !record.prepared or record.dag_prepared))
+            return error.InvalidTxnRecord;
+        if (record.dag_source_required and (!record.prepared or record.publication_capture_required or record.replication_source_required)) return error.InvalidTxnRecord;
+        if (record.dag_prepared and (!record.prepared or record.intents_resolved)) return error.InvalidTxnRecord;
         if (record.ordinary_producer and (record.replication_source_required or !record.retain_terminal))
             return error.InvalidTxnRecord;
         if (!record.prepared and (record.publication_capture_required or (record.replication_source_required and record.status != .aborted)))
@@ -10161,6 +10715,507 @@ test "time series source language reserves signed source slots before voting" {
     try std.testing.expectEqual(try retainedIntentBytes(std.testing.allocator, deleted), try retainedIntentBytesForLanguage(std.testing.allocator, deleted, true));
 }
 
+test "DAG activation fence drains prepared writers and rejects new votes" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-dag-source-fence");
+    defer alloc.free(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try TxnManager.init(alloc, &store);
+    defer manager.deinit();
+
+    const first: TxnId = @splat(1);
+    const second: TxnId = @splat(2);
+    const intents: []const WriteIntent = &.{.{ .key = "row", .value = "{}" }};
+    try manager.initTransaction(first, 100);
+    try manager.writeIntents(first, intents, &.{});
+    const fence: dag.SourceFence = .{ .activation = @splat(3), .snapshot = @splat(4) };
+    {
+        var writer = try store.beginWriteTxn();
+        defer writer.abort();
+        try std.testing.expectError(error.GraphConstraintBusy, TxnManager.stageDagSourceFence(&writer, fence));
+        try std.testing.expect((try dag.SourceFence.read(&writer)) == null);
+    }
+    try manager.resolveIntents(first, .committed, 101);
+    try std.testing.expect(!try manager.hasTopologySensitiveTransactions());
+    const topology = @import("db/relational/integrity/topology.zig");
+    var topology_fence: topology.Fence = .{
+        .transition_id = 1,
+        .attempt = 1,
+        .peer_group_id = 2,
+        .owner_group_id = 1,
+        .role = .backup_snapshot,
+        .namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .catalog_digest = undefined,
+    };
+    std.crypto.hash.Blake3.hash("", &topology_fence.catalog_digest, .{});
+    {
+        var writer = try store.beginWriteTxn();
+        defer writer.abort();
+        try topology.stageBegin(&writer, topology_fence);
+        try std.testing.expectError(error.IntegrityTopologyBusy, TxnManager.stageDagSourceFence(&writer, fence));
+    }
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try TxnManager.stageDagSourceFence(&writer, fence);
+        try std.testing.expectError(error.IntegrityTopologyBusy, topology.stageBegin(&writer, topology_fence));
+        try writer.commit();
+    }
+    try std.testing.expect(try manager.hasTopologySensitiveTransactions());
+    try manager.initTransaction(second, 102);
+    try std.testing.expectError(error.GraphConstraintBusy, manager.writeIntents(second, intents, &.{}));
+    try std.testing.expect(!(try manager.hasIntents(second)));
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try fence.release(&writer);
+        try writer.commit();
+    }
+    try manager.writeIntents(second, intents, &.{});
+    try manager.resolveIntents(second, .aborted, 103);
+    try std.testing.expect(!try manager.hasTopologySensitiveTransactions());
+    const publication = @import("db/artifact_publication.zig");
+    const binding: publication.LocalDagBinding = .{ .table_identity = @splat(5), .edge_types = &.{"links"} };
+    const domain = try dag.domain(binding.table_identity, 7, "g", "links");
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try dag.Storage.create(&writer, domain, 1);
+        try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+        try binding.stage(alloc, &writer, .{
+            .producer_kind = .graph,
+            .namespace = @splat(6),
+            .authority_epoch = 1,
+            .catalog_digest = @splat(0),
+            .producer_name = "g",
+            .producer_generation = 7,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = @splat(0),
+        });
+        try writer.commit();
+    }
+    const third: TxnId = @splat(7);
+    try manager.initTransaction(third, 104);
+    try std.testing.expectError(error.GraphConstraintNotReady, manager.writeIntents(third, intents, &.{}));
+    try std.testing.expect(!try manager.hasIntents(third));
+    try manager.resolveIntents(third, .aborted, 105);
+}
+
+test "DAG prepared source packet is pinned to its root and blocks activation" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-dag-source-packet");
+    defer alloc.free(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const namespace: [24]u8 = @splat(3);
+    const transaction: TxnId = @splat(4);
+    const prepared = try DagPreparedSource.init(transaction, namespace, &.{.{
+        .domain = @splat(8),
+        .replacement = .{ .owner = @splat(9), .source = "a", .targets = &.{"b"} },
+    }});
+    var manager = try TxnManager.init(alloc, &store);
+    defer manager.deinit();
+    try manager.initTransaction(transaction, 100);
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try writer.put(&internal_keys.identity_namespace_key, &namespace);
+        try writer.commit();
+    }
+    {
+        var writer = try store.beginWriteTxn();
+        defer writer.abort();
+        try prepared.stage(alloc, &writer);
+        try std.testing.expect(try TxnManager.readPreparedDagSourcePacket(&writer, transaction) == null);
+    }
+    try manager.writeIntentsExtraBatch(transaction, &.{}, &.{}, .{ .dag_source = prepared });
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntents(transaction, &.{.{ .key = "late", .value = "{}" }}, &.{}));
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try prepared.stage(alloc, &writer);
+        const different = try DagPreparedSource.init(transaction, namespace, &.{});
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, different.stage(alloc, &writer));
+        const fence: dag.SourceFence = .{ .activation = @splat(5), .snapshot = @splat(6) };
+        try std.testing.expectError(error.GraphConstraintBusy, TxnManager.stageDagSourceFence(&writer, fence));
+        try writer.commit();
+    }
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect((try TxnManager.readPreparedDagSourcePacket(&read, transaction)) != null);
+        const recovered = (try DagPreparedSource.load(arena.allocator(), &read, transaction, namespace)).?;
+        try std.testing.expectEqual(prepared.digest, recovered.digest);
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, DagPreparedSource.load(arena.allocator(), &read, transaction, @splat(7)));
+    }
+    try std.testing.expectError(error.GraphConstraintNotReady, manager.resolveIntents(transaction, .committed, 200));
+    try std.testing.expectEqual(TxnStatus.pending, (try manager.loadTransactionRecord(transaction)).status);
+    try manager.resolveIntents(transaction, .aborted, 200);
+    const empty_id: TxnId = @splat(7);
+    const empty = try DagPreparedSource.init(empty_id, namespace, &.{});
+    try manager.initTransaction(empty_id, 300);
+    try manager.writeIntentsExtraBatch(empty_id, &.{}, &.{}, .{ .dag_source = empty });
+    try manager.resolveIntents(empty_id, .committed, 400);
+
+    const provisional_id: TxnId = @splat(10);
+    const owner: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+    try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(provisional_id, 400, 410, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(2) }));
+    try std.testing.expectError(error.GraphConstraintNotReady, manager.activateExternalDecision(provisional_id, owner, .{}));
+    const domain: dag.Digest = @splat(12);
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try dag.Storage.create(&writer, domain, 1);
+        try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+        try writer.commit();
+    }
+    const clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var budget: dag_validation.Budget = .{ .clock = .{ .context = &store, .now = clock.now } };
+    var witness: dag_validation.Witness = .{};
+    const vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, provisional_id, @splat(0), &.{});
+    const authority: MutationExtraBatch = .{
+        .external_decision_owner = owner,
+        .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
+    };
+    try std.testing.expectError(error.GraphConstraintNotReady, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, authority));
+    const source = try DagPreparedSource.init(provisional_id, namespace, &.{});
+    const revision = (try manager.loadTransactionRecord(provisional_id)).intent_revision;
+    try manager.sealDagSource(source, revision, null, owner);
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, authority);
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, authority);
+    const other_vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, provisional_id, @splat(1), &.{});
+    var changed = authority;
+    changed.dag_prepare.?.domains = &.{other_vote};
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, changed));
+    const combined = try manager.loadTransactionRecord(provisional_id);
+    try std.testing.expect(combined.dag_prepared and combined.dag_source_required);
+    try std.testing.expectEqual(revision, combined.intent_revision);
+    try manager.activateExternalDecision(provisional_id, owner, .{});
+    try manager.activateExternalDecision(provisional_id, owner, .{});
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.GraphConstraintCapacity, dag.TransactionParticipant.readAcceptedVoteBounded(arena.allocator(), &read, provisional_id, domain, 1));
+        const accepted = (try dag.TransactionParticipant.readAcceptedVote(arena.allocator(), &read, provisional_id, domain)).?;
+        try std.testing.expectEqual(vote.attempt, accepted.receipt.attempt);
+        try std.testing.expect((try DagPreparedSource.readPacket(&read, provisional_id)) != null);
+    }
+    try std.testing.expectError(error.DecisionConflict, manager.resolveIntentsWithExtraBatch(provisional_id, .aborted, 500, .{ .external_decision_owner = owner }));
+    _ = try manager.resolveIntentsWithExtraBatch(provisional_id, .committed, 500, .{ .external_decision_owner = owner });
+
+    const transport = @import("db/artifact_publication_transport.zig");
+    const publication: dag.Digest = @splat(42);
+    const manifest: transport.Manifest = .{
+        .namespace = namespace,
+        .publication_digest = publication,
+        .command_digest = publication,
+        .encoded_len = 5,
+        .created_index = 0,
+        .chunk_hashes = &.{transport.chunkDigest(0, "bytes")},
+    };
+    const custody: transport.DagCustody = .{
+        .namespace = namespace,
+        .digest = publication,
+        .root = manifest.root(),
+        .created_index = 7,
+    };
+    const generated_id = custody.transactionId();
+    const generated = try DagPreparedSource.init(generated_id, namespace, &.{});
+    {
+        var upload = try store.beginWriteTxn();
+        errdefer upload.abort();
+        try transport.stageBegin(alloc, &upload, manifest, 7);
+        try transport.stageChunk(&upload, namespace, publication, custody.root, 0, "bytes");
+        try upload.commit();
+    }
+    try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(generated_id, 600, 610, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
+    try manager.writeIntentsExtraBatch(generated_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
+    const generated_revision = (try manager.loadTransactionRecord(generated_id)).intent_revision;
+    const fence = @import("db/dag_publication_fence.zig");
+    const guarded = try @import("internal_keys.zig").documentKeyAlloc(arena.allocator(), "guarded");
+    const unrelated = try @import("internal_keys.zig").documentKeyAlloc(arena.allocator(), "unrelated");
+    const inputs = &.{fence.digest(guarded)};
+    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody, inputs);
+    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody, inputs);
+    const replay_marker: docstore.KVPair = .{ .key = "\x00\x00__test_dag_seal_replay", .value = "1" };
+    var seal: transport.DagSeal = .{ .upload = custody, .source_binding_digest = @splat(99) };
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.replayDagPublicationSeal(generated_id, owner, seal, replay_marker));
+    seal.source_binding_digest = try generated.authorityBindingDigest();
+    try std.testing.expect(try manager.replayDagPublicationSeal(generated_id, owner, seal, replay_marker));
+    {
+        var update = try store.beginWriteTxn();
+        defer update.abort();
+        try update.put(unrelated, "{}");
+        try std.testing.expectError(error.GraphConstraintBusy, update.put(guarded, "{}"));
+    }
+    {
+        var upload = try store.beginWriteTxn();
+        defer upload.abort();
+        try std.testing.expect((try transport.DagCustody.read(&upload, generated_id)) != null);
+        try std.testing.expectError(error.GraphConstraintBusy, transport.stageCompletion(&upload, namespace, publication, custody.root, custody.created_index, 8));
+        try std.testing.expect(!try transport.pruneOneExpired(&upload, 7 + transport.max_upload_age_entries));
+    }
+    _ = try manager.resolveIntentsWithExtraBatch(generated_id, .aborted, 700, .{ .external_decision_owner = owner });
+    {
+        var upload = try store.beginWriteTxn();
+        defer upload.abort();
+        try upload.put(guarded, "{}");
+        try std.testing.expect((try transport.DagCustody.read(&upload, generated_id)) == null);
+        try std.testing.expect(!try transport.isReady(&upload, namespace, publication));
+        try transport.stageBegin(alloc, &upload, manifest, 9);
+        var replacement = custody;
+        replacement.created_index = 9;
+        try std.testing.expect(!std.mem.eql(u8, &generated_id, &replacement.transactionId()));
+        try std.testing.expectError(error.ArtifactPublicationUploadChanged, custody.stage(&upload, generated_id));
+    }
+
+    var writer = try store.beginWriteTxn();
+    defer writer.abort();
+    try std.testing.expect(try DagPreparedSource.load(arena.allocator(), &writer, empty_id, namespace) == null);
+    try std.testing.expect(try TxnManager.readPreparedDagSourcePacket(&writer, transaction) == null);
+    try std.testing.expect(try DagPreparedSource.load(arena.allocator(), &writer, transaction, namespace) == null);
+    try TxnManager.stageDagSourceFence(&writer, .{ .activation = @splat(5), .snapshot = @splat(6) });
+}
+
+test "DAG co-located publication rolls back authority and output together" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-dag-publication");
+    defer alloc.free(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    const domain: dag.Digest = @splat(1);
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try dag.Storage.create(&writer, domain, 1);
+        try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+        try writer.commit();
+    }
+    const clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    const versions: dag.Digest = @splat(2);
+    const replacements: []const dag.Contributions.Replacement = &.{.{ .owner = @splat(3), .source = "left", .targets = &.{"right"} }};
+    const vote: DagDomainPrepare = .{
+        .domain = domain,
+        .epoch = 1,
+        .revision = 0,
+        .producer_versions = versions,
+        .replacements = replacements,
+        .attempt = .{ .id = @splat(4), .transaction = @splat(5), .candidate = dag.Contributions.candidate(versions, replacements) },
+    };
+    {
+        var writer = try store.beginWriteTxn();
+        defer writer.abort();
+        _ = try dag.Storage.begin(&writer, domain, vote.epoch, vote.revision, vote.attempt);
+        var budget: dag_validation.Budget = .{ .clock = .{ .context = &store, .now = clock.now } };
+        var witness: dag_validation.Witness = .{};
+        try std.testing.expectError(error.GraphConstraintBusy, vote.stagePublication(alloc, &writer, &budget, &witness));
+    }
+    const output = "\x00\x00__metadata__:test-publication-output";
+    var witness: dag_validation.Witness = .{};
+    for ([_]bool{ false, true }) |commit| {
+        var writer = try store.beginWriteTxn();
+        var active = true;
+        defer if (active) writer.abort();
+        var budget: dag_validation.Budget = .{ .clock = .{ .context = &store, .now = clock.now } };
+        const receipt = try vote.stagePublication(alloc, &writer, &budget, &witness);
+        try std.testing.expectEqual(@as(u64, 1), receipt.revision);
+        try writer.put(output, "candidate");
+        if (commit) {
+            try writer.commit();
+            active = false;
+        } else {
+            writer.abort();
+            active = false;
+            var after_abort = try store.beginReadTxn();
+            defer after_abort.abort();
+            try std.testing.expectError(error.GraphConstraintNotValidated, vote.requireAccepted(&after_abort));
+            try std.testing.expectError(error.NotFound, after_abort.get(output));
+        }
+    }
+    var reader = try store.beginReadTxn();
+    defer reader.abort();
+    try std.testing.expectEqual(@as(u64, 1), (try vote.requireAccepted(&reader)).revision);
+    try std.testing.expectEqualStrings("candidate", try reader.get(output));
+}
+
+test "DAG transaction prepare and resolution share the primary transaction" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-dag-authority");
+    defer alloc.free(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try TxnManager.init(alloc, &store);
+    defer manager.deinit();
+    const domain: dag.Digest = @splat(2);
+    const earlier_domain: dag.Digest = @splat(1);
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        for ([_]dag.Digest{ earlier_domain, domain }) |domain_id| {
+            try dag.Storage.create(&writer, domain_id, 1);
+            try dag.Storage.activateNewIncarnation(&writer, domain_id, 1);
+        }
+        try writer.commit();
+    }
+    const clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var budget: dag_validation.Budget = .{ .clock = .{ .context = &store, .now = clock.now } };
+    var witness: dag_validation.Witness = .{};
+    const versions: dag.Digest = @splat(3);
+    const forward: []const dag.Contributions.Replacement = &.{
+        .{ .owner = @splat(4), .source = "left", .targets = &.{"right"} },
+    };
+    const reverse: []const dag.Contributions.Replacement = &.{
+        .{ .owner = @splat(5), .source = "right", .targets = &.{"left"} },
+    };
+
+    for ([_][]const dag.Contributions.Replacement{ forward, reverse }, 0..) |replacements, revision| {
+        const id: TxnId = @splat(@intCast(revision + 1));
+        const key = replacements[0].source;
+        const attempt: dag.Attempt = .{
+            .id = @splat(@intCast(revision + 1)),
+            .transaction = id,
+            .candidate = dag.Contributions.candidate(versions, replacements),
+        };
+        try manager.initTransaction(id, 100);
+        const current: DagDomainPrepare = .{
+            .domain = domain,
+            .epoch = 1,
+            .revision = revision,
+            .attempt = attempt,
+            .producer_versions = versions,
+            .replacements = replacements,
+        };
+        var earlier = current;
+        earlier.domain = earlier_domain;
+        earlier.revision = 0;
+        const extra: MutationExtraBatch = .{ .dag_prepare = .{
+            .domains = if (revision == 0) &.{current} else &.{ earlier, current },
+            .budget = &budget,
+            .witness = &witness,
+        } };
+        const intents: []const WriteIntent = &.{.{ .key = key, .value = "{}" }};
+        if (revision == 0) {
+            try manager.writeIntentsExtraBatch(id, intents, &.{}, extra);
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntents(id, intents, &.{}));
+            const vote_key = makeSidecarKey(dag_domains_prefix, id);
+            var vote: [dag_vote_magic.len + dag_vote_bytes]u8 = undefined;
+            {
+                var reader = try store.beginReadTxn();
+                defer reader.abort();
+                @memcpy(&vote, try reader.get(&vote_key));
+            }
+            vote[dag_vote_magic.len + 32] ^= 1;
+            try store.putBatch(&.{.{ .key = &vote_key, .value = &vote }}, &.{});
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.resolveIntents(id, .committed, 200));
+            try std.testing.expect(try manager.hasIntents(id));
+            vote[dag_vote_magic.len + 32] ^= 1;
+            try store.putBatch(&.{.{ .key = &vote_key, .value = &vote }}, &.{});
+            try manager.resolveIntents(id, .committed, 200);
+            try manager.resolveIntents(id, .committed, 200);
+            {
+                var reader = try store.beginReadTxn();
+                defer reader.abort();
+                const receipt = try current.requireAccepted(&reader);
+                try std.testing.expectEqual(@as(u64, 1), receipt.revision);
+                var different = current;
+                different.producer_versions[0] ^= 1;
+                try std.testing.expectError(error.GraphConstraintAttemptConflict, different.requireAccepted(&reader));
+            }
+            const value = try getVisibleDoc(&store, alloc, key);
+            defer alloc.free(value);
+            try std.testing.expectEqualStrings("{}", value);
+        } else {
+            try std.testing.expectError(error.GraphCycle, manager.writeIntentsExtraBatch(id, intents, &.{}, extra));
+            try std.testing.expect(!(try manager.hasIntents(id)));
+            try std.testing.expectError(error.NotFound, getVisibleDoc(&store, alloc, key));
+            {
+                var reader = try store.beginReadTxn();
+                defer reader.abort();
+                const state = try dag.Storage.load(&reader, domain);
+                try std.testing.expectEqual(@as(u64, 1), state.revision);
+                try std.testing.expect(state.pending == null);
+                const rolled_back = try dag.Storage.load(&reader, earlier_domain);
+                try std.testing.expect(rolled_back.pending == null);
+                try std.testing.expectEqual(@as(u64, 0), rolled_back.revision);
+            }
+            try manager.resolveIntents(id, .aborted, 200);
+        }
+    }
+
+    const id: TxnId = @splat(3);
+    const attempt: dag.Attempt = .{
+        .id = @splat(3),
+        .transaction = id,
+        .candidate = dag.Contributions.candidate(versions, &.{}),
+    };
+    try manager.initTransaction(id, 100);
+    var record = try manager.loadTransactionRecord(id);
+    record.prepared = true;
+    record.dag_prepared = true;
+    record.ordinary_producer = true;
+    const encoded_record = try manager.encodeRecord(record);
+    defer alloc.free(encoded_record);
+    const recovered_record = try decodeRecord(encoded_record);
+    try std.testing.expect(recovered_record.dag_prepared);
+    try std.testing.expect(recovered_record.ordinary_producer);
+
+    const extra: MutationExtraBatch = .{ .dag_prepare = .{
+        .domains = &.{.{
+            .domain = domain,
+            .epoch = 1,
+            .revision = 1,
+            .attempt = attempt,
+            .producer_versions = versions,
+            .replacements = &.{},
+        }},
+        .budget = &budget,
+        .witness = &witness,
+    } };
+    try manager.writeIntentsExtraBatch(id, &.{}, &.{}, extra);
+    try manager.writeIntentsExtraBatch(id, &.{}, &.{}, extra);
+    var changed = extra.dag_prepare.?.domains[0];
+    changed.producer_versions[0] ^= 1;
+    var altered = extra;
+    altered.dag_prepare.?.domains = &.{changed};
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(id, &.{}, &.{}, altered));
+
+    const stats = try manager.recoverTransactions(std.math.maxInt(u64), 200);
+    try std.testing.expectEqual(@as(usize, 1), stats.kept_recent_pending);
+    var reader = try store.beginReadTxn();
+    const before = try dag.Storage.load(&reader, domain);
+    reader.abort();
+    try std.testing.expect(before.pending != null);
+    try manager.resolveIntents(id, .aborted, 200);
+    var after_abort = try store.beginReadTxn();
+    defer after_abort.abort();
+    const after = try dag.Storage.load(&after_abort, domain);
+    try std.testing.expect(after.pending == null);
+    try std.testing.expectEqual(before.revision, after.revision);
+}
+
 test "time series record codec keeps main revision bytes and SQL owner native pin independent" {
     const a = std.testing.allocator;
     var backend = mem_backend.Backend.init(a, .{});
@@ -10423,6 +11478,7 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
     cleanupTestDir(path);
     defer cleanupTestDir(path);
     const id: TxnId = @splat(5);
+    const domain: dag.Digest = @splat(6);
     const owner: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
     const Check = struct {
         reject: bool = true,
@@ -10441,20 +11497,25 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
             var record = false;
             var roster = false;
             var member = false;
+            var dag_vote = false;
+            var dag_packet = false;
             for (changes) |change| {
                 if (std.mem.eql(u8, change.key, &record_key)) {
                     const decoded = try decodeRecord(change.value.?);
-                    try std.testing.expect(decoded.prepared and decoded.publication_capture_required);
+                    try std.testing.expect(decoded.prepared and decoded.publication_capture_required and decoded.dag_prepared);
                     record = true;
                 }
                 if (std.mem.eql(u8, change.key, &index_key)) roster = true;
+                if (std.mem.eql(u8, change.key, &makeSidecarKey(dag_domains_prefix, id))) dag_vote = change.value != null;
+                if (std.mem.eql(u8, change.key, &("\x00\x00__metadata__:dag-prepared:".* ++ domain))) dag_packet = change.value != null;
                 if (std.mem.eql(u8, change.key, &member_key)) {
                     try std.testing.expectEqualStrings("owner", change.value.?);
                     member = true;
                 }
             }
-            try std.testing.expect(record and roster and member);
+            try std.testing.expect(record and roster and member and dag_vote and dag_packet);
             try std.testing.expectError(error.InvalidCommitMetadata, view.put(&record_key, "corruption"));
+            try std.testing.expectError(error.InvalidCommitMetadata, view.put("\x00\x00__metadata__:dag-prepared:test", "corruption"));
             try view.put(journal_key, "captured");
             if (self.reject) return error.TestPublicationRejected;
         }
@@ -10463,7 +11524,10 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.terminal_calls += 1;
             const record = try decodeRecord(try view.get(&makeRecordKey(id)));
-            try std.testing.expect(record.status == status and record.intents_resolved and record.publication_capture_required);
+            try std.testing.expect(record.status == status and record.intents_resolved and record.publication_capture_required and !record.dag_prepared);
+            const authority_state = try dag.Storage.load(view, domain);
+            try std.testing.expect(authority_state.pending == null);
+            try std.testing.expectEqual(@as(u64, if (status == .committed) 1 else 0), authority_state.revision);
             if (status == .committed)
                 try std.testing.expectEqualStrings("{}", try view.get(self.row_key))
             else
@@ -10476,7 +11540,16 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
     defer a.free(row_key);
     var check: Check = .{ .row_key = row_key };
     const intents: []const WriteIntent = &.{.{ .key = "row", .value = "{}" }};
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var budget: dag_validation.Budget = .{ .clock = .{ .context = &check, .now = Clock.now } };
+    var witness: dag_validation.Witness = .{};
+    const vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, id, @splat(7), &.{});
     const extra: MutationExtraBatch = .{
+        .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
         .external_decision_owner = owner,
         .publication_prepare_sink = .{ .ptr = &check, .max_bytes = 64 * 1024, .stage = Check.stage },
     };
@@ -10491,6 +11564,13 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
         var manager = try TxnManager.init(a, &store);
         defer manager.deinit();
         if (pass == 0) {
+            {
+                var writer = try store.beginWriteTxn();
+                errdefer writer.abort();
+                try dag.Storage.create(&writer, domain, 1);
+                try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+                try writer.commit();
+            }
             try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 30, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
             try std.testing.expectError(error.TestPublicationRejected, manager.writeIntentsExtraBatch(id, intents, &.{}, extra));
             try std.testing.expect(!(try manager.loadTransactionRecord(id)).prepared);
@@ -10507,6 +11587,25 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
         try std.testing.expectEqual(@as(usize, 2), check.calls);
         if (pass == 2) {
             try std.testing.expectEqual(status, record.status);
+            {
+                var read = try store.beginReadTxn();
+                defer read.abort();
+                if (status == .committed) {
+                    var archive = std.heap.ArenaAllocator.init(a);
+                    defer archive.deinit();
+                    const recovered = (try dag.TransactionParticipant.readAcceptedVote(archive.allocator(), &read, id, domain)).?;
+                    try std.testing.expectEqual(vote.attempt, recovered.receipt.attempt);
+                    try std.testing.expectEqual(vote.producer_versions, recovered.versions);
+                    try std.testing.expectEqual(vote.revision, recovered.base_revision);
+                    try std.testing.expect(try TxnManager.isResolvedDagSource(&read, id, owner, 50));
+                    try std.testing.expectError(TxnError.DecisionConflict, TxnManager.isResolvedDagSource(&read, id, owner, 51));
+                    var stale_owner = owner;
+                    stale_owner.operation_id[0] ^= 1;
+                    try std.testing.expectError(error.ExternalTransactionDecisionChanged, TxnManager.isResolvedDagSource(&read, id, stale_owner, 50));
+                } else {
+                    try std.testing.expectError(TxnError.DecisionConflict, TxnManager.isResolvedDagSource(&read, id, owner, 50));
+                }
+            }
             try std.testing.expect(!(try manager.hasIntents(id)));
             const terminal_frame = try manager.getAlloc(a, Check.terminal_key);
             defer a.free(terminal_frame);

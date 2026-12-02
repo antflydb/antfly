@@ -27,6 +27,8 @@ const appendOwnedKey = @import("owned_keys.zig").appendOwnedKey;
 const appendUniqueOwnedKey = @import("owned_keys.zig").appendUniqueOwnedKey;
 const apply_state = @import("derived/apply_state.zig");
 const artifact_ids = @import("artifact_ids.zig");
+const artifact_seeds = @import("artifact_seeds.zig");
+const artifact_seed_chunks = @import("artifact_seed_chunks.zig");
 const asset_producer_mod = @import("enrichment/asset_producer.zig");
 const backend_types = @import("../backend_types.zig");
 const build_options = @import("build_options");
@@ -1766,6 +1768,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try out.append(alloc, '}');
         }
 
+        /// The chunks of one extraction unit for one consumer: the accepted
+        /// unit-scoped seed when it was accepted for exactly this unit text
+        /// and chunker, else the chunker with transcript timing. Every site
+        /// that derives unit chunk keys or payloads goes through here, so
+        /// they always agree.
+        pub fn documentUnitChunksAlloc(alloc: Allocator, entry: DocumentExtractionChunkView, unit: document_extraction_mod.Unit) ![]chunker_mod.Chunk {
+            if (entry.unit_seeds) |index| if (try index.chunksForAlloc(chunker_mod, alloc, unit.unit_id, unit.text)) |seeded| return seeded;
+            const chunks = if (entry.chunker_json.len > 0)
+                try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
+            else
+                try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
+            document_extraction_mod.applyTranscriptTiming(unit, chunks);
+            return chunks;
+        }
+
         pub fn appendDocumentUnitChunkWrites(
             alloc: Allocator,
             db: anytype,
@@ -1783,15 +1800,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             dense_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedDenseEmbeddingWrite),
             sparse_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedSparseEmbeddingWrite),
             preparation_memo: *GeneratedEmbeddingMemo,
+            vector_seeds: []const UnitVectorSeed,
+            vector_policy: artifact_seeds.ConflictPolicy,
+            vector_results: ?*std.StringArrayHashMapUnmanaged(artifact_seeds.Result),
         ) !void {
             for (view.chunks) |entry| {
-                const chunks = if (entry.chunker_json.len > 0)
-                    try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
-                else
-                    try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
+                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
                 defer chunker_mod.freeChunks(alloc, chunks);
                 if (chunks.len == 0) continue;
-                document_extraction_mod.applyTranscriptTiming(unit, chunks);
 
                 const text_indexes = entry.text_indexes;
 
@@ -1858,15 +1874,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
 
                     if (chunk.text) |chunk_text| {
-                        if (dense_embedder) |embedder| {
-                            for (dense_pending.items) |*pending| {
-                                try appendChunkToPendingDenseChunkEmbedding(alloc, runtime.?, embedder, doc_key, chunk_key, chunk_text, pending, artifact_writes, dense_embeddings);
-                            }
+                        for (dense_pending.items) |*pending| {
+                            // A seeded vector stands in for this chunk's provider input.
+                            if (try acceptSeededUnitChunkVector(alloc, db, runtime, doc_key, unit.unit_id, chunk_key, @intCast(chunk.chunk_id), chunk_text, pending, vector_seeds, vector_policy, vector_results, artifact_writes, dense_embeddings)) continue;
+                            if (dense_embedder) |embedder| try appendChunkToPendingDenseChunkEmbedding(alloc, runtime.?, embedder, doc_key, chunk_key, chunk_text, pending, artifact_writes, dense_embeddings);
                         }
-                        if (sparse_embedder) |embedder| {
-                            for (sparse_pending.items) |*pending| {
-                                try appendChunkToPendingSparseChunkEmbedding(alloc, runtime.?, embedder, chunk_key, chunk_text, pending, artifact_writes, sparse_embeddings);
-                            }
+                        for (sparse_pending.items) |*pending| {
+                            if (try acceptSeededUnitChunkSparse(alloc, db, runtime, doc_key, unit.unit_id, chunk_key, @intCast(chunk.chunk_id), chunk_text, pending, vector_seeds, vector_policy, vector_results, artifact_writes, sparse_embeddings)) continue;
+                            if (sparse_embedder) |embedder| try appendChunkToPendingSparseChunkEmbedding(alloc, runtime.?, embedder, chunk_key, chunk_text, pending, artifact_writes, sparse_embeddings);
                         }
                     }
 
@@ -1892,12 +1907,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             for (view.chunks) |entry| {
                 if (entry.text_indexes.len == 0) continue;
 
-                const chunks = if (entry.chunker_json.len > 0)
-                    try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
-                else
-                    try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
+                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
                 defer chunker_mod.freeChunks(alloc, chunks);
-                document_extraction_mod.applyTranscriptTiming(unit, chunks);
 
                 for (chunks) |chunk| {
                     if (!chunk.isText()) continue;
@@ -1945,6 +1956,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .authored => try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(alloc, vector),
                 .generated => |hash| try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, hash, vector),
                 .generated_text => |hash| try enrichment_artifact_codec.encodeProducedDenseEmbeddingAlloc(alloc, hash, true, vector),
+                .seeded => |hash| try enrichment_artifact_codec.encodeSeededDenseEmbeddingAlloc(alloc, hash, vector),
             };
             var payload_owned = true;
             errdefer if (payload_owned) alloc.free(payload);
@@ -3084,7 +3096,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             errdefer if (key_owned) alloc.free(key);
             const payload = switch (origin) {
                 .authored => try enrichment_artifact_codec.encodeAuthoredSparseEmbeddingAlloc(alloc, indices, values),
-                .generated, .generated_text => |hash| try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(alloc, hash, indices, values),
+                .generated, .generated_text, .seeded => |hash| try enrichment_artifact_codec.encodeSparseEmbeddingAlloc(alloc, hash, indices, values),
             };
             var payload_owned = true;
             errdefer if (payload_owned) alloc.free(payload);
@@ -6395,10 +6407,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try desired_unit_keys.append(alloc, try internal_keys.documentUnitArtifactKeyAlloc(alloc, doc_key, artifact_name, unit.unit_id));
                 try desired_unit_fingerprints.append(alloc, try documentExtractionUnitFingerprintAlloc(alloc, unit));
                 for (view.chunks) |entry| {
-                    const chunks = if (entry.chunker_json.len > 0)
-                        try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
-                    else
-                        try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
+                    const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
                     defer chunker_mod.freeChunks(alloc, chunks);
                     for (chunks) |chunk| {
                         try desired_chunk_keys.append(alloc, try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id)));
@@ -7271,9 +7280,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             preparation_memo: *GeneratedEmbeddingMemo,
             precompute_mode: execution_resources.GeneratedPrecomputeMode,
             pending_child_work: *bool,
+            /// Artifact seed for a document extraction asset: plain text that
+            /// replaces fetching and OCR (`artifact_seeds.zig`).
+            extraction_seed: ?ExtractionSeed,
         ) !void {
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, request.producer_json);
             defer producer_cfg.deinit(alloc);
+            if (extraction_seed != null and producer_cfg.type != .document_extraction) return error.InvalidArgument;
 
             const artifact_name = requestArtifactName(request);
             const key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", artifact_name);
@@ -7339,6 +7352,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             if (source_text == null or source_text.?.len == 0) {
                 if (source_text) |s| alloc.free(s);
+                // A seed binds to a source; without one there is nothing to bind.
+                if (extraction_seed != null) return error.ArtifactSeedNotAccepted;
                 try appendFullTextDeleteDocument(alloc, documents, key, text_indexes);
                 if (producer_cfg.type == .document_extraction) {
                     try appendDocumentExtractionDeleteKeys(alloc, db, &document_extraction_view, request.doc_key, artifact_name, key, artifact_delete_keys);
@@ -7372,7 +7387,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     force_reprocess,
                     document_execution,
                     preparation_memo,
+                    extraction_seed,
                 );
+                // Replay owns the new generation and its coverage. Crediting
+                // the previous manifest here would misreport the repair.
+                if (extraction_seed) |seed| if (seed.deferred) |deferred| if (deferred.*) return;
                 var selected_manifest: ?[]const u8 = null;
                 var i = artifact_writes.items.len;
                 while (i > 0) {
@@ -7508,7 +7527,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (!requestHasChunking(request)) return;
 
             const artifact_name = requestArtifactName(request);
-            const chunks = try getOrCreateChunks(alloc, db, doc_value, request, cache);
+            const entry = try getOrCreateChunkEntry(alloc, db, doc_value, request, cache);
+            const chunks = entry.chunks;
+            if (artifact_seed_chunks.needsRenderReceipt(request)) {
+                const key = try artifact_seed_chunks.renderReceiptKey(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                if (entry.used_seed) {
+                    const receipt = try artifact_seed_chunks.renderReceipt(alloc, doc_value, request);
+                    try appendPreparedArtifactCopy(alloc, artifact_writes, key, &receipt);
+                } else if (try S.ownerField(db, "core").*.getStoreValue(alloc, key)) |old| {
+                    alloc.free(old);
+                    const copy = try alloc.dupe(u8, key);
+                    errdefer alloc.free(copy);
+                    try artifact_delete_keys.append(alloc, copy);
+                }
+            }
             const desired_chunk_keys = try chunkArtifactKeysForChunksAlloc(alloc, request.doc_key, artifact_name, chunks);
             defer freeChunkArtifactKeys(alloc, desired_chunk_keys);
 
@@ -7865,6 +7898,887 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendForConsumers(alloc, dense_embeddings, request.doc_key, null, artifact_key, vector, consumer_indexes);
         }
 
+        // ---- Artifact seeds (`artifact_seeds.zig`) ------------------------
+        //
+        // A seed replaces exactly one producer invocation. Everything else is
+        // the generated path: the same input identity (source hash or asset
+        // state), the same artifact keys and codecs, the same consumer and
+        // coverage effects. Reuse checks therefore treat seeded output as
+        // accepted output for that input, and any later input change
+        // invalidates it like generated output.
+
+        fn seedEmbedder(db: anytype, artifact_writes: anytype) !struct { runtime: *enrichment_runtime_mod.EnrichmentRuntime, embedder: embedder_mod.DenseEmbedder } {
+            // The seeded hash binds the embedding contract's current provider
+            // generation, exactly as generated output does. Without a configured
+            // embedder the contract cannot be identified; never drop silently.
+            const runtime = S.ownerField(db, "enrichment_runtime").* orelse return error.ArtifactSeedNotAccepted;
+            const embedder = (runtime.config.dense_embedder orelse return error.ArtifactSeedNotAccepted).withRequestContext(requestContext(artifact_writes));
+            return .{ .runtime = runtime, .embedder = embedder };
+        }
+
+        /// Seeded document-level dense vector for a producer-backed embedding.
+        pub fn computeSeededDenseRequestDerived(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            seed_value: std.json.Value,
+            artifact_writes: anytype,
+            dense_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedDenseEmbeddingWrite),
+            memo: ?*GeneratedEmbeddingMemo,
+            policy: artifact_seeds.ConflictPolicy,
+            binding: ?artifact_seeds.Source,
+        ) !artifact_seeds.Result {
+            if (requestUsesChunkSource(request)) return error.InvalidArgument;
+            const resolved = try seedEmbedder(db, artifact_writes);
+            const embedding_name = requestEmbeddingName(request);
+            const consumer_indexes: []const []const u8 = request.consumer_indexes;
+            if (consumer_indexes.len == 0) return error.ArtifactSeedNotAccepted;
+            const vector = try artifact_seeds.decodeDenseVectorAlloc(alloc, seed_value, request.expected_dims);
+            defer alloc.free(vector);
+            const generation = if (memo) |cache_memo| try cache_memo.generation(resolved.embedder, embedding_name) else try resolved.embedder.captureTextGeneration(alloc, embedding_name);
+
+            // Mirror computeDenseRequestImpl's input identity for each source form.
+            const source_hash: ?u64 = hash: {
+                if (request.source_template.len > 0 and resolved.embedder.supportsParts()) {
+                    if (try renderSourceParts(alloc, db, doc_value, request, resolved.embedder.mediaPartLimit(embedding_name))) |parts| {
+                        defer template_mod.freeContentParts(alloc, parts);
+                        break :hash if (parts.len == 1 and parts[0] == .text and resolved.embedder.textPartsEquivalent(embedding_name))
+                            enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(request, parts[0].text, generation.revision)
+                        else
+                            try enrichment_runtime_mod.densePartsSourceHash(alloc, request, parts, generation.revision);
+                    }
+                }
+                const source_text = if (request.source_template.len > 0)
+                    renderSourceTemplateText(alloc, db, request.source_template, doc_value) catch |err| switch (err) {
+                        error.OutOfMemory, error.Canceled, error.Timeout, error.ResourceTemporarilyUnavailable, error.PermanentPromptFailure, error.TransientPromptFailure => return err,
+                        else => null,
+                    }
+                else
+                    try extractStringField(alloc, doc_value, request.source_field);
+                // No input means the producer would not run: there is nothing
+                // for the seed to bind to.
+                const text = source_text orelse return error.ArtifactSeedNotAccepted;
+                defer alloc.free(text);
+                if (text.len == 0) return error.ArtifactSeedNotAccepted;
+                break :hash enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(request, text, generation.revision);
+            };
+            try artifact_seeds.requireSourceHash(binding, source_hash);
+            const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
+            defer alloc.free(existing_key);
+            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            if (decision.outcome == .unchanged or decision.outcome == .conflict) {
+                // Existing accepted output stays; consumers attach to it.
+                try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, request.doc_key, null, existing_key, &.{}, consumer_indexes);
+                return decision;
+            }
+            const artifact_key = try appendEmbeddingArtifactWrite(alloc, artifact_writes, request.doc_key, request.doc_key, embedding_name, request.source_field, null, .{ .seeded = source_hash }, vector);
+            defer alloc.free(artifact_key);
+            try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, request.doc_key, null, artifact_key, vector, consumer_indexes);
+            return decision;
+        }
+
+        /// Compares a seed with output already stored under `artifact_key`.
+        /// Only output accepted for the same input identity can conflict;
+        /// output for another input is stale and the seed simply replaces it.
+        fn seededDenseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: ?u64, vector: []const f32) !?artifact_seeds.Result {
+            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
+            defer alloc.free(raw);
+            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
+            if (header.kind != .dense_embedding) return null;
+            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
+            if (!header.flags.authored) {
+                const expected = source_hash orelse return null;
+                if (!header.flags.has_source_hash or header.source_hash != expected) return null;
+            }
+            const existing = enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, raw) catch
+                return .{ .outcome = .conflict, .existing_origin = origin };
+            defer alloc.free(existing);
+            if (std.mem.eql(f32, existing, vector)) return .{ .outcome = .unchanged, .existing_origin = origin };
+            return .{ .outcome = .conflict, .existing_origin = origin };
+        }
+
+        /// Applies the policy to a comparison: identical output is kept as is,
+        /// a differing one is kept (`keep`, reported as conflict) or replaced.
+        fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.ConflictPolicy) artifact_seeds.Result {
+            const found = existing orelse return .{ .outcome = .accepted };
+            if (found.outcome == .conflict and policy == .replace) return .{ .outcome = .replaced, .existing_origin = found.existing_origin };
+            return found;
+        }
+
+        /// Seeded document-level sparse vector, bound like generated output to
+        /// the source text at the sparse contract's provider revision.
+        pub fn computeSeededSparseRequestDerived(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            seed_value: std.json.Value,
+            artifact_writes: anytype,
+            sparse_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedSparseEmbeddingWrite),
+            memo: ?*GeneratedEmbeddingMemo,
+            policy: artifact_seeds.ConflictPolicy,
+            binding: ?artifact_seeds.Source,
+        ) !artifact_seeds.Result {
+            // Chunk-derived sparse vectors bind per chunk.
+            if (requestUsesChunkSource(request)) return error.InvalidArgument;
+            const runtime = S.ownerField(db, "enrichment_runtime").* orelse return error.ArtifactSeedNotAccepted;
+            var sparse_embedder = (runtime.config.sparse_embedder orelse return error.ArtifactSeedNotAccepted).withRequestContext(requestContext(artifact_writes));
+            const embedding_name = requestEmbeddingName(request);
+            const generation = if (memo) |cache_memo| try cache_memo.sparseGeneration(sparse_embedder, embedding_name) else try sparse_embedder.captureGeneration(alloc, embedding_name);
+            sparse_embedder = sparse_embedder.withGeneration(generation);
+            const revision = if (memo) |cache_memo| try cache_memo.sparseRevision(sparse_embedder, embedding_name) else try sparse_embedder.captureRevision(alloc, embedding_name);
+            const consumer_indexes: []const []const u8 = request.consumer_indexes;
+            if (consumer_indexes.len == 0) return error.ArtifactSeedNotAccepted;
+            const sparse = try artifact_seeds.decodeSparseVectorAlloc(alloc, seed_value);
+            defer sparse.deinit(alloc);
+            const source_text = if (request.source_template.len > 0)
+                renderSourceTemplateText(alloc, db, request.source_template, doc_value) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled, error.Timeout, error.ResourceTemporarilyUnavailable, error.PermanentPromptFailure, error.TransientPromptFailure => return err,
+                    else => null,
+                }
+            else
+                try extractStringField(alloc, doc_value, request.source_field);
+            const text = source_text orelse return error.ArtifactSeedNotAccepted;
+            defer alloc.free(text);
+            if (text.len == 0) return error.ArtifactSeedNotAccepted;
+            const source_hash = enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(request, text, revision);
+            try artifact_seeds.requireSourceHash(binding, source_hash);
+
+            const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
+            defer alloc.free(existing_key);
+            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            if (decision.outcome == .unchanged or decision.outcome == .conflict) {
+                try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, request.doc_key, existing_key, &.{}, &.{}, consumer_indexes);
+                return decision;
+            }
+            const artifact_key = try appendSparseEmbeddingArtifactWrite(alloc, artifact_writes, request.doc_key, embedding_name, .{ .seeded = source_hash }, sparse.indices, sparse.values);
+            defer alloc.free(artifact_key);
+            try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, request.doc_key, artifact_key, sparse.indices, sparse.values, consumer_indexes);
+            return decision;
+        }
+
+        fn seededChunkIdentity(key: []const u8) ?struct { chunk_id: u32, window: u32 } {
+            const parent = internal_keys.mediaWindowParent(key);
+            if (parent.len < 5 or parent[parent.len - 5] != internal_keys.chunk_record_kind) return null;
+            return .{
+                .chunk_id = std.mem.readInt(u32, parent[parent.len - 4 ..][0..4], .big),
+                .window = internal_keys.mediaWindowIndex(key) orelse 0,
+            };
+        }
+
+        /// The chunk inputs a seeded chunk vector binds to: inline chunks of
+        /// this document revision, or materialized chunk rows prepared in
+        /// this batch (seeded or generated). Stored rows of an earlier
+        /// revision cannot establish that binding.
+        fn collectSeedChunkSources(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            artifact_writes: anytype,
+            cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
+            sources: *std.ArrayListUnmanaged(ChunkEmbeddingSource),
+        ) !void {
+            switch (request.input_kind) {
+                .inline_chunks => {
+                    var created: usize = 0;
+                    const inline_sources = try chunkEmbeddingSourcesForRequest(alloc, db, doc_value, request, cache, &created);
+                    defer alloc.free(inline_sources);
+                    sources.appendSlice(alloc, inline_sources) catch |err| {
+                        for (inline_sources) |source| {
+                            alloc.free(source.key);
+                            alloc.free(source.text);
+                        }
+                        return err;
+                    };
+                },
+                .materialized_chunks => {
+                    const artifact_name = requestArtifactName(request);
+                    const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "chunk", artifact_name);
+                    defer alloc.free(prefix);
+                    var seen = std.StringHashMapUnmanaged(void).empty;
+                    defer seen.deinit(alloc);
+                    var bytes: usize = 0;
+                    var i = artifact_writes.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        const write = artifact_writes.items[i];
+                        if (!std.mem.startsWith(u8, write.key, prefix) or !internal_keys.matchesChunkArtifactName(write.key, artifact_name)) continue;
+                        if (seededChunkIdentity(write.key) == null) continue;
+                        const entry = try seen.getOrPut(alloc, write.key);
+                        if (entry.found_existing) continue;
+                        _ = try appendMaterializedChunkSourceToBatch(alloc, sources, &bytes, write.key, write.value, request.source_field);
+                    }
+                },
+                .document => unreachable,
+            }
+        }
+
+        /// Output already accepted for this sparse input, compared with the seed.
+        fn seededSparseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: u64, sparse: artifact_seeds.SparseVector) !?artifact_seeds.Result {
+            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
+            defer alloc.free(raw);
+            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
+            if (header.kind != .sparse_embedding) return null;
+            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
+            if (!header.flags.authored and (!header.flags.has_source_hash or header.source_hash != source_hash)) return null;
+            const stored = enrichment_artifact_codec.decodeSparseEmbeddingAlloc(alloc, raw) catch return .{ .outcome = .conflict, .existing_origin = origin };
+            defer alloc.free(stored.indices);
+            defer alloc.free(stored.values);
+            return .{
+                .outcome = if (std.mem.eql(u32, stored.indices, sparse.indices) and std.mem.eql(f32, stored.values, sparse.values)) .unchanged else .conflict,
+                .existing_origin = origin,
+            };
+        }
+
+        /// Writes one seeded sparse chunk vector bound to `source_hash`, or
+        /// attaches consumers to accepted output for the same input.
+        fn applySeededSparseChunkVector(
+            alloc: Allocator,
+            db: anytype,
+            chunk_key: []const u8,
+            embedding_name: []const u8,
+            source_hash: u64,
+            sparse: artifact_seeds.SparseVector,
+            policy: artifact_seeds.ConflictPolicy,
+            consumer_indexes: []const []const u8,
+            artifact_writes: anytype,
+            sparse_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedSparseEmbeddingWrite),
+        ) !artifact_seeds.Result {
+            const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, embedding_name);
+            defer alloc.free(existing_key);
+            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            if (decision.outcome == .unchanged or decision.outcome == .conflict) {
+                try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, chunk_key, existing_key, &.{}, &.{}, consumer_indexes);
+                return decision;
+            }
+            const artifact_key = try appendSparseEmbeddingArtifactWrite(alloc, artifact_writes, chunk_key, embedding_name, .{ .seeded = source_hash }, sparse.indices, sparse.values);
+            defer alloc.free(artifact_key);
+            try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, chunk_key, artifact_key, sparse.indices, sparse.values, consumer_indexes);
+            return decision;
+        }
+
+        /// Seeded chunk-derived sparse vectors, one per chunk. Chunks without
+        /// a seeded vector are embedded as usual.
+        pub fn computeSeededSparseChunkRequestDerived(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            seed_value: std.json.Value,
+            artifact_writes: anytype,
+            sparse_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedSparseEmbeddingWrite),
+            cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
+            memo: ?*GeneratedEmbeddingMemo,
+            policy: artifact_seeds.ConflictPolicy,
+            binding: ?artifact_seeds.Source,
+        ) !artifact_seeds.Result {
+            if (!requestUsesChunkSource(request)) return error.InvalidArgument;
+            try artifact_seeds.rejectSourceHash(binding);
+            const runtime = S.ownerField(db, "enrichment_runtime").* orelse return error.ArtifactSeedNotAccepted;
+            var sparse_embedder = (runtime.config.sparse_embedder orelse return error.ArtifactSeedNotAccepted).withRequestContext(requestContext(artifact_writes));
+            const embedding_name = requestEmbeddingName(request);
+            const generation = if (memo) |cache_memo| try cache_memo.sparseGeneration(sparse_embedder, embedding_name) else try sparse_embedder.captureGeneration(alloc, embedding_name);
+            sparse_embedder = sparse_embedder.withGeneration(generation);
+            const revision = if (memo) |cache_memo| try cache_memo.sparseRevision(sparse_embedder, embedding_name) else try sparse_embedder.captureRevision(alloc, embedding_name);
+            const consumer_indexes: []const []const u8 = request.consumer_indexes;
+            if (consumer_indexes.len == 0) return error.ArtifactSeedNotAccepted;
+            const seeds = try artifact_seeds.decodeSparseChunkVectorsAlloc(alloc, seed_value, .plain);
+            defer artifact_seeds.freeSparseChunkVectors(alloc, seeds);
+
+            var sources = std.ArrayListUnmanaged(ChunkEmbeddingSource).empty;
+            defer {
+                for (sources.items) |source| {
+                    alloc.free(source.key);
+                    alloc.free(source.text);
+                }
+                sources.deinit(alloc);
+            }
+            try collectSeedChunkSources(alloc, db, doc_value, request, artifact_writes, cache, &sources);
+
+            var result: ?artifact_seeds.Result = null;
+            const used = try alloc.alloc(bool, seeds.len);
+            defer alloc.free(used);
+            @memset(used, false);
+            var chunk_texts = std.ArrayListUnmanaged([]const u8).empty;
+            defer chunk_texts.deinit(alloc);
+            var source_indexes = std.ArrayListUnmanaged(usize).empty;
+            defer source_indexes.deinit(alloc);
+            for (sources.items, 0..) |source, source_index| {
+                const identity = seededChunkIdentity(source.key) orelse return error.InvalidArtifactSeed;
+                const seed_index = artifact_seeds.vectorIndexForChunk(artifact_seeds.SparseChunkVector, seeds, identity.chunk_id);
+                if (seed_index == null or identity.window != 0) {
+                    // A windowed chunk has no sparse seed shape; it, and any
+                    // unseeded chunk, is embedded.
+                    if (seed_index != null) return error.ArtifactSeedNotAccepted;
+                    try chunk_texts.append(alloc, source.text);
+                    try source_indexes.append(alloc, source_index);
+                    continue;
+                }
+                used[seed_index.?] = true;
+                const source_hash = enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(request, source.text, revision);
+                const decision = try applySeededSparseChunkVector(alloc, db, source.key, embedding_name, source_hash, seeds[seed_index.?].sparse, policy, consumer_indexes, artifact_writes, sparse_embeddings);
+                result = if (result) |prior| prior.merge(decision) else decision;
+            }
+            // Every seed names a chunk of this revision.
+            for (used) |was_used| if (!was_used) return error.InvalidArtifactSeed;
+            try flushGeneratedSparseChunkBatch(alloc, runtime, sparse_embedder, embedding_name, request.producer_json, request.reprocess_generation, revision, artifact_writes, sparse_embeddings, sources.items, &source_indexes, &chunk_texts, consumer_indexes);
+            try sparse_embedder.requireRevision(alloc, embedding_name, revision);
+            return result orelse .{ .outcome = .accepted };
+        }
+
+        /// Seeded chunk-derived vectors. Chunks without a seeded vector are
+        /// embedded as usual; seeded ones are not.
+        pub fn computeSeededDenseChunkRequestDerived(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            seed_value: std.json.Value,
+            artifact_writes: anytype,
+            dense_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedDenseEmbeddingWrite),
+            cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
+            memo: ?*GeneratedEmbeddingMemo,
+            policy: artifact_seeds.ConflictPolicy,
+            binding: ?artifact_seeds.Source,
+        ) !artifact_seeds.Result {
+            if (!requestUsesChunkSource(request)) return error.InvalidArgument;
+            try artifact_seeds.rejectSourceHash(binding);
+            const resolved = try seedEmbedder(db, artifact_writes);
+            const embedding_name = requestEmbeddingName(request);
+            const consumer_indexes: []const []const u8 = request.consumer_indexes;
+            if (consumer_indexes.len == 0) return error.ArtifactSeedNotAccepted;
+            const seeds = try artifact_seeds.decodeChunkVectorsAlloc(alloc, seed_value, request.expected_dims);
+            defer artifact_seeds.freeChunkVectors(alloc, seeds);
+            const generation = if (memo) |cache_memo| try cache_memo.generation(resolved.embedder, embedding_name) else try resolved.embedder.captureTextGeneration(alloc, embedding_name);
+            const pinned_embedder = resolved.embedder.withTextGeneration(generation);
+
+            // Each vector binds to its chunk's text in this same write: inline
+            // chunks of this document revision, or materialized chunk rows
+            // prepared in this batch (seeded or generated). Stored rows of an
+            // earlier revision cannot establish that binding.
+            var sources = std.ArrayListUnmanaged(ChunkEmbeddingSource).empty;
+            defer {
+                for (sources.items) |source| {
+                    alloc.free(source.key);
+                    alloc.free(source.text);
+                }
+                sources.deinit(alloc);
+            }
+            try collectSeedChunkSources(alloc, db, doc_value, request, artifact_writes, cache, &sources);
+
+            var result: ?artifact_seeds.Result = null;
+            const used = try alloc.alloc(bool, seeds.len);
+            defer alloc.free(used);
+            @memset(used, false);
+            var chunk_texts = std.ArrayListUnmanaged([]const u8).empty;
+            defer chunk_texts.deinit(alloc);
+            var source_indexes = std.ArrayListUnmanaged(usize).empty;
+            defer source_indexes.deinit(alloc);
+            var window_counts = std.AutoHashMapUnmanaged(u32, usize).empty;
+            defer window_counts.deinit(alloc);
+            for (sources.items) |source| {
+                const identity = seededChunkIdentity(source.key) orelse return error.InvalidArtifactSeed;
+                const count = try window_counts.getOrPut(alloc, identity.chunk_id);
+                if (!count.found_existing) count.value_ptr.* = 0;
+                count.value_ptr.* += 1;
+            }
+            for (sources.items, 0..) |source, source_index| {
+                const identity = seededChunkIdentity(source.key).?;
+                const range = std.sort.equalRange(artifact_seeds.ChunkVector, seeds, identity.chunk_id, struct {
+                    fn compare(id: u32, seed: artifact_seeds.ChunkVector) std.math.Order {
+                        return std.math.order(id, seed.chunk_id);
+                    }
+                }.compare);
+                const group = seeds[range[0]..range[1]];
+                if (group.len == 0) {
+                    try chunk_texts.append(alloc, source.text);
+                    try source_indexes.append(alloc, source_index);
+                    continue;
+                }
+                // An unsplit seed is the chunk's only vector (window 0); a
+                // windowed seed must supply every window the chunk has.
+                const unsplit = group[0].window_index == null;
+                if (unsplit and identity.window != 0) continue;
+                if (!unsplit and group.len != window_counts.get(identity.chunk_id).?) return error.InvalidArtifactSeed;
+                if (identity.window >= group.len) return error.InvalidArtifactSeed;
+                const vector = group[identity.window].vector;
+                used[range[0] + identity.window] = true;
+                const source_hash = if (!source.has_metadata)
+                    enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(request, source.text, generation.revision)
+                else
+                    enrichment_artifact_codec.hashEmbeddingSourceForGeneration(source.text, request.producer_json, request.reprocess_generation);
+                const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, source.key, embedding_name);
+                defer alloc.free(existing_key);
+                const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+                result = if (result) |prior| prior.merge(decision) else decision;
+                if (decision.outcome == .unchanged or decision.outcome == .conflict) {
+                    try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, source.key, request.doc_key, existing_key, &.{}, consumer_indexes);
+                    continue;
+                }
+                const artifact_key = try appendEmbeddingArtifactWrite(alloc, artifact_writes, source.key, request.doc_key, embedding_name, request.source_field, source.key, .{ .seeded = source_hash }, vector);
+                defer alloc.free(artifact_key);
+                try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, source.key, request.doc_key, artifact_key, vector, consumer_indexes);
+            }
+            // A vector for a chunk this revision does not have is invalid.
+            for (used) |accepted| if (!accepted) return error.InvalidArtifactSeed;
+
+            const max_batch_items = generatedEmbedBatchItems();
+            var start: usize = 0;
+            while (start < chunk_texts.items.len) {
+                const end = @min(chunk_texts.items.len, start + max_batch_items);
+                var batch_texts = std.ArrayListUnmanaged([]const u8).empty;
+                defer batch_texts.deinit(alloc);
+                var batch_indexes = std.ArrayListUnmanaged(usize).empty;
+                defer batch_indexes.deinit(alloc);
+                try batch_texts.appendSlice(alloc, chunk_texts.items[start..end]);
+                try batch_indexes.appendSlice(alloc, source_indexes.items[start..end]);
+                try flushGeneratedDenseChunkBatch(alloc, resolved.runtime, pinned_embedder, embedding_name, request, artifact_writes, dense_embeddings, sources.items, &batch_indexes, &batch_texts, consumer_indexes, appendDerivedDenseEmbeddingForConsumers);
+                start = end;
+            }
+            try resolved.embedder.requireTextGeneration(alloc, embedding_name, generation);
+            return result orelse .{ .outcome = .accepted };
+        }
+
+        /// Installs seeded chunks as this document revision's chunker output
+        /// for `request`, so chunk records, full-text consumers and inline
+        /// chunk embeddings all consume exactly the seeded set.
+        pub fn installSeededChunks(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            items: []const std.json.Value,
+            cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
+            artifact_writes: anytype,
+        ) !SeededChunkInstall {
+            if (!requestHasChunking(request)) return error.ArtifactSeedNotAccepted;
+            const source_text = if (request.source_template.len > 0)
+                renderSourceTemplateText(alloc, db, request.source_template, doc_value) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled, error.Timeout, error.ResourceTemporarilyUnavailable, error.PermanentPromptFailure, error.TransientPromptFailure => return err,
+                    else => null,
+                }
+            else
+                try extractStringField(alloc, doc_value, request.source_field);
+            defer if (source_text) |text| alloc.free(text);
+            // Seeded chunks bind to this revision's source text; with none the
+            // chunk producer would publish an empty set instead.
+            const text = source_text orelse return error.ArtifactSeedNotAccepted;
+            const fields = try artifact_seeds.decodeChunksAlloc(alloc, items, text.len);
+            defer alloc.free(fields);
+            const chunks = try artifact_seed_chunks.chunksFromFieldsAlloc(chunker_mod, alloc, fields);
+            errdefer chunker_mod.freeChunks(alloc, chunks);
+            // The chunk producer records no input identity of its own: keep
+            // the accepted set with the input it was accepted for, so later
+            // preparations and replays of this same input reuse it.
+            {
+                const record_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
+                defer alloc.free(record_key);
+                const record = try artifact_seed_chunks.encodeAlloc(alloc, artifact_seed_chunks.inputDigest(text, request), items);
+                defer alloc.free(record);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, record_key, record);
+            }
+            // Too large for this write's atomic mutation: the producer reads
+            // the accepted record on replay and publishes it in stages.
+            if (artifact_seeds.stagedChunkCollection(chunks.len)) {
+                if (artifact_seed_chunks.needsRenderReceipt(request)) {
+                    const key = try artifact_seed_chunks.renderReceiptKey(alloc, request.doc_key, requestArtifactName(request));
+                    defer alloc.free(key);
+                    const receipt = try artifact_seed_chunks.renderReceipt(alloc, doc_value, request);
+                    try appendPreparedArtifactCopy(alloc, artifact_writes, key, &receipt);
+                }
+                chunker_mod.freeChunks(alloc, chunks);
+                return .staged;
+            }
+            const cache_key = try makeChunkCacheKey(alloc, request);
+            errdefer alloc.free(cache_key);
+            for (cache.items) |*entry| {
+                if (!std.mem.eql(u8, entry.key, cache_key)) continue;
+                alloc.free(cache_key);
+                chunker_mod.freeChunks(alloc, entry.chunks);
+                entry.chunks = chunks;
+                entry.used_seed = true;
+                return .installed;
+            }
+            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .used_seed = true });
+            return .installed;
+        }
+
+        pub const SeededChunkInstall = enum { installed, staged };
+
+        /// Seeded vectors of a staged chunk collection: its chunks publish on
+        /// replay, so this write records the accepted vectors with the chunk
+        /// record staged above and the embedder revision they were accepted
+        /// for (`artifact_seed_chunks.StagedVectors`). The replay worker
+        /// stores them as seeded output instead of embedding those chunks.
+        /// `null` drops the record; the worker embeds every chunk.
+        pub fn recordStagedSeededChunkVectors(
+            alloc: Allocator,
+            db: anytype,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            chunk_name: []const u8,
+            chunk_items: []const std.json.Value,
+            seed: artifact_seeds.Entry,
+            artifact_writes: anytype,
+            artifact_delete_keys: anytype,
+        ) !artifact_seeds.Result {
+            if (request.kind != .dense_embedding or request.upstream_artifact_name.len != 0) return error.ArtifactSeedNotAccepted;
+            const embedding_name = requestEmbeddingName(request);
+            const key = try artifact_seed_chunks.vectorsKeyAlloc(alloc, request.doc_key, embedding_name);
+            const envelope = switch (seed) {
+                .delete => {
+                    errdefer alloc.free(key);
+                    try artifact_delete_keys.append(alloc, key);
+                    return .{ .outcome = .deleted };
+                },
+                .chunks => {
+                    alloc.free(key);
+                    return error.UnknownArtifactSeed;
+                },
+                .artifact => |value| value,
+            };
+            defer alloc.free(key);
+            try artifact_seeds.rejectSourceHash(envelope.source);
+            const resolved = try seedEmbedder(db, artifact_writes);
+            const generation = try resolved.embedder.captureTextGeneration(alloc, embedding_name);
+            const vectors = try artifact_seeds.decodeChunkVectorsAlloc(alloc, envelope.value, request.expected_dims);
+            defer artifact_seeds.freeChunkVectors(alloc, vectors);
+            // Every vector names a chunk of the staged collection, whole.
+            const fields = try artifact_seeds.decodeChunksAlloc(alloc, chunk_items, null);
+            defer alloc.free(fields);
+            var field_index: usize = 0;
+            for (vectors) |vector| {
+                if (vector.window_index != null) return error.ArtifactSeedNotAccepted;
+                while (field_index < fields.len and fields[field_index].chunk_id < vector.chunk_id) field_index += 1;
+                if (field_index == fields.len or fields[field_index].chunk_id != vector.chunk_id) return error.InvalidArtifactSeed;
+            }
+            const chunk_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, chunk_name);
+            defer alloc.free(chunk_key);
+            const chunk_record = for (artifact_writes.list.items) |write| {
+                if (std.mem.eql(u8, write.key, chunk_key)) break write.value;
+            } else return error.ArtifactSeedNotAccepted;
+            const record = try artifact_seed_chunks.encodeVectorsAlloc(alloc, artifact_seed_chunks.chunkRecordDigest(chunk_record), generation.revision, request.expected_dims, vectors);
+            defer alloc.free(record);
+            try appendPreparedArtifactCopy(alloc, artifact_writes, key, record);
+            try resolved.embedder.requireTextGeneration(alloc, embedding_name, generation);
+            return .{ .outcome = .accepted };
+        }
+
+        /// Seeded generic asset. Its state row binds the seed to the same
+        /// producer input fingerprint the producer would record.
+        pub fn computeSeededAssetRequestDerived(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            seed_value: std.json.Value,
+            artifact_writes: anytype,
+            artifact_delete_keys: anytype,
+            documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
+            coverage_outcomes: *std.ArrayListUnmanaged(PrecomputedCoverageOutcome),
+            policy: artifact_seeds.ConflictPolicy,
+            binding: ?artifact_seeds.Source,
+        ) !artifact_seeds.Result {
+            try artifact_seeds.rejectSourceHash(binding);
+            var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, request.producer_json);
+            defer producer_cfg.deinit(alloc);
+            // `copy` is free to regenerate. Document extraction publishes a
+            // manifest, units and children; its seed adapter is separate.
+            if (producer_cfg.type == .copy or producer_cfg.type == .document_extraction) return error.ArtifactSeedNotAccepted;
+            // The async producer folds prior context into its input state.
+            if (request.prior_context_json.len != 0) return error.ArtifactSeedNotAccepted;
+            const artifact_name = requestArtifactName(request);
+            const key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", artifact_name);
+            defer alloc.free(key);
+
+            // Downstream seeds bind to upstream content: the upstream asset's
+            // bytes from this batch (seeded or generated), else the stored row.
+            const source_text: ?[]u8 = if (request.upstream_artifact_name.len > 0) blk: {
+                if (@import("../../privacy/document.zig").isProtectedArtifactName(request.upstream_artifact_name)) return error.ArtifactSeedNotAccepted;
+                const upstream_key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", request.upstream_artifact_name);
+                defer alloc.free(upstream_key);
+                for (artifact_delete_keys.items) |delete_key| {
+                    if (std.mem.eql(u8, delete_key, upstream_key)) break :blk null;
+                }
+                const upstream: ?[]u8 = upstream: {
+                    var i = artifact_writes.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        const write = artifact_writes.items[i];
+                        if (std.mem.eql(u8, write.key, upstream_key)) break :upstream try alloc.dupe(u8, write.value);
+                    }
+                    break :upstream try S.ownerField(db, "core").*.getStoreValue(alloc, upstream_key);
+                };
+                const bytes = upstream orelse break :blk null;
+                if (request.source_field.len == 0 and request.source_template.len == 0) break :blk bytes;
+                defer alloc.free(bytes);
+                break :blk try extractAssetSourceValue(alloc, db, bytes, request);
+            } else try extractAssetSourceValue(alloc, db, doc_value, request);
+            const text = source_text orelse return error.ArtifactSeedNotAccepted;
+            defer alloc.free(text);
+            if (text.len == 0) return error.ArtifactSeedNotAccepted;
+
+            const source_parts_json = if (request.source_template.len > 0)
+                try renderSourcePartsJson(alloc, db, doc_value, request)
+            else
+                null;
+            defer if (source_parts_json) |value| alloc.free(value);
+            const state_key = try assetStateKeyAlloc(alloc, request.doc_key, artifact_name);
+            defer alloc.free(state_key);
+            const state_value = try assetStateValueAlloc(alloc, text, source_parts_json, request.producer_json);
+            defer alloc.free(state_value);
+
+            const json_content = @import("document_collectors.zig").assetContentTypeIsJson(request.content_type);
+            const bytes = try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
+            defer alloc.free(bytes);
+            // Output accepted for this same input is recorded by its state.
+            const existing: ?artifact_seeds.Result = existing: {
+                const stored_state = (try S.ownerField(db, "core").*.getStoreValue(alloc, state_key)) orelse break :existing null;
+                defer alloc.free(stored_state);
+                if (!std.mem.eql(u8, stored_state, state_value)) break :existing null;
+                const stored = (try S.ownerField(db, "core").*.getStoreValue(alloc, key)) orelse break :existing null;
+                defer alloc.free(stored);
+                // Asset rows carry no origin; a matching state means the
+                // producer (or an earlier seed) accepted output for it.
+                break :existing .{ .outcome = if (std.mem.eql(u8, stored, bytes)) .unchanged else .conflict, .existing_origin = .generated };
+            };
+            const decision = seedDecision(existing, policy);
+            const value = if (decision.outcome == .unchanged or decision.outcome == .conflict) blk: {
+                break :blk (try S.ownerField(db, "core").*.getStoreValue(alloc, key)).?;
+            } else try alloc.dupe(u8, bytes);
+            defer alloc.free(value);
+            try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
+            try appendInlineFullTextDocument(alloc, documents, key, value, request.consumer_indexes);
+            try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
+            try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, state_value);
+            if (decision.outcome == .accepted or decision.outcome == .replaced) {
+                const seed_records = @import("artifact_seed_chunks.zig");
+                const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(marker_key);
+                const marker = seed_records.assetStateDigest(state_value);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
+            }
+            try appendSeededLocalPublicationReceipt(alloc, db, artifact_writes, request, key, if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text, value);
+            return decision;
+        }
+
+        /// Accepted seed output is reusable by the local maintenance worker
+        /// exactly as producer output is: record the same publication receipt
+        /// (`recipe || sha256(parent) || sha256(output)`) the worker writes,
+        /// so a later replay of the document skips the producer for it.
+        fn appendSeededLocalPublicationReceipt(alloc: Allocator, db: anytype, artifact_writes: anytype, request: enrichment_types.GeneratedEnrichmentRequest, artifact_key: []const u8, parent: []const u8, output: []const u8) !void {
+            {
+                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                defer read.abort();
+                if (try @import("../source_authority.zig").maintenanceMode(&read) != .local) return;
+            }
+            const local = @import("artifact_local_publication.zig");
+            const receipt_key = try local.key(alloc, artifact_key);
+            defer alloc.free(receipt_key);
+            const receipt = local.encode(local.requestRecipe(request), parent, output);
+            try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
+        }
+
+        /// Plain-text seed for a document extraction asset.
+        pub const ExtractionSeed = struct {
+            /// The seed's identity: the plain text, or the canonical rich
+            /// value when `units` is set.
+            text: []const u8,
+            /// Rich form: the extracted units themselves (pages, layout,
+            /// transcript phrases), used as the extraction result.
+            units: []const artifact_seeds.ExtractionUnit = &.{},
+            /// The write's seeds, for unit-scoped chunks of this extraction's
+            /// chunk consumers.
+            chunk_seeds: ?*const artifact_seeds.Seeds = null,
+            /// Outcomes of seeded unit-chunk vectors, by embedding name
+            /// (keys owned by the caller's allocator).
+            unit_vector_results: ?*std.StringArrayHashMapUnmanaged(artifact_seeds.Result) = null,
+            source: ?artifact_seeds.Source = null,
+            policy: artifact_seeds.ConflictPolicy = .keep,
+            result: *artifact_seeds.Result,
+            /// Partial form: the seeded pages are recorded and the producer
+            /// extracts the document on replay, using them in place of its
+            /// own (`deferred` is set so the caller plans that replay).
+            partial: bool = false,
+            repair: ?artifact_seeds.ExtractionRepair = null,
+            deferred: ?*bool = null,
+        };
+
+        /// Seeded vectors of one embedding over an extraction's unit chunks.
+        pub const UnitVectorSeed = struct {
+            name: []const u8,
+            vectors: []artifact_seeds.UnitChunkVector = &.{},
+            sparse_vectors: []artifact_seeds.SparseChunkVector = &.{},
+            /// `null`: the embedder produces these vectors again in this write.
+            regenerate: bool = false,
+
+            fn deinit(self: UnitVectorSeed, alloc: Allocator) void {
+                artifact_seeds.freeUnitChunkVectors(alloc, self.vectors);
+                artifact_seeds.freeSparseChunkVectors(alloc, self.sparse_vectors);
+            }
+        };
+
+        /// Every seeded vector names a text chunk of an extracted unit.
+        fn requireUnitChunkVectorsBound(alloc: Allocator, entry: DocumentExtractionChunkView, units: []const document_extraction_mod.Unit, vectors: anytype) !void {
+            var bound: usize = 0;
+            for (units) |unit| {
+                const T = std.meta.Elem(@TypeOf(vectors));
+                const group = artifact_seeds.vectorsOfUnit(T, vectors, unit.unit_id);
+                if (group.len == 0) continue;
+                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
+                defer chunker_mod.freeChunks(alloc, chunks);
+                for (chunks) |chunk| {
+                    if (chunk.isText() and artifact_seeds.vectorIndexForChunk(T, group, chunk.chunk_id) != null) bound += 1;
+                }
+            }
+            if (bound != vectors.len) return error.InvalidArtifactSeed;
+        }
+
+        fn recordUnitVectorResult(alloc: Allocator, results: ?*std.StringArrayHashMapUnmanaged(artifact_seeds.Result), name: []const u8, decision: artifact_seeds.Result) !void {
+            const map = results orelse return;
+            if (map.getPtr(name)) |existing| {
+                existing.* = existing.merge(decision);
+                return;
+            }
+            const owned = try alloc.dupe(u8, name);
+            errdefer alloc.free(owned);
+            try map.put(alloc, owned, decision);
+        }
+
+        /// The sparse counterpart of `acceptSeededUnitChunkVector`.
+        fn acceptSeededUnitChunkSparse(
+            alloc: Allocator,
+            db: anytype,
+            runtime: ?*enrichment_runtime_mod.EnrichmentRuntime,
+            doc_key: []const u8,
+            unit_id: []const u8,
+            chunk_key: []const u8,
+            chunk_id: u32,
+            chunk_text: []const u8,
+            pending: *PendingDocumentUnitSparseChunkEmbedding,
+            vector_seeds: []const UnitVectorSeed,
+            policy: artifact_seeds.ConflictPolicy,
+            vector_results: ?*std.StringArrayHashMapUnmanaged(artifact_seeds.Result),
+            artifact_writes: anytype,
+            sparse_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedSparseEmbeddingWrite),
+        ) !bool {
+            const sparse = found: for (vector_seeds) |seed_set| {
+                if (!std.mem.eql(u8, seed_set.name, pending.embedding_name)) continue;
+                const T = artifact_seeds.SparseChunkVector;
+                const group = artifact_seeds.vectorsOfUnit(T, seed_set.sparse_vectors, unit_id);
+                if (artifact_seeds.vectorIndexForChunk(T, group, chunk_id)) |index| break :found group[index].sparse;
+            } else return false;
+            const rt = runtime orelse return error.ArtifactSeedNotAccepted;
+            const revision = pending.revision orelse return error.ArtifactSeedNotAccepted;
+            if (pending.reprocess_generation == null) pending.reprocess_generation = try enrichment_runtime_mod.embeddingReprocessGeneration(rt, doc_key, pending.embedding_name);
+            const source_hash = enrichment_runtime_mod.hashEmbeddingSourceAtRevision(chunk_text, pending.producer_json, pending.reprocess_generation.?, revision);
+            const decision = try applySeededSparseChunkVector(alloc, db, chunk_key, pending.embedding_name, source_hash, sparse, policy, pending.consumer_indexes, artifact_writes, sparse_embeddings);
+            try recordUnitVectorResult(alloc, vector_results, pending.embedding_name, decision);
+            return true;
+        }
+
+        /// Writes the seeded vector of one unit chunk in place of embedding
+        /// it, with exactly the input identity the producer would record for
+        /// that chunk text. False when no seed names this chunk.
+        fn acceptSeededUnitChunkVector(
+            alloc: Allocator,
+            db: anytype,
+            runtime: ?*enrichment_runtime_mod.EnrichmentRuntime,
+            doc_key: []const u8,
+            unit_id: []const u8,
+            chunk_key: []const u8,
+            chunk_id: u32,
+            chunk_text: []const u8,
+            pending: *PendingDocumentUnitDenseChunkEmbedding,
+            vector_seeds: []const UnitVectorSeed,
+            policy: artifact_seeds.ConflictPolicy,
+            vector_results: ?*std.StringArrayHashMapUnmanaged(artifact_seeds.Result),
+            artifact_writes: anytype,
+            dense_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedDenseEmbeddingWrite),
+        ) !bool {
+            const vector = found: for (vector_seeds) |seed_set| {
+                if (!std.mem.eql(u8, seed_set.name, pending.embedding_name)) continue;
+                const T = artifact_seeds.UnitChunkVector;
+                const group = artifact_seeds.vectorsOfUnit(T, seed_set.vectors, unit_id);
+                if (artifact_seeds.vectorIndexForChunk(T, group, chunk_id)) |index| break :found group[index].vector;
+            } else return false;
+            // The identity names the provider generation: without the
+            // embedder there is nothing to bind the seed to.
+            const rt = runtime orelse return error.ArtifactSeedNotAccepted;
+            const generation = pending.generation orelse return error.ArtifactSeedNotAccepted;
+            if (pending.reprocess_generation == null) pending.reprocess_generation = try enrichment_runtime_mod.embeddingReprocessGeneration(rt, doc_key, pending.embedding_name);
+            const synthetic_request: enrichment_types.GeneratedEnrichmentRequest = .{
+                .kind = .dense_embedding,
+                .index_name = "",
+                .doc_key = doc_key,
+                .source_field = pending.source_field,
+                .expected_dims = pending.expected_dims,
+                .producer_json = pending.producer_json,
+                .reprocess_generation = pending.reprocess_generation.?,
+            };
+            const source_hash = enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(synthetic_request, chunk_text, generation.revision);
+            const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, pending.embedding_name);
+            defer alloc.free(existing_key);
+            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            try recordUnitVectorResult(alloc, vector_results, pending.embedding_name, decision);
+            if (decision.outcome == .unchanged or decision.outcome == .conflict) {
+                try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, chunk_key, doc_key, existing_key, &.{}, pending.consumer_indexes);
+                return true;
+            }
+            const artifact_key = try appendEmbeddingArtifactWrite(alloc, artifact_writes, chunk_key, doc_key, pending.embedding_name, pending.source_field, chunk_key, .{ .seeded = source_hash }, vector);
+            defer alloc.free(artifact_key);
+            try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, chunk_key, doc_key, artifact_key, vector, pending.consumer_indexes);
+            return true;
+        }
+
+        /// A rich extraction seed as the extraction result: exactly the
+        /// caller's units, with no fetch, decode, OCR or transcription.
+        fn seededExtractionResultAlloc(alloc: Allocator, units: []const artifact_seeds.ExtractionUnit) !document_extraction_mod.Result {
+            const out = try alloc.alloc(document_extraction_mod.Unit, units.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (out[0..initialized]) |*unit| unit.deinit(alloc);
+                alloc.free(out);
+            }
+            for (units, out, 0..) |seed, *unit, index| {
+                const unit_id = try std.fmt.allocPrint(alloc, "{s}:{d:0>6}", .{ seed.unit_type, index + 1 });
+                defer alloc.free(unit_id);
+                unit.* = try @import("enrichment/seeded_extraction_units.zig").unitAlloc(alloc, seed, unit_id);
+                initialized += 1;
+            }
+            const content_type = try alloc.dupe(u8, "text/plain");
+            errdefer alloc.free(content_type);
+            return .{ .content_type = content_type, .route_type = try alloc.dupe(u8, "seeded"), .units = out };
+        }
+
+        fn seededExtractionFingerprintAlloc(alloc: Allocator, source_url: []const u8, config_json: []const u8, seed: ExtractionSeed) ![]u8 {
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            const parts = [_][]const u8{ "antfly-seeded-extraction-v1", source_url, config_json };
+            for (parts) |part| {
+                var length: [8]u8 = undefined;
+                std.mem.writeInt(u64, &length, part.len, .little);
+                hasher.update(&length);
+                hasher.update(part);
+            }
+            if (seed.source) |source| {
+                if (source.generation) |generation| {
+                    hasher.update("generation");
+                    hasher.update(generation);
+                }
+                if (source.sha256) |digest| {
+                    hasher.update("sha256");
+                    hasher.update(digest);
+                }
+            }
+            // Identical seeds are idempotent; a different text is new output.
+            hasher.update("text");
+            hasher.update(seed.text);
+            var digest: [32]u8 = undefined;
+            hasher.final(&digest);
+            return try std.fmt.allocPrint(alloc, "seed-sha256:{x}", .{&digest});
+        }
+
         fn reuseDocumentExtractionByFingerprint(
             alloc: Allocator,
             db: anytype,
@@ -7895,7 +8809,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         pub fn computeDocumentExtractionAssetRequestDerived(
             alloc: Allocator,
             db: anytype,
-            view: *const DocumentExtractionCatalogView,
+            catalog_view: *const DocumentExtractionCatalogView,
             doc_value: []const u8,
             source_url: []const u8,
             request: enrichment_types.GeneratedEnrichmentRequest,
@@ -7909,8 +8823,39 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             force_reprocess: bool,
             document_execution: ?*enrichment_runtime_mod.PrecommitDocumentExecution,
             preparation_memo: *GeneratedEmbeddingMemo,
+            extraction_seed: ?ExtractionSeed,
         ) !void {
             const artifact_name = requestArtifactName(request);
+            // Accepted unit-scoped chunk seeds of this document's consumers:
+            // stored records, replaced below by seeds in this write.
+            const seeded_chunk_views = try alloc.dupe(DocumentExtractionChunkView, catalog_view.chunks);
+            defer alloc.free(seeded_chunk_views);
+            const unit_indexes = try alloc.alloc(?artifact_seed_chunks.UnitIndex, seeded_chunk_views.len);
+            @memset(unit_indexes, null);
+            defer {
+                for (unit_indexes) |*slot| if (slot.*) |*index| index.deinit(alloc);
+                alloc.free(unit_indexes);
+            }
+            var has_unit_chunk_seeds = false;
+            for (seeded_chunk_views, unit_indexes) |*entry, *slot| {
+                if (extraction_seed) |seed| if (seed.chunk_seeds) |seeds| {
+                    if (seeds.chunks(entry.name) != null) has_unit_chunk_seeds = true;
+                    for (entry.dense_embeddings) |embedding| {
+                        if (seeds.artifact(embedding.name) != null) has_unit_chunk_seeds = true;
+                    }
+                    for (entry.sparse_embeddings) |embedding| {
+                        if (seeds.artifact(embedding.name) != null) has_unit_chunk_seeds = true;
+                    }
+                };
+                const record_key = try artifact_seed_chunks.unitKeyAlloc(alloc, request.doc_key, entry.name);
+                defer alloc.free(record_key);
+                const record = (try S.ownerField(db, "core").*.getStoreValue(alloc, record_key)) orelse continue;
+                slot.* = try artifact_seed_chunks.UnitIndex.takeRecord(alloc, record, entry.*);
+                if (slot.*) |*index| entry.unit_seeds = index;
+            }
+            var seeded_view = catalog_view.*;
+            seeded_view.chunks = seeded_chunk_views;
+            const view: *const DocumentExtractionCatalogView = &seeded_view;
             var config = try document_extraction_mod.parseConfig(alloc, config_json);
             defer config.deinit(alloc);
             enrichment_runtime_mod.applyDocumentExtractionRuntimePolicy(&config);
@@ -7947,12 +8892,88 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config);
             defer if (metadata_fingerprint) |fingerprint| alloc.free(fingerprint);
+            if (extraction_seed) |seed| if (seed.repair) |repair| {
+                if (has_unit_chunk_seeds or from_generation != repair.generation or
+                    (metadata_fingerprint != null and !std.mem.eql(u8, metadata_fingerprint.?, repair.source_fingerprint))) return error.ArtifactSeedNotAccepted;
+                const completion = @import("enrichment/document_extraction_completion.zig");
+                const page_count = (try completion.repairPageCount(alloc, existing_manifest, source_url, repair.source_fingerprint)) orelse return error.ArtifactSeedNotAccepted;
+                if (!try completion.repairStateMatches(alloc, existing_state, repair.source_fingerprint, page_count)) return error.ArtifactSeedNotAccepted;
+                for (seed.units) |page| {
+                    const number = page.page_number.?;
+                    if (number > page_count) return error.ArtifactSeedNotAccepted;
+                    if (page.page_bbox) |expected| {
+                        const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
+                        defer alloc.free(id);
+                        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
+                        defer alloc.free(unit_key);
+                        const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
+                        defer alloc.free(bytes);
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        defer page_header.deinit();
+                        if (!std.mem.eql(f64, &expected, &(page_header.value.provenance.page_bbox orelse return error.ArtifactSeedNotAccepted))) return error.ArtifactSeedNotAccepted;
+                    }
+                }
+                const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                const previous = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
+                defer if (previous) |bytes| alloc.free(bytes);
+                const record = try artifact_seed_chunks.mergeRepairAlloc(alloc, previous, source_url, config_json, seed.text);
+                defer alloc.free(record);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, key, record);
+                seed.result.* = .{ .outcome = .accepted };
+                if (seed.deferred) |flag| flag.* = true;
+                return;
+            };
             // As in async replay, checksum opt-in requires verified bytes;
             // metadata-only legacy fingerprints cannot prove that provenance.
             if (!must_force) {
                 if (metadata_fingerprint) |fingerprint| {
-                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) return;
+                    // Complete output already accepted for this declared source
+                    // identity: a seed keeps it (`keep`, reported as conflict)
+                    // or replaces it; generation simply reuses it.
+                    const keep = if (extraction_seed) |seed| seed.policy == .keep else true;
+                    if (keep and !has_unit_chunk_seeds and try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) {
+                        if (extraction_seed) |seed| seed.result.* = .{ .outcome = .conflict, .existing_origin = .generated };
+                        return;
+                    }
+                    if (extraction_seed) |seed| if (existing_state != null and documentExtractionStateFingerprintMatches(alloc, existing_state.?, fingerprint)) {
+                        seed.result.* = .{ .outcome = .replaced, .existing_origin = .generated };
+                    };
                 }
+            }
+
+            if (extraction_seed) |seed| {
+                // A newly supplied seed supersedes any outstanding extraction
+                // target. Otherwise its old receipt can force replay over the
+                // replacement, or repeatedly chase a deleted generation.
+                const intent = @import("artifact_reprocess_intent.zig");
+                inline for (.{ artifact_seed_chunks.repairKeyAlloc, intent.keyAlloc, intent.receiptKeyAlloc }) |make_key|
+                    try appendPreparedOwnedDelete(alloc, artifact_delete_keys, try make_key(alloc, request.doc_key, artifact_name));
+                const partial_key = try artifact_seed_chunks.partialExtractionKeyAlloc(alloc, request.doc_key, artifact_name);
+                var partial_key_owned = true;
+                defer if (partial_key_owned) alloc.free(partial_key);
+                if (seed.partial) {
+                    // Chunks and vectors of pages the producer has not yet
+                    // extracted cannot bind in this write.
+                    if (has_unit_chunk_seeds) return error.ArtifactSeedNotAccepted;
+                    const record = try artifact_seed_chunks.encodePartialExtractionAlloc(alloc, source_url, config_json, seed.text);
+                    defer alloc.free(record);
+                    try appendPreparedArtifactCopy(alloc, artifact_writes, partial_key, record);
+                    // The full-seed binding and the producer state no longer
+                    // describe the output: the producer runs on replay.
+                    {
+                        const binding_key = try artifact_seed_chunks.extractionKeyAlloc(alloc, request.doc_key, artifact_name);
+                        errdefer alloc.free(binding_key);
+                        try artifact_delete_keys.append(alloc, binding_key);
+                    }
+                    try appendOwnedKey(alloc, artifact_delete_keys, state_key);
+                    seed.result.* = .{ .outcome = .accepted };
+                    if (seed.deferred) |flag| flag.* = true;
+                    return;
+                }
+                // A complete seed replaces any partial one.
+                try artifact_delete_keys.append(alloc, partial_key);
+                partial_key_owned = false;
             }
 
             const extraction_resource_manager = if (S.ownerField(db, "enrichment_runtime").*) |runtime|
@@ -7970,6 +8991,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
             defer if (extraction_budgeted) |*budgeted| budgeted.deinit();
             const extraction_alloc = if (extraction_budgeted) |*budgeted| budgeted.allocator() else alloc;
+
+            // An extraction accepted from a seed for this same source URL and
+            // configuration is reused rather than fetched (`artifact_seed_chunks`).
+            if (extraction_seed == null and metadata_fingerprint == null and !must_force) {
+                const binding_key = try artifact_seed_chunks.extractionKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(binding_key);
+                const binding = try S.ownerField(db, "core").*.getStoreValue(alloc, binding_key);
+                defer if (binding) |bytes| alloc.free(bytes);
+                if (artifact_seed_chunks.extractionBindingFingerprint(binding, source_url, config_json)) |fingerprint| {
+                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) return;
+                }
+            }
 
             // See the matching log in enrichment_runtime.zig's
             // processDocumentExtractionAsset: past this point the declared
@@ -7991,7 +9024,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 try context.check();
             }
-            const fetched = template_remote.downloadRemoteContentOutcomeAllocWithRenderConfig(
+            const DownloadOutcome = @typeInfo(@typeInfo(@TypeOf(template_remote.downloadRemoteContentOutcomeAllocWithRenderConfig)).@"fn".return_type.?).error_union.payload;
+            // A text seed stands in for the fetched bytes as plain text: the
+            // native text route builds units, manifest and children, with no
+            // fetch and no OCR or transcription.
+            const fetched: DownloadOutcome = if (extraction_seed) |seed| .{ .ok = .{
+                .content_type = try extraction_alloc.dupe(u8, "text/plain"),
+                .data = try extraction_alloc.dupe(u8, seed.text),
+            } } else template_remote.downloadRemoteContentOutcomeAllocWithRenderConfig(
                 extraction_alloc,
                 source_control,
                 source_url,
@@ -8024,7 +9064,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // referenced. downloaded_mut.data is already fully buffered by
             // this path, so hashing it here adds no additional buffering,
             // only an extra pass over memory already resident.
-            if (config.checksum_algorithm != null and config.checksum.len > 0) {
+            // A declared checksum names the source bytes, not the seeded text.
+            if (extraction_seed == null and config.checksum_algorithm != null and config.checksum.len > 0) {
                 var content_digest: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(downloaded_mut.data, &content_digest, .{});
                 document_extraction_mod.verifyChecksumDigest(config, &content_digest) catch |raw_err| {
@@ -8033,21 +9074,49 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
             }
 
-            const byte_source_fingerprint = if (metadata_fingerprint == null)
-                try document_extraction_mod.downloadedMetadataFingerprintAlloc(alloc, source_url, config_json, config, downloaded_mut.content_type) orelse try document_extraction_mod.contentFingerprintAlloc(alloc, source_url, config_json, config, config.content_type, config.filename, downloaded_mut.content_type, downloaded_mut.data)
+            const byte_source_fingerprint = if (metadata_fingerprint != null)
+                null
+            else if (extraction_seed) |seed|
+                // Without declared source identity the seed binds to the
+                // caller's remote identity (generation, digest) or, failing
+                // that, to its own text. A mutable URL alone is no identity.
+                try seededExtractionFingerprintAlloc(alloc, source_url, config_json, seed)
             else
-                null;
+                try document_extraction_mod.downloadedMetadataFingerprintAlloc(alloc, source_url, config_json, config, downloaded_mut.content_type) orelse try document_extraction_mod.contentFingerprintAlloc(alloc, source_url, config_json, config, config.content_type, config.filename, downloaded_mut.content_type, downloaded_mut.data);
             defer if (byte_source_fingerprint) |fingerprint| alloc.free(fingerprint);
             const source_fingerprint = metadata_fingerprint orelse byte_source_fingerprint.?;
+            if (extraction_seed != null and metadata_fingerprint == null) {
+                // Replays cannot recompute a seed's fingerprint: bind it to
+                // this source so they reuse the accepted output.
+                const binding_key = try artifact_seed_chunks.extractionKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(binding_key);
+                const binding = try artifact_seed_chunks.encodeExtractionBindingAlloc(alloc, source_url, config_json, source_fingerprint);
+                defer alloc.free(binding);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, binding_key, binding);
+            }
 
-            if (metadata_fingerprint == null and !must_force and
-                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) return;
+            if (metadata_fingerprint == null and !must_force and !has_unit_chunk_seeds and (extraction_seed == null or extraction_seed.?.policy == .keep) and
+                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys))
+            {
+                // The same seeded text was accepted before: unchanged.
+                if (extraction_seed) |seed| seed.result.* = .{ .outcome = .unchanged, .existing_origin = .seeded };
+                return;
+            }
+            if (extraction_seed) |seed| {
+                if (seed.result.outcome == .accepted and existing_manifest != null) {
+                    // Materialized again only for its unit-scoped seeds, the
+                    // same accepted extraction is unchanged.
+                    const same_input = has_unit_chunk_seeds and existing_state != null and
+                        documentExtractionStateFingerprintMatches(alloc, existing_state.?, source_fingerprint);
+                    seed.result.* = if (same_input) .{ .outcome = .unchanged, .existing_origin = .seeded } else .{ .outcome = .replaced, .existing_origin = .generated };
+                }
+            }
 
             // Downloaded bytes, inspection state, and decoded extraction results are
             // charged at their actual live allocator size. OCR render scratch plus
             // provider/output memory are admitted atomically for each page window in
             // enrichment_runtime and released before the next window.
-            const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded_mut.content_type, downloaded_mut.data);
+            const source_is_pdf = extraction_seed == null and document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded_mut.content_type, downloaded_mut.data);
             const pdf_inspection_bytes: usize = if (source_is_pdf) config.pdf_decode_limits.max_working_set_bytes else 0;
 
             var pdf_inspection_reservation = enrichment_runtime_mod.ReservedWorkingSetAllocator.init(extraction_alloc, pdf_inspection_bytes);
@@ -8056,12 +9125,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 extraction_alloc;
             var extraction_config = config;
+            if (extraction_seed != null) {
+                // Route the seeded text as text regardless of the source's
+                // declared media type or configured routes; OCR and
+                // transcription cannot apply.
+                extraction_config.content_type = "text/plain";
+                extraction_config.filename = "";
+                extraction_config.transcription_enabled = false;
+                extraction_config.routes = &.{};
+                extraction_config.route_preset = .mixed_files;
+            }
             if (source_is_pdf) {
                 extraction_config.pdf_decode_limits.max_working_set_bytes = pdf_inspection_bytes;
                 extraction_config.pdf_decode_limits.max_decoded_stream_bytes = @min(extraction_config.pdf_decode_limits.max_decoded_stream_bytes, pdf_inspection_bytes);
             }
             var extraction_failure: runtime_failure_abi.FailureIdentity = .{};
-            var extraction = extractDocumentDownloadedAlloc(document_extraction_alloc, downloaded_mut, source_url, extraction_config, config_json, doc_value, &extraction_failure, preparation_memo.context) catch |raw_err| {
+            // Seeded text needs no isolated PDF/media decoder: the in-process
+            // text route builds its units, with no URL-based routing.
+            var extraction = (if (extraction_seed != null and extraction_seed.?.units.len > 0)
+                seededExtractionResultAlloc(document_extraction_alloc, extraction_seed.?.units)
+            else if (extraction_seed != null)
+                document_extraction_mod.extractDownloadedAlloc(document_extraction_alloc, downloaded_mut, "", extraction_config)
+            else
+                extractDocumentDownloadedAlloc(document_extraction_alloc, downloaded_mut, source_url, extraction_config, config_json, doc_value, &extraction_failure, preparation_memo.context)) catch |raw_err| {
                 const err = if (raw_err != error.OutOfMemory)
                     raw_err
                 else if (pdf_inspection_reservation.limit_exceeded)
@@ -8082,7 +9168,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             defer extraction.deinit(document_extraction_alloc);
             extraction.execution_json = request.execution_json;
-            if (S.ownerField(db, "enrichment_runtime").*) |runtime| {
+            if (extraction_seed == null and source_is_pdf) {
+                const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                const record = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
+                defer if (record) |bytes| alloc.free(bytes);
+                if (try artifact_seed_chunks.repairSeed(record, source_url, config_json)) |json| {
+                    var parsed = try std.json.parseFromSlice(std.json.Value, document_extraction_alloc, json, .{ .parse_numbers = false });
+                    defer parsed.deinit();
+                    const guard = (try artifact_seeds.extractionRepair(parsed.value)) orelse return error.InvalidArtifactSeed;
+                    if (std.mem.eql(u8, guard.source_fingerprint, source_fingerprint)) {
+                        const pages = try artifact_seeds.decodeExtractionUnitsAlloc(document_extraction_alloc, parsed.value);
+                        defer artifact_seeds.freeExtractionUnits(document_extraction_alloc, pages);
+                        var by_number: std.AutoHashMapUnmanaged(u32, *const artifact_seeds.ExtractionUnit) = .empty;
+                        defer by_number.deinit(document_extraction_alloc);
+                        for (pages) |*page| try by_number.put(document_extraction_alloc, page.page_number.?, page);
+                        for (extraction.units) |*unit| {
+                            const page = by_number.get(unit.page_number orelse continue) orelse continue;
+                            const fixed = try @import("enrichment/seeded_extraction_units.zig").repairedUnitAlloc(document_extraction_alloc, page.*, unit.*);
+                            unit.deinit(document_extraction_alloc);
+                            unit.* = fixed;
+                        }
+                    }
+                }
+            }
+            if (extraction_seed != null) {
+                // Seeded text is the complete extraction: nothing to generate.
+            } else if (S.ownerField(db, "enrichment_runtime").*) |runtime| {
                 enrichment_runtime_mod.completeDocumentExtractionGeneratedTextForRequestWithMemory(
                     if (document_execution) |execution| &execution.runtime else runtime,
                     document_extraction_alloc,
@@ -8110,6 +9222,109 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.MissingAssetProducer;
             }
             document_extraction_mod.rebaseUnitCharOffsets(extraction.units);
+            // Unit-scoped chunk seeds of this extraction's consumers become
+            // those units' chunks, recorded with the unit text they were
+            // accepted for so later replays of the same units keep them.
+            if (extraction_seed) |seed| if (seed.chunk_seeds) |seeds| for (seeded_chunk_views, unit_indexes) |*entry, *slot| {
+                const chunk_entry = seeds.chunks(entry.name) orelse continue;
+                const record_key = try artifact_seed_chunks.unitKeyAlloc(alloc, request.doc_key, entry.name);
+                defer alloc.free(record_key);
+                switch (chunk_entry) {
+                    .delete => {
+                        try appendOwnedKey(alloc, artifact_delete_keys, record_key);
+                        entry.unit_seeds = null;
+                    },
+                    .artifact => return error.UnknownArtifactSeed,
+                    .chunks => |items| {
+                        var unit_arena = std.heap.ArenaAllocator.init(alloc);
+                        defer unit_arena.deinit();
+                        const ua = unit_arena.allocator();
+                        // Validation already requires each unit's items to be contiguous.
+                        // Borrow those ranges and visit the extraction units in their stored order.
+                        var groups = std.StringHashMapUnmanaged([]const std.json.Value).empty;
+                        var start: usize = 0;
+                        while (start < items.len) {
+                            const parent = (try artifact_seeds.parseChunkObject(items[start])).parent_unit_id orelse return error.InvalidArtifactSeed;
+                            var end = start + 1;
+                            while (end < items.len) : (end += 1) {
+                                const next = (try artifact_seeds.parseChunkObject(items[end])).parent_unit_id orelse return error.InvalidArtifactSeed;
+                                if (!std.mem.eql(u8, parent, next)) break;
+                            }
+                            const group = try groups.getOrPut(ua, parent);
+                            if (group.found_existing) return error.InvalidArtifactSeed;
+                            group.value_ptr.* = items[start..end];
+                            start = end;
+                        }
+                        var unit_seeds = std.ArrayListUnmanaged(artifact_seed_chunks.UnitSeed).empty;
+                        for (extraction.units) |unit| {
+                            const group = groups.fetchRemove(unit.unit_id) orelse continue;
+                            const fields = try artifact_seeds.decodeUnitChunksAlloc(alloc, group.value, unit.unit_id, unit.text.len);
+                            alloc.free(fields);
+                            try unit_seeds.append(ua, .{ .unit_id = unit.unit_id, .text = unit.text, .items = group.value });
+                        }
+                        if (groups.count() != 0) return error.InvalidArtifactSeed;
+                        const record = try artifact_seed_chunks.encodeUnitRecordAlloc(alloc, entry.*, unit_seeds.items);
+                        if (slot.*) |*index| index.deinit(alloc);
+                        slot.* = null;
+                        slot.* = try artifact_seed_chunks.UnitIndex.takeRecord(alloc, record, entry.*);
+                        const index = if (slot.*) |*idx| idx else return error.InvalidArtifactSeed;
+                        entry.unit_seeds = index;
+                        try appendPreparedArtifactCopy(alloc, artifact_writes, record_key, record);
+                    },
+                }
+            };
+            var unit_vector_seeds = std.ArrayListUnmanaged(UnitVectorSeed).empty;
+            defer {
+                for (unit_vector_seeds.items) |seed_set| seed_set.deinit(alloc);
+                unit_vector_seeds.deinit(alloc);
+            }
+            if (extraction_seed) |seed| if (seed.chunk_seeds) |seeds| for (seeded_chunk_views) |entry| {
+                const extraction_runtime = S.ownerField(db, "enrichment_runtime").*;
+                for (entry.dense_embeddings) |embedding| {
+                    const vector_entry = seeds.artifact(embedding.name) orelse continue;
+                    switch (vector_entry) {
+                        // `null`: the embedder produces them again here, with
+                        // the units this write materializes.
+                        .delete => {
+                            const runtime = extraction_runtime orelse return error.ArtifactSeedNotAccepted;
+                            if (runtime.config.dense_embedder == null) return error.ArtifactSeedNotAccepted;
+                            try unit_vector_seeds.append(alloc, .{ .name = embedding.name, .regenerate = true });
+                            try recordUnitVectorResult(alloc, seed.unit_vector_results, embedding.name, .{ .outcome = .deleted });
+                        },
+                        .chunks => return error.UnknownArtifactSeed,
+                        .artifact => |envelope| {
+                            try artifact_seeds.rejectSourceHash(envelope.source);
+                            const vectors = try artifact_seeds.decodeUnitChunkVectorsAlloc(alloc, envelope.value, embedding.expected_dims);
+                            var vectors_owned = true;
+                            defer if (vectors_owned) artifact_seeds.freeUnitChunkVectors(alloc, vectors);
+                            try requireUnitChunkVectorsBound(alloc, entry, extraction.units, vectors);
+                            try unit_vector_seeds.append(alloc, .{ .name = embedding.name, .vectors = vectors });
+                            vectors_owned = false;
+                        },
+                    }
+                }
+                for (entry.sparse_embeddings) |embedding| {
+                    const vector_entry = seeds.artifact(embedding.name) orelse continue;
+                    switch (vector_entry) {
+                        .delete => {
+                            const runtime = extraction_runtime orelse return error.ArtifactSeedNotAccepted;
+                            if (runtime.config.sparse_embedder == null) return error.ArtifactSeedNotAccepted;
+                            try unit_vector_seeds.append(alloc, .{ .name = embedding.name, .regenerate = true });
+                            try recordUnitVectorResult(alloc, seed.unit_vector_results, embedding.name, .{ .outcome = .deleted });
+                        },
+                        .chunks => return error.UnknownArtifactSeed,
+                        .artifact => |envelope| {
+                            try artifact_seeds.rejectSourceHash(envelope.source);
+                            const vectors = try artifact_seeds.decodeSparseChunkVectorsAlloc(alloc, envelope.value, .unit);
+                            var vectors_owned = true;
+                            defer if (vectors_owned) artifact_seeds.freeSparseChunkVectors(alloc, vectors);
+                            try requireUnitChunkVectorsBound(alloc, entry, extraction.units, vectors);
+                            try unit_vector_seeds.append(alloc, .{ .name = embedding.name, .sparse_vectors = vectors });
+                            vectors_owned = false;
+                        },
+                    }
+                }
+            };
 
             var desired_unit_keys = std.ArrayListUnmanaged([]const u8).empty;
             defer {
@@ -8159,7 +9374,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer previous_state.deinit(alloc);
 
             if (existing_state) |state| {
-                if (!force_reprocess and existing_navigation_summary != null and
+                // Unit-scoped seeds rewrite chunks and vectors the state
+                // does not describe; they never take the unchanged shortcut.
+                if (!force_reprocess and !has_unit_chunk_seeds and existing_navigation_summary != null and
                     std.mem.eql(u8, state, new_state) and
                     try hierarchy_navigation.indexMetadataMatches(alloc, state, existing_navigation_summary.?, from_generation))
                 {
@@ -8242,7 +9459,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const unit_route = documentExtractionRangeRoute(previous_child_ranges, unit_range_id, "unit", artifact_name);
                 const unit_unchanged = std.mem.eql(u8, unit_descriptor.key, unit_key) and
                     unitDescriptorFingerprintMatches(previous_state.unit_descriptors, unit_key, unit_descriptor.fingerprint);
-                if (unit_unchanged and
+                if (unit_unchanged and unit_vector_seeds.items.len == 0 and
                     try documentUnitCanSkipLocalWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges))
                 {
                     if (force_reprocess) {
@@ -8297,7 +9514,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     });
                 }
 
-                try appendDocumentUnitChunkWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges, artifact_writes, documents, dense_embeddings, sparse_embeddings, preparation_memo);
+                try appendDocumentUnitChunkWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges, artifact_writes, documents, dense_embeddings, sparse_embeddings, preparation_memo, unit_vector_seeds.items, if (extraction_seed) |seed| seed.policy else .keep, if (extraction_seed) |seed| seed.unit_vector_results else null);
             }
 
             const manifest = try documentExtractionManifestPayloadAlloc(
@@ -9643,12 +10860,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (!(try storeKeyExists(alloc, db, unit_key))) return false;
 
             for (view.chunks) |entry| {
-                const chunks = if (entry.chunker_json.len > 0)
-                    try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
-                else
-                    try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
+                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
                 defer chunker_mod.freeChunks(alloc, chunks);
-                document_extraction_mod.applyTranscriptTiming(unit, chunks);
 
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
                 defer arena_state.deinit();
@@ -10352,6 +11565,59 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return true;
         }
 
+        /// The accepted chunk seed stored for `request` when it was accepted
+        /// for exactly `source_text` and this chunker configuration.
+        pub fn storedSeededChunksAlloc(alloc: Allocator, db: anytype, request: enrichment_types.GeneratedEnrichmentRequest, source_text: []const u8) !?[]chunker_mod.Chunk {
+            const key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
+            defer alloc.free(key);
+            const record = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
+            defer if (record) |bytes| alloc.free(bytes);
+            return try artifact_seed_chunks.chunksForInputAlloc(chunker_mod, alloc, record, source_text, request);
+        }
+
+        /// Drops an accepted chunk seed: the chunker output for this input
+        /// becomes the collection again, in this same write.
+        pub fn installGeneratedChunks(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
+            artifact_delete_keys: anytype,
+        ) !void {
+            {
+                const record_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
+                errdefer alloc.free(record_key);
+                try artifact_delete_keys.append(alloc, record_key);
+            }
+            const source_text = if (request.source_template.len > 0)
+                renderSourceTemplateText(alloc, db, request.source_template, doc_value) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled, error.Timeout, error.ResourceTemporarilyUnavailable, error.PermanentPromptFailure, error.TransientPromptFailure => return err,
+                    else => null,
+                }
+            else
+                try extractStringField(alloc, doc_value, request.source_field);
+            defer if (source_text) |text| alloc.free(text);
+            const chunks = if (source_text == null or source_text.?.len == 0)
+                try alloc.alloc(chunker_mod.Chunk, 0)
+            else if (request.chunker_json.len > 0)
+                try chunker_mod.chunkTextWithConfigJsonControlled(alloc, source_text.?, request.chunker_json, null)
+            else
+                try chunker_mod.chunkText(alloc, source_text.?, request.chunk_size, request.chunk_overlap);
+            errdefer chunker_mod.freeChunks(alloc, chunks);
+            const cache_key = try makeChunkCacheKey(alloc, request);
+            errdefer alloc.free(cache_key);
+            for (cache.items) |*entry| {
+                if (!std.mem.eql(u8, entry.key, cache_key)) continue;
+                alloc.free(cache_key);
+                chunker_mod.freeChunks(alloc, entry.chunks);
+                entry.chunks = chunks;
+                entry.used_seed = false;
+                return;
+            }
+            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks });
+        }
+
         pub fn getOrCreateChunks(
             alloc: Allocator,
             db: anytype,
@@ -10359,13 +11625,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             request: enrichment_types.GeneratedEnrichmentRequest,
             cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
         ) ![]chunker_mod.Chunk {
+            return (try getOrCreateChunkEntry(alloc, db, doc_value, request, cache)).chunks;
+        }
+
+        fn getOrCreateChunkEntry(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
+        ) !ChunkCacheEntry {
             const cache_key = try makeChunkCacheKey(alloc, request);
             errdefer alloc.free(cache_key);
 
             for (cache.items) |entry| {
                 if (std.mem.eql(u8, entry.key, cache_key)) {
                     alloc.free(cache_key);
-                    return entry.chunks;
+                    return entry;
                 }
             }
 
@@ -10379,13 +11655,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (source_text == null or source_text.?.len == 0) {
                 if (source_text) |s| alloc.free(s);
                 const empty = try alloc.alloc(chunker_mod.Chunk, 0);
+                errdefer alloc.free(empty);
                 try cache.append(alloc, .{
                     .key = cache_key,
                     .chunks = empty,
                 });
-                return cache.items[cache.items.len - 1].chunks;
+                return cache.items[cache.items.len - 1];
             }
             defer alloc.free(source_text.?);
+
+            // An accepted chunk seed is this producer's output while its input
+            // is unchanged (`artifact_seed_chunks.zig`).
+            if (try storedSeededChunksAlloc(alloc, db, request, source_text.?)) |seeded| {
+                errdefer chunker_mod.freeChunks(alloc, seeded);
+                try cache.append(alloc, .{ .key = cache_key, .chunks = seeded, .used_seed = true });
+                return cache.items[cache.items.len - 1];
+            }
 
             const context = if (@hasField(@TypeOf(db.*), "preparation_context")) db.preparation_context else null;
             if (context) |control| try control.check();
@@ -10398,7 +11683,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .key = cache_key,
                 .chunks = chunks,
             });
-            return cache.items[cache.items.len - 1].chunks;
+            return cache.items[cache.items.len - 1];
         }
 
         pub fn graphArtifactContentType(index_manager: *const index_manager_mod.IndexManager, artifact_name: []const u8) []const u8 {

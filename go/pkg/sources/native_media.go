@@ -120,6 +120,9 @@ func (c *CollaborationConnector) nativeAttachment(ctx context.Context, r Request
 	return collaborationFile{}, fmt.Errorf("%w: attachment no longer selected or accessible", ErrInvalidInput)
 }
 func (c *CollaborationConnector) CheckMedia(ctx context.Context, r Request, item Item) error {
+	if c.ProviderName == ProviderMicrosoft365 {
+		return errMicrosoftMedia
+	}
 	_, err := c.nativeAttachment(ctx, r, item)
 	return err
 }
@@ -190,6 +193,9 @@ func (c *CollaborationConnector) nativeMediaBytes(ctx context.Context, r Request
 	return data, nil
 }
 func (c *CollaborationConnector) OpenMedia(ctx context.Context, r Request, item Item, span MediaRange) (io.ReadCloser, error) {
+	if c.ProviderName == ProviderMicrosoft365 {
+		return nil, errMicrosoftMedia
+	}
 	if !c.NativeAttachments {
 		return nil, fmt.Errorf("native attachment acquisition is not enabled")
 	}
@@ -248,6 +254,9 @@ func (c *GoogleConnector) exportMediaBytes(ctx context.Context, r Request, item 
 	return data, nil
 }
 func (c *CollaborationConnector) AcquireMedia(ctx context.Context, r Request, item Item) ([]byte, bool, error) {
+	if c.ProviderName == ProviderMicrosoft365 {
+		return nil, false, errMicrosoftMedia
+	}
 	data, err := c.nativeMediaBytes(ctx, r, item)
 	return data, true, err
 }

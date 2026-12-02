@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import queue
+import random
 import shutil
 import subprocess
 import sys
@@ -167,6 +168,49 @@ def test_close_races_in_flight_calls(tmp_path: Path) -> None:
     assert closed_seen["count"] == 8, f"{closed_seen['count']} of 8 readers observed the closed handle"
     with pytest.raises(antfly_embedded.InvalidArgumentError):
         db.stats()
+
+
+def test_validation_only_batch_leaves_documents_unchanged(tmp_path: Path) -> None:
+    with antfly_embedded.create(tmp_path / "seed-plan.aflite") as db:
+        db.batch_json({"inserts": {"existing": {"body": "before"}}})
+        result = db.batch_json(
+            {
+                "validate_only": True,
+                "inserts": {"new": {"body": "planned"}},
+                "deletes": ["existing"],
+            }
+        )
+        assert result == {"seeds": []}
+        assert db.lookup("existing")["body"] == "before"
+        with pytest.raises(antfly_embedded.NotFoundError):
+            db.lookup("new")
+
+
+def test_undeclared_artifact_seed_is_a_client_error(tmp_path: Path) -> None:
+    with antfly_embedded.create(tmp_path / "invalid-seed.aflite", no_sync=True) as db:
+        with pytest.raises(antfly_embedded.InvalidArgumentError, match="UnknownArtifactSeed"):
+            db.batch_json({"inserts": {"doc": {"body": "x", "_artifacts": {"undeclared": {"value": "y"}}}}})
+
+
+@pytest.mark.parametrize("remote_template", [False, True])
+def test_chunk_counts_follow_the_current_source(tmp_path: Path, remote_template: bool) -> None:
+    with antfly_embedded.create(tmp_path / "chunk-origins.aflite", no_sync=True) as db:
+        source = {"template": "{{remoteText url=body}}"} if remote_template else {"field": "body"}
+        first, changed = "first input", "a changed input"
+        if remote_template:
+            first, changed = "data:text/plain;base64,Zmlyc3QgaW5wdXQ=", "data:text/plain;base64,Y2hhbmdlZA=="
+        db.add_enrichment({"kind": "chunk", "name": "pieces", **source, "chunk_size": 8})
+        db.add_index({"name": "text", "kind": "full_text", "config_json": '{"chunk_name":"pieces"}'})
+        for document, origin in [
+            ({"body": first, "_chunks": {"pieces": []}}, "seeded"),
+            ({"body": first, "other": True}, "seeded"),
+            ({"body": changed}, "generated"),
+        ]:
+            db.batch_json({"inserts": {"doc": document}})
+            db.run_until_idle()
+            counts = next(entry for entry in db.artifact_origin_counts()["enrichments"] if entry["name"] == "pieces")
+            assert counts[origin] == 1
+            assert counts["seeded"] + counts["generated"] == 1
 
 
 @pytest.mark.parametrize("no_sync", [False, True])
@@ -611,6 +655,11 @@ def test_runtime_full_text_index_keeps_overwrites_through_background_merges(tmp_
         assert wrong == []
 
 
+# Maintenance folds single-write (level-0) segments only in batches of at least
+# this many; fewer wait (`level0_fold_min_records`).
+LEVEL0_FOLD_MIN = 32
+
+
 def test_unrelated_busy_index_does_not_starve_maintenance(tmp_path: Path) -> None:
     # Maintenance fences publications per index: inline writes to one table's
     # index must not keep rejecting another index's merges.
@@ -632,10 +681,8 @@ def test_unrelated_busy_index_does_not_starve_maintenance(tmp_path: Path) -> Non
         db.create_table("busy", {})
         busy = db.open_table("busy")
         busy.add_index({"name": "busy_text", "type": "full_text", "config_json": {"field": "a"}})
-        for i in range(30):
+        for i in range(LEVEL0_FOLD_MIN + 8):
             db.batch_json({"inserts": {f"b{i}": {"b": f"quietdoc{i} " + "w " * 200}}, "sync_level": "full_index"})
-        initial = text_merge(db.stats())
-        assert initial is not None and initial["active_segments"] == 30
         writes = [0]
 
         def write_busy() -> None:
@@ -737,7 +784,7 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
                 sample()
             deadline = time.monotonic() + 30
             segments = sample()
-            while time.monotonic() < deadline and segments > 4:
+            while time.monotonic() < deadline and segments >= LEVEL0_FOLD_MIN:
                 time.sleep(0.05)
                 segments = sample()
             # Taken before the stop request: the peer kept writing.
@@ -748,10 +795,10 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
             stop.touch()
             peer.wait(timeout=60)
     assert peer.returncode == 0
-    assert backlog > 4, backlog
+    assert backlog >= LEVEL0_FOLD_MIN, backlog
     assert overlapped, (backlog, folds_at_backlog, peer_progress())
     assert still_busy and writes_after > writes_before >= 20, (writes_before, writes_after)
-    assert segments <= 4, (backlog, segments)
+    assert segments < LEVEL0_FOLD_MIN, (backlog, segments)
 
 
 def test_writes_proceed_while_a_peer_keeps_invalidating_allocator_proofs(tmp_path: Path) -> None:
@@ -914,9 +961,19 @@ def test_portable_restore_retains_reader_epoch_page_reuse(tmp_path: Path) -> Non
     path = tmp_path / "restored.aflite"
     antfly_embedded.restore(path, backup, storage=antfly_embedded.Storage.LITE)
     with antfly_embedded.open(path, no_sync=True) as restored:
+        # Distinct pages fill the redo log and force a checkpoint. Rewriting
+        # the same compressible payload can finish entirely in the overlay.
+        rng = random.Random(1912)
+        saw_reuse = False
         for value in range(80):
-            restored.batch_json({"inserts": {"doc": {"payload": "x" * 8192, "value": value}}})
-        assert restored.status()["storage"]["reclamation"]["reused_pages"] > 0
+            payload = rng.randbytes(16 * 1024).hex()
+            restored.batch_json({"inserts": {"doc": {"payload": payload, "value": value}}})
+            # The active allocator's counters can reset during reclamation.
+            # Observe a physical reuse while this restored database is writing.
+            if not saw_reuse:
+                saw_reuse = restored.status()["storage"]["reclamation"]["reused_pages"] > 0
+        restored.run_until_idle()
+        assert saw_reuse
         assert restored.lookup("doc")["value"] == 79
         assert restored.check()["valid"] is True
     with antfly_embedded.open(path, no_sync=True) as restored:

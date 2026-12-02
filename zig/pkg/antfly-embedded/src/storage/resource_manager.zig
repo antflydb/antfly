@@ -1164,7 +1164,7 @@ pub const ResourceManager = struct {
     dense_exact_mapped: bool = true,
     dense_read_inline: bool = false,
     dense_read_single_helper: bool = true,
-    dense_read_adaptive: bool = false,
+    dense_read_adaptive: ?bool = null,
     dense_read_profile: bool = false,
     native_chunks: std.atomic.Value(?*NativeChunks) = .init(null),
     native_chunks_mutex: std.atomic.Mutex = .unlocked,
@@ -1269,7 +1269,7 @@ pub const ResourceManager = struct {
             .dense_member_bindings = dense_perf.enabledDefault("ANTFLY_SOURCE_VECTOR_MEMBER_BINDINGS", true),
             .dense_read_inline = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_INLINE"),
             .dense_read_single_helper = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_VECTOR_READ_SINGLE_HELPER", true),
-            .dense_read_adaptive = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE"),
+            .dense_read_adaptive = dense_perf.enabledOverride("ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE"),
             .dense_read_profile = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE"),
             .identity_allocator = options.identity_allocator,
         };
