@@ -746,7 +746,7 @@ jobs:
           $sudo_cmd apt-get update
           $sudo_cmd apt-get install --yes --no-install-recommends ca-certificates curl xz-utils file gcc libc6-dev
       - name: Install Nix
-        uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/${{ steps.toolchain.outputs.zig_nixpkgs_revision }}.tar.gz
       - name: Install glibc-linked Zig
@@ -1183,7 +1183,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends gettext-base
           fi
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Commit digest-pinned container version and channel aliases
         env:
           CONTAINER_VERSION: ${{ needs.prepare-release-promotion.outputs.container_tag }}
