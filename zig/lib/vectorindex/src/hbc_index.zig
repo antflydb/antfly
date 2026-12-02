@@ -603,17 +603,20 @@ fn loadNativeQuantizedReadView(
     };
 }
 
-fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.FlatCentroidProbe) !?hbc_runtime.NativeLeafScanView {
+fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.FlatCentroidProbe, profile: *search_types.SearchProfile) !?hbc_runtime.NativeLeafScanView {
     if (comptime @hasDecl(childType(@TypeOf(self)), "loadNativeLeafScanViewFromHandle")) {
         if (probe.native_scan_resolved) {
-            const handle = probe.native_scan_handle orelse return try loadNativeLeafScanReadView(self, txn, probe.posting_id);
+            const handle = probe.native_scan_handle orelse return try loadNativeLeafScanReadView(self, txn, probe.posting_id, profile);
             return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
-                if (err == error.Corrupted) return null;
+                if (err == error.Corrupted) {
+                    profile.native_leaf_misses.getPtr(.invalid).* += 1;
+                    return null;
+                }
                 return err;
             };
         }
     }
-    return try loadNativeLeafScanReadView(self, txn, probe.posting_id);
+    return try loadNativeLeafScanReadView(self, txn, probe.posting_id, profile);
 }
 
 fn admitAndLoadTreeLeafScan(
@@ -633,7 +636,7 @@ fn admitAndLoadTreeLeafScan(
         profile.scan_admission_wait_ns += elapsed_fn_u64(start);
         self.noteSearchAdmissionProfile(admission, profile);
     }
-    return loadNativeLeafScanForProbe(self, txn, probe);
+    return loadNativeLeafScanForProbe(self, txn, probe, profile);
 }
 
 pub fn finishCandidateScan(self: anytype, admission: anytype, req: search_types.SearchRequest, profile: *search_types.SearchProfile, now: fn () u64, elapsed: fn (u64) u64) !void {
@@ -648,16 +651,29 @@ fn loadNativeLeafScanReadView(
     self: anytype,
     txn: anytype,
     node_id: u64,
+    profile: *search_types.SearchProfile,
 ) !?hbc_runtime.NativeLeafScanView {
     const Index = comptime childType(@TypeOf(self));
-    if (comptime !@hasDecl(Index, "loadNativeLeafScanView")) return null;
-    return self.loadNativeLeafScanView(txn, node_id) catch |err| {
+    var reason: search_types.NativeLeafMiss = .ineligible;
+    const view = (if (comptime @hasDecl(Index, "loadNativeLeafScanViewDiagnosed"))
+        self.loadNativeLeafScanViewDiagnosed(txn, node_id, &reason)
+    else if (comptime @hasDecl(Index, "loadNativeLeafScanView"))
+        self.loadNativeLeafScanView(txn, node_id)
+    else {
+        profile.native_leaf_misses.getPtr(.ineligible).* += 1;
+        return null;
+    }) catch |err| {
         // A stale or structurally inconsistent acceleration must preserve the
         // established packed-node path. Complete-snapshot validation still
         // checks the authoritative membership/assignment relation there.
-        if (err == error.Corrupted) return null;
+        if (err == error.Corrupted) {
+            profile.native_leaf_misses.getPtr(.invalid).* += 1;
+            return null;
+        }
         return err;
     };
+    if (view == null) profile.native_leaf_misses.getPtr(reason).* += 1;
+    return view;
 }
 
 pub fn loadQuantizedReadHandleProfiled(
@@ -2977,7 +2993,7 @@ fn searchProfiledRequestAttempt(
             if (i % 64 == 0) try search_types.checkCancelled(req);
             profile.nodes_visited += 1;
             const native_lookup_start = now_fn_u64();
-            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe);
+            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe, &profile);
             profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start);
             if (native_leaf) |native_scan| {
                 profile.native_leaf_scan_hits += 1;

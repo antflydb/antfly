@@ -2994,9 +2994,23 @@ const ExperimentalPostingReadState = struct {
     /// to membership, posting flags, or the quantized payload forces the
     /// ordinary resolver path until the next flatten.
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
-        const directory = (try self.resolveLeafScanDirectory(posting_id)) orelse return null;
-        const view = (try directory.get(posting_id)) orelse return null;
-        if (view.member_ids.len != view.count) return null;
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        return self.leafScanViewDiagnosed(posting_id, &reason);
+    }
+
+    fn leafScanViewDiagnosed(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        const directory = (try self.resolveLeafScanDirectory(posting_id)) orelse {
+            reason.* = if (self.walShadowsLeafScan(posting_id)) .wal else if (self.quantized_directory == null) .no_directory else .delta;
+            return null;
+        };
+        const view = (try directory.get(posting_id)) orelse {
+            reason.* = .no_row;
+            return null;
+        };
+        if (view.member_ids.len != view.count) {
+            reason.* = .ineligible;
+            return null;
+        }
         return view;
     }
 
@@ -4463,10 +4477,18 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?vectorindex_quantized_directory.View {
-        if (!try self.leafScanEntryUnmodified(posting_id)) return null;
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        return self.leafScanViewDiagnosed(posting_id, &reason);
+    }
+
+    fn leafScanViewDiagnosed(self: *ExperimentalPostingReadGeneration, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        if (!try self.leafScanEntryUnmodified(posting_id)) {
+            reason.* = .overlay;
+            return null;
+        }
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
-            if (current.root) |state| return try state.leafScanViewIfUnmodified(posting_id);
+            if (current.root) |state| return try state.leafScanViewDiagnosed(posting_id, reason);
         }
         return error.Corrupted;
     }
@@ -18546,18 +18568,34 @@ pub const HBCIndex = struct {
         txn: anytype,
         node_id: u64,
     ) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        return self.loadNativeLeafScanViewDiagnosed(txn, node_id, &reason);
+    }
+
+    pub fn loadNativeLeafScanViewDiagnosed(
+        self: *HBCIndex,
+        txn: anytype,
+        node_id: u64,
+        reason: *vectorindex_search_types.NativeLeafMiss,
+    ) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const immutable_generation = experimentalPostingGenerationFromTxn(txn);
-        const generation = immutable_generation orelse self.experimental_posting_mutation_base_generation orelse return null;
+        const generation = immutable_generation orelse self.experimental_posting_mutation_base_generation orelse {
+            reason.* = .ineligible;
+            return null;
+        };
         if (immutable_generation == null) {
             inline for (.{
                 vectorindex_posting_wal.RecordKind.base,
                 vectorindex_posting_wal.RecordKind.posting_state,
                 vectorindex_posting_wal.RecordKind.quantized_checkpoint,
             }) |kind| {
-                if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(node_id, kind))) return null;
+                if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(node_id, kind))) {
+                    reason.* = .overlay;
+                    return null;
+                }
             }
         }
-        if (try generation.leafScanViewIfUnmodified(node_id)) |view| return try self.nativeLeafScanView(view);
+        if (try generation.leafScanViewDiagnosed(node_id, reason)) |view| return try self.nativeLeafScanView(view);
         if (try generation.rowView(node_id)) |rows| return .{
             .member_ids = rows.members,
             .quantized = .{ .rabit = .{} },
