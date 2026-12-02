@@ -144,7 +144,7 @@ pub const Owner = struct {
             _ = port.run(port.ptr, .source_consolidation) catch |err| failed: {
                 self.source_consolidation_retry_after_ns = port.now(port.ptr) +| idle_poll_ns;
                 switch (err) {
-                    error.Canceled, error.PortableRuntimeActivationPending => {},
+                    error.Canceled, error.PortableRuntimeActivationPending, error.CapacityUnavailable, error.CapacityObservationStale => {},
                     else => std.log.warn("source vector consolidation failed: {s}", .{@errorName(err)}),
                 }
                 break :failed false;

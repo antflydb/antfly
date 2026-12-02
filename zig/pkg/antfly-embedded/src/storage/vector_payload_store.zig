@@ -191,6 +191,7 @@ pub const Store = struct {
     group_commit: bool = false,
     preparation_alloc: Allocator = undefined,
     preparation_manager: ?*resources.ResourceManager = null,
+    capacity_source: ?resources.CapacitySource = null,
     prepare_queue_mutex: std.atomic.Mutex = .unlocked,
     prepare_head: ?*PrepareRequest = null,
     prepare_tail: ?*PrepareRequest = null,
@@ -2379,6 +2380,26 @@ pub const Store = struct {
         }
     }
 
+    fn reserveBaseRewrite(self: *Store, input: *const native.Store, bytes: u64) !?resources.CapacityReservation {
+        const manager = self.preparation_manager orelse return null;
+        const probe = self.capacity_source orelse manager.capacitySource();
+        var observation: resources.CapacityObservation = .{};
+        var domain: resources.CapacityDomainId = 0;
+        if (probe) |source| {
+            domain = source.domain_id;
+            observation = source.current() catch |err| switch (err) {
+                error.UnsupportedPlatform => .{},
+                else => return err,
+            };
+        } else if (@import("antfly_platform").filesystem.capacity_supported and input.storage.supportsHostPathGenerationPublication()) {
+            // Standalone DBs can own a manager without an installed probe.
+            // Measure the filesystem containing the actual output directory.
+            const capacity = try @import("antfly_platform").filesystem.capacity(input.root_dir);
+            observation = .{ .available_bytes = capacity.available_bytes, .capacity_bytes = capacity.total_bytes };
+        } else return null;
+        return try manager.reserveCapacity(self.alloc, domain, bytes, observation, time.monotonicNs());
+    }
+
     /// Called with SourceLock held, and returns with it held on every path.
     /// One reserved generation excludes GC/checkpoint builders, but ordinary
     /// preparations can append while encoding and file I/O run on the cut.
@@ -2415,6 +2436,23 @@ pub const Store = struct {
         self.mutex.unlock();
         locked = false;
         if (@import("builtin").is_test) if (self.checkpoint_test_hook) |hook| try hook(self, .stage);
+        // The source and old reader leases stay live through publication.
+        // A reshard additionally spools the destination rows before writing
+        // immutable blocks. Admit this optional I/O on the shared filesystem
+        // domain before creating either file set, outside the source mutex.
+        var disk_reservation: ?resources.CapacityReservation = null;
+        defer if (disk_reservation) |*lease| lease.release();
+        if (online) if (base_shards) |shards| {
+            const copies: u64 = if (shards == input.store.manifest.?.shard_count) 1 else 2;
+            const estimated = (input_bytes +| @as(u64, shards) * 4096) *| copies;
+            disk_reservation = self.reserveBaseRewrite(&input.store, estimated) catch |err| {
+                // Sync already made the WAL durable. Leave the optional base
+                // pending even when the capacity probe itself is unavailable.
+                if (maintenance_stop != null) return err;
+                self.requestConsolidation();
+                return;
+            };
+        };
         var base_build: ?native.StagedBaseBuild = null;
         defer if (base_build) |*build| build.deinit();
         var wal_build: ?native.StagedWalCheckpoint = null;
@@ -4354,7 +4392,37 @@ test "source vector payloads retain online consolidation output for serving" {
         Probe.cold = 0;
         Probe.cached = 0;
         const stopping = std.atomic.Value(bool).init(false);
+        var available: u64 = 0;
+        var manager = resources.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        try manager.installCapacitySource(.{ .domain_id = 1, .ptr = &available, .observe = struct {
+            fn observe(ptr: *anyopaque) !resources.CapacityObservation {
+                const bytes: *u64 = @ptrCast(@alignCast(ptr));
+                return .{ .available_bytes = bytes.* };
+            }
+        }.observe });
+        source.preparation_manager = &manager;
+        defer source.preparation_manager = null;
         source.requestConsolidation();
+        try std.testing.expectError(error.CapacityUnavailable, source.runRequestedConsolidation(&stopping));
+        try std.testing.expect(source.consolidation_requested.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), Probe.cached);
+        const prior = try Store.resolve(&source, alloc, "model", ref);
+        defer alloc.free(prior);
+        try std.testing.expectEqualSlices(u8, artifact, prior);
+        var output_bytes = @as(u64, shards) * 4096 + source.opened.store.wal_committed_bytes;
+        for (source.opened.blocks) |block| output_bytes += block.bytes().len;
+        available = manager.disk_safety_floor_bytes + output_bytes;
+        if (reshard) {
+            // One output fits, but its temporary reshard spools do not.
+            try std.testing.expectError(error.CapacityUnavailable, source.runRequestedConsolidation(&stopping));
+            available += output_bytes;
+        }
+        {
+            var other = try manager.reserveCapacity(alloc, 1, 1, .{ .available_bytes = available }, time.monotonicNs());
+            defer other.release();
+            try std.testing.expectError(error.CapacityUnavailable, source.runRequestedConsolidation(&stopping));
+        }
         try std.testing.expect(try source.runRequestedConsolidation(&stopping));
         try std.testing.expectEqual(shards, source.opened.store.manifest.?.shard_count);
         if (warm_all) {
