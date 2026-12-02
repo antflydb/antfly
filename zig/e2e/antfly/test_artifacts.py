@@ -565,6 +565,14 @@ def test_pdf_region_recovery_after_reader_truncation(
         ]
         assert recovered["method"] == "ocr_text_regions"
         assert recovered["ocr_render_policy"]["sampling"] == "pdf"
+        assert recovered["ocr_rendered_bytes"] == (
+            recovered["ocr_rendered_width"] * recovered["ocr_rendered_height"] * 4
+        )
+        [region] = recovered["text_regions"]
+        assert region["span"] == [0, len(crop_text.encode())]
+        x0, y0, x1, y1 = region["bbox"]
+        left, bottom, right, top = recovered["page_bbox"]
+        assert left <= x0 < x1 <= right and bottom <= y0 < y1 <= top
         assert ordinary["ocr_render_policy"]["sampling"] == "auto"
     if pages == 2:
         assert manifest["ocr_selected_count"] == pages - len(failed)
