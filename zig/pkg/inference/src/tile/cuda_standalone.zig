@@ -95,6 +95,8 @@ pub const paged_attention_bf16_entries = .{
     .advance_graph = "lighton_graph_advance",
     .grouped_chunks32_d128 = "lighton_attention_grouped_chunks32",
     .grouped_chunks128_d128 = "lighton_attention_grouped_chunks128",
+    .grouped_pair_chunks32_d256 = "antfly_paged_gqa_pair_chunks32_d256",
+    .write_pair_suffix = "antfly_paged_kv_write_pair_f32_f16",
 };
 pub const paged_attention_bf16 = nativeProfile("paged_attention_bf16", "lighton_attention.ptx", "paged_attention_bf16_programs.cu", 75, paged_attention_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const gated_delta_entries = .{
@@ -122,6 +124,9 @@ pub const gated_delta_entries = .{
     .ragged_prefix_gated_norm = "lighton_ragged_prefix_gated_norm",
     .decode_fused_p2 = "lighton_decode_fused_p2",
     .decode_fused_p2_device_pages = "antfly_gdn_decode_p2_device_pages",
+    .verify_trusted_p2 = "antfly_gdn_verify_trusted_p2",
+    .verify_proposal_p2 = "antfly_gdn_verify_proposal_p2",
+    .commit_verified_p2 = "antfly_gdn_commit_verified_f32",
 };
 pub const gated_delta = nativeProfile("gated_delta", "lighton_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const vision_projection_bf16_entries = .{

@@ -16,6 +16,18 @@
 //! Hardware/artifact requirements, independent of benchmark coverage.
 const std = @import("std");
 
+pub const VerifiedGreedyPair = struct {
+    pub const max_pages = 16;
+
+    pub fn enabled(config: @import("../../models/gpt.zig").Config) bool {
+        return @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR") and
+            config.hasQwen35VisionArchitectureContract() and config.qwen35_device_only_state and
+            config.hidden_size == 1024 and config.vocab_size == 248320 and config.num_attention_heads == 8 and
+            config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.sliding_window == 0 and
+            @import("gated_delta.zig").packetGeometrySupported(config.qwen35_linear_num_key_heads, config.qwen35_linear_num_value_heads, config.qwen35_linear_key_head_dim, config.qwen35_linear_value_head_dim, config.qwen35_linear_conv_kernel_dim);
+    }
+};
+
 pub const EagerGemmRows = struct {
     pub const max_bucket = 64;
 

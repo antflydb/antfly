@@ -4926,6 +4926,21 @@ pub const CudaCompute = struct {
         return self;
     }
 
+    pub fn verifiedPairAttentionAvailable(cb: *const ops.ComputeBackend, storage: *kv_storage_runtime.KvStorageRuntime) bool {
+        if (comptime !cuda_enabled) return false;
+        const self = denseDecoderCompute(cb) orelse return false;
+        const config = storage.storage.config;
+        if (!self.lighton_attention_enabled or !self.lighton_batched_kv_write_enabled or self.bounded_decode_graph.active or
+            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or cudaForceHostGqaAttention() or
+            self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
+            !@import("paged_attention_bf16.zig").packetSupported(self.ctx.info.compute_major, self.ctx.info.driver_version) or
+            config.page_size_tokens != 16 or config.num_kv_heads != 2 or config.head_dim != 256 or
+            !config.usesDefaultValueWidths() or config.sliding_window_size != null) return false;
+        const owner = lightOnGraphKvBacking(cb, storage) orelse return false;
+        return owner.match_binding == null and
+            owner.prepared_storage_ptr == storage.storage.ptr and owner.prepared_storage_vtable == @as(*const anyopaque, @ptrCast(storage.storage.vtable));
+    }
+
     pub fn lightOnFfnBlockEnabled(cb: *const ops.ComputeBackend) bool {
         const self = denseDecoderCompute(cb) orelse return false;
         return self.lighton_ffn_block_enabled;
@@ -6088,6 +6103,97 @@ pub const CudaCompute = struct {
         return result;
     }
 
+    /// A reader claim retains every bound page until the host has verified the
+    /// two greedy choices. The transaction owns its records, never the pages.
+    pub const VerifiedPair = struct {
+        const gdn = @import("gated_delta.zig");
+        owner: *CudaCompute,
+        records: buffer_mod.DeviceBuffer,
+        states: []*gdn.State,
+        rows: usize,
+        value_heads: u32,
+        page_record_bytes: usize,
+        bound: usize = 0,
+        submitted: usize = 0,
+        phase: enum { encoding, committing, finished } = .encoding,
+
+        fn bindLayer(self: *VerifiedPair, states: []const *gdn.State) !buffer_mod.DeviceBuffer {
+            if (self.phase != .encoding or self.bound != self.submitted or
+                states.len != self.rows or self.rows > self.states.len - self.bound)
+                return error.InvalidExecutionPlan;
+            const records = try self.records.borrowRange(self.bound * self.page_record_bytes, self.rows * self.page_record_bytes);
+            @memcpy(self.states[self.bound..][0..states.len], states);
+            self.bound += states.len;
+            return records;
+        }
+
+        /// Call after token readback on this stream. Every first input is
+        /// already present in its page matrix, with history in the alternate bank.
+        pub fn finish(self: *VerifiedPair, accepted: []const u32) !void {
+            if (self.phase != .encoding or self.submitted != self.states.len or accepted.len != self.rows)
+                return error.InvalidExecutionPlan;
+            for (accepted) |flag| if (flag > 1) return error.InvalidExecutionPlan;
+            // A later launch may fail after an earlier packet has committed.
+            // Reapplying even one accepted update would corrupt the matrix.
+            self.phase = .committing;
+            var packet: [gdn.max_commit_bindings]gdn.CommitBinding = undefined;
+            var count: usize = 0;
+            var any_accepted = false;
+            for (self.states, 0..) |state, index| {
+                if (accepted[index % self.rows] == 0) continue;
+                packet[count] = .{ .state = state.recurrent.ptr, .updates = self.records.ptr + index * self.page_record_bytes };
+                count += 1;
+                any_accepted = true;
+                if (count == packet.len) {
+                    try self.owner.lighton_recurrent.commitVerified(&self.owner.ctx, &packet, self.value_heads);
+                    count = 0;
+                }
+            }
+            if (count > 0) try self.owner.lighton_recurrent.commitVerified(&self.owner.ctx, packet[0..count], self.value_heads);
+            // Token readback drained the two-position forward. Accepted states
+            // also have a final device write before their page can be released.
+            if (any_accepted) try self.owner.ctx.synchronize();
+            for (self.states, 0..) |state, index| {
+                if (accepted[index % self.rows] == 0) std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
+                state.initialized = true;
+                state.failed = false;
+            }
+            self.phase = .finished;
+        }
+
+        pub fn deinit(self: *VerifiedPair) void {
+            // A partial pair or commit cannot be replayed. Keep every touched
+            // state poisoned, and retire its borrowed storage only after drain.
+            if (self.phase != .finished and self.bound != 0)
+                self.owner.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+            releaseDeviceBuffer(self.owner, &self.records);
+            self.owner.allocator.free(self.states);
+            self.* = undefined;
+        }
+    };
+
+    pub fn beginVerifiedPair(cb: *const ops.ComputeBackend, rows: usize, recurrent_layers: usize, value_heads: usize) !?VerifiedPair {
+        if (comptime !cuda_enabled) return null;
+        if (!raggedRecurrentItemsSupported(cb, rows) or recurrent_layers == 0 or
+            !@import("gated_delta.zig").packetGeometrySupported(16, value_heads, 128, 128, 4)) return null;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or !self.lighton_fused_gdn_decode_enabled or
+            self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.execution_scope != null) return null;
+        const pages = try checkedMul(rows, recurrent_layers);
+        const page_record_bytes = try @import("gated_delta.zig").verifiedRecordBytes(1, value_heads);
+        const bytes = try checkedMul(pages, page_record_bytes);
+        const states = self.allocator.alloc(*@import("gated_delta.zig").State, pages) catch return null;
+        errdefer self.allocator.free(states);
+        const records = allocDeviceBufferOrdinaryWithPolicy(self, bytes, .optional) catch |err| switch (err) {
+            error.CudaMemoryLimitExceeded, error.ResourceLimitExceeded => {
+                self.allocator.free(states);
+                return null;
+            },
+            else => return err,
+        };
+        return .{ .owner = self, .records = records, .states = states, .rows = rows, .value_heads = @intCast(value_heads), .page_record_bytes = page_record_bytes };
+    }
+
     pub fn lightOnRaggedCoreEnabled(cb: *const ops.ComputeBackend) bool {
         if (comptime !cuda_enabled) return false;
         if (cb.kind() != .cuda) return false;
@@ -6128,6 +6234,12 @@ pub const CudaCompute = struct {
             current_packet_rows += n;
             largest_packet_rows = @max(largest_packet_rows, current_packet_rows);
         }
+        const verified: ?*VerifiedPair = if (@hasField(@TypeOf(request), "verified_transaction")) request.verified_transaction else null;
+        if (verified) |pair| {
+            if (pair.owner != self or pair.rows != states.len or pair.value_heads != vh or pair.phase != .encoding or
+                pair.bound >= pair.states.len or self.bounded_decode_graph.active) return error.InvalidExecutionPlan;
+            for (lengths) |length| if (length != 2) return error.InvalidExecutionPlan;
+        }
         const planned = self.bounded_decode_graph.active;
         if (planned and rows != states.len) return error.InvalidExecutionPlan;
         const inputs = [_]CT{ request.mixed, request.z, request.beta, request.a };
@@ -6165,7 +6277,7 @@ pub const CudaCompute = struct {
         const only_decode = fused_decode and rows == states.len;
         // Packets submit in stream order. Each packet consumes its own
         // intermediate results before the next can overwrite the bank.
-        const scratch_layout = if (only_decode) null else try @import("gated_delta.zig").PacketScratch.init(largest_packet_rows, channels, width);
+        const scratch_layout = if (only_decode or verified != null) null else try @import("gated_delta.zig").PacketScratch.init(largest_packet_rows, channels, width);
         // Reject an invalid graph binding before creating or uploading state.
         const assigned = if (planned and scratch_layout != null)
             try self.bounded_decode_graph.bindRecurrentWorkspace(scratch_layout.?)
@@ -6220,7 +6332,7 @@ pub const CudaCompute = struct {
             first = end;
         }
         var workspace_bytes: usize = 0;
-        if (!only_decode and !planned) {
+        if (!only_decode and !planned and verified == null) {
             const admitted_prefill = self.managed_external_prefill_publication or self.ctx.video_cache_budget.admission != null;
             if (admitted_prefill and !self.lighton_recurrent.bf16_prefill_configured) {
                 // Managed entry cannot dlopen a new opaque runtime beneath
@@ -6255,19 +6367,29 @@ pub const CudaCompute = struct {
             }
         else
             buffer_mod.DeviceBuffer{};
+        const layer_records = if (verified) |pair| try pair.bindLayer(states) else null;
         for (states) |state| state.failed = true;
         const owner = &self.bounded_decode_graph;
         const pages = if (planned and only_decode) try owner.nextRecurrentPageLayer(states.len) else null;
         const page_bytes = @sizeOf(@import("gated_delta.zig").BatchPage);
         var page_offset: usize = 0;
         for (packets[0..packet_count], packet_rows[0..packet_count], packet_scratch[0..packet_count]) |*params, count, required| {
-            if (pages) |table| {
+            if (layer_records) |records| {
+                const page_index = page_offset / page_bytes;
+                const stride = verified.?.page_record_bytes;
+                try self.lighton_recurrent.runVerifiedPair(&self.ctx, params, try records.borrowRange(page_index * stride, @as(usize, params.base.items) * stride), null);
+                page_offset += @as(usize, params.base.items) * page_bytes;
+            } else if (pages) |table| {
                 const packet_bytes = @as(usize, params.base.items) * page_bytes;
                 try self.lighton_recurrent.runFusedDecodeWithDevicePages(&self.ctx, params, try table.borrowRange(page_offset, packet_bytes), owner.capture_step);
                 self.lighton_recurrent.ragged_batch_calls += 1;
                 self.lighton_recurrent.ragged_query_rows += count;
                 page_offset += packet_bytes;
             } else try self.lighton_recurrent.runRaggedWithPrefill(&self.ctx, params, count, fused_decode, workspace.ptr, if (required != 0) workspace_bytes else 0);
+        }
+        if (verified) |pair| {
+            pair.submitted = pair.bound;
+            return output;
         }
         for (states) |state| {
             std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
@@ -35489,6 +35611,167 @@ test "CUDA decoder attention assigned scratch cannot alias its inputs or output"
     try std.testing.expectError(error.InvalidAssignedAlias, validateAttentionWorkspaceAliases(output, output, &.{q}));
 }
 
+/// A packed pair has two contiguous query rows per independent sequence. Both
+/// writes use the already admitted physical cache; rejected proposals never
+/// change the logical visibility of either a neighbor's pages or an older token.
+const VerifiedPairPages = struct {
+    const program = @import("paged_attention_bf16.zig");
+    const max_lanes = 16;
+    const heads = 8;
+    const kv_heads = 2;
+    const dim = 256;
+    const kv_width = kv_heads * dim;
+    const page_size = 16;
+
+    packets: [2]program.Params,
+    layouts: [2]program.ScratchLayout,
+    count: usize,
+    max_tokens: usize,
+    scratch_bytes: usize,
+    device: *CudaKvDeviceStorage,
+    layer_count: usize,
+
+    fn prepare(self: *VerifiedPairPages, cb: *const ops.ComputeBackend, views: []const ops.KvBatchView) bool {
+        if (views.len < 2 or views.len > max_lanes) return false;
+        const storage = views[0].kv_storage orelse return false;
+        if (!CudaCompute.verifiedPairAttentionAvailable(cb, storage)) return false;
+        self.device = @ptrCast(@alignCast(storage.device_write_hook.?.ctx));
+        self.layer_count = storage.storage.config.num_layers_packed;
+        var ends: [max_lanes]usize = undefined;
+        var counts: [max_lanes]usize = undefined;
+        var sequences: [max_lanes]*const kv_storage_runtime.SequenceState = undefined;
+        for (views, 0..) |view, i| {
+            const kv = view.kv_cache;
+            const tokens = view.per_item_kv_len orelse return false;
+            if (view.kv_storage != storage or (kv.kv_storage != null and kv.kv_storage != storage) or
+                kv.pool_id != storage.poolId() or kv.position_offset != 0 or kv.allow_swa_ring or
+                view.per_item_query_len != 2 or view.per_item_mode != .paged_prefill or
+                view.per_item_kv_position_offset != 0 or tokens < 2 or view.per_item_total_len != tokens) return false;
+            for (views[0..i]) |prior| if (prior.kv_cache.sequence_id == kv.sequence_id) return false;
+            const seq = storage.sequenceMut(kv.sequence_id) catch return false;
+            if (!seq.active or seq.compacted or seq.block_table.tokenCount(page_size) != tokens or
+                seq.block_table.len() != kv.logical_block_count or seq.block_table.tail_tokens != kv.tail_tokens or
+                (seq.device_capacity_limit_tokens != 0 and tokens > seq.device_capacity_limit_tokens) or
+                (tokens - 2) / page_size < seq.block_table.shared_prefix_blocks) return false;
+            ends[i] = tokens;
+            sequences[i] = seq;
+        }
+        const plan = program.graphPackets(ends[0..views.len], page_size, counts[0..views.len]) orelse return false;
+        self.count = plan.count();
+        self.max_tokens = 0;
+        self.scratch_bytes = 0;
+        var start: usize = 0;
+        for (0..self.count) |packet_index| {
+            const rows = plan.at(packet_index);
+            const packet = &self.packets[packet_index];
+            packet.* = .{ .items = @intCast(rows), .heads = heads, .kv_heads = kv_heads, .page_size = page_size, .row_values = kv_width };
+            var longest: usize = 0;
+            for (0..rows) |i| {
+                const seq = sequences[start + i];
+                const tokens = ends[start + i];
+                const ids = seq.block_table.blocks.items;
+                if (ids.len != counts[start + i] or !packet.appendPage(i, tokens, tokens - 1, ids)) return false;
+                for (ids[(tokens - 2) / page_size ..]) |tail| {
+                    const info = storage.storage.blockInfo(tail) orelse return false;
+                    if (info.refcount != 1) return false;
+                }
+                longest = @max(longest, tokens);
+            }
+            const layout = program.ScratchLayout.initPair(rows, heads, kv_heads, dim, longest) catch return false;
+            packet.chunks = layout.chunks;
+            self.layouts[packet_index] = layout;
+            self.max_tokens = @max(self.max_tokens, longest);
+            self.scratch_bytes = @max(self.scratch_bytes, layout.bytes);
+            start += rows;
+        }
+        return true;
+    }
+
+    fn layerBacking(self: *const VerifiedPairPages, index: usize) ?*CudaKvLayer {
+        if (index >= self.layer_count) return null;
+        const key = self.device.layerKey(0, index) catch return null;
+        const layer = self.device.layers.getPtr(key) orelse return null;
+        const row_bytes = kv_width * @sizeOf(u16);
+        if (layer.compressed_format != cuda_kv_format_f16 or layer.value_format != cuda_kv_value_format_f16 or
+            layer.row_width != kv_width or layer.key_row_bytes != row_bytes or layer.value_row_bytes != row_bytes or
+            layer.page_size_tokens != page_size or layer.position_offset != 0 or
+            layer.capacity_tokens > std.math.maxInt(u32) / kv_width) return null;
+        const bytes = checkedMul(layer.capacity_tokens, row_bytes) catch return null;
+        buffer_mod.validateRegions(2, .{ layer.k, layer.v }, .{ bytes, bytes }, .{ @alignOf(u16), @alignOf(u16) }, 0) catch return null;
+        return layer;
+    }
+};
+
+/// Called after tentative logical append, before any numerical submission.
+/// A sparse block can require more physical capacity than its logical end.
+pub fn verifiedPairAttentionLayersAvailable(cb: *const ops.ComputeBackend, views: []const ops.KvBatchView, layers: []const usize) bool {
+    if (comptime !cuda_enabled) return false;
+    var pages: VerifiedPairPages = undefined;
+    if (layers.len == 0 or !pages.prepare(cb, views) or layers.len > std.math.maxInt(u64) - pages.device.revision) return false;
+    var capacity: usize = std.math.maxInt(usize);
+    for (layers) |index| {
+        const layer = pages.layerBacking(index) orelse return false;
+        capacity = @min(capacity, layer.capacity_tokens);
+    }
+    return VerifiedPairPages.program.pairSuffixesDisjoint(pages.packets[0..pages.count], capacity);
+}
+
+pub fn runVerifiedPairAttention(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize) !CT {
+    const views = attention.kv_batch orelse return error.InvalidPagedKvBatch;
+    if (heads != VerifiedPairPages.heads or kv_heads != VerifiedPairPages.kv_heads or dim != VerifiedPairPages.dim or
+        attention.skip_kv_write or attention.forward_kv_reuse != null or attention.sliding_window != 0 or
+        attention.attn_or_mask != null or attention.attention_sink.hasMetadata()) return error.InvalidExecutionPlan;
+    var pages: VerifiedPairPages = undefined;
+    if (!pages.prepare(cb, views) or pages.device.revision == std.math.maxInt(u64)) return error.InvalidPagedKvBatch;
+    const layer = pages.layerBacking(attention.layer_index) orelse return error.InvalidPagedKvState;
+    if (!VerifiedPairPages.program.pairSuffixesDisjoint(pages.packets[0..pages.count], layer.capacity_tokens)) return error.InvalidPagedKvBatch;
+    const rows = views.len * 2;
+    const width = heads * dim;
+    const kv_width = kv_heads * dim;
+    if (attention.query_sequence_len != rows) return error.InvalidPackedQueryShape;
+    try validatePackedQueryOperands(q, k, v, rows, width, kv_width);
+    const qt = tensorFromCt(q).buffer;
+    const kt = tensorFromCt(k).buffer;
+    const vt = tensorFromCt(v).buffer;
+    const buffers = [5]buffer_mod.DeviceBuffer{ qt, kt, vt, layer.k, layer.v };
+    try buffer_mod.validateRegions(5, buffers, .{ qt.len, kt.len, vt.len, layer.k.len, layer.v.len }, .{ 4, 4, 4, 2, 2 }, 3);
+    const self = pages.device.compute;
+    try self.lighton_attention.init(&self.ctx);
+    const result = try self.allocLightOnF32Tensor(rows, width, null);
+    errdefer cb.free(result);
+    const out = tensorFromCt(result).buffer;
+    var scratch = try allocOperationScratch(self, pages.scratch_bytes);
+    defer releaseDeviceBuffer(self, &scratch);
+    try validateAttentionWorkspaceAliases(out, scratch, &buffers);
+    var start: usize = 0;
+    for (pages.packets[0..pages.count], pages.layouts[0..pages.count]) |*p, layout| {
+        const n: usize = 2 * p.items;
+        p.q = (try qt.borrowRange(start * width * 4, n * width * 4)).ptr;
+        p.new_k = (try kt.borrowRange(start * kv_width * 4, n * kv_width * 4)).ptr;
+        p.new_v = (try vt.borrowRange(start * kv_width * 4, n * kv_width * 4)).ptr;
+        p.out = (try out.borrowRange(start * width * 4, n * width * 4)).ptr;
+        p.partials = scratch.ptr;
+        p.statistics = (try scratch.borrowRange(layout.statistics_offset, layout.bytes - layout.statistics_offset)).ptr;
+        p.k = layer.k.ptr;
+        p.v = layer.v.ptr;
+        p.capacity = @intCast(layer.capacity_tokens);
+        start += n;
+    }
+    // Every packet is validated first. Subsequent errors abort the speculative
+    // operation. A general attention fallback would repeat a physical write.
+    for (pages.packets[0..pages.count], 0..) |*p, i| {
+        try self.lighton_attention.writePairSuffix(&self.ctx, p);
+        if (i == 0) pages.device.revision += 1;
+        try self.lighton_attention.runPair(&self.ctx, p);
+    }
+    layer.token_count = @max(layer.token_count, pages.max_tokens);
+    self.stats.device_kv_writes += views.len;
+    self.stats.device_kv_batch_steps += 1;
+    self.stats.device_kv_batch_items += views.len;
+    self.stats.device_kv_successes += 1;
+    return result;
+}
+
 fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention: ops.AttentionContext, views: []const ops.KvBatchView, heads: usize, kv_heads: usize, dim: usize, assigned: ?PackedAttentionDestination) !?CT {
     const module = @import("paged_attention_bf16.zig");
     if (!self.lighton_attention_enabled or self.capability_profile != .lightonocr3 or
@@ -46381,6 +46664,34 @@ test "LightOnOCR3 CUDA recurrent batch matches independent pages and fails befor
 
 test "LightOnOCR3 CUDA fully fused GDN decode preserves independent states and F32 outputs bitwise" {
     try checkCudaRecurrentBatch(true);
+}
+
+test "verified GDN transaction keeps incomplete layers poisoned and publishes rejected histories exactly once" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const State = @import("gated_delta.zig").State;
+    var first = State{ .history = .{ .{ .ptr = 8 }, .{ .ptr = 16 } }, .failed = true };
+    var second = State{ .history = .{ .{ .ptr = 24 }, .{ .ptr = 32 } }, .failed = true };
+    var bindings: [2]*State = undefined;
+    const stride = try @import("gated_delta.zig").verifiedRecordBytes(1, 16);
+    // Reject-only finalization never enters the CUDA driver.
+    var pair = CudaCompute.VerifiedPair{
+        .owner = undefined,
+        .records = .{ .ptr = 1024, .len = 2 * stride },
+        .states = &bindings,
+        .rows = 2,
+        .value_heads = 16,
+        .page_record_bytes = stride,
+    };
+    _ = try pair.bindLayer(&.{ &first, &second });
+    try std.testing.expectError(error.InvalidExecutionPlan, pair.finish(&.{ 0, 0 }));
+    pair.submitted = pair.bound;
+    try std.testing.expectError(error.InvalidExecutionPlan, pair.finish(&.{ 0, 2 }));
+    try std.testing.expect(first.failed and second.failed);
+    try pair.finish(&.{ 0, 0 });
+    try std.testing.expect(first.initialized and second.initialized and !first.failed and !second.failed);
+    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 16), first.history[0].ptr);
+    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 32), second.history[0].ptr);
+    try std.testing.expectError(error.InvalidExecutionPlan, pair.finish(&.{ 0, 0 }));
 }
 
 test "LightOnOCR3 CUDA GB10 GEMM tuning includes singleton decode and stays opt in" {

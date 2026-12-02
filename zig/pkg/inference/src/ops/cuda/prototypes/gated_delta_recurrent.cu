@@ -549,43 +549,59 @@ extern "C" __global__ void lighton_ragged_recurrent_prefix_only(const __grid_con
 
 
 // F32 only. One CTA owns a complete head: no inter-block reductions or state aliases.
-__device__ __forceinline__ float decode_conv_one(const RaggedParams& p, const BatchPage& binding,int page,int row,int channel,int owns_history){
+__device__ __forceinline__ float decode_conv_one(const RaggedParams& p, const BatchPage& binding,bool initialized,int row,int channel,int owns_history){
     int channels=(2*p.base.key_heads+p.base.value_heads)*128;
     const float* hist=binding.history+channel*4;
     const float* weight=p.base.conv_weight+channel*4;
     float sample=p.base.mixed[row*channels+channel],sum=0.f;
     #pragma unroll
-    for(int k=0;k<4;++k){float v=k==3?sample:(p.initialized[page]?hist[k+1]:0.f);sum+=v*weight[k];}
+    for(int k=0;k<4;++k){float v=k==3?sample:(initialized?hist[k+1]:0.f);sum+=v*weight[k];}
     if(owns_history){
         float* next=binding.next_history+channel*4;
         #pragma unroll
-        for(int k=0;k<4;++k)next[k]=p.initialized[page]?(k==3?sample:hist[k+1]):(k==3?sample:0.f);
+        for(int k=0;k<4;++k)next[k]=initialized?(k==3?sample:hist[k+1]):(k==3?sample:0.f);
     }
     return sum/(1.f+expf(-sum));
 }
-template<int P, bool Bound = false> __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const BatchPage* pages = nullptr, int step = 0){
-    int page=blockIdx.y/p.base.value_heads,vh=blockIdx.y%p.base.value_heads;
-    if(p.lengths[page]!=1)return;
-    BatchPage binding;
-    if constexpr (Bound) {
-        binding = pages[page];
-        if (step != 0) {
-            float* previous = binding.history;
-            binding.history = binding.next_history;
-            binding.next_history = previous;
-        }
-    } else {
-        binding = p.base.pages[page];
+// The proposal publishes its output and convolution history. Its matrix update
+// is a scalar decay and a rank-one outer product, retained until acceptance.
+struct GdnDeferredUpdate {
+    float key[128];
+    float change[128];
+    float decay;
+};
+static_assert(sizeof(GdnDeferredUpdate) == 257 * sizeof(float), "GDN update ABI");
+
+__device__ __forceinline__ float replay_gdn_update(float old_value, const GdnDeferredUpdate& update, unsigned key, unsigned col) {
+    return old_value * update.decay + update.key[key] * update.change[col];
+}
+
+enum class GdnPosition { ordinary, trusted, proposal };
+template<int P, bool Bound = false, GdnPosition Position = GdnPosition::ordinary>
+__device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const BatchPage* pages = nullptr,
+        int step = 0, GdnDeferredUpdate* updates = nullptr, const unsigned* accepted = nullptr) {
+    const int page = blockIdx.y / p.base.value_heads, vh = blockIdx.y % p.base.value_heads;
+    if constexpr (Position == GdnPosition::ordinary) {
+        if (p.lengths[page] != 1) return;
+    } else if constexpr (Position == GdnPosition::proposal) {
+        if (p.lengths[page] != 2) return;
+    }
+    BatchPage binding = Bound ? pages[page] : p.base.pages[page];
+    if ((Bound && step != 0) || Position == GdnPosition::proposal) {
+        float* previous = binding.history;
+        binding.history = binding.next_history;
+        binding.next_history = previous;
     }
 
-    const int tid=threadIdx.x,row=p.offsets[page],kh=vh/(p.base.value_heads/p.base.key_heads);
+    const bool initialized = Position == GdnPosition::proposal || p.initialized[page];
+    const int tid=threadIdx.x,row=p.offsets[page]+(Position == GdnPosition::proposal),kh=vh/(p.base.value_heads/p.base.key_heads);
     const int width=p.base.value_heads*128;
     __shared__ float q[132],k[132],values[128],results[128],sq[4],sk[4],gates[2];
     if(tid<128){
         int owns_qk=vh%(p.base.value_heads/p.base.key_heads)==0;
-        float qv=decode_conv_one(p,binding,page,row,kh*128+tid,owns_qk);
-        float kv=decode_conv_one(p,binding,page,row,(kh+p.base.key_heads)*128+tid,owns_qk);
-        values[tid]=decode_conv_one(p,binding,page,row,2*p.base.key_heads*128+vh*128+tid,1);
+        float qv=decode_conv_one(p,binding,initialized,row,kh*128+tid,owns_qk);
+        float kv=decode_conv_one(p,binding,initialized,row,(kh+p.base.key_heads)*128+tid,owns_qk);
+        values[tid]=decode_conv_one(p,binding,initialized,row,2*p.base.key_heads*128+vh*128+tid,1);
         float qsum=warp_sum(qv*qv),ksum=warp_sum(kv*kv);
         if((tid&31)==0){sq[tid/32]=qsum;sk[tid/32]=ksum;}
         int slot=(tid/32)*33+tid%32;q[slot]=qv;k[slot]=kv;
@@ -606,7 +622,15 @@ template<int P, bool Bound = false> __device__ __forceinline__ void fused_decode
     float memory[128/P];
     float* state=binding.state+vh*128*128;
     #pragma unroll
-    for(int i=0;i<128/P;++i)memory[i]=p.initialized[page]?state[(part*(128/P)+i)*128+col]:0.f;
+    for(int i=0;i<128/P;++i)memory[i]=initialized?state[(part*(128/P)+i)*128+col]:0.f;
+    if constexpr (Position == GdnPosition::trusted) {
+        if (accepted && accepted[page]) {
+            const auto& update = updates[blockIdx.y];
+            #pragma unroll
+            for (int i = 0; i < 128/P; ++i)
+                memory[i] = replay_gdn_update(memory[i], update, part*(128/P)+i, col);
+        }
+    }
     float pred[4/P];
     #pragma unroll
     for(int group=0;group<4/P;++group){
@@ -630,8 +654,15 @@ template<int P, bool Bound = false> __device__ __forceinline__ void fused_decode
     if constexpr(P==4){result=dot[0];result+=__shfl_xor_sync(0xffffffffu,result,8);result+=__shfl_xor_sync(0xffffffffu,result,16);}
     if constexpr(P==2){result=dot[0]+dot[1];result+=__shfl_xor_sync(0xffffffffu,result,16);}
     if constexpr(P==1)result=(dot[0]+dot[1])+(dot[2]+dot[3]);
-    #pragma unroll
-    for(int i=0;i<128/P;++i)state[(part*(128/P)+i)*128+col]=memory[i];
+    if constexpr (Position == GdnPosition::proposal) {
+        auto& update = updates[blockIdx.y];
+        if (tid == 0) update.decay = gates[0];
+        if (tid < 128) update.key[tid] = k[(tid/32)*33+tid%32];
+        if (part == 0) update.change[col] = change;
+    } else {
+        #pragma unroll
+        for(int i=0;i<128/P;++i)state[(part*(128/P)+i)*128+col]=memory[i];
+    }
     if(part==0)results[col]=result;
     __syncthreads();
     if(tid<128){float value=results[tid],sum=warp_sum(value*value);if((tid&31)==0)sq[tid/32]=sum;}
@@ -644,6 +675,29 @@ extern "C" __global__ void lighton_decode_fused_p2(const __grid_constant__ Ragge
 extern "C" __global__ void antfly_gdn_decode_p2_device_pages(
     const __grid_constant__ RaggedParams p, const BatchPage* pages, int step) {
     fused_decode_head<2, true>(p, pages, step);
+}
+extern "C" __global__ void antfly_gdn_verify_trusted_p2(
+    const __grid_constant__ RaggedParams p, GdnDeferredUpdate* updates, const unsigned* prior_accepted) {
+    fused_decode_head<2, false, GdnPosition::trusted>(p, nullptr, 0, updates, prior_accepted);
+}
+extern "C" __global__ void antfly_gdn_verify_proposal_p2(
+    const __grid_constant__ RaggedParams p, GdnDeferredUpdate* updates) {
+    fused_decode_head<2, false, GdnPosition::proposal>(p, nullptr, 0, updates);
+}
+
+struct GdnCommitBinding { float* state; const GdnDeferredUpdate* updates; };
+struct GdnCommitPacket { GdnCommitBinding pages[192]; };
+static_assert(sizeof(GdnCommitPacket) == 3072, "GDN commit ABI");
+
+// Only accepted page/layer bindings enter this packet. A grid spans their
+// complete state matrices without uploading a separate pointer or mask table.
+extern "C" __global__ void antfly_gdn_commit_verified_f32(
+    const __grid_constant__ GdnCommitPacket p, unsigned value_heads) {
+    const auto binding = p.pages[blockIdx.y / value_heads];
+    const unsigned head = blockIdx.y % value_heads;
+    const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    float& value = binding.state[head * 128 * 128 + index];
+    value = replay_gdn_update(value, binding.updates[head], index / 128, index % 128);
 }
 extern "C" __global__ void lighton_ragged_prefix_gated_norm(const __grid_constant__ RaggedParams p){
     int row=blockIdx.x/p.base.value_heads,vh=blockIdx.x%p.base.value_heads;

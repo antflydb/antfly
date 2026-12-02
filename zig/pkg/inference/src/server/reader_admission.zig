@@ -155,6 +155,8 @@ pub fn CohortMemory(comptime Hooks: type) type {
                 (try runtime.tier.memory.estimateGptGeneration(self.backend, .f16, cfg, prompt_tokens, output_tokens, working_rows)).scratch_bytes - recurrent_bytes
             else
                 transient_decoder.backend_scratch_bytes;
+            const verify_pair = self.backend == .cuda and self.decoder_rows >= 2 and
+                @import("../ops/cuda/recurrent_device_policy.zig").VerifiedGreedyPair.enabled(cfg);
             var retained_decoder = transient_decoder;
             if (self.share_decoder_scratch) {
                 // A single GPU gate owns prefill and decode. Their frame
@@ -191,6 +193,11 @@ pub fn CohortMemory(comptime Hooks: type) type {
                     self.packed_mixed,
                     self.backend == .cuda and @import("../ops/cuda/recurrent_device_policy.zig").EagerGemmRows.enabled(),
                 );
+                if (verify_pair) {
+                    const attention = @import("../ops/cuda/paged_attention_bf16.zig");
+                    const horizon = @max(2, @min(prompt_tokens +| output_tokens, attention.max_blocks * 16));
+                    plan.verified_attention_per_page = (try attention.ScratchLayout.initPair(1, cfg.num_attention_heads, cfg.effectiveKVHeads(), cfg.headDim(), horizon)).bytes;
+                }
                 if (self.backend == .cuda and self.packed_mixed)
                     plan.scheduled_query_rows = decoder_routes.max_positioned_prefill_rows;
                 self.decoder_workspace = if (self.decoder_workspace.per_item == 0) plan else try self.decoder_workspace.merge(plan);
@@ -224,6 +231,11 @@ pub fn CohortMemory(comptime Hooks: type) type {
                 persistent.host_scratch_bytes = std.math.add(usize, try product(&.{ cfg.num_hidden_layers, @sizeOf(@import("../architectures/gpt.zig").Qwen35LinearLayerState) }), try product(&.{ cfg.vocab_size, @sizeOf(f32) })) catch return error.ResourceLimitExceeded;
             }
             for (0..cfg.num_hidden_layers) |layer| if (cfg.layerUsesQwen35LinearAttention(layer)) {
+                // Each page retains its own proposal factors across an unlocked readback.
+                if (verify_pair) {
+                    const bytes = try @import("../ops/cuda/gated_delta.zig").verifiedRecordBytes(1, cfg.qwen35_linear_num_value_heads);
+                    persistent = try persistent.merge(.{ .backend_scratch_bytes = bytes, .host_scratch_bytes = @sizeOf(usize) });
+                }
                 if (!cfg.qwen35_device_only_state)
                     persistent.host_scratch_bytes = std.math.add(usize, persistent.host_scratch_bytes, host_state) catch return error.ResourceLimitExceeded;
                 persistent.backend_scratch_bytes = std.math.add(usize, persistent.backend_scratch_bytes, gpu_state) catch return error.ResourceLimitExceeded;

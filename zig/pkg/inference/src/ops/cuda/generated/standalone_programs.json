@@ -274,7 +274,9 @@
       "lighton_attention_chunks128",
       "lighton_graph_advance",
       "lighton_attention_grouped_chunks32",
-      "lighton_attention_grouped_chunks128"
+      "lighton_attention_grouped_chunks128",
+      "antfly_paged_gqa_pair_chunks32_d256",
+      "antfly_paged_kv_write_pair_f32_f16"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -316,7 +318,10 @@
       "lighton_ragged_recurrent_prefix_only",
       "lighton_ragged_prefix_gated_norm",
       "lighton_decode_fused_p2",
-      "antfly_gdn_decode_p2_device_pages"
+      "antfly_gdn_decode_p2_device_pages",
+      "antfly_gdn_verify_trusted_p2",
+      "antfly_gdn_verify_proposal_p2",
+      "antfly_gdn_commit_verified_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
