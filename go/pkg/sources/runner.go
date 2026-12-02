@@ -247,7 +247,7 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 			continue
 		}
 		if source.Processing != nil {
-			if err := r.Publisher.EnsureTable(ctx, source.Table); err != nil {
+			if err := r.Publisher.EnsureProcessingTable(ctx, source.Table, source.Processing); err != nil {
 				return err
 			}
 			if err := ReconcileSourceSearch(ctx, r.Publisher, source, r.KnowledgeAudience); err != nil {
@@ -698,7 +698,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	if err := resetOwnershipJournal(journalPath); err != nil {
 		return 0, "", err
 	}
-	if err := r.Publisher.EnsureTable(ctx, s.Table); err != nil {
+	if err := r.Publisher.EnsureProcessingTable(ctx, s.Table, s.Processing); err != nil {
 		return 0, "", err
 	}
 	writer, err := NewSyncWriterWithIdentity(r.Publisher, s.Table, s.ID, s.Identity.Namespace, state.Pending.Objects, state.Pending.Authoritative)

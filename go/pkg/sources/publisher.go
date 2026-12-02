@@ -134,6 +134,12 @@ func (e *PublishHTTPError) Error() string {
 }
 func tablePath(table string) string { return "/tables/" + url.PathEscape(table) }
 func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
+	return p.EnsureProcessingTable(ctx, table, nil)
+}
+
+// EnsureProcessingTable installs the declared field mappings when creating a table.
+// Existing tables are checked before processing indexes can be reconciled.
+func (p *Publisher) EnsureProcessingTable(ctx context.Context, table string, plan *ProcessingDeclaration) error {
 	_, err := p.call(ctx, "GET", tablePath(table), nil)
 	if err == nil {
 		return nil
@@ -141,7 +147,24 @@ func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
 	if status, ok := err.(*PublishHTTPError); !ok || status.Status != 404 {
 		return err
 	}
-	_, err = p.call(ctx, "POST", tablePath(table), SourceTableConfig())
+	if err := ValidateProcessing(plan); err != nil {
+		return err
+	}
+	config := SourceTableConfig()
+	if plan != nil && len(plan.SubstringFields) > 0 {
+		schema, err := PlanSubstringSchema(config["schema"].(map[string]any), plan.SubstringFields)
+		if err != nil {
+			return err
+		}
+		if schema.Schema != nil {
+			config["schema"] = schema.Schema
+		}
+	}
+	_, err = p.call(ctx, "POST", tablePath(table), config)
+	if status, ok := err.(*PublishHTTPError); ok && status.Status == http.StatusConflict {
+		// A concurrent creator may have won. Reconciliation checks its schema.
+		_, err = p.call(ctx, "GET", tablePath(table), nil)
+	}
 	return err
 }
 func (p *Publisher) Batch(ctx context.Context, table string, inserts map[string]any, deletes []string) error {

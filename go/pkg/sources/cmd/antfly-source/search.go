@@ -117,6 +117,7 @@ func processingCommand(args []string) error {
 	path := flags.String("config", "", "source profile JSON")
 	state := flags.String("state", "", "optional existing runner state directory for discovery publication")
 	sourceID := flags.String("source", "", "source identity")
+	schemaPlan := flags.Bool("plan-schema", false, "Show the proposed substring schema and existing full-text rebuild candidates")
 	apply := flags.Bool("apply", false, "create missing native processing indexes and backfill without provider acquisition")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -132,8 +133,21 @@ func processingCommand(args []string) error {
 		if source.ID != *sourceID {
 			continue
 		}
+		if *schemaPlan {
+			if *apply {
+				return fmt.Errorf("--plan-schema and --apply are mutually exclusive")
+			}
+			if source.Processing == nil || len(source.Processing.SubstringFields) == 0 {
+				return json.NewEncoder(os.Stdout).Encode(sources.SubstringSchemaPlan{ChangedFields: []string{}})
+			}
+			plan, err := publisher.PreviewSubstringSchema(ctx, source.Table, source.Processing.SubstringFields)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(plan)
+		}
 		if *apply {
-			if err = publisher.EnsureTable(ctx, source.Table); err != nil {
+			if err = publisher.EnsureProcessingTable(ctx, source.Table, source.Processing); err != nil {
 				return err
 			}
 			if err = sources.ReconcileSourceSearch(ctx, publisher, source, *audience); err != nil {

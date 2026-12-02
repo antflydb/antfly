@@ -171,7 +171,7 @@ func (b localManagement) PutSource(ctx context.Context, input management.Source)
 	b.s.mu.Unlock()
 	if source.Processing != nil {
 		publisher := b.searchPublisher()
-		if err := publisher.EnsureTable(ctx, source.Table); err != nil {
+		if err := publisher.EnsureProcessingTable(ctx, source.Table, source.Processing); err != nil {
 			return management.Source{}, err
 		}
 		if err := ReconcileSourceSearch(ctx, publisher, source, b.s.knowledgeAudience); err != nil {

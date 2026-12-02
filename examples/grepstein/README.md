@@ -415,6 +415,41 @@ antfly-grep --table-config ./grepstein-corpus/grep.json --json 'pattern'
 antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
 
+### Substring indexing for pages and transcripts
+
+On a database containing [Antfly #1942](https://github.com/antflydb/antfly/pull/1942)
+or its [v0.3.x backport](https://github.com/antflydb/antfly/pull/1944), add
+`--substring-index` to `grepstein load --create-table` to opt in for a new
+table. The sources schema planner keeps the existing `simple` word analyzer
+and adds a substring representation for `text`. The OCR and transcription
+recipes, artifact IDs, and grep bindings stay the same.
+
+For an existing table, preview the full proposed schema and its current
+full-text indexes using the same instance credentials as `load`:
+
+```sh
+./grepstein plan-search --url "$ANTFLY_URL" --table "$PDF_TABLE"
+./grepstein plan-search --url "$ANTFLY_URL" --table "$TRANSCRIPT_TABLE"
+```
+
+An empty `changed_fields` means the table already declares the requested
+mapping. Otherwise review the schema through your normal table migration
+workflow. The listed indexes are a conservative rebuild inventory. Both
+`document_units_text` and `document_text` select `text`, so overlapping chunks
+can add postings for words already indexed in pages or segments. Allow disk
+space for the old and new generations during migration. Existing published
+units supply the text for rebuilding. Check index readiness separately before
+requiring indexed queries. The substring mapping accelerates eligible database
+predicates. The current grep CLI can still read every published member for an
+exhaustive match or count.
+
+On a local sample of 64 published pages and three transcript segments, the
+first rare-literal query verified one member with substring postings and all
+67 with lexical indexing. The derived index occupied about five times as many
+bytes. The sample supports opting in when exact search matters; it does not
+estimate total production disk or whole-corpus grep latency.
+[Measurements and reproduction](benchmarks/substring-search.md)
+
 For an existence check, try `antfly-grep --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
 With an unfiltered table binding, grep can use a word from the literal pattern
 or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit first.
@@ -440,7 +475,7 @@ need ripgrep's exact substring, regex, line, or count semantics.
 }
 ```
 
-| Search | What Antfly would need to accelerate it exhaustively |
+| Search | Requirements for exhaustive artifact grep acceleration |
 |---|---|
 | List every occurrence of a literal, including substrings and punctuation | A lossless candidate query on the **artifact member text**, bound to the same snapshot as the published members. It must include unindexed or changed members for local verification, or report that a scan is required. Token hits and a top-K result cannot certify absence. |
 | Case-insensitive, Unicode, and regular-expression search | A candidate predicate compatible with the matcher's case folding and encoding, or a provably required literal. Expressions without a selective predicate can still require reading every member. |
