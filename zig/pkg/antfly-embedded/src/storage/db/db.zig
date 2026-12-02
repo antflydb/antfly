@@ -76506,44 +76506,36 @@ fn nativeProjectionMaintenanceRound(ctx: *AsyncContext) !bool {
         )) orelse continue;
         if (entry.index.stats().active_count != expected) continue;
         const sequence = entry.index.experimentalPostingDurableAppliedSequence() orelse continue;
-        if (manager.vectorBlockReadyForDenseEntryAtSequence(entry, sequence, expected) and
-            checkpoint.status == .clean)
-        {
-            if (entry.native_physical_v2 and !manager.repairUnavailable(entry.config.name) and entry.index.servingCheckpointDue()) {
-                if (!entry.apply_mutex.tryLock()) {
-                    pending = true;
-                    continue;
-                }
-                defer entry.apply_mutex.unlock();
-                if (try entry.index.advanceServingCheckpoint()) pending = true;
+        if (checkpoint.status == .rebuilding or !manager.vectorBlockReadyForDenseEntryAtSequence(entry, sequence, expected)) {
+            _ = try manager.publishVectorBlockBaseForEntryOnlineReported(entry, .{
+                // Ordinary finite loads wait for a stable tip instead of building
+                // a new corpus projection after each small foreground batch.
+                .require_quiescence = checkpoint.status == .clean,
+                .covered_rebuilding_index = entry.config.name,
+                .only_index = entry.config.name,
+                .allow_primary_snapshot = allow_primary_snapshot or
+                    (checkpoint.status == .rebuilding and (try denseIndexSourceCoverage(ctx, entry)).permitsRepair()),
+            });
+            if (!manager.vectorBlockReadyForDenseEntryAtSequence(entry, sequence, expected)) {
+                pending = true;
+                continue;
             }
-            continue;
-        }
-        _ = try manager.publishVectorBlockBaseForEntryOnlineReported(entry, .{
-            // Ordinary finite loads wait for a stable tip instead of building
-            // a new corpus projection after each small foreground batch.
-            .require_quiescence = checkpoint.status == .clean,
-            .covered_rebuilding_index = entry.config.name,
-            .only_index = entry.config.name,
-            .allow_primary_snapshot = allow_primary_snapshot or
-                (checkpoint.status == .rebuilding and (try denseIndexSourceCoverage(ctx, entry)).permitsRepair()),
-        });
-        if (!manager.vectorBlockReadyForDenseEntryAtSequence(entry, sequence, expected)) {
-            pending = true;
-            continue;
-        }
-        if (checkpoint.status == .clean) {
+            if (checkpoint.status == .rebuilding) {
+                {
+                    ctx.apply_mutex.lockShared();
+                    defer ctx.apply_mutex.unlockShared();
+                    if (!try finalizeCoveredDenseProjectionCheckpointClaimed(ctx, entry.config.name, sequence)) continue;
+                }
+                clearPendingDenseProjectionFinalization(ctx, entry.config.name);
+            }
             DB.notifyQueryVisibilityHook(ctx, .publish_blocking);
-            continue;
         }
-        const completed = blk: {
-            ctx.apply_mutex.lockShared();
-            defer ctx.apply_mutex.unlockShared();
-            break :blk try finalizeCoveredDenseProjectionCheckpointClaimed(ctx, entry.config.name, sequence);
-        };
-        if (completed) {
-            clearPendingDenseProjectionFinalization(ctx, entry.config.name);
-            DB.notifyQueryVisibilityHook(ctx, .publish_blocking);
+        if (entry.native_physical_v2 and entry.index.servingCheckpointDue() and !manager.repairUnavailable(entry.config.name)) {
+            const retry = manager.advanceDenseServingCheckpoint(entry) catch |err| blk: {
+                std.log.warn("dense serving checkpoint deferred index={s} err={s}", .{ entry.config.name, @errorName(err) });
+                break :blk @import("native_projection_owner.zig").Owner.retryable(err);
+            };
+            pending = pending or retry;
         }
     }
     return pending;
@@ -134556,6 +134548,14 @@ test "db online vector publication visits each catalog entry once" {
         try db.addIndex(.{ .name = name, .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}" });
     }
     try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    const entry = &manager.dense_indexes.items[0];
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        try std.testing.expect(try manager.advanceDenseServingCheckpoint(entry));
+    }
+    try std.testing.expect(!try manager.advanceDenseServingCheckpoint(entry));
     const checkpoint_lookups = index_manager_mod.test_dense_checkpoint_name_visits.load(.acquire);
     const catalogs = index_manager_mod.test_vector_publication_catalog_visits.load(.acquire);
     const entries = index_manager_mod.test_vector_publication_entry_visits.load(.acquire);
