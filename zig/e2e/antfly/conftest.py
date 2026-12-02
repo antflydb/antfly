@@ -1818,6 +1818,7 @@ class PdfOcrE2EServer:
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
         self.recovery_crop_text: str | None = None
+        self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
 
         outer = self
@@ -1941,7 +1942,11 @@ class PdfOcrE2EServer:
                         if outer.recovery_crop_text is not None and height < 120:
                             request_images[-1]["crop"] = True
                             text = outer.recovery_crop_text
-                        elif outer.recovery_crop_text is not None and page_number == 1:
+                        elif outer.recovery_crop_text is not None and (
+                            width in outer.truncating_widths
+                            if outer.truncating_widths
+                            else page_number == 1
+                        ):
                             status = "truncated"
                             text = "partial"
                         elif page_number == 0:

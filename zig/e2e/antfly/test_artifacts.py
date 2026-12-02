@@ -211,6 +211,21 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     return detail
 
 
+def _pdf_from_objects(objects):
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, contents in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf += f"{number} 0 obj\n".encode() + contents + b"\nendobj\n"
+    xref = len(pdf)
+    pdf += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        pdf += f"{offset:010d} 00000 n \n".encode()
+    root = " /Root 1 0 R" if objects else ""
+    pdf += f"trailer\n<< /Size {len(objects) + 1}{root} >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(pdf)
+
+
 @pytest.mark.parametrize(
     ("objects", "error_code"),
     [
@@ -236,18 +251,7 @@ def test_malformed_pdf_reprocess_publishes_terminal_manifest(
             "indexes": {"document_units_graph": _document_units_index_config()},
         },
     )
-    # Valid xref offsets isolate structural errors beyond malformed headers.
-    pdf = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for number, contents in enumerate(objects, 1):
-        offsets.append(len(pdf))
-        pdf += f"{number} 0 obj\n".encode() + contents + b"\nendobj\n"
-    xref = len(pdf)
-    pdf += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
-    for offset in offsets:
-        pdf += f"{offset:010d} 00000 n \n".encode()
-    root = " /Root 1 0 R" if objects else ""
-    pdf += f"trailer\n<< /Size {len(objects) + 1}{root} >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    pdf = _pdf_from_objects(objects)
     stateful_api.batch_write(
         table_name,
         inserts={
@@ -436,21 +440,56 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
+def _region_window_pdf(pages):
+    kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for n in range(1, pages + 1):
+        text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
+        stream = f"BT /F1 18 Tf 20 50 Td ({text}) Tj ET".encode()
+        objects.extend(
+            [
+                (
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {200 + n} 180] "
+                    f"/Resources << /Font << /F1 3 0 R >> >> /Contents {2 * n + 3} 0 R >>"
+                ).encode(),
+                f"<< /Length {len(stream)} >>\nstream\n".encode()
+                + stream
+                + b"\nendstream",
+            ]
+        )
+    return _pdf_from_objects(objects)
+
+
 @pytest.mark.parametrize(
-    ("limit", "crop_text", "expected_failures"),
-    [(None, "FIRST PAGE", 1), (2, "FIRST PAGE", 0), (2, "FIRST", 1)],
+    ("pages", "limit", "crop_text", "failed"),
+    [
+        (2, None, "FIRST PAGE", [1]),
+        (2, 2, "FIRST PAGE", []),
+        (2, 2, "FIRST", [1]),
+        (25, 5, "MATCH", [17]),
+    ],
 )
 def test_pdf_region_recovery_after_reader_truncation(
-    stateful_api, pdf_ocr_e2e_server, limit, crop_text, expected_failures
+    stateful_api, pdf_ocr_e2e_server, pages, limit, crop_text, failed
 ):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
+    source = server.pdf_url
+    if pages == 25:
+        # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
+        server.truncating_widths = {209, 217}
+        pdf = _region_window_pdf(pages)
+        source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
     table = f"pdf_region_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
     artifact = _document_units_asset_enrichment()
     artifact["producer_json"]["config"]["ocr"] = {
         "mode": "always",
-        "render": {"dpi": 150},
+        "render": {"dpi": 72 if pages == 25 else 150},
         "reader": {
             "provider": "antfly",
             "model": "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -469,7 +508,7 @@ def test_pdf_region_recovery_after_reader_truncation(
             "pdf": {
                 "filename": "two-page.pdf",
                 "mime_type": "application/pdf",
-                "url": server.pdf_url,
+                "url": source,
             }
         },
         sync_level="write",
@@ -484,20 +523,24 @@ def test_pdf_region_recovery_after_reader_truncation(
             manifest = stateful_api.get(path)
         except requests.HTTPError:
             return None
-        return manifest if manifest.get("unit_count") == 2 else None
+        return manifest if manifest.get("unit_count") == pages else None
 
     manifest = wait_until(published, timeout_s=90.0, interval_s=0.25)
     assert manifest is not None, server.stats()
-    assert manifest["ocr_failed_page_numbers"] == ([1] if expected_failures else [])
-    assert manifest["ocr_selected_count"] == 2 - expected_failures
-    if expected_failures:
+    assert manifest["ocr_failed_page_numbers"] == failed
+    assert manifest["ocr_attempted_count"] == pages
+    if pages == 2:
+        assert manifest["ocr_selected_count"] == pages - len(failed)
+    if failed:
         [detail] = json.loads(manifest["manifest_json"])["ocr_failure_details"]
-        assert detail["page_number"] == 1
+        assert detail["page_number"] == failed[0]
         assert "ReadOutputTruncated" in detail["error_message"]
     images = [img for call in server.stats()["requests"] for img in call["images"]]
-    assert sum(bool(img.get("crop")) for img in images) == int(limit is not None)
+    assert sum(bool(img.get("crop")) for img in images) == (
+        2 if pages == 25 else int(limit is not None)
+    )
     # The ordinary reader may isolate a truncated batch into singleton reads.
-    assert len({img["sha256"] for img in images if not img.get("crop")}) == 2
+    assert len({img["sha256"] for img in images if not img.get("crop")}) == pages
 
 
 def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
