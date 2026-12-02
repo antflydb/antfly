@@ -45633,7 +45633,13 @@ pub const DB = struct {
         const text_snapshot = blk: {
             // Progressive query service can precede complete repair. Use the
             // publication owner's physical proof and clean checkpoint together.
-            var projection = (try apply_state.tryAcquireProjectionSnapshot(workspace, self.core.store)) orelse return null;
+            var projection = (try apply_state.tryAcquireProjectionSnapshotWithStorage(
+                self.primary_lsm_storage,
+                workspace,
+                self.core.index_manager.checkpointIo(),
+                self.core.store,
+                self.core.applied_sequence_checkpoint_path,
+            )) orelse return null;
             defer projection.deinit();
             var guard = (try self.core.index_manager.tryValidateFullTextProjection(workspace, &projection, hint.index, entry.config.coverage_generation)) orelse return null;
             defer guard.deinit();
