@@ -1382,6 +1382,16 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const shared_inference_core = (target.result.os.tag == .macos or target.result.os.tag == .linux) and
         (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64);
     const baseline_cpu = std.Target.Cpu.baseline(target.result.cpu.arch, target.result.os);
+    // This immutable Nix output peaked at 13.67 GiB for inference across
+    // two native hosts. Other compiler builds have exceeded 30 GiB.
+    const nix_arm64_release_memory = std.mem.eql(u8, b.graph.zig_exe, "/nix/store/ms802lv410k52rd15fxpg4qllfw57baw-zig-0.17.0/bin/zig") and
+        b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
+        target.result.os.tag == .linux and target.result.cpu.arch == .aarch64 and target.result.abi == .gnu and
+        target.query.glibc_version != null and target.query.glibc_version.?.order(.{ .major = 2, .minor = 28, .patch = 0 }) == .eq and
+        target.result.cpu.model == baseline_cpu.model and target.result.cpu.features.eql(baseline_cpu.features) and
+        optimize == .fast and inference_optimize == .fast and strip and link_libc and !sanitize_thread and
+        inference_enable_cuda and inference_enable_pjrt and !inference_enable_metal and !inference_enable_system_blas and
+        lmdb_backend == .zig and !lmdb_evented_async_io and !with_tla;
     const darwin_release_profile = optimize == .fast and strip and !sanitize_thread and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
@@ -1486,6 +1496,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .inference_engine = inference_engine_mod,
         .shared_inference_core = shared_inference_core,
         .darwin_release_memory = darwin_release_memory,
+        .nix_arm64_release_memory = nix_arm64_release_memory,
         .linux_cpu_debug_archives = linux_cpu_debug_archives,
         .darwin_shared_storage_sdk27 = darwin_shared_storage_sdk27,
         .darwin_cross_release_memory = darwin_cross_release_memory,

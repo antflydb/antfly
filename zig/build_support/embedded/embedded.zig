@@ -275,12 +275,15 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     antfly_imports.configureInference(b, native_inference_mod, link_libc);
     const shared_library = @import("shared_library.zig");
     const inference_compile_rss = shared_library.inferenceCompileMaxRss(target.result.os.tag, antfly_imports.shared_inference_core, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
+    const measured_arm64_server = options.server_integration_tests and antfly_imports.nix_arm64_release_memory;
+    // Darwin-to-Linux ARM64 Debug peaked at 13.02 GB.
     const native_inference = shared_library.addProviderArchive(
         b,
         native_inference_mod,
         "antfly-inference-core",
-        // Darwin -> Linux ARM64 Debug peaked at 13.02 GB.
-        if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .linux and
+        if (measured_arm64_server)
+            16 * 1024 * 1024 * 1024
+        else if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .linux and
             target.result.cpu.arch == .aarch64 and optimize == .debug)
             14 * 1024 * 1024 * 1024
         else
@@ -318,7 +321,12 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         capi_mod.addOptions("storage_engine_options", owner_options);
         const storage_compile_rss = shared_library.storageCompileMaxRss(target.result.os.tag, antfly_imports.darwin_shared_storage_sdk27, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
         const stage_storage = options.server_integration_tests and antfly_imports.linux_cpu_debug_archives and !strip;
-        const archive_rss = if (stage_storage) shared_library.linux_engine_archive_rss else shared_library.nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, strip, storage_compile_rss);
+        const archive_rss = if (measured_arm64_server)
+            20 * 1024 * 1024 * 1024
+        else if (stage_storage)
+            shared_library.linux_engine_archive_rss
+        else
+            shared_library.nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, strip, storage_compile_rss);
         const owner = shared_library.addProviderArchive(b, capi_mod, "antfly-storage-engine", archive_rss);
         owner.link_function_sections = true;
         owner.link_data_sections = true;

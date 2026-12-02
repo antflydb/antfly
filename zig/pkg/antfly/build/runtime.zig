@@ -224,11 +224,15 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .cpu_inference = options.cpu_inference,
             .sanitize_thread = sanitize_thread,
             .linux_cpu_debug_archives = production_antfly_imports.linux_cpu_debug_archives,
+            .nix_arm64_release_memory = production_antfly_imports.nix_arm64_release_memory,
             .macos_metal_blas_release = production_antfly_imports.darwin_release_memory,
             .macos_shared_storage_sdk27 = production_antfly_imports.darwin_shared_storage_sdk27,
             .linux_macos_sdk26_release = production_antfly_imports.darwin_cross_release_memory,
         };
-        const compile_max_rss = if (unit == .inference and production_antfly_imports.shared_inference_core) 4 * 1024 * 1024 * 1024 else runtimeCompileMaxRss(unit, memory_profile);
+        const compile_max_rss = if (unit == .inference and production_antfly_imports.shared_inference_core)
+            4 * 1024 * 1024 * 1024
+        else
+            runtimeCompileMaxRss(unit, memory_profile);
         const role_artifact = if (unit == .enrichment_compute) blk: {
             // Reuse the implementation without replacing the runtime's
             // measured profile reservation with the embedded default.
