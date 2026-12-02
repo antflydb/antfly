@@ -19741,7 +19741,7 @@ static void termite_metal_stage_timing_fail_frame(
     uint64_t *counter
 ) {
     if (runtime == NULL || frame == NULL) return;
-    const char *reason = "cancelled";
+    const char *reason = "unattributable";
     if (counter == &runtime->stage_timing.allocation_failures) reason = "allocation";
     if (counter == &runtime->stage_timing.resolve_failures) reason = "resolve";
     if (counter == &runtime->stage_timing.overflow_failures) reason = "overflow";
@@ -19759,6 +19759,17 @@ static void termite_metal_stage_timing_fail_frame(
     frame->complete = 0;
 }
 
+static void termite_metal_stage_timing_refund_selection(termite_metal_decode_runtime *runtime) {
+    if (!runtime->active_stage_sample.selected) return;
+    if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_PREFILL) {
+        if (runtime->stage_timing_prefill_seen) runtime->stage_timing_prefill_seen--;
+        if (runtime->stage_timing_prefill_selected) runtime->stage_timing_prefill_selected--;
+    } else if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_DECODE) {
+        if (runtime->stage_timing_decode_seen) runtime->stage_timing_decode_seen--;
+        if (runtime->stage_timing_decode_selected) runtime->stage_timing_decode_selected--;
+    }
+}
+
 static void termite_metal_stage_timing_prepare_active_frame(
     termite_metal_decode_runtime *runtime,
     termite_metal_frame_regime regime,
@@ -19768,6 +19779,7 @@ static void termite_metal_stage_timing_prepare_active_frame(
     runtime->active_frame_regime = (uint8_t)regime;
     termite_metal_stage_sample_frame_reset(&runtime->active_stage_sample);
     if (runtime->stage_timing.enabled == 0 || runtime->stage_timing.supported == 0) return;
+    runtime->active_stage_sample.regime = (uint8_t)regime;
 
     bool selected = false;
     uint64_t frame_id = 0;
@@ -19806,7 +19818,6 @@ static void termite_metal_stage_timing_prepare_active_frame(
         return;
     }
     runtime->active_stage_sample.buffer = buffer;
-    runtime->active_stage_sample.regime = (uint8_t)regime;
     runtime->active_stage_sample.selected = 1;
     runtime->active_stage_sample.complete = 1;
     runtime->active_stage_sample.reserved = runtime->stage_timing_uses_stage_boundary;
@@ -71865,19 +71876,8 @@ int termite_metal_decode_runtime_cancel_frame(termite_metal_decode_runtime *runt
     }
     termite_metal_decode_runtime_reset_a4b_concurrent_ffn_scope(runtime);
     termite_metal_debug_dispatch_profile_cancel();
-    if (runtime->active_stage_sample.selected != 0) {
-        // Some optimized decode paths begin a speculative full-model frame and
-        // intentionally cancel it before falling back to the qualified
-        // per-layer schedule. A cancelled frame is not a counter-sampling
-        // failure and must not consume the configured sample ordinal.
-        if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_PREFILL) {
-            if (runtime->stage_timing_prefill_seen != 0) runtime->stage_timing_prefill_seen -= 1;
-            if (runtime->stage_timing_prefill_selected != 0) runtime->stage_timing_prefill_selected -= 1;
-        } else if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_DECODE) {
-            if (runtime->stage_timing_decode_seen != 0) runtime->stage_timing_decode_seen -= 1;
-            if (runtime->stage_timing_decode_selected != 0) runtime->stage_timing_decode_selected -= 1;
-        }
-    }
+    // A cancelled speculative command does not consume its timing sample.
+    termite_metal_stage_timing_refund_selection(runtime);
     termite_metal_stage_sample_frame_reset(&runtime->active_stage_sample);
     runtime->active_frame_regime = TERMITE_METAL_FRAME_REGIME_NONE;
     termite_metal_decode_runtime_reset_planned_compute_ranges(runtime);
@@ -72153,7 +72153,23 @@ int termite_metal_decode_runtime_set_active_frame_regime(
     if (runtime->active_frame_cb == nil) return -2;
     if (regime > TERMITE_METAL_FRAME_REGIME_DECODE) return -3;
     if (runtime->active_frame_regime == regime) return 0;
-    if (runtime->active_stage_sample.selected != 0) return -4;
+    if (!runtime->stage_timing.enabled || !runtime->stage_timing.supported) {
+        runtime->active_frame_regime = regime;
+        return 0;
+    }
+    if (runtime->active_stage_sample.regime != TERMITE_METAL_FRAME_REGIME_NONE) {
+        // A shared command can encode a prefill followed by a decode-precision
+        // head. Its numerical mode must change even when counters are active.
+        // Whole-command timing cannot attribute a partially encoded frame to
+        // either regime. Retain the sample buffer until its command retires.
+        if (!termite_metal_decode_runtime_active_frame_empty(runtime)) {
+            if (runtime->active_stage_sample.selected && runtime->active_stage_sample.complete)
+                termite_metal_stage_timing_fail_frame(runtime, &runtime->active_stage_sample, NULL);
+            runtime->active_frame_regime = regime;
+            return 0;
+        }
+        termite_metal_stage_timing_refund_selection(runtime);
+    }
     termite_metal_stage_timing_prepare_active_frame(
         runtime, (termite_metal_frame_regime)regime, false);
     // A few callers label a frame after opening its first coalesced encoder.

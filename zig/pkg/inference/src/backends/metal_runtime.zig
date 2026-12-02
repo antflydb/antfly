@@ -49730,6 +49730,54 @@ test "metal concurrent planned dispatch policy only mutates at frame boundaries"
     try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 0));
 }
 
+test "Metal mixed numerical regimes preserve submission and exclude whole-frame stage attribution" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const names = [_][*:0]const u8{ "TERMITE_METAL_STAGE_TIMING", "TERMITE_METAL_STAGE_TIMING_PREFILL_MAX" };
+    // Restore each option even if setup fails partway through.
+    var saved: [names.len]?[:0]u8 = @splat(null);
+    var changed: usize = 0;
+    defer for (names[0..changed], saved[0..changed]) |name, value| {
+        if (value) |old| {
+            _ = setenv(name, old.ptr, 1);
+            std.testing.allocator.free(old);
+        } else _ = unsetenv(name);
+    };
+    for (names, 0..) |name, i| {
+        if (std.c.getenv(name)) |old| saved[i] = try std.testing.allocator.dupeSentinel(u8, std.mem.span(old), 0);
+        changed += 1;
+        try std.testing.expectEqual(@as(c_int, 0), setenv(name, "1", 1));
+    }
+    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer termite_metal_decode_runtime_destroy(runtime);
+    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const before = stageTimingSnapshot(runtime);
+    try std.testing.expectEqual(@as(u64, 1), before.enabled);
+    if (before.supported == 0) return error.SkipZigTest;
+
+    // A provisional regime can change before encoding. The sole prefill
+    // sample must still be available when the frame opens its first encoder.
+    try beginFrame(runtime);
+    try setActiveFrameRegime(runtime, .prefill);
+    try setActiveFrameRegime(runtime, .decode);
+    try setActiveFrameRegime(runtime, .prefill);
+    try beginPlannedComputeScope(runtime, 4, .ffn);
+    try plannedComputeBarrier(runtime);
+    try setActiveFrameRegime(runtime, .decode);
+    try setActiveFrameRegime(runtime, .prefill);
+    try endPlannedComputeScope(runtime);
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+
+    const after = stageTimingSnapshot(runtime);
+    try std.testing.expectEqual(@as(u64, 1), after.dropped_frames);
+    try std.testing.expectEqual(@as(u64, 0), after.complete);
+    try std.testing.expectEqual(@as(u64, 0), after.prefill.sampled_frames);
+    try std.testing.expectEqual(@as(u64, 0), after.decode.sampled_frames);
+    try std.testing.expectEqual(@as(u64, 0), after.resolve_failures);
+}
+
 test "metal stage timing reset only mutates at frame boundaries" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
