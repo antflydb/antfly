@@ -451,10 +451,19 @@ def _region_window_pdf(pages):
         text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
         grid = ""
         if n in (9, 17):
-            # A mostly empty ruled form joins distant rows into one ink band.
-            horizontal = [f"6 {y} m 196 {y} l" for y in range(6, 163, 26)]
-            vertical = [f"{x} 6 m {x} 162 l" for x in (6, 106, 196)]
-            grid = "q 0.5 G 1 w " + " ".join(horizontal + vertical) + " S Q "
+            # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
+            # line ends square and aligned at the outer grid intersections.
+            width, height = 200 + n, 180
+            image = bytearray([255]) * (width * height)
+            for y in range(10, 161):
+                for x in (10, 100, 190):
+                    image[y * width + x] = 128
+            for y in range(10, 161, 25):
+                image[y * width + 10 : y * width + 191] = bytes([128]) * 181
+            grid = (
+                f"q {width} 0 0 {height} 0 0 cm BI /W {width} /H {height} "
+                f"/CS /G /BPC 8 /F /AHx /I false ID {image.hex()}> EI Q "
+            )
         stream = f"{grid}BT /F1 18 Tf 20 50 Td ({text}) Tj ET".encode()
         objects.extend(
             [
