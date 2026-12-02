@@ -413,6 +413,37 @@ antfly-grep --table-config ./grepstein-corpus/grep.json --json 'pattern'
 antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
 
+For an existence check, try `antfly-grep --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
+With an unfiltered table binding, grep can use a word from the literal pattern
+or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit first.
+It checks the parent permissions and runs the local matcher on its published
+pages. A stale hint, a lexical miss, or a substring inside a larger word can
+still lead to a match elsewhere. Grep continues the normal scan when needed.
+An explicit finite `--max-requests` reserves the budget for the normal scan
+and coverage checks. The usual extraction-coverage exit status applies even
+after a verified hit.
+
+To find indexed OCR pages by word, send this body to
+`POST /db/v1/tables/<table>/query`. The response includes the member ID, parent
+PDF key, and page number. `limit` bounds this result page. Use grep when you
+need ripgrep's exact substring, regex, line, or count semantics.
+
+```json
+{
+  "full_text_index": "document_units_text",
+  "full_text_search": { "match": "Trump", "field": "text" },
+  "hierarchy": { "ancestors": { "source": { "fields": ["filename"] } } },
+  "fields": ["provenance.page_number"],
+  "limit": 25
+}
+```
+
+| Search | What Antfly would need to accelerate it exhaustively |
+|---|---|
+| List every occurrence of a literal, including substrings and punctuation | A lossless candidate query on the **artifact member text**, bound to the same snapshot as the published members. It must include unindexed or changed members for local verification, or report that a scan is required. Token hits and a top-K result cannot certify absence. |
+| Case-insensitive, Unicode, and regular-expression search | A candidate predicate compatible with the matcher's case folding and encoding, or a provably required literal. Expressions without a selective predicate can still require reading every member. |
+| Inverted searches, zero counts and full scan statistics | The authorized member inventory at that snapshot, including members with zero hits. Line-level inversion also needs the original text or an equivalent line index. |
+
 Set `PDF_TABLE` to the table you published (the hosted PDF example uses
 `grepstein_corpus_rc11`). In the JSON output, each `match` includes its parent
 document and artifact unit. PDF bindings select page and character coordinates
