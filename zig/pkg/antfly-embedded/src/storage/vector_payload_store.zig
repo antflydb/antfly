@@ -2415,6 +2415,20 @@ pub const Store = struct {
         self.mutex.unlock();
         locked = false;
         if (@import("builtin").is_test) if (self.checkpoint_test_hook) |hook| try hook(self, .stage);
+        // The source and old reader leases stay live through publication.
+        // A reshard additionally spools the destination rows before writing
+        // immutable blocks. Admit this optional I/O on the shared filesystem
+        // domain before creating either file set, outside the source mutex.
+        var disk_reservation: ?resources.CapacityReservation = null;
+        defer if (disk_reservation) |*lease| lease.release();
+        if (maintenance_stop != null) if (base_shards) |shards| {
+            if (self.preparation_manager) |manager| if (manager.capacitySource()) |probe| {
+                const copies: u64 = if (shards == input.store.manifest.?.shard_count) 1 else 2;
+                const estimated = (input_bytes +| @as(u64, shards) * 4096) *| copies;
+                const observation = try probe.current();
+                disk_reservation = try manager.reserveCapacity(self.alloc, probe.domain_id, estimated, observation, time.monotonicNs());
+            };
+        };
         var base_build: ?native.StagedBaseBuild = null;
         defer if (base_build) |*build| build.deinit();
         var wal_build: ?native.StagedWalCheckpoint = null;
@@ -4354,7 +4368,25 @@ test "source vector payloads retain online consolidation output for serving" {
         Probe.cold = 0;
         Probe.cached = 0;
         const stopping = std.atomic.Value(bool).init(false);
+        var available: u64 = 0;
+        var manager = resources.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        try manager.installCapacitySource(.{ .domain_id = 1, .ptr = &available, .observe = struct {
+            fn observe(ptr: *anyopaque) !resources.CapacityObservation {
+                const bytes: *u64 = @ptrCast(@alignCast(ptr));
+                return .{ .available_bytes = bytes.* };
+            }
+        }.observe });
+        source.preparation_manager = &manager;
+        defer source.preparation_manager = null;
         source.requestConsolidation();
+        try std.testing.expectError(error.CapacityUnavailable, source.runRequestedConsolidation(&stopping));
+        try std.testing.expect(source.consolidation_requested.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), Probe.cached);
+        const prior = try Store.resolve(&source, alloc, "model", ref);
+        defer alloc.free(prior);
+        try std.testing.expectEqualSlices(u8, artifact, prior);
+        available = std.math.maxInt(u64);
         try std.testing.expect(try source.runRequestedConsolidation(&stopping));
         try std.testing.expectEqual(shards, source.opened.store.manifest.?.shard_count);
         if (warm_all) {
