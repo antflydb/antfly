@@ -40,6 +40,8 @@ class NativeStreams(unittest.TestCase):
         self.index_timestamp = {"indexed_at": 1793740000}
         self.wrong_field = False
         self.requests = []
+        self.hint_status = 200
+        self.hint_parent = None
         self.parent_ids = ["recording"]
         self.readers = ["user:self"]
         owner = self
@@ -127,12 +129,29 @@ class NativeStreams(unittest.TestCase):
                 if owner.binary:
                     parent["content"] = {"resource": {"type": "source"}}
                 children = body.get("hierarchy", {}).get("children")
+                if "full_text_search" in body:
+                    if owner.hint_status != 200:
+                        self.reply({"error": "index unavailable"}, owner.hint_status)
+                        return
+                    hits = []
+                    if owner.hint_parent:
+                        # Stale lexical text must never satisfy the exact matcher.
+                        hits.append(
+                            {
+                                "hierarchy": {"parent_doc_key": owner.hint_parent},
+                                "_source": {"text": "fabricated"},
+                            }
+                        )
+                    self.reply({"responses": [{"status": 200, "hits": {"hits": hits}}]})
+                    return
                 if children is None:
                     after = (body.get("search_after") or [""])[0]
                     records = [
                         {"_id": key, "_sort": [key], "_source": parent}
                         for key in owner.parent_ids
                         if key > after
+                        and key
+                        in body.get("filter_query", {}).get("ids", owner.parent_ids)
                     ][: body["limit"]]
                     query = json.dumps(body.get("query"))
                     if (
@@ -185,6 +204,8 @@ class NativeStreams(unittest.TestCase):
                         ["Tuesday arrived", "meeting started", "Tuesday ended"]
                     )
                 ]
+                if "recording" not in children["parent"]["ids"]:
+                    records = []
                 if artifact == "summary":
                     records = records[:1]
                     records[0]["_source"] = {"$": "Tuesday summary"}
@@ -268,6 +289,83 @@ class NativeStreams(unittest.TestCase):
             text=True,
             timeout=20,
         )
+
+    def quiet(self, pattern, *flags):
+        return subprocess.run(
+            [BINARY, "--table-config", str(self.config), "-q", *flags, pattern],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    def test_quiet_lexical_hit_verifies_canonical_members_and_coverage(self):
+        self.parent_ids = ["earlier", "recording"]
+        self.hint_parent = "recording"
+        self.complete = False
+        result = self.quiet("Tuesday")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        posts = [b for method, b in self.requests if method == "POST"]
+        self.assertEqual(
+            posts[0]["full_text_search"], {"match": "Tuesday", "field": "text"}
+        )
+        self.assertEqual(posts[0]["limit"], 1)
+        self.assertEqual(posts[1]["filter_query"]["ids"], ["recording"])
+        self.assertEqual(
+            posts[2]["hierarchy"]["children"]["parent"]["ids"], ["recording"]
+        )
+        self.assertEqual(posts[2]["remote_snapshot"], "retained-1")
+        self.assertEqual(len(posts), 3)
+
+    def test_quiet_lexical_fallback_and_access(self):
+        self.parent_ids = ["earlier", "recording"]
+        for hint, query, code in [
+            (None, "Tuesday", 0),
+            ("earlier", "Tuesday", 0),
+            ("recording", "fabricated", 1),
+            ("missing", "Tuesday", 0),
+        ]:
+            with self.subTest(hint=hint, query=query):
+                self.requests.clear()
+                self.hint_parent = hint
+                result = self.quiet(query)
+                self.assertEqual(result.returncode, code, result.stderr)
+                posts = [b for method, b in self.requests if method == "POST"]
+                self.assertIn("full_text_search", posts[0])
+                parents = [b for b in posts[1:] if "hierarchy" not in b]
+                self.assertTrue(any("filter_query" not in b for b in parents))
+                if hint:
+                    self.assertEqual(parents[1]["remote_snapshot"], "retained-1")
+        self.hint_parent = "recording"
+        self.readers = ["someone-else"]
+        self.requests.clear()
+        self.assertEqual(self.quiet("Tuesday").returncode, 1)
+        self.assertFalse(
+            any(
+                "children" in b.get("hierarchy", {})
+                for m, b in self.requests
+                if m == "POST"
+            )
+        )
+
+    def test_quiet_index_probe_is_optional_and_preserves_query_scope(self):
+        self.hint_status = 422
+        self.assertEqual(self.quiet("Tuesday").returncode, 0)
+        self.hint_status = 403
+        self.requests.clear()
+        denied = self.quiet("Tuesday")
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("IndexAuthorizationFailed", denied.stderr)
+        self.assertEqual(sum(m == "POST" for m, _ in self.requests), 1)
+        for flags in [
+            ("--table-filter", '{"ids":["recording"]}'),
+            ("--max-requests", "7"),
+        ]:
+            self.requests.clear()
+            result = self.quiet("Tuesday", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(
+                any("full_text_search" in b for m, b in self.requests if m == "POST")
+            )
 
     def test_pagination_identity_and_boundaries(self):
         result = self.run_grep("Tuesday")

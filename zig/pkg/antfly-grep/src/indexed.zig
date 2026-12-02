@@ -202,6 +202,55 @@ fn scanStream(search: anytype, http: *httpx.Client, config: Config, table: Table
         try search.reportCoverage(table.alias orelse table.name, stream.artifact.?, true, "observed_complete", after);
     }
 }
+/// A lexical hit only chooses which parent to visit first. Its projected text
+/// and absence of other hits are never evidence about the exact grep result.
+fn quietArtifactParent(a: A, fetch: *Fetch) !?[]const u8 {
+    const o = fetch.options;
+    const stream = fetch.table.selected_stream.?;
+    if (!o.quiet or !canPrune(o) or o.ask != null or o.patterns.items.len != 1 or
+        stream.index == null or std.mem.eql(u8, stream.field, "$") or
+        fetch.table.source_filter != null or o.table_filter != null or
+        fetch.source_id != null or fetch.access_id != null or o.sourced() or o.cloud_session != null) return null;
+    const pattern = o.patterns.items[0];
+    if (pattern.len < 3 or pattern.len > 128) return null;
+    for (pattern) |c| if (!std.ascii.isAlphanumeric(c)) return null;
+    // Do not spend a scarce remaining request on reordering the scan.
+    if (o.max_requests -| fetch.limits.requests.load(.monotonic) < 8) return null;
+
+    var options = o.*;
+    options.retries = 0;
+    var hint = Fetch{
+        .table = fetch.table,
+        .valid_until = fetch.valid_until,
+        .a = fetch.a,
+        .io = fetch.io,
+        .options = &options,
+        .limits = fetch.limits,
+        .config = fetch.config,
+        .url = fetch.url,
+        .http = fetch.http,
+        .document_field = fetch.document_field,
+        .filter = null,
+        .fields = &.{"_id"},
+        .ordered = false,
+        .text_query = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .match = pattern, .field = stream.field }, .{}), .{}),
+    };
+    defer fetch.summary.index_requests += hint.summary.index_requests;
+    const page = hint.load(.{ .page_size = 1, .cursor = null, .snapshot = null }) catch |err| switch (err) {
+        error.IndexAuthorizationFailed, error.CloudSourceAccessChanged, error.SourceNotSearchable, error.SourcePublicationChanged, error.RequestBudgetExceeded, error.OutOfMemory, error.Canceled => return err,
+        // Transport and capability failures on an optional lexical lookup
+        // cannot establish either a match or a failure of the canonical scan.
+        else => return null,
+    };
+    defer page.deinit(fetch.a);
+    const hits = document.at(page.result, "hits.hits") orelse return null;
+    if (hits != .array or hits.array.items.len != 1) return null;
+    const hierarchy = document.field(hits.array.items[0], "hierarchy") orelse return null;
+    const parent = document.field(hierarchy, "parent_doc_key") orelse return null;
+    if (parent != .string or parent.string.len == 0) return null;
+    return try a.dupe(u8, parent.string);
+}
+
 fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Table, count: *usize, seen: *Seen) !void {
     const stream = table.selected_stream.?;
     var setup = std.heap.ArenaAllocator.init(search.a);
@@ -229,8 +278,13 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     const max_size: usize = @min(config.page_size, 100);
     var parent_pages: PageSizing = .{ .limit = max_size };
     var member_pages: PageSizing = .{ .limit = max_size };
+    const preferred = try quietArtifactParent(a, &children);
+    var verifying_hint = preferred != null;
+    var visited_hint = false;
+    defer if (preferred != null and search.options.trace) std.debug.print("antfly-grep: artifact candidate verified_match={}\n", .{verifying_hint and quietCoverageOnly(search)});
+    if (preferred) |id| parents.filter = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .ids = .{id} }, .{}), .{});
     while (!search.stopped()) {
-        const page = try parents.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = parent_pages.limit });
+        const page = try parents.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = if (verifying_hint) 1 else parent_pages.limit });
         defer page.deinit(search.a);
         const result = page.result;
         const cut = try document.string(result, "remote_snapshot");
@@ -249,6 +303,12 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
             if (previous_parent) |prior| if (std.mem.order(u8, prior[0].string, parent_key) != .lt) return error.InvalidIndexCursor;
             previous_parent = parent_sort.array.items;
             if (search.stopped()) return;
+            if (preferred) |id| {
+                const same = std.mem.eql(u8, parent_key, id);
+                if (verifying_hint and !same) return error.InvalidIndexResponse;
+                if (same and visited_hint) continue;
+                if (verifying_hint) visited_hint = true;
+            }
             parent_count += 1;
             if (parent_count > search.options.max_index_documents) return error.IndexDocumentBudgetExceeded;
             const source = document.field(parent, "_source") orelse return error.InvalidIndexResponse;
@@ -328,6 +388,15 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
                 child_state.deinit();
                 child_state = fresh;
             }
+        }
+        if (verifying_hint) {
+            // The normal traversal starts at the beginning of the canonical
+            // parent's snapshot. Only the fully visited parent may be skipped.
+            if (search.stopped()) return;
+            parents.filter = filter;
+            verifying_hint = false;
+            snapshot = try a.dupe(u8, cut);
+            continue;
         }
         if (hits.array.items.len < page.page_size) return;
         parent_pages.observe(page, hits.array.items.len, config, max_size);
@@ -1363,8 +1432,8 @@ const Fetch = struct {
             const artifact = if (self.table.selected_stream) |stream| stream.artifact != null else false;
             const full_text_index = if (self.table.selected_stream) |stream| stream.index else null;
             const root_text = if (self.table.selected_stream) |stream| artifact and std.mem.eql(u8, stream.field, "$") else false;
-            const hierarchy = if (artifact) try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .ancestors = .{ .source = .{ .fields = try record_view.parentFields(a, self.table.fields.?) } } }, .{}), .{}) else null;
-            const body = if (self.artifact_parents) |parents| try std.json.Stringify.valueAlloc(a, .{ .hierarchy = .{ .children = .{ .parent = .{ .level = "source", .ids = parents }, .level = "member", .artifact = self.table.selected_stream.?.artifact.? } }, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = [_]struct { field: []const u8, desc: bool }{.{ .field = "_hierarchy.position", .desc = false }}, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false }) else try std.json.Stringify.valueAlloc(a, .{ .full_text_index = full_text_index, .hierarchy = hierarchy, .full_text_search = if (artifact) try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}) else null, .select = selected, .query = if (artifact) @as(?std.json.Value, null) else self.text_query orelse try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}), .execution = if (self.ordered) @as(?Execution, self.config.execution) else null, .filter_query = self.filter, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = if (self.ordered) @as(?[1]struct { field: []const u8, desc: bool }, .{.{ .field = "_id", .desc = false }}) else null, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false });
+            const hierarchy = if (artifact) try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .ancestors = .{ .source = .{ .fields = if (self.text_query != null) @as([]const []const u8, &.{"_id"}) else try record_view.parentFields(a, self.table.fields.?) } } }, .{}), .{}) else null;
+            const body = if (self.artifact_parents) |parents| try std.json.Stringify.valueAlloc(a, .{ .hierarchy = .{ .children = .{ .parent = .{ .level = "source", .ids = parents }, .level = "member", .artifact = self.table.selected_stream.?.artifact.? } }, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = [_]struct { field: []const u8, desc: bool }{.{ .field = "_hierarchy.position", .desc = false }}, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false }) else try std.json.Stringify.valueAlloc(a, .{ .full_text_index = full_text_index, .hierarchy = hierarchy, .full_text_search = if (artifact) self.text_query orelse try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}) else null, .select = selected, .query = if (artifact) @as(?std.json.Value, null) else self.text_query orelse try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}), .execution = if (self.ordered) @as(?Execution, self.config.execution) else null, .filter_query = self.filter, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = if (self.ordered) @as(?[1]struct { field: []const u8, desc: bool }, .{.{ .field = "_id", .desc = false }}) else null, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false });
             var refreshed = false;
             var attempt: usize = 0;
             page.result = retry: while (true) {
