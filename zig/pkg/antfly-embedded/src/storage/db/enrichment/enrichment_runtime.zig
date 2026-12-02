@@ -25576,41 +25576,28 @@ fn recoverTruncatedPdfPage(
         .source_fingerprint = fingerprint,
         .source_bytes = source_bytes,
         .units = (&pending)[0..1],
-        .use_borrowed_rasters = borrowed,
+        // Planning needs pixels locally even when the reader accepts encoded media.
+        .use_borrowed_rasters = true,
         .cancel_requested = &stop,
     };
     defer coordinator.session.setCancellationProbe(coordinator.deadline.probe());
     var window = try preparer.prepare(0);
     defer window.deinit();
-    const dpi = switch (window.batch) {
-        inline else => |batch| dpi: {
-            const page = batch.results[0].rendered orelse return;
-            if (page.quality == .compatibility_backend) return;
-            break :dpi page.effective_dpi;
-        },
-    };
+    const rendered = window.batch.raster.results[0];
+    const page = rendered.rendered orelse return rendered.failure orelse error.MissingRenderedPdfPage;
+    if (page.quality == .compatibility_backend) return;
     const owner = scoped.invocation_context;
-    const invocation_alloc = window.allocator();
-    var decoded: ?[]u8 = null;
-    defer if (decoded) |bytes| work.free(bytes);
-    const image: antfly_image.processing.ImageU8 = switch (window.batch) {
-        .raster => |batch| raster: {
-            const rendered = batch.results[0].rendered orelse return;
-            break :raster .{ .data = rendered.bytes, .width = rendered.width, .height = rendered.height, .row_stride_bytes = rendered.stride, .format = .rgba8 };
-        },
-        .encoded => |batch| encoded: {
-            const page = batch.results[0].rendered orelse return;
-            if (!std.mem.eql(u8, page.mime(), "image/png")) return;
-            const raster = try antfly_image.png.decodeRgba(work, page.encoded);
-            decoded = raster.rgba;
-            break :encoded .{ .data = raster.rgba, .width = raster.width, .height = raster.height, .format = .rgba8 };
-        },
-    };
-    const stride = try image.rowStride();
+    const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
-    const plan = (try ruled.plan(work, image.data, image.width, image.height, stride, limit, owner)) orelse
-        (try recovery.plan(image.data, image.width, image.height, stride, limit, owner)) orelse return;
+    const plan = (try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner)) orelse
+        (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return;
     req.source_parts_json = window.planned_parts_json[0];
+    // Size the reader transport independently of the full planning raster.
+    // The crop buffer is charged to work. Its provider borrows the idle
+    // window credit and admits only the remaining wire and callback peak.
+    if (!borrowed) req.media = &.{.{ .bytes = "x", .mime_type = "image/png" }};
+    const memory = try assetProviderInvocationMemory(runtime, scoped, work, &.{req});
+    const encoded_cap = if (borrowed) 0 else @min(policy.pdfAttachmentLimit(), try memory.attachment_transport.maxRawBytesForLimits("image/png".len, 1, policy.max_bytes, std.math.maxInt(usize)));
     var text = std.ArrayList(u8).empty;
     defer text.deinit(work);
     var evidence: [recovery.max_regions]document_extraction_mod.TextRegion = undefined;
@@ -25620,16 +25607,16 @@ fn recoverTruncatedPdfPage(
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
         const source_box = document_extraction_mod.nativeRasterBboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
-            dpi,
-            image.width,
-            image.height,
+            page.effective_dpi,
+            page.width,
+            page.height,
             unit.page_rotation,
             box.rasterBbox(),
         ) orelse return;
         const width = box.right - box.left;
         const height = box.bottom - box.top;
         const start = @as(usize, box.top) * stride + @as(usize, box.left) * 4;
-        const bytes = image.data[start..][0..(@as(usize, height - 1) * stride + @as(usize, width) * 4)];
+        const bytes = page.bytes[start..][0..(@as(usize, height - 1) * stride + @as(usize, width) * 4)];
         const id = try std.fmt.allocPrint(work, "{s}/crop/{d}-{d}-{d}-{d}", .{ unit.unit_id, box.left, box.top, box.right, box.bottom });
         defer work.free(id);
         req.item_id = id;
@@ -25648,7 +25635,7 @@ fn recoverTruncatedPdfPage(
             }
             raster[0] = .{ .bytes = tight, .width = width, .height = height, .stride_bytes = row_len, .item_id = id, .source_fingerprint = fingerprint, .page_number = unit.page_number };
         } else {
-            encoded = antfly_image.png.encodeRgbaViewWithOptions(work, work, .{ .data = bytes, .width = width, .height = height, .row_stride_bytes = stride, .format = .rgba8 }, .{ .max_output_bytes = window.page_output_bytes_cap, .cancellation = .{ .context = &owner, .is_cancelled_fn = regionEncodeCancelled } }) catch |err| switch (err) {
+            encoded = antfly_image.png.encodeRgbaViewWithOptions(work, work, .{ .data = bytes, .width = width, .height = height, .row_stride_bytes = stride, .format = .rgba8 }, .{ .max_output_bytes = encoded_cap, .cancellation = .{ .context = &owner, .is_cancelled_fn = regionEncodeCancelled } }) catch |err| switch (err) {
                 error.ImageTooLarge => return,
                 else => return err,
             };
@@ -25656,11 +25643,16 @@ fn recoverTruncatedPdfPage(
             req.media = &media;
         }
         validateRuntimeGeneratedTextRequest(policy, req, if (borrowed) raster[0].bytes.len else 0, @as(u64, width) * height) catch return;
+        const extra_wire = if (borrowed) 0 else (try memory.attachment_transport.batchPeakResidentSize(encoded.?.len, "image/png".len, 1)) - encoded.?.len;
+        const required = std.math.add(usize, memory.allocator_limit_bytes, extra_wire) catch return error.DocumentExtractionWorkingSetTooLarge;
+        var invocation = try PdfWindowConsumerLease.init(window.lease.backing_alloc, window.lease.manager, window.lease, required);
+        defer invocation.deinit();
+        const invocation_alloc = invocation.allocator();
+        if (borrowed) try checkAssetProviderInvocation(runtime, scoped, invocation_alloc, &.{req});
         retry_after_ms = null;
         var batch = (if (borrowed) assetProducerProduceBorrowedRasterBatchReportedGuarded(runtime, scoped, invocation_alloc, &.{req}, &raster) else assetProducerProduceBatchReportedGuarded(runtime, scoped, invocation_alloc, &.{req})) catch |err| {
-            if (err == error.OutOfMemory and window.lease.output_limit.limit_exceeded.load(.acquire)) return error.DocumentExtractionWorkingSetTooLarge;
             if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
-            return err;
+            return invocation.mapError(err);
         };
         defer batch.deinit(invocation_alloc);
         batch.validateForRequests(&.{req}) catch return;
@@ -25696,9 +25688,7 @@ fn recoverTruncatedPdfPage(
     if (replacement.extraction_warning) |msg| alloc.free(msg);
     replacement.extraction_warning = null;
     replacement.ocr_render_policy = document_extraction_mod.renderPolicy(recovery_config);
-    switch (window.batch) {
-        inline else => |batch| try recordRuntimePdfOcrPage(alloc, &replacement, batch.results[0].rendered.?),
-    }
+    try recordRuntimePdfOcrPage(alloc, &replacement, page);
     var validated = RuntimeParsedGeneratedUnitText{ .text = try alloc.dupe(u8, text.items) };
     defer validated.deinit(alloc);
     try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, "ocr_text_regions", "completed", .ocr, .structured_reader, config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(config), .corroborated);
