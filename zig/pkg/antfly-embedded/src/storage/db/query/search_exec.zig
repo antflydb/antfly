@@ -18979,6 +18979,12 @@ fn searchDenseInternal(
                 },
                 else => return err,
             };
+            if (bench_query_profile) std.log.info("antfly_bench_dense_rerank exact_vectors={d} artifact_vectors_loaded={d} mapped_requests={d} resort_ns={d}", .{
+                profiled.profile.exact_vectors_scored,
+                profiled.profile.rerank_artifact_vectors_loaded,
+                profiled.profile.rerank_read_mapped_requests,
+                profiled.profile.rerank_resort_ns,
+            });
             profile.hbc_runtime_txn_ns = profiled.profile.runtime_txn_ns;
             profile.hbc_admission_wait_ns = profiled.profile.admission_wait_ns;
             profile.hbc_scan_admission_wait_ns = profiled.profile.scan_admission_wait_ns;
