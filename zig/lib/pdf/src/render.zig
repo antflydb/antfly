@@ -123,6 +123,7 @@ pub fn renderPageContentPngInBoxRotatedCancelable(
 /// render operation. `stride` is explicit so transport code does not need to
 /// infer layout from the pixel format.
 pub const RgbaCanvas = struct {
+    compatibility_transform: ?@import("pdf_values").PageRasterTransform = null,
     rgba: []u8,
     width: usize,
     height: usize,
