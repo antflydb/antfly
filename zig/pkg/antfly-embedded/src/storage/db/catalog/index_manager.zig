@@ -11887,6 +11887,17 @@ pub const IndexManager = struct {
     // resumes on the next maintenance pass.
     const dense_link_repair_max_nodes: usize = 4096;
 
+    /// The caller has pinned a clean catalog entry with serving checkpoint debt.
+    /// Sealing the WAL and publishing CURRENT both change the files a native
+    /// backup must pin. Keep the backup -> index lock order of completion.
+    pub fn advanceDenseServingCheckpoint(self: *IndexManager, entry: *DenseIndex) !bool {
+        if (!self.native_backup_pin_mu.tryLock()) return true;
+        defer self.native_backup_pin_mu.unlock();
+        if (!entry.apply_mutex.tryLock()) return true;
+        defer entry.apply_mutex.unlock();
+        return entry.index.advanceServingCheckpoint();
+    }
+
     /// Completion-only lane: never admits a new build or performs optional
     /// tree repair. A busy mutation owner keeps the notification pending.
     pub fn publishCompletedDensePostingCheckpoints(self: *IndexManager) !OnlineVectorBlockPublicationResult {
