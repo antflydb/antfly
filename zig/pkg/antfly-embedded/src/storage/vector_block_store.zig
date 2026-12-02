@@ -22,8 +22,9 @@
 
 const std = @import("std");
 
-/// Test-only count at the corpus-work boundary, including failed builds.
 pub const recovery = @import("vector_block_recovery.zig");
+
+/// Test-only count at the corpus-work boundary, including failed builds.
 pub var test_native_base_build_attempts: std.atomic.Value(usize) = .init(0);
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -7371,4 +7372,10 @@ test "storage.vector_block_store offline recovery requires the original artifact
     const original = try tmp.dir.readFileAlloc(io, "damaged.afvb", a, .unlimited);
     defer a.free(original);
     try std.testing.expectEqualSlices(u8, broken, original);
+
+    // Inspecting an intact block needs no buffer proportional to file size.
+    var no_heap = std.heap.FixedBufferAllocator.init(&.{});
+    try std.testing.expectError(error.BlockAlreadyHealthy, recovery.recover(no_heap.allocator(), io, output, dir, dir, input));
+    try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = "" });
+    try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
 }

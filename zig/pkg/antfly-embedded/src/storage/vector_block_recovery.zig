@@ -32,7 +32,6 @@ const Damage = struct {
 
 const Plan = struct {
     alloc: Allocator,
-    bytes: []u8,
     damage: std.ArrayList(Damage) = .empty,
     by_digest: std.AutoHashMapUnmanaged(payload.Digest, ?[]u8) = .empty,
     remaining: usize = 0,
@@ -44,8 +43,7 @@ const Plan = struct {
         self.by_digest.deinit(self.alloc);
     }
 
-    fn inspect(self: *Plan) !void {
-        const reader = try block.Reader.init(self.bytes);
+    fn inspect(self: *Plan, reader: block.Reader) !void {
         if (reader.encoding != .float32) return error.ExpectedFloat32SourceBlock;
         for (0..reader.count) |i| {
             _ = reader.entryAt(i) catch |err| {
@@ -67,8 +65,8 @@ const Plan = struct {
         }.less);
     }
 
-    fn consume(self: *Plan, reader: block.Reader, references: bool) !void {
-        if (references) {
+    fn consume(self: *Plan, io: std.Io, reader: block.Reader, output: ?std.Io.File) !void {
+        const staged = output orelse {
             if (reader.encoding != .artifact_reference) return;
             for (0..reader.count) |i| {
                 const found = try reader.locationAt(i);
@@ -82,7 +80,7 @@ const Plan = struct {
                 } else key.* = try self.alloc.dupe(u8, ref.key);
             }
             return;
-        }
+        };
         if (reader.encoding != .float32) return;
         for (0..reader.count) |i| {
             if (self.remaining == 0) break;
@@ -109,14 +107,14 @@ const Plan = struct {
                 defer self.alloc.free(envelope);
                 const reference = try payload.Reference.forArtifact(key, envelope);
                 if (!std.mem.eql(u8, &reference.digest, &d.digest)) continue;
-                @memcpy(self.bytes[d.offset..][0..d.len], donor.value.vector.bytes);
+                try staged.writePositionalAll(io, donor.value.vector.bytes, d.offset);
                 d.recovered = true;
                 self.remaining -= 1;
             }
         }
     }
 
-    fn scan(self: *Plan, io: std.Io, dirname: []const u8, references: bool) !void {
+    fn scan(self: *Plan, io: std.Io, dirname: []const u8, output: ?std.Io.File) !void {
         var dir = try std.Io.Dir.cwd().openDir(io, dirname, .{ .iterate = true });
         defer dir.close(io);
         var files = dir.iterate();
@@ -125,33 +123,53 @@ const Plan = struct {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".afvb")) continue;
             const file = try dir.openFile(io, entry.name, .{});
             defer file.close(io);
-            const length = std.math.cast(usize, try file.length(io)) orelse return error.FileTooBig;
-            var mapping = try file.createMemoryMap(io, .{ .len = length, .protection = .{ .read = true }, .populate = false });
+            var mapping = try mapBlock(io, file);
             defer mapping.destroy(io);
-            try self.consume(try block.Reader.init(mapping.memory), references);
+            try self.consume(io, try block.Reader.init(mapping.memory), output);
         }
     }
 };
 
-/// Inputs may be read-only snapshots. Publication creates a new file and
-/// fails if the destination exists, including when it is the damaged input.
+fn mapBlock(io: std.Io, file: std.Io.File) !std.Io.File.MemoryMap {
+    const length = std.math.cast(usize, try file.length(io)) orelse return error.FileTooBig;
+    if (length == 0) return error.CorruptedVectorBlock;
+    return file.createMemoryMap(io, .{ .len = length, .protection = .{ .read = true }, .populate = false });
+}
+
+/// Inputs may be read-only snapshots. Patch a temporary file through its own
+/// descriptor and verify it before publishing it at a previously unused name.
 pub fn recover(alloc: Allocator, io: std.Io, target: []const u8, references: []const u8, donors: []const u8, output: []const u8) !usize {
     const cwd = std.Io.Dir.cwd();
-    const bytes = try cwd.readFileAlloc(io, target, alloc, .unlimited);
-    defer alloc.free(bytes);
-    var plan = Plan{ .alloc = alloc, .bytes = bytes };
+    const input = try cwd.openFile(io, target, .{});
+    defer input.close(io);
+    var original = try mapBlock(io, input);
+    defer original.destroy(io);
+    var plan = Plan{ .alloc = alloc };
     defer plan.deinit();
-    try plan.inspect();
+    try plan.inspect(try block.Reader.init(original.memory));
     if (plan.remaining == 0) return error.BlockAlreadyHealthy;
-    try plan.scan(io, references, true);
-    try plan.scan(io, donors, false);
-    if (plan.remaining != 0) return error.NoAuthenticatedVectorDonor;
-    const verified = try block.Reader.init(bytes);
-    for (0..verified.count) |i| _ = try verified.entryAt(i);
-    var out = try cwd.createFileAtomic(io, output, .{ .replace = false, .permissions = .fromMode(0o600) });
-    defer out.deinit(io);
-    try out.file.writeStreamingAll(io, bytes);
-    try out.file.sync(io);
-    try out.link(io);
+    try plan.scan(io, references, null);
+
+    var dir = try cwd.openDir(io, std.fs.path.dirname(output) orelse ".", .{});
+    defer dir.close(io);
+    var nonce: u64 = undefined;
+    io.random(std.mem.asBytes(&nonce));
+    const temporary: []const u8 = ".recover-" ++ std.fmt.hex(nonce);
+    const destination = std.fs.path.basename(output);
+    if (std.mem.eql(u8, temporary, destination)) return error.PathAlreadyExists;
+    const staged = try dir.createFile(io, temporary, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer dir.deleteFile(io, temporary) catch {};
+    {
+        defer staged.close(io);
+        try staged.writeStreamingAll(io, original.memory);
+        try plan.scan(io, donors, staged);
+        if (plan.remaining != 0) return error.NoAuthenticatedVectorDonor;
+        var mapping = try mapBlock(io, staged);
+        defer mapping.destroy(io);
+        const verified = try block.Reader.init(mapping.memory);
+        for (0..verified.count) |i| _ = try verified.entryAt(i);
+        try staged.sync(io);
+    }
+    try dir.renamePreserve(temporary, dir, destination, io);
     return plan.damage.items.len;
 }
