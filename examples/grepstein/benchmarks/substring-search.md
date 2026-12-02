@@ -88,4 +88,9 @@ python examples/grepstein/benchmark_artifact_grep.py /path/to/antfly /path/to/an
 
 Use `--previous-server /path/to/affected/antfly` to reproduce the prior named
 index load failure, reopen the same database using the supplied fixed binary,
-and check both indexes with scan fallback disabled.
+and check both indexes with scan fallback disabled. The local immediate-restart
+trial recovered both indexes automatically and returned the same grep output
+as exhaustive matching. On the affected startup path, maintenance reported
+zero repair runs even though the runtime knew the old generation needed a
+rebuild. The new scheduler starts periodic bounded discovery after its first
+configured interval even if the initial repair notification was missed.
