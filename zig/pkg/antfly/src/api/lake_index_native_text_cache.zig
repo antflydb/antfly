@@ -427,6 +427,7 @@ const Entry = struct {
     identities: @import("lake_index_text_predicate.zig").Identities = undefined,
     analysis: local.introducer.TextAnalysisConfig = .{},
     selected_field: ?[]const u8 = null,
+    value_projection_scope: local.storage_db_catalog_index_manager.ValueProjectionScope = .none,
     stored_projection_fields: []const []const u8 = &.{},
     schema: ?local.storage_schema.TableSchema = null,
     name: []const u8 = "",
@@ -468,6 +469,7 @@ const Entry = struct {
         if (config == .object) if (config.object.get("field")) |field| {
             if (field == .string) self.selected_field = field.string;
         };
+        self.value_projection_scope = corpus.valueProjectionScope(root.binding.index_config_hash, self.selected_field);
         self.name = try a.dupe(u8, name);
         const masked = root.physical_documents != null;
         self.masked = masked;
@@ -735,7 +737,7 @@ const Entry = struct {
         }
     };
     fn source(self: *Entry, store: stores.ArtifactStore, cached: artifacts.CachedRead, context: Context, cancellation: Cancellation) !local.storage_db_query_search_exec.PinnedTextSource {
-        if (!self.seekable) return .{ .snapshot = self.writer.?.acquireSnapshot(), .name = self.name, .text_analysis = self.analysis, .runtime_schema = self.schema, .selected_field = self.selected_field, .stored_projection_fields = self.stored_projection_fields, .provider_metadata = &self.identities, .logical_tie_rank = self.identities.tie_rank, .owner = self, .release_owner = releaseSource };
+        if (!self.seekable) return .{ .snapshot = self.writer.?.acquireSnapshot(), .name = self.name, .text_analysis = self.analysis, .runtime_schema = self.schema, .selected_field = self.selected_field, .value_projection_scope = self.value_projection_scope, .stored_projection_fields = self.stored_projection_fields, .provider_metadata = &self.identities, .logical_tie_rank = self.identities.tie_rank, .owner = self, .release_owner = releaseSource };
         const lease = self.allocator.create(QueryLease) catch return error.NativeLakeTextCacheBusy;
         errdefer self.allocator.destroy(lease);
         lease.* = .{ .entry = self, .statistics = .{ .domain = self.domain, .global = null, .segments = &.{}, .read = undefined }, .read = .{ .store = store, .cache = cached, .context = context, .cancellation = cancellation, .resource_manager = self.resource_manager, .descriptors = if (self.descriptors.count() != 0) &self.descriptors else null } };
@@ -744,7 +746,7 @@ const Entry = struct {
             lease.statistics = .{ .read = lease.read, .domain = self.domain, .global = self.term_statistics, .segments = self.segment_summaries, .directory = self.term_directory, .identities = self.statistics_identities, .ordinals = self.statistics_ordinals, .routing = self.statistics_routing, .allocator = self.allocator, .partial_inventory = self.identities.partial_inventory };
             snapshot.text_statistics = lease.statistics.interface();
         }
-        return .{ .read_context = &lease.read, .snapshot = snapshot, .name = self.name, .text_analysis = self.analysis, .runtime_schema = self.schema, .selected_field = self.selected_field, .stored_projection_fields = self.stored_projection_fields, .provider_metadata = &self.identities, .logical_tie_rank = self.identities.tie_rank, .owner = lease, .release_owner = QueryLease.release };
+        return .{ .read_context = &lease.read, .snapshot = snapshot, .name = self.name, .text_analysis = self.analysis, .runtime_schema = self.schema, .selected_field = self.selected_field, .value_projection_scope = self.value_projection_scope, .stored_projection_fields = self.stored_projection_fields, .provider_metadata = &self.identities, .logical_tie_rank = self.identities.tie_rank, .owner = lease, .release_owner = QueryLease.release };
     }
     fn releaseSource(raw: *anyopaque) void {
         const self: *Entry = @ptrCast(@alignCast(raw));

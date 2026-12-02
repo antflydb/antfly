@@ -77,6 +77,9 @@ follow the request's original-value verification policy. An older native
 generation that predates the additional postings requires an index rebuild
 from the stored artifacts before the new planner can serve it. Rebuilding
 postings reuses published extraction units, including their existing OCR text.
+External lake builds version the affected sidecar binding so incremental builds
+cannot reuse older selected-field segments. Retained lake snapshots use their
+original binding to determine whether a predicate requires a scan.
 
 Verification participates in native boolean membership through request-owned
 producers. It occurs before counts, sort windows, cursor boundaries, aggregations,

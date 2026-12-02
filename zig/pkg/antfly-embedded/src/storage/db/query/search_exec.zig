@@ -142,6 +142,10 @@ pub const PinnedTextSource = struct {
             self.allocator.destroy(self);
         }
     };
+    pub fn valueProjectionScope(self: PinnedTextSource) index_manager_mod.ValueProjectionScope {
+        return self.value_projection_scope orelse (if (self.selected_field != null) index_manager_mod.ValueProjectionScope.none else .all);
+    }
+
     /// Consume this pin into shared query ownership. Ranking and deferred
     /// delivery keep the same native document-number space and authority;
     /// only the final owner quiesces the source and releases provider metadata.
@@ -16891,7 +16895,7 @@ pub fn searchTextQuery(
     // The trusted lake coordinator prepared this exact text query once under
     // the pinned index configuration. Borrow its analyzer and syntax identities
     // across windows; subsequent predicate/key transformations remain local.
-    var value_execution = ValueExecution{ .a = alloc, .scope = text_source.value_projection_scope orelse (if (text_source.selected_field != null) index_manager_mod.ValueProjectionScope.none else .all), .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
+    var value_execution = ValueExecution{ .a = alloc, .scope = text_source.valueProjectionScope(), .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer value_execution.deinit();
     var base_search_query = if (effective_req.text_navigation_plan) |prepared| prepared.query else try textQueryToSearchQueryWithValues(arena_alloc, text_query, text_source.text_analysis, text_source.runtime_schema, &value_execution);
     if (executor.native_key) |native_key| base_search_query = try projectTextQueryKeys(arena_alloc, executor.ctx, native_key, base_search_query);

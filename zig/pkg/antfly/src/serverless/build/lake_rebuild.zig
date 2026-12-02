@@ -406,15 +406,23 @@ pub fn desiredArtifactsFromTableDefinitionAlloc(
     };
     const text_specs = try lakeTextIndexSpecsAlloc(alloc, index_root, allow_default);
     defer freeLakeTextIndexSpecs(alloc, text_specs);
-    const declared_text_revision = if (text_specs.len != 0) try declaredTextProjectionRevision(alloc, table.schema_json) else 0;
+    const runtime = if (text_specs.len != 0) try declaredTextSchema(alloc, table.schema_json) else null;
+    defer if (runtime) |schema| physical_schema.freeSchema(alloc, schema);
+    const declared_text_revision = declaredTextProjectionRevision(runtime);
     for (text_specs) |spec| {
         const text_column = try textColumnFromIndexConfigAlloc(alloc, spec.config_json);
         defer alloc.free(text_column);
         const selected = try std.json.parseFromSlice(std.json.Value, alloc, spec.config_json, .{});
         defer selected.deinit();
         const whole_document = !textConfigSelectsField(selected.value);
-        const index_hash = try indexConfigHashAlloc(alloc, if (whole_document and declared_text_revision == 3) "text-document-policy-v3" else if (whole_document and declared_text_revision == 2) "text-declared-sources-v2" else "text", spec.name, spec.config_json, &[_][]const u8{text_column});
-        defer alloc.free(index_hash);
+        const base_hash = try indexConfigHashAlloc(alloc, if (whole_document and declared_text_revision == 3) "text-document-policy-v3" else if (whole_document and declared_text_revision == 2) "text-declared-sources-v2" else "text", spec.name, spec.config_json, &[_][]const u8{text_column});
+        defer alloc.free(base_hash);
+        // This binding feeds both publication planning and incremental file reuse.
+        const selected_field = selected.value.object.get("field");
+        const selected_values = runtime != null and selected_field != null and selected_field.? == .string and
+            @import("antfly_local_sources").storage_db_document_mapper.SelectedValueFields.resolve(runtime.?, selected_field.?.string).requiresWitness();
+        const index_hash = if (selected_values) try std.mem.concat(alloc, u8, &.{ selected_value_binding_prefix, base_hash }) else base_hash;
+        defer if (selected_values) alloc.free(index_hash);
         try appendDesiredArtifactAlloc(alloc, &artifacts, source, .{
             .name = spec.name,
             .sidecar_kind = .text,
@@ -1497,18 +1505,23 @@ fn textConfigSelectsField(config: std.json.Value) bool {
     };
     return false;
 }
-fn declaredTextProjectionRevision(a: Allocator, raw: []const u8) !u8 {
-    if (raw.len == 0) return 0;
+pub const selected_value_binding_prefix = "selected-values-v1:";
+const physical_schema = @import("antfly_local_sources").storage_schema;
+
+fn declaredTextSchema(a: Allocator, raw: []const u8) !?physical_schema.TableSchema {
+    if (raw.len == 0) return null;
     const value = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     defer value.deinit();
-    if (value.value != .object or (!value.value.object.contains("dynamic_templates") and !value.value.object.contains("document_schemas"))) return 0;
+    if (value.value != .object or (!value.value.object.contains("dynamic_templates") and !value.value.object.contains("document_schemas"))) return null;
     const schema = @import("antfly_local_sources").schema_mod;
     var parsed = try schema.parseValidatedTableSchema(a, raw);
     defer parsed.deinit(a);
-    const runtime = try schema.deriveRuntimeTableSchema(a, parsed);
-    defer @import("antfly_local_sources").storage_schema.freeSchema(a, runtime);
-    const physical = @import("antfly_local_sources").storage_schema;
-    return if (physical.hasCrossDocumentTextExclusions(runtime)) 3 else if (physical.hasHistoricalDeclaredTextExclusions(runtime)) 2 else 0;
+    return try schema.deriveRuntimeTableSchema(a, parsed);
+}
+
+fn declaredTextProjectionRevision(schema: ?physical_schema.TableSchema) u8 {
+    const runtime = schema orelse return 0;
+    return if (physical_schema.hasCrossDocumentTextExclusions(runtime)) 3 else if (physical_schema.hasHistoricalDeclaredTextExclusions(runtime)) 2 else 0;
 }
 
 fn indexConfigHashAlloc(
@@ -3513,8 +3526,14 @@ test "external lake global frontier declared text policy fences only affected bi
     for ([_][]const u8{ "body_text", "vectors" }) |name| {
         try std.testing.expectEqualStrings(before.find(name).?.binding.index_config_hash, after.find(name).?.binding.index_config_hash);
     }
-    try std.testing.expectEqual(@as(u8, 0), try declaredTextProjectionRevision(a, unaffected));
-    try std.testing.expectEqual(@as(u8, 2), try declaredTextProjectionRevision(a, affected));
+    const with_values =
+        \\{"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-types":["text","substring"]}}}}}}
+    ;
+    var upgraded = try desiredArtifactsFromTableDefinitionAlloc(a, source, .{ .table_name = "archive", .schema_json = with_values, .indexes_json = indexes });
+    defer upgraded.deinit(a);
+    try std.testing.expect(std.mem.startsWith(u8, upgraded.find("body_text").?.binding.index_config_hash, selected_value_binding_prefix));
+    try std.testing.expect(!std.mem.startsWith(u8, before.find("body_text").?.binding.index_config_hash, selected_value_binding_prefix));
+    try std.testing.expectEqualStrings(before.find("all_text").?.binding.index_config_hash, upgraded.find("all_text").?.binding.index_config_hash);
 }
 
 test "serverless lake recent segment work follows canonical dense and sparse index kinds" {

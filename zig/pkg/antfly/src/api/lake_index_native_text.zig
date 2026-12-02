@@ -43,6 +43,22 @@ pub const metadata_version: u16 = 17;
 pub fn supportsBuildMetadata(version: u16) bool {
     return version == metadata_version;
 }
+const binding_prefix = "native-text-corpus-v12:";
+
+pub fn valueProjectionScope(binding_hash: []const u8, field: ?[]const u8) local.storage_db_catalog_index_manager.ValueProjectionScope {
+    const path = field orelse return .all;
+    return if (std.mem.startsWith(u8, binding_hash, binding_prefix ++ rebuild.selected_value_binding_prefix)) .{ .only = path } else .none;
+}
+
+test "external lake global frontier selected value postings require a versioned binding" {
+    const current = valueProjectionScope(binding_prefix ++ rebuild.selected_value_binding_prefix ++ "hash", "body");
+    try std.testing.expect(current.permits("body"));
+    try std.testing.expect(!current.permits("other"));
+    const legacy = valueProjectionScope(binding_prefix ++ "hash", "body");
+    try std.testing.expect(!current.intersect(legacy).permits("body"));
+    try std.testing.expect(current.intersect(valueProjectionScope(binding_prefix ++ "hash", null)).permits("body"));
+}
+
 pub const max_root_bytes = 4 * 1024 * 1024;
 pub const max_segments = 262144;
 /// Source duplication is an explicit per-index policy. The complete config
@@ -1171,7 +1187,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             for (paths, runtime.relational_columns) |*path, column| path.* = column.name;
             binding.column_bindings = paths;
         }
-        binding.index_config_hash = try std.fmt.allocPrint(ca, "native-text-corpus-v12:{s}", .{want.binding.index_config_hash});
+        binding.index_config_hash = try std.mem.concat(ca, u8, &.{ binding_prefix, want.binding.index_config_hash });
         const recipe = try sourceRecipe(ca, table, spec.config_json, store_source);
         const prior = for (reusable) |declaration| {
             if (declaration.artifact.kind == .text_segment and declaration.artifact.metadata_version == metadata_version and std.mem.eql(u8, declaration.name, want.name) and rebuild.bindingsEqual(declaration.binding, binding)) break declaration;

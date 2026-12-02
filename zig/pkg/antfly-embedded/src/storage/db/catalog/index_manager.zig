@@ -1443,6 +1443,14 @@ pub const ValueProjectionScope = union(enum) {
         };
     }
 
+    pub fn intersect(self: ValueProjectionScope, other: ValueProjectionScope) ValueProjectionScope {
+        return switch (other) {
+            .all => self,
+            .none => .none,
+            .only => |field| self.restrict(field),
+        };
+    }
+
     fn restrict(self: ValueProjectionScope, field: ?[]const u8) ValueProjectionScope {
         const path = field orelse return self;
         return if (self.permits(path)) .{ .only = path } else .none;
@@ -37602,6 +37610,10 @@ fn selectedTextFieldForArtifactKey(
     default_field: ?[]const u8,
     key: []const u8,
 ) ?[]const u8 {
+    // Single-source membership is established before projection. Privacy
+    // projection has already translated the artifact key to its primary ID.
+    if (source_artifact_names.len == 1 and source_selected_fields.len == 1)
+        return source_selected_fields[0] orelse default_field;
     for (source_artifact_names, 0..) |artifact_name, i| {
         if (!internal_keys.matchesChunkArtifactName(key, artifact_name) and
             !internal_keys.matchesAssetArtifactName(key, artifact_name)) continue;
@@ -42313,7 +42325,7 @@ const TextProjectionProvenance = struct {
     // Semantic revisions belong to durable generation identity, independently
     // of public schema versions and the metadata codec's envelope version.
     fn fromRuntimeSchemaRevision(alloc: Allocator, cfg: types.IndexConfig, schema: ?schema_mod.TableSchema, named_autocomplete_revision: u32) !TextProjectionProvenance {
-        return fromRuntimeSchemaSemantics(alloc, cfg, schema, named_autocomplete_revision, 5);
+        return fromRuntimeSchemaSemantics(alloc, cfg, schema, named_autocomplete_revision, 6);
     }
     fn fromRuntimeSchemaSemantics(alloc: Allocator, cfg: types.IndexConfig, schema: ?schema_mod.TableSchema, named_autocomplete_revision: u32, semantics_revision: u32) !TextProjectionProvenance {
         // Field-selective projection uses the second semantic witness. Give
@@ -42394,6 +42406,11 @@ const TextProjectionProvenance = struct {
             std.mem.writeInt(u64, &witness, schema_fingerprint, .little);
             schema_fingerprint = std.hash.Wyhash.hash(0x415453454c560001, &witness);
         }
+        if (semantics_revision >= 6 and selection.privacy_field_override) {
+            var witness: [8]u8 = undefined;
+            std.mem.writeInt(u64, &witness, schema_fingerprint, .little);
+            schema_fingerprint = std.hash.Wyhash.hash(0x4154505249560001, &witness);
+        }
         return .{
             .coverage_generation = coverageGenerationForConfig(cfg),
             .index_config_hash = types.indexConfigHash(cfg),
@@ -42468,6 +42485,7 @@ fn usesNamedAutocomplete(alloc: Allocator, cfg: types.IndexConfig, schema: ?sche
 const SelectedProjectionPolicy = struct {
     selects_field: bool = false,
     requires_value_witness: bool = false,
+    privacy_field_override: bool = false,
 
     fn observe(self: *@This(), field: ?[]const u8, schema: ?schema_mod.TableSchema) void {
         const path = field orelse return;
@@ -42482,6 +42500,10 @@ fn selectedProjectionPolicy(alloc: Allocator, raw: []const u8, schema: ?schema_m
     const config = try parseTextConfig(alloc, raw);
     defer config.deinit(alloc);
     var policy: SelectedProjectionPolicy = .{};
+    if (config.source_artifact_names.len == 1 and @import("../../../privacy/document.zig").isProtectedArtifactName(config.source_artifact_names[0])) {
+        if (config.source_selected_fields[0]) |override|
+            policy.privacy_field_override = !std.mem.eql(u8, config.selected_field orelse "", override);
+    }
     if (config.source_selected_fields.len == 0) policy.observe(config.selected_field, schema);
     for (config.source_selected_fields) |override| policy.observe(override orelse config.selected_field, schema);
     return policy;
@@ -42536,7 +42558,7 @@ fn ensureTextProjectionProvenance(
             // empty-generation paths. Healthy opens never derive old schemas.
             const schemaless = try embeddedSchemalessProjectionWitness(alloc, cfg, runtime_schema, expected);
             if (!schemaless.eql(expected) and witness.eql(schemaless)) return error.TextProjectionUpgradeRequired;
-            inline for (0..5) |minor| {
+            inline for (0..6) |minor| {
                 const prior = try TextProjectionProvenance.fromRuntimeSchemaSemantics(alloc, cfg, runtime_schema, 2, minor);
                 if (!prior.eql(expected) and witness.eql(prior)) return error.TextProjectionUpgradeRequired;
             }
@@ -58878,6 +58900,10 @@ test "privacy text projection retains primary identity and removes private recei
     const root = (try std.json.parseFromSlice(std.json.Value, a, raw, .{})).value;
     const projected = try privacyTextSourceDoc(a, .{ .key = key, .root = root, .stored_data = raw, .typed_source = root, .doc_ordinal = 7, .schema_less_fast_projection = true });
     try std.testing.expectEqualStrings("doc:Éva", projected.key);
+    try std.testing.expectEqualStrings("body", selectedTextFieldForArtifactKey(&.{name}, &.{"body"}, "ignored", projected.key).?);
+    const cfg: types.IndexConfig = .{ .name = "protected", .kind = .full_text, .config_json = try std.json.Stringify.valueAlloc(a, .{ .sources = .{.{ .artifact = name, .field = "body" }} }, .{}) };
+    const old = try TextProjectionProvenance.fromRuntimeSchemaSemantics(a, cfg, null, 2, 5);
+    try std.testing.expect(!old.eql(try TextProjectionProvenance.fromRuntimeSchema(a, cfg, null)));
     try std.testing.expect(!projected.root.object.contains("_privacy"));
     try std.testing.expect(!projected.typed_source.?.object.contains("_privacy"));
     try std.testing.expect(std.mem.indexOf(u8, projected.stored_data, "private") == null);
