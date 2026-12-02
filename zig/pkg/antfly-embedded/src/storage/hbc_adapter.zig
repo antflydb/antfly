@@ -10463,15 +10463,26 @@ pub const HBCIndex = struct {
         });
     }
 
-    /// Admission hint from the immutable serving generation. Checking both
-    /// recovered mutations and dead scan rows keeps small healthy chains on
-    /// their ordinary idle policy. This never affects queryability.
-    pub fn servingCheckpointDue(self: *HBCIndex) bool {
-        if (!self.experimentalPostingWalAuthoritative() or self.generationRepairPending()) return false;
-        const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse return false;
-        defer generation.release();
+    /// Resident activation only needs a hint. An overlay collapse may hold
+    /// the generation lock while moving a large map; let the owner recheck.
+    pub fn tryServingCheckpointDue(self: *HBCIndex) ?bool {
+        if (!self.experimental_posting_read_generation_mu.tryLock()) return null;
+        defer self.experimental_posting_read_generation_mu.unlock();
+        return self.servingCheckpointDueLocked();
+    }
+
+    fn servingCheckpointDue(self: *HBCIndex) bool {
+        lockAtomic(&self.experimental_posting_read_generation_mu);
+        defer self.experimental_posting_read_generation_mu.unlock();
+        return self.servingCheckpointDueLocked();
+    }
+
+    fn servingCheckpointDueLocked(self: *HBCIndex) bool {
+        if (!self.experimentalPostingWalAuthoritative() or !self.experimentalPostingReadsEnabled() or self.generationRepairPending()) return false;
+        const generation = self.experimental_posting_read_generation orelse return false;
+        if (generation.wal_committed_bytes.load(.acquire) < managedPostingIdleCheckpointWalBytes) return false;
         const root = experimentalPostingRootState(generation) orelse return false;
-        return root.compact_obsolete_scans and generation.wal_committed_bytes.load(.acquire) >= managedPostingIdleCheckpointWalBytes;
+        return root.compact_obsolete_scans;
     }
 
     /// Caller owns the index apply mutex. Share the normal checkpoint slot,
@@ -28738,7 +28749,15 @@ test "native posting initial acceleration is distinct from later consolidation" 
         defer state.compact_obsolete_scans = old_debt;
         const wal_bytes = serving.wal_committed_bytes.swap(managedPostingIdleCheckpointWalBytes, .acq_rel);
         defer serving.wal_committed_bytes.store(wal_bytes, .release);
-        try std.testing.expect(idx.servingCheckpointDue());
+        {
+            try std.testing.expect(idx.experimental_posting_read_generation_mu.tryLock());
+            defer idx.experimental_posting_read_generation_mu.unlock();
+            try std.testing.expect(idx.tryServingCheckpointDue() == null);
+        }
+        idx.disableExperimentalPostingReads();
+        try std.testing.expectEqual(false, idx.tryServingCheckpointDue().?);
+        idx.experimental_posting_reads_enabled.store(true, .release);
+        try std.testing.expectEqual(true, idx.tryServingCheckpointDue().?);
         const writer = idx.experimental_posting_write_store;
         idx.experimental_posting_write_store = null;
         defer idx.experimental_posting_write_store = writer;

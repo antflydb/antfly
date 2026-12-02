@@ -5913,7 +5913,7 @@ pub const DB = struct {
                 var pin = lease;
                 defer pin.release();
                 for (self.core.index_manager.dense_indexes.items) |*entry| {
-                    if (entry.native_physical_v2 and entry.index.servingCheckpointDue()) {
+                    if (entry.native_physical_v2 and (entry.index.tryServingCheckpointDue() orelse true)) {
                         scheduleNativeProjectionMaintenance(self.async_context);
                         break;
                     }
@@ -76530,7 +76530,7 @@ fn nativeProjectionMaintenanceRound(ctx: *AsyncContext) !bool {
             }
             DB.notifyQueryVisibilityHook(ctx, .publish_blocking);
         }
-        if (entry.native_physical_v2 and entry.index.servingCheckpointDue() and !manager.repairUnavailable(entry.config.name)) {
+        if (entry.native_physical_v2 and (entry.index.tryServingCheckpointDue() orelse true) and !manager.repairUnavailable(entry.config.name)) {
             const retry = manager.advanceDenseServingCheckpoint(entry) catch |err| blk: {
                 std.log.warn("dense serving checkpoint deferred index={s} err={s}", .{ entry.config.name, @errorName(err) });
                 break :blk @import("native_projection_owner.zig").Owner.retryable(err);
