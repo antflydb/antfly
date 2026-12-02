@@ -28,6 +28,40 @@ use the shared fixed-point optimizer. Public and state bindings follow composed
 node mappings through rewrites. Already analyzed graphs can borrow their cached
 analysis and immutable weights during shape specialization.
 
+## Acceptance scope for #1166 and #1771
+
+The baseline is the merged #1404 tree at `9e4af7f847`. The seven entries
+below map the original open requirements to the production callers and
+the evidence for retaining each compatibility route. The [historical
+audit](#issue-closure-audit) records earlier partial implementations.
+
+| Requirement | Production owner and evidence | Limit of the claim |
+| --- | --- | --- |
+| Authoritative storage | The [physical frame](../../../zig/pkg/inference/src/execution/physical_buffers.zig) binds outputs, transfers and workspace. [Device coverage](../../../zig/pkg/inference/src/execution/device_owned_coverage.zig) checks the actual backend, representation, live operands, output publication and workspace. Physical tests hold an output across reuse and reject foreign or unfunded storage. | Opaque MPS scratch stays in compatibility admission. A stateful Metal callback owns its K/V pages and cursor even when the frame supplies the final output range. |
+| Stable CUDA capture | The [bounded decoder](../../../zig/pkg/inference/src/ops/cuda/bounded_decode_graph.zig) and [audio plan](../../../zig/pkg/inference/src/ops/cuda/audio_execution_plan.zig) retain banks through replay. Released T5-small replayed prefixes 1, 8, 32 and 64. Grouped EG2 audio matched eager execution on changed inputs with F32 and source BF16 weights. | A dynamic recording without a declared recipe retains address learning and invalidation. An ordinary scratch address without a stable lease cannot publish a reusable graph. |
+| Runtime state | [Decoder storage](../../../zig/pkg/inference/src/execution/decoder_storage.zig) sets request replay capacity. [Decoder prefill](../../../zig/pkg/inference/src/execution/decoder_prefill.zig) chooses physical chunk geometry. Tests cancel after prefix attachment and retain actual K/V across cache eviction. | A provider that mutates cache pages keeps the mutation and publication authority. |
+| Resident handoffs | [Stage transfer](../../../zig/pkg/inference/src/execution/stage_transfer.zig) chooses peer, upload, download or staged transfer from both providers' capabilities. [Encoder/decoder execution](../../../zig/pkg/inference/src/execution/encoder_decoder_runtime.zig) publishes a requested row or token. T5 gathers all 24 self/cross slots after encoder retirement. | A host-only encoder or decoder ABI requires a host boundary. Explicit final embedding vectors, scores and tokens remain public outputs. |
+| Task orchestration | [Decoder work](../../../zig/pkg/inference/src/execution/decoder_work.zig) and [seq2seq execution](../../../zig/pkg/inference/src/execution/seq2seq_runtime.zig) own submitted work and cache advancement. Tasks supply token, grammar, sampling, stopping and publication semantics. The released fixtures exercise those owners through HTTP. | Capability declines happen before submission. An error after state mutation propagates to the caller. |
+| Deletion and dependencies | The old graph-owned ONNX tensor cache, CUDA-only coverage wrapper and CUDA execution arena/plan files are gone. [ONNX cache names](../../../zig/pkg/inference/src/execution/onnx_kv_cache.zig) now describe the public slots. [Grouped decoder execution](../../../zig/pkg/inference/src/execution/decoder_step_executor.zig) moved from graph to execution. | Moving the grouped executor is an ownership change. The independent interpreter and host ABI adapters still have consumers. |
+| Actual telemetry | [Invocation observation](../../../zig/pkg/inference/src/execution/invocation_observation.zig) samples dispatch, transfers and bytes. [Pending observation](../../../zig/pkg/inference/src/execution/pending_observation.zig) joins callbacks through readback, cancellation and drain and retains the initiating failure. | SDK-private work and exclusive per-request shares of process-wide peaks are unavailable. A submission records a callback return. Only readback or a driver await establishes the corresponding completion. |
+
+Relative to the issue baseline, the deleted graph-owned ONNX cache had
+262 lines, the CUDA coverage wrapper 24, and the old CUDA arena and plan
+170 and 592 respectively, including their tests and headers. The current
+ONNX slot-name contract has 73 lines and owns no tensors. These are file
+deletions and a replacement, measured separately from edits to moved
+executors, generated PTX and packaged binaries.
+
+The exercised workload families are native Whisper Small transcription,
+EmbeddingGemma 2 embeddings and grouped audio, LightOnOCR 0.8B and 4B reading,
+Google Gemma 4 E4B and E2B Q4_0 text/image/audio/video, GLiNER 2.5 extraction,
+DECIDE classification, Qwen3 generation, and imported ONNX T5-small.
+Inkling short text and image fixtures are additional GPU cases. The [serving
+comparisons](#serving-comparisons) identify the device, revision, workload
+and baseline for each result. CPU and Metal results use the M4 Max. CUDA
+hardware results use the DGX Spark GB10. Other devices and unsupported
+model/format combinations require their own qualification.
+
 ## Execution invariants
 
 - Select a backend or specialized candidate using dtype, shape, layout, storage,
