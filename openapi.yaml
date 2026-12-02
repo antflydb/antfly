@@ -26677,15 +26677,29 @@ components:
           type: boolean
           enum:
             - false
+    RetainedQuerySnapshotUnavailableError:
+      type: object
+      additionalProperties: false
+      description: The retained snapshot can no longer serve this continuation. Restart the scan without
+        its snapshot or cursor.
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          enum:
+            - retained_query_snapshot_unavailable
     QueryConflictError:
       oneOf:
         - $ref: '#/components/schemas/HierarchyCursorStaleError'
+        - $ref: '#/components/schemas/RetainedQuerySnapshotUnavailableError'
         - $ref: '#/components/schemas/TopologyChangedError'
         - $ref: '#/components/schemas/DocumentArtifactPublicationFailedError'
       discriminator:
         propertyName: error
         mapping:
           hierarchy_cursor_stale: '#/components/schemas/HierarchyCursorStaleError'
+          retained_query_snapshot_unavailable: '#/components/schemas/RetainedQuerySnapshotUnavailableError'
           topology_changed: '#/components/schemas/TopologyChangedError'
           document_artifact_publication_failed: '#/components/schemas/DocumentArtifactPublicationFailedError'
     UnsupportedHierarchyGroupingError:
@@ -42787,9 +42801,9 @@ components:
         skip_windows:
           type: array
           maxItems: 4096
-          description: Execution-only repair mask for accepted receipts. A sub_index of 4294967295
-            skips all outputs at that ordinal. Other entries skip individual sub-windows. Masks leave
-            recipe and boundary identities unchanged.
+          description: Execution-only repair mask for accepted receipts. A sub_index of 4294967295 skips
+            all outputs at that ordinal. Other entries skip individual sub-windows. Masks leave recipe
+            and boundary identities unchanged.
           items:
             type: object
             required:
@@ -73919,8 +73933,8 @@ components:
           schema:
             $ref: '#/components/schemas/HierarchyCursorStaleError'
     QueryConflict:
-      description: The query's pinned hierarchy or table topology changed, or a requested source artifact
-        failed publication
+      description: The retained query snapshot is unavailable, the pinned hierarchy or table topology
+        changed, or a requested source artifact failed publication
       content:
         application/json:
           schema:
