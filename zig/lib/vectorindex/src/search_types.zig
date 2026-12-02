@@ -185,6 +185,9 @@ pub fn checkCancelled(req: SearchRequest) !void {
     }
 }
 
+pub const NativeLeafMiss = enum { overlay, wal, delta, no_directory, no_row, ineligible, invalid };
+pub const NativeLeafMissCounts = std.EnumArray(NativeLeafMiss, u64);
+
 pub const SearchProfile = struct {
     /// Deterministic float16 screening performed by complete-snapshot search.
     exact_projection_vectors_scored: u64 = 0,
@@ -335,6 +338,7 @@ pub const SearchProfile = struct {
     leaf_payload_missing: u64 = 0,
     native_leaf_scan_hits: u64 = 0,
     native_leaf_scan_fallbacks: u64 = 0,
+    native_leaf_misses: NativeLeafMissCounts = .initFill(0),
     fallback_leaf_score_ns: u64 = 0,
     subgroup_leaves_scored: u64 = 0,
     subgroup_vectors_skipped: u64 = 0,

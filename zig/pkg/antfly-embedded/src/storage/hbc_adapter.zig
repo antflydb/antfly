@@ -2660,6 +2660,7 @@ const ExperimentalPostingReadState = struct {
     /// Lower bound: superseded delta serving rows only. Does not count base
     /// rows, patches, or metadata that a retained generation may still need.
     obsolete_delta_scan_bytes: u64 = 0,
+    compact_obsolete_scans: bool = false,
     row_debts: std.AutoHashMapUnmanaged(u64, NativePostingRowDebt) = .empty,
     row_layouts: std.AutoHashMapUnmanaged(u64, posting_rows.ManifestStats.Layout) = .empty,
     row_debt_deadline_ns: u64 = std.math.maxInt(u64),
@@ -2977,16 +2978,44 @@ const ExperimentalPostingReadState = struct {
     /// to membership, posting flags, or the quantized payload forces the
     /// ordinary resolver path until the next flatten.
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
-        const directory = (try self.resolveLeafScanDirectory(posting_id)) orelse return null;
-        const view = (try directory.get(posting_id)) orelse return null;
-        if (view.member_ids.len != view.count) return null;
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        return self.leafScanViewDiagnosed(posting_id, &reason);
+    }
+
+    fn leafScanViewDiagnosed(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        const directory = (try self.resolveLeafScanDirectory(posting_id, reason)) orelse return null;
+        const view = (try directory.get(posting_id)) orelse {
+            reason.* = .no_row;
+            return null;
+        };
+        if (view.member_ids.len != view.count) {
+            reason.* = .ineligible;
+            return null;
+        }
         return view;
     }
 
-    fn resolveLeafScanDirectory(self: *ExperimentalPostingReadState, posting_id: u64) !?*vectorindex_quantized_directory.VerifiedReader {
-        if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return directory;
-        if (!try self.leafScanEntryUnmodified(posting_id)) return null;
-        return if (self.quantized_directory) |*directory| directory else null;
+    fn resolveLeafScanDirectory(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?*vectorindex_quantized_directory.VerifiedReader {
+        if (self.leaf_scan_shadows_ready) {
+            if (self.walShadowsLeafScan(posting_id)) {
+                reason.* = .wal;
+                return null;
+            }
+            if (self.delta_scan_blocks.getPtr(posting_id)) |block| return &block.directory;
+            if (self.latest_leaf_delta.contains(posting_id)) {
+                reason.* = .delta;
+                return null;
+            }
+        } else {
+            if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return directory;
+            if (!try self.leafScanEntryUnmodified(posting_id)) {
+                reason.* = if (self.walShadowsLeafScan(posting_id)) .wal else if (self.quantized_directory == null) .no_directory else .delta;
+                return null;
+            }
+        }
+        if (self.quantized_directory) |*directory| return directory;
+        reason.* = .no_directory;
+        return null;
     }
 
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
@@ -3051,6 +3080,9 @@ const ExperimentalPostingReadState = struct {
                 try self.delta_scan_blocks.putNoClobber(self.alloc, key.id, .{ .segment_index = index, .directory = directory });
             }
         }
+        var segment_bytes: u64 = 0;
+        for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
+        self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
         self.leaf_scan_shadows_ready = true;
     }
 
@@ -4409,10 +4441,18 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn leafScanViewIfUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?vectorindex_quantized_directory.View {
-        if (!try self.leafScanEntryUnmodified(posting_id)) return null;
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        return self.leafScanViewDiagnosed(posting_id, &reason);
+    }
+
+    fn leafScanViewDiagnosed(self: *ExperimentalPostingReadGeneration, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        if (!try self.leafScanEntryUnmodified(posting_id)) {
+            reason.* = .overlay;
+            return null;
+        }
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
-            if (current.root) |state| return try state.leafScanViewIfUnmodified(posting_id);
+            if (current.root) |state| return try state.leafScanViewDiagnosed(posting_id, reason);
         }
         return error.Corrupted;
     }
@@ -4422,7 +4462,8 @@ const ExperimentalPostingReadGeneration = struct {
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
             if (current.root) |state| {
-                const directory = (try state.resolveLeafScanDirectory(posting_id)) orelse return null;
+                var reason: vectorindex_search_types.NativeLeafMiss = undefined;
+                const directory = (try state.resolveLeafScanDirectory(posting_id, &reason)) orelse return null;
                 return .{ .generation = self, .directory = directory, .entry_index = directory.resolveIndex(posting_id) orelse return null };
             }
         }
@@ -4981,7 +5022,9 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
-            if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
+            if ((self.kind == .full and value.result.segment_len >= managedPostingIdleCheckpointWalBytes and
+                !postingCheckpointRunsInline(self.staging_store.storage)) or
+                @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
                 const readers_started_ns = nowNs();
@@ -5006,7 +5049,7 @@ const ExperimentalPostingCheckpointBuild = struct {
         // root owns its allocator through the last query lease. Tests retain
         // their checked allocator so staged/failing paths get leak coverage.
         const read_alloc = if (builtin.is_test) self.owner_alloc else allocator();
-        const opened = try self.staging_store.openStagedReadersReusing(
+        var opened = try self.staging_store.openStagedReadersReusing(
             read_alloc,
             staged,
             self.covered_source_sequence,
@@ -5017,11 +5060,12 @@ const ExperimentalPostingCheckpointBuild = struct {
             },
             root.retained_segments,
         );
+        defer opened.store.deinit();
         const state = try HBCIndex.loadExperimentalPostingStateFromOpenedOptions(
             read_alloc,
             self.metadata,
             self.resource_manager,
-            opened,
+            &opened,
             self.covered_source_sequence,
             false,
         );
@@ -5206,6 +5250,10 @@ pub const TopologyRebuildStats = struct {
     workspace_bytes: u64,
     elapsed_ns: u64,
 };
+
+fn postingCheckpointRunsInline(storage: lsm_backend.Storage) bool {
+    return builtin.os.tag == .freestanding or storage.requiresForegroundPublication();
+}
 
 fn shouldStartExperimentalPostingCheckpoint(wal_bytes: u64, delta_segment_count: usize) bool {
     // A delta writes only changed tree state, while a max-chain checkpoint
@@ -9672,31 +9720,36 @@ pub const HBCIndex = struct {
         };
     }
 
-    fn openExperimentalPostingStore(self: *HBCIndex) !posting_segment_store_mod.Store {
-        const location: struct { storage: lsm_backend.Storage, root_dir: []const u8 } = switch (self.env_owner) {
+    const PostingStoreLocation = struct {
+        storage: lsm_backend.Storage,
+        root_dir: []const u8,
+        read_only: bool,
+    };
+
+    fn experimentalPostingStoreLocation(self: *const HBCIndex) !PostingStoreLocation {
+        return switch (self.env_owner) {
             .lsm => |handle| .{
                 .storage = handle.backend.storage orelse return error.MissingStorageBackend,
                 .root_dir = handle.backend.root_dir orelse return error.MissingStorageRoot,
+                .read_only = handle.backend.options.backend.read_only,
             },
-            .native => |backend| .{ .storage = backend.storage, .root_dir = backend.root_dir },
+            .native => |backend| .{ .storage = backend.storage, .root_dir = backend.root_dir, .read_only = backend.read_only },
         };
+    }
+
+    fn openExperimentalPostingStore(self: *HBCIndex) !posting_segment_store_mod.Store {
+        const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        if (self.env_owner == .native and self.env_owner.native.read_only) return try posting_segment_store_mod.Store.openReadOnly(self.alloc, location.storage, posting_root);
+        if (location.read_only) return try posting_segment_store_mod.Store.openReadOnly(self.alloc, location.storage, posting_root);
         return try posting_segment_store_mod.Store.open(self.alloc, location.storage, posting_root);
     }
 
     fn openExperimentalPostingStoreWithSegment(self: *HBCIndex, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
-        const location: struct { storage: lsm_backend.Storage, root_dir: []const u8 } = switch (self.env_owner) {
-            .lsm => |handle| .{
-                .storage = handle.backend.storage orelse return error.MissingStorageBackend,
-                .root_dir = handle.backend.root_dir orelse return error.MissingStorageRoot,
-            },
-            .native => |backend| .{ .storage = backend.storage, .root_dir = backend.root_dir },
-        };
+        const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        const read_only = self.env_owner == .native and self.env_owner.native.read_only;
+        const read_only = location.read_only;
         if (authoritative) return posting_segment_store_mod.Store.openAuthoritativeWithSegmentAlloc(self.alloc, location.storage, posting_root, read_only);
         if (read_only) return posting_segment_store_mod.Store.openReadOnlyWithSegmentAlloc(self.alloc, location.storage, posting_root);
         return try posting_segment_store_mod.Store.openWithSegmentAlloc(self.alloc, location.storage, posting_root);
@@ -9748,8 +9801,8 @@ pub const HBCIndex = struct {
         const source_wal_generation = source_generation.wal_generation.load(.acquire);
         const source_wal_bytes = source_generation.wal_committed_bytes.load(.acquire);
         const source_sequence = source_generation.covered_source_sequence.load(.acquire);
-        const obsolete_scan_bytes = if (experimentalPostingRootState(source_generation)) |root| root.obsolete_delta_scan_bytes else 0;
-        const compact_obsolete_scans = shouldCompactObsoletePostingScans(posting_store.segment_bytes, obsolete_scan_bytes);
+        const root = experimentalPostingRootState(source_generation);
+        const compact_obsolete_scans = if (root) |state| state.compact_obsolete_scans else false;
         const compact_deltas = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS");
         const kind = kind_override orelse if (checkpoint.delta_segment_count < managedPostingMaxDeltaSegments and !compact_obsolete_scans)
             ExperimentalPostingCheckpointKind.delta
@@ -9838,7 +9891,7 @@ pub const HBCIndex = struct {
             // The browser has one execution thread; captured immutable inputs
             // keep the same publication protocol with synchronous preparation.
             ExperimentalPostingCheckpointBuild.run(build);
-        } else if (posting_store.storage.requiresForegroundPublication()) {
+        } else if (postingCheckpointRunsInline(posting_store.storage)) {
             // Native embedded staging writes into the same .aflite namespace.
             // Finish it while the caller still owns the connection path lease.
             ExperimentalPostingCheckpointBuild.run(build);
@@ -9863,7 +9916,7 @@ pub const HBCIndex = struct {
             build.flattened_wal_bytes,
             @tagName(build.kind),
             checkpoint.delta_segment_count,
-            obsolete_scan_bytes,
+            if (root) |state| state.obsolete_delta_scan_bytes else 0,
         });
         return true;
     }
@@ -10114,6 +10167,47 @@ pub const HBCIndex = struct {
         });
     }
 
+    /// Resident activation only needs a hint. An overlay collapse may hold
+    /// the generation lock while moving a large map; let the owner recheck.
+    pub fn tryServingCheckpointDue(self: *HBCIndex) ?bool {
+        if (!self.experimental_posting_read_generation_mu.tryLock()) return null;
+        defer self.experimental_posting_read_generation_mu.unlock();
+        return self.servingCheckpointDueLocked();
+    }
+
+    fn servingCheckpointDue(self: *HBCIndex) bool {
+        lockAtomic(&self.experimental_posting_read_generation_mu);
+        defer self.experimental_posting_read_generation_mu.unlock();
+        return self.servingCheckpointDueLocked();
+    }
+
+    fn servingCheckpointDueLocked(self: *HBCIndex) bool {
+        if (!self.experimentalPostingWalAuthoritative() or !self.experimentalPostingReadsEnabled() or self.generationRepairPending()) return false;
+        const generation = self.experimental_posting_read_generation orelse return false;
+        if (generation.wal_committed_bytes.load(.acquire) < managedPostingIdleCheckpointWalBytes) return false;
+        const root = experimentalPostingRootState(generation) orelse return false;
+        return root.compact_obsolete_scans;
+    }
+
+    /// Caller owns the index apply mutex. Share the normal checkpoint slot,
+    /// budget, and foreground-yield policy. Never wait for file construction.
+    pub fn advanceServingCheckpoint(self: *HBCIndex) !bool {
+        if (!self.servingCheckpointDue()) return false;
+        const location = try self.experimentalPostingStoreLocation();
+        if (location.read_only or postingCheckpointRunsInline(location.storage)) return false;
+        if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
+            self.experimental_posting_maintenance_capture_active) return true;
+        if (self.experimental_posting_write_store == null)
+            self.experimental_posting_write_store = try self.openExperimentalPostingStore();
+        const posting_store = &self.experimental_posting_write_store.?;
+        if (self.experimentalPostingCheckpointBuildPresent()) {
+            _ = try self.publishReadyExperimentalPostingCheckpointForRecovery();
+        } else {
+            _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
+        }
+        return self.servingCheckpointDue();
+    }
+
     fn maintainExperimentalPostingCheckpoint(
         self: *HBCIndex,
         posting_store: *posting_segment_store_mod.Store,
@@ -10169,6 +10263,10 @@ pub const HBCIndex = struct {
                 _ = try self.publishExperimentalPostingCheckpoint(posting_store.covered_source_sequence);
             }
         }
+        if (posting_store.wal_committed_bytes >= managedPostingIdleCheckpointWalBytes and
+            !postingCheckpointRunsInline(posting_store.storage) and
+            !self.experimentalPostingCheckpointBuildPresent() and self.servingCheckpointDue())
+            _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
     }
 
     /// Starts or publishes opportunistic posting compaction at an explicit
@@ -10196,7 +10294,7 @@ pub const HBCIndex = struct {
             const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse break :blk false;
             defer generation.release();
             const root = experimentalPostingRootState(generation) orelse break :blk false;
-            break :blk shouldCompactObsoletePostingScans(posting_store.segment_bytes, root.obsolete_delta_scan_bytes);
+            break :blk root.compact_obsolete_scans;
         };
         // Readiness is commonly followed immediately by query traffic. An
         // ordinary delta is cheap enough to stage at that boundary, but a
@@ -12752,19 +12850,20 @@ pub const HBCIndex = struct {
         expected_source_sequence: ?u64,
         replay_wal: bool,
     ) !*ExperimentalPostingReadState {
-        return loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, source, expected_source_sequence, replay_wal);
+        var opened = source;
+        defer opened.store.deinit();
+        return loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, expected_source_sequence, replay_wal);
     }
 
     fn loadExperimentalPostingStateFromOpenedOptions(
         alloc: Allocator,
         metadata_config: IndexMetadata,
         resource_manager: ?*resource_manager_mod.ResourceManager,
-        source: posting_segment_store_mod.OpenedWithSegment,
+        // Consume the segments and WAL on all paths. The caller owns the store.
+        opened: *posting_segment_store_mod.OpenedWithSegment,
         expected_source_sequence: ?u64,
         replay_wal: bool,
     ) !*ExperimentalPostingReadState {
-        var opened = source;
-        defer opened.store.deinit();
         defer if (opened.wal) |*wal| wal.deinit();
         var retained_segments_owned = true;
         errdefer if (retained_segments_owned) {
@@ -12922,7 +13021,12 @@ pub const HBCIndex = struct {
     /// is valid prepared state. Falling behind the catalog is never valid.
     pub fn activateExperimentalPostingReadsAtOrAfter(self: *HBCIndex, minimum_source_sequence: u64) !u64 {
         if (self.experimentalPostingReadGenerationLoaded()) return error.ExperimentalPostingReadsAlreadyLoaded;
-        const state = try self.loadExperimentalPostingStateFromOpened(try self.takePostingActivationSnapshot(true), null);
+        var opened = try self.takePostingActivationSnapshot(true);
+        var store_owned = true;
+        defer if (store_owned) opened.store.deinit();
+        const state = try loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, null, true);
+        const retain_writer = self.env_owner == .native and self.experimental_posting_write_store == null and
+            !opened.store.read_only and !postingCheckpointRunsInline(opened.store.storage);
         const covered_source_sequence = state.covered_source_sequence;
         if (covered_source_sequence < minimum_source_sequence) {
             state.deinit();
@@ -12930,6 +13034,13 @@ pub const HBCIndex = struct {
             return error.PostingCheckpointSequenceMismatch;
         }
         try self.activateExperimentalPostingReadState(state);
+        // The authoritative native open already recovered the WAL. Transfer
+        // the writer descriptor so the first maintenance round can use it
+        // without repeating segment validation and WAL I/O under the apply mutex.
+        if (retain_writer) {
+            self.experimental_posting_write_store = opened.store;
+            store_owned = false;
+        }
         return covered_source_sequence;
     }
 
@@ -17717,18 +17828,34 @@ pub const HBCIndex = struct {
         txn: anytype,
         node_id: u64,
     ) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        var reason: vectorindex_search_types.NativeLeafMiss = .no_row;
+        return self.loadNativeLeafScanViewDiagnosed(txn, node_id, &reason);
+    }
+
+    pub fn loadNativeLeafScanViewDiagnosed(
+        self: *HBCIndex,
+        txn: anytype,
+        node_id: u64,
+        reason: *vectorindex_search_types.NativeLeafMiss,
+    ) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const immutable_generation = experimentalPostingGenerationFromTxn(txn);
-        const generation = immutable_generation orelse self.experimental_posting_mutation_base_generation orelse return null;
+        const generation = immutable_generation orelse self.experimental_posting_mutation_base_generation orelse {
+            reason.* = .ineligible;
+            return null;
+        };
         if (immutable_generation == null) {
             inline for (.{
                 vectorindex_posting_wal.RecordKind.base,
                 vectorindex_posting_wal.RecordKind.posting_state,
                 vectorindex_posting_wal.RecordKind.quantized_checkpoint,
             }) |kind| {
-                if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(node_id, kind))) return null;
+                if (self.experimental_posting_captured_values.contains(experimentalPostingValueKey(node_id, kind))) {
+                    reason.* = .overlay;
+                    return null;
+                }
             }
         }
-        if (try generation.leafScanViewIfUnmodified(node_id)) |view| return try self.nativeLeafScanView(view);
+        if (try generation.leafScanViewDiagnosed(node_id, reason)) |view| return try self.nativeLeafScanView(view);
         if (try generation.rowView(node_id)) |rows| return .{
             .member_ids = rows.members,
             .quantized = .{ .rabit = .{} },
@@ -26039,6 +26166,9 @@ test "immutable posting delta embeds exact centroid replacements" {
     try std.testing.expectError(error.InvalidQuantizedDirectory, current.loadDeltaScanBlocks(metadata.dims, metadata.metric));
     try current.setBorrowed(id, .posting_state, null);
     try current.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+    var miss: vectorindex_search_types.NativeLeafMiss = .no_row;
+    try std.testing.expect((try current.leafScanViewDiagnosed(id, &miss)) == null);
+    try std.testing.expectEqual(vectorindex_search_types.NativeLeafMiss.wal, miss);
     try std.testing.expectEqual(@as(usize, 0), current.delta_scan_blocks.count());
     try std.testing.expectEqual(@as(u64, scan_directory_bytes + 3), current.obsolete_delta_scan_bytes);
 
@@ -26052,7 +26182,9 @@ test "immutable posting delta embeds exact centroid replacements" {
         defer alloc.destroy(mutated);
         defer mutated.deinit();
         try mutated.loadDeltaScanBlocks(metadata.dims, metadata.metric);
-        try std.testing.expectEqual(kind == .vector_metadata, (try mutated.leafScanViewIfUnmodified(id)) != null);
+        miss = .no_row;
+        try std.testing.expectEqual(kind == .vector_metadata, (try mutated.leafScanViewDiagnosed(id, &miss)) != null);
+        if (kind != .vector_metadata) try std.testing.expectEqual(vectorindex_search_types.NativeLeafMiss.delta, miss);
         const restored = try createTestExperimentalPostingReadState(alloc, &.{ base_segment, built.segment_bytes, mutation, built.segment_bytes });
         defer alloc.destroy(restored);
         defer restored.deinit();
@@ -27567,6 +27699,45 @@ test "native posting initial acceleration is distinct from later consolidation" 
     defer results.deinit();
     try std.testing.expectEqual(@as(usize, 2), results.items.items.len);
     try std.testing.expect(idx.nativePostingAccelerationPending());
+    try std.testing.expect(!idx.servingCheckpointDue());
+    try std.testing.expect(!try idx.advanceServingCheckpoint());
+    {
+        // Model recovered debt without writing a multi-gigabyte fixture.
+        // An externally locked backend must decline before opening a writer.
+        const serving = idx.retainCurrentExperimentalPostingReadGeneration().?;
+        defer serving.release();
+        const state = experimentalPostingRootState(serving).?;
+        const old_debt = state.compact_obsolete_scans;
+        state.compact_obsolete_scans = true;
+        defer state.compact_obsolete_scans = old_debt;
+        const wal_bytes = serving.wal_committed_bytes.swap(managedPostingIdleCheckpointWalBytes, .acq_rel);
+        defer serving.wal_committed_bytes.store(wal_bytes, .release);
+        {
+            try std.testing.expect(idx.experimental_posting_read_generation_mu.tryLock());
+            defer idx.experimental_posting_read_generation_mu.unlock();
+            try std.testing.expect(idx.tryServingCheckpointDue() == null);
+        }
+        idx.disableExperimentalPostingReads();
+        try std.testing.expectEqual(false, idx.tryServingCheckpointDue().?);
+        idx.experimental_posting_reads_enabled.store(true, .release);
+        try std.testing.expectEqual(true, idx.tryServingCheckpointDue().?);
+        const writer = idx.experimental_posting_write_store;
+        idx.experimental_posting_write_store = null;
+        defer idx.experimental_posting_write_store = writer;
+        const storage = &idx.env_owner.native.storage;
+        const original = storage.vtable;
+        var vtable = original.*;
+        vtable.requires_foreground_publication = struct {
+            fn required(_: *anyopaque) bool {
+                return true;
+            }
+        }.required;
+        storage.vtable = &vtable;
+        defer storage.vtable = original;
+        try std.testing.expect(!try idx.advanceServingCheckpoint());
+        try std.testing.expect(idx.experimental_posting_write_store == null);
+        try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
+    }
     try std.testing.expect(try idx.requestNativePostingAcceleration());
     idx.experimental_posting_checkpoint_build.?.awaitCompletion();
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
@@ -28253,6 +28424,7 @@ test "authoritative external-vector HBC detaches legacy LSM and reopens native f
         try std.testing.expectEqual(@as(u64, 3), try reopened.activateExperimentalPostingReadsAtOrAfter(3));
     }
     try std.testing.expect(reopened.native_posting_startup_snapshot == null);
+    try std.testing.expect(reopened.experimental_posting_write_store != null);
     try std.testing.expectEqual(@as(u64, 4), reopened.stats().active_count);
     var results = try reopened.search(&.{ 0.0, 1.0 }, 2);
     defer results.deinit();

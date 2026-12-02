@@ -18969,6 +18969,14 @@ fn searchDenseInternal(
                 },
                 else => return err,
             };
+            if (bench_query_profile) {
+                const h = &profiled.profile;
+                const misses = &h.native_leaf_misses;
+                std.log.info("antfly_bench_dense_reopen overlay={d} wal={d} delta={d} no_directory={d} no_row={d} ineligible={d} invalid={d} binding_hits={d} binding_misses={d} physical_reads={d} read_wall_ns={d} key_ns={d} score_ns={d}", .{
+                    misses.get(.overlay),         misses.get(.wal),               misses.get(.delta),             misses.get(.no_directory),    misses.get(.no_row),      misses.get(.ineligible),       misses.get(.invalid),
+                    h.rerank_member_binding_hits, h.rerank_member_binding_misses, h.rerank_vector_physical_reads, h.rerank_read_worker_wall_ns, h.rerank_artifact_key_ns, h.rerank_artifact_distance_ns,
+                });
+            }
             if (bench_query_profile) std.log.info("antfly_bench_dense_rerank exact_vectors={d} artifact_vectors_loaded={d} mapped_requests={d} resort_ns={d}", .{
                 profiled.profile.exact_vectors_scored,
                 profiled.profile.rerank_artifact_vectors_loaded,
