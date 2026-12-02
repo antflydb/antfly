@@ -2150,7 +2150,7 @@ jobs:
       - name: Publish and grep Sources v3 rows on Lite
         env:
           ANTFLY_SOURCE_SMOKE_ENGINE: lite
-          ANTFLY_SOURCES_E2E_RECORDS: "130"
+          ANTFLY_SOURCES_E2E_RECORDS: "8"
           ANTFLY_SOURCE_SMOKE_TESTS: '^TestLocalAntflySourcePipeline$'
         run: bash scripts/smoke_native_sources.sh
 

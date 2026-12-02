@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,9 +249,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 		require.NoError(t, err, "foreign row must survive source cleanup")
 	}
 	t.Log("mixed page changed one record; foreign source and application records survived")
-	// The catalog client scans 128 documents per page. One input was retired
-	// above, so at least 130 inputs leave a real continuation.
-	if grep := os.Getenv("ANTFLY_GREP_TEST_BINARY"); grep != "" && count >= 130 {
+	if grep := os.Getenv("ANTFLY_GREP_TEST_BINARY"); grep != "" {
 		t.Run("replace publication between grep pages", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			firstPage := make(chan struct{})
@@ -270,7 +269,32 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 				})
 				return nil
 			}
-			gateway := httptest.NewServer(forward)
+			// The catalog defaults to 128 rows. For small fixtures, negotiate a
+			// two-row page through grep's normal HTTP 413 handling.
+			var continuations atomic.Int32
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == target.Path+tablePath(table)+"/query" {
+					body, err := io.ReadAll(r.Body)
+					var page struct {
+						Limit    int    `json:"limit"`
+						After    []any  `json:"search_after"`
+						Snapshot string `json:"remote_snapshot"`
+					}
+					if err != nil || json.Unmarshal(body, &page) != nil {
+						http.Error(w, "invalid grep page", http.StatusBadRequest)
+						return
+					}
+					if count < 130 && page.Limit > 2 {
+						http.Error(w, "page exceeds fixture limit", http.StatusRequestEntityTooLarge)
+						return
+					}
+					if len(page.After) > 0 && page.Snapshot != "" {
+						continuations.Add(1)
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
+				}
+				forward.ServeHTTP(w, r)
+			}))
 			defer gateway.Close()
 			defer cancel() // Release a parked page before closing its server.
 			raw, err := os.ReadFile(catalog)
@@ -308,6 +332,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 			require.NoError(t, err, "grep: %s", output.String())
 			require.Equal(t, count-1, bytes.Count(output.Bytes(), []byte("native_e2e_budget")), "every original row must survive the source replacement")
 			require.NotContains(t, output.String(), "NEW_PUBLICATION")
+			require.Positive(t, continuations.Load(), "grep must continue with the retained snapshot")
 		})
 	}
 
