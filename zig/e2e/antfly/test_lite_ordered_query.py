@@ -27,7 +27,7 @@ IDS = ["doc/a", "doc/b", "doc/c", "other/d"]
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_engine", ["local", "lite"])
-def test_ordered_first_page_on_every_engine(storage_engine):
+def test_ordered_first_page_on_every_engine(storage_engine, tmp_path):
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -94,6 +94,70 @@ def test_ordered_first_page_on_every_engine(storage_engine):
                 }
             )
             assert [hit["_id"] for hit in prefix["hits"]["hits"]] == ["doc/c"]
+
+            # Grep opts into a stable view and can page across a replacement.
+            ordered = {"order_by": ORDER, "limit": 1, "fields": ["title"]}
+            pinned = session.post(
+                server.api_url + "/tables/docs/query",
+                json=ordered,
+                headers={"Prefer": "retained-snapshot"},
+                timeout=30,
+            )
+            assert pinned.ok, pinned.text
+            first = pinned.json()["responses"][0]
+            assert first["remote_snapshot"] and not first.get("live_read")
+            assert post(
+                "/tables/docs/batch",
+                {
+                    "inserts": {"doc/b": {"title": "replacement"}},
+                    "sync_level": "full_index",
+                },
+            ).ok
+            continuation = post(
+                "/tables/docs/query",
+                dict(
+                    ordered,
+                    search_after=first["hits"]["hits"][0]["_sort"],
+                    remote_snapshot=first["remote_snapshot"],
+                ),
+            )
+            assert continuation.ok, continuation.text
+            second = continuation.json()["responses"][0]
+            assert second["hits"]["hits"][0]["_source"]["title"] == "doc/b"
+            fresh = query({"query": {"doc_id": {"ids": ["doc/b"]}}, **ordered})
+            assert fresh["hits"]["hits"][0]["_source"]["title"] == "replacement"
+
+            if storage_engine == "lite":
+                from types import SimpleNamespace
+                from test_grep_indexed import document, forwarded_scan
+
+                assert post("/tables/grep_files", {"num_shards": 1}).ok
+
+                def publish(b_text):
+                    batch = post(
+                        "/tables/grep_files/batch",
+                        {
+                            "inserts": {
+                                "a": document("a.txt", "needle first"),
+                                "b": document("b.txt", b_text),
+                            },
+                            "sync_level": "full_index",
+                        },
+                    )
+                    assert batch.ok, batch.text
+
+                publish("needle original")
+                result, pages = forwarded_scan(
+                    tmp_path,
+                    SimpleNamespace(url=server.api_url),
+                    "grep_files",
+                    lambda: publish("needle replacement"),
+                )
+                assert result.returncode == 0, result.stderr.decode()
+                assert (
+                    b"original" in result.stdout and b"replacement" not in result.stdout
+                )
+                assert pages[1]["search_after"] == ["a"] and pages[1]["remote_snapshot"]
 
             # A live page has nothing to pin a continuation to.
             cursor = post(

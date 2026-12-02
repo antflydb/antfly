@@ -694,6 +694,16 @@ pub const SchemaBeforeIndexLoad = struct {
 const default_run_until_idle_no_progress_timeout_ns: u64 = 60 * std.time.ns_per_s;
 
 pub const ArtifactPublicationDispatcher = @import("artifact_publication.zig").Dispatcher;
+/// Standalone Lite checkpoints are single-file storage images. The storage
+/// owner supplies namespace-aware open and release operations across the DB ABI.
+pub const LiteQuerySnapshot = struct {
+    handle: *anyopaque,
+    namespace: []const u8,
+    copy: *const fn (*anyopaque, []const u8, u64) anyerror!u64,
+    open: *const fn (Allocator, std.Io, []const u8, []const u8, *OpenOptions) anyerror!*anyopaque,
+    close: *const fn (Allocator, *anyopaque) void,
+};
+
 pub const OpenOptions = struct {
     pub const PhysicalRootMode = enum {
         /// The DB path names a directory-backed physical root. DB owns its
@@ -733,6 +743,7 @@ pub const OpenOptions = struct {
     /// External owners drive historical index work, including derived replay,
     /// outside their capture fence. Opening retains the durable replay debt.
     defer_index_backfill_on_open: bool = false,
+    lite_query_snapshot: ?LiteQuerySnapshot = null,
     /// Captured native handles leave replay to their independent maintenance
     /// owner; opening a namespace must not rebuild an unrelated projection.
     defer_derived_replay_on_open: bool = false,
@@ -3296,6 +3307,8 @@ pub const DB = struct {
     resolver_query_schema_digest: [32]u8 = undefined,
     /// Installed only after immutable query-cut admission. Never persisted.
     retained_value_scope: ?@import("../../search/value_membership.zig").Scope = null,
+    lite_query_snapshot: ?LiteQuerySnapshot = null,
+    owned_lite_query_handle: ?*anyopaque = null,
     retained_query_lease: ?@import("native_query_cut_contract.zig").ReadLease = null,
     retained_remote_query_lease: ?@import("native_query_cut_repository.zig").StorageLease = null,
     native_query_warming: @import("native_query_warming.zig").Owner = .{},
@@ -4640,6 +4653,7 @@ pub const DB = struct {
                 .primary_backend = stored_primary_backend,
                 .primary_lsm_storage = resolved_config.primary_lsm_storage,
                 .physical_root_mode = opts.physical_root_mode,
+                .lite_query_snapshot = opts.lite_query_snapshot,
                 .sql_persistence = opts.sql_persistence,
                 .sql_native_instance = if (opts.sql_persistence_context) |host| host.execution_instance else @splat(0),
                 .index_backends = resolved_config.index_backends,
@@ -7164,6 +7178,7 @@ pub const DB = struct {
         // state has closed.
         if (self.generation_read_lease) |*lease| lease.deinit();
         self.generation_read_lease = null;
+        if (self.owned_lite_query_handle) |handle| self.lite_query_snapshot.?.close(self.alloc, handle);
         if (self.retained_query_lease) |*lease| lease.deinit() catch unreachable;
         self.retained_query_lease = null;
         if (self.retained_remote_query_lease) |*lease| lease.deinit();
@@ -27237,6 +27252,28 @@ pub const DB = struct {
         var guard = try @import("native_query_cut.zig").lock(self.alloc, io, self.core.path, token);
         defer guard.deinit();
         profile.next("reuse_and_admission");
+        if (self.lite_query_snapshot) |lite| {
+            if (!publish) return error.UnsupportedQueryRequest;
+            const cut = @import("native_query_cut.zig");
+            const root = try cut.pathAlloc(self.alloc, self.core.path, request.id);
+            defer self.alloc.free(root);
+            if (try snapshotPathExists(io, root)) return cut.validate(self.alloc, io, root, request, self.core.identity_namespace, token);
+            const limits: cut.Limits = if (self.backend_runtime.query_cut_repository) |repository| repository.limits else .{};
+            try cut.admit(self.alloc, io, self.core.path, request.id, limits, token);
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const stage = try std.fmt.allocPrint(a, "{s}.staging", .{root});
+            try fs_paths.createDirPathPortable(io, stage);
+            errdefer std.Io.Dir.cwd().deleteTree(io, stage) catch {};
+            const image = try std.fs.path.join(a, &.{ stage, "snapshot.aflite" });
+            const sequence = try lite.copy(lite.handle, image, limits.max_bytes);
+            try cut.finish(a, io, stage, request, self.core.identity_namespace, sequence, token);
+            try std.Io.Dir.rename(.cwd(), stage, .cwd(), root, io);
+            errdefer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+            try fs_paths.syncDirPortable(io, std.fs.path.dirname(root).?);
+            return cut.admit(self.alloc, io, self.core.path, request.id, limits, token);
+        }
         var reference_checked = false;
         if (publish) if (self.backend_runtime.query_cut_repository) |repository| {
             // Statistics, preflight and execution may capture the same cut.
@@ -27610,6 +27647,7 @@ pub const DB = struct {
             };
             break :validated true;
         } else false;
+        if (!local_usable and self.lite_query_snapshot != null) return error.CatalogGenerationChanged;
         if (!local_usable) if (self.backend_runtime.query_cut_repository) |repository| {
             // The read lease retains the caller's token beyond this stack frame.
             stage = "repository_lease";
@@ -27657,13 +27695,24 @@ pub const DB = struct {
         var transferred = false;
         defer if (!transferred) reader.deinit() catch unreachable;
         stage = "local_database";
-        var readonly = try DB.open(self.alloc, path, .{
+        var options: OpenOptions = .{
             .open_mode = .query_readonly,
             .query_indexes = request.indexes,
             .backend_runtime = self.backend_runtime,
             .identity_namespace = origin,
             .prefer_existing_identity_namespace = true,
-        });
+        };
+        var handle: ?*anyopaque = null;
+        if (self.lite_query_snapshot) |lite| {
+            const image = try std.fs.path.join(self.alloc, &.{ path, "snapshot.aflite" });
+            defer self.alloc.free(image);
+            handle = try lite.open(self.alloc, io, image, lite.namespace, &options);
+        }
+        var readonly = DB.open(self.alloc, path, options) catch |err| {
+            if (handle) |h| self.lite_query_snapshot.?.close(self.alloc, h);
+            return err;
+        };
+        readonly.owned_lite_query_handle = handle;
         if (self.owned_backend_runtime) |owned| readonly.owned_backend_runtime = owned.retain();
         errdefer readonly.close();
         try self.copyQueryCutRowPolicyAuthority(&readonly);

@@ -5311,8 +5311,13 @@ pub const Store = struct {
     }
 
     pub fn copyStableSnapshot(self: *Store, dest_path: []const u8, replace: bool) !native.StableSnapshotReport {
+        return self.copyStableSnapshotBounded(dest_path, replace, std.math.maxInt(u64));
+    }
+
+    pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64) !native.StableSnapshotReport {
         lockStoreExclusive(self);
         defer self.mutex.unlock();
+        if ((try self.file.file.stat(self.file.runtime())).size > limit) return error.QueryCandidateBudgetExceeded;
         return self.file.copyStableSnapshotToPath(dest_path, replace);
     }
 
