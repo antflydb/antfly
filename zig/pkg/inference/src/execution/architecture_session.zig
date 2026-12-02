@@ -5353,9 +5353,13 @@ pub const WhisperNativeDecoder = struct {
     fn classifyPipelinedStep(result: whisper_arch.StepResult) incremental_observation.ResultClassification {
         return .{ .unsupported = result != .encoded };
     }
-    fn discardPending(backend: *const ops.ComputeBackend) !bool {
-        if (!backend.decoderRuntimeHasActiveFrame()) return false;
-        try backend.decoderRuntimeCancelFrame();
+    fn discardPending(self: *WhisperNativeDecoder) !bool {
+        if (!self.cb.backend.decoderRuntimeHasActiveFrame()) {
+            if (self.encoded_position_pending) return error.PendingDecodeCancelDeclined;
+            return false;
+        }
+        try self.cb.backend.decoderRuntimeCancelFrame();
+        self.encoded_position_pending = false;
         return true;
     }
 
@@ -5443,9 +5447,7 @@ pub const WhisperNativeDecoder = struct {
     /// Drop the step the last `.pipelined` call encoded without running it.
     pub fn discard(self: *WhisperNativeDecoder) !void {
         self.ensurePendingObservation();
-        const discarded = try self.pending_observation.call(&self.cb.backend, .cancel, .unavailable, discardPending, .{&self.cb.backend});
-        if (!discarded and self.encoded_position_pending) return error.PendingDecodeCancelDeclined;
-        self.encoded_position_pending = false;
+        _ = try self.pending_observation.call(&self.cb.backend, .cancel, .unavailable, discardPending, .{self});
     }
 
     /// Collect the statistics of the step in flight from `slot`.
@@ -12902,7 +12904,7 @@ const WhisperPendingObservationFixture = struct {
 
 test "Whisper pending owner observes submit await cancel failures and disabled parity without claiming interval GPU completion" {
     const F = WhisperPendingObservationFixture;
-    for (0..5) |mode| {
+    for (0..6) |mode| {
         const enabled = mode != 0;
         var probe = F.Probe{ .observed = enabled, .active = true, .fail_submit = mode == 2, .fail_wait = mode == 3, .fail_cancel = mode == 4 };
         var lifetime = Session.ModelLifetime{ .owner = &probe, .destroy_fn = F.Probe.destroy };
@@ -12948,14 +12950,18 @@ test "Whisper pending owner observes submit await cancel failures and disabled p
                 if (enabled) try std.testing.expect(diagnostics.snapshot().?.pending_interval.?.completion == .readback_returned);
             }
             if (mode != 3) {
-                probe.active = true;
+                probe.active = mode != 5;
+                decoder.encoded_position_pending = true;
                 if (mode == 4) {
                     try std.testing.expectError(error.WhisperCancelFailure, decoder.discard());
+                } else if (mode == 5) {
+                    try std.testing.expectError(error.PendingDecodeCancelDeclined, decoder.discard());
                 } else try decoder.discard();
+                try std.testing.expectEqual(mode >= 4, decoder.encoded_position_pending);
                 if (enabled) {
                     const cancelled = diagnostics.snapshot().?;
                     try std.testing.expect(cancelled.pending_interval.?.phase == .cancel and cancelled.pending_interval.?.completion == .unavailable);
-                    try std.testing.expectEqual(mode == 4, cancelled.outcome == .failed);
+                    try std.testing.expectEqual(mode >= 4, cancelled.outcome == .failed);
                 }
             }
         }
@@ -12979,7 +12985,7 @@ test "Whisper pending owner observes submit await cancel failures and disabled p
             const drained = diagnostics.snapshot().?;
             try std.testing.expectEqual(identity, drained.pending_interval.?.identity);
             try std.testing.expect(drained.pending_interval.?.phase == .drain and drained.pending_interval.?.completion == .unavailable);
-            const failure: []const u8 = if (mode == 2) "WhisperSubmitFailure" else if (mode == 3) "WhisperAwaitFailure" else "WhisperCancelFailure";
+            const failure: []const u8 = if (mode == 2) "WhisperSubmitFailure" else if (mode == 3) "WhisperAwaitFailure" else if (mode == 4) "WhisperCancelFailure" else "PendingDecodeCancelDeclined";
             try std.testing.expectEqualStrings(failure, drained.pending_interval.?.prior_failure.?.view());
             try std.testing.expect(drained.pending_interval.?.whole_interval_counters == .unavailable);
         }
