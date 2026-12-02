@@ -116,6 +116,9 @@ func (c *CollaborationConnector) hydrationSelection(r Request) string {
 	}
 	if version == "" {
 		version = "attachment-text-v3"
+		if c.ProviderName == ProviderMicrosoft365 {
+			version = "microsoft-text-v1"
+		}
 	}
 	return acquisitionKey(c.ProviderName + "\x00" + workspaceSelectionKey(r) + "\x00" + version)
 }

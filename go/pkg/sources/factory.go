@@ -30,6 +30,7 @@ import (
 // Connection contains secret references, never secret values. Applications can
 // provide a different Factory backed by their own credential/identity service.
 type Connection struct {
+	MicrosoftCredential string `json:"microsoft_credential,omitempty"`
 	// SecretRefs map credential fields (token, credentials, access_key_id,
 	// secret_access_key, session_token) to runtime secret-store keys.
 	SecretRefs      map[string]string `json:"secret_refs,omitempty"`
@@ -54,6 +55,10 @@ func EnvironmentFactory(ctx context.Context, connection Connection) (Connector, 
 // CredentialFactory uses the caller's secret manager without mutating process
 // environment variables. Explicit env references remain supported for operators.
 func CredentialFactory(resolve func(context.Context, string) (string, error)) Factory {
+	return credentialFactory(resolve, OSMicrosoftCredentialStore{})
+}
+
+func credentialFactory(resolve func(context.Context, string) (string, error), microsoftStore MicrosoftCredentialStore) Factory {
 	return func(ctx context.Context, connection Connection) (Connector, error) {
 		allowed := map[string]string{"token": connection.TokenEnv, "credentials": connection.CredentialsEnv,
 			"access_key_id": connection.AccessKeyEnv, "secret_access_key": connection.SecretKeyEnv,
@@ -88,6 +93,11 @@ func CredentialFactory(resolve func(context.Context, string) (string, error)) Fa
 			return nil, fmt.Errorf("google_adc is supported only for GCS")
 		}
 		switch connection.Provider {
+		case ProviderMicrosoft365:
+			if connection.TokenEnv != "" || connection.CredentialsEnv != "" || connection.AccessKeyEnv != "" || connection.SecretKeyEnv != "" || connection.SessionTokenEnv != "" || len(connection.SecretRefs) != 0 {
+				return nil, fmt.Errorf("Microsoft connections require an OS-keystore reference, not environment tokens")
+			}
+			return NewMicrosoftCredentialConnector(ctx, connection.MicrosoftCredential, microsoftStore, MicrosoftPublicClient{})
 		case ProviderLocal:
 			if connection.TokenEnv != "" || connection.CredentialsEnv != "" || connection.AccessKeyEnv != "" || connection.SecretKeyEnv != "" || connection.SessionTokenEnv != "" || len(connection.SecretRefs) != 0 {
 				return nil, fmt.Errorf("%w: local connections take no credentials", ErrInvalidInput)

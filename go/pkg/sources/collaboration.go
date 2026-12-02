@@ -34,24 +34,48 @@ import (
 // CollaborationConfig selects one independently shared source on a reusable
 // connection. A Workspace connection can back many Drive, mail and calendar sources.
 type CollaborationConfig struct {
-	preview        bool
-	tokens         map[string]string
-	Resource       string   `json:"resource,omitempty"`
-	TeamID         string   `json:"team_id,omitempty"`
-	GuildID        string   `json:"guild_id,omitempty"`
-	ChannelIDs     []string `json:"channel_ids,omitempty"`
-	LabelIDs       []string `json:"label_ids,omitempty"`
-	CalendarIDs    []string `json:"calendar_ids,omitempty"`
-	FolderID       string   `json:"folder_id,omitempty"`
-	SharedDriveID  string   `json:"shared_drive_id,omitempty"`
-	IncludeThreads *bool    `json:"include_threads,omitempty"`
-	Attachments    bool     `json:"attachments,omitempty"`
+	SiteID          string   `json:"site_id,omitempty"`
+	DriveID         string   `json:"drive_id,omitempty"`
+	FolderItemID    string   `json:"folder_item_id,omitempty"`
+	SourceURL       string   `json:"source_url,omitempty"`
+	Suffixes        []string `json:"suffixes,omitempty"`
+	Patterns        []string `json:"patterns,omitempty"`
+	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
+	MaxObjects      int      `json:"max_objects,omitempty"`
+	preview         bool
+	tokens          map[string]string
+	Resource        string   `json:"resource,omitempty"`
+	TeamID          string   `json:"team_id,omitempty"`
+	GuildID         string   `json:"guild_id,omitempty"`
+	ChannelIDs      []string `json:"channel_ids,omitempty"`
+	LabelIDs        []string `json:"label_ids,omitempty"`
+	CalendarIDs     []string `json:"calendar_ids,omitempty"`
+	FolderID        string   `json:"folder_id,omitempty"`
+	SharedDriveID   string   `json:"shared_drive_id,omitempty"`
+	IncludeThreads  *bool    `json:"include_threads,omitempty"`
+	Attachments     bool     `json:"attachments,omitempty"`
 }
 
 // CollaborationConnector owns portable acquisition only. Cloud injects current
 // tenant credentials; the standalone runner supplies environment-backed clients.
 // API base overrides are trusted application/test settings, never source config.
 type CollaborationConnector struct {
+	microsoftDelta    *microsoftDeltaRuntime
+	microsoftCoverage *CoverageReport
+	// OnQuarantine is a trusted operator sink; returning an error aborts acquisition.
+	OnQuarantine func(context.Context, CoverageEntry) error
+	// OnAcquired receives bounded normalized Microsoft chunks before hydration
+	// finishes. Every chunk is additive-only and conveys no removal authority.
+	// The trusted host must checkpoint and reauthorize before making it visible.
+	// Preview, selection-capped and subset-retry requests never invoke this sink.
+	OnAcquired func(context.Context, Inventory) error
+	// MicrosoftExtractionReuse is a trusted host-only private-store transfer.
+	// It must reauthorize current access and never borrow a former account grant.
+	MicrosoftExtractionReuse func(context.Context, Request, Item) (Item, bool, error)
+	// Microsoft identity is pinned by the credential owner after interactive OIDC validation.
+	MicrosoftResolver                           MicrosoftIPResolver
+	MicrosoftTenantID, MicrosoftObjectID        string
+	AccessTokenSnapshot                         func(context.Context) (TokenSnapshot, error)
 	discordPass                                 *discordReadPass
 	Baseline                                    *Inventory
 	Cache                                       AcquisitionCache
@@ -83,6 +107,8 @@ type CollaborationConnector struct {
 // each sync or preview its own cursors, hydration and authorization caches.
 func (c *CollaborationConnector) newAcquisition() *CollaborationConnector {
 	return &CollaborationConnector{
+		OnQuarantine: c.OnQuarantine, OnAcquired: c.OnAcquired, MicrosoftExtractionReuse: c.MicrosoftExtractionReuse,
+		MicrosoftResolver: c.MicrosoftResolver, MicrosoftTenantID: c.MicrosoftTenantID, MicrosoftObjectID: c.MicrosoftObjectID, AccessTokenSnapshot: c.AccessTokenSnapshot,
 		ProviderName: c.ProviderName, HTTPClient: c.HTTPClient, AccessToken: c.AccessToken,
 		Services: c.Services, APIBase: c.APIBase, GmailBase: c.GmailBase, CalendarBase: c.CalendarBase,
 		DriveBase: c.DriveBase, Extractor: c.Extractor, DownloadTransport: c.DownloadTransport,
@@ -184,6 +210,14 @@ func (c *CollaborationConnector) Validate(_ context.Context, r Request) error {
 		return true
 	}
 	switch c.ProviderName {
+	case ProviderMicrosoft365:
+		if c.ContentStore != nil && !r.Preview && c.Extractor != nil && c.ExtractorVersion == "" {
+			return fmt.Errorf("%w: cached custom extractors require a version", ErrInvalidInput)
+		}
+		if c.NativeAttachments {
+			return errMicrosoftMedia
+		}
+		return validateMicrosoftConfig(config)
 	case ProviderSlack:
 		if !googleFileID(config.TeamID) || !validIDs(config.ChannelIDs) {
 			return fmt.Errorf("%w: team_id and channel_ids required", ErrInvalidInput)
@@ -332,9 +366,9 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	// Previews are fresh, bounded and ephemeral even when the caller configured
 	// durable acquisition storage for normal synchronization.
 	if r.Preview {
-		cache := c.Cache
-		c.Cache = nil
-		defer func() { c.Cache = cache }()
+		cache, quarantine := c.Cache, c.OnQuarantine
+		c.Cache, c.OnQuarantine = nil, nil
+		defer func() { c.Cache, c.OnQuarantine = cache, quarantine }()
 	}
 	c.previewInputs = nil
 	c.previewSelection = c.hydrationSelection(r)
@@ -353,6 +387,10 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	}
 	config, _ := decodeSourceConfig[CollaborationConfig](r.Config)
 	config.preview = r.Preview
+	if c.ProviderName == ProviderMicrosoft365 {
+		return c.enumerateMicrosoft(ctx, r, config)
+	}
+
 	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "drive" {
 		inv, err := c.drive().Enumerate(ctx, r)
 		for i := range inv.Objects {
@@ -652,6 +690,10 @@ func (c *CollaborationConnector) Read(ctx context.Context, r Request, item Item)
 	}
 	config, _ := decodeSourceConfig[CollaborationConfig](r.Config)
 	config.preview = r.Preview
+	if c.ProviderName == ProviderMicrosoft365 {
+		return c.readMicrosoft(ctx, r, config, item)
+	}
+
 	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "drive" {
 		return c.readWorkspaceDrive(ctx, r, item, config.Attachments)
 	}
@@ -726,6 +768,13 @@ func (c *CollaborationConnector) Read(ctx context.Context, r Request, item Item)
 	return nil, fmt.Errorf("resource or attachment no longer accessible")
 }
 func (c *CollaborationConnector) CheckAccess(ctx context.Context, r Request, item Item) error {
+	if c.ProviderName == ProviderMicrosoft365 {
+		if err := c.Validate(ctx, r); err != nil {
+			return err
+		}
+		config, _ := decodeSourceConfig[CollaborationConfig](r.Config)
+		return c.authorizeMicrosoft(ctx, r, config, []Item{item})
+	}
 	if c.NativeAttachments && UsesNativeResource(Source{}, item) {
 		return c.CheckMedia(ctx, r, item)
 	}
@@ -753,6 +802,11 @@ func (c *CollaborationConnector) ValidateInventory(ctx context.Context, r Reques
 	}
 	config, _ := decodeSourceConfig[CollaborationConfig](r.Config)
 	config.preview = r.Preview
+	if c.ProviderName == ProviderMicrosoft365 {
+		c.microsoftCoverage = inventory.Coverage
+		return c.authorizeMicrosoft(microsoftAuditContext(ctx), r, config, inventory.Objects)
+	}
+
 	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "drive" {
 		return c.drive().ValidateInventory(ctx, r, inventory)
 	}
