@@ -107,6 +107,8 @@ antfly inference finetune workflow recursive-lora-smoke /models/gemma4 /tmp/recu
 antfly inference finetune workflow gliner2-entity-cleanup-smoke /models/gliner2 /tmp/adapter train.jsonl eval.jsonl /tmp/out
 ```
 
+The CUDA text decision trainer is available as `antfly inference finetune train glide job.json`. [GLiDE job format and hardware qualification](../scripts/glide/CUDA.md#cuda-decision-readout-fine-tuning)
+
 ## Production Support Matrix
 
 Use this matrix as the PR gate for declaring the unified CLI production ready.

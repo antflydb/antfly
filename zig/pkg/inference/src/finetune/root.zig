@@ -26,6 +26,7 @@ pub const embedding_gemma2_cuda = @import("embedding_gemma2_cuda.zig");
 pub const embedding_gemma2_export = @import("embedding_gemma2_export.zig");
 pub const embedding_gemma2_checkpoint = @import("embedding_gemma2_checkpoint.zig");
 pub const embedding_gemma2_adapter_state = @import("embedding_gemma2_adapter_state.zig");
+pub const glide_training = @import("glide_training.zig");
 pub const laya_job = @import("laya/job.zig");
 pub const laya_evaluate = @import("laya/evaluate.zig");
 pub const command_registry = @import("command_registry.zig");

@@ -86,6 +86,7 @@ pub const finetune = struct {
     pub const embedding_gemma2_export = @import("finetune/embedding_gemma2_export.zig");
     pub const embedding_gemma2_checkpoint = @import("finetune/embedding_gemma2_checkpoint.zig");
     pub const embedding_gemma2_adapter_state = @import("finetune/embedding_gemma2_adapter_state.zig");
+    pub const glide_training = @import("finetune/glide_training.zig");
     pub const laya_job = @import("finetune/laya/job.zig");
     pub const laya_evaluate = @import("finetune/laya/evaluate.zig");
     pub const gliner_boundary_training_source = @import("finetune/gliner/boundary_training_source.zig");

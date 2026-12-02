@@ -15,6 +15,7 @@
 
 test "GLiDE CUDA focused test closure" {
     _ = @import("architectures/session_factory.zig");
+    _ = @import("finetune/glide_training.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
     _ = @import("ops/cuda/glide_delta.zig");
 }

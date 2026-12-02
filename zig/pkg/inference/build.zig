@@ -1805,6 +1805,7 @@ pub fn build(b: *std.Build) void {
     // GLiDE config, prompt, token-wrap and public-contract tests without the
     // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
     const glide_tests = b.addTest(.{
+        .filters = &.{ "models.glide.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/test_glide.zig"),
             .target = target,

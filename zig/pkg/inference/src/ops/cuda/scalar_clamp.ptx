@@ -72,6 +72,32 @@ done:
     ret;
 }
 
+// Accumulate a shared check across disjoint compact weights after conversion.
+// Exponent 31 represents both infinity and NaN in binary16.
+.visible .entry mark_nonfinite_f16(.param .u64 input, .param .u64 status, .param .u32 count) {
+    .reg .pred p;
+    .reg .b32 i, block, size, tid, n, bits, unused;
+    .reg .b64 src, flag, offset;
+    ld.param.u64 src, [input];
+    ld.param.u64 flag, [status];
+    ld.param.u32 n, [count];
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mov.u32 tid, %tid.x;
+    mad.lo.u32 i, block, size, tid;
+    setp.ge.u32 p, i, n;
+    @p bra done;
+    mul.wide.u32 offset, i, 2;
+    add.u64 src, src, offset;
+    ld.global.u16 bits, [src];
+    and.b32 bits, bits, 0x7c00;
+    setp.ne.u32 p, bits, 0x7c00;
+    @p bra done;
+    atom.global.or.b32 unused, [flag], 1;
+done:
+    ret;
+}
+
 // Split a float into non-overlapping BF16 terms toward zero. Finite terms
 // cannot overflow, even at FLT_MAX. The optional third term carries the tail.
 .visible .entry split_bf16_terms(.param .u64 input, .param .u64 high,

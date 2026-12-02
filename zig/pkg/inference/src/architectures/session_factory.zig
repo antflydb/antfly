@@ -177,6 +177,7 @@ pub const usesJinaRetrievalAdapter = implementation.usesJinaRetrievalAdapter;
 pub const validateJinaRetrievalAdapter = implementation.validateJinaRetrievalAdapter;
 
 pub const glideDecoderResidentLoadAmounts = implementation.glideDecoderResidentLoadAmounts;
+pub const glideTrainingFeatures = implementation.glideTrainingFeatures;
 pub const getGlideHead = implementation.getGlideHead;
 pub const getGlinerDecideMetalExecutionPolicy = implementation.getGlinerDecideMetalExecutionPolicy;
 pub const getGlinerMetalRuntimeStats = implementation.getGlinerMetalRuntimeStats;

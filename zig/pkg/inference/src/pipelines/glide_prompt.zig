@@ -177,6 +177,17 @@ pub fn encode(a: std.mem.Allocator, tok: Tokenizer, config: *const glide.Decisio
 
 // ------------------------------------------------------------------ micro-batches
 
+/// Fill one right-padded serving row and return its row-local readout position.
+pub fn packReadoutRow(config: *const glide.DecisionConfig, tokens: []const i32, pad: i64, ids: []i64, mask: []i64) !i64 {
+    if (tokens.len == 0 or tokens.len > config.max_len or tokens.len > ids.len or mask.len != ids.len)
+        return error.InvalidGlidePromptLength;
+    for (ids[0..tokens.len], tokens) |*dest, id| dest.* = id;
+    @memset(ids[tokens.len..], pad);
+    @memset(mask[0..tokens.len], 1);
+    @memset(mask[tokens.len..], 0);
+    return @intCast(try config.readoutIndex(tokens.len));
+}
+
 /// End (exclusive) of the micro-batch starting at `start` over prompt
 /// lengths sorted ascending: the reference rule adds row `j` while
 /// `(j - start + 1) * lengths[j] <= budget`; a prompt longer than the budget
