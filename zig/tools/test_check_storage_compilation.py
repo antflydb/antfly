@@ -233,30 +233,13 @@ class BuildFailureEvidence(unittest.TestCase):
     ):
         self.exercise_contract_cache(low_disk=False, workers=2)
 
-    def test_default_audit_keeps_production_claims_on_the_qualified_compiler(self):
-        with mock.patch.object(
-            measurement, "is_pinned_audit_compiler", return_value=True
-        ):
-            self.exercise_contract_cache(low_disk=False, qualified_compiler=True)
-
-    def test_one_compiler_slot_keeps_the_pinned_target_with_two_workers_requested(self):
-        with mock.patch.object(
-            measurement, "is_pinned_audit_compiler", return_value=True
-        ):
-            self.exercise_contract_cache(
-                low_disk=False,
-                qualified_compiler=True,
-                workers=2,
-                jobs=1,
-                budget_gib=40,
-            )
+    def test_one_compiler_slot_keeps_the_target_with_two_workers_requested(self):
+        self.exercise_contract_cache(low_disk=False, workers=2, jobs=1, budget_gib=40)
 
     def test_disk_pressure_rollover_discards_both_caches_and_keeps_mutations(self):
         self.exercise_contract_cache(low_disk=True)
 
-    def exercise_contract_cache(
-        self, *, low_disk, qualified_compiler=False, workers=1, jobs=2, budget_gib=20
-    ):
+    def exercise_contract_cache(self, *, low_disk, workers=1, jobs=2, budget_gib=20):
         expected = (
             ("cold", set()),
             ("warm", set()),
@@ -308,11 +291,10 @@ class BuildFailureEvidence(unittest.TestCase):
             self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], ".zig-cache")
             self.assertIn("-Dstrip=true", command)
             self.assertNotIn("-Dnative-linux-ownership-memory=true", command)
-            if qualified_compiler:
-                self.assertIn(f"-j{jobs}", command)
-                self.assertIn("-Dcpu=baseline", command)
-                self.assertIn("-Dcuda=false", command)
-                self.assertIn("-Dinference-optimize=debug", command)
+            self.assertIn(f"-j{jobs}", command)
+            self.assertIn("-Dcpu=baseline", command)
+            self.assertIn("-Dcuda=false", command)
+            self.assertIn("-Dinference-optimize=debug", command)
             global_cache = cwd / env["ZIG_GLOBAL_CACHE_DIR"]
             self.assertEqual(
                 (global_cache / "p" / archive_name).read_bytes(), b"pinned source"
@@ -458,28 +440,6 @@ class BuildFailureEvidence(unittest.TestCase):
                 "100 1 7000 28:00 27:40 R /bin/zig test @args.rsp", 100, root
             )
             self.assertIsNone(rows[0]["artifact"])
-
-    def test_audit_compiler_identifies_the_pinned_native_linux_toolchain(self):
-        with (
-            mock.patch.object(measurement.sys, "platform", "linux"),
-            mock.patch.object(measurement.platform, "machine", return_value="x86_64"),
-            mock.patch.object(
-                measurement.shutil,
-                "which",
-                return_value=str(measurement.QUALIFIED_AUDIT_COMPILER),
-            ),
-        ):
-            self.assertTrue(measurement.is_pinned_audit_compiler("zig"))
-            with mock.patch.object(
-                measurement.shutil, "which", return_value="/opt/zig/zig"
-            ):
-                self.assertFalse(measurement.is_pinned_audit_compiler("zig"))
-            with mock.patch.object(measurement.sys, "platform", "darwin"):
-                self.assertFalse(measurement.is_pinned_audit_compiler("zig"))
-            with mock.patch.object(
-                measurement.platform, "machine", return_value="aarch64"
-            ):
-                self.assertFalse(measurement.is_pinned_audit_compiler("zig"))
 
     def test_cgroup_measurement_distinguishes_anonymous_and_file_memory(self):
         with (
@@ -808,9 +768,6 @@ class ParallelAuditIsolation(unittest.TestCase):
             report = Path(directory) / "report.json"
             with (
                 mock.patch.dict(os.environ, {"ANTFLY_ZIG_MAX_RSS": str(40 << 30)}),
-                mock.patch.object(
-                    measurement, "is_pinned_audit_compiler", return_value=True
-                ),
                 mock.patch.object(
                     measurement,
                     "seed_global_cache",

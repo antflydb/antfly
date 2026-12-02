@@ -15,6 +15,7 @@
 
 //! Final shared-library exports belong to the public header, never to linked archives.
 const std = @import("std");
+const Arm64GnuRelease = @import("../compile_memory.zig").Arm64GnuRelease;
 
 /// Executor owners and provider archives must share the internal Zig callback ABI.
 pub const llvmBackend = @import("source_owner.zig").llvmBackend;
@@ -29,59 +30,29 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
-pub const measured_arm64_zig = blk: {
-    const key = "ZIG_MEASURED_AARCH64_LINUX_NIX_ZIG=";
-    var lines = std.mem.tokenizeScalar(u8, @embedFile("../../toolchain.env"), '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, key)) break :blk line[key.len..];
-    }
-    @compileError("missing measured ARM64 compiler in toolchain.env");
-};
-
-pub const ReleaseOwners = struct {
-    shared_lake_execution: bool,
-    shared_image_operations: bool,
-    shared_pdf_sessions: bool,
-    shared_pdf_templates: bool,
-
-    pub fn matchesArm64Measurement(owners: ReleaseOwners, zig_exe: []const u8) bool {
-        return std.mem.eql(u8, zig_exe, measured_arm64_zig) and !owners.shared_lake_execution and
-            !owners.shared_image_operations and !owners.shared_pdf_sessions and owners.shared_pdf_templates;
-    }
-};
-
-test "ARM64 release reservations require the measured compiler and archive owners" {
-    const release: ReleaseOwners = .{
-        .shared_lake_execution = false,
-        .shared_image_operations = false,
-        .shared_pdf_sessions = false,
-        .shared_pdf_templates = true,
-    };
-    try std.testing.expect(release.matchesArm64Measurement(measured_arm64_zig));
-    try std.testing.expect(!release.matchesArm64Measurement("/opt/zig/bin/zig"));
-    const other_nix_zig = "/nix/store/00000000000000000000000000000000-zig-" ++ @import("builtin").zig_version_string ++ "/bin/zig";
-    try std.testing.expect(!release.matchesArm64Measurement(other_nix_zig));
-    inline for (@typeInfo(ReleaseOwners).@"struct".field_names) |name| {
-        var other = release;
-        @field(other, name) = !@field(release, name);
-        try std.testing.expect(!other.matchesArm64Measurement(measured_arm64_zig));
-    }
-}
-
 pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    if (Arm64GnuRelease.matches(host, target, optimize, strip)) return @max(fallback, Arm64GnuRelease.inference);
     // Native x86_64 unstripped Debug peaked at 15,781,371,904 bytes.
     if (!strip and nativeLinuxX86Debug(host, target, optimize)) return @max(fallback, 17 * 1024 * 1024 * 1024);
     if (host.os.tag != .linux or host.cpu.arch != .aarch64 or
         target.os.tag != .linux or target.cpu.arch != .aarch64 or target.abi != .gnu)
         return fallback;
-    // Zig 0.17 on DGX Spark measured 15,156,547,584 bytes in Debug
-    // and 33,131,999,232 bytes in ReleaseFast.
+    // Other native Debug/fast profiles retain their existing reservations.
     const measured_gib: u64 = switch (optimize) {
         .debug => 17,
         .fast => 36,
         else => return fallback,
     };
     return @max(fallback, measured_gib * 1024 * 1024 * 1024);
+}
+
+test "native ARM64 GNU release archives use the same defaults for both products" {
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    const gib = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(16 * gib, nativeInferenceCompileMaxRss(linux, linux, .fast, true, 12 * gib));
+    try std.testing.expectEqual(20 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, true, 16 * gib));
+    try std.testing.expect(!Arm64GnuRelease.matches(linux, linux, .debug, true));
+    try std.testing.expect(!Arm64GnuRelease.matches(linux, linux, .fast, false));
 }
 
 test "qualified inference core keeps peak margin and fits beside API compilation" {
@@ -127,6 +98,7 @@ pub fn linuxBaselineCx16(target: std.Target) bool {
 }
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    if (Arm64GnuRelease.matches(host, target, optimize, strip)) return @max(fallback, Arm64GnuRelease.storage);
     if (!nativeLinuxX86Debug(host, target, optimize)) return fallback;
     const gib: u64 = 1024 * 1024 * 1024;
     if (strip) return @max(fallback, 18 * gib);

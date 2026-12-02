@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N]
+usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N] [--memory-overrides NAME=SIZE,...]
 
 Builds the native Antfly Zig runtime and writes a release archive whose root
 contains:
@@ -43,6 +43,7 @@ system_blas=false
 optimize=fast
 strip=true
 jobs=
+memory_overrides=
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -88,6 +89,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --strip)
       strip="${2:?missing --strip value}"
+      shift 2
+      ;;
+    --memory-overrides)
+      memory_overrides="${2:?missing --memory-overrides value}"
       shift 2
       ;;
     --jobs)
@@ -240,8 +245,8 @@ zig_build_options=(
   -Dsystem-blas="$system_blas"
 )
 zig_build_options+=(-Dapple-providers="$apple_providers")
-if [ "${ANTFLY_REQUIRE_ARM64_RELEASE_PROFILE:-false}" = true ]; then
-  zig_build_options+=(-Drequire-arm64-release-profile=true)
+if [ -n "$memory_overrides" ]; then
+  zig_build_options+=("-Dmemory-overrides=$memory_overrides")
 fi
 if [ "$product" = server ]; then zig_build_options+=(-Dantfly-bin-name=antfly); fi
 if [ -n "$apple_bridge_dir" ]; then

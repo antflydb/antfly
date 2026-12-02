@@ -143,7 +143,7 @@ class ReleaseDependencyTests(unittest.TestCase):
                 "cache = pathlib.Path(os.environ['ZIG_GLOBAL_CACHE_DIR'])\n"
                 "assert (cache / 'p/fixture-package.tar.gz').is_file(), str(cache)\n"
                 "native_release = '-Dtarget=aarch64-linux-gnu.2.28' in sys.argv\n"
-                "assert ('-Drequire-arm64-release-profile=true' in sys.argv) == native_release\n"
+                "assert ('-Dmemory-overrides=inference=36GiB' in sys.argv) == native_release\n"
                 "print('prepared package reached compiler', flush=True)\n"
                 "sys.exit(42)\n"
             )
@@ -162,18 +162,18 @@ class ReleaseDependencyTests(unittest.TestCase):
                             "test",
                             "--target",
                             target,
+                            *(
+                                ["--memory-overrides", "inference=36GiB"]
+                                if target == "aarch64-linux-gnu.2.28"
+                                else []
+                            ),
                             "--archive-name",
                             "test.tar.gz",
                             "--out-dir",
                             str(root / "out"),
                         ],
                         cwd=root,
-                        env={
-                            **env,
-                            "ANTFLY_REQUIRE_ARM64_RELEASE_PROFILE": str(
-                                target == "aarch64-linux-gnu.2.28"
-                            ).lower(),
-                        },
+                        env=env,
                         capture_output=True,
                         text=True,
                     )

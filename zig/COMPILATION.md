@@ -417,6 +417,15 @@ check that measured storage/inference compilations fit together and that
 unmeasured hosts, CPU features, targets, modes, backend settings, and sanitizer
 settings retain conservative reservations.
 
+Release reservations use measurements from the pinned Nix compiler, including
+the Darwin archive cross-compiled on Linux with SDK 26.1. The same build uses
+the same reservations regardless of where Zig is installed. For a local build
+with different memory needs, pass `-Dmemory-overrides=inference=36GiB,antfly-storage-engine=24GiB`.
+The names come from `--summary all`, with `inference` as shorthand for
+`antfly-inference-core`. The archive script accepts the same list through
+`--memory-overrides`. Each value sets one compiler's scheduling reservation.
+`--maxrss` sets the aggregate compiler budget.
+
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
 (`5eaa13cb68`). Its default macOS reservation is 28 GiB, providing over 10%
@@ -445,8 +454,8 @@ configuration fixtures remain useful for option and generator dependencies.
 The cold build exports the largest memory reservation in the actual audit
 graph. The audit clones both warmed caches into a new workspace and verifies
 cache hits there before it mutates any source, including in single-worker CI.
-It uses the production reservations throughout. The pinned Nix compiler uses
-stripped GNU Debug with baseline plus CX16 and Debug CPU inference.
+The audit explicitly selects a baseline CPU and stripped Debug CPU inference.
+The x86_64 GNU target adds CX16. All compilers use the production reservations.
 
 By default one workspace uses both compiler slots. With `--case-workers 2`
 the audit divides both the compiler slots and the total memory budget between

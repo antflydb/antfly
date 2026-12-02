@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const Arm64GnuRelease = @import("../../../build_support/compile_memory.zig").Arm64GnuRelease;
 const test_owner_names = @import("test_owner_names.zig");
 
 pub const RuntimeLibraryUnit = enum {
@@ -42,7 +43,6 @@ pub const CompileMemoryProfile = struct {
     sanitize_thread: bool = false,
     // The builder verifies target, backend settings and any required SDK.
     linux_cpu_debug_archives: bool = false,
-    nix_arm64_release_memory: bool = false,
     macos_metal_blas_release: bool = false,
     macos_shared_storage_sdk27: bool = false,
     linux_macos_sdk26_release: bool = false,
@@ -67,12 +67,11 @@ fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
 }
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
-    if (profile.nix_arm64_release_memory) {
-        const gib = 1024 * 1024 * 1024;
+    if (Arm64GnuRelease.matches(profile.host, profile.target, profile.optimize, profile.strip)) {
         // The cold Spark builds peaked at 20.44 GiB for API and
         // 13,106,491,392 bytes for the distributed runtime.
-        if (unit == .api_kernel) return 22 * gib;
-        if (unit == .distributed) return 14 * gib;
+        if (unit == .api_kernel) return Arm64GnuRelease.api;
+        if (unit == .distributed) return Arm64GnuRelease.distributed;
     }
     // New operation owner: retain conservative admission until matched profiles
     // measure it. Historical seven-unit samples do not qualify this archive.
@@ -879,16 +878,14 @@ test "native Darwin Debug test reservations cover measured peaks without unsafe 
     }
 }
 
-test "pinned ARM64 GNU release covers the native distributed compiler peak" {
+test "native ARM64 GNU release reservations cover compiler peaks" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
-    var profile: CompileMemoryProfile = .{ .host = linux, .target = linux, .optimize = .fast, .strip = true, .cpu_inference = false };
+    const profile: CompileMemoryProfile = .{ .host = linux, .target = linux, .optimize = .fast, .strip = true, .cpu_inference = false };
     const peak: usize = 13_106_491_392;
-    const fallback = runtimeCompileMaxRss(.distributed, profile);
-    profile.nix_arm64_release_memory = true;
     const measured = runtimeCompileMaxRss(.distributed, profile);
     try std.testing.expect(measured >= peak + peak / 10);
     try std.testing.expect(measured + runtimeCompileMaxRss(.serverless, profile) < 25 * 1024 * 1024 * 1024);
-    try std.testing.expect(measured > fallback);
+    try std.testing.expectEqual(22 * 1024 * 1024 * 1024, runtimeCompileMaxRss(.api_kernel, profile));
 }
 
 test "Linux release API reservations cover ARM64 GNU and musl peaks within the release budget" {

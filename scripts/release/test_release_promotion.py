@@ -60,12 +60,12 @@ class ReleasePromotionTests(unittest.TestCase):
             step = text.split(
                 "      - name: Build source-declared runtime archives\n", 1
             )[1].split("\n      - ", 1)[0]
-            env, command = step.split("        run: |\n", 1)
-            self.assertIn(
-                "ANTFLY_REQUIRE_ARM64_RELEASE_PROFILE: "
-                "${{ matrix.artifact_name == 'antfly-zig-linux-arm64-gnu' }}",
-                env,
-            )
+            compiler = text.split("      - name: Install glibc-linked Zig\n", 1)[
+                1
+            ].split("\n      - ", 1)[0]
+            self.assertIn("nix-build '<nixpkgs>' -A \"$ZIG_NIX_ATTRIBUTE\"", compiler)
+            self.assertIn('echo "$zig_path/bin" >> "$GITHUB_PATH"', compiler)
+            _, command = step.split("        run: |\n", 1)
             return command.strip()
 
         self.assertEqual(

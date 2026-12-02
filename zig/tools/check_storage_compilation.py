@@ -29,7 +29,6 @@ from collections import deque
 import errno
 import json
 import os
-import platform
 import re
 import signal
 import shlex
@@ -266,22 +265,6 @@ def active_build_processes(root_pid: int, cwd: Path) -> list[dict]:
     except (OSError, subprocess.CalledProcessError):
         return []
     return process_diagnostics(snapshot, root_pid, cwd)
-
-
-# Keep the pinned CI compiler on its reproducible stripped Debug target.
-QUALIFIED_AUDIT_COMPILER = Path(
-    "/nix/store/3swwykg6la02jblm03z3s4fxhiqdmpsm-zig-0.17.0/bin/zig"
-)
-
-
-def is_pinned_audit_compiler(zig: str) -> bool:
-    if sys.platform != "linux" or platform.machine() != "x86_64":
-        return False
-    executable = shutil.which(zig)
-    return (
-        executable is not None
-        and Path(executable).resolve() == QUALIFIED_AUDIT_COMPILER
-    )
 
 
 def cgroup_memory_stat() -> dict[str, int]:
@@ -667,7 +650,6 @@ def main() -> None:
     if args.jobs <= 0:
         parser.error("--jobs must be positive")
 
-    qualified_compiler = is_pinned_audit_compiler(args.zig)
     case_workers = args.case_workers
     worker_max_rss = None
 
@@ -797,6 +779,9 @@ def main() -> None:
                 # imports, not debug symbols. Retaining symbols across source
                 # mutations fills the PVC and forces repeated cold rebuilds.
                 "-Dstrip=true",
+                "-Dcpu=baseline",
+                "-Dcuda=false",
+                "-Dinference-optimize=debug",
                 "-Dmetal=false",
                 "-Dsystem-blas=false",
                 "-Dantfly-version=compilation-check",
@@ -808,14 +793,6 @@ def main() -> None:
                 "--cache-dir",
                 ".zig-cache",
             ]
-            if qualified_compiler:
-                arguments.extend(
-                    [
-                        "-Dcpu=baseline",
-                        "-Dcuda=false",
-                        "-Dinference-optimize=debug",
-                    ]
-                )
             if worker_max_rss is not None:
                 arguments.extend(["--maxrss", str(worker_max_rss)])
             command = bounded_build_command(args.zig, arguments)

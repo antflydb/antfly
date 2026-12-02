@@ -142,7 +142,6 @@ jobs:
 
       - name: Build source-declared runtime archives
         env:
-          ANTFLY_REQUIRE_ARM64_RELEASE_PROFILE: ${{ matrix.artifact_name == 'antfly-zig-linux-arm64-gnu' }}
           RELEASE_TAG: v0.0.0-qualification
           RUNTIME_PRODUCTS: ${{ needs.plan.outputs.products }}
           APPLE_PROVIDER_BUNDLE: ${{ needs.plan.outputs.apple_provider_bundle }}

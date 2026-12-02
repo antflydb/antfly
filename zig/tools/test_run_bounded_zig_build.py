@@ -122,6 +122,78 @@ class BoundedZigBuildTest(unittest.TestCase):
             check=True,
         )
 
+    def test_memory_override_changes_only_the_named_compiler(self):
+        root = SCRIPT.parents[1]
+        cache = root / ".zig-cache"
+        cache.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as temp:
+            fixture = Path(temp)
+            (fixture / "compile_memory.zig").write_bytes(
+                (root / "build_support/compile_memory.zig").read_bytes()
+            )
+            (fixture / "lib.zig").write_text("")
+            (fixture / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const module = b.createModule(.{ .root_source_file = b.path("lib.zig"), .target = b.graph.host });
+    const core = b.addLibrary(.{ .name = "antfly-inference-core", .root_module = module, .max_rss = 1024 });
+    const app = b.addLibrary(.{ .name = "consumer", .root_module = b.createModule(.{
+        .root_source_file = b.path("lib.zig"), .target = b.graph.host,
+    }), .max_rss = 4096 });
+    app.root_module.linkLibrary(core);
+    b.getInstallStep().dependOn(&app.step);
+    @import("compile_memory.zig").applyMemoryOverrides(b);
+}
+""")
+
+            def configure(*options):
+                return subprocess.run(
+                    [
+                        os.environ.get("ZIG", "zig"),
+                        "build",
+                        "--print-configuration",
+                        *options,
+                    ],
+                    cwd=fixture,
+                    text=True,
+                    capture_output=True,
+                )
+
+            for options, inference, consumer in (
+                ([], 1024, 4096),
+                (["-Dmemory-overrides=inference=36GiB"], 36 << 30, 4096),
+                (["-Dmemory-overrides=inference=513B"], 768, 4096),
+                (
+                    ["-Dmemory-overrides=antfly-inference-core=2MiB,consumer=8GiB"],
+                    2 << 20,
+                    8 << 30,
+                ),
+            ):
+                result = configure(*options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                claims = re.findall(
+                    r'\.name = "compile lib (\S+) [^"]+",.*?\.max_rss = (\d+),',
+                    result.stdout,
+                    re.DOTALL,
+                )
+                self.assertEqual(
+                    {name: int(size) for name, size in claims},
+                    {"antfly-inference-core": inference, "consumer": consumer},
+                )
+            for value, diagnostic in (
+                ("absent=1GiB", "no compiler artifact named"),
+                ("inference=0", "positive size"),
+                ("inference=1TiB", "scheduler limit"),
+                ("inference=oops", "invalid memory reservation"),
+                (
+                    "inference=1GiB,antfly-inference-core=2GiB",
+                    "duplicate memory override",
+                ),
+            ):
+                result = configure(f"-Dmemory-overrides={value}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+
     def test_ci_unit_watchdog_leaves_runtime_after_cold_compilation(self):
         workflow = (SCRIPT.parents[2] / ".github/workflows/zig-tests.yml").read_text(
             encoding="utf-8"
