@@ -111,8 +111,10 @@ class TrafficMeter:
         self.server.server_close()
 
 
-def trial(binary, grep, texts, substring):
-    server = StandaloneAntflyServer(str(binary), "127.0.0.1", 0, storage_engine="local")
+def trial(binary, grep, texts, substring, previous_server=None):
+    server = StandaloneAntflyServer(
+        str(previous_server or binary), "127.0.0.1", 0, storage_engine="local"
+    )
     session = requests.Session()
     meter = None
     table = "documents"
@@ -226,6 +228,7 @@ def trial(binary, grep, texts, substring):
                         {
                             "full_text_index": name,
                             "full_text_search": {"match_all": {}},
+                            "hierarchy": {},
                             "fields": ["_id"],
                             "limit": 1,
                         },
@@ -256,6 +259,21 @@ def trial(binary, grep, texts, substring):
                 schema(True),
                 headers={"If-Match": f'"schema-{version}"'},
             )
+            if previous_server:
+                # Exercise the upgrade from an already-failed populated database.
+                # No repair call or source replay is issued between the binaries.
+                end = time.monotonic() + 30
+                while time.monotonic() < end:
+                    status = api("GET", "/indexes/units_text")["status"]
+                    if "TextProjectionProvenanceMismatch" in json.dumps(status):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError(
+                        "previous server did not reproduce the known load failure"
+                    )
+                server.binary = str(binary)
+                server.restart()
             for name in indexes:
                 end = time.monotonic() + 120
                 while time.monotonic() < end:
@@ -294,6 +312,55 @@ def trial(binary, grep, texts, substring):
         stop.set()
         sampler.join()
         after = sizes(server.root)
+        # Lexical inventory groups hits by source. Count physical, published
+        # members separately so overlapping chunks are not counted as one hit.
+        cut = api(
+            "POST",
+            "/query",
+            {
+                "query": {"match_all": {}},
+                "fields": ["_id"],
+                "order_by": [{"field": "_id"}],
+                "limit": 1,
+            },
+        )["responses"][0]["remote_snapshot"]
+        members = {}
+        for artifact in ("units", "chunks"):
+            count = text_bytes = 0
+            ids = list(docs)
+            for start in range(0, len(ids), 100):
+                request = {
+                    "hierarchy": {
+                        "children": {
+                            "parent": {
+                                "level": "source",
+                                "ids": ids[start : start + 100],
+                            },
+                            "level": "member",
+                            "artifact": artifact,
+                        }
+                    },
+                    "order_by": [{"field": "_hierarchy.position"}],
+                    "fields": ["text"],
+                    "limit": 100,
+                    "remote_snapshot": cut,
+                }
+                while True:
+                    page = api("POST", "/query", request)["responses"][0]
+                    assert page["remote_snapshot"] == cut
+                    rows = page["hits"]["hits"]
+                    count += len(rows)
+                    text_bytes += sum(
+                        len(row["_source"]["text"].encode()) for row in rows
+                    )
+                    if len(rows) < request["limit"]:
+                        break
+                    cursor = rows[-1]["_sort"]
+                    assert cursor != request.get("search_after"), (
+                        "member cursor did not advance"
+                    )
+                    request["search_after"] = cursor
+            members[artifact] = {"count": count, "text_bytes": text_bytes}
         meter = TrafficMeter(server.url)
         endpoint = (
             f"http://127.0.0.1:{meter.server.server_port}"
@@ -331,6 +398,10 @@ def trial(binary, grep, texts, substring):
         counts = Counter(
             word for text in texts for word in set(re.findall(r"[A-Za-z0-9]{3,}", text))
         )
+        if not counts:
+            raise ValueError(
+                "the comparison needs at least one three-character ASCII word"
+            )
         miss = "AbsentMarkerQzx5558113"
         while any(miss in text for text in texts):
             miss += "x"
@@ -384,7 +455,8 @@ def trial(binary, grep, texts, substring):
         return {
             "substring": substring,
             "source_count": len(texts),
-            "members": inventory,
+            "indexed_parents": inventory,
+            "members": members,
             "before_bytes": before,
             "after_bytes": after,
             "peak_sampled_database_bytes": max(
@@ -412,6 +484,11 @@ if __name__ == "__main__":
         default=1,
         help="Group adjacent sample texts to exercise overlapping chunks",
     )
+    parser.add_argument(
+        "--previous-server",
+        type=Path,
+        help="Reproduce the schema load failure with an affected binary, then reopen with the supplied server",
+    )
     args = parser.parse_args()
     texts = json.loads(args.texts.read_text())
     if (
@@ -427,10 +504,16 @@ if __name__ == "__main__":
             " ".join(texts[i : i + args.join_members])
             for i in range(0, len(texts), args.join_members)
         ]
-    for enabled in (False, True):
+    for enabled in (True,) if args.previous_server else (False, True):
         print(
             json.dumps(
-                trial(args.server.resolve(), args.grep.resolve(), texts, enabled)
+                trial(
+                    args.server.resolve(),
+                    args.grep.resolve(),
+                    texts,
+                    enabled,
+                    args.previous_server.resolve() if args.previous_server else None,
+                )
             ),
             flush=True,
         )

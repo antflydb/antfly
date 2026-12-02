@@ -54993,12 +54993,17 @@ pub const DB = struct {
         return results.toOwnedSlice(alloc);
     }
 
+    const MemberLiteralCandidates = struct {
+        keys: std.StringHashMapUnmanaged(void) = .empty,
+        parents: std.StringHashMapUnmanaged(void) = .empty,
+    };
+
     // Only the immutable database that owns this read cut can certify a negative.
     // The physical baseline, source-gap guard and replay seal are independent
     // of extraction completeness. A missing proof leaves enumeration untouched.
-    fn memberLiteralCandidates(self: *DB, a: Allocator, req: types.SearchRequest, artifact: []const u8) !?std.StringHashMapUnmanaged(void) {
+    fn memberLiteralCandidates(self: *DB, a: Allocator, req: types.SearchRequest, artifact: []const u8) !?MemberLiteralCandidates {
         const hint = req.hierarchy_children.?.literal_hint orelse return null;
-        if (self.retained_value_scope == null or req.privacy_policy_version != null or !std.mem.eql(u8, hint.field, "text")) return null;
+        if (self.retained_value_scope == null or !std.mem.eql(u8, hint.field, "text")) return null;
         // Native chunks and document-extraction units have a canonical text
         // member. Arbitrary asset payloads may omit it or use another type;
         // those must reach the caller for its normal validation.
@@ -55020,7 +55025,10 @@ pub const DB = struct {
         entry.lockAnalysisShared();
         defer entry.unlockAnalysisShared();
         const physical = (try db_query_search.valueRepresentation(a, entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, hint.field, "substring")) orelse return null;
-        const seal = (try entry.persistent.loadProjectionSeal(a)) orelse return null;
+        const seal = (entry.persistent.loadProjectionSeal(a) catch |err| switch (err) {
+            error.InvalidProjectionSeal => return null,
+            else => return err,
+        }) orelse return null;
         if (seal.root != self.core.index_manager.artifact_projection_root or seal.generation != entry.config.coverage_generation or
             seal.config_hash != types.indexConfigHash(entry.config)) return null;
         const baseline = seal.baseline orelse return null;
@@ -55043,15 +55051,17 @@ pub const DB = struct {
         // Common prefixes are cheaper to traverse directly; never retain an
         // unbounded shard-wide set of keys for one parent batch.
         if (matches.cardinality() > 256) return null;
-        var ids: std.StringHashMapUnmanaged(void) = .empty;
+        var ids: MemberLiteralCandidates = .{};
         var key_bytes: usize = 0;
         var it = matches.iterator();
         while (it.next()) |n| {
             try checkHierarchyNavigationCancelled(req);
             const key = (try text_snapshot.storedIdScoped(a, n)) orelse return null;
             key_bytes += key.len;
-            if (key_bytes > 512 * 1024 or (try artifact_ids.decodeArtifactRefAlloc(a, key)) == null) return null;
-            try ids.put(a, try a.dupe(u8, key), {});
+            if (key_bytes > 512 * 1024) return null;
+            const ref = (try artifact_ids.decodeArtifactRefAlloc(a, key)) orelse return null;
+            try ids.parents.put(a, ref.document_id, {});
+            try ids.keys.put(a, try a.dupe(u8, key), {});
         }
         return ids;
     }
@@ -55066,7 +55076,14 @@ pub const DB = struct {
         const projected = req.include_all_fields or for (req.fields) |field| {
             if (std.mem.eql(u8, field, hint.field)) break true;
         } else false;
-        if (!projected or !req.include_stored or req.privacy_policy_version != null) return self.navigateArtifactMemberPage(alloc, req, artifact_name, null);
+        if (!projected or !req.include_stored) return self.navigateArtifactMemberPage(alloc, req, artifact_name, null);
+        // Retained requests bind an all-zero serving version for tables without
+        // a protective policy. Check the actual catalog as well for direct DB
+        // callers without a fence. Protected text must use ordinary projection.
+        if (req.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0))
+            return self.navigateArtifactMemberPage(alloc, req, artifact_name, null);
+        const serving_version = try @import("privacy_read.zig").servingVersion(self, scratch);
+        if (!std.mem.allEqual(u8, &serving_version, 0)) return self.navigateArtifactMemberPage(alloc, req, artifact_name, null);
         const candidates = try self.memberLiteralCandidates(scratch, req, artifact_name);
         if (candidates != null) return self.navigateArtifactMemberPage(alloc, req, artifact_name, candidates);
         // Recheck the canonical projected bytes when a physical generation
@@ -55107,7 +55124,7 @@ pub const DB = struct {
             if (last_page) break;
         }
         const n = output.items.len;
-        return .{ .alloc = alloc, .hits = try output.toOwnedSlice(alloc), .total_hits = @intCast(n) };
+        return .{ .alloc = alloc, .hits = try output.toOwnedSlice(alloc), .total_hits = @intCast(n), .total_hits_relation = .gte };
     }
 
     fn projectedMemberExcludesLiteral(alloc: Allocator, body: []const u8, hint: types.MemberLiteralHint) !bool {
@@ -55125,7 +55142,7 @@ pub const DB = struct {
         return value == .string and std.mem.indexOf(u8, value.string, hint.contains) == null;
     }
 
-    fn navigateArtifactMemberPage(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8, candidates: ?std.StringHashMapUnmanaged(void)) !types.SearchResult {
+    fn navigateArtifactMemberPage(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8, candidates: ?MemberLiteralCandidates) !types.SearchResult {
         const navigation = req.hierarchy_children.?;
         const single = [_][]const u8{navigation.parent_id};
         const parents = if (navigation.parent_ids.len != 0) navigation.parent_ids else &single;
@@ -55184,13 +55201,14 @@ pub const DB = struct {
             defer alloc.free(expected);
             if (!std.mem.eql(u8, expected, req.search_after[0].string)) return error.HierarchyCursorStale;
         }
-        if (candidates) |keys| if (keys.count() == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        if (candidates) |matches| if (matches.keys.count() == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
         var hits = std.ArrayListUnmanaged(types.SearchHit).empty;
         errdefer {
             for (hits.items) |*hit| hit.deinit(alloc);
             hits.deinit(alloc);
         }
         for (prefixes) |scope| {
+            if (candidates) |matches| if (!matches.parents.contains(scope.parent)) continue;
             const prefix = scope.prefix;
             if (hits.items.len == req.limit) break;
             if (cursor) |key| if (std.mem.order(u8, prefix, key) == .lt and !std.mem.startsWith(u8, key, prefix)) continue;
@@ -55203,7 +55221,7 @@ pub const DB = struct {
                     var ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, key)) orelse continue;
                     defer ref.deinit(alloc);
                     if (ref.kind != member_kind) continue;
-                    if (candidates) |keys_to_visit| if (!keys_to_visit.contains(key)) continue;
+                    if (candidates) |matches| if (!matches.keys.contains(key)) continue;
                     if (member_kind == .asset and extraction and ref.unit_id == null) continue;
                     if (member_kind == .chunk and ref.chunk_id == null) continue;
                     var hit = types.SearchHit{ .id = try alloc.dupe(u8, key), .score = 1 };

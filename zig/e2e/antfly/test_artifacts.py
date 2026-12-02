@@ -1099,6 +1099,7 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
         lambda: len(pages({"match": "PAGE", "field": "text"})) == 2, timeout_s=30
     )
     if migrate:
+        generation = _manifest_ready(stateful_api, table, "parent")["generation"]
         before = query({"match": "PAGE", "field": "text"})
         original = sorted(
             (h["_id"], h["_source"]["text"]) for h in before["hits"]["hits"]
@@ -1119,6 +1120,9 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
         assert wait_until(rebuilt, timeout_s=90), stateful_api.get(
             path + "/indexes/pages"
         )["status"]
+        assert (
+            _manifest_ready(stateful_api, table, "parent")["generation"] == generation
+        )
         after = query({"match": "PAGE", "field": "text"})
         assert (
             sorted((h["_id"], h["_source"]["text"]) for h in after["hits"]["hits"])
@@ -1175,6 +1179,7 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
         assert [h for h in candidates if literal in h["text"]] == [
             h for h in canonical if literal in h["text"]
         ]
+    assert members("MISSING") == []
     assert members("PAGE", {"equals": "hidden", "field": "source_id"}) == []
     for predicate in [
         {"contains": "IRS", "field": "text"},
