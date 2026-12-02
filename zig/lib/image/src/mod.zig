@@ -21,6 +21,7 @@ pub const png = @import("png.zig");
 pub const jpeg = @import("jpeg.zig");
 pub const jpeg2000 = @import("jpeg2000/mod.zig");
 pub const gif = @import("gif.zig");
+pub const tiff = @import("tiff.zig");
 pub const bmp = @import("bmp.zig");
 pub const ocr_transport = @import("ocr_transport.zig");
 pub const webp_encode = @import("webp_encode.zig");
@@ -47,6 +48,7 @@ pub fn detectFormat(bytes: []const u8) Format {
     if (jpeg2000.codestream.hasSoc(bytes)) return .jpeg2000_j2k;
     if (jpeg.hasSignature(bytes)) return .jpeg;
     if (gif.hasSignature(bytes)) return .gif;
+    if (@import("image_values").isClassicTiff(bytes)) return .tiff;
     if (bmp.hasSignature(bytes)) return .bmp;
     if (webp.hasSignature(bytes)) return .webp;
     return .unknown;
@@ -77,6 +79,7 @@ pub fn inspectEncoded(bytes: []const u8) !EncodedImageInfo {
             if (width == 0 or height == 0) return error.InvalidImageEncoding;
             return .{ .width = width, .height = height };
         },
+        .tiff => return tiff.probe(bytes),
         .bmp => {
             const info = bmp.probe(bytes) catch return error.InvalidImageEncoding;
             return .{ .width = info.width, .height = info.height };
@@ -92,12 +95,32 @@ pub fn inspectEncoded(bytes: []const u8) !EncodedImageInfo {
     }
 }
 
+/// Decode one still image (the first composited GIF frame) under the caller's
+/// decoded-pixel and byte admission. Header inspection precedes allocation.
+pub fn decodeStillRgbaLimited(a: std.mem.Allocator, bytes: []const u8, limits_: DecodeLimits) !@import("image_values").DecodedRgba {
+    const info = try inspectEncoded(bytes);
+    try limits_.validate(info.width, info.height);
+    return switch (detectFormat(bytes)) {
+        .tiff => tiff.decodeRgbaLimited(a, bytes, limits_),
+        .bmp => bmp.decodeRgbaLimited(a, bytes, limits_),
+        .webp => webp.decodeRgbaLimited(a, bytes, limits_),
+        .png => png.decodeRgba(a, bytes),
+        .jpeg => jpeg.decodeRgba(a, bytes),
+        .gif => blk: {
+            const frame = try gif.decodeFirstFrameAlloc(a, bytes);
+            break :blk .{ .rgba = frame.rgba, .width = frame.width, .height = frame.height };
+        },
+        else => error.UnsupportedImageEncoding,
+    };
+}
+
 test {
     _ = png;
     _ = jpeg;
     _ = jpeg2000;
     _ = gif;
     _ = bmp;
+    _ = tiff;
     _ = webp;
     _ = ccitt;
     _ = processing;
@@ -122,7 +145,7 @@ test "inference MIME registry contains only decodable formats" {
     try std.testing.expectEqual(Format.jpeg, inferenceFormatForMimeEssence("IMAGE/JPG").?);
     try std.testing.expectEqualStrings("image/gif", inferenceMimeEssenceForFormat(.gif).?);
     try std.testing.expect(supportsInferenceMimeEssence("image/bmp"));
-    try std.testing.expect(!supportsInferenceMimeEssence("image/tiff"));
+    try std.testing.expect(supportsInferenceMimeEssence("image/tiff"));
     try std.testing.expect(inferenceMimeEssenceForFormat(.jpeg2000_jp2) == null);
 }
 

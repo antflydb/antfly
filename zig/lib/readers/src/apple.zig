@@ -404,6 +404,19 @@ test "apple OCR recognizes encoded and borrowed raster inputs with page identity
     try std.testing.expectEqual(@as(?u32, 4), raster_batch.items[0].page_number);
 }
 
+test "apple OCR reads the admitted TIFF still raster" {
+    if (!enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const image = @import("antfly_image");
+    const decoded = try image.decodeStillRgbaLimited(a, @embedFile("testdata/apple-ocr.tif"), .{ .max_pixels = max_pixels_per_image, .max_rgba_bytes = max_raster_bytes });
+    defer a.free(decoded.rgba);
+    var batch = try readers.readRasterWithConfigReported(a, .{ .provider = .apple, .recognition_level = .accurate, .uses_language_correction = true }, .{
+        .images = &.{.{ .bytes = decoded.rgba, .width = decoded.width, .height = decoded.height, .stride_bytes = @as(usize, decoded.width) * 4, .item_id = "still", .source_fingerprint = "tiff-source" }},
+    }, .{});
+    defer batch.deinit(a);
+    try expectFixture(batch.items[0]);
+    try std.testing.expectEqualStrings("still", batch.items[0].item_id);
+}
 test "apple OCR registry reads bounded data URI images" {
     if (!enabled) return error.SkipZigTest;
     const alloc = std.testing.allocator;

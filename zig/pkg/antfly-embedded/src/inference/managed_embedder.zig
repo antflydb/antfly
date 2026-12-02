@@ -2827,16 +2827,38 @@ fn applyDeclaredInputs(capabilities: *inference_work.InferenceCapabilities, inpu
     mime_types.image_png = inputs.image;
     mime_types.image_jpeg = inputs.image;
     mime_types.image_webp = inputs.image;
+    if (!inputs.image) {
+        mime_types.image_bmp = false;
+        mime_types.image_gif = false;
+        mime_types.image_tiff = false;
+    }
     mime_types.audio_wav = inputs.audio;
     mime_types.audio_mpeg = inputs.audio;
     capabilities.accepted_mime_types = mime_types;
-    if (!inputs.image) capabilities.borrowed_rasters = false;
+    if (!inputs.image) {
+        capabilities.borrowed_rasters = false;
+        capabilities.image_transform = null;
+    }
     if (inputs.hasMedia()) {
         if (capabilities.input_granularity == .chunk) capabilities.input_granularity = .page;
         if (capabilities.batch.max_media_parts_per_item == 0) capabilities.batch.max_media_parts_per_item = 1;
     } else if (capabilities.input_granularity == .page) {
         capabilities.input_granularity = .chunk;
     }
+}
+
+test "managed embedder declared text-only inputs retain a valid descriptor" {
+    var caps = inference_work.InferenceCapabilities{
+        .task = .embed,
+        .input_modalities = .{ .text = true, .image = true },
+        .accepted_mime_types = .{ .text_plain = true, .image_tiff = true, .image_gif = true, .image_bmp = true },
+        .input_granularity = .page,
+        .image_transform = .{ .target_width = 224, .target_height = 224, .resize_mode = .stretch, .resample = .bilinear },
+        .output = .embedding,
+    };
+    applyDeclaredInputs(&caps, .{ .text = true, .image = false, .audio = false });
+    try caps.validate();
+    try std.testing.expectEqual(@as(usize, 1), caps.accepted_mime_types.count());
 }
 
 fn entryForegroundBounded(entry: *const ManagedEmbeddingEntry, sparse: bool) bool {

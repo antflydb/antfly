@@ -31291,6 +31291,7 @@ fn appendResolvedInferenceCapabilities(
         modality_index += 1;
     }
     try buf.appendSlice(allocator, "],\"accepted_mime_types\":[");
+    const native_image_embedding = accepts_image and std.mem.eql(u8, resolved_task, "embed");
     var mime_index: usize = 0;
     for ([_]struct { bool, []const u8 }{
         .{ accepts_text, "text/plain" },
@@ -31319,6 +31320,8 @@ fn appendResolvedInferenceCapabilities(
         try jsonEncodeString(buf, allocator, mime[1]);
         mime_index += 1;
     }
+    // Older v4 peers reject the entire descriptor on an unknown required codec.
+    var optional_images: [3]bool = @splat(native_image_embedding);
     var extension_mime_count: usize = 0;
     for (manifest_capabilities, 0..) |capability, capability_index| {
         const prefix = "inference.mime_type=";
@@ -31332,6 +31335,12 @@ fn appendResolvedInferenceCapabilities(
             accepts_document,
             accepts_video,
         );
+        if (std.mem.eql(u8, value, "image/tiff")) {
+            optional_images[2] = true;
+            continue;
+        }
+        if (std.mem.eql(u8, value, "image/bmp")) optional_images[0] = false;
+        if (std.mem.eql(u8, value, "image/gif")) optional_images[1] = false;
         var duplicate = false;
         for (manifest_capabilities[0..capability_index]) |prior| {
             if (std.mem.eql(u8, prior, capability)) duplicate = true;
@@ -31352,7 +31361,19 @@ fn appendResolvedInferenceCapabilities(
         mime_index += 1;
         extension_mime_count += 1;
     }
-    try buf.appendSlice(allocator, "],\"input_granularity\":");
+    try buf.append(allocator, ']');
+    if (std.mem.indexOfScalar(bool, &optional_images, true) != null) {
+        try buf.appendSlice(allocator, ",\"optional_image_mime_types\":[");
+        var first = true;
+        for (optional_images, [_][]const u8{ "image/bmp", "image/gif", "image/tiff" }) |include, mime| {
+            if (!include) continue;
+            if (!first) try buf.append(allocator, ',');
+            try jsonEncodeString(buf, allocator, mime);
+            first = false;
+        }
+        try buf.append(allocator, ']');
+    }
+    try buf.appendSlice(allocator, ",\"input_granularity\":");
     try jsonEncodeString(buf, allocator, if (accepts_document) "document" else if (accepts_image) "page" else if (accepts_text and
         (std.mem.eql(u8, resolved_task, "read") or std.mem.eql(u8, resolved_task, "generate") or
             std.mem.eql(u8, resolved_task, "embed"))) "chunk" else "item");
@@ -32313,6 +32334,8 @@ fn manifestAcceptsExecutorMime(
     manifest: *const manifest_mod.ModelManifest,
     mime_type: []const u8,
 ) bool {
+    if (manifest.model_type == .embedder and model_caps.modelAcceptsInput(manifest, "image") and
+        image_pipeline.supportsMimeEssence(mime_type)) return true;
     if (std.mem.eql(u8, mime_type, "video/mp4") and manifest.embedding_style == .embedding_gemma2 and model_caps.modelAcceptsInput(manifest, "video")) return true;
     if (std.mem.eql(u8, mime_type, "text/plain") or
         std.mem.eql(u8, mime_type, "application/json")) return true;
@@ -32969,11 +32992,16 @@ test "standalone inference catalog validates extensible MIME against executor co
     try std.testing.expect(resolved.object.get("framed_attachments").?.bool);
     try std.testing.expect(resolved.object.get("numeric_responses_v1").?.bool);
     const mime_values = resolved.object.get("accepted_mime_types").?.array.items;
-    var found_gif = false;
-    for (mime_values) |value| if (std.mem.eql(u8, value.string, "image/gif")) {
-        found_gif = true;
-    };
-    try std.testing.expect(found_gif);
+    var gif_count: usize = 0;
+    for (mime_values) |value| {
+        if (std.mem.eql(u8, value.string, "image/gif")) gif_count += 1;
+        try std.testing.expect(!std.mem.eql(u8, value.string, "image/tiff"));
+    }
+    try std.testing.expectEqual(@as(usize, 1), gif_count);
+    const optional = resolved.object.get("optional_image_mime_types").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), optional.len);
+    try std.testing.expectEqualStrings("image/bmp", optional[0].string);
+    try std.testing.expectEqualStrings("image/tiff", optional[1].string);
 
     var invalid = std.ArrayListUnmanaged(u8).empty;
     defer invalid.deinit(alloc);
@@ -32983,7 +33011,7 @@ test "standalone inference catalog validates extensible MIME against executor co
             &invalid,
             alloc,
             "embedders",
-            &.{"inference.mime_type=image/tiff"},
+            &.{"inference.mime_type=image/heic"},
             .native_dense_embedding,
             null,
             1024,
@@ -52305,11 +52333,9 @@ test "grouped embedding image metadata survives contract and broker validation a
     const png = try @import("antfly_image").png.encodeRgba(a, 2, 1, &.{ 0, 0, 0, 255, 0, 0, 0, 255 });
     defer a.free(png);
     const gif = @import("../pipelines/embedding_gemma2.zig").Group{ .content = &.{.{ .image = "GIF89a" }} };
-    try std.testing.expectError(error.UnsupportedInferenceMimeType, embeddingGroupInputShape(&manifest, contract, gif, 1));
-    var capabilities = [_][]const u8{"inference.mime_type=image/gif"};
-    var extended = manifest;
-    extended.capabilities = &capabilities;
-    _ = try embeddingGroupInputShape(&extended, contract, gif, 1);
+    _ = try embeddingGroupInputShape(&manifest, contract, gif, 1);
+    const tiff = @import("../pipelines/embedding_gemma2.zig").Group{ .content = &.{.{ .image = "II*\x00" }} };
+    _ = try embeddingGroupInputShape(&manifest, contract, tiff, 1);
     const grouped = @import("../pipelines/embedding_gemma2.zig");
     var group = grouped.Group{ .content = &.{.{ .image = png }} };
     var inspections = GroupMediaInspections{};
