@@ -5651,10 +5651,10 @@ pub const ExecutionPolicy = struct {
     batch_bytes: ?u64 = null,
     /// Maximum PDF pages admitted for one request-atomic document operation.
     max_document_pages: ?u32 = null,
-    /// Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
-    max_ocr_recovery_regions: ?i64 = null,
     /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
     max_encoded_bytes_per_attachment: ?u64 = null,
+    /// Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
+    max_ocr_recovery_regions: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -5662,8 +5662,8 @@ pub const ExecutionPolicy = struct {
         .{ "batch_items", "batch_items", true },
         .{ "batch_bytes", "batch_bytes", true },
         .{ "max_document_pages", "max_document_pages", true },
-        .{ "max_ocr_recovery_regions", "max_ocr_recovery_regions", true },
         .{ "max_encoded_bytes_per_attachment", "max_encoded_bytes_per_attachment", true },
+        .{ "max_ocr_recovery_regions", "max_ocr_recovery_regions", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5692,12 +5692,12 @@ pub const ExecutionPolicy = struct {
             try jw.objectField("max_document_pages");
             try jw.write(value);
         }
-        if (self.max_ocr_recovery_regions) |value| {
-            try jw.objectField("max_ocr_recovery_regions");
-            try jw.write(value);
-        }
         if (self.max_encoded_bytes_per_attachment) |value| {
             try jw.objectField("max_encoded_bytes_per_attachment");
+            try jw.write(value);
+        }
+        if (self.max_ocr_recovery_regions) |value| {
+            try jw.objectField("max_ocr_recovery_regions");
             try jw.write(value);
         }
         try jw.endObject();

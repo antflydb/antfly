@@ -66,8 +66,8 @@ const Column = struct { ink: bool = false, vote: Vote = .{} };
 
 /// A vertical rule must cross this entire cell row. Merged cells may have
 /// fewer rules than their neighbors. Thick runs could be content.
-fn columns(r: Raster, xspan: Span, gap: Span, out: []Column, owner: anytype) !usize {
-    @memset(out, .{ .ink = true });
+fn columns(r: Raster, xspan: Span, gap: Span, support: []const u8, out: []Column, owner: anytype) !usize {
+    for (out, support) |*column, count| column.* = .{ .ink = count >= 2 };
     for (gap.lo..gap.hi) |y| {
         if (y % 32 == 0) try owner.check();
         for (out, xspan.lo..) |*c, x| {
@@ -187,6 +187,20 @@ pub fn plan(alloc: std.mem.Allocator, rgba: []const u8, width: u32, height: u32,
     defer alloc.free(scratch);
     var prev = scratch[0..grid.len()];
     var next = scratch[grid.len()..];
+    // A glyph spanning one cell can also touch both horizontal rules. Only
+    // mask columns with independent support from another cell row.
+    const support = try alloc.alloc(u8, grid.len());
+    defer alloc.free(support);
+    @memset(support, 0);
+    for (rules.items[0 .. rules.items.len - 1], rules.items[1..]) |upper, lower| {
+        for (support, grid.lo..) |*count, x| {
+            if (x % 32 == 0) try owner.check();
+            if (count.* == 2) continue;
+            var y = upper.hi;
+            while (y < lower.lo and r.shade(x, y) != 255) y += 1;
+            if (y == lower.lo) count.* += 1;
+        }
+    }
     @memset(prev, .{});
     var evidence = Evidence{ .limit = limit, .gap = @max(8, height / 32) };
     if (!try scan(r, .{ .hi = rules.items[0].lo }, .{}, &.{}, &.{}, false, &evidence, owner)) return null;
@@ -194,7 +208,7 @@ pub fn plan(alloc: std.mem.Allocator, rgba: []const u8, width: u32, height: u32,
     for (rules.items, 0..) |rule, i| {
         if (i + 1 < rules.items.len) {
             const gap = Span{ .lo = rule.hi, .hi = rules.items[i + 1].lo };
-            const n = try columns(r, grid, gap, next, owner);
+            const n = try columns(r, grid, gap, support, next, owner);
             if (n < 2) return null;
             partitioned = partitioned or n >= 3;
         } else @memset(next, .{});
@@ -237,14 +251,17 @@ test "ruled recovery retains faint text, merged cells, footer and marks across a
     };
     // The unreferenced faint mark in a cell and darker overlay on the upright
     // must both reach the reader, even if only the footer has embedded text.
+    for (103..132) |y| paint(&rgba, 80, y, 120); // One-cell stroke matching the ruling shade.
     paint(&rgba, 28, 21, 254);
     paint(&rgba, 120, 80, 64);
     paint(&rgba, 145, 222, 0);
     const result = (try plan(std.testing.allocator, &rgba, w, h, w * 4, 5, Guard{})).?;
-    try std.testing.expectEqual(@as(usize, 3), result.count);
+    try std.testing.expectEqual(@as(usize, 4), result.count);
     try std.testing.expect(result.boxes[0].left <= 28 and result.boxes[0].right > 28);
     try std.testing.expect(result.boxes[1].left <= 120 and result.boxes[1].right > 120);
-    try std.testing.expect(result.boxes[2].top <= 222 and result.boxes[2].bottom > 222);
+    try std.testing.expect(result.boxes[2].left <= 80 and result.boxes[2].right > 80);
+    try std.testing.expect(result.boxes[2].top <= 103 and result.boxes[2].bottom >= 132);
+    try std.testing.expect(result.boxes[3].top <= 222 and result.boxes[3].bottom > 222);
     try std.testing.expect(try plan(std.testing.allocator, &rgba, w, h, w * 4, 2, Guard{}) == null);
     rgba[(w * 21 + 28) * 4 + 2] = 1;
     try std.testing.expect(try plan(std.testing.allocator, &rgba, w, h, w * 4, 5, Guard{}) == null);

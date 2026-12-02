@@ -544,6 +544,28 @@ def test_pdf_region_recovery_after_reader_truncation(
     assert manifest is not None, server.stats()
     assert manifest["ocr_failed_page_numbers"] == failed
     assert manifest["ocr_attempted_count"] == pages
+    if pages == 2 and not failed:
+        response = stateful_api.post(
+            f"/tables/{table}/query",
+            {
+                "fields": ["provenance"],
+                "hierarchy": {
+                    "children": {
+                        "parent": {"level": "source", "id": "pdf"},
+                        "level": "unit",
+                    }
+                },
+                "order_by": [{"field": "_hierarchy.position"}],
+                "limit": 2,
+            },
+        )
+        recovered, ordinary = [
+            hit["_source"]["provenance"]
+            for hit in response["responses"][0]["hits"]["hits"]
+        ]
+        assert recovered["method"] == "ocr_text_regions"
+        assert recovered["ocr_render_policy"]["sampling"] == "pdf"
+        assert ordinary["ocr_render_policy"]["sampling"] == "auto"
     if pages == 2:
         assert manifest["ocr_selected_count"] == pages - len(failed)
     if failed:
