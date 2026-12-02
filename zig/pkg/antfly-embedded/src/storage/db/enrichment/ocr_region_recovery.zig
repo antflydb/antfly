@@ -1,0 +1,207 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Conservative layout recovery for sparse PDF pages. Every visible pixel
+//! belongs to one crop and cropped regions retain top-to-bottom order.
+const std = @import("std");
+
+pub const max_regions = 8;
+pub const Box = struct {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+
+    pub fn sourceBox(self: Box, page: [4]f64, width: u32, height: u32) [4]f64 {
+        const dx = (page[2] - page[0]) / @as(f64, @floatFromInt(width));
+        const dy = (page[3] - page[1]) / @as(f64, @floatFromInt(height));
+        return .{ page[0] + dx * @as(f64, @floatFromInt(self.left)), page[3] - dy * @as(f64, @floatFromInt(self.bottom)), page[0] + dx * @as(f64, @floatFromInt(self.right)), page[3] - dy * @as(f64, @floatFromInt(self.top)) };
+    }
+};
+
+pub const Plan = struct { boxes: [max_regions]Box = undefined, count: usize = 0 };
+
+/// Scan a validated RGBA raster a row at a time. Exact white and fully
+/// transparent pixels are the only pixels eligible for omission. Noise,
+/// illustrations and dense pages may rule out recovery.
+pub fn plan(rgba: []const u8, width: u32, height: u32, stride: usize, limit: u8, owner: anytype) !?Plan {
+    if (width == 0 or height == 0 or limit == 0 or limit > max_regions) return null;
+    const row_bytes = std.math.mul(usize, width, 4) catch return null;
+    if (stride < row_bytes or (rgba.len -| row_bytes) / stride < height - 1 or rgba.len < row_bytes) return null;
+    var result = Plan{};
+    var marks: u64 = 0;
+    const gap = @max(8, height / 32);
+    for (0..height) |y| {
+        if (y % 32 == 0) try owner.check();
+        const row = rgba[y * stride ..][0..row_bytes];
+        var left: u32 = width;
+        var right: u32 = 0;
+        for (0..width) |x| {
+            const p = row[x * 4 ..][0..4];
+            if (p[3] == 0 or (p[0] == 255 and p[1] == 255 and p[2] == 255)) continue;
+            marks += 1;
+            left = @min(left, @as(u32, @intCast(x)));
+            right = @intCast(x + 1);
+        }
+        if (right == 0) continue;
+        if (result.count == 0 or y - result.boxes[result.count - 1].bottom >= gap) {
+            if (result.count == limit) return null;
+            result.boxes[result.count] = .{ .left = left, .right = right, .top = @intCast(y), .bottom = @intCast(y + 1) };
+            result.count += 1;
+        } else {
+            const box = &result.boxes[result.count - 1];
+            box.left = @min(box.left, left);
+            box.right = @max(box.right, right);
+            box.bottom = @intCast(y + 1);
+        }
+    }
+    if (result.count == 0) return null;
+    const page_area = @as(u64, width) * height;
+    if (marks > page_area / 3) return null;
+    // A ruled form can connect many text lines into one tall band. Partition
+    // it at low-ink seams. Overlap protects glyphs at each seam. The final
+    // transcript still has to match in order, including across overlaps.
+    var strips = Plan{};
+    for (result.boxes[0..result.count]) |band| {
+        var top = band.top;
+        const target = @max(64, height / 4);
+        while (band.bottom - top > target + target / 2) {
+            if (strips.count + 1 >= limit) return null;
+            const center = top + target;
+            var cut = center;
+            var lowest: u32 = std.math.maxInt(u32);
+            const radius = @max(1, target / 8);
+            for (center - radius..center + radius + 1) |y| {
+                if (y % 32 == 0) try owner.check();
+                const row = rgba[y * stride ..][0..row_bytes];
+                var ink: u32 = 0;
+                for (band.left..band.right) |x| {
+                    const px = row[x * 4 ..][0..4];
+                    if (px[3] != 0 and @min(px[0], px[1], px[2]) < 224) ink += 1;
+                }
+                if (ink < lowest) {
+                    cut = @intCast(y);
+                    lowest = ink;
+                }
+            }
+            if (lowest > @max(2, (band.right - band.left) / 16)) return null;
+            strips.boxes[strips.count] = .{ .left = band.left, .right = band.right, .top = top, .bottom = cut };
+            strips.count += 1;
+            top = cut;
+        }
+        if (strips.count == limit) return null;
+        strips.boxes[strips.count] = .{ .left = band.left, .right = band.right, .top = top, .bottom = band.bottom };
+        strips.count += 1;
+    }
+    const pad = @min(16, gap / 2);
+    var pixels: u64 = 0;
+    for (strips.boxes[0..strips.count]) |*box| {
+        box.left -|= pad;
+        box.top -|= pad;
+        box.right = @min(width, box.right +| pad);
+        box.bottom = @min(height, box.bottom +| pad);
+        const area = @as(u64, box.right - box.left) * (box.bottom - box.top);
+        if (area > page_area / 2) return null;
+        pixels += area;
+    }
+    return if (pixels <= page_area) strips else null;
+}
+
+/// Preserve digits, punctuation, case and token boundaries; allow layout to
+/// change whitespace only. Uncorroborated output remains a failed OCR page.
+pub const Corroboration = struct {
+    expected: std.mem.TokenIterator(u8, .any),
+    matched: bool = false,
+
+    pub fn init(text: []const u8) Corroboration {
+        return .{ .expected = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace) };
+    }
+
+    /// Each crop is a complete band. A mismatch cannot be repaired by
+    /// appending another band, so stop before scheduling its reader call.
+    pub fn accept(self: *Corroboration, text: []const u8) bool {
+        var words = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace);
+        while (words.next()) |word| {
+            if (!std.mem.eql(u8, self.expected.next() orelse return false, word)) return false;
+            self.matched = true;
+        }
+        return true;
+    }
+
+    pub fn complete(self: Corroboration) bool {
+        var remaining = self.expected;
+        return self.matched and remaining.next() == null;
+    }
+};
+
+fn corroborated(expected: []const u8, actual: []const u8) bool {
+    var check = Corroboration.init(expected);
+    return check.accept(actual) and check.complete();
+}
+
+test "region recovery covers every mark, preserves source geometry and rejects partial plans" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    var px: [64 * 64 * 4]u8 = @splat(255);
+    px[(2 * 64 + 3) * 4] = 254;
+    px[(60 * 64 + 21) * 4] = 0;
+    const p = (try plan(&px, 64, 64, 256, 2, Owner{})).?;
+    try std.testing.expectEqual(@as(usize, 2), p.count);
+    try std.testing.expectEqual([4]f64{ 0, 77, 16, 84 }, p.boxes[0].sourceBox(.{ 0, 20, 128, 84 }, 64, 64));
+    try std.testing.expect((try plan(&px, 64, 64, 256, 1, Owner{})) == null);
+    @memset(&px, 16);
+    try std.testing.expect((try plan(&px, 64, 64, 256, 8, Owner{})) == null);
+    try std.testing.expect(corroborated("A 123\n-4", "A\t123 -4"));
+    try std.testing.expect(!corroborated("A 123 -4", "A 123 4"));
+    try std.testing.expect(!corroborated("A B", "A"));
+    try std.testing.expect(!corroborated("A B", "A B extra"));
+}
+
+test "region planning honors cancellation and rejects truncated raster rows" {
+    const Canceled = struct {
+        pub fn check(_: @This()) !void {
+            return error.Canceled;
+        }
+    };
+    const pixels: [64]u8 = @splat(255);
+    try std.testing.expectError(error.Canceled, plan(&pixels, 4, 4, 16, 1, Canceled{}));
+    try std.testing.expect(try plan(pixels[0..63], 4, 4, 16, 1, Canceled{}) == null);
+}
+
+test "sparse ruled forms use bounded overlapping crops and require every reference token" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    var image: [64 * 384 * 4]u8 = @splat(255);
+    for (8..375) |y| {
+        image[(y * 64 + 15) * 4] = 0;
+        image[(y * 64 + 45) * 4] = 0;
+    }
+    const result = (try plan(&image, 64, 384, 256, 8, Owner{})).?;
+    try std.testing.expect(result.count > 1);
+    try std.testing.expect(try plan(&image, 64, 384, 256, 1, Owner{}) == null);
+    for (8..375) |y| for ([_]u32{ 15, 45 }) |x| {
+        const included = for (result.boxes[0..result.count]) |box| {
+            if (x >= box.left and x < box.right and y >= box.top and y < box.bottom) break true;
+        } else false;
+        try std.testing.expect(included);
+    };
+    var reference = Corroboration.init("AB 12");
+    try std.testing.expect(reference.accept("") and reference.accept("AB"));
+    try std.testing.expect(!reference.complete());
+    try std.testing.expect(reference.accept("12") and reference.complete());
+    try std.testing.expect(!reference.accept("extra"));
+}
