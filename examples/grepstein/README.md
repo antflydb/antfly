@@ -410,10 +410,36 @@ BYO Vertex connection UI/CLI, and Document AI OCR are separate follow-ups.
 export, derived-bucket upload, or source re-ingestion:
 
 ```sh
-./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL"
-antfly-grep --table-config ./grepstein-corpus/grep.json 'pattern'
+./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL" --table "$PDF_TABLE"
+antfly-grep --table-config ./grepstein-corpus/grep.json --json 'pattern'
 antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
+
+Set `PDF_TABLE` to the table you published (the hosted PDF example uses
+`grepstein_corpus_rc11`). In the JSON output, each `match` includes its parent
+document and artifact unit. PDF bindings select page and character coordinates
+from native provenance. Full layout diagnostics remain in the stored artifact.
+For a split PDF, the original page is the window’s starting page plus
+`source.location.page_number - 1`. The final `summary.stats` describes the search:
+
+| `scan_complete` | `coverage_complete` | How to interpret the result |
+|---|---|---|
+| true | true | The scan finished and grep observed complete, stable source coverage. Exit 0 means a match and exit 1 means no match. |
+| true | false | Grep finished searching the published text. Matches are usable. Missing OCR or changing coverage can leave content unsearched, so an empty result is inconclusive. Exit 2. |
+| false | either | The scan stopped early. Keep the matches already emitted and inspect the error and stderr before retrying. Exit 2 for this command. |
+
+For example, a truncated OCR page can retain its PDF text and still contribute
+matches. Use `--require-complete` when an exhaustive result is required.
+Use `--trace` to diagnose an interrupted scan. The request count in the summary
+includes retried queries. An exit status of 2 alone does not identify which
+limit or operation interrupted a scan.
+
+An ordered scan uses one retained database snapshot. If that snapshot expires,
+rerun the whole search to obtain a new one. Combining pages from different
+snapshots can mix document revisions. On self-hosted databases where a compact
+scan still exceeds the five-minute default, size
+`lake_indexes.query_cursors.retention_ms` against the measured scan time and
+retained-storage budget (maximum one hour).
 
 Qualification checks both extraction-unit and chunk index readiness, then
 streams the sealed manifest through at most four concurrent

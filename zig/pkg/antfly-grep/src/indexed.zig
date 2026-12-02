@@ -226,8 +226,12 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     var cursor: ?[]const std.json.Value = null;
     var snapshot: ?[]const u8 = null;
     var parent_count: usize = 0;
+    const max_size: usize = @min(config.page_size, 100);
+    var parent_size = max_size;
+    var member_size = max_size;
     while (!search.stopped()) {
-        const page = try parents.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = @min(config.page_size, 100) });
+        const page = try parents.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = parent_size });
+        parent_size = nextPageSize(page, config, max_size);
         defer page.deinit(search.a);
         const result = try responseResult(page.parsed.value);
         const cut = try document.string(result, "remote_snapshot");
@@ -265,7 +269,8 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
             defer child_state.deinit();
             var child_cursor: ?[]const std.json.Value = null;
             while (!search.stopped()) {
-                const members = try children.load(.{ .cursor = child_cursor, .snapshot = cut, .page_size = @min(config.page_size, 100) });
+                const members = try children.load(.{ .cursor = child_cursor, .snapshot = cut, .page_size = member_size });
+                member_size = nextPageSize(members, config, max_size);
                 defer members.deinit(search.a);
                 const response = try responseResult(members.parsed.value);
                 if (!std.mem.eql(u8, cut, try document.string(response, "remote_snapshot"))) return error.IndexSnapshotChanged;
@@ -337,6 +342,15 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
         continuation.deinit();
         continuation = fresh;
     }
+}
+// Size the next request using the accepted page, including the retained wire
+// bytes. Leave headroom for a larger successor page.
+fn nextPageSize(page: *const Page, config: Config, maximum: usize) usize {
+    const wire: usize = if (page.response) |r| (if (r.body) |bytes| bytes.len else 0) else 0;
+    const used = page.memory.peak +| wire;
+    if (used < config.max_page_memory / 4 and wire < config.max_response_bytes / 4)
+        return @min(maximum, page.page_size * 2);
+    return page.page_size;
 }
 fn responseResult(value: std.json.Value) !std.json.Value {
     const responses = document.field(value, "responses") orelse return error.InvalidIndexResponse;
@@ -731,7 +745,7 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
             next_cursor = sort.array.items;
         }
         const has_next = hits.array.items.len == page_size;
-        if (loaded.memory.peak + (if (loaded.response) |response| (if (response.body) |body_bytes| body_bytes.len else @as(usize, 0)) else @as(usize, 0)) < config.max_page_memory / 4) page_size = @min(config.page_size, page_size * 2);
+        page_size = nextPageSize(loaded, config, config.page_size);
         if (has_next) {
             // Copy only continuation state. Recycle every previous page before
             // receiving the next; no document corpus accumulates in memory.
@@ -1352,6 +1366,7 @@ const Fetch = struct {
                     };
                 }
                 var response = self.http.post(self.url, .{ .borrowed_body = body, .headers = headers.items, .timeout_ms = self.options.timeout_ms, .max_response_size = self.config.max_response_bytes, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .cancellation = httpx.CancellationToken.fromCallback(self, Fetch.cancelled) }) catch |err| {
+                    if (self.options.trace) std.debug.print("antfly-grep: indexed query request={d} parents={d} limit={d} continued={} transport={s}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.cursor != null, @errorName(err) });
                     if (self.ordered and err == error.ResponseTooLarge and page_size.* > 1) {
                         page_size.* = @max(1, page_size.* / 2);
                         continue :resize;
@@ -1364,6 +1379,7 @@ const Fetch = struct {
                 var transferred = false;
                 defer if (!transferred) response.deinit();
                 const status = response.status.code;
+                if (self.options.trace) std.debug.print("antfly-grep: indexed query request={d} parents={d} limit={d} continued={} http={d} bytes={d}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.cursor != null, status, if (response.body) |bytes| bytes.len else 0 });
                 if ((status == 400 or status == 422) and conditional) {
                     // Older servers may reject unsupported expressions. Retry
                     // ordinary source fields once without changing filters.
@@ -1421,6 +1437,7 @@ const Fetch = struct {
                 const envelope = document.field(decoded.value, "responses") orelse return error.InvalidIndexResponse;
                 if (envelope != .array or envelope.array.items.len != 1) return error.InvalidIndexResponse;
                 const result_status = document.integer(document.field(envelope.array.items[0], "status")) orelse return error.InvalidIndexResponse;
+                if (self.options.trace and result_status != 200) std.debug.print("antfly-grep: indexed query response status={d}\n", .{result_status});
                 if ((result_status == 400 or result_status == 422) and conditional) {
                     self.limits.select_unsupported.store(true, .release);
                     continue :resize;
@@ -1451,6 +1468,7 @@ const Fetch = struct {
                     attempt += 1;
                     continue;
                 }
+                if (result_status == 409 and request.snapshot != null) return error.IndexSnapshotExpired;
                 if (result_status == 503) return error.IndexTemporarilyUnavailable;
                 if (request.snapshot == null and self.options.sourced()) {
                     const result = envelope.array.items[0];
@@ -1567,7 +1585,10 @@ fn tableProjectionFields(a: A, o: *const @import("options.zig").Options, table: 
     if (table.selected_stream) |stream| if (stream.artifact != null) {
         var result: std.ArrayList([]const u8) = .empty;
         try result.append(a, stream.field);
-        try result.append(a, stream.location_field orelse "provenance");
+        const location = stream.location_field orelse "provenance";
+        if (stream.location_projection) |projection| {
+            for (projection) |field| try result.append(a, try std.fmt.allocPrint(a, "{s}.{s}", .{ location, field }));
+        } else try result.append(a, location);
         return result.toOwnedSlice(a);
     };
     var result: std.ArrayList([]const u8) = .empty;

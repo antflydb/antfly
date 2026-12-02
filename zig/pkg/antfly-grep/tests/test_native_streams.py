@@ -16,6 +16,7 @@
 
 """Black-box stream contracts; real native extraction lives in sources' E2E test."""
 
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -289,6 +290,114 @@ class NativeStreams(unittest.TestCase):
                 if body.get("hierarchy")
             )
         )
+
+    def test_expired_member_snapshot_stops_without_recapturing(self):
+        handler = self.server.RequestHandlerClass
+        original = handler.do_POST
+        requests = []
+
+        def post(request):
+            raw = request.rfile.read(int(request.headers["Content-Length"]))
+            body = json.loads(raw)
+            requests.append(body)
+            if body.get("hierarchy", {}).get("children"):
+                self.assertEqual(body["remote_snapshot"], "retained-1")
+                request.reply(
+                    {
+                        "responses": [
+                            {
+                                "status": 409,
+                                "error": "retained_query_snapshot_unavailable",
+                            }
+                        ]
+                    }
+                )
+                return
+            request.rfile = io.BytesIO(raw)
+            return original(request)
+
+        handler.do_POST = post
+        result = self.run_grep("absent")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("IndexSnapshotExpired", result.stderr)
+        self.assertFalse(
+            json.loads(result.stdout.splitlines()[-1])["stats"]["scan_complete"]
+        )
+        self.assertEqual(len(requests), 2)
+
+    def test_location_projection_preserves_member_location(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["tables"][0]["streams"][0]["location_projection"] = [
+            "start_time_ms",
+            "end_time_ms",
+        ]
+        self.config.write_text(json.dumps(cfg))
+        result = self.run_grep("Tuesday")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        children = [
+            body
+            for method, body in self.requests
+            if method == "POST" and body.get("hierarchy", {}).get("children")
+        ]
+        self.assertTrue(children)
+        for body in children:
+            self.assertEqual(
+                body["fields"],
+                ["text", "provenance.start_time_ms", "provenance.end_time_ms"],
+            )
+        self.assertIn('"start_time_ms"', result.stdout)
+
+    def test_member_cursor_keeps_negotiated_page_size(self):
+        cfg = json.loads(self.config.read_text())
+        cfg.update(page_size=8, max_response_bytes=4096)
+        self.config.write_text(json.dumps(cfg))
+        handler = self.server.RequestHandlerClass
+        original = handler.do_POST
+        sizes = []
+
+        def post(request):
+            raw = request.rfile.read(int(request.headers["Content-Length"]))
+            body = json.loads(raw)
+            if not body.get("hierarchy", {}).get("children"):
+                request.rfile = io.BytesIO(raw)
+                return original(request)
+            size = body["limit"]
+            sizes.append(size)
+            start = int(body["search_after"][0]) + 1 if "search_after" in body else 0
+            hits = []
+            for i in range(start, min(start + size, 16)):
+                key = f"{i:03}"
+                hits.append(
+                    {
+                        "_id": key,
+                        "_sort": [key, key],
+                        "_source": {"text": "x" * 1050},
+                        "hierarchy": {
+                            "parent_doc_key": "recording",
+                            "artifact": {"name": "speech", "revision": "1"},
+                        },
+                    }
+                )
+            request.reply(
+                {
+                    "responses": [
+                        {
+                            "status": 200,
+                            "remote_snapshot": "retained-1",
+                            "hits": {"hits": hits},
+                        }
+                    ]
+                }
+            )
+
+        handler.do_POST = post
+        result = self.run_grep("absent")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout.splitlines()[-1])["stats"]["files"], 16
+        )
+        self.assertEqual(sizes[:3], [8, 4, 2])
+        self.assertTrue(all(size == 2 for size in sizes[3:]), sizes)
 
     def test_native_stream_accepts_unknown_index_timestamp(self):
         self.index_timestamp = {}

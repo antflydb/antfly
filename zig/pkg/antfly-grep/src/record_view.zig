@@ -42,6 +42,7 @@ pub const Stream = struct {
     generated: bool = false,
     boundary: ?[]const u8 = null,
     location_field: ?[]const u8 = null,
+    location_projection: ?[]const []const u8 = null,
 };
 pub fn validate(fields: Fields, streams: []const Stream) !void {
     for ([_][]const u8{ fields.uri, fields.path, fields.revision, fields.indexed_at, fields.permissions, fields.metadata }) |field| {
@@ -54,6 +55,14 @@ pub fn validate(fields: Fields, streams: []const Stream) !void {
             if (field) |value| if (value.len == 0 or std.mem.indexOfAny(u8, value, "\x00\r\n") != null) return error.InvalidArtifactStream;
         }
 
+        if (declared.location_projection) |projection| {
+            if (projection.len == 0 or projection.len > 64) return error.InvalidArtifactStream;
+            for (projection) |field| {
+                if (field.len == 0 or field.len > 256 or std.mem.indexOfAny(u8, field, "\x00\r\n") != null) return error.InvalidArtifactStream;
+                var path = std.mem.splitScalar(u8, field, '.');
+                while (path.next()) |segment| if (segment.len == 0) return error.InvalidArtifactStream;
+            }
+        }
         if (declared.retrieval) |retrieval| {
             if (retrieval.exact == null and retrieval.full_text == null and retrieval.semantic == null) return error.InvalidArtifactStream;
             if (declared.name.len == 0) return error.InvalidArtifactStream;
