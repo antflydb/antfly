@@ -51,6 +51,12 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     // measure it. Historical seven-unit samples do not qualify this archive.
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
+    // Observed 13,097,746,432 bytes on the native arm64 macOS ReleaseFast build.
+    if (unit == .serverless and profile.optimize == .fast and !profile.strip and
+        profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+        target.os.tag == .macos and target.cpu.arch == .aarch64)
+        return 16 * 1024 * 1024 * 1024;
+
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
     if (profile.linux_macos_sdk26_release and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and

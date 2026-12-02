@@ -7787,6 +7787,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.artifact_activation_boundary.",
             "storage.db.artifact_asset_publication.",
             "storage.db.artifact_authored_acceptance.",
+            "storage.db.artifact_catalog_activation.",
             "storage.db.artifact_catalog_view.",
             "storage.db.artifact_chunk_cursor.",
             "storage.db.artifact_chunk_generation.",
@@ -7795,6 +7796,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.artifact_chunk_publication.",
             "storage.db.artifact_chunk_scan_position.",
             "storage.db.artifact_chunk_staging.",
+            "storage.db.artifact_chunk_vector_cursor.",
             "storage.db.artifact_chunk_vector_publication.",
             "storage.db.artifact_completion_plan.",
             "storage.db.artifact_completion_progress.",
@@ -8301,11 +8303,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
         },
-        // The consolidated ReleaseFast engine artifact reaches about 9.1 GiB
-        // on current macOS Zig 0.16 builds. Reserve the measured envelope so
-        // the scheduler can keep independent artifacts parallel without
-        // rejecting this compiler after it crosses the stale 8 GiB estimate.
-        .max_rss = 10 * 1024 * 1024 * 1024,
+        // Native arm64 macOS Debug reached 11.89 GB with Zig 0.17.
+        .max_rss = @as(usize, if (target.result.os.tag == .macos and target.result.cpu.arch == .aarch64 and optimize == .debug) 14 else 10) * 1024 * 1024 * 1024,
     });
     unit_storage_engine_tests.step.dependOn(&unit_storage_shard_audit.step);
     const run_unit_storage_engine_tests = b.addRunArtifact(unit_storage_engine_tests);
