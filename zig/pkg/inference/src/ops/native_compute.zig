@@ -53497,10 +53497,20 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
 }
 
 fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) anyerror!?CT {
+    return physicalTensorViewForTable(ctx, request, isCanonicalVTable(request.storage.backend.vtable));
+}
+
+/// Instrumented test backends own Native buffers under their own table identity.
+pub fn physicalTensorViewForTestTable(ctx: *anyopaque, request: ops.physical_storage.View, table: *const ComputeBackend.VTable) anyerror!?CT {
+    if (!builtin.is_test) @compileError("only test providers can own instrumented Native buffers");
+    return physicalTensorViewForTable(ctx, request, request.storage.backend.vtable == table);
+}
+
+fn physicalTensorViewForTable(ctx: *anyopaque, request: ops.physical_storage.View, owns_table: bool) anyerror!?CT {
     // After publication all aliases must retain the original plane, so its
     // writer can observe them via tensor_refs before modifying any rows.
     if (request.storage.kv_planes_published) return null;
-    if (request.storage.backend.ptr != ctx or !isCanonicalVTable(request.storage.backend.vtable)) return error.ForeignPhysicalExecutionScope;
+    if (request.storage.backend.ptr != ctx or !owns_table) return error.ForeignPhysicalExecutionScope;
     if (request.byte_offset != 0 and (request.dtype != .f32 or request.layout_source != null)) return null;
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     if (request.dtype != .f32) return typedPhysicalTensorView(self, request);

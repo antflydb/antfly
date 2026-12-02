@@ -4060,10 +4060,14 @@ const TestHostIngress = struct {
     compute: *anyopaque,
     slot: route.OutputSlot,
     staging: []u8,
+    fn physicalView(ctx: *anyopaque, request: ops.physical_storage.View) !?CT {
+        return native.physicalTensorViewForTestTable(ctx, request, &table);
+    }
     const test_kernels: ops.KernelBackend = blk: {
         var value = native.vtable_impl.kernels.?.*;
         value.implementation_table = null;
         value.acceptsImplementation = null;
+        value.physicalTensorView = physicalView;
         value.hostInputRequirements = requirement;
         value.createHostInput = create;
         break :blk value;
@@ -4325,10 +4329,14 @@ const RegionFrameFixture = struct {
     fn policy(_: *anyopaque) !?u64 {
         return 11;
     }
+    fn physicalView(ctx: *anyopaque, request: ops.physical_storage.View) !?CT {
+        return native.physicalTensorViewForTestTable(ctx, request, &test_backend_table);
+    }
     const test_kernels = blk: {
         var value = native.vtable_impl.kernels.?.*;
         value.implementation_table = null;
         value.acceptsImplementation = null;
+        value.physicalTensorView = physicalView;
         value.regionPolicyKey = policy;
         break :blk value;
     };
@@ -4423,6 +4431,10 @@ const RegionFrameFixture = struct {
         fixture.ready = false; // queued eviction cannot revoke admitted pins
         var bound = try frame.executeRegion(&regions[0], &.{}, &.{});
         defer bound.deinit();
+        const view_request = ops.physical_storage.View{ .storage = frame.storages[0].?, .shape = &.{4} };
+        try std.testing.expectError(error.ForeignPhysicalExecutionScope, native.vtable_impl.kernels.?.physicalTensorView.?(cb.ptr, view_request));
+        try std.testing.expectError(error.ForeignPhysicalExecutionScope, TestHostIngress.physicalView(cb.ptr, view_request));
+        try std.testing.expectError(error.ForeignPhysicalExecutionScope, physicalView(&fixture, view_request));
         const held = try bound.take(0);
         var held_live = true;
         defer if (held_live) cb.free(held);
