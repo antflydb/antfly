@@ -275,7 +275,7 @@ fn printUsage(argv0: []const u8) void {
         \\  backup         Back up tables; inspect local backup files
         \\  restore        Restore tables from backup, including Lite *.aflite input
         \\  sync           Stage a complete one-way Lite replacement
-        \\  storage        Manage table storage (migrate)
+        \\  storage        Manage table storage and recover vector blocks
         \\  connections    Manage provider connections (login, list, models, logout)
         \\  auth           Manage data-plane users, roles, permissions, row filters, and API keys
         \\  internal       Internal cluster management

@@ -3677,15 +3677,36 @@ pub const IndexSnapshot = struct {
     }
 
     pub fn docOrdinalsForDocNumsAlloc(self: *const IndexSnapshot, alloc: Allocator, doc_nums: []const u32) !?[]u32 {
-        var out = std.ArrayListUnmanaged(u32).empty;
-        defer out.deinit(alloc);
-
-        for (doc_nums) |doc_num| {
-            const ordinal = (try self.docOrdinal(doc_num)) orelse return null;
-            try out.append(alloc, ordinal);
+        const out = try alloc.alloc(u32, doc_nums.len);
+        var filled: usize = 0;
+        defer if (filled < doc_nums.len) alloc.free(out);
+        while (filled < doc_nums.len) {
+            const first = doc_nums[filled];
+            const resolved = self.resolveDocId(first) orelse return null;
+            var lease = try self.leaseSegment(resolved.seg_idx);
+            defer lease.deinit();
+            const segment = lease.entry;
+            segment.noteAccess();
+            const offset = first - resolved.local_id;
+            var end = filled + 1;
+            while (end < doc_nums.len and doc_nums[end] >= offset and doc_nums[end] - offset < segment.reader.doc_count) end += 1;
+            // Ranked hits can be sparse and unordered. Keep point reads for
+            // isolated hits; share the sidecar header and read window for runs.
+            const run = doc_nums[filled..end];
+            const clustered = run.len >= 16 and run[run.len - 1] -| first <= run.len *| 16 and std.sort.isSorted(u32, run, {}, std.sort.asc(u32));
+            if (clustered) {
+                var cursor = try segment_mod.DocOrdinalCursor.init(&segment.reader);
+                for (run, out[filled..end]) |num, *ordinal| {
+                    ordinal.* = (try cursor.get(num - offset)) orelse return null;
+                }
+            } else {
+                for (run, out[filled..end]) |num, *ordinal| {
+                    ordinal.* = (try segment.reader.docOrdinal(num - offset)) orelse return null;
+                }
+            }
+            filled = end;
         }
-
-        return try out.toOwnedSlice(alloc);
+        return out;
     }
 
     pub fn hasDocOrdinalCoverage(self: *const IndexSnapshot) !bool {
@@ -6936,6 +6957,15 @@ test "ordinal projection preserves mixed native legacy deleted and duplicate ord
     try writer.addSegment(last_bytes);
     const held = writer.acquireSnapshot();
     defer held.release();
+    const mapped = (try held.docOrdinalsForDocNumsAlloc(a, &.{ 3, 2, 0, 6, 7, 3, 3 })).?;
+    defer a.free(mapped);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 2, 9, 7, 2, 9, 9 }, mapped);
+    const repeated = (try held.docOrdinalsForDocNumsAlloc(a, &(@as([32]u32, @splat(2))))).?;
+    defer a.free(repeated);
+    try std.testing.expectEqualSlices(u32, &(@as([32]u32, @splat(2))), repeated);
+    for ([_]u32{ 1, 4, 8 }) |unmapped| {
+        try std.testing.expect((try held.docOrdinalsForDocNumsAlloc(a, &.{ 0, unmapped })) == null);
+    }
     const before = try held.docNumsForOrdinalsAlloc(a, &.{ 2, 9, 7, 9 });
     defer a.free(before);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3, 6, 7 }, before);

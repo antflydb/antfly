@@ -2870,16 +2870,16 @@ pub fn executeFilter(
             if (seg.shared.deleted) |d| bm.andNotWith(&d);
         }
 
-        // Collect with offset
+        try all_ids.ensureUnusedCapacity(alloc, bm.cardinality());
         var iter = bm.iterator();
         while (iter.next()) |doc_id| {
-            try all_ids.append(alloc, doc_id + doc_offset);
+            all_ids.appendAssumeCapacity(doc_id + doc_offset);
         }
 
         doc_offset += seg.reader.doc_count;
     }
 
-    return try alloc.dupe(u32, all_ids.items);
+    return try all_ids.toOwnedSlice(alloc);
 }
 
 /// Execute a filter into one global bitmap without first materializing an

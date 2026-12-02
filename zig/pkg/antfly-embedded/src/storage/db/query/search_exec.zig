@@ -2924,6 +2924,7 @@ fn collectFullTextResolvedDocSetAlloc(
         true,
         .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
         .{ .query = text_query, .request = req },
+        null,
     );
 }
 
@@ -3518,6 +3519,7 @@ fn maybeLiveFilterResolvedDocSetAlloc(
             if (try nonvisible(executor.ctx, alloc, executor.identity_read_generation)) |resolved_nonvisible| {
                 var owned_nonvisible = resolved_nonvisible;
                 defer owned_nonvisible.deinit(alloc);
+                if (owned_nonvisible == .none) return set;
                 if (try doc_set.differenceAlloc(alloc, set, &owned_nonvisible)) |visible| {
                     owned.* = visible;
                     return &owned.*.?;
@@ -12022,6 +12024,7 @@ fn collectStructuredFilterResolvedDocSetAlloc(
                 false,
                 .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
                 null,
+                filter_query_json,
             )) |native| return native;
             if (has_match or has_primary_ids or has_range or finite) {
                 if (collectMixedStructuredFilterAlloc(alloc, scratch, req, executor, text_entry, search_query, filter_query_json, false, false)) |mixed| {
@@ -12030,7 +12033,7 @@ fn collectStructuredFilterResolvedDocSetAlloc(
                 } else |err| if (err != error.UnsupportedQueryRequest) return err;
             }
             if (finite and !has_range and !has_match) {
-                return collectSearchQueryResolvedDocSetAlloc(alloc, scratch, executor, text_entry, search_query, false, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, null);
+                return collectSearchQueryResolvedDocSetAlloc(alloc, scratch, executor, text_entry, search_query, false, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, null, filter_query_json);
             }
         }
     }
@@ -12816,6 +12819,38 @@ fn restrictMixedFilterScope(matcher: ResidualIdentityContext, domain: *roaring.R
     if (keep_matches) domain.andWith(&matches) else domain.andNotWith(&matches);
 }
 
+fn cacheableStructuredMembership(query: search_mod.SearchQuery) bool {
+    return switch (query) {
+        .match_all, .match_none, .term, .bool_field => true,
+        .numeric_range => |range| range.stored_standard_range == null,
+        .bool_query => |boolean| blk: {
+            for ([_][]const search_mod.SearchQuery{ boolean.must, boolean.should, boolean.must_not }) |clauses| {
+                for (clauses) |clause| if (!cacheableStructuredMembership(clause)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+/// Snapshot-local ordinal membership, before applying primary-store visibility.
+fn structuredOrdinalCacheKey(
+    scratch: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    instance: u64,
+    projection: u64,
+    predicate: []const u8,
+) ![]const u8 {
+    var key: std.Io.Writer.Allocating = .init(scratch);
+    defer key.deinit();
+    try key.writer.print("structured-ordinals:{d}:{d}:{d}:", .{ instance, projection, predicate.len });
+    try key.writer.writeAll(predicate);
+    for (snapshot.segments) |segment| {
+        try key.writer.writeInt(u64, segment.shared.deletionRevision(), .little);
+    }
+    return try key.toOwnedSlice();
+}
+
 fn collectSearchQueryResolvedDocSetAlloc(
     alloc: Allocator,
     arena_alloc: Allocator,
@@ -12825,6 +12860,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
     allow_analyzed_terms: bool,
     control: query_mod.ExecutionControl,
     logical: ?struct { query: types.TextQuery, request: types.SearchRequest },
+    structured_json: ?[]const u8,
 ) !?doc_set.ResolvedDocSet {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
@@ -12857,11 +12893,36 @@ fn collectSearchQueryResolvedDocSetAlloc(
     const filter_compile_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch return null;
     if (bench_profile) filter_compile_ns = platform_time.monotonicNs() - filter_compile_start_ns;
+    const cache_key = if (structured_json) |json| key: {
+        if (json.len > 16 * 1024 or snapshot.graph_predicates.manager.load(.acquire) == null or
+            snapshot.scoringDocCount() < doc_set.bitmap_min_cardinality or !cacheableStructuredMembership(search_query)) break :key null;
+        break :key try structuredOrdinalCacheKey(arena_alloc, snapshot, text_entry.instance_id, text_entry.projection_revision, json);
+    } else null;
+    if (cache_key) |key| {
+        if (try snapshot.graph_predicates.get(alloc, key, control)) |rows| {
+            var owned = rows;
+            snapshot.checkScoringReadContext() catch |err| {
+                owned.deinit();
+                return err;
+            };
+            const visible: doc_set.ResolvedDocSet = if (owned.isEmpty()) empty: {
+                owned.deinit();
+                break :empty .none;
+            } else try reconcileOwnedOrdinalSet(alloc, .{ .ordinal_bitmap = owned }, executor);
+            if (bench_profile) std.log.info("antfly_bench_structured_filter total_us={d} result=cached_ordinals", .{nsToUs(platform_time.monotonicNs() - total_start_ns)});
+            return visible;
+        }
+    }
     const execute_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const doc_nums = try snapshot.executeFilter(alloc, filter.withControl(control));
     if (bench_profile) execute_ns = platform_time.monotonicNs() - execute_start_ns;
     defer alloc.free(doc_nums);
     if (doc_nums.len == 0) {
+        if (cache_key) |key| {
+            var empty_rows = roaring.RoaringBitmap.init(alloc);
+            defer empty_rows.deinit();
+            snapshot.graph_predicates.put(snapshot.alloc, key, &empty_rows);
+        }
         const empty: doc_set.ResolvedDocSet = .none;
         if (bench_profile) {
             std.log.info(
@@ -12874,7 +12935,11 @@ fn collectSearchQueryResolvedDocSetAlloc(
 
     if (try snapshot.hasDocOrdinalCoverage()) {
         const ordinal_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        if (try resolvedDocSetForTextDocNumsFromOrdinalSidecarAlloc(alloc, snapshot, doc_nums, executor)) |resolved| {
+        if (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) |resolved| {
+            if (cache_key) |key| {
+                if (resolved == .ordinal_bitmap) snapshot.graph_predicates.put(snapshot.alloc, key, &resolved.ordinal_bitmap);
+            }
+            const visible = try reconcileOwnedOrdinalSet(alloc, resolved, executor);
             if (bench_profile) {
                 ordinal_ns = platform_time.monotonicNs() - ordinal_start_ns;
                 std.log.info(
@@ -12882,7 +12947,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
                     .{ nsToUs(platform_time.monotonicNs() - total_start_ns), nsToUs(snapshot_ns), nsToUs(capability_ns), nsToUs(filter_compile_ns), nsToUs(execute_ns), nsToUs(ordinal_ns), doc_nums.len },
                 );
             }
-            return resolved;
+            return visible;
         }
         if (bench_profile) ordinal_ns = platform_time.monotonicNs() - ordinal_start_ns;
     }
@@ -12970,20 +13035,29 @@ fn resolvedDocSetForTextDocNumsFromOrdinalSidecarAlloc(
     doc_nums: []const u32,
     executor: StructuredFilterResolverExecutor,
 ) !?doc_set.ResolvedDocSet {
-    const ordinals = (try snapshot.docOrdinalsForDocNumsAlloc(alloc, doc_nums)) orelse return null;
-    defer alloc.free(ordinals);
-    if (ordinals.len == 0) return null;
-    var resolved = try doc_set.fromOrdinalsAlloc(alloc, ordinals);
-    errdefer resolved.deinit(alloc);
+    const set = (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) orelse return null;
+    return try reconcileOwnedOrdinalSet(alloc, set, executor);
+}
 
-    var live_owned: ?doc_set.ResolvedDocSet = null;
-    defer if (live_owned) |*owned| owned.deinit(alloc);
-    const live_set = try maybeLiveFilterResolvedDocSetAlloc(alloc, &resolved, executor, &live_owned);
-    if (live_set != &resolved) {
-        resolved.deinit(alloc);
-        return try doc_set.cloneAlloc(alloc, live_set);
+fn projectTextDocOrdinalsAlloc(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, doc_nums: []const u32) !?doc_set.ResolvedDocSet {
+    const ordinals = (try snapshot.docOrdinalsForDocNumsAlloc(alloc, doc_nums)) orelse return null;
+    if (ordinals.len == 0) {
+        alloc.free(ordinals);
+        return null;
     }
-    return resolved;
+    return try doc_set.fromOwnedOrdinalsAlloc(alloc, ordinals, .{});
+}
+
+fn reconcileOwnedOrdinalSet(alloc: Allocator, projected: doc_set.ResolvedDocSet, executor: StructuredFilterResolverExecutor) !doc_set.ResolvedDocSet {
+    var set = projected;
+    errdefer set.deinit(alloc);
+    var visible: ?doc_set.ResolvedDocSet = null;
+    _ = try maybeLiveFilterResolvedDocSetAlloc(alloc, &set, executor, &visible);
+    if (visible) |owned| {
+        set.deinit(alloc);
+        return owned;
+    }
+    return set;
 }
 
 fn collectStructuredFilterDocIdsAlloc(
@@ -18774,6 +18848,7 @@ fn searchDenseInternal(
         const hbc_req: vectorindex_mod.SearchRequest = .{
             .query = dense.vector,
             .k = hbc_effective_k,
+            .exact_result_scores = true,
             .rerank_k = if (full_candidate_window)
                 @as(usize, @intCast(if (multi_source_members)
                     hbc_effective_k
@@ -18894,6 +18969,12 @@ fn searchDenseInternal(
                 },
                 else => return err,
             };
+            if (bench_query_profile) std.log.info("antfly_bench_dense_rerank exact_vectors={d} artifact_vectors_loaded={d} mapped_requests={d} resort_ns={d}", .{
+                profiled.profile.exact_vectors_scored,
+                profiled.profile.rerank_artifact_vectors_loaded,
+                profiled.profile.rerank_read_mapped_requests,
+                profiled.profile.rerank_resort_ns,
+            });
             profile.hbc_runtime_txn_ns = profiled.profile.runtime_txn_ns;
             profile.hbc_admission_wait_ns = profiled.profile.admission_wait_ns;
             profile.hbc_scan_admission_wait_ns = profiled.profile.scan_admission_wait_ns;
@@ -39061,6 +39142,82 @@ test "structured text filter hit resolution uses ordinal sidecar" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "structured ordinal membership reuses sidecars and reapplies primary visibility" {
+    const a = std.testing.allocator;
+    var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
+    defer manager.deinit(a);
+    // This resolver uses the persistent writer, analysis settings, and revisions.
+    var entry: index_manager_mod.IndexManager.TextIndex = undefined;
+    entry.instance_id = 1;
+    entry.projection_revision = 1;
+    entry.text_analysis = .{};
+    entry.runtime_schema = null;
+    entry.persistent.writer = try index_mod.IndexWriter.init(a);
+    const writer = &entry.persistent.writer;
+    defer writer.deinit();
+    writer.attachResourceManager(&manager);
+    var seg = segment_mod.SegmentWriter.init(a);
+    defer seg.deinit();
+    var tenants = @import("../../../section/inverted.zig").InvertedIndexBuilder.init(a, .{});
+    defer tenants.deinit();
+    var ordinals: [2 * doc_set.bitmap_min_cardinality + 1]u32 = undefined;
+    for (&ordinals, 0..) |*ordinal, i| {
+        ordinal.* = @intCast(i + 1);
+        try tenants.addDocument(@intCast(i), &.{.{ .term = if (i % 2 == 0) "one" else "two", .freq = 1, .norm = 1 }});
+        var buf: [32]u8 = undefined;
+        try seg.addStoredDoc(try std.fmt.bufPrint(&buf, "doc-{d}", .{i}), "{}");
+    }
+    const postings = try tenants.build();
+    defer a.free(postings);
+    try seg.addSection(try seg.addField("tenant.keyword"), .inverted_text, postings);
+    try seg.addDocOrdinals(&ordinals);
+    const bytes = try seg.build();
+    defer a.free(bytes);
+    try writer.addSegment(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var executor = StructuredFilterResolverExecutor{ .ctx = null, .text_index_entry = testTextIndexEntryCallback };
+    const all = search_mod.SearchQuery{ .match_all = {} };
+    const json = "{\"match_all\":{}}";
+    var first = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer first.deinit(a);
+    try std.testing.expect(first.containsOrdinal(1));
+    const snapshot = writer.snapshot();
+    const hits = snapshot.graph_predicates.hits;
+    executor.nonvisible_doc_set = testNonVisibleDocSetCallback;
+    var warm = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer warm.deinit(a);
+    try std.testing.expectEqual(hits + 1, snapshot.graph_predicates.hits);
+    try std.testing.expect(!warm.containsOrdinal(1) and warm.containsOrdinal(2));
+    executor.nonvisible_doc_set = null;
+    entry.projection_revision += 1;
+    var refreshed = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer refreshed.deinit(a);
+    try std.testing.expectEqual(hits + 1, snapshot.graph_predicates.hits);
+    try std.testing.expect(refreshed.containsOrdinal(1));
+    for (0..2) |_| {
+        var empty = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, .match_none, false, .{}, null, "{\"match_none\":{}}")).?;
+        defer empty.deinit(a);
+        try std.testing.expect(empty == .none);
+    }
+    try std.testing.expectEqual(hits + 2, snapshot.graph_predicates.hits);
+    for (0..2) |pass| {
+        for ([_][]const u8{ "one", "two" }, 0..) |tenant, i| {
+            const effective = try std.fmt.allocPrint(arena.allocator(), "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
+            const scoped = search_mod.SearchQuery{ .term = .{ .field = "tenant.keyword", .term = tenant } };
+            var members = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, scoped, false, .{}, null, effective)).?;
+            defer members.deinit(a);
+            try std.testing.expectEqual(i == 0, members.containsOrdinal(1));
+            try std.testing.expectEqual(i == 1, members.containsOrdinal(2));
+        }
+        try std.testing.expectEqual(hits + 2 + 2 * pass, snapshot.graph_predicates.hits);
+    }
+    try std.testing.expect(try writer.deleteById("doc-1"));
+    var deleted = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer deleted.deinit(a);
+    try std.testing.expect(deleted.containsOrdinal(1) and !deleted.containsOrdinal(2));
 }
 
 test "structured filter doc set cache returns owned clones" {
