@@ -762,14 +762,34 @@ main weight shard SHA-256 is
 `65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1`.
 [Released checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6)
 
-GB10 uses BF16 activations for both routed expert projections. The Tensor
-Core kernel expands NVFP4 and MXFP8 weights to BF16 in registers and
-accumulates in FP32. Use `--quantized-experts` to select the earlier
-block-scaled activation path.
+GB10 uses BF16 expert activations for decode, image prompts, and shorter
+text prompts. Long text prefill on GB10 uses block-scaled NVFP4 and MXFP8
+activations through first-token selection. Both paths accumulate in FP32.
+Use `--quantized-experts` to run the CLI with block-scaled activations
+throughout generation.
 
 The CLI enables fast matvec by default on GB10 (SM121). Use
 `--no-fast-matvec` to select cuBLAS for the attention and controller
 projections. Other devices can still opt in with `--fast-matvec`.
+
+The experimental GB10 CLI flag `--int8-attention` packs the single-token
+attention projection weights as signed INT8 with one FP32 scale per 256
+weights. The kernel reads BF16 activations, accumulates in FP32, and
+writes BF16 projections. Multi-row prefill uses BF16 projections. The
+experimental mode passed 24 independent text and image logit checks
+with all reference greedy winners and a worst centered p99 error of
+0.5971. Quantized projections can change full greedy continuations.
+
+Single-stream greedy runs on the same Spark used identical prompt token
+IDs, speculation disabled, and one low-contention round per length.
+Antfly used the generator CLI and Unsloth used its pinned
+`b12649-mix-c7059d6` HTTP worker with UD-Q4_K_XL and F16 KV.
+
+| Prompt tokens | Output tokens | BF16 Antfly | INT8 Antfly | Unsloth |
+| ---: | ---: | ---: | ---: | ---: |
+| 48 | 1,024 | 40.98 tok/s | 47.23 tok/s | 43.63 tok/s |
+| 10,586 | 128 | 37.90 tok/s | 43.15 tok/s | 39.98 tok/s |
+| 32,848 | 128 | 33.40 tok/s | 37.53 tok/s | 34.93 tok/s |
 
 The BF16 activation path passed all 24 independent full-vocabulary
 comparisons against Transformers 5.24.0 on 2026-11-23. The cases cover 11 text
@@ -792,6 +812,161 @@ matched eager logits bit for bit at the sampled positions. Compute
 Sanitizer reported zero memory errors and leaks when instrumenting the
 new expert kernels in text and image generation and zero synchronization
 errors for captured text decode.
+
+For global attention on GB10, eager prompt chunks with four or more rows in
+multiples of four reuse each paged K/V read across four adjacent queries once
+the chunk begins at position 8,192 or later. The 32K operator fixture with 16
+queries averaged 8.90 ms with the serial chunks and 5.66 ms with shared reads
+over 12 timed iterations per schedule. All BF16 output bytes matched, and
+nine sampled values agreed with an independent FP64 calculation. The new
+entry uses 80 registers and zero spills on SM121. All four existing entries
+compiled to the same instructions on SM120 and SM121.
+
+On a 32,848-token retrieval prompt, ReleaseFast CLI prefill fell from 350.74 s
+at `46a65479c9` to 328.43 s with the new schedule. Each build ran the same
+prompt once and returned the same text in three output tokens.
+The ReleaseFast HTTP worker returned the correct answer on an 11,212-token
+streaming retrieval prompt and released all request reservations afterward.
+
+The GB10 BF16 MoE path groups routes by expert for 16-row Inkling prompt
+chunks. Up to eight routes share each expert tile's weight reads, and both
+projections reuse the same route table. The kernels scatter outputs back to
+the original route slots and keep the existing split-K reduction order.
+With 16 distinct embeddings, a resident NVFP4 layer's full FFN took 2.31 ms
+with one route per tile and 1.51 ms with grouped routes. An MXFP8 layer took
+4.69 ms and 2.74 ms, respectively. Each timing averaged 12 runs of the full
+FFN. Outputs were bit-for-bit identical for both formats with distinct and
+mixed repeated embeddings. Both projection entries use 40 registers and zero
+spills on SM121. All six existing entries compiled to the same instructions
+on SM120 and SM121.
+
+Adding grouped expert projections reduced prefill on the same 32,848-token
+retrieval prompt from 328.43 s to 216.31 s in the ReleaseFast CLI. On an
+18,282-token prompt containing a CUDA manual, prefill went from 166.85 s to
+107.65 s. Each build ran each prompt once, with identical output text for
+each pair.
+On the same warm 11,212-token HTTP request, time to first streamed token
+fell from 102.76 s to 63.74 s. The response matched and the worker released
+all request reservations.
+
+For text prompts of at least 8,192 tokens on GB10, the CLI and HTTP worker
+process the first 64 tokens in 16-row chunks and then use up to 64 rows per
+chunk. The HTTP worker uses 16 rows while another decoder is active or a peer
+is waiting for the GPU. The expert table supports 512 routes per chunk and
+sizes its capacity from the maximum number of nonempty expert groups.
+
+Unrestricted 32- and 64-row schedules passed greedy token parity at the
+first logit checkpoint but exceeded the independent logit-error gates.
+Keeping the first 64 tokens in 16-row chunks passed all 12 full-vocabulary
+comparisons against Transformers 5.24.0, covering widths 16, 32, 64 and a
+mixed 16/64 schedule at positions 65, 134 and 269. The worst centered p99
+error was 0.668 against a 1.0 limit. Grouped BF16 expert outputs also matched
+the one-route kernels bit for bit at all three widths for NVFP4 and MXFP8.
+The widened route builder used 40 registers and zero spills on SM121. All
+nine existing entry points kept identical compiled instructions on SM120
+and SM121.
+
+On the 10,586-token mixed-text prompt, the width-16 CLI took 59.35 s.
+The exploratory 32- and 64-row schedules took 39.62 s and 28.87 s. The
+qualified 64-row schedule with a 16-row prefix took 28.99 s. On the 32,848-token
+retrieval fixture, the qualified build cut prefill from 216.31 s to 102.26 s.
+Each timing used one run per build, excluded model loading, and returned
+identical response text on each fixture.
+With a concurrent 128-token decode, the 10,586-token HTTP request reached
+its first streamed token in 38.00 s, down from 62.93 s with width 16. The
+short stream's p99 gap between content events was 116.0 ms, compared with
+116.6 ms on the frozen worker. Both streams matched the frozen responses,
+and request reservations drained after the run.
+
+The GB10 prefill kernel resolves each 16-token KV page once for four adjacent
+queries and reuses the key and value loads. The softmax uses one exponentiation
+per key while keeping the same FP32 accumulation order. The dispatch applies
+to both global and sliding attention for chunk sizes of at least 16 query
+rows in multiples of four, starting at position 1,024.
+
+At 32K context with 64 query rows, global attention fell from 16.63 ms to
+15.37 ms and sliding attention fell from 0.73 ms to 0.49 ms. All BF16 outputs
+matched the frozen schedules bit for bit. The new global and sliding entries
+use 80 and 94 registers respectively on SM121, with zero spills. The five
+existing entry points kept identical compiled instructions on SM80, SM120
+and SM121. On the 32,848-token fixture, CLI prefill fell from 102.26 s to
+94.29 s with identical retrieval text.
+
+With weights loaded and prompt reuse disabled, HTTP time to first streamed
+token fell from 28.94 s to 26.27 s at 10,586 tokens and from 102.34 s to
+93.79 s at 32,848 tokens. Both prompts returned the same retrieval text.
+With a concurrent 128-token decode, the 10,586-token request reached its
+first token in 35.61 s, down from 38.00 s. The short stream's p99 gap between
+content events went from 116.0 ms to 114.2 ms. Request reservations drained
+after the run.
+
+The Tensor Core attention experiment prefilled the 32,848-token fixture in
+62.97 s and returned the same retrieval text as the 102.26 s frozen path.
+The single-BF16, compensated BF16, and global-only schedules each exceeded
+the established independent centered-p99 logit gate on the stress sequence.
+The page-sharing schedule used in that qualification matched the frozen
+full-vocabulary logits bit for bit at positions 1,153 and 1,346
+on both the stress sequence and the mixed-text fixture. Both schedules
+exceeded the independent gate at position 1,346 on the stress sequence
+and at both positions on the mixed-text fixture. All 24 cases in the
+existing independent text and image qualification suite passed.
+
+### Warm long-text prefill on GB10
+
+Text prompts of at least 8,192 tokens use up to 2,304 rows per prefill chunk
+on SM121. The first 64 tokens retain 16-row chunks. Prefill yields to a
+waiting request after each chunk and takes 16-row chunks while decode or
+another device turn is waiting. Admission accounts for the wider attention,
+controller, expert, and KV staging buffers.
+
+The long-prefill schedule writes each visit's K/V rows to their pages in
+one launch. The Tensor Core attention tile shares each K/V load across a
+GQA group. Sliding attention computes the BF16 relative projection inside
+the tile. Global attention prefetches K/V into double-buffered shared
+memory. Grouped NVFP4 projection prefetches 64-column expert tiles, and
+the quantizers reuse each token's encoded blocks across its expert routes.
+
+The matched vLLM run used `0.34.1rc1.dev159+ged686ccec` and an 8,192-token
+prefill budget. On SM12x its NVFP4 expert kernel reuses each weight load
+across groups of routed tokens and issues block-scaled Tensor Core
+instructions. MXFP8 expands tiles to BF16 before the matrix multiply.
+Its paged relative attention shares K/V across GQA heads and reads
+sheared relative logits. The pinned 32,848-token trace spent 3.18 s in
+NVFP4 expert GEMMs, 0.57 s in MXFP8 GEMMs, and 2.14 s in relative
+attention and relative-bias projection.
+[Inkling 2 Mini in vLLM](https://vllm-project.github.io/2026/11/20/inkling2-mini.html)
+[SM12x expert kernels](https://docs.vllm.ai/en/latest/api/vllm/models/inkling2/nvidia/ops/moe_sm120/)
+
+In matched warm HTTP runs on the same DGX Spark and checkpoint, each engine
+returned `MARIGOLD` in three generated tokens. Prefix reuse and speculation
+were off. Each median covers three requests after the first request at that
+length.
+
+| Prompt tokens | Earlier Antfly | Antfly median TTFT | vLLM median TTFT | Antfly overhead |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,586 | 26.27 s | 3.717 s | 3.296 s | 12.8% |
+| 32,848 | 93.79 s | 11.632 s | 10.375 s | 12.1% |
+
+A concurrent 128-token decode matched its isolated response and usage.
+The p99 gap between content events was 112.9 ms, and the 10,586-token
+prefill reached its first token in 16.57 s. Request reservations returned
+to their initial levels.
+
+All 24 existing independent text and image cases passed. The new prefill
+schedule passed both structured stress checkpoints, with centered p99
+errors of 0.935 and 0.798 against the threshold of 1.0. The two mixed-text
+diagnostic probes exceeded the same threshold on both schedules. The
+centered p99 errors on those probes rose from 2.942 and 1.913 to 5.295
+and 2.492. The 32K cache and abort checks passed across 48 visits. The
+row-wise decoder crossed the 8,192-token boundary through position 8,194.
+
+The mixed serving smoke passed with a 1 GiB test KV budget. The
+four-client phase accepted all six requests. The 16-client overload
+probe returned eight responses and eight retryable HTTP 503s. The
+worker passed active and queued timeout, disconnect, over-budget
+rejection, mixed batch, unload, and reload probes. A 256 MiB run hit
+transient KV capacity under overlapping requests and returned a
+terminal SSE error.
 
 The HTTP worker admits up to four Inkling requests per loaded model, subject
 to the server's work-unit and memory limits. It yields the CUDA turn after
@@ -820,8 +995,206 @@ context tokens. Beyond that limit, `force` verifies proposals with the
 regular greedy decoder one token at a time and stops at the first mismatch.
 `auto` uses regular decoding and reports `inkling_speculative_context_limit`,
 since row-wise verification adds drafting work to the same target computation.
-The ReleaseFast CLI matched the reference text and 70-token output length on
-the 11,067-token catalog retrieval case, with 47 draft tokens accepted.
+On the 11,067-token catalog retrieval case, the 16-row ReleaseFast CLI matched
+the reference text and its 70-token output length, with 47 draft tokens
+accepted. With the 64-row policy, greedy and forced DSpark matched each other
+on a 46-token response that also retrieved the correct answer. DSpark
+accepted 36 of 84 proposals with the wide policy.
+With the 2,304-row policy, greedy and forced DSpark matched on the
+70-token response, with 54 of 105 proposals accepted.
+
+### Floodgates experiment on GB10
+
+Floodgates drafted several tokens in one pass through the 24 stored layers,
+using a learned mask and the deepest committed KV state. Inkling 2 Mini
+repeats its 12-layer core three times, for 48 target layer visits. Skipping
+the extra core passes still left 24 draft layer visits per proposal round,
+plus target verification. The pilot author observed higher throughput with
+the released DSpark multi-token predictor, which is the supported path.
+
+A GB10 correctness check used a generated rank-one adapter and four prompts
+of 5, 9, 1,022 and 1,026 tokens. Scalar verification matched all 24 greedy
+output tokens on every prompt and preserved the committed sliding window.
+Parallel verification diverged on the two short prompts. These measurements
+cover verifier behavior. Trained-adapter acceptance and throughput were
+outside this check. The pilot source is available at revision `7fd24fba43`.
+
+### Global attention and DSpark on GB10
+
+For eager single-row global attention at positions of 4,096 or more, one
+CUDA block shares each K/V load across three query heads. The kernel keeps
+the scalar dot-product and ascending-key softmax order. At position 32,866,
+one attention visit took 0.717 ms, down from 0.852 ms, with bit-identical FP32
+partials and BF16 output. The global Tensor Core prefill path caches the page
+IDs for both K/V buffers and packs probability and residual BF16 pairs.
+At position 32,768 with 2,304 query rows, one visit took 27.74 ms, down from
+29.36 ms, with bit-identical BF16 output.
+
+The warm HTTP comparison used the checkpoint and pinned vLLM build above,
+matched prompt tokens per workload, and a 3 GiB KV budget for Antfly. Greedy
+decode numbers exclude the first of 128 generated tokens. Medians cover
+three short and two long decode runs per prompt. Every Antfly completion
+matched the corresponding pre-change response, and the worker returned
+its request reservations.
+
+| Workload | Earlier Antfly | Antfly | vLLM |
+| --- | ---: | ---: | ---: |
+| 31-token story TTFT | 213 ms | 170 ms | 91 ms |
+| 37-token code TTFT | 227 ms | 230 ms | 108 ms |
+| 10,586-token retrieval TTFT | 3.717 s | 3.756 s | 3.296 s |
+| 32,848-token retrieval TTFT | 11.632 s | 11.647 s | 10.375 s |
+| 31-token story decode | 39.86 tok/s | 39.68 tok/s | 37.38 tok/s |
+| 37-token code decode | 39.84 tok/s | 39.13 tok/s | 37.02 tok/s |
+| 10,604-token decode | 31.93 tok/s | 32.40 tok/s | 34.21 tok/s |
+| 32,866-token decode | 28.03 tok/s | 28.77 tok/s | 31.37 tok/s |
+
+A one-batch short-prefill trial with fused greedy selection reached 91 ms
+on the story and 101 ms on the code prompt in the warm CLI. Both first
+tokens matched. The story diverged during the 128-token completion, so
+the serving worker keeps the qualified chunk schedule.
+
+The DSpark recurrent proposal keeps selected indices on the GPU for the
+next embedding lookup and downloads up to seven indices at once. The BF16
+expert path groups the eight verification rows by expert so matched routes
+share weight loads. Native eight-row FFN timings for distinct embeddings
+fell from 1.08 to 0.78 ms for NVFP4 and from 2.34 to 1.67 ms for MXFP8.
+Both outputs were bit-identical with distinct and mixed repeated rows.
+The same grouped path sped up the story prompt's 14-row prefill tail.
+Forced DSpark code decode rose from 37.58 to 46.82 tok/s, with identical
+greedy output. vLLM DSpark reached 61.86 tok/s. Forced Antfly DSpark
+story decode rose from 19.32 to 24.43 tok/s and kept the existing block
+verifier's divergence from greedy. vLLM DSpark reached 28.40 tok/s on
+the story. An experimental row-wise verifier matched greedy at
+31.78 tok/s on that prompt.
+
+At 10,604 and 32,866 prompt tokens, forced row-wise DSpark matched the
+128-token greedy completions at 25.60 and 22.14 tok/s respectively.
+The automatic policy used regular greedy decode at 32.04 and 28.59 tok/s
+on the same prompts. The worker recorded each policy outcome and released
+all request reservations.
+
+All 42 saved logit vectors matched the pre-grouping run bit for bit. The
+CUDA replay comparison covered 1,024 tokens, and eager decode crossed
+position 8,192 and completed through 8,194 tokens.
+
+### Long greedy decode on GB10
+
+Starting at position 4,096, the single-row global and 1,024-token sliding
+schedules compute softmax weights from warp prefix maxima and retain the
+scalar ascending-key FMA order. The global launch schedules neighboring K/V
+heads together. After it reaches the rolling window, the decoder writes
+both K/V planes with one paged scatter per visit.
+
+At position 32,866, the regenerated kernels reduced a global visit from
+0.716 to 0.663 ms and a sliding visit from 43 to 25 µs. The sweep matched
+FP32 split records and BF16 outputs through 128K positions, including
+sparse page tables and a nonzero sliding page origin. The paired K/V
+scatter took 0.197 ms across 48 visits, down from 0.391 ms for two copies
+per visit, with identical bytes in both planes. Parallel split combining
+and dividing output features between warps produced smaller or
+inconsistent gains in the operator sweep.
+
+On the 32K full-model profile, the eight global attention visits fell
+from 5.69 to 5.34 ms per token and the 40 sliding visits fell from 1.99 to
+1.37 ms. The 10K and 32K fixtures produced identical token IDs for all
+128 generated tokens. All 42 saved full-vocabulary logit vectors were
+bit-identical, and both new SM121 entries used 40 registers with zero
+spills.
+
+Warm single-stream HTTP runs on Spark used the 3 GiB Antfly KV budget
+with prefix reuse and speculation disabled. Each Antfly median covers
+three 128-token greedy completions. The pinned vLLM medians cover two.
+The six updated responses matched the frozen completions, and the worker
+released its request reservations.
+
+| Prompt tokens | Frozen Antfly | Current Antfly | vLLM |
+| ---: | ---: | ---: | ---: |
+| 10,604 | 32.64 tok/s | 33.51 tok/s | 34.21 tok/s |
+| 32,866 | 28.92 tok/s | 29.92 tok/s | 31.37 tok/s |
+
+The paged attention, hybrid KV, and decoder suites passed all 10 CUDA
+tests, including rollover and eager decode through position 8,194.
+
+### Long-context replay and single-token expert fusion
+
+GB10 greedy decode can replay the 48 model visits once the position
+reaches 8,192. At this length the global split count is fixed. Replay
+derives the global split width, the sliding page origin, and query
+normalization from the absolute device position. It uses the published
+page tables and keeps separate graphs for the two convolution-history
+buffers. The staged KV append still commits after the stream fence.
+
+GB10 greedy requests that extend beyond the sliding window can also replay
+within the initial 1,024 positions. The capture uses the window as its
+bound and has separate graphs from the rolling phase. In 48 paired steps
+near the window boundary, median latency fell from 28.41 ms to 25.90 ms.
+Greedy token IDs matched eager decode across the rollover.
+
+GB10 initial-window captures planned for at least 512 positions use the
+shared three-query-head attention tile. Replay still derives the live key
+range from the device position. Full attention uses streaming loads for
+the staged K/V tile. On the 10K and 32K operator probes this schedule
+preserved FP32 partials and BF16 outputs bit for bit. The full-window
+check matched serial attention through 1,024 positions, and long-context
+qualification crossed position 8,192 and matched 48 rolling graph steps.
+
+In a before-and-after CLI test with the same binary, graph replay raised
+10,604-token decode from 33.68 to 36.77 tok/s and 32,866-token decode from
+30.07 to 32.58 tok/s. Each replay run used 127 graph submissions and
+matched all 128 greedy token IDs. At 32K, GPU event timing put 13.0 ms
+per token around the attention kernels and 10.0 ms in routed experts.
+
+The BF16-input NVFP4 and MXFP8 single-token gate/up kernels apply weighted
+SwiGLU after the same BF16 rounding of the two projection results. This
+removes the intermediate gate/up write and the activation launch. In the
+operator sweep, NVFP4 gate/up plus activation fell from 57.2 to 54.0 µs,
+and MXFP8 fell from 194.4 to 191.1 µs. Both matched bit for bit, including
+the missing-route case. With resident checkpoint weights, the full FFNs
+took 174 µs for NVFP4 and 312 µs for MXFP8, down from 176 and 314 µs on
+the distinct embedding. The down-projection and route-reduction fusion
+matched bit for bit and had mixed performance across the two formats.
+
+The single-token NVFP4 kernels decode both E4M3 block scales together.
+The E2M1 products with finite block scales fit exactly in F16, and the
+outer scale still multiplies in FP32 before BF16 rounding. In a paired
+SM121 sweep with changing expert routes, fused gate/up fell from 108.88
+to 102.59 µs and down projection fell from 49.24 to 45.46 µs. Outputs
+matched bit for bit, including on the missing-route case.
+
+GB10 streams the packed BF16 projection weights in two-warp blocks with
+the same lanes and reduction order per output. Paired runs alternating
+six different matrices reduced the 2,304-wide projections by 8–10% and
+the 3,072-wide projection by about 25%. GB10 also streams weights in the
+eight-route BF16-input expert projections and streams scale packets for
+fused gate/up. Changing-route operator tests reduced NVFP4 gate/up from
+101.75 to 94.52 µs and down projection from 45.71 to 39.17 µs. The MXFP8
+times fell from 201.75 to 185.21 µs and from 93.65 to 85.26 µs. Each
+selected schedule returned bitwise-identical outputs.
+
+With both changes, single-stream greedy HTTP decode on the same Spark
+went from 39.70 to 40.93 tok/s at 48 prompt tokens, from 37.27 to 38.16
+tok/s at 10,586, and from 32.78 to 33.52 tok/s at 32,848. The pinned
+Unsloth UD-Q4_K_XL build measured 45.21, 41.61 and 36.51 tok/s in the
+same comparison. The 48-token and 10,586-token cases each use one
+low-contention round, and the longest case uses the median of two.
+The Antfly workers used 3 GiB for KV. All seven Antfly completion pairs
+matched exactly, and all 42 qualification logit vectors were bitwise
+identical to the frozen build.
+
+Matched warm HTTP runs on Spark used the 3 GiB Antfly KV limit, prefix
+reuse off, and 128 greedy output tokens. Each median covers three runs.
+The vLLM worker used `0.34.1rc1.dev159+ged686ccec`.
+
+| Prompt tokens | Earlier Antfly | Replay and fusion | vLLM |
+| ---: | ---: | ---: | ---: |
+| 10,604 | 33.51 tok/s | 36.83 tok/s | 34.37 tok/s |
+| 32,866 | 29.92 tok/s | 32.55 tok/s | 31.16 tok/s |
+
+All 14 native CUDA tests passed. They covered 48 eager-matched graph
+replays across page rollover and device-position normalization. All 42
+saved full-vocabulary logit vectors matched the previous worker bit for bit.
+The overlapping 32K and short streams matched their isolated responses,
+processed 246 tokens in shared decode batches, and drained reservations.
 
 `/ai/v1/chat/completions` and `/ai/v1/generate` accept
 `chat_template_kwargs.enable_thinking` and `reasoning_effort`. Set
@@ -866,6 +1239,600 @@ Compute Sanitizer can run the generator directly. Use memcheck with
 `--leak-check full` for text and `--image` requests, and synccheck for
 the captured text decode. Use `--kernel-name kns=antfly_` to instrument
 the native kernels.
+
+### Wide-prefill TTFT follow-up
+
+The GB10 worker uploads prompt token IDs once per wide chunk and gathers and
+normalizes the embeddings in one launch. It groups independent Q and relative
+normalizations four warps per block, and uses one warp per head for the
+short-convolution normalization. The width-2,304 controller retains the F32
+blend in registers through its RMS reduction.
+
+Global attention on wide chunks fuses the BF16 relative projection into the
+double-buffered K/V tile. A distant tile is wholly causal and outside the
+relative-bias range, so the score path can apply the scale directly. The
+attention test compares the fused and materialized BF16 outputs across a
+page boundary with 32K cached tokens and checks both against scalar GQA.
+
+Separate operator trials covered additional copy stages, wider NVFP4 output
+tiles and route groups, empty expert panels, and alternate MXFP8 split-K
+layouts. The samples matched bit for bit. Layout changes ranged from modest
+gains at some routed shapes to regressions, and the MXFP8 split-K variants
+increased latency.
+
+Matched warm HTTP requests on the same DGX Spark used 128 greedy output
+tokens, no prefix reuse or speculation, and a 3 GiB Antfly KV budget.
+The pinned vLLM worker used `0.34.1rc1.dev159+ged686ccec`. Medians cover
+three warm samples, with two at 10,604 tokens for vLLM after excluding the
+first request that triggered Triton compilation.
+
+| Prompt tokens | Previous Antfly TTFT | Antfly TTFT | vLLM TTFT | Antfly improvement |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,604 | 3.714 s | 3.495 s | 3.310 s | 5.9% |
+| 32,866 | 11.535 s | 10.725 s | 10.406 s | 7.0% |
+
+CUDA event timing on the 32,866-token fixture put 2.17 s in the wide
+NVFP4 gate and up stage, including input quantization, and 1.07 s in the
+NVFP4 down projection.
+
+The revisions reproduced all 42 saved full-vocabulary logit vectors bit for
+bit. The independent BF16 gates passed for 24 text and image cases and both
+structured serving checkpoints. All 14 native CUDA tests passed, including
+the 8,194-token eager decode and 48 matching graph replays. Concurrent
+32K and short streams matched their isolated completions and drained their
+reservations after processing 246 tokens in shared decode batches.
+
+### Routed-expert wide prefill on GB10
+
+The wide NVFP4 path uses one encoded activation per input token and retains
+one outer scale per route. The grouped gate/up projection rounds both
+outputs to BF16, applies weighted SwiGLU inside the tile, and stores the
+activated row. Four lanes quantize each 16-element block and use the same
+candidate-error reduction tree. The path serves chunks with at least 1,024
+tokens for the 2,304-wide, eight-route checkpoint geometry.
+
+The shipped image reproduced the input and output packed bytes and scales of
+the frozen stage across 1,024, 1,323, and 2,304 input rows. The combined input
+quantize, gate/up, and activation quantize stage took 2.819, 3.098, and
+4.827 ms, respectively, versus 3.265, 3.682, and 5.212 ms. The four-lane
+quantizers and fused projection compiled without spills on SM121. Vectorized
+route reduction was bandwidth-bound, and SwiGLU lookup tables had mixed
+latency results across the tested shapes.
+
+MXFP8 also uses one encoded activation per token and fuses weighted SwiGLU
+into a 48-column projection tile. The split-K sum and BF16 rounding are
+the same as in the unfused path. On skewed routing with 18,432 routes, the
+gate/up stage including SwiGLU went from 8.32 to 4.96 ms and matched the
+unfused activations bit for bit. The NVFP4 down projection schedules nearby
+route groups together to reuse weights. In the same skewed shape, the
+down projection went from 1.77 to 1.67 ms with exact output.
+
+Matched HTTP measurements used the same DGX Spark, checkpoint, and prompt
+token IDs. Each request generated 128 greedy tokens with prefix reuse and
+speculation disabled. Antfly used a 3 GiB KV budget. Each median covers
+three warm requests after one warmup at that length. GPU process sampling
+identified the serving worker and the pre-existing idle process during
+the final Antfly and vLLM runs.
+
+| Prompt tokens | Previous Antfly TTFT | NVFP4 changes | Final Antfly TTFT | Pinned vLLM TTFT |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,604 | 3.495 s | 3.312 s | 3.183 s | 3.265 s |
+| 32,866 | 10.725 s | 10.031 s | 9.632 s | 10.277 s |
+
+All 14 native CUDA tests passed. All 42 saved logit vectors matched bit
+for bit, and the 24 independent BF16 text and image cases and both
+structured serving checkpoints passed. The HTTP responses reproduced
+their previous greedy completions. The overlapping 32K and short streams
+processed 246 tokens in shared decode batches and drained their request
+reservations.
+
+### Long-context global attention on GB10
+
+The SM121 full-attention path selects a 192-by-64 BF16 tile for chunks of at
+least 2,048 queries starting at position 32,768 or later, with 24 query heads,
+eight KV heads, and a 1,024-token relative-bias extent. Each block shares its
+K/V loads across 64 queries, up from 42, and loads pairs of MMA operands
+with `ldmatrix.x4`. A 2,304-query chunk uses 36 blocks per KV head, down from
+55. The 64-key softmax tiles and the two BF16 probability contributions keep
+their accumulation order.
+
+The new kernel uses 93,184 bytes of dynamic shared memory and 168 registers
+per thread. SM121 assembly reports a 24-byte stack frame, 36 bytes of spill
+stores, and 28 bytes of spill loads. Wider tile trials spilled more
+registers, while the TMA upload trials were slower at 131K keys. The 14
+retained attention entrypoints have identical native instructions and
+resource records on both SM120 and SM121.
+
+CUDA event medians cover five paired trials per shape on an idle DGX Spark.
+Each launch processes 2,304 queries in one full-attention visit.
+
+| Visible keys | Previous tile | Wide tile | Latency reduction |
+| ---: | ---: | ---: | ---: |
+| 32,768 | 18.17 ms | 15.50 ms | 14.7% |
+| 131,072 | 75.26 ms | 63.95 ms | 15.0% |
+| 1,048,576 | 607.16 ms | 512.26 ms | 15.6% |
+
+The operator outputs matched the frozen kernel bit for bit with 2,304
+queries and up to 1,048,576 visible keys, and on shuffled page tables with
+holes, non-aligned visible starts, and query tails. The production-dispatch
+test compares 2,049 queries after position 32,769 against materialized BF16
+relative bias over the entire output and samples an independent FP64 reference.
+All 42 saved full-vocabulary logit vectors matched bit for bit. The 24
+independent text and image cases and both serving checkpoints passed.
+The native CUDA suites passed, including eager decode at 8,194 tokens and
+48 matching greedy graph replays.
+
+Warm HTTP time to first token at 130,451 prompt tokens fell from 50.48 s to
+47.38 s, a 6.1% reduction. Each binary ran three identical requests on the
+idle Spark with a 36 GiB KV budget and speculation disabled. Every request
+returned `MARIGOLD` and released its reservations.
+
+At 1,048,576 positions, projected TTFT fell from 22.9 to 20.0 minutes.
+The projection sums the measured visible-key scaling over the eight global
+attention visits and estimates the remaining cost from the HTTP baseline.
+
+### Full-window HTTP qualification on GB10
+
+A loaded DGX Spark worker ran one warm streaming retrieval request at each
+length with a 36 GiB KV budget and speculation disabled. The full request
+used 1,048,560 prompt tokens and a 16-token output limit. Each request
+returned `MARIGOLD` and released its admission and KV reservations.
+
+| Prompt tokens | Projected TTFT | Measured TTFT | Reserved KV | Sampled peak CUDA process memory |
+| ---: | ---: | ---: | ---: | ---: |
+| 262,144 | 125.58 s | 125.99 s | 8.52 GiB | 30.57 GiB |
+| 524,288 | 367.46 s | 389.98 s | 16.52 GiB | 38.57 GiB |
+| 1,048,560 | 1,200.70 s | 1,639.57 s | 32.52 GiB | 54.57 GiB |
+
+The 262K request ran in isolation. Other GPU contexts appeared in 50% of
+the active-request samples at 512K and 61% at the full window. Per-process
+samples also recorded overlapping GPU work. The observed full-window TTFT
+was 27 minutes and 20 seconds. The serving path provided in-flight admission
+and memory telemetry and reported exact prompt usage at completion.
+
+Nsight Systems traced the production tile at 509.40 ms for 2,304 queries
+and 1,048,576 visible keys in one visit. Nsight Compute hardware counters
+were restricted on the host. With identical logical KV data and bitwise
+outputs, aliasing 4 GiB of physical KV down to 1 MiB reduced launch time by
+about 2–4% in samples near the original isolated baseline. The closest
+paired timings across eight visits were about 4.04 s with one repeated
+4 GiB allocation and 4.05 s with eight distinct allocations.
+
+The offline trials evaluated 25 schedules covering warp-level rescaling,
+page-ID broadcast, shared query fragments, separate loops for distant tiles,
+and block order. Twenty-three matched BF16 output across all five test
+shapes. The current production tile had the lowest median in the controlled
+long-context comparisons at both 131K and 1M keys.
+
+### Local Inkling 2 Mini adapter training on GB10
+
+The [local trainer](scripts/inkling2/qualify_finetune.py) supports BF16 LoRA
+and QLoRA on the released checkpoint. The default qualification workload
+runs five AdamW steps on one synthetic 1,024-token text fixture. It trains
+rank-8 adapters on the Q, K, V, and output projections in all 24 physical
+text layers. The 96 adapters contain 3,342,336 trainable parameters.
+The routed experts stay frozen.
+
+The QLoRA path keeps the checkpoint's 40 NVFP4 and eight MXFP8 expert
+tensors packed. CUDA expands a bounded group of weights into BF16 for
+the grouped GEMM. The input-gradient pass reconstructs the same weights
+from packed storage. CUDA also handles the softcapped SwiGLU and frozen
+four-tap convolution and their input gradients. Torch handles orchestration
+and the remaining autograd operations. PEFT owns the adapter files.
+The QLoRA path has no Unsloth or bitsandbytes dependency.
+
+The Spark comparison used the same fixture and adapter size.
+
+| Mode | Median warmed step | Peak PyTorch allocation | Peak PyTorch reservation | Fixture loss |
+| --- | ---: | ---: | ---: | ---: |
+| BF16-base LoRA | 5.77 s | 52.44 GiB | 58.20 GiB | 6.574 to 3.754 |
+| Unsloth NF4 QLoRA | 6.63 s | 18.44 GiB | 18.54 GiB | 6.267 to 3.803 |
+| Packed QLoRA, 32 experts per group with checkpointing | 5.99 s | 21.34 GiB | 21.81 GiB | 6.146 to 3.627 |
+| Packed QLoRA, 128 experts per group without checkpointing | 4.23 s | 45.45 GiB | 46.76 GiB | 6.146 to 1.840 |
+
+The 32-expert result uses three low-contention warmed steps from a five-step
+run. The 128-expert result uses seven from an eight-step run. The Unsloth
+baseline is from an earlier run on the same Spark and uses NF4 weights.
+All runs received finite, nonzero adapter gradients, restored the base
+logits when the adapter was unloaded, and reproduced the trained logits
+upon reload. Fixture loss measures fit to the training example.
+
+The test used CUDA Torch `2.14.1+cu130`, Transformers `5.24.0`, and
+PEFT `0.22.0`. BF16 LoRA used eager attention and grouped expert GEMMs.
+The historical NF4 reference used Unsloth `2026.11.12` and bitsandbytes
+`0.50.2` with FlexAttention. The current trainer builds its small CUDA
+library with `nvcc` from the CUDA 13 toolkit. PyTorch's Triton compilation
+needs the matching Python development headers.
+
+Use fresh output directories for local runs. QLoRA defaults to CUDA SDPA
+with the relative bias and per-query sinks, 32 experts per group, and
+activation checkpointing. Adjust `--expert-chunk` to trade BF16 scratch
+for fewer grouped GEMM launches.
+`--no-gradient-checkpointing` keeps more activations to avoid recomputing
+the layer forwards.
+
+```sh
+"$LORA_PYTHON" zig/pkg/inference/scripts/inkling2/qualify_finetune.py \
+  lora "$INKLING2_MODEL_DIR" "$RESULTS/lora"
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/qualify_finetune.py \
+  qlora "$INKLING2_MODEL_DIR" "$RESULTS/qlora"
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/verify_packed_experts.py \
+  "$INKLING2_MODEL_DIR" "$RESULTS/kernel-verification"
+```
+
+Pass `--dataset` with a JSONL file whose `messages` arrays contain text
+turns ending in an assistant reply. The trainer supervises the final reply,
+including its stop tokens. Set `--sequence-length`, `--rank`, `--steps`,
+`--gradient-accumulation-steps`, and `--learning-rate` for the run.
+
+Use `--eval-dataset` for a separate chat JSONL split. The report records
+token-weighted negative log likelihood, per-token accuracy, exact answer
+tokens, and exact replies including stop tokens. These metrics use
+teacher forcing. Measure free-running response quality with the merged
+checkpoint in the serving runtime.
+
+`--checkpoint-every-steps` writes recoverable snapshots after completed
+optimizer updates and at the final step. A snapshot contains the LoRA
+weights, optimizer moments, CPU and CUDA RNG state, step history, and
+fingerprints for the base checkpoint, prepared splits, and run settings.
+To recover, pass the snapshot to `--resume-checkpoint`, use the same
+settings and splits, choose a fresh output directory, and set `--steps`
+to the final target step. Use `--deterministic` for exact-replay runs.
+A completed run publishes the PEFT adapter after verifying its reload.
+
+```sh
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/qualify_finetune.py \
+  qlora "$INKLING2_MODEL_DIR" "$RESULTS/qlora-run" \
+  --dataset "$TRAIN_JSONL" --eval-dataset "$EVAL_JSONL" \
+  --steps 32 --checkpoint-every-steps 8 --deterministic
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/qualify_finetune.py \
+  qlora "$INKLING2_MODEL_DIR" "$RESULTS/qlora-resumed" \
+  --dataset "$TRAIN_JSONL" --eval-dataset "$EVAL_JSONL" \
+  --steps 32 --checkpoint-every-steps 8 --deterministic \
+  --resume-checkpoint "$RESULTS/qlora-run/checkpoints/step-00000016.pt"
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/merge_attention_adapter.py \
+  "$INKLING2_MODEL_DIR" "$RESULTS/qlora-resumed/adapter" "$RESULTS/merged-model"
+```
+
+The merge copies the released checkpoint and patches the 96 BF16 attention
+projections. It verifies every byte outside those ranges, including the
+NVFP4/MXFP8 experts, before publishing the model directory.
+
+On GB10 the checkpointed path completed four optimizer updates on a
+2,048-token fixture across the sliding-window boundary. The warmed median
+was 11.47 s per step at 24.22 GiB peak PyTorch allocation. Reload preserved
+the adapter logits exactly.
+
+The deterministic recovery run trained 32 ticket-routing examples with
+rank 8 and two microbatches per update. A run killed after update 28
+resumed to update 32 with byte-identical adapter tensors, AdamW state,
+and RNG state relative to uninterrupted training. Per-update loss and
+gradient norm matched. A resume with a different rank was rejected
+before model weights loaded. The held-out fixture used 12 distinct
+ticket phrasings and measured a token NLL drop from 9.84 to 0.39.
+The merged checkpoint improved exact free-running responses from zero
+to four of 12 through the Zig/CUDA HTTP API. Both workers released every
+request reservation, and the three repeated requests per worker matched.
+The adapted model emitted `FLINT` on 11 tickets. This fixture exposes
+label collapse despite the lower held-out loss.
+
+A small FineTome-100k sample exercised rank 16 with two microbatches per
+update. Eight updates over 16 training conversations reduced token NLL
+from 0.903 to 0.746 on six held-out conversations. The adapter reloaded
+exactly. This is a sampled text-training check for the local workflow.
+
+### Native Zig/CUDA QLoRA
+
+The training executable loads the released NVFP4/MXFP8 checkpoint directly.
+Use `--targets all` to train the four attention projections in each of the
+24 stored layers and the vocabulary head. Zig renders text conversations
+and traverses all 48 visits in CUDA. A shared adapter receives every tied
+visit's gradient before one AdamW update. The native path uses cuBLASLt
+and resident CUDA kernels for tensor arithmetic, loss, and the optimizer.
+Python is used for offline comparisons and checkpoint materialization.
+
+The default `--targets head` mode caches the final BF16 decoder features for
+the supervised tokens and trains only `model.llm.unembed`.
+
+```sh
+cd zig
+zig build -Dcuda=true -Doptimize=ReleaseFast inference-inkling2-train-cuda
+zig-out/bin/antfly-inference-inkling2-train-cuda \
+  "$INKLING2_MODEL_DIR" "$TRAIN_JSONL" "$OUTPUT_DIR" \
+  --targets all --eval-dataset "$EVAL_JSONL" --rank 8 --steps 32
+zig build -Dcuda=true -Doptimize=ReleaseFast inference-test-cuda-frozen-head-training
+```
+
+The JSONL entries use text `messages` ending in the assistant reply to
+supervise. Each update consumes one conversation. The command writes
+PEFT-compatible A and B tensors, the adapter config, and a results
+file to a fresh output directory. It reloads the tensors and verifies
+the loss after export. Both target modes export the unpadded Transformers
+`lm_head`. The native checkpoint materializer in
+`scripts/inkling2/merge_attention_adapter.py` accepts either export.
+Full training accepts up to 2,304 input tokens, excluding the final label.
+
+### Native Inkling decoder backward qualification
+
+The 24 stored layers have 96 Q/K/V/O LoRA targets. The vocabulary
+head is the 97th target. A looped layer keeps one set of parameters
+across its three visits. The validated query path captures those
+visits separately and sums their contributions into one adapter
+gradient.
+
+On the DGX Spark, select `--targets all --arithmetic reference` for the
+deterministic packed PyTorch comparison. With PyTorch `2.14.1+cu130`, the
+independent rank-8 trajectories covered eight updates on 27 tokens with
+active A and B factors and three updates each on 85, 512, 1,024 and
+2,048 tokens. The two long fixtures
+supervised the final eight tokens of one sequence per update. Both trainers
+started with identical parameters and computed their own activations, routes,
+gradients and optimizer updates. Every saved FP32 attention and head
+gradient and every post-update weight matched bit for bit. The strict
+gate allows 1% aggregate attention relative L2 error, 2% for the worst
+attention projection and 2% for each vocabulary-head factor.
+
+Median training-step times on the shared Spark covered the forward pass,
+backward pass and AdamW update. Each median used the three updates from
+the corresponding qualification trajectory.
+
+| Input tokens | Native reference | Deterministic packed PyTorch | Observed speedup |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 8.45 s | 18.98 s | 2.25× |
+| 2,048 | 18.98 s | 49.57 s | 2.61× |
+
+The long-sequence reference backward pass computes Q/K/V contractions in
+K8 order and batches complete groups of query heads. The temporary storage
+for these contractions is 165 MiB at 1,024 tokens and 154.5 MiB at 2,048.
+At the L2 clipping threshold, a scale ratio that rounds to one retains the
+direct input gradient and contributes zero through the clamp. Reference
+optimizer snapshots include the arithmetic version in their resume identity.
+
+To reproduce the three-update check, use a native token fixture of the
+desired length. The token limit includes the final label. Run the native
+trainer from the repository root, then use the packed PyTorch oracle to
+check the exported tensors.
+
+```sh
+zig/zig-out/bin/antfly-inference-inkling2-train-cuda \
+  "$INKLING2_MODEL_DIR" "$TOKEN_FIXTURE" "$OUTPUT_DIR" \
+  --targets all --arithmetic reference --dataset-format token_fixture \
+  --rank 8 --learning-rate 0.0002 --max-tokens 2049 --steps 3 \
+  --capture-trajectory "$STEP_DIR"
+CUBLAS_WORKSPACE_CONFIG=:4096:8 "$QLORA_PYTHON" \
+  zig/pkg/inference/scripts/inkling2/qualify_native_training.py \
+  "$INKLING2_MODEL_DIR" "$OUTPUT_DIR" --kernel "$PACKED_EXPERT_KERNEL" \
+  --deterministic-reference --compare-trajectory \
+  --matched-step-captures "$STEP_DIR" --require-multistep-gradient-parity
+```
+
+To localize a gradient sign change, enable both
+`ANTFLY_INKLING2_FULL_TRAINING_BACKWARD_TRACE=1` and
+`ANTFLY_INKLING2_FULL_TRAINING_PROJECTION_TRACE=1` in the native readout
+test. Pass `--trace-projection-signs` to the comparison script to inspect
+the projection inputs, upstream gradients and tied-visit contributions
+to each A and B factor. The following operator measurements and earlier
+fast-mode experiments use their own arithmetic schedules.
+
+The loss seed reaches all five branches of the final residual mixer.
+A separate full-sequence replay runs the four rank-8 attention adapters
+with nonzero A and B factors at a selected visit. The backward pass
+propagates from the projected attention output through the GQA kernel,
+static or dynamic K/V convolution, and head normalization. It writes
+both factor gradients and the three controller input gradients. The
+relative projection, sink, and gate contribute to the controller inputs.
+The test covers one global visit and the three visits of one tied
+sliding layer. Against PyTorch, the four forward projections had
+relative L2 error under 0.0161%. The adapter gradients had relative
+L2 error under 0.0244%, and the controller input gradients were
+within 0.0467%.
+
+On GB10, the measured median for attention forward and backward
+with the same BF16 inputs and upstream gradients was:
+
+| Tokens | Native CUDA | PyTorch efficient SDPA path |
+| ---: | ---: | ---: |
+| 128 | 0.455 ms | 0.510 ms |
+| 512 | 3.699 ms | 3.655 ms |
+| 2,048 | 43.352 ms | 49.576 ms |
+
+The four-warp schedule retains a fixed reduction order. The
+relative-L2 error for each released layer-10 query-adapter
+contribution was below `8e-7` against the explicit FP32 oracle.
+The three-pass sum had relative-L2 error `6.34e-7`.
+These timings cover the attention operator and its adjoints.
+
+The routed FFN input adjoint replays the training graph's frozen expert
+projections and softcapped SwiGLU. The normalized sigmoid routing weights
+multiply the W2 outputs. Tensor math runs on CUDA. Zig groups the small
+route-index table on the host. The forward and input-adjoint contractions
+share each temporary BF16 expert expansion during backward. Released
+NVFP4 and MXFP8 layers matched all selected expert IDs and had input
+gradient relative L2 error under 0.007% versus PyTorch.
+
+The full step reverses the residual mixers, both short convolutions,
+the routed FFN, and the cross-pass controllers. The tape identifies the
+original visit that produced each restored residual. It retains the compact
+relative query activations and rematerializes the bias before attention
+backward, avoiding about 4.4 GiB of tape at 2,048 tokens.
+
+The single-conversation GB10 benchmark includes the complete forward,
+backward, and AdamW update with eight supervised tokens and rank 8.
+
+| Input tokens | Native warm step | Packed PyTorch warm step |
+| ---: | ---: | ---: |
+| 12 | 0.59 s | 0.92 s |
+| 512 | 1.60 s | 2.22 s |
+| 2,048 | 5.66 s | 7.92 s |
+
+The PyTorch runs use efficient attention. The native 2,048-token run
+peaked at 27.25 GiB of tracked device allocations. Reusing both expanded
+expert projections reduced the 512-token native warm step from 2.06 s
+with bit-identical feature, gradient, and parameter outputs.
+
+An eight-update rank-8 FineTome sample used 16 training conversations
+and six held-out conversations. Native mean held-out token NLL went from
+0.902 to 0.809. Reloading the exported adapter reproduced the train and
+held-out NLL exactly.
+
+The analytical first AdamW update agreed with the CUDA update to
+`1.18e-7` relative L2 on the 512-token fixture. The 12-token replay holds
+the native residuals and FFN inputs fixed while independently differentiating
+the graph with PyTorch autograd. Its aggregate attention gradient error
+was 0.75% relative L2, with a maximum of 1.57% per projection.
+
+Full QLoRA steps up to 32 tokens use single-tile relative GQA. This matches
+the efficient SDPA path's BF16 conversion of unnormalized softmax weights
+before the value contraction and of the normalized context before the gate.
+The denominator stays F32. Backward uses BF16 normalized probabilities for
+`dV` and rounds each query head's contribution before summing into the shared
+value head. With identical saved operands, the forward output and value
+gradient matched the three short SDPA operator fixtures bit-for-bit.
+
+For the comparison with independent forward and backward passes, both CUDA
+variants used the same token IDs, labels, and initial adapter tensors as
+PyTorch. Each row reports relative L2 over the full 96 attention gradient
+tensors and the highest relative L2 of an individual projection.
+
+| Input tokens | Aggregate error, previous → single tile | Worst projection, previous → single tile | Single-tile warm CUDA step |
+| ---: | ---: | ---: | ---: |
+| 12 | 8.19% → 6.16% | 21.65% → 17.36% | 0.586 s |
+| 24 | 12.85% → 12.80% | 31.62% → 24.00% | 0.793 s |
+
+On the 12-token trace, embeddings and the first visit's attention and
+attention-convolution outputs matched exactly. Two BF16 values in the first
+FFN input differed after residual mixing. Applying the same reference router
+to the two activation streams selected different expert sets on 41 of 576
+token-visits, first at visit 6 (zero-based). An isolated CUDA residual
+mixer that normalized each source explicitly before both contractions
+reduced the first visit's FFN-input mismatch from two values to one on
+the same operands. These measurements used the fast arithmetic schedule.
+
+Longer training sequences use the F32 streaming attention schedule. The
+512-token regression reproduced the previous features, gradients, and
+adapter update byte-for-byte with a 1.59 s warm step. Its worst projection
+error against an unrestricted PyTorch run was 23.2%. A
+128-key scalar tiled experiment took 3.66 s per warm CUDA step on that
+fixture and raised the worst projection error to 33.7%. At 2,048 tokens
+it took 8.80 s and yielded 9.30% aggregate gradient error versus 8.99%
+for the F32 streaming path.
+
+The 12- and 27-token full-step traces confirmed that the CUDA and
+PyTorch routers select the same expert sets when given the same
+activations. When PyTorch replayed only the CUDA expert IDs, aggregate
+gradient error fell from 6.16% to 2.06% at 12 tokens and from 12.40%
+to 2.33% at 27 tokens. Each runtime computed its own activations and
+routing weights in those replay runs.
+
+The 27-token chat fixture exposed another first-visit difference.
+PyTorch's default reduced-precision BF16 GEMM reduction differed
+from CUDA in 43,713 query projection values and 38,447 gate projection
+values on identical inputs. Disabling that reduction made both
+projections match CUDA bit-for-bit. This isolates a reference precision
+choice from later graph differences.
+
+The native LoRA attention output projection now keeps split-K partials
+in the FP32 compute type and publishes the BF16 result after reduction.
+On identical captured heads from the 27-token fixture, this reduced
+relative L2 error against an FP64 contraction from 0.278% to 0.0081%.
+The result matched the PyTorch output projection bit-for-bit on those
+operands. The CUDA path can use an F32 GEMM result in existing LoRA
+scratch when cuBLASLt has no matching BF16-output plan.
+
+Applying this policy only to the output projection reduced the
+27-token worst projection-gradient error against default PyTorch from
+23.52% to 21.17%. The FP32-reduction PyTorch comparison on the same
+fixture went from 16.34% to 30.07% despite the better isolated projection.
+The 12-, 85-, 512-, and 2,048-token native captures retained byte-identical
+features, gradients, and first-step adapter updates. Broader GEMM
+and residual-mixer candidates gave mixed full-step results.
+
+Replaying the native residuals and FFN inputs and supplying each visit
+with its captured residual cotangent gave aggregate attention-gradient
+errors of 0.46% at 12 tokens and 0.53% at 27 tokens. The vocabulary loss
+and head gradient agreed at the captured features. The isolated last
+output adapter's B gradient matched PyTorch exactly after its incoming
+gradient was rounded to the BF16 output dtype. The native FP32 incoming
+gradient agreed with an unrounded FP64 contraction. On identical captured FFN inputs and expert
+IDs, native FFN input gradients agreed within 0.116% with an explicit
+FP32 sum over the per-expert gradients. Stock PyTorch autograd differed
+by up to 0.561% on those same cases.
+Rounding the LoRA projection adjoints alone moved the unrestricted
+aggregate result by at most 0.003 percentage points across the four
+zero-B fixtures. Applying BF16 rounding at the residual and FFN
+boundaries reduced the 12-token aggregate error from 6.16% to 6.08%
+and raised the 27-token result from 11.55% to 11.58%. The trainer
+retains FP32 accumulation at these boundaries.
+
+Replacing the two differing BF16 values in the first FFN input on
+the 12-token fixture changed PyTorch's own full-step gradient by
+2.29% relative L2. The rest of the decoder computed its activations
+and selected experts normally. With nonzero initial LoRA B factors,
+activation replay gave 0.92% and 0.95% aggregate error for the 12- and
+27-token fixtures. The corresponding unrestricted errors were 9.44%
+and 12.08%.
+
+Generate the explicit F32 and BF16 SDPA oracles offline. The Python
+process serves the numerical comparison and the Spark timing baseline.
+The full native test accepts a prompt and supervised suffix through
+`ANTFLY_INKLING2_FULL_TRAINING_FIXTURE`, a directory containing
+little-endian `tokens.u32` and `targets.u32`. Set
+`ANTFLY_INKLING2_FULL_TRAINING_TRACE=1` to export the per-visit tensors
+and expert IDs for that fixture. Pass `--trace-attention` to
+`qualify_native_training.py` to compare those captures with the PyTorch
+run, including expert selection on identical inputs. The
+`--replay-routes` diagnostic fixes the expert IDs for one step while
+PyTorch recomputes its activations and routing weights.
+
+Set `ANTFLY_INKLING2_FULL_TRAINING_BACKWARD_TRACE=1` to capture the
+native incoming gradients at each visit. Use `--trace-backward` with
+`--replay-activations` to compare those stages, and add
+`--seed-native-visits` to give each visit the same incoming gradient.
+The `--replay-ffn-visit` diagnostic replaces only the requested FFN
+input. `--export-reference-gradient` saves the first PyTorch gradient
+for comparisons between such diagnostic runs. Set
+`ANTFLY_INKLING2_FULL_TRAINING_ACTIVE_LORA=1` to compare A and B
+gradients with deterministic nonzero initial B factors.
+
+Pass `--fp32-projection-reductions` to run a separate PyTorch comparison
+with reduced-precision BF16 GEMM reductions disabled. In an unrestricted
+comparison both runs compute their own activations and select their own
+experts.
+`--control-fixture` compares two native captures to the same PyTorch run.
+The native training test can capture the previous attention path with
+`ANTFLY_INKLING2_FULL_TRAINING_LEGACY_ATTENTION=1` or load a candidate
+residual kernel with the same ABI through
+`ANTFLY_INKLING2_FULL_TRAINING_RESIDUAL_PTX`.
+
+```sh
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/qualify_attention_backward.py \
+  "$ATTENTION_FIXTURES" --benchmark
+(
+  cd zig
+  ANTFLY_INKLING2_ATTENTION_BACKWARD_FIXTURES="$ATTENTION_FIXTURES" \
+    ANTFLY_INKLING2_ATTENTION_BACKWARD_BENCHMARK=1 \
+    zig build -Dcuda=true -Doptimize=ReleaseFast inference-test-cuda-causal-relative-gqa-training
+  ANTFLY_INKLING2_MODEL_DIR="$INKLING2_MODEL_DIR" \
+    ANTFLY_INKLING2_BACKWARD_READOUT_DIR="$READOUT_DIR" \
+    ANTFLY_INKLING2_FULL_TRAINING_DIR="$FULL_TRAIN_DIR" \
+    zig build -Dcuda=true -Doptimize=ReleaseFast inference-test-cuda-inkling2-backward-readout
+  ANTFLY_INKLING2_MODEL_DIR="$INKLING2_MODEL_DIR" \
+    ANTFLY_INKLING2_MOE_BACKWARD_DIR="$MOE_VJP_DIR" \
+    zig build -Dcuda=true -Doptimize=ReleaseFast inference-test-cuda-routed-projection
+)
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/qualify_attention_backward.py \
+  "$READOUT_DIR" --readout-model "$INKLING2_MODEL_DIR"
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/verify_packed_experts.py \
+  "$INKLING2_MODEL_DIR" "$MOE_VJP_DIR" --routed-vjp
+"$QLORA_PYTHON" zig/pkg/inference/scripts/inkling2/qualify_native_training.py \
+  "$INKLING2_MODEL_DIR" "$FULL_TRAIN_DIR"
+```
+
+Use absolute paths for the fixture, model, and output directories.
+Create the output directories before running the native tests. Set
+`ANTFLY_INKLING2_FULL_TRAINING_ROWS` to extend the optimizer fixture beyond
+the default 12 input tokens. Use `--float-attention --replay-activations`
+with the 12-token trace for the independent replay comparison.
 
 ## Inference Surface
 

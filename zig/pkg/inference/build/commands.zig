@@ -147,6 +147,17 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
         const inkling = b.addExecutable(.{ .name = "antfly-inference-inkling2-cuda", .root_module = inkling_root });
         const install_inkling = b.addInstallArtifact(inkling, .{});
         ctx.step("inkling2-cuda", "Build the native CUDA Inkling 2 generator").dependOn(&install_inkling.step);
+
+        const train_root = b.createModule(.{
+            .root_source_file = ctx.path("src/inkling2_train.zig"),
+            .target = ctx.target,
+            .optimize = ctx.optimize,
+            .link_libc = ctx.backend.link_libc,
+        });
+        imports = ctx.graph.inference_mod.import_table.iterator();
+        while (imports.next()) |entry| train_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const train = b.addExecutable(.{ .name = "antfly-inference-inkling2-train-cuda", .root_module = train_root });
+        ctx.step("inkling2-train-cuda", "Build the native CUDA Inkling 2 attention and vocabulary LoRA trainer").dependOn(&b.addInstallArtifact(train, .{}).step);
     }
 
     return exe;

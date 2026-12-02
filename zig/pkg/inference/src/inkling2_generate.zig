@@ -42,7 +42,10 @@ pub fn main(init: std.process.Init) !void {
     var image_path: ?[]const u8 = null;
     var fast_matvec_override: ?bool = null;
     var quantized_experts = false;
+    var int8_attention = false;
     var draft_enabled = false;
+    var ignore_eos = false;
+    var trace_tokens = false;
     while (arg) |option| : (arg = args.next()) {
         if (std.mem.eql(u8, option, "--image") and image_path == null) {
             image_path = args.next() orelse return error.InvalidArguments;
@@ -52,6 +55,12 @@ pub fn main(init: std.process.Init) !void {
             fast_matvec_override = false;
         } else if (std.mem.eql(u8, option, "--quantized-experts") and !quantized_experts) {
             quantized_experts = true;
+        } else if (std.mem.eql(u8, option, "--int8-attention") and !int8_attention) {
+            int8_attention = true;
+        } else if (std.mem.eql(u8, option, "--ignore-eos") and !ignore_eos) {
+            ignore_eos = true;
+        } else if (std.mem.eql(u8, option, "--trace-tokens") and !trace_tokens) {
+            trace_tokens = true;
         } else if (std.mem.eql(u8, option, "--dspark") and !draft_enabled) {
             draft_enabled = true;
         } else return error.InvalidArguments;
@@ -93,9 +102,11 @@ pub fn main(init: std.process.Init) !void {
     defer ctx.deinit();
     const gb10 = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
     const fast_matvec = fast_matvec_override orelse gb10;
+    if (int8_attention and (!gb10 or !fast_matvec)) return error.UnsupportedInkling2Int8Attention;
     const load_start = platform.time.monotonicNs();
     var model = try decoder.Decoder.load(allocator, &ctx, &source, .{
         .pack_attention_weights = fast_matvec,
+        .attention_pack_mode = if (int8_attention) .int8 else .lossless_bf16,
         .prepare_greedy = true,
         .retain_raw_head = draft_enabled,
         .quantized_expert_activations = quantized_experts,
@@ -106,15 +117,22 @@ pub fn main(init: std.process.Init) !void {
     var request: decoder.Request = undefined;
     // Short prompts already use the same prepared row-one plans as decoding.
     const batch_prompt = gb10 and fast_matvec and prompt_count > decoder.prefill_chunk_rows;
-    const chunk_rows: u32 = if (batch_prompt or draft_enabled) @intCast(@min(decoder.prefill_chunk_rows, tokens - 1)) else 1;
-    request.initWithPrefill(allocator, &model, @intCast(tokens - 1), chunk_rows) catch |err| switch (err) {
-        error.CudaMemoryLimitExceeded => {
-            if (chunk_rows == 1 or draft_enabled) return err;
-            try request.init(allocator, &model, @intCast(tokens - 1));
-        },
-        else => return err,
-    };
+    const prefill_rows = decoder.preferredPrefillRows(prompt_count, batch_prompt and pixels == null);
+    var chunk_rows: u32 = if (batch_prompt or draft_enabled) @intCast(@min(prefill_rows, tokens - 1)) else 1;
+    while (true) {
+        request.initWithPrefill(allocator, &model, @intCast(tokens - 1), chunk_rows) catch |err| {
+            if (err != error.CudaMemoryLimitExceeded) return err;
+            if (chunk_rows > decoder.prefill_chunk_rows) {
+                chunk_rows = decoder.prefill_chunk_rows;
+            } else if (chunk_rows > 1 and !draft_enabled) {
+                chunk_rows = 1;
+            } else return err;
+            continue;
+        };
+        break;
+    }
     request.use_dense = fast_matvec;
+    request.use_native_prefill = request.append_capacity >= decoder.native_prefill_min_rows;
     defer request.deinit() catch @panic("unable to drain the Inkling CUDA stream");
     if (draft_enabled) {
         const config = source.config.value.mtp_config orelse return error.MissingInkling2DraftConfig;
@@ -138,6 +156,7 @@ pub fn main(init: std.process.Init) !void {
     for (text_prefill, prompt_ids[0 .. prompt_ids.len - 1]) |*token, id| token.* = try inputToken(id);
     if (batch_prompt) try request.appendTokens(text_prefill) else for (text_prefill) |token| try request.append(token);
     var last = try request.stepGreedy(try inputToken(prompt_ids[prompt_ids.len - 1]));
+    request.use_native_prefill = false;
     const decode_start = platform.time.monotonicNs();
     var generated: std.ArrayList(i32) = .empty;
     defer generated.deinit(allocator);
@@ -146,29 +165,28 @@ pub fn main(init: std.process.Init) !void {
     var total_accepted: usize = 0;
     const eos = source.config.value.eos_token_id;
     decode: while (generated.items.len < limit) {
-        if (last == eos or last == image_stop) break;
+        if ((!ignore_eos and last == eos) or last == image_stop) break;
         try generated.append(allocator, @intCast(last));
         const remaining = limit - generated.items.len;
         if (remaining == 0) break;
-        if (remaining > 1 and request.append_capacity > 1) {
-            if (draft) |*drafter| {
-                const count: u32 = @intCast(@min(dspark.proposal_rows, remaining - 1));
-                const proposals = try drafter.propose(&model.blas, last, count);
-                const verification = try request.verifyDraft(last, proposals[0..count]);
-                verification_passes += 1;
-                total_proposed += count;
-                total_accepted += verification.count - 1;
-                for (verification.ids[0 .. verification.count - 1]) |id| {
-                    if (id == eos or id == image_stop) break :decode;
-                    try generated.append(allocator, @intCast(id));
-                }
-                last = verification.ids[verification.count - 1];
-                continue;
+        if (draft != null and remaining > 1 and request.append_capacity > 1) {
+            const count: u32 = @intCast(@min(dspark.proposal_rows, remaining - 1, request.append_capacity - 1));
+            const proposals = try draft.?.propose(&model.blas, last, count);
+            const verification = try request.verifyDraft(last, proposals[0..count]);
+            verification_passes += 1;
+            total_proposed += count;
+            total_accepted += verification.count - 1;
+            for (verification.ids[0 .. verification.count - 1]) |id| {
+                if ((!ignore_eos and id == eos) or id == image_stop) break :decode;
+                try generated.append(allocator, @intCast(id));
             }
+            last = verification.ids[verification.count - 1];
+            continue;
         }
         last = try request.stepGreedy(last);
     }
     const done = platform.time.monotonicNs();
+    if (trace_tokens) std.debug.print("token_ids={any}\n", .{generated.items});
     if (draft_enabled) std.debug.print("dspark_passes={d} dspark_proposed={d} dspark_accepted={d}\n", .{ verification_passes, total_proposed, total_accepted });
     const text = try tok.decodeText(allocator, generated.items);
     defer allocator.free(text);
@@ -182,8 +200,8 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(io: std.Io) !void {
-    try std.Io.File.stdout().writeStreamingAll(io, "Usage: antfly-inference-inkling2-cuda MODEL_DIR PROMPT [MAX_NEW_TOKENS] [--image PATH] [--fast-matvec | --no-fast-matvec] [--quantized-experts] [--dspark]\n" ++
-        "Fast matvec is enabled by default on NVIDIA GB10 (SM121).\n");
+    try std.Io.File.stdout().writeStreamingAll(io, "Usage: antfly-inference-inkling2-cuda MODEL_DIR PROMPT [MAX_NEW_TOKENS] [--image PATH] [--fast-matvec | --no-fast-matvec] [--quantized-experts] [--int8-attention] [--ignore-eos] [--trace-tokens] [--dspark]\n" ++
+        "Fast matvec is enabled by default on NVIDIA GB10 (SM121). INT8 attention is experimental and requires GB10.\n");
 }
 
 fn inputToken(id: i32) !u32 {

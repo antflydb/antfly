@@ -18,6 +18,7 @@ const std = @import("std");
 const model = @import("inkling2_checkpoint.zig");
 
 pub const Weight = enum { q, k, v, r, sink, gate, out, q_scale, r_scale, k_taps, v_taps, k_dynamic, v_dynamic, relative_basis };
+pub const lora_projection_weights = [_]Weight{ .q, .k, .v, .out };
 pub const query_weights = [_]Weight{ .q, .r, .gate, .sink };
 pub const projection_weights = query_weights ++ [_]Weight{ .k, .v };
 

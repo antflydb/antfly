@@ -450,24 +450,57 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         paged_relative_root.link_libc = true;
         const paged_relative_test = b.addTest(.{
             .root_module = paged_relative_root,
-            .filters = &.{ "CUDA paged relative attention", "CUDA four-tap convolution" },
+            .filters = &.{ "CUDA paged relative attention", "CUDA four-tap convolution", "CUDA reference L2 clipping" },
             .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
         });
         const run_paged_relative = ctx.addRunArtifact(paged_relative_test);
         run_paged_relative.has_side_effects = true;
         ctx.step("test-cuda-paged-relative-attention", "Verify BF16 paged relative GQA and its staged short convolution").dependOn(&run_paged_relative.step);
+        const relative_training_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_causal_relative_gqa_training.zig"), .target = ctx.target, .optimize = ctx.optimize, .link_libc = true });
+        var relative_training_imports = suite.tests.root_module.import_table.iterator();
+        while (relative_training_imports.next()) |entry| relative_training_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const relative_training_test = b.addTest(.{
+            .root_module = relative_training_root,
+            .filters = &.{"CUDA causal relative GQA training"},
+            .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
+        });
+        const run_relative_training = ctx.addRunArtifact(relative_training_test);
+        run_relative_training.has_side_effects = true;
+        ctx.step("test-cuda-causal-relative-gqa-training", "Compare the resident GQA forward and adjoints with the offline oracle").dependOn(&run_relative_training.step);
+        const readout_training_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_inkling2_backward_readout.zig"), .target = ctx.target, .optimize = ctx.optimize, .link_libc = true });
+        var readout_training_imports = suite.tests.root_module.import_table.iterator();
+        while (readout_training_imports.next()) |entry| readout_training_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const readout_training_test = b.addTest(.{
+            .root_module = readout_training_root,
+            .filters = &.{"CUDA Inkling 2 vocabulary loss"},
+            .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
+        });
+        const run_readout_training = ctx.addRunArtifact(readout_training_test);
+        run_readout_training.has_side_effects = true;
+        ctx.step("test-cuda-inkling2-backward-readout", "Run native Inkling 2 vocabulary loss, decoder adjoints, and all-adapter updates").dependOn(&run_readout_training.step);
         const inkling_moe_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_inkling2_moe.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var inkling_moe_imports = suite.tests.root_module.import_table.iterator();
         while (inkling_moe_imports.next()) |entry| inkling_moe_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
         inkling_moe_root.link_libc = true;
         const inkling_moe_test = b.addTest(.{
             .root_module = inkling_moe_root,
-            .filters = &.{"CUDA Inkling 2 loads and executes"},
+            .filters = &.{ "CUDA Inkling 2 loads and executes", "CUDA Inkling 2 replays a captured expert backward pass" },
             .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
         });
         const run_inkling_moe = ctx.addRunArtifact(inkling_moe_test);
         run_inkling_moe.has_side_effects = true;
         ctx.step("test-cuda-inkling2-moe", "Load and execute both Inkling 2 expert formats from the full checkpoint").dependOn(&run_inkling_moe.step);
+        const vocab_training_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_frozen_head_training.zig"), .target = ctx.target, .optimize = ctx.optimize, .link_libc = true });
+        var vocab_training_imports = suite.tests.root_module.import_table.iterator();
+        while (vocab_training_imports.next()) |entry| vocab_training_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const vocab_training_test = b.addTest(.{
+            .root_module = vocab_training_root,
+            .filters = &.{"CUDA frozen vocabulary LoRA"},
+            .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
+        });
+        const run_vocab_training = ctx.addRunArtifact(vocab_training_test);
+        run_vocab_training.has_side_effects = true;
+        ctx.step("test-cuda-frozen-head-training", "Check native CUDA vocabulary-head LoRA loss and gradients").dependOn(&run_vocab_training.step);
         const routed_projection_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_routed_projection.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var projection_imports = suite.tests.root_module.import_table.iterator();
         while (projection_imports.next()) |entry| routed_projection_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
