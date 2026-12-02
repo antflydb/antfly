@@ -1215,6 +1215,11 @@ const Page = struct {
     arena: std.heap.ArenaAllocator,
     result: std.json.Value,
     page_size: usize,
+    fn fitResponse(self: *Page, maximum: usize, bytes: usize) bool {
+        if (self.memory.live > maximum or bytes > maximum - self.memory.live) return false;
+        self.memory.limit = maximum - bytes;
+        return true;
+    }
     fn retain(self: *Page) void {
         _ = self.references.fetchAdd(1, .monotonic);
     }
@@ -1225,6 +1230,14 @@ const Page = struct {
         a.destroy(self);
     }
 };
+test "page response admission accounts for live allocations before changing the allocator limit" {
+    var page: Page = .{ .memory = .{ .backing = std.testing.allocator, .limit = 1024, .live = 256 }, .arena = undefined, .result = undefined, .page_size = 1 };
+    try std.testing.expect(!page.fitResponse(1024, 769));
+    try std.testing.expectEqual(@as(usize, 1024), page.memory.limit);
+    try std.testing.expect(page.fitResponse(1024, 768));
+    try std.testing.expectEqual(page.memory.live, page.memory.limit);
+}
+
 /// One demand-driven producer, one outstanding page, no corpus accumulation.
 /// Continuation storage outlives each outstanding request; pages own their JSON.
 const Fetch = struct {
@@ -1403,8 +1416,12 @@ const Fetch = struct {
                     if (response.header("x-antfly-source-access")) |proof| if (std.mem.eql(u8, proof, "changed")) return error.CloudSourceAccessChanged;
                     if (response.header("x-antfly-source-state") != null) return error.SourceNotSearchable;
                     const raw = response.body orelse return queryConflict(request.snapshot, null);
-                    memory.limit = self.config.max_page_memory -| raw.len;
-                    const detail = @import("borrowed_json.zig").parse(a, raw) catch return queryConflict(request.snapshot, null);
+                    if (!page.fitResponse(self.config.max_page_memory, raw.len)) return error.IndexPageMemoryExceeded;
+                    const detail = @import("borrowed_json.zig").parse(a, raw) catch |err| {
+                        if (memory.denied) return error.IndexPageMemoryExceeded;
+                        if (err == error.OutOfMemory) return err;
+                        return queryConflict(request.snapshot, null);
+                    };
                     return queryConflict(request.snapshot, document.field(detail, "error"));
                 }
                 if (status == 401 and !refreshed) if (self.options.cloud_session) |session| {
@@ -1428,8 +1445,7 @@ const Fetch = struct {
                 // Retain the response instead of copying ordinary JSON strings
                 // (notably base64 payloads). Charge retained bytes alongside
                 // parsed allocations; escaped strings are still arena-owned.
-                memory.limit = self.config.max_page_memory -| response_body.len;
-                if (memory.live > memory.limit) {
+                if (!page.fitResponse(self.config.max_page_memory, response_body.len)) {
                     if (self.ordered and page_size.* > 1) {
                         page_size.* = @max(1, page_size.* / 2);
                         continue :resize;
