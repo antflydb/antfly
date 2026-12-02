@@ -356,6 +356,24 @@ class NativeStreams(unittest.TestCase):
             self.assertTrue(children)
             self.assertFalse(any("literal_hint" in child for child in children))
 
+    def test_fixed_literal_miss_keeps_document_validation_errors(self):
+        for flags, failure in [
+            (["--max-file-size", "1"], "FileTooBig"),
+            (["--sort", "modified"], "IndexedTimestampUnavailable"),
+        ]:
+            with self.subTest(flags=flags):
+                self.requests.clear()
+                result = self.cli("absent", "-F", *flags)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(failure, result.stderr)
+                children = [
+                    body["hierarchy"]["children"]
+                    for method, body in self.requests
+                    if method == "POST" and body.get("hierarchy", {}).get("children")
+                ]
+                self.assertTrue(children)
+                self.assertFalse(any("literal_hint" in child for child in children))
+
     def test_scan_only_matches_artifact_text_without_index_hints(self):
         config = json.loads(self.config.read_text())
         config["tables"][0]["scan_only"] = True
