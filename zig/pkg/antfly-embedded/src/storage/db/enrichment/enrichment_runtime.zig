@@ -1249,6 +1249,7 @@ fn pdfPlanningMime(policy: PdfCodecPolicy) []const u8 {
 
 const GeneratedTextBatchPolicy = struct {
     pdf_codecs: PdfCodecPolicy = .png,
+    min_pdf_output_dimension: u32 = minimum_pdf_page_render_dimension,
     max_encoded_bytes_per_attachment: ?usize = null,
     retry_fingerprint: u64 = 0,
     max_items: usize,
@@ -25480,6 +25481,250 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
         }
         return err;
     };
+    if (pdf_coordinator) |coordinator| if (config.max_ocr_recovery_regions) |limit| {
+        if (!config.pinned_ocr_reader) return;
+        for (units) |*unit| {
+            if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
+                !std.mem.eql(u8, extraction_completion.unitFailureCode(unit.extraction_warning orelse ""), "ReadOutputTruncated") or
+                unit.page_bbox == null or (unit.page_rotation orelse 0) != 0 or
+                !document_extraction_mod.hasMeaningfulOcrContent(unit.text)) continue;
+            const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
+            recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit) catch |err| {
+                try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
+                const cause = if (err == error.OutOfMemory) cause: {
+                    if (budgeted_allocator) |*budgeted| if (budgeted.denialGeneration() != denials)
+                        break :cause documentExtractionBudgetDenialError(budgeted);
+                    break :cause coordinator.allocationDeniedError() orelse err;
+                } else err;
+                if (shouldYieldRequestError(runtime, cause)) return cause;
+                // A terminal crop failure leaves the original unit and its
+                // attributable truncation intact.
+            };
+        }
+    };
+}
+
+fn produceRuntimeOcrCrop(
+    runtime: *EnrichmentRuntime,
+    producer: asset_producer_mod.Producer,
+    alloc: Allocator,
+    request: asset_producer_mod.Request,
+    raster: ?*const antfly_image.BorrowedRasterAttachment,
+) !@FieldType(asset_producer_mod.ProducedItem, "result") {
+    const requests = &.{request};
+    var batch = if (raster) |image| blk: {
+        try checkAssetProviderInvocation(runtime, producer, alloc, requests);
+        break :blk try assetProducerProduceBorrowedRasterBatchReportedGuarded(runtime, producer, alloc, requests, image[0..1]);
+    } else blk: {
+        if (try assetProducerBatchModeGuarded(runtime, producer, alloc, requests) == .none)
+            return .{ .value = try assetProducerProduceGuarded(runtime, producer, alloc, request) };
+        break :blk try assetProducerProduceBatchReportedGuarded(runtime, producer, alloc, requests);
+    };
+    defer batch.deinit(alloc);
+    // Both reported entry points validate the envelope before returning it.
+    const result = batch.items[0].result;
+    batch.items[0].result = .{ .value = &.{} };
+    return result;
+}
+
+/// The original render wave has released its leases before recovery starts.
+/// Hold one admitted page, run its bounded crops serially, and commit the
+/// replacement only after the complete set corroborates the retained text.
+fn recoverTruncatedPdfPage(
+    runtime: *EnrichmentRuntime,
+    alloc: Allocator,
+    work: Allocator,
+    producer: asset_producer_mod.Producer,
+    coordinator: *RuntimePdfOcrCoordinator,
+    config: document_extraction_mod.Config,
+    base_policy: GeneratedTextBatchPolicy,
+    source_bytes: []const u8,
+    fingerprint: []const u8,
+    content_type: []const u8,
+    unit: *document_extraction_mod.Unit,
+    limit: u8,
+) !void {
+    const recovery = @import("ocr_region_recovery.zig");
+    const recipe = document_extraction_mod.effectiveOcrConfigJson(config);
+    var cancellation: AssetInvocationCancellation = undefined;
+    var retry_after_ms: ?u64 = null;
+    var context = producer.invocation_context;
+    context.retry_after_ms = &retry_after_ms;
+    const scoped = scopedAssetProducer(runtime, producer.withInvocationContext(context), &cancellation);
+    var policy = base_policy;
+    policy.max_items = 1;
+    policy.render_items = 1;
+    policy.pdf_codecs = .png;
+    // The planning raster stays local. Keep small pages at their natural
+    // size even when they are below the full-page reader transport floor.
+    policy.min_pdf_output_dimension = 1;
+    var req = asset_producer_mod.Request{
+        .producer_type = .reader,
+        .config_json = recipe,
+        .source_text = "",
+        .content_type = runtimeGeneratedTextContentType(.ocr, .reader),
+        .inline_media_trusted = true,
+        .source_fingerprint = fingerprint,
+        .page_number = unit.page_number,
+        .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+    };
+    const borrowed = try assetProducerBorrowedRasterBatchAvailableGuarded(runtime, scoped, work, &.{req});
+    if (try assetProviderCapabilities(runtime, scoped, work, &.{req})) |caps| {
+        if (!caps.supports(.{ .image = true }) or (!borrowed and !caps.acceptsMimeType("image/png"))) return;
+        policy.max_pixels = @min(policy.max_pixels, caps.renderPixelLimit(borrowed));
+        if (!borrowed) if (caps.batch.max_encoded_media_bytes) |cap| {
+            policy.max_bytes = @min(policy.max_bytes, cap);
+        };
+        if (caps.image_transform) |transform| {
+            policy.preferred_image_width = transform.target_width;
+            policy.preferred_image_height = transform.target_height;
+        }
+    }
+    const page_box = unit.page_bbox.?;
+    var pending = unit.*;
+    pending.extraction_status = @constCast("pending_ocr");
+    var stop = std.atomic.Value(bool).init(false);
+    // Respect explicit sampling. On an automatic retry use PDF interpolation
+    // so smoothing cannot manufacture marks between a rule and its cells.
+    var recovery_config = config;
+    if (recovery_config.ocr_render_sampling == .auto) recovery_config.ocr_render_sampling = .pdf;
+    const preparer = RuntimePdfRenderWindowPreparer{
+        .runtime = runtime,
+        .guard = runtime.active_provider_guard,
+        .lifecycle = runtime.config.cancellation,
+        .producer = scoped,
+        .coordinator = coordinator,
+        .config = recovery_config,
+        .batch_policy = policy,
+        .producer_type = .reader,
+        .producer_config_json = recipe,
+        .route_type = "pdf",
+        .source_content_type = content_type,
+        .source_fingerprint = fingerprint,
+        .source_bytes = source_bytes,
+        .units = (&pending)[0..1],
+        // Planning needs pixels locally even when the reader accepts encoded media.
+        .use_borrowed_rasters = true,
+        .cancel_requested = &stop,
+    };
+    defer coordinator.session.setCancellationProbe(coordinator.deadline.probe());
+    var window = try preparer.prepare(0);
+    defer window.deinit();
+    const rendered = window.batch.raster.results[0];
+    const page = rendered.rendered orelse return rendered.failure orelse error.MissingRenderedPdfPage;
+    if (page.quality == .compatibility_backend and page.compatibility_transform == null) return;
+    const owner = scoped.invocation_context;
+    const stride = page.stride;
+    const ruled = @import("ocr_ruled_layout.zig");
+    const plan = (try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner)) orelse
+        (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return;
+    req.source_parts_json = window.planned_parts_json[0];
+    // Size the reader transport independently of the full planning raster.
+    // The crop buffer is charged to work. Its provider borrows the idle
+    // window credit and admits only the remaining wire and callback peak.
+    if (!borrowed) req.media = &.{.{ .bytes = "x", .mime_type = "image/png" }};
+    const memory = try assetProviderInvocationMemory(runtime, scoped, work, &.{req});
+    const encoded_cap = if (borrowed) 0 else @min(policy.pdfAttachmentLimit(), try memory.attachment_transport.maxRawBytesForLimits("image/png".len, 1, policy.max_bytes, std.math.maxInt(usize)));
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(work);
+    var evidence: [recovery.max_regions]document_extraction_mod.TextRegion = undefined;
+    var corroboration = recovery.Corroboration.init(unit.text);
+    var evidence_count: usize = 0;
+    for (plan.boxes[0..plan.count]) |box| {
+        try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+        const source_box = page.bboxToPagePoints(
+            .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
+            unit.page_rotation,
+            box.rasterBbox(),
+        ) orelse return;
+        const width = box.right - box.left;
+        const height = box.bottom - box.top;
+        const start = @as(usize, box.top) * stride + @as(usize, box.left) * 4;
+        const bytes = page.bytes[start..][0..(@as(usize, height - 1) * stride + @as(usize, width) * 4)];
+        const id = try std.fmt.allocPrint(work, "{s}/crop/{d}-{d}-{d}-{d}", .{ unit.unit_id, box.left, box.top, box.right, box.bottom });
+        defer work.free(id);
+        req.item_id = id;
+        var media: [1]asset_producer_mod.EncodedMedia = undefined;
+        var encoded: ?[]u8 = null;
+        defer if (encoded) |value| work.free(value);
+        var raster: [1]antfly_image.BorrowedRasterAttachment = undefined;
+        if (borrowed) {
+            // Native providers require tightly owned image rows for the full attachment.
+            const tight = try work.alloc(u8, @as(usize, width) * height * 4);
+            encoded = tight;
+            const row_len = @as(usize, width) * 4;
+            for (0..height) |y| {
+                if (y % 32 == 0) try owner.check();
+                @memcpy(tight[y * row_len ..][0..row_len], bytes[y * stride ..][0..row_len]);
+            }
+            raster[0] = .{ .bytes = tight, .width = width, .height = height, .stride_bytes = row_len, .item_id = id, .source_fingerprint = fingerprint, .page_number = unit.page_number };
+        } else {
+            encoded = antfly_image.png.encodeRgbaViewWithOptions(work, work, .{ .data = bytes, .width = width, .height = height, .row_stride_bytes = stride, .format = .rgba8 }, .{ .max_output_bytes = encoded_cap, .cancellation = .{ .context = &owner, .is_cancelled_fn = regionEncodeCancelled } }) catch |err| switch (err) {
+                error.ImageTooLarge => return,
+                else => return err,
+            };
+            media[0] = .{ .bytes = encoded.?, .mime_type = "image/png" };
+            req.media = &media;
+        }
+        validateRuntimeGeneratedTextRequest(policy, req, if (borrowed) raster[0].bytes.len else 0, @as(u64, width) * height) catch return;
+        const extra_wire = if (borrowed) 0 else (try memory.attachment_transport.batchPeakResidentSize(encoded.?.len, "image/png".len, 1)) - encoded.?.len;
+        const required = std.math.add(usize, memory.allocator_limit_bytes, extra_wire) catch return error.DocumentExtractionWorkingSetTooLarge;
+        var invocation = try PdfWindowConsumerLease.init(window.lease.backing_alloc, window.lease.manager, window.lease, required);
+        defer invocation.deinit();
+        const invocation_alloc = invocation.allocator();
+        retry_after_ms = null;
+        const result = produceRuntimeOcrCrop(runtime, scoped, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
+            if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
+            return invocation.mapError(err);
+        };
+        const value = switch (result) {
+            .value => |v| v,
+            .item_error => |e| {
+                const cause = assetProviderFailure(runtime, scoped, e.cause);
+                if (!e.retryable and !isEnrichmentControlError(cause) and cause != error.ProviderInvocationCanceled and enrichmentErrorDisposition(cause) != .fatal_worker) return;
+                if (readerHasRetryAfter(cause)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, cause, e.retry_after_ms orelse retry_after_ms);
+                return cause;
+            },
+        };
+        defer invocation_alloc.free(value);
+        var output = parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
+            error.InvalidReaderResponseIdentity => return,
+            else => return err,
+        };
+        defer output.deinit(work);
+        const line = std.mem.trim(u8, output.text, &std.ascii.whitespace);
+        if (output.warning != null or document_extraction_mod.isOcrPromptEcho(line, document_extraction_mod.effectiveOcrPrompt(config))) return;
+        if (!corroboration.accept(line)) return;
+        if (line.len == 0) continue;
+        if (text.items.len +| line.len > 1024 +| (unit.text.len *| 2)) return;
+        if (evidence_count != 0) try text.append(work, '\n');
+        const from = text.items.len;
+        try text.appendSlice(work, line);
+        evidence[evidence_count] = .{ .span = .{ std.math.cast(u32, from) orelse return, std.math.cast(u32, text.items.len) orelse return }, .bbox = source_box };
+        evidence_count += 1;
+    }
+    if (!corroboration.complete()) return;
+    try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+    var replacement = try cloneDocumentExtractionUnit(alloc, unit.*);
+    errdefer replacement.deinit(alloc);
+    if (replacement.extraction_warning) |msg| alloc.free(msg);
+    replacement.extraction_warning = null;
+    replacement.ocr_render_policy = document_extraction_mod.renderPolicy(recovery_config);
+    try recordRuntimePdfOcrPage(alloc, &replacement, page);
+    var validated = RuntimeParsedGeneratedUnitText{ .text = try alloc.dupe(u8, text.items) };
+    defer validated.deinit(alloc);
+    try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, "ocr_text_regions", "completed", .ocr, .structured_reader, config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(config), .corroborated);
+    const regions = try alloc.dupe(document_extraction_mod.TextRegion, evidence[0..evidence_count]);
+    if (replacement.text_regions.len > 0) alloc.free(replacement.text_regions);
+    replacement.text_regions = regions;
+    unit.deinit(alloc);
+    unit.* = replacement;
+}
+
+fn regionEncodeCancelled(context: ?*const anyopaque) bool {
+    const owner: *const asset_producer_mod.InvocationContext = @ptrCast(@alignCast(context orelse return true));
+    owner.check() catch return true;
+    return false;
 }
 
 const RuntimePdfRenderBatch = PdfEmbeddingRenderedWindow;
@@ -27091,7 +27336,7 @@ fn renderRuntimePdfWindow(
                 raw_page_bytes_cap
             else
                 batch_policy.pdfAttachmentLimit(),
-            .min_output_dimension = minimum_pdf_page_render_dimension,
+            .min_output_dimension = batch_policy.min_pdf_output_dimension,
             .max_output_attempts = if (config.ocr_render_resolution == .requested_dpi) 1 else maximum_pdf_page_render_attempts,
         });
         try unit_indices.append(alloc, idx);
@@ -28577,6 +28822,21 @@ fn applyRuntimeGeneratedUnitTextInPlace(
     defer produced_alloc.free(produced);
     var parsed = try parseRuntimeGeneratedUnitTextOutputAlloc(alloc, produced, output_mode);
     defer parsed.deinit(alloc);
+    return applyParsedRuntimeGeneratedUnitText(alloc, unit, &parsed, method, status, kind, output_mode, quality_config, ocr_prompt, .compare_quality);
+}
+
+fn applyParsedRuntimeGeneratedUnitText(
+    alloc: Allocator,
+    unit: *document_extraction_mod.Unit,
+    parsed: *RuntimeParsedGeneratedUnitText,
+    method: []const u8,
+    status: []const u8,
+    kind: RuntimeGeneratedUnitTextKind,
+    output_mode: RuntimeGeneratedUnitTextOutputMode,
+    quality_config: document_extraction_mod.TextQualityConfig,
+    ocr_prompt: []const u8,
+    selection: enum { compare_quality, corroborated },
+) !void {
     var grounded_ocr_text_len: usize = if (kind == .ocr) parsed.text.len else 0;
     if (kind == .ocr and document_extraction_mod.isOcrPromptEcho(parsed.text, ocr_prompt)) return error.OcrPromptEcho;
     // A validated reader response with no observations is a successful OCR
@@ -28602,7 +28862,7 @@ fn applyRuntimeGeneratedUnitTextInPlace(
         unit.ocr_attempted = true;
         const embedded_quality = unit.native_text_quality orelse document_extraction_mod.assessTextQuality(unit.text, .{});
         const output_quality = document_extraction_mod.assessTextQuality(parsed.text, quality_config);
-        const text_choice = try document_extraction_mod.chooseOcrTextForContentAlloc(alloc, unit.text, parsed.text, embedded_quality, output_quality);
+        const text_choice: document_extraction_mod.OcrTextChoice = if (selection == .corroborated) .ocr else try document_extraction_mod.chooseOcrTextForContentAlloc(alloc, unit.text, parsed.text, embedded_quality, output_quality);
         {
             const owned_embedded_quality = try document_extraction_mod.ocrQualityJsonAlloc(alloc, embedded_quality);
             errdefer alloc.free(owned_embedded_quality);
@@ -46041,6 +46301,53 @@ fn testInvocationMemoryForRequests(
         .max_result_bytes_per_item = 1024,
         .max_result_bytes = result_bytes,
     };
+}
+
+test "encoded recovery crop honors a singleton-only reader route" {
+    const Reader = struct {
+        fn single(_: *anyopaque, a: Allocator, req: asset_producer_mod.Request) ![]u8 {
+            try std.testing.expectEqualStrings("crop", req.media[0].bytes);
+            return a.dupe(u8, "recognized");
+        }
+        fn batch(_: *anyopaque, _: Allocator, _: []const asset_producer_mod.Request) !asset_producer_mod.ProducedBatch {
+            return error.UnexpectedBatchDispatch;
+        }
+        fn mode(_: *anyopaque, _: Allocator, _: []const asset_producer_mod.Request) !inference_work.BatchMode {
+            return .none;
+        }
+    };
+    var runtime = EnrichmentRuntime{
+        .alloc = std.testing.allocator,
+        .io_impl = null,
+        .store = undefined,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = undefined,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{},
+        .ownership = undefined,
+    };
+    var reader = Reader{};
+    const producer = asset_producer_mod.Producer{ .ptr = &reader, .vtable = &.{
+        .produce = Reader.single,
+        .produce_batch_reported = Reader.batch,
+        .batch_mode = Reader.mode,
+        .invocation_memory_for_requests = testInvocationMemoryForRequests,
+    } };
+    const result = try produceRuntimeOcrCrop(&runtime, producer, std.testing.allocator, .{
+        .producer_type = .reader,
+        .config_json = "{}",
+        .source_text = "",
+        .content_type = "application/json",
+        .inline_media_trusted = true,
+        .media = &.{.{ .bytes = "crop", .mime_type = "image/png" }},
+    }, null);
+    defer std.testing.allocator.free(result.value);
+    try std.testing.expectEqualStrings("recognized", result.value);
 }
 
 test "document extraction generated OCR rejects malformed envelopes before apply" {

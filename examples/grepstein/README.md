@@ -245,6 +245,24 @@ retries. Pages that still truncate at the allowed ceiling require inspection and
 an explicitly qualified extraction strategy; never discard their warnings or
 mark them repaired merely because a manifest exists.
 
+For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
+on its extraction artifact to a number from 1 to 8. After a pinned reader
+reports `ReadOutputTruncated`, Antfly can make up to that many additional
+one-image reads for the affected page. It groups visible marks into
+top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
+locates text by accounting for long, thin rulings between cell intersections.
+Crops keep the original pixels, including punctuation and rules that touch text.
+The automatic retry uses the PDF's declared image interpolation. An explicit
+sampling policy still takes precedence. Other layouts use the bounded band
+planner. Antfly keeps each accepted band's bounding box in the original PDF coordinate system. It accepts the combined
+result only when every band succeeds and the tokens, including case and
+punctuation, agree with the embedded text in order. This deliberately leaves
+pages with ambiguous layouts, rotated pages, image-only scans, and divergent
+transcriptions available for manual review. Omission disables the fallback.
+Updating the execution setting preserves completed artifacts. Use a targeted
+reprocess to try it on previously failed work. Qualification on individual
+pages does not establish the recovery rate for the corpus.
+
 The LightOnOCR models return
 Markdown, including table structure, through the same native reader API.
 `ocr.render.sampling` defaults to `auto`: smooth continuous-tone PDF images

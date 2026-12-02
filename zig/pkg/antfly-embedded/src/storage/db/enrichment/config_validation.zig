@@ -91,6 +91,7 @@ pub fn validatePublicConfig(alloc: Allocator, cfg: types.EnrichmentConfig) !void
             return error.InvalidEnrichmentExecutionConfig;
         if (execution.batch_bytes) |bytes| if (bytes == 0)
             return error.InvalidEnrichmentExecutionConfig;
+        if (execution.max_ocr_recovery_regions) |limit| _ = try @import("execution_policy.zig").validateOcrRecoveryLimit(limit);
         if (execution.max_document_pages) |pages| if (pages == 0)
             return error.InvalidEnrichmentExecutionConfig;
     }
@@ -263,6 +264,12 @@ test "transcriber shorthand expands to a document extraction producer" {
 }
 
 test "public enrichment validation rejects invalid execution and producer config" {
+    for ([_]u8{ 0, 9 }) |limit| try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, validatePublicConfig(std.testing.allocator, .{
+        .name = "units",
+        .kind = .asset,
+        .field = "url",
+        .execution = .{ .max_ocr_recovery_regions = limit },
+    }));
     try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, validatePublicConfig(std.testing.allocator, .{
         .name = "chunks",
         .kind = .chunk,
