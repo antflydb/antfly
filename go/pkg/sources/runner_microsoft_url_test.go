@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -83,6 +95,15 @@ func TestMicrosoftRunnerURLPinsBeforePublicationAndRejectsRetarget(t *testing.T)
 	require.Len(t, backend.records, 1)
 	require.Zero(t, backend.deletes)
 	backend.mu.Unlock()
+	// Losing access to the original pinned root during path resolution must
+	// withdraw the old lease from both copies of the catalog.
+	resolvedID = "root"
+	fixture.rootDenied = true
+	runner.Profile = cloneProfile(original)
+	require.Error(t, runner.Sync(t.Context()))
+	require.Equal(t, "stale", microsoftRunnerBinding(t, runner).Status)
+	require.Equal(t, "stale", microsoftRemoteCatalog(t, backend).Source.Status)
+	fixture.rootDenied = false
 	// The account and URL are checked before any more provider resolution.
 	count := resolutions
 	fixture.connector.MicrosoftObjectID = "another-user"

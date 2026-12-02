@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -348,4 +360,57 @@ func TestM365QuarantineProofMustMatchFreshRevisionBeforeRetirement(t *testing.T)
 	require.ErrorIs(t, fixture.connector.ValidateAbsentSources(t.Context(), fixture.request, []string{id}), ErrInventoryIncomplete, "a stale quarantine cannot authorize retirement of a newly recovered file")
 	fixture.partial = true
 	require.ErrorIs(t, fixture.connector.ValidateAbsentSources(t.Context(), fixture.request, []string{id}), ErrInventoryIncomplete)
+}
+
+func TestM365ProtectedWithdrawalSurvivesThrottleAndPartialRetry(t *testing.T) {
+	runner, fixture, backend := microsoftRunnerFixture(t)
+	microsoftDocumentSet(t, fixture, 20)
+	require.NoError(t, runner.Sync(t.Context()))
+	microsoftProtectedDocument(fixture, "d000")
+	fixture.connector.OnQuarantine = func(context.Context, CoverageEntry) error {
+		return &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 429}
+	}
+	require.Error(t, runner.Sync(t.Context()))
+	require.Equal(t, "microsoft_protected_item", microsoftRunnerBinding(t, runner).SyncErrorCode)
+	require.Equal(t, "stale", microsoftRemoteCatalog(t, backend).Source.Status)
+	fixture.connector.OnQuarantine = nil
+	fixture.partial = true
+	fixture.deltaOmit = map[string]bool{"d000": true}
+	require.Error(t, runner.Sync(t.Context()))
+	require.Equal(t, "stale", microsoftRunnerBinding(t, runner).Status)
+	require.Equal(t, "stale", microsoftRemoteCatalog(t, backend).Source.Status)
+	fixture.partial = false
+	fixture.deltaOmit = nil
+	require.NoError(t, runner.Sync(t.Context()))
+	require.Equal(t, "searchable", microsoftRunnerBinding(t, runner).Status)
+}
+
+func TestM365SuccessfulRetryClearsCachedFailure(t *testing.T) {
+	fixture, _, _ := microsoftHydrationFixture(t)
+	fixture.connector.Cache = &FileAcquisitionCache{Directory: t.TempDir()}
+	microsoftDocumentSet(t, fixture, 20)
+	extract := fixture.connector.Extractor
+	failing := true
+	fixture.connector.Extractor = func(ctx context.Context, name, mime string, data []byte) ([]byte, error) {
+		if failing && name == "d000.txt" {
+			return nil, fmt.Errorf("extraction failed")
+		}
+		if extract != nil {
+			return extract(ctx, name, mime, data)
+		}
+		return data, nil
+	}
+	first, err := fixture.connector.Enumerate(t.Context(), fixture.request)
+	require.NoError(t, err)
+	require.Len(t, first.Coverage.Entries, 1)
+	fixture.connector.Baseline = &first
+	failing = false
+	retry := fixture.request
+	retry.RetryQuarantined = true
+	recovered, err := fixture.connector.Enumerate(t.Context(), retry)
+	require.NoError(t, err)
+	require.Empty(t, recovered.Coverage.Entries)
+	resumed, err := fixture.connector.Enumerate(t.Context(), fixture.request)
+	require.NoError(t, err)
+	require.Empty(t, resumed.Coverage.Entries)
 }

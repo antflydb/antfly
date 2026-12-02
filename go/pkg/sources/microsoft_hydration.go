@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -216,18 +228,22 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 			if !errors.As(err, &failure) {
 				return Inventory{}, err
 			}
-			entry, err := c.microsoftRecordQuarantine(ctx, r, item, failure.Reason, failed)
-			if err != nil {
-				return Inventory{}, err
-			}
+			entry, saveErr := c.microsoftRecordQuarantine(ctx, r, item, failure.Reason, failed)
 			inventory.Coverage.Entries = append(inventory.Coverage.Entries, entry)
+			var hookErr error
 			if c.OnQuarantine != nil {
-				if err = c.OnQuarantine(ctx, entry); err != nil {
-					inventory.Coverage.Complete = false
-					return inventory, err
-				}
+				hookErr = c.OnQuarantine(ctx, entry)
+			}
+			if saveErr != nil || hookErr != nil {
+				inventory.Coverage.Complete = false
+				return inventory, errors.Join(hookErr, saveErr)
 			}
 			continue
+		}
+		if found && !r.Preview && c.Cache != nil {
+			if err := c.Cache.Save(ctx, c.microsoftQuarantineKey(r, item), []byte("null")); err != nil {
+				return Inventory{}, fmt.Errorf("Microsoft quarantine recovery checkpoint save failed")
+			}
 		}
 		total += normalized.Size
 		if total > 10<<30 {

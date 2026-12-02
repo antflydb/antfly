@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -161,6 +173,8 @@ func (r *Runner) retainedMicrosoftBinding(source Source, connection Connection, 
 	return binding, true
 }
 
+var errMicrosoftProtectedRetained = &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "protected_retained_item"}
+
 func microsoftConfirmedDenial(err error) bool {
 	var provider *ProviderHTTPError
 	return errors.As(err, &provider) && (provider.Status == 401 || provider.Status == 403 || provider.Status == 404)
@@ -211,28 +225,26 @@ func (r *Runner) markMicrosoftCoveragePublished(source Source) error {
 
 func (r *Runner) withdrawMicrosoftProtected(ctx context.Context, source Source, entry CoverageEntry) error {
 	report := &CoverageReport{Complete: false, CheckedAt: time.Now().Unix(), Entries: []CoverageEntry{entry}, NotIncluded: 1}
-	if err := r.recordMicrosoftCoverage(source, report, false); err != nil {
-		return err
-	}
+	return errors.Join(r.withdrawMicrosoftBinding(ctx, source, "microsoft_protected_item"), r.recordMicrosoftCoverage(source, report, false))
+}
+
+func (r *Runner) withdrawMicrosoftBinding(ctx context.Context, source Source, code string) error {
 	var catalog Catalog
 	if err := loadJSON(r.CatalogPath, &catalog, 32<<20); err != nil {
 		return err
 	}
 	for i := range catalog.Sources {
 		binding := &catalog.Sources[i]
-		if binding.ID != source.ID {
+		if binding.ID != source.ID || binding.Table != source.Table || catalog.Endpoint != r.Profile.Endpoint {
 			continue
 		}
 		binding.Status = "stale"
 		binding.PublishedRevision = ""
 		binding.ValidUntil = nil
 		binding.AcquisitionID = ""
-		binding.SyncErrorCode = "microsoft_protected_item"
-		if err := writeJSON(r.CatalogPath, catalog, 32<<20); err != nil {
-			return err
-		}
+		binding.SyncErrorCode = code
 		store := CatalogStore{Client: r.Publisher, Table: r.Profile.CatalogTable}
-		return store.Publish(ctx, NewCatalogRecord(*binding, ProviderMicrosoft365, "", *source.Permissions))
+		return errors.Join(writeJSON(r.CatalogPath, catalog, 32<<20), store.Publish(ctx, NewCatalogRecord(*binding, ProviderMicrosoft365, "", *source.Permissions)))
 	}
 	return ErrInvalidInput
 }

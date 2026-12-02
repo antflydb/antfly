@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -17,6 +29,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,11 +133,28 @@ func (c *CollaborationConnector) microsoftItem(ctx context.Context, snapshot Tok
 // and cycles are inconclusive and never confer deletion authority.
 func (c *CollaborationConnector) microsoftItemInSelection(ctx context.Context, snapshot TokenSnapshot, config CollaborationConfig, item microsoftDriveItem) error {
 	seen := map[string]bool{}
+	filtered := len(config.Suffixes)+len(config.Patterns)+len(config.ExcludePatterns) > 0
+	var parts []string
 	for {
 		if item.ID == config.FolderItemID {
+			if filtered {
+				slices.Reverse(parts)
+				if !sourceObjectAllowed(strings.Join(parts, "/"), config.Suffixes, config.Patterns, config.ExcludePatterns) {
+					return &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "outside_selection"}
+				}
+			}
 			return nil
 		}
-		if item.Root != nil || item.Parent.ID == "" || seen[item.ID] || len(seen) >= microsoftMaxScanItems {
+		if item.Root != nil {
+			return &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "outside_selection"}
+		}
+		if filtered {
+			if !microsoftPathName(item.Name) {
+				return ErrInventoryIncomplete
+			}
+			parts = append(parts, item.Name)
+		}
+		if item.Parent.ID == "" || seen[item.ID] || len(seen) >= microsoftMaxScanItems {
 			return ErrInventoryIncomplete
 		}
 		seen[item.ID] = true
@@ -183,7 +213,21 @@ func microsoftWebURL(raw string) (*url.URL, error) {
 	if err != nil || parsed.Scheme != "https" || parsed.User != nil || (parsed.Port() != "" && parsed.Port() != "443") || !strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".sharepoint.com") || strings.ContainsAny(parsed.Hostname(), "%\\") {
 		return nil, fmt.Errorf("invalid Microsoft browser origin")
 	}
+	// Office files may use the site viewer URL. Its sourcedoc GUID is the
+	// document address. Preserve only that identifier from the provider query.
+	query := parsed.Query()
 	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	if strings.HasSuffix(strings.ToLower(parsed.Path), "/_layouts/15/doc.aspx") {
+		id := strings.ToLower(query.Get("sourcedoc"))
+		if strings.HasPrefix(id, "{") && strings.HasSuffix(id, "}") {
+			id = id[1 : len(id)-1]
+		}
+		if len(query["sourcedoc"]) != 1 || !canonicalID(id) {
+			return nil, fmt.Errorf("invalid Microsoft document viewer address")
+		}
+		parsed.RawQuery = url.Values{"sourcedoc": {"{" + id + "}"}}.Encode()
+	}
 	parsed.Fragment = ""
 	parsed.Host = strings.ToLower(parsed.Hostname())
 	return parsed, nil

@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -48,7 +60,7 @@ func validateMicrosoftConfig(config CollaborationConfig) error {
 	}
 	if config.SourceURL != "" {
 		parsed, err := microsoftWebURL(config.SourceURL)
-		if err != nil || parsed.String() != config.SourceURL {
+		if err != nil || parsed.RawQuery != "" || parsed.String() != config.SourceURL {
 			return fmt.Errorf("%w: source_url must be a canonical SharePoint browser URL without query or fragment", ErrInvalidInput)
 		}
 	}
@@ -80,8 +92,11 @@ func (c *CollaborationConnector) microsoftOperationSnapshot(ctx context.Context,
 		Type string `json:"driveType"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20+1))
-	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &drive) != nil || drive.ID != config.DriveID || drive.Type != "business" {
-		return TokenSnapshot{}, fmt.Errorf("Microsoft OneDrive grant does not authorize selected business drive")
+	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &drive) != nil || drive.ID == "" || drive.Type == "" {
+		return TokenSnapshot{}, ErrInventoryIncomplete
+	}
+	if drive.ID != config.DriveID || drive.Type != "business" {
+		return TokenSnapshot{}, &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "outside_selected_drive"}
 	}
 	return snapshot, nil
 }
@@ -173,6 +188,10 @@ func (c *CollaborationConnector) microsoftInventory(ctx context.Context, r Reque
 	if r.Preview {
 		return c.microsoftPreviewInventory(ctx, r, config)
 	}
+	return c.scanMicrosoftInventory(ctx, r, config, true)
+}
+
+func (c *CollaborationConnector) scanMicrosoftInventory(ctx context.Context, r Request, config CollaborationConfig, stage bool) (Inventory, error) {
 	snapshot, err := c.microsoftOperationSnapshot(ctx, config)
 	if err != nil {
 		return Inventory{}, err
@@ -200,6 +219,11 @@ func (c *CollaborationConnector) microsoftInventory(ctx context.Context, r Reque
 		return Inventory{}, scanErr
 	}
 	if baseline != nil {
+		// The accepted graph alone provides no new observations. In particular,
+		// do not fan out metadata requests after the first delta page throttles.
+		if scanErr != nil && !scan.observedPage {
+			return Inventory{}, scanErr
+		}
 		if err := c.hydrateMicrosoftGraph(ctx, snapshot, config, &scan); err != nil {
 			return Inventory{}, err
 		}
@@ -260,7 +284,7 @@ func (c *CollaborationConnector) microsoftInventory(ctx context.Context, r Reque
 	raw, _ := json.Marshal(inventory.Objects)
 	sum := sha256.Sum256(raw)
 	inventory.SourceRevision = hex.EncodeToString(sum[:])
-	if c.microsoftDelta != nil && inventory.Authoritative {
+	if stage && c.microsoftDelta != nil && inventory.Authoritative {
 		ref, err := c.microsoftDelta.store.stage(ctx, c.microsoftDelta.scope, c.microsoftDelta.key, scan, c.microsoftDelta.prior)
 		if err != nil {
 			return Inventory{}, err
@@ -366,7 +390,8 @@ func (c *CollaborationConnector) microsoftAbsent(ctx context.Context, r Request,
 	fresh := r
 	fresh.Preview = false
 	fresh.RetrySourceKeys = nil
-	inventory, err := c.microsoftInventory(ctx, fresh, config)
+	// A later absence proof may observe a newer cursor than the publication.
+	inventory, err := c.scanMicrosoftInventory(ctx, fresh, config, false)
 	if err != nil {
 		return err
 	}
@@ -376,6 +401,14 @@ func (c *CollaborationConnector) microsoftAbsent(ctx context.Context, r Request,
 	present := map[string]Item{}
 	for _, item := range inventory.Objects {
 		present[item.ID] = item
+	}
+	quarantined := map[string]Item{}
+	if c.microsoftCoverage != nil && c.microsoftCoverage.Selection == c.hydrationSelection(r) {
+		for _, entry := range c.microsoftCoverage.Entries {
+			if microsoftCoverageReasonValid(entry.Reason) {
+				quarantined[entry.Item.ID] = entry.Item
+			}
+		}
 	}
 	prefix := microsoftRecordID(r, config, "")
 	for _, id := range ids {
@@ -387,7 +420,7 @@ func (c *CollaborationConnector) microsoftAbsent(ctx context.Context, r Request,
 		if err != nil || !microsoftID(decoded) || url.PathEscape(decoded) != suffix {
 			return ErrInvalidInput
 		}
-		if current, exists := present[id]; exists && !c.microsoftQuarantinedCurrent(r, current) {
+		if current, exists := present[id]; exists && !microsoftSameContent(current, quarantined[id]) {
 			return ErrInventoryIncomplete
 		}
 	}

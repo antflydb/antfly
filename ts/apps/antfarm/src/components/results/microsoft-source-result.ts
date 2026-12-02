@@ -22,6 +22,13 @@ export function microsoftSourceResult(hit: QueryHit, searchText = "") {
   let location: string | undefined;
   try {
     const url = new URL(typeof record.uri === "string" ? record.uri : "");
+    const viewer = /\/_layouts\/15\/doc\.aspx$/i.test(url.pathname);
+    const query = [...url.searchParams];
+    const validAddress = viewer
+      ? query.length === 1 &&
+        query[0][0] === "sourcedoc" &&
+        /^\{[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\}$/i.test(query[0][1])
+      : query.length === 0;
     if (
       url.protocol === "https:" &&
       !url.username &&
@@ -29,10 +36,12 @@ export function microsoftSourceResult(hit: QueryHit, searchText = "") {
       !url.port &&
       url.hostname.endsWith(".sharepoint.com") &&
       !/(?:^|\/)download(?:\.aspx)?(?:\/|$)/i.test(decodeURIComponent(url.pathname)) &&
-      ![...url.searchParams.keys()].some((key) => /token|authkey|tempauth|download/i.test(key))
+      !url.hash &&
+      validAddress
     ) {
       openUrl = url.href;
       const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+      if (viewer) parts.splice(-3, 3, ...path.split("/").filter(Boolean));
       if (url.hostname.endsWith("-my.sharepoint.com")) {
         openLabel = "Open in OneDrive";
         location = ["OneDrive", ...(parts[0] === "personal" ? parts.slice(2) : parts)].join(" › ");

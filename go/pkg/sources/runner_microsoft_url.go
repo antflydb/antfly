@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -74,6 +86,17 @@ func (r *Runner) resolveMicrosoftURLs(ctx context.Context) error {
 		}
 		selection, err := microsoft.ResolveMicrosoftURL(ctx, canonical)
 		if err != nil {
+			// A renamed URL can stop resolving while the pinned selection is
+			// still readable. Withdraw only on denial of the pinned authority.
+			if exists && microsoftConfirmedDenial(err) {
+				config := CollaborationConfig{SiteID: prior.SiteID, DriveID: prior.DriveID, FolderItemID: prior.FolderItemID}
+				if validateMicrosoftConfig(config) == nil {
+					denial := microsoft.authorizeMicrosoft(microsoftAuditContext(ctx), Request{}, config, nil)
+					if microsoftConfirmedDenial(denial) {
+						return errors.Join(denial, r.withdrawMicrosoftBinding(ctx, source, "microsoft_access_denied"))
+					}
+				}
+			}
 			return fmt.Errorf("source %s URL resolution: %w", source.ID, err)
 		}
 		if selection.NeedsLibrary {

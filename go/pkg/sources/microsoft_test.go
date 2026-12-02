@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -470,4 +482,38 @@ func TestM365NoCapabilitiesPersisted(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(data), "secret=ephemeral")
 	require.NotContains(t, string(data), "snapshot-")
+}
+
+func TestM365RetainedReadsRecheckCurrentPathFilters(t *testing.T) {
+	fixture, _, _ := microsoftHydrationFixture(t)
+	r := fixture.request
+	r.Config = []byte(`{"site_id":"site","drive_id":"drive","folder_item_id":"root","exclude_patterns":["private/*"]}`)
+	inventory, err := fixture.connector.Enumerate(t.Context(), r)
+	require.NoError(t, err)
+	item := inventory.Objects[0]
+	require.NotEmpty(t, item.ContentRef)
+	fixture.items["private"] = microsoftFixture(t, `{"id":"private","name":"private","folder":{},"parentReference":{"id":"root"}}`)
+	file := fixture.items["file"]
+	file.Parent.ID = "private"
+	fixture.items["file"] = file
+	require.Error(t, fixture.connector.AuthorizeInventory(t.Context(), r, inventory))
+	_, err = fixture.connector.Read(t.Context(), r, item)
+	require.True(t, microsoftConfirmedDenial(err))
+}
+
+func TestM365OfficeViewerProvenanceSurvivesPreviewAndPublication(t *testing.T) {
+	f := newMicrosoftConnectorFixture(t)
+	file := f.items["file"]
+	base := "https://contoso.sharepoint.com/sites/team/_layouts/15/Doc.aspx"
+	document := "%7B12121212-1111-4111-8111-111111111111%7D"
+	file.WebURL = base + "?sourcedoc=" + document + "&file=report.txt&tempauth=private"
+	f.items["file"] = file
+	for _, preview := range []bool{true, false} {
+		r := f.request
+		r.Preview = preview
+		inv, err := f.connector.Enumerate(t.Context(), r)
+		require.NoError(t, err)
+		require.Len(t, inv.Objects, 1)
+		require.Equal(t, base+"?sourcedoc="+document, inv.Objects[0].URL)
+	}
 }

@@ -1,3 +1,18 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package sources
 
 import (
@@ -218,4 +233,41 @@ func TestMicrosoftRunnerDeltaExpiredRecoveryUsesFreshBaseline(t *testing.T) {
 	recovered := microsoftRunnerGraphReceipt(t, runner)
 	require.NotNil(t, recovered.MicrosoftGraph)
 	require.NotEqual(t, pending.Revision, recovered.Revision)
+}
+
+func TestMicrosoftAbsenceAuditPreservesPublicationCandidate(t *testing.T) {
+	runner, fixture, _, _, _, _ := microsoftDeltaRunnerFixture(t)
+	require.NoError(t, runner.Sync(t.Context()))
+	previous := microsoftRunnerGraphReceipt(t, runner)
+	transport := fixture.connector.HTTPClient.Transport
+	pages := 0
+	fixture.connector.HTTPClient.Transport = microsoftTestTransport(func(request *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, "/root/delta") {
+			pages++
+			return microsoftTestResponse(200, fmt.Sprintf(`{"value":[{"id":"file","deleted":{}}],"@odata.deltaLink":%q}`, fixture.connector.microsoftGraphBase()+fmt.Sprintf("/cursor?next=%d", pages))), nil
+		}
+		return transport.RoundTrip(request)
+	})
+	require.NoError(t, runner.Sync(t.Context()))
+	require.Equal(t, 2, pages)
+	next := microsoftRunnerGraphReceipt(t, runner)
+	runtime := microsoftRunnerGraphRuntime(t, runner, fixture.connector)
+	graph, ref, found, err := runtime.store.load(t.Context(), runtime.scope, runtime.key, next.Revision)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, previous.MicrosoftGraph.Generation, next.MicrosoftGraph.Prior)
+	require.Equal(t, next.MicrosoftGraph.Generation, ref)
+	require.Contains(t, graph.deltaLink, "next=1")
+}
+
+func TestMicrosoftCursorThrottleDoesNotRenewFromCachedGraph(t *testing.T) {
+	runner, fixture, _, _, _, _ := microsoftDeltaRunnerFixture(t)
+	require.NoError(t, runner.Sync(t.Context()))
+	prior := microsoftRunnerBinding(t, runner)
+	fixture.deltaStatus = 429
+	require.Error(t, runner.Sync(t.Context()))
+	current := microsoftRunnerBinding(t, runner)
+	require.Equal(t, prior.PublishedRevision, current.PublishedRevision)
+	require.Equal(t, prior.ValidUntil, current.ValidUntil)
+	require.Equal(t, "microsoft_throttled", current.SyncErrorCode)
 }

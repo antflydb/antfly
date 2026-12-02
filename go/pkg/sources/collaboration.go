@@ -107,7 +107,7 @@ type CollaborationConnector struct {
 // each sync or preview its own cursors, hydration and authorization caches.
 func (c *CollaborationConnector) newAcquisition() *CollaborationConnector {
 	return &CollaborationConnector{
-		OnQuarantine:      c.OnQuarantine,
+		OnQuarantine: c.OnQuarantine, OnAcquired: c.OnAcquired, MicrosoftExtractionReuse: c.MicrosoftExtractionReuse,
 		MicrosoftResolver: c.MicrosoftResolver, MicrosoftTenantID: c.MicrosoftTenantID, MicrosoftObjectID: c.MicrosoftObjectID, AccessTokenSnapshot: c.AccessTokenSnapshot,
 		ProviderName: c.ProviderName, HTTPClient: c.HTTPClient, AccessToken: c.AccessToken,
 		Services: c.Services, APIBase: c.APIBase, GmailBase: c.GmailBase, CalendarBase: c.CalendarBase,

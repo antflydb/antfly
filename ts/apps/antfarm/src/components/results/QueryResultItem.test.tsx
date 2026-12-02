@@ -6,8 +6,9 @@
  * - Score label "Score:" is shown instead of star icon
  * - Tooltip indicator (cursor-help) is present for score explanation
  */
-import { cleanup, render, screen } from "@testing-library/react";
+
 import type { QueryHit } from "@antfly/sdk";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import QueryResultItem from "./QueryResultItem";
 import nativeResponse from "./testdata/microsoft-page-fifteen.json";
@@ -58,7 +59,24 @@ describe("QueryResultItem", () => {
     expect(screen.getByText("OneDrive › Documents › page-fifteen.pdf")).toBeTruthy();
   });
 
+  it("opens the Office viewer at the document and displays the indexed path", () => {
+    const original = nativeResponse.responses[0].hits.hits[0];
+    const uri =
+      "https://contoso.sharepoint.com/sites/team/_layouts/15/Doc.aspx?sourcedoc=%7B11111111-1111-4111-8111-111111111111%7D";
+    const hit = {
+      ...original,
+      _source: {
+        ...original._source,
+        source: { ...original._source.source, uri, path: "Folder/Plan.docx" },
+      },
+    } as QueryHit;
+    render(<QueryResultItem hit={hit} index={0} isExpanded={false} onToggle={() => undefined} />);
+    expect(screen.getByRole("link", { name: "Open in SharePoint" }).getAttribute("href")).toBe(uri);
+    expect(screen.getByText("team › Folder › Plan.docx")).toBeTruthy();
+  });
+
   it.each([
+    "https://contoso.sharepoint.com/sites/team/_layouts/15/Doc.aspx",
     "javascript:alert(1)",
     "https://contoso.sharepoint.com.evil.test/report.pdf",
     "https://contoso.sharepoint.com/_layouts/15/download.aspx?secret=capability",

@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package sources
 
@@ -61,6 +73,10 @@ func (c *CollaborationConnector) microsoftQuarantineCandidate(ctx context.Contex
 			return candidate, false, fmt.Errorf("Microsoft quarantine checkpoint unavailable")
 		}
 		if ok {
+			// A successful retry supersedes both the run checkpoint and baseline failure.
+			if string(raw) == "null" {
+				return candidate, false, nil
+			}
 			if json.Unmarshal(raw, &candidate) != nil {
 				return candidate, false, ErrInvalidInput
 			}
@@ -210,18 +226,6 @@ func microsoftProtectedOwned(inventory Inventory, owned map[string]string) bool 
 			if _, exists := owned[entry.Item.ID]; exists {
 				return true
 			}
-		}
-	}
-	return false
-}
-
-func (c *CollaborationConnector) microsoftQuarantinedCurrent(r Request, current Item) bool {
-	if c.microsoftCoverage == nil || c.microsoftCoverage.Selection != c.hydrationSelection(r) {
-		return false
-	}
-	for _, entry := range c.microsoftCoverage.Entries {
-		if microsoftCoverageReasonValid(entry.Reason) && microsoftSameContent(current, entry.Item) {
-			return true
 		}
 	}
 	return false

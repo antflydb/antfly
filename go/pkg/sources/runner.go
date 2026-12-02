@@ -102,6 +102,9 @@ const projectedPageBatchCount = 64
 const projectedPageBatchBytes = 2 << 20
 
 type runState struct {
+	// Set when an owned plaintext row becomes protected. A later partial scan
+	// can omit that file, so only complete reconciliation may clear this fence.
+	MicrosoftRequiresFull                 bool `json:",omitempty"`
 	RecordFormat                          int
 	Version                               int
 	Endpoint, Table, SourceID, ConfigHash string
@@ -162,9 +165,6 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	if r.Factory == nil {
 		r.Factory = EnvironmentFactory
 	}
-	if err := r.resolveMicrosoftURLs(ctx); err != nil {
-		return err
-	}
 	if r.Publisher == nil {
 		token := ""
 		if name := r.Profile.DataPlaneTokenEnv; name != "" {
@@ -178,6 +178,9 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	}
 	if strings.TrimRight(r.Publisher.Endpoint, "/") != strings.TrimRight(r.Profile.Endpoint, "/") {
 		return fmt.Errorf("publisher endpoint does not match profile")
+	}
+	if err := r.resolveMicrosoftURLs(ctx); err != nil {
+		return err
 	}
 	catalog := Catalog{Version: 2, Endpoint: r.Profile.Endpoint, Principals: append([]string{}, r.Profile.Principals...)}
 	var existing Catalog
@@ -436,7 +439,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	defer func() {
 		if failure != nil {
 			if forceWithdrawal {
-				failure = errors.Join(failure, &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "protected_retained_item"})
+				failure = errors.Join(errMicrosoftProtectedRetained, failure)
 			}
 			failure = &sourceSyncError{sourceID: s.ID, phase: phase, cause: failure}
 		}
@@ -460,6 +463,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 			return 0, "", fmt.Errorf("unsupported source record format")
 		}
 		state = persisted
+		forceWithdrawal = state.MicrosoftRequiresFull
 		if connection.Provider == ProviderGoogleWorkspace && state.ConfigHash != hash {
 			legacyHash, err := sourceConfigurationHash(s, connection)
 			if err != nil {
@@ -544,9 +548,12 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 			}
 			previousHook := c.OnQuarantine
 			c.OnQuarantine = func(ctx context.Context, entry CoverageEntry) error {
-				if _, owned := state.Owned[entry.Item.ID]; owned && entry.Reason == string(microsoftProtected) {
+				if _, owned := state.Owned[entry.Item.ID]; owned && entry.Reason == string(microsoftProtected) && !state.MicrosoftRequiresFull {
 					forceWithdrawal = true
-					if err := r.withdrawMicrosoftProtected(ctx, s, entry); err != nil {
+					state.MicrosoftRequiresFull = true
+					// --restart may have discarded an older pending manifest in memory.
+					// Persist that decision along with the requirement to reconcile.
+					if err := errors.Join(writeJSON(statePath, state, 256<<20), r.withdrawMicrosoftProtected(ctx, s, entry)); err != nil {
 						return err
 					}
 				}
@@ -571,11 +578,14 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 				return 0, "", reportErr
 			}
 			if (err != nil || !inventory.Authoritative) && microsoftProtectedOwned(inventory, state.Owned) {
-				err = errors.Join(err, &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "protected_retained_item"})
+				err = errors.Join(errMicrosoftProtectedRetained, err)
 			}
 		}
 		if err != nil {
 			return 0, "", err
+		}
+		if state.MicrosoftRequiresFull && !inventory.Authoritative {
+			return 0, "", errMicrosoftProtectedRetained
 		}
 		if !publishableInventory(connection.Provider, s.Config, inventory) || len(inventory.Objects) > sourceInventoryLimit(connection.Provider) {
 			return 0, "", fmt.Errorf("complete authoritative inventory required")
@@ -650,7 +660,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 			}
 		}
 		if !state.Pending.Authoritative && microsoftProtectedOwned(*state.Pending, state.Owned) {
-			return 0, "", &ProviderHTTPError{Provider: ProviderMicrosoft365, Status: 403, Code: "protected_retained_item"}
+			return 0, "", errMicrosoftProtectedRetained
 		}
 	}
 	phase = "validate_inventory"
@@ -931,6 +941,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	state.Pending = nil
 	state.PublicationProofs = nil
 	state.AcquisitionID = ""
+	state.MicrosoftRequiresFull = false
 	state.RecordFormat = 2
 	if err := writeJSON(statePath, state, 256<<20); err != nil {
 		return 0, "", err
