@@ -14364,72 +14364,7 @@ test "physical materialization rolls back paged KV reservations on failed forwar
     try std.testing.expectEqual(@as(usize, 2), manager.tokenCount(draft_state.sequence_id.?).?);
 }
 
-test "pipelined decode arm enters the actual published execution lane" {
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const Probe = struct {
-        lane: *execution_control_mod.ExecutionLane,
-        mutex: *std.atomic.Mutex,
-        entered: bool = false,
-        lane_owned: bool = false,
-        mutex_owned: bool = false,
-        fn kind(_: *anyopaque) ops.BackendKind {
-            return .metal;
-        }
-        fn weight(_: *anyopaque, _: []const u8) !ops.CT {
-            return @ptrFromInt(8);
-        }
-        fn free(_: *anyopaque, _: ops.CT) void {}
-        fn drain(_: *anyopaque, _: usize) void {}
-        fn decode(raw: *anyopaque, request: *const ops.DecoderRuntimeDecodeRequest) !bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (request.phase != .submit_only) return error.UnexpectedTestDecodePhase;
-            self.entered = true;
-            self.lane_owned = self.lane.owned;
-            self.mutex_owned = !self.mutex.tryLock();
-            if (!self.mutex_owned) self.mutex.unlock();
-            // Exit before any numerical submission. This is the real method's
-            // real backend callback boundary, with bounded CPU fault injection.
-            return error.InjectedPipelinedArmFailure;
-        }
-    };
-    var lane = execution_control_mod.ExecutionLane{};
-    var mutex: std.atomic.Mutex = .unlocked;
-    var probe = Probe{ .lane = &lane, .mutex = &mutex };
-    var table = @import("../ops/native_compute.zig").vtable_impl;
-    table.backendKind = Probe.kind;
-    table.getWeight = Probe.weight;
-    table.getEmbeddingWeight = Probe.weight;
-    table.freeTensor = Probe.free;
-    table.drainPrefetchBudget = Probe.drain;
-    table.regions.decoder.decode = Probe.decode;
-    var pipeline = NativeGenerationPipeline{
-        .allocator = std.testing.allocator,
-        .cb = .{ .ptr = &probe, .vtable = &table },
-        .gpt_config = .{ .family = .gemma, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .intermediate_size = 8, .vocab_size = 16, .ple_hidden_size = 1 },
-        .tokenizer = undefined,
-        .execution_lock = &mutex,
-        .execution_gate = &lane,
-    };
-    var state = NativeDecodeState.initContiguous(std.testing.allocator);
-    defer state.deinit();
-    try state.notePrefill(2);
-    state.kv_view = .{ .sequence_id = 0, .pool_id = 0, .logical_block_count = 1, .tail_tokens = 2, .token_count = 2, .position_offset = 0 };
-    var tokens = [_]i64{ 1, 2, 0, 0 };
-    var length: usize = 2;
-    var generated: usize = 0;
-    var reason: []const u8 = "length";
-    var penalty = SamplingPenaltyState.init(false);
-    defer penalty.deinit(std.testing.allocator);
-    try std.testing.expectError(error.InjectedPipelinedArmFailure, pipeline.runPipelinedGreedyTail(&tokens, &length, &state, .{}, &penalty, 2, 2, null, null, null, &generated, &reason, false));
-    try std.testing.expect(probe.entered);
-    try std.testing.expect(probe.lane_owned);
-    try std.testing.expect(probe.mutex_owned);
-    try std.testing.expect(!lane.owned);
-    try std.testing.expect(mutex.tryLock());
-    mutex.unlock();
-}
-
-test "pipelined arm error cannot decline after a possible committed submission" {
+test "pipelined arm enters the execution lane and propagates a possible committed submission" {
     try expectPipelinedCommittedFault(.arm);
 }
 test "pipelined step error cancels and drains before releasing its lane" {
@@ -14455,7 +14390,7 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
         awaits_after_failure: usize = 0,
         replays_after_failure: usize = 0,
         injected: bool = false,
-        cleanup_owned_lane: bool = true,
+        callbacks_owned_lane: bool = true,
         fn kind(_: *anyopaque) ops.BackendKind {
             return .metal;
         }
@@ -14464,10 +14399,10 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
         }
         fn free(_: *anyopaque, _: ops.CT) void {}
         fn drain(_: *anyopaque, _: usize) void {}
-        fn checkCleanup(self: *@This()) void {
+        fn checkLane(self: *@This()) void {
             const acquired = self.mutex.tryLock();
             if (acquired) self.mutex.unlock();
-            self.cleanup_owned_lane = self.cleanup_owned_lane and self.lane.owned and !acquired;
+            self.callbacks_owned_lane = self.callbacks_owned_lane and self.lane.owned and !acquired;
         }
         fn decode(raw: *anyopaque, request: *const ops.DecoderRuntimeDecodeRequest) !bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -14478,6 +14413,7 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
             request.output_token_ids[0] = 7;
             switch (request.phase) {
                 .submit_only => {
+                    self.checkLane();
                     self.arms += 1;
                     if (self.mode == .arm or (self.mode == .rearm and self.arms == 2)) {
                         self.injected = true; // Simulate a driver returning after possible commit.
@@ -14501,11 +14437,11 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
                 },
                 .cancel_pending => {
                     self.cancels += 1;
-                    self.checkCleanup();
+                    self.checkLane();
                 },
                 .await_only => if (self.injected) {
                     self.awaits_after_failure += 1;
-                    self.checkCleanup();
+                    self.checkLane();
                 },
                 else => return error.UnexpectedTestDecodePhase,
             }
@@ -14545,7 +14481,7 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
     try std.testing.expectEqual(@as(usize, 0), probe.replays_after_failure);
     try std.testing.expectEqual(@as(usize, 1), probe.cancels);
     try std.testing.expectEqual(@as(usize, 1), probe.awaits_after_failure);
-    try std.testing.expect(probe.cleanup_owned_lane);
+    try std.testing.expect(probe.callbacks_owned_lane);
     try std.testing.expect(!lane.owned);
     try std.testing.expect(mutex.tryLock());
     mutex.unlock();
