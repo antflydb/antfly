@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Supervised decision-readout tuning over frozen GLiDE CUDA features.
+//! Supervised CUDA decision training for GLiDE readouts and backbone adapters.
 const std = @import("std");
 const glide = @import("../models/glide.zig");
 const prompt = @import("../pipelines/glide_prompt.zig");
@@ -34,9 +34,12 @@ pub const Config = struct {
     train_file: []const u8,
     eval_file: []const u8,
     output_dir: []const u8,
+    method: enum { readout, lora, qlora } = .readout,
+    rank: u32 = 8,
+    alpha: f32 = 16,
     epochs: u32 = 3,
     batch_size: u32 = 8,
-    learning_rate: f32 = 0.0001,
+    learning_rate: f64 = 0.0001,
     capture_trajectory: bool = false,
 };
 
@@ -46,13 +49,13 @@ const Record = struct {
     options: []const prompt.Option,
     target: usize,
 };
-const Label = struct { options: usize, target: usize };
-const Dataset = struct {
+pub const Label = struct { options: usize, target: usize };
+pub const Dataset = struct {
     hidden: std.ArrayList(f32) = .empty,
     labels: std.ArrayList(Label) = .empty,
     batch_ends: std.ArrayList(usize) = .empty,
 
-    fn optionCount(self: Dataset) usize {
+    pub fn optionCount(self: Dataset) usize {
         var options: usize = 0;
         for (self.labels.items) |label| options = @max(options, label.options);
         return options;
@@ -72,6 +75,7 @@ const feature_batch_rows = 32;
 const FeatureBatch = struct {
     rows: std.ArrayList([]const i32) = .empty,
     longest: usize = 0,
+    last_ffn_input: bool,
 
     fn clear(self: *FeatureBatch, a: A) void {
         for (self.rows.items) |row| a.free(row);
@@ -93,7 +97,8 @@ const FeatureBatch = struct {
         }.less);
         var sorted: [feature_batch_rows][]const i32 = undefined;
         for (order, 0..) |row, i| sorted[i] = self.rows.items[row];
-        const hidden = try factory.glideTrainingFeatures(session, cb, a, sorted[0..order.len], pad);
+        const extract = if (self.last_ffn_input) &factory.glideTrainingFfnInputs else &factory.glideTrainingFeatures;
+        const hidden = try extract(session, cb, a, sorted[0..order.len], pad);
         defer a.free(hidden);
         if (hidden.len != order.len * head.hidden_size) return error.InvalidGlideFeatureShape;
         const dest = try result.hidden.addManyAsSlice(a, hidden.len);
@@ -104,13 +109,13 @@ const FeatureBatch = struct {
     }
 };
 
-fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, max_batch_rows: usize) !Dataset {
+fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, max_batch_rows: usize, last_ffn_input: bool) !Dataset {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(64 * 1024 * 1024));
     defer a.free(bytes);
     var result: Dataset = .{};
     errdefer result.deinit(a);
     const pad = @max(tok.specialTokens().pad_id, 0);
-    var batch: FeatureBatch = .{};
+    var batch: FeatureBatch = .{ .last_ffn_input = last_ffn_input };
     defer {
         batch.clear(a);
         batch.rows.deinit(a);
@@ -147,11 +152,11 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
     return result;
 }
 
-const Metrics = struct { nll: f64, correct: usize, rows: usize };
+pub const Metrics = struct { nll: f64, correct: usize, rows: usize };
 
 /// Stable cross-entropy over each prompt's active options. The small logit
 /// seed is mean-reduced over examples and includes d(logit/T)/d(logit).
-fn objective(logits: []const f32, width: usize, labels: []const Label, temperature: f64, seed: ?[]f32) !Metrics {
+pub fn objective(logits: []const f32, width: usize, labels: []const Label, temperature: f64, seed: ?[]f32) !Metrics {
     if (width == 0 or width > glide.max_options or logits.len != labels.len * width or labels.len == 0 or !std.math.isFinite(temperature) or temperature <= 0) return error.InvalidGlideObjective;
     if (seed) |g| {
         if (g.len != logits.len) return error.InvalidGlideObjective;
@@ -234,8 +239,10 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
 
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
-    if (cfg.epochs == 0 or cfg.batch_size == 0 or !std.math.isFinite(cfg.learning_rate) or cfg.learning_rate <= 0 or cfg.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
-    var session = try factory.createCudaSession(a, cfg.model_dir);
+    const rate_f32: f32 = @floatCast(cfg.learning_rate);
+    if (cfg.epochs == 0 or cfg.batch_size == 0 or !std.math.isFinite(rate_f32) or rate_f32 <= 0 or cfg.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
+    if (cfg.method != .readout and (cfg.rank == 0 or !std.math.isFinite(cfg.alpha) or cfg.alpha <= 0)) return error.InvalidGlideAdapterConfig;
+    var session = if (cfg.method == .qlora) try factory.createGlideNf4TrainingSession(a, cfg.model_dir) else try factory.createCudaSession(a, cfg.model_dir);
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
     var cb = try factory.getComputeBackend(session, a);
@@ -253,11 +260,12 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
     var train_ids = Digests.init(a);
     defer train_ids.deinit();
-    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, feature_batch_rows);
+    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, feature_batch_rows, cfg.method != .readout);
     defer train.deinit(a);
-    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, feature_batch_rows);
+    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, feature_batch_rows, cfg.method != .readout);
     defer eval.deinit(a);
 
+    if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, cfg, &cb, try factory.glideTailShape(session), head, train, eval);
     const features_end = if (trace_timing) platform.time.monotonicNs() else 0;
     const initial_train = try evaluate(a, head, train);
     const initial_eval = try evaluate(a, head, eval);
@@ -269,7 +277,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const active_weights = head.readout[0 .. active_options * head.hidden_size];
     const dims = [_]i32{ @intCast(active_options), @intCast(head.hidden_size) };
     var trainer = try controller.Trainer.init(a, &cb, &.{.{ .name = "weight", .values = active_weights, .dimensions = &dims, .group = 0 }}, .{
-        .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = cfg.learning_rate } }},
+        .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = rate_f32 } }},
         .max_grad_norm = 0,
         .execution = .resident_cuda,
     });
@@ -320,7 +328,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         // Serving exposes both individual decisions and packed requests. Keep
         // an independent single-row reference for the strict reload check:
         // FP16 GEMMs can round differently when the packed row count changes.
-        var single = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, 1);
+        var single = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, 1, false);
         defer single.deinit(a);
         try checkpoint.save(a, feature_path, &.{
             .{ .name = "train", .shape = &.{ train.labels.items.len, head.hidden_size }, .data = train.hidden.items },

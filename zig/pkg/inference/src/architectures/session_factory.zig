@@ -177,7 +177,11 @@ pub const usesJinaRetrievalAdapter = implementation.usesJinaRetrievalAdapter;
 pub const validateJinaRetrievalAdapter = implementation.validateJinaRetrievalAdapter;
 
 pub const glideDecoderResidentLoadAmounts = implementation.glideDecoderResidentLoadAmounts;
+pub const glideTrainingFfnInputs = implementation.glideTrainingFfnInputs;
 pub const glideTrainingFeatures = implementation.glideTrainingFeatures;
+pub const createGlideNf4TrainingSession = implementation.createGlideNf4TrainingSession;
+pub const glideTailShape = implementation.glideTailShape;
+pub const GlideTailShape = implementation.GlideTailShape;
 pub const getGlideHead = implementation.getGlideHead;
 pub const getGlinerDecideMetalExecutionPolicy = implementation.getGlinerDecideMetalExecutionPolicy;
 pub const getGlinerMetalRuntimeStats = implementation.getGlinerMetalRuntimeStats;

@@ -62,8 +62,13 @@ const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     .listwise_vjp = "termite_gliner25_listwise_vjp_v1",
 });
 
+const RowReduction = @import("embedded_module.zig").EmbeddedModule(struct {
+    pub const image = @embedFile("artifacts/reduce_contiguous_rows_f32.ptx");
+}, .{ .part = "antfly_reduce_contiguous_rows_vec4_descending_f32" });
+
 pub const Module = struct {
     program: Program,
+    descending_rows: RowReduction = .{},
     shared_memory_per_block: u32,
     multiprocessors: u32,
     max_threads_per_multiprocessor: u32,
@@ -88,6 +93,7 @@ pub const Module = struct {
     }
 
     pub fn deinit(self: *Module, ctx: *Context) void {
+        self.descending_rows.deinit(ctx);
         self.program.deinit(ctx);
     }
 
@@ -95,7 +101,7 @@ pub const Module = struct {
         return .{ .multiprocessors = self.multiprocessors, .max_threads_per_multiprocessor = self.max_threads_per_multiprocessor };
     }
 
-    pub fn launchReduction(self: *const Module, ctx: *Context, plan: reduction.Plan, output: Buffer, input: Buffer, scratch: Buffer) !void {
+    pub fn launchReduction(self: *Module, ctx: *Context, plan: reduction.Plan, output: Buffer, input: Buffer, scratch: Buffer) !void {
         var config = plan.config;
         const input_bytes = try std.math.mul(usize, try std.math.mul(usize, config.inputs, config.outputs), 4);
         const output_bytes = try std.math.mul(usize, config.outputs, 4);
@@ -106,7 +112,10 @@ pub const Module = struct {
         var staging = scratch.ptr;
         var params = [_]?*anyopaque{ @ptrCast(&out), @ptrCast(&in), @ptrCast(&staging), @ptrCast(&config) };
         try ctx.makeCurrent();
-        const part = self.program.function(.reduce_part) orelse return error.CudaKernelUnavailable;
+        const part = (if (plan.row_warp_order == .descending) blk: {
+            try self.descending_rows.initCurrent(&ctx.driver);
+            break :blk self.descending_rows.function(.part);
+        } else self.program.function(.reduce_part)) orelse return error.CudaKernelUnavailable;
         try ctx.launchKernel(part, plan.grid, config.ctas, 1, plan.block[0], plan.block[1], 1, 0, ctx.stream, &params, null);
         ctx.noteKernelLaunch();
         if (config.ctas > 1) {

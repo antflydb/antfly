@@ -611,6 +611,7 @@ pub const PreparedCudaWeights = struct {
 /// Construction-only policy resolved by load admission. Never retained as a
 /// pointer or re-read from mutable process policy after the session is built.
 pub const LoadOptions = struct {
+    glide_nf4: bool = false,
     host_lease: ?*?runtime.tier.memory.AdmissionLease = null,
     allow_automatic_plan: bool = true,
 };
@@ -857,6 +858,7 @@ pub fn prepareWithOptions(
         gliner_decide_qualification.qualifiedVariant(identity) == .decide_deberta
     else
         false;
+    if (options.glide_nf4 and !model_manifest.glide_declared) return error.ExpectedGlideModel;
     const glide_fp32 = model_manifest.glide_declared and platform.env.getenvBool("ANTFLY_GLIDE_CUDA_FP32");
     cuda_compute.glide_cuda = model_manifest.glide_declared;
     cuda_compute.strict_f32_weights = glide_fp32 or (!model_manifest.glide_declared and (strictF32UploadForProfile(cuda_profile, &model_manifest) or decide_fp32));
@@ -930,13 +932,19 @@ pub fn prepareWithOptions(
             dense_mmap_weight_count,
         });
     }
-    const packed_glide = model_manifest.glide_declared and !glide_fp32 and
+    const packed_glide = model_manifest.glide_declared and !options.glide_nf4 and !glide_fp32 and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         try uploadPackedGlideWeights(cuda_compute, resident_uploads.items);
     if (packed_glide) std.log.info("inference_model_load backend=cuda phase=packed_dense_weights weights={d} bytes={d}", .{ resident_uploads.items.len, cuda_compute.packed_dense_weight_storage.len });
+    var nf4_count: usize = 0;
+    var nf4_bytes: usize = 0;
     if (!packed_glide) for (resident_uploads.items) |upload| {
         if (upload.mmap_bytes) |bytes| c_file.MmapRegion.adviseBytesSequential(bytes);
-        if (model_manifest.glide_declared)
+        if (options.glide_nf4 and isGlideProjectionWeight(upload.key, upload.loaded.tensor.shape.len)) {
+            if (upload.loaded.quantized or upload.loaded.quantized_storage != null) return error.UnsupportedGlideCheckpoint;
+            nf4_bytes += try cuda_compute.insertOffloadedNf4(upload.key, &upload.loaded.tensor);
+            nf4_count += 1;
+        } else if (model_manifest.glide_declared)
             try uploadGlideCudaWeight(cuda_compute, try allocator.dupe(u8, upload.key), upload.loaded, !glide_fp32)
         else if (cuda_profile == .transformer_seq2seq)
             try uploadSeq2seqCudaWeight(cuda_compute, upload.key, upload.loaded, cuda_compute.runtime_policy.seq2seq.projections)
@@ -947,6 +955,10 @@ pub fn prepareWithOptions(
             if (upload.mmap_bytes) |bytes| c_file.MmapRegion.adviseBytesDontNeed(bytes);
         }
     };
+    if (options.glide_nf4) {
+        if (nf4_count == 0) return error.UnsupportedGlideCheckpoint;
+        std.log.info("GLiDE CUDA training frozen_nf4_projections={d} packed_host_bytes={d}", .{ nf4_count, nf4_bytes });
+    }
     if (cuda_compute.gemma4_ple_host_lease != null) return error.InvalidCudaState;
     if (cuda_compute.stats.gemma4_mapped_upload_chunks != 0)
         std.log.info("inference_model_load backend=cuda phase=mapped_weight_upload chunks={d}", .{cuda_compute.stats.gemma4_mapped_upload_chunks});

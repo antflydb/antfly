@@ -619,20 +619,22 @@ fn forwardImpl(
     }
 
     // 3. Final layer norm
-    var name_buf: [128]u8 = undefined;
-    const fn_w = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.weight", .{}) catch return error.NameTooLong);
-    defer cb.free(fn_w);
-    const normed_final = if (try slottedLayerNorm(cb, hidden, if (resident_slots) modernBertFinalNormSlot(config) else null, config)) |normed|
-        normed
-    else if (zero_bias) |bias|
-        try cb.layerNorm(hidden, fn_w, bias, @intCast(config.hidden_size), config.layer_norm_eps)
-    else blk: {
-        const fn_b = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.bias", .{}) catch return error.NameTooLong);
-        defer cb.free(fn_b);
-        break :blk try cb.layerNorm(hidden, fn_w, fn_b, @intCast(config.hidden_size), config.layer_norm_eps);
-    };
-    cb.free(hidden);
-    hidden = normed_final;
+    if (!config.glide.last_ffn_input) {
+        var name_buf: [128]u8 = undefined;
+        const fn_w = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.weight", .{}) catch return error.NameTooLong);
+        defer cb.free(fn_w);
+        const normed_final = if (try slottedLayerNorm(cb, hidden, if (resident_slots) modernBertFinalNormSlot(config) else null, config)) |normed|
+            normed
+        else if (zero_bias) |bias|
+            try cb.layerNorm(hidden, fn_w, bias, @intCast(config.hidden_size), config.layer_norm_eps)
+        else blk: {
+            const fn_b = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.bias", .{}) catch return error.NameTooLong);
+            defer cb.free(fn_b);
+            break :blk try cb.layerNorm(hidden, fn_w, fn_b, @intCast(config.hidden_size), config.layer_norm_eps);
+        };
+        cb.free(hidden);
+        hidden = normed_final;
+    }
     if (readout_rows == null) if (row_segments) |rows| {
         const padded = try cb.embeddingLookup(hidden, rows.restore, rows.restore.len, @intCast(config.hidden_size));
         cb.free(hidden);
@@ -961,6 +963,7 @@ fn finishLayer(
         &name_buf,
     );
     defer cb.free(attn_proj);
+    if (config.glide.last_ffn_input and layer_idx + 1 == config.num_hidden_layers) return cb.add(attn_proj, hidden);
 
     // Residual: add the projected attention output to the *original* (pre-norm)
     // hidden state — pre-norm residual pattern.

@@ -527,3 +527,110 @@ job took 1.61–1.79 s with page population and 5.30–5.72 s without it. With a
 cold checkpoint those ranges were 4.87–4.88 s and 7.99–8.73 s. This comparison
 measures file-backed uploads on the Spark. The 432-row result covers repeated
 short routing prompts at the fixture's original lengths.
+
+## CUDA LoRA and QLoRA for the final feed-forward block
+
+Use the same decision JSONL schema and job paths as readout training. Set
+`"method": "lora"` or `"method": "qlora"`. The optional `rank` and `alpha`
+default to 8 and 16. Rank must fit both the hidden and intermediate dimensions.
+The decision head stays frozen. GLiDE-0.4B trains the packed GeGLU input
+projection `Wi` and output projection `Wo` in its final ModernBERT block.
+GLiDE-0.8B and GLiDE-2B train `gate_proj`, `up_proj`, and `down_proj` in
+their final decoder block. Earlier attention and recurrent layers form the
+frozen prefix for this preset.
+
+Each example caches the residual at its checkpoint-specific readout position
+after the last attention operation. The feed-forward block, final normalization,
+and frozen readout run on the resident CUDA training graph. The host computes
+masked, temperature-scaled cross-entropy in FP64 and sends the FP32 logit
+gradient to CUDA. The backward pass traverses the original readout, final normalization,
+residual, output projection, gate, and input projections. The shared LoRA
+injector uses `alpha / rank` scaling. The shared CUDA AdamW optimizer updates
+only the adapter factors. It keeps weights and moments in FP32 and computes
+bias corrections from FP64 hyperparameters. The decoder training graph sums
+contiguous rows in descending warp-lane order for RMS normalization and its
+backward pass.
+
+QLoRA stores all two-dimensional transformer-block projection weights as
+host-resident NF4 codes with FP32 absmax scales per 64 elements. The loader
+expands projections to F16 on demand for the frozen prefix. The active
+feed-forward block keeps FP32 operands for its forward and backward matrix
+products. Embeddings, normalization, recurrent convolutions and the readout
+retain their usual precision. This implementation uses host offload and the
+ordinary CUDA matrix kernels.
+
+The native job exports `adapter_model.safetensors` and `report.json`. Pass the
+original checkpoint, adapter output and a fresh destination to the merge tool
+to create a standalone serving checkpoint. For QLoRA it reconstructs the same
+NF4 base before merging the adapters. The merge and reference tools require
+PyTorch and safetensors. The native training job runs in Zig and CUDA.
+
+```sh
+python zig/pkg/inference/scripts/glide/merge_adapter.py /models/GLiDE-2B /runs/my-adapter /models/adapted-2B
+```
+
+For numerical replay, set `"capture_trajectory": true`. The checker reads the
+original checkpoint, independently reconstructs the active block, and checks
+all adapter gradients, losses, AdamW weights, exported weights, and held-out
+metrics. Supplying the benchmark also exercises a freshly merged checkpoint
+through ordinary batched CUDA inference. The optional publisher check reloads
+the full model in PyTorch FP32, renders the raw examples with the publisher's
+tokenizer and differentiates the final decision batch with live adapters. It
+compares each resulting gradient to the native update, including gradients
+that cross the complete final feed-forward block. Use `--device cuda` to replay
+an independent PyTorch optimizer trajectory on the GPU. For diagnosing a
+long trajectory, `--local-replay` checks each gradient at the exact native
+weights and compares AdamW updates using the same supplied gradients.
+
+```sh
+python zig/pkg/inference/scripts/glide/check_adapter_training.py /absolute/path/job.json \
+  --device cuda --publisher-backbone --benchmark zig/pkg/inference/zig-out/bin/antfly-inference-glide-bench
+```
+
+### Numerical results on the DGX Spark GB10
+
+The CUDA oracle uses PyTorch 2.14.1, FP32 autograd and its default AdamW on
+the GB10. Native and PyTorch start from the same frozen features and initial
+adapter factors. Each then uses its own gradients and AdamW state for the
+entire run. Every element of each adapter gradient and updated weight must
+satisfy `abs(error) <= 2e-5 + 2e-4 * abs(reference)`. The loss tolerances are
+`2e-5` absolute and relative. A separate full-model publisher check starts
+from raw text, and a fresh native serving process loads each merged export.
+
+To reproduce the higher-rate 2B test, use `routing_train.jsonl` and
+`routing_eval.jsonl`, rank 4, alpha 3, batch size 6 and learning rate 0.001.
+Twelve epochs give 48 updates and 24 epochs give 96. Run once per method with
+a fresh output directory and trajectory capture enabled.
+[Qualification fixtures](../../testdata/finetune/glide)
+
+| GLiDE checkpoints | Updates per method | Learning rate | Gradient matrices and updated weight matrices passing vs PyTorch CUDA (each) | Held-out decisions matching after CUDA reload |
+| --- | ---: | ---: | ---: | ---: |
+| 0.4B, 0.8B, 2B | 6 | 0.0002 | 192/192 | 18/18 |
+| 2B | 48 | 0.0001 | 576/576 | 24/24 |
+| 2B | 48 | 0.001 | 576/576 | 24/24 |
+| 2B | 96 | 0.001 | 1,152/1,152 | 24/24 |
+
+Both methods passed 48 and 96 independently evolving CUDA updates on the
+2B routing fixture at `0.001`. The largest absolute gradient differences at
+48 updates were `8.82e-6` for LoRA and `9.30e-6` for QLoRA. At 96 updates
+both merged adapters scored 11/12 on held-out routing, from 2/12 before LoRA
+and 4/12 before QLoRA. The table counts comparisons across runs on the same
+fixtures.
+
+The original FP32 optimizer first exceeded tolerance at updates 40 and 43.
+Using the shared fused AdamW profile with FP64 hyperparameters carried LoRA
+to update 87 and QLoRA to update 72 before their first excursions in a
+96-update control. The release decoder also uses the descending warp reduction
+from the CUDA reference for vectorized contiguous row sums and means. Its
+standalone kernel matched PyTorch bit-for-bit in 32 cases, including unaligned
+row lengths.
+
+The six-update family runs and the 48-update default-rate runs also passed
+independent PyTorch CPU replay. At `0.001`, CPU replay passed the gradient
+checks at native weights and the AdamW checks with identical gradients.
+Independently evolving PyTorch CPU and CUDA trajectories themselves exceeded
+the strict gradient tolerance at updates 41 (LoRA) and 43 (QLoRA) on the
+48-update fixture. Six LoRA gradient elements and two QLoRA gradient elements
+had disjoint CPU and CUDA tolerance intervals, so a single result cannot pass
+both references for those elements. The high-rate independent trajectory
+qualification is specific to CUDA. [Per-run errors, controls, and checkpoint revisions](cuda-gb10-adapter-qualification.json)

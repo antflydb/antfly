@@ -83,12 +83,12 @@ pub const AdapterInfo = struct {
 pub const LoRAAdapter = struct {
     adapters: std.ArrayListUnmanaged(AdapterInfo),
     /// Owned name strings.
-    name_arena: std.ArrayListUnmanaged(u8),
+    name_arena: std.heap.ArenaAllocator,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *LoRAAdapter) void {
         self.adapters.deinit(self.allocator);
-        self.name_arena.deinit(self.allocator);
+        self.name_arena.deinit();
     }
 
     pub fn adapterNames(self: *const LoRAAdapter) []const AdapterInfo {
@@ -124,7 +124,7 @@ pub fn injectLoRA(
 
     var adapter = LoRAAdapter{
         .adapters = .empty,
-        .name_arena = .empty,
+        .name_arena = std.heap.ArenaAllocator.init(allocator),
         .allocator = allocator,
     };
     errdefer adapter.deinit();
@@ -133,10 +133,6 @@ pub fn injectLoRA(
 
     // Scan all nodes for matching linear ops.
     const node_count = g.nodeCount();
-
-    // Pre-allocate the name arena so that slices returned by arenaFmt
-    // remain stable across iterations (no reallocation during the loop).
-    try adapter.name_arena.ensureTotalCapacity(allocator, node_count * 128);
 
     // Track which weight parameters already have LoRA adapters. When the
     // same weight is used in multiple fused_linear ops (e.g. DeBERTa's
@@ -182,7 +178,8 @@ pub fn injectLoRA(
         const weight_id = n.inputs[1]; // input[0] = x, input[1] = weight
         const weight_node = g.node(weight_id);
         if (weight_node.op != .parameter) continue;
-        const weight_name = g.parameterName(weight_node);
+        // Parameter insertion below can relocate the clone's string table.
+        const weight_name = src.parameterName(src.node(weight_id));
 
         // Check if this weight matches any target pattern.
         const matched_pattern_idx = matchedPatternIndex(weight_name, config.target_patterns) orelse continue;
@@ -243,16 +240,16 @@ pub fn injectLoRA(
         } else blk: {
             // Create LoRA parameter names.
             const a_name = switch (config.sharing) {
-                .by_weight => try arenaFmt(&adapter.name_arena, allocator, "{s}.lora_A", .{weight_name}),
-                .by_use => try arenaFmt(&adapter.name_arena, allocator, "{s}.loop_{d}.lora_A", .{ weight_name, current_use_site }),
+                .by_weight => try std.fmt.allocPrint(adapter.name_arena.allocator(), "{s}.lora_A", .{weight_name}),
+                .by_use => try std.fmt.allocPrint(adapter.name_arena.allocator(), "{s}.loop_{d}.lora_A", .{ weight_name, current_use_site }),
             };
             const b_name = switch (config.sharing) {
-                .by_weight => try arenaFmt(&adapter.name_arena, allocator, "{s}.lora_B", .{weight_name}),
-                .by_use => try arenaFmt(&adapter.name_arena, allocator, "{s}.loop_{d}.lora_B", .{ weight_name, current_use_site }),
+                .by_weight => try std.fmt.allocPrint(adapter.name_arena.allocator(), "{s}.lora_B", .{weight_name}),
+                .by_use => try std.fmt.allocPrint(adapter.name_arena.allocator(), "{s}.loop_{d}.lora_B", .{ weight_name, current_use_site }),
             };
             const mask_name = if (config.dropout > 0.0) switch (config.sharing) {
-                .by_weight => try arenaFmt(&adapter.name_arena, allocator, "{s}.lora_dropout_mask", .{weight_name}),
-                .by_use => try arenaFmt(&adapter.name_arena, allocator, "{s}.loop_{d}.lora_dropout_mask", .{ weight_name, current_use_site }),
+                .by_weight => try std.fmt.allocPrint(adapter.name_arena.allocator(), "{s}.lora_dropout_mask", .{weight_name}),
+                .by_use => try std.fmt.allocPrint(adapter.name_arena.allocator(), "{s}.loop_{d}.lora_dropout_mask", .{ weight_name, current_use_site }),
             } else null;
 
             // A: [rank, in_dim], B: [out_dim, rank]
@@ -301,7 +298,7 @@ pub fn injectLoRA(
         if (adapter_nodes.is_new) {
             const new_index = adapter.adapters.items.len;
             try adapter.adapters.append(allocator, .{
-                .base_name = weight_name,
+                .base_name = adapter_nodes.a_name[0..weight_name.len],
                 .lora_a_name = adapter_nodes.a_name,
                 .lora_b_name = adapter_nodes.b_name,
                 .lora_a_id = adapter_nodes.lora_a,
@@ -467,19 +464,6 @@ fn cloneGraph(allocator: std.mem.Allocator, src: *const Graph) !Graph {
     return g;
 }
 
-fn arenaFmt(
-    arena: *std.ArrayListUnmanaged(u8),
-    allocator: std.mem.Allocator,
-    comptime fmt: []const u8,
-    args: anytype,
-) ![]const u8 {
-    const start = arena.items.len;
-    const rendered = try std.fmt.allocPrint(allocator, fmt, args);
-    defer allocator.free(rendered);
-    try arena.appendSlice(allocator, rendered);
-    return arena.items[start..];
-}
-
 fn freeOwnedStrings(allocator: std.mem.Allocator, strings: *std.ArrayListUnmanaged([]u8)) void {
     for (strings.items) |item| allocator.free(item);
     strings.deinit(allocator);
@@ -560,4 +544,27 @@ test "mergeLoRA correctness" {
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), base[3], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), base[4], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), base[5], 1e-6);
+}
+
+test "adapter metadata owns names after source teardown and graph string-table growth" {
+    const a = std.testing.allocator;
+    const prefix: [1024]u8 = @splat('w');
+    const name = prefix ++ ".mlp.Wi.weight";
+    var result = blk: {
+        var graph = Graph.init(a);
+        defer graph.deinit();
+        var b = Builder.init(&graph);
+        const x = try b.parameter("x", Shape.init(.f32, &.{ 1, 4 }));
+        const w = try b.parameter(name, Shape.init(.f32, &.{ 4, 4 }));
+        try graph.markOutput(try b.linearNoBias(x, w, 1, 4, 4));
+        break :blk try injectLoRA(a, &graph, .{ .rank = 2, .target_patterns = &.{"mlp.Wi"} });
+    };
+    defer result.deinit();
+    var b = Builder.init(&result.graph);
+    const extra: [8192]u8 = @splat('x');
+    _ = try b.parameter(&extra, Shape.init(.f32, &.{1}));
+    const info = result.adapter.adapters.items[0];
+    try std.testing.expectEqualStrings(name, info.base_name);
+    try std.testing.expectEqualStrings(name ++ ".lora_A", info.lora_a_name);
+    try std.testing.expectEqualStrings(name ++ ".lora_B", info.lora_b_name);
 }

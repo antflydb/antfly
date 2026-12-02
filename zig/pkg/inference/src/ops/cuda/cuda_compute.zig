@@ -6216,6 +6216,9 @@ pub const CudaCompute = struct {
     kernels: kernels_mod.KernelModule,
     // Cache entries describe their actual storage ownership. getWeight borrows
     // the entry (owned_by_tensor=false); acquired handles clear storage flags.
+    // Offline training may keep frozen projections as packed NF4 in host
+    // memory. Each lookup owns its transient device compute tensor.
+    offloaded_nf4: std.StringHashMapUnmanaged(OffloadedWeight) = .empty,
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
@@ -8840,6 +8843,22 @@ pub const CudaCompute = struct {
     pub fn deinitWithBoundary(self: *CudaCompute, boundary: ?*const @import("../../execution/retirement_sink.zig").Epoch) void {
         self.deinitWithCleanup(.{ .boundary = boundary });
     }
+    const NF4 = @import("../../finetune/qlora_nf4.zig");
+    const OffloadedWeight = struct { compressed: NF4.NF4Tensor, shape: [2]i64 };
+    pub fn insertOffloadedNf4(self: *CudaCompute, name: []const u8, tensor: *const tensor_mod.Tensor) !usize {
+        if (tensor.shape.len != 2 or self.offloaded_nf4.contains(name) or self.resident_weights.contains(name)) return error.InvalidShape;
+        var converted = try weight_source_mod.convertToF32(self.allocator, tensor);
+        defer converted.deinit();
+        const values = converted.asFloat32();
+        for (values) |v| if (!std.math.isFinite(v) or @abs(v) > 65504) return error.NonFiniteWeight;
+        var compressed = try NF4.quantize(self.allocator, values, .{ .double_quant = false });
+        errdefer compressed.deinit();
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        try self.offloaded_nf4.put(self.allocator, key, .{ .compressed = compressed, .shape = tensor.shape[0..2].* });
+        return compressed.codes.len + compressed.scales.len * @sizeOf(f32);
+    }
+
     pub fn deinit(self: *CudaCompute) void {
         // Legacy raw wrappers own no separate Model resident/domain charge.
         // Their process-ledger quarantine remains the incoming main contract.
@@ -8849,6 +8868,12 @@ pub const CudaCompute = struct {
         self.deinitUsing(current, true);
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
+        var packed_weights = self.offloaded_nf4.iterator();
+        while (packed_weights.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.compressed.deinit();
+        }
+        self.offloaded_nf4.deinit(self.allocator);
         self.graph_blas_warmup.deinit();
         // Program frames borrow this model's backend. Their physical programs
         // and immutable weight roots must retire before their source context.
@@ -18901,6 +18926,12 @@ fn getWeight(ctx: *anyopaque, name: []const u8) anyerror!CT {
         }
         return tensor;
     }
+    if (self.offloaded_nf4.getPtr(name)) |entry| {
+        const values = try self.allocator.alloc(f16, entry.compressed.num_elements);
+        defer self.allocator.free(values);
+        CudaCompute.NF4.dequantizeAs(f16, &entry.compressed, values);
+        return (try fromConstantBytesOp(ctx, std.mem.sliceAsBytes(values), .f16, &entry.shape)).?;
+    }
     if (getDenseStreamWeight(self, name)) |maybe_tensor| {
         if (maybe_tensor) |tensor| {
             markImmutableCacheRecord(self, tensor);
@@ -18970,6 +19001,7 @@ fn immutableResidentScalarF32Op(ctx: *anyopaque, name: []const u8) anyerror!ops.
 fn acquireWeight(ctx: *anyopaque, name: []const u8) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const weight = tensorFromCt(try getWeight(ctx, name));
+    if (weight.owned_by_tensor and self.offloaded_nf4.contains(name)) return weight;
     if (try retainedCacheHandle(self, weight)) |handle| return handle;
     const handle = try self.allocator.create(CudaTensor);
     errdefer self.allocator.destroy(handle);

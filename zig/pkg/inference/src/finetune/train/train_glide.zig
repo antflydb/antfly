@@ -37,5 +37,5 @@ fn usage() error{InvalidArguments} {
 }
 
 fn help() void {
-    std.debug.print("usage: antfly inference finetune train glide <job.json>\nTrain the decision readout with a frozen CUDA backbone. Requires model_dir, train_file, eval_file and a fresh output_dir.\n", .{});
+    std.debug.print("usage: antfly inference finetune train glide <job.json>\nTrain the decision readout (default) or final feed-forward adapters on CUDA. Set method to lora or qlora, with optional rank and alpha. Requires model_dir, train_file, eval_file and a fresh output_dir.\n", .{});
 }

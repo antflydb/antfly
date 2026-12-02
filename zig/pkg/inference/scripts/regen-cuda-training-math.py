@@ -89,17 +89,17 @@ def source_bytes():
     )
 
 
-def artifacts(source, ptx):
+def artifacts(source, ptx, stem="gliner25_training_math", profile="gliner25_training_norm_cuda128_v15"):
     metadata = {
-        "profile": "gliner25_training_norm_cuda128_v15",
+        "profile": profile,
         "compiler": COMPILER.decode(),
         "options": [option.decode() for option in OPTIONS],
         "source_sha256": hashlib.sha256(source).hexdigest(),
         "ptx_sha256": hashlib.sha256(ptx).hexdigest(),
     }
     return {
-        "gliner25_training_math.ptx": ptx,
-        "gliner25_training_math.json": (
+        f"{stem}.ptx": ptx,
+        f"{stem}.json": (
             json.dumps(metadata, indent=2, sort_keys=True) + "\n"
         ).encode(),
     }
@@ -139,6 +139,11 @@ def main():
     args = parser.parse_args()
     source = source_bytes()
     outputs = artifacts(source, compile_ptx(args.nvrtc, source))
+    # The original image is part of durable GLiNER checkpoint identity.
+    # Compile the new schedule separately and load it only when selected.
+    row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
+    row_ptx = compile_ptx(args.nvrtc, row_source)
+    outputs.update(artifacts(row_source, row_ptx, "reduce_contiguous_rows_f32", "vec4_descending_cuda128_v1"))
     publish(ARTIFACTS, outputs, args.write)
     print("CUDA 12.8 training math artifacts " + ("written" if args.write else "match"))
 

@@ -57,7 +57,7 @@ pub const specs = [_]common.CommandSpec{
     .{
         .name = "train-glide",
         .root_source_file = "src/finetune/train/train_glide.zig",
-        .description = "Fine-tune the GLiDE decision readout on CUDA",
+        .description = "Fine-tune the GLiDE decision readout or feed-forward adapters on CUDA",
         .imports = &.{ .build_options, .inference_internal },
         .native_link = .default,
         .link_libc = true,

@@ -45,10 +45,25 @@ pub fn readoutHidden(
     seq_len: usize,
     readout_index: []const i64,
 ) ![]f32 {
+    return featureRows(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, false);
+}
+
+pub fn featureRows(
+    cb: *const ops.ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: modern_bert.Config,
+    input_ids: []const i64,
+    attention_mask: []const i64,
+    batch: usize,
+    seq_len: usize,
+    readout_index: []const i64,
+    last_ffn_input: bool,
+) ![]f32 {
     if (readout_index.len != batch) return error.InvalidInputShape;
     if (seq_len > @as(usize, config.max_position_embeddings)) return error.InvalidInputShape;
     var execution = config;
     execution.glide = .{
+        .last_ffn_input = last_ffn_input,
         .f16_row_attention = !platform.env.getenvBool("ANTFLY_GLIDE_DISABLE_ROW_FLASH"),
         .f16_linears = !platform.env.getenvBool("ANTFLY_GLIDE_DISABLE_F16_LINEARS"),
         // A whole forward below ~4k padded tokens takes well under 1.5 s on

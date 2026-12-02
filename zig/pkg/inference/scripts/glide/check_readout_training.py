@@ -88,18 +88,11 @@ def check(job):
     return {"steps": step, "max_absolute_error": maxima, "unchanged_option_rows": len(weight) - active}
 
 
-def serving_check(job, benchmark):
-    """Reopen the adapted checkpoint in the normal CUDA inference process."""
+def serving_prompts(base, rows, logits):
     from tokenizers import Tokenizer
 
-    base, run = Path(job["model_dir"]), Path(job["output_dir"])
     config = json.loads((base / "decision_config.json").read_text())
     tokenizer = Tokenizer.from_file(str(base / "tokenizer.json"))
-    rows = records(job["eval_file"])
-    captured = load_file(run / "features.safetensors")
-    features = captured["eval"]
-    weight = load_file(run / "readout.safetensors")["weight"]
-    logits = (features @ weight.T).tolist()
     prompts = []
     for row, scores in zip(rows, logits, strict=True):
         choices = []
@@ -121,6 +114,21 @@ def serving_check(job, benchmark):
                 ids = ids[:head] + ids[len(ids) - (budget - head):]
             ids = [tokenizer.token_to_id("[CLS]"), *ids, tokenizer.token_to_id("[SEP]")]
         prompts.append({"ids": ids, "logits": scores, "n": len(choices)})
+
+    return prompts
+
+
+def serving_check(job, benchmark):
+    """Reopen the adapted checkpoint in the normal CUDA inference process."""
+
+    base, run = Path(job["model_dir"]), Path(job["output_dir"])
+    config = json.loads((base / "decision_config.json").read_text())
+    rows = records(job["eval_file"])
+    captured = load_file(run / "features.safetensors")
+    features = captured["eval"]
+    weight = load_file(run / "readout.safetensors")["weight"]
+    logits = (features @ weight.T).tolist()
+    prompts = serving_prompts(base, rows, logits)
 
     with tempfile.TemporaryDirectory(dir=run.parent) as temporary:
         directory = Path(temporary)
