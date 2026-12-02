@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Full-sequence decoder training tape. Residual references name the original
 //! visit result, including versions retained by a cross-pass restore.
@@ -190,7 +202,7 @@ pub const Tape = struct {
     }
 
     pub fn deinit(self: *Tape) void {
-        self.ctx.synchronize() catch {};
+        self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         self.math.deinit(self.ctx);
         self.ffn.deinit();
         self.attention_backward.deinit();

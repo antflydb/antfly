@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Text SFT for Inkling 2 attention and vocabulary LoRA on the frozen packed base.
 const std = @import("std");
@@ -24,11 +36,7 @@ const Context = @import("ops/cuda/context.zig").CudaContext;
 const Allocator = std.mem.Allocator;
 const Example = struct { inputs: []const u32, targets: []const u32 };
 const JsonExample = struct { messages: []const struct { role: []const u8, content: []const u8 } };
-const adapter_names = [_][]const u8{
-    "base_model.model.model.llm.unembed.lora_A.weight",
-    "base_model.model.model.llm.unembed.lora_B.weight",
-};
-const peft_head_names = [_][]const u8{
+const head_names = [_][]const u8{
     "base_model.model.lm_head.lora_A.weight",
     "base_model.model.lm_head.lora_B.weight",
 };
@@ -92,7 +100,7 @@ fn options(args: *std.process.Args.Iterator, model_dir: []const u8) !Options {
         ((opts.save_state or opts.resume_state != null) and opts.targets != .all) or
         (opts.capture_trajectory != null and opts.dataset_format != .token_fixture) or
         (opts.dataset_format == .token_fixture and (opts.targets != .all or opts.steps < 2 or opts.resume_state != null)) or
-        !std.math.isFinite(opts.rate) or opts.rate <= 0) return error.InvalidArguments;
+        !training.validLearningRate(opts.rate)) return error.InvalidArguments;
     return opts;
 }
 
@@ -197,11 +205,8 @@ fn saveAndVerify(
     out: []const u8,
     model_dir: []const u8,
     trainer: *training.Trainer,
-    padded_vocab: u32,
     full_trainer: ?*full.Trainer,
 ) !void {
-    const target = if (full_trainer != null) "lm_head" else "model.llm.unembed";
-    const head_names = if (full_trainer != null) peft_head_names else adapter_names;
     const tensor_name = "adapter_model.safetensors";
     const config_name = "adapter_config.json";
     const cwd = std.Io.Dir.cwd();
@@ -217,19 +222,15 @@ fn saveAndVerify(
     defer a.free(path);
 
     const weights = trainer.weights();
-    const a_count = weights[0].len / 4;
-    const vocab = if (full_trainer != null) trainer.vocab else padded_vocab;
-    const b_count = @as(usize, vocab) * trainer.rank;
-    const head_bytes = (a_count + b_count) * 4;
+    const head_bytes = weights[0].len + weights[1].len;
     const attention_bytes = if (full_trainer) |active| active.parameters.values.len else 0;
     var host = try cuda.HostBuffer.alloc(trainer.ctx, head_bytes + attention_bytes);
     defer host.free(trainer.ctx);
-    errdefer trainer.ctx.synchronize() catch {};
+    errdefer trainer.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     const a_bytes = host.bytes()[0..weights[0].len];
     const b_bytes = host.bytes()[weights[0].len..head_bytes];
-    @memset(b_bytes[weights[1].len..], 0);
     try weights[0].copyToHost(trainer.ctx, a_bytes);
-    try weights[1].copyToHost(trainer.ctx, b_bytes[0..weights[1].len]);
+    try weights[1].copyToHost(trainer.ctx, b_bytes);
     const attn_bytes = host.bytes()[head_bytes..];
     if (full_trainer) |active| try active.parameters.values.copyToHost(trainer.ctx, attn_bytes);
     try trainer.ctx.synchronize();
@@ -246,9 +247,9 @@ fn saveAndVerify(
     var modules: std.ArrayList([]const u8) = .empty;
     try tensors.appendSlice(scratch, &.{
         .{ .name = head_names[0], .data = a_values, .shape = &.{ trainer.rank, trainer.hidden } },
-        .{ .name = head_names[1], .data = b_values, .shape = &.{ vocab, trainer.rank } },
+        .{ .name = head_names[1], .data = b_values, .shape = &.{ trainer.vocab, trainer.rank } },
     });
-    try modules.append(scratch, target);
+    try modules.append(scratch, "lm_head");
     if (full_trainer) |active| {
         const text = active.model.text;
         var offset: usize = 0;
@@ -291,9 +292,9 @@ fn saveAndVerify(
     }
     const restored_a = try reader.rawTensorBytes(head_names[0]);
     const restored_b = try reader.rawTensorBytes(head_names[1]);
-    try trainer.replaceWeights(restored_a, restored_b[0..weights[1].len]);
+    try trainer.replaceWeights(restored_a, restored_b);
     if (full_trainer) |active| {
-        errdefer trainer.ctx.synchronize() catch {};
+        errdefer trainer.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         var offset: usize = 0;
         for (tensors.items[2..]) |tensor| {
             const bytes = try reader.rawTensorBytes(tensor.name);
@@ -490,7 +491,7 @@ fn captureTrajectoryStep(io: std.Io, dir: std.Io.Dir, trainer: *full.Trainer, st
     }) |name, device| {
         var host = try cuda.HostBuffer.alloc(ctx, device.len);
         defer host.free(ctx);
-        errdefer ctx.synchronize() catch {};
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try device.copyToHost(ctx, host.bytes());
         try ctx.synchronize();
         var buffer: [96]u8 = undefined;
@@ -531,7 +532,7 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, s
     }
     const final_train = (try evaluateFull(&trainer, train)).?;
     const final_eval = try evaluateFull(&trainer, eval);
-    try saveAndVerify(a, io, opts.output_dir, opts.model_dir, head, model.text.vocab_size, &trainer);
+    try saveAndVerify(a, io, opts.output_dir, opts.model_dir, head, &trainer);
     if (final_train != (try evaluateFull(&trainer, train)).? or final_eval != try evaluateFull(&trainer, eval))
         return error.AdapterRoundTripMismatch;
     if (opts.save_state) try state.save(a, io, opts.output_dir, &trainer, opts.steps, digest.?);
@@ -633,12 +634,12 @@ pub fn main(init: std.process.Init) !void {
     }
     const final_train = (try evaluate(&trainer, training_batches)).?;
     const final_eval = try evaluate(&trainer, heldout);
-    try saveAndVerify(a, init.io, opts.output_dir, opts.model_dir, &trainer, text.vocab_size, null);
+    try saveAndVerify(a, init.io, opts.output_dir, opts.model_dir, &trainer, null);
     if (final_train != (try evaluate(&trainer, training_batches)).? or final_eval != try evaluate(&trainer, heldout))
         return error.AdapterRoundTripMismatch;
 
     try writeResult(a, init.io, opts.output_dir, .{
-        .target = "model.llm.unembed",
+        .target = "lm_head",
         .device = ctx.info.nameSlice(),
         .steps = opts.steps,
         .rank = opts.rank,

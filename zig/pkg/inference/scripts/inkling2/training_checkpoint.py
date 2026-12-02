@@ -1,5 +1,17 @@
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Optimizer-boundary recovery for the local Inkling adapter trainer."""
 
@@ -28,8 +40,16 @@ def examples_sha256(examples):
 
 def identity(args, examples, evaluation, packages, torch):
     configuration = (
-        "mode", "sequence_length", "rank", "learning_rate", "gradient_accumulation_steps",
-        "gradient_checkpointing", "attention", "expert_chunk", "seed", "deterministic",
+        "mode",
+        "sequence_length",
+        "rank",
+        "learning_rate",
+        "gradient_accumulation_steps",
+        "gradient_checkpointing",
+        "attention",
+        "expert_chunk",
+        "seed",
+        "deterministic",
     )
     return {
         "version": VERSION,
@@ -56,7 +76,9 @@ def sync_directory(directory):
 def write_atomic(path, write):
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as output:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}-", delete=False
+        ) as output:
             temporary = Path(output.name)
             write(output)
             output.flush()
@@ -88,10 +110,16 @@ def save(torch, directory, identity, steps, trainable, optimizer):
 def read(torch, path, expected, final_step):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(state, dict) or state.get("identity") != expected:
-        raise ValueError("Resume checkpoint does not match the base, dataset, settings, or environment")
+        raise ValueError(
+            "Resume checkpoint does not match the base, dataset, settings, or environment"
+        )
     steps = state["steps"]
-    if not 0 < len(steps) < final_step or any(row["step"] != number for number, row in enumerate(steps, 1)):
-        raise ValueError("Resume checkpoint must contain a complete step history before --steps")
+    if not 0 < len(steps) < final_step or any(
+        row["step"] != number for number, row in enumerate(steps, 1)
+    ):
+        raise ValueError(
+            "Resume checkpoint must contain a complete step history before --steps"
+        )
     return state
 
 

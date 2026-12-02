@@ -55,7 +55,7 @@ pub const DraftProjections = struct {
     pub fn load(ctx: *Context, arena: *Arena, reader: *const safetensors.MMapReader, text: model.TextConfig, layer: usize) !DraftProjections {
         var result: DraftProjections = .{};
         errdefer result.deinit(ctx);
-        errdefer ctx.synchronize() catch {};
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         for (keys, &result.weights) |key, *weight| {
             var name_buf: [64]u8 = undefined;
             const name = try std.fmt.bufPrint(&name_buf, "layers.{d}.{s}", .{ layer, @tagName(key) });
@@ -101,7 +101,7 @@ pub const Layer = struct {
         errdefer result.deinit(ctx);
         const packed_bytes = @as(usize, text.hidden_size) * projectionSize(text, &projection_weights) * 2;
         result.packed_projection = try DeviceBuffer.allocWithPurpose(ctx, packed_bytes, .model_cache);
-        errdefer ctx.synchronize() catch {};
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         var offset: usize = 0;
         for (projection_weights) |key| {
             const bytes = @as(usize, text.hidden_size) * projectionWidth(text, key) * 2;

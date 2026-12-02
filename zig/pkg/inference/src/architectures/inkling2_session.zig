@@ -41,6 +41,25 @@ const observation = @import("../execution/invocation_observation.zig");
 const diagnostics = @import("../execution/diagnostics.zig");
 const batch_observation = @import("../execution/shared_batch_observation.zig");
 
+const AdmittedPrefill = struct {
+    plan: decoder.RequestPlan,
+    permit: @import("../backends/session.zig").RunPermit,
+};
+
+pub fn admitPrefill(session: backends.Session, preferred: decoder.RequestPlan, speculative: bool, batched_verification: bool, media_host: usize, image_workspace: usize) !AdmittedPrefill {
+    const draft_kv = if (speculative) dspark.Draft.requestKvBytes(preferred.max_tokens) else 0;
+    var plan = preferred;
+    while (true) {
+        const amount = try plan.memory(speculative, batched_verification);
+        const host = try std.math.add(usize, amount.host, media_host);
+        const kv = try std.math.add(usize, amount.kv, draft_kv);
+        const workspace = try std.math.add(usize, amount.workspace, image_workspace);
+        if (plan.chunk_rows <= decoder.prefill_chunk_rows or try session.fitsRetainedStateWithWorkspace(host, kv, workspace))
+            return .{ .plan = plan, .permit = try session.admitRetainedStateWithWorkspace(host, kv, workspace) };
+        plan = try decoder.RequestPlan.init(plan.model, plan.max_tokens, decoder.prefill_chunk_rows);
+    }
+}
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     ctx: Context,
@@ -370,7 +389,7 @@ pub const Pipeline = struct {
         if (!binding.diagnostics.isEnabled()) return self.prefillPrompt(request, suffix, null);
         var progress: diagnostics.PrefillProgress = .{};
         binding.planned_prefill = .{
-            .max_append_rows = self.prefill_rows,
+            .max_append_rows = @min(self.prefill_rows, request.append_capacity),
             .attention_workspace_rows = request.append_capacity,
             .cache_capacity_tokens = request.max_tokens,
         };
@@ -386,9 +405,10 @@ pub const Pipeline = struct {
             try self.model.enterStep(&turn, self.control);
             defer StepScheduler.leave(&turn);
             defer if (progress) |actual| actual.commitThrough(@intCast(request.position()));
-            const contested = self.prefill_rows > decoder.prefill_chunk_rows and
+            const capacity = @min(self.prefill_rows, request.append_capacity);
+            const contested = capacity > decoder.prefill_chunk_rows and
                 (self.model.active_decodes.load(.acquire) != 0 or StepScheduler.hasPeer(&turn));
-            const rows = decoder.prefillRowsAtPosition(request.position(), if (contested) decoder.prefill_chunk_rows else self.prefill_rows);
+            const rows = decoder.prefillRowsAtPosition(request.position(), if (contested) decoder.prefill_chunk_rows else capacity);
             const count = @min(rows, input.len - offset);
             var tokens: [decoder.max_prefill_chunk_rows]u32 = undefined;
             for (input[offset..][0..count], tokens[0..count]) |id, *token| token.* = @intCast(id);
@@ -489,19 +509,14 @@ pub const Pipeline = struct {
             image_pixels = @max(image_pixels, pixels);
             image_workspace = @max(image_workspace, try vision.requestWorkspaceBytes(item.image.width, item.image.height));
         }
-        const plan = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
-        const amount = try plan.memory(self.speculate, self.draft_verification == .batched);
-        const draft_kv = if (self.speculate) dspark.Draft.requestKvBytes(self.context_tokens) else 0;
-        var admission = try session.admitRetainedStateWithWorkspace(
-            try std.math.add(usize, amount.host, try std.math.mul(usize, image_pixels, 11)),
-            try std.math.add(usize, amount.kv, draft_kv),
-            try std.math.add(usize, amount.workspace, image_workspace),
-        );
-        defer admission.deinit();
+        const media_host = try std.math.mul(usize, image_pixels, 11);
+        const preferred = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
+        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host, image_workspace);
+        defer admitted.permit.deinit();
 
         var request: decoder.Request = undefined;
         const draft: ?*dspark.Draft = if (self.speculate) &model.draft.? else null;
-        try self.initializeRequest(&request, plan, draft);
+        try self.initializeRequest(&request, admitted.plan, draft);
         defer self.deinitializeRequest(&request, draft);
         const after = self.prompt.suffix;
         try self.publishPrefill(&request, after[0 .. after.len - 1]);

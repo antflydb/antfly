@@ -90,11 +90,11 @@ fn verifyInitialGreedyReplay(allocator: std.mem.Allocator, model: *decoder.Decod
     defer allocator.free(tokens);
     for (tokens, 0..) |*token, i| token.* = head_tokens[i % head_tokens.len];
     var eager: decoder.Request = undefined;
-    try eager.initWithPrefill(allocator, model, limit, chunk_rows);
+    try eager.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
     defer eager.deinit() catch @panic("unable to drain eager Inkling request");
     eager.replay_enabled = false;
     var replay: decoder.Request = undefined;
-    try replay.initWithPrefill(allocator, model, limit, chunk_rows);
+    try replay.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
     defer replay.deinit() catch @panic("unable to drain replayed Inkling request");
     for ([_]*decoder.Request{ &eager, &replay }) |request| {
         request.use_dense = true;
@@ -325,7 +325,7 @@ fn verifyDSparkTransactions(allocator: std.mem.Allocator, model: *decoder.Decode
     var draft = try dspark.Draft.load(allocator, model.ctx, &model.blas, model_dir, config, model.sharedDraftWeights(), limit, prefill_rows);
     defer draft.deinit();
     try std.testing.expectError(error.InvalidInkling2DraftContext, draft.beginRequest(limit, 1));
-    try std.testing.expectEqual(dspark.Draft.requestWorkspaceBytes(decoder.prefill_chunk_rows), draft.feature_bank.allocation_bytes);
+    try std.testing.expectEqual(dspark.Draft.requestWorkspaceBytes(prefill_rows), draft.feature_bank.allocation_bytes);
     for (draft.stage, 0..) |plane, i| {
         try std.testing.expect(plane.borrowed);
         try std.testing.expectEqual(draft.feature_bank.ptr + i * plane.len, plane.ptr);
@@ -431,11 +431,11 @@ fn verifyLongGreedyReplay(allocator: std.mem.Allocator, model: *decoder.Decoder)
     defer allocator.free(tokens);
     for (tokens, 0..) |*token, i| token.* = head_tokens[i % head_tokens.len];
     var eager: decoder.Request = undefined;
-    try eager.initWithPrefill(allocator, model, limit, chunk_rows);
+    try eager.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
     defer eager.deinit() catch @panic("unable to drain eager Inkling request");
     eager.replay_enabled = false;
     var replay: decoder.Request = undefined;
-    try replay.initWithPrefill(allocator, model, limit, chunk_rows);
+    try replay.initWithPlan(allocator, try decoder.RequestPlan.initForPrefill(model, limit, chunk_rows, true));
     defer replay.deinit() catch @panic("unable to drain replayed Inkling request");
     for ([_]*decoder.Request{ &eager, &replay }) |request| {
         request.use_dense = true;
@@ -777,6 +777,33 @@ test "CUDA Inkling 2 Floodgates preserves greedy and the committed window" {
     }
 }
 
+fn verifyPrefillAdmission(model: *decoder.Decoder) !void {
+    const memory = @import("runtime/tier/memory.zig");
+    const serving = @import("architectures/inkling2_session.zig");
+    var controller: memory.AdmissionController = .{};
+    var session: @import("backends/session.zig").Session = .{ .ptr = &controller, .vtable = undefined, .run_admission = .{
+        .controller = &controller,
+        .backend_class = .gpu,
+        .limits = .{},
+        .static_workspace_bytes = 0,
+        .check_live_memory = false,
+    } };
+    const context = 8192;
+    const preferred = try decoder.RequestPlan.init(model, context, decoder.preferredPrefillRows(context, true));
+    for ([_]u32{ preferred.chunk_rows, decoder.prefill_chunk_rows }) |rows| {
+        const plan = try decoder.RequestPlan.init(model, context, rows);
+        const amount = try plan.memory(false, false);
+        session.run_admission.?.limits.combined_limit_bytes = amount.host + amount.kv + amount.workspace;
+        var admitted = try serving.admitPrefill(session, preferred, false, false, 0, 0);
+        defer admitted.permit.deinit();
+        try std.testing.expectEqual(rows, admitted.plan.chunk_rows);
+        try std.testing.expectEqual(amount.workspace, controller.snapshot().backend_scratch_bytes);
+    }
+    session.run_admission.?.limits.combined_limit_bytes -= 1;
+    try std.testing.expectError(error.MemoryBudgetExceeded, serving.admitPrefill(session, preferred, false, false, 0, 0));
+    try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
+}
+
 test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
@@ -809,6 +836,7 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
         @as(f64, @floatFromInt(platform.time.monotonicNs() - load_start)) / 1e9, model.loaded_layers, model.schedule.len,
     });
     var request: decoder.Request = undefined;
+    try verifyPrefillAdmission(&model);
     const context_limit = 18;
     const plan = try decoder.RequestPlan.init(&model, context_limit, 1);
     const amounts = try plan.memory(false, false);

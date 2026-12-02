@@ -903,7 +903,7 @@ pub const Floodgates = struct {
         errdefer result.deinit();
         var arena: Arena = .{};
         defer arena.deinit(ctx);
-        errdefer ctx.synchronize() catch {};
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         result.mask = try arena.uploadWeight(ctx, try reader.rawTensorBytes("mask_embedding"));
         for (&result.projections, 0..) |*layer, index| layer.* = try attention.DraftProjections.load(ctx, &arena, &reader, model.text, index);
         // The last visit is the deepest committed K/V for each weight layer.

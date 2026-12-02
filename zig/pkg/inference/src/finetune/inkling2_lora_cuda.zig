@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! A native Inkling 2 SFT step over all stored attention projections and the
 //! vocabulary head. Each stored factor has one optimizer state on CUDA.
@@ -166,7 +178,7 @@ pub const Trainer = struct {
     pub fn deinit(self: *Trainer) void {
         if (self.tape) |*tape| tape.deinit();
         const ctx = self.model.ctx;
-        ctx.synchronize() catch {};
+        ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         if (self.reference) |*active| active.deinit(ctx);
         self.host.free(ctx);
         self.norm.free(ctx);
@@ -234,7 +246,7 @@ pub const Trainer = struct {
     }
 
     pub fn train(self: *Trainer, tokens: []const u32, targets: []const u32, step: u32, rate: f64) !Step {
-        if (step == 0 or step > 16777216 or !std.math.isFinite(rate) or rate <= 0) return error.InvalidOptimizerState;
+        if (step == 0 or step > 16777216 or !frozen.validLearningRate(rate)) return error.InvalidOptimizerState;
         const result = try self.backward(tokens, targets);
         const ctx = self.model.ctx;
         try self.parameters.update(ctx, &self.head.optimizer, step, rate);

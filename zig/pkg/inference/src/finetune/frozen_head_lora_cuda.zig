@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! LoRA training on a frozen BF16 vocabulary projection. Each batch contains
 //! only features for supervised tokens. A, B and optimizer state stay on CUDA.
@@ -29,7 +41,7 @@ pub const Batch = struct {
         batch.bf16 = try Buffer.alloc(ctx, @as(usize, count) * 2);
         batch.f32 = try Buffer.alloc(ctx, @as(usize, count) * 4);
         batch.targets = try Buffer.alloc(ctx, targets.len * 4);
-        errdefer ctx.synchronize() catch {};
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try batch.bf16.copyFromDevice(ctx, features, batch.bf16.len);
         try loss.convertBf16(ctx, batch.f32, batch.bf16, count);
         try batch.targets.copyFromHost(ctx, std.mem.sliceAsBytes(targets));
@@ -43,6 +55,11 @@ pub const Batch = struct {
         self.bf16.free(ctx);
     }
 };
+
+pub fn validLearningRate(rate: f64) bool {
+    const device_rate: f32 = @floatCast(rate);
+    return std.math.isFinite(device_rate) and device_rate > 0;
+}
 
 pub const Parameter = struct {
     values: Buffer = .{},
@@ -60,7 +77,7 @@ pub const Parameter = struct {
         const zeros = try allocator.alloc(f32, count);
         defer allocator.free(zeros);
         @memset(zeros, 0);
-        errdefer ctx.synchronize() catch {};
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try p.values.copyFromHost(ctx, std.mem.sliceAsBytes(values orelse zeros));
         try p.first_moment.copyFromHost(ctx, std.mem.sliceAsBytes(zeros));
         try p.second_moment.copyFromHost(ctx, std.mem.sliceAsBytes(zeros));
@@ -159,7 +176,7 @@ pub const Trainer = struct {
     }
 
     pub fn deinit(self: *Trainer) void {
-        self.ctx.synchronize() catch {};
+        self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         for ([_]*Buffer{ &self.norms, &self.norm_partial, &self.loss_rows, &self.rank_gradient, &self.rank_rows, &self.delta, &self.base_logits, &self.workspace }) |allocation|
             allocation.free(self.ctx);
         self.host.free(self.ctx);
@@ -220,7 +237,7 @@ pub const Trainer = struct {
         const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
         var adapter = try Buffer.alloc(self.ctx, @as(usize, count) * 4);
         defer adapter.free(self.ctx);
-        errdefer self.ctx.synchronize() catch {};
+        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try self.loss.convertF32(self.ctx, rounded, self.delta, logit_count);
         _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(
             self.ctx,
@@ -243,7 +260,7 @@ pub const Trainer = struct {
     }
 
     pub fn train(self: *Trainer, batch: Batch, step: u32, rate: f64) !struct { loss: f64, gradient_norm: f64 } {
-        if (step == 0 or step > 16777216 or !std.math.isFinite(rate) or rate <= 0) return error.InvalidOptimizerState;
+        if (step == 0 or step > 16777216 or !validLearningRate(rate)) return error.InvalidOptimizerState;
         const loss = try self.evaluate(batch);
         var backward = self.adapterAdjoint(batch);
         backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
@@ -281,7 +298,7 @@ pub const Trainer = struct {
 
     pub fn replaceWeights(self: *Trainer, weights_a: []const u8, weights_b: []const u8) !void {
         if (weights_a.len != self.a.values.len or weights_b.len != self.b.values.len) return error.InvalidShape;
-        errdefer self.ctx.synchronize() catch {};
+        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try self.a.values.copyFromHost(self.ctx, weights_a);
         try self.b.values.copyFromHost(self.ctx, weights_b);
         try self.ctx.synchronize();

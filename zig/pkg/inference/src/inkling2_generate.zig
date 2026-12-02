@@ -140,14 +140,19 @@ pub fn main(init: std.process.Init) !void {
     // Short prompts already use the same prepared row-one plans as decoding.
     const batch_prompt = gb10 and fast_matvec and prompt_count > decoder.prefill_chunk_rows;
     const prefill_rows = decoder.preferredPrefillRows(prompt_count, batch_prompt and pixels == null);
-    const chunk_rows: u32 = if (batch_prompt or speculative) @intCast(@min(prefill_rows, tokens - 1)) else 1;
-    request.initWithPrefill(allocator, &model, @intCast(tokens - 1), chunk_rows) catch |err| switch (err) {
-        error.CudaMemoryLimitExceeded => {
-            if (chunk_rows == 1 or speculative) return err;
-            try request.init(allocator, &model, @intCast(tokens - 1));
-        },
-        else => return err,
-    };
+    var chunk_rows: u32 = if (batch_prompt or speculative) @intCast(@min(prefill_rows, tokens - 1)) else 1;
+    while (true) {
+        request.initWithPrefill(allocator, &model, @intCast(tokens - 1), chunk_rows) catch |err| {
+            if (err != error.CudaMemoryLimitExceeded) return err;
+            if (chunk_rows > decoder.prefill_chunk_rows) {
+                chunk_rows = decoder.prefill_chunk_rows;
+            } else if (chunk_rows > 1 and !speculative) {
+                chunk_rows = 1;
+            } else return err;
+            continue;
+        };
+        break;
+    }
     request.use_dense = fast_matvec;
     request.use_native_prefill = request.append_capacity >= decoder.native_prefill_min_rows;
     defer request.deinit() catch @panic("unable to drain the Inkling CUDA stream");

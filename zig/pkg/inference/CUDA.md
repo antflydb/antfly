@@ -1547,9 +1547,9 @@ The JSONL entries use text `messages` ending in the assistant reply to
 supervise. Each update consumes one conversation. The command writes
 PEFT-compatible A and B tensors, the adapter config, and a results
 file to a fresh output directory. It reloads the tensors and verifies
-the loss after export. The full adapter uses the Transformers module
-names and an unpadded vocabulary head. The native checkpoint materializer
-in `scripts/inkling2/merge_attention_adapter.py` accepts the full adapter.
+the loss after export. Both target modes export the unpadded Transformers
+`lm_head`. The native checkpoint materializer in
+`scripts/inkling2/merge_attention_adapter.py` accepts either export.
 Full training accepts up to 2,304 input tokens, excluding the final label.
 
 ### Native Inkling decoder backward qualification
