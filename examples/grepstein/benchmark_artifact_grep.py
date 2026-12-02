@@ -228,7 +228,6 @@ def trial(binary, grep, texts, substring, previous_server=None):
                         {
                             "full_text_index": name,
                             "full_text_search": {"match_all": {}},
-                            "hierarchy": {},
                             "fields": ["_id"],
                             "limit": 1,
                         },

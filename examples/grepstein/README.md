@@ -424,8 +424,12 @@ table. The sources schema planner keeps the existing `simple` word analyzer
 and adds a substring representation for `text`. The OCR and transcription
 recipes, artifact IDs, and grep bindings stay the same.
 
-For an existing table, preview the full proposed schema and its current
-full-text indexes using the same instance credentials as `load`:
+For an existing populated table, use a database build containing
+[Antfly #1950](https://github.com/antflydb/antfly/pull/1950) for automatic
+rebuilds of named full-text indexes after the schema change. Earlier builds
+can report `load_failure` even when the indexed and target revisions match.
+Preview the proposed schema and affected indexes with the instance
+credentials used by `load`.
 
 ```sh
 ./grepstein plan-search --url "$ANTFLY_URL" --table "$PDF_TABLE"

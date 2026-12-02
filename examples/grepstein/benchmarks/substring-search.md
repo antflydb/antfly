@@ -32,3 +32,60 @@ The script prints aggregate results. Sample text is not checked in.
 ```sh
 python examples/grepstein/benchmark_substring.py /path/to/antfly /path/to/texts.json
 ```
+
+## Native artifact grep and schema migration
+
+A second local trial exercised the CLI, native document extraction, and two
+full-text indexes selecting the same field on units and chunks. The 67 source
+strings above were published as private text documents using their existing
+text. The database rebuilt the two populated indexes after a conditional schema
+update. A private loopback proxy counted all HTTP bodies for each CLI
+invocation, including readiness. The checks compared stdout and exit codes for
+the exhaustive regex and case-sensitive fixed-string forms on each repetition.
+
+| Probe, 67 sources after migration | Exhaustive response bytes | Fixed-string response bytes | HTTP requests, either mode | Median CLI ms, exhaustive / fixed |
+|---|---:|---:|---:|---:|
+| Rare literal | 387,131 | 45,119 | 4 | 233 / 189 |
+| Common literal | 387,135 | 97,247 | 4 | 241 / 190 |
+| Absent literal | 387,135 | 38,293 | 4 | 178 / 157 |
+
+These are local debug builds and three launches per query. Parent discovery and
+coverage still run for the whole search. Server-side projected-text filtering
+also reduced transferred bytes on a lexical-only table. The byte reductions
+measure the full CLI path. A separate trace on the migrated local database
+confirmed that member traversal reached the physical substring field, then
+fell back at the physical projection seal check. Thus these CLI timings measure
+projected-text filtering. Both named indexes separately served direct
+`contains` queries with scan fallback disabled. To skip nonmatching published
+members via postings, the retained owner needs a seal proving that this index
+incarnation covers the source frontier at that cut. An equal status watermark
+alone cannot certify an exhaustive miss.
+
+| Migration measurement (bytes) | 67 separate sources | Same sample joined into one long source |
+|---|---:|---:|
+| Published units / chunks | 67 / 76 | 1 / 20 |
+| Unit text / chunk text, UTF-8 | 8,834 / 9,284 | 8,900 / 9,850 |
+| Units index, lexical → lexical + substring | 50,903 → 172,267 | 22,168 → 163,819 |
+| Chunks index, lexical → lexical + substring | 56,030 → 184,761 | 38,399 → 193,426 |
+| Whole database before / sampled peak / after | 2,284,203 / 2,505,744 / 664,558 | 348,331 / 476,143 / 476,143 |
+
+The joined fixture inserts spaces between adjacent samples and uses the same
+512-character chunks with 50-character overlap. Direct retained-cut traversal
+counts published members, including their repeated text. File sizes count hard
+links once. The peak is sampled every 50 ms and can miss short-lived files.
+Background compaction can make the final database smaller than it was before
+the migration. For Grepstein, page-level grep searches the units. Give chunks
+substring postings when the workload also searches chunks directly. Today
+the native table field mapping applies to both selected indexes.
+
+Run the following from the repository root with the Python dependencies in
+`zig/e2e/antfly`. Each invocation creates and removes its own local database.
+
+```sh
+python examples/grepstein/benchmark_artifact_grep.py /path/to/antfly /path/to/antfly-grep /path/to/texts.json
+python examples/grepstein/benchmark_artifact_grep.py /path/to/antfly /path/to/antfly-grep /path/to/texts.json --join-members 67
+```
+
+Use `--previous-server /path/to/affected/antfly` to reproduce the prior named
+index load failure, reopen the same database using the supplied fixed binary,
+and check both indexes with scan fallback disabled.
