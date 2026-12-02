@@ -2035,17 +2035,9 @@ fn renderParsedPageWorkBatchAlloc(
                     worker.rendered_raster = null;
                     break :blk rendered.bytes;
                 } else try alloc.dupe(u8, rendered.bytes);
-                results[candidate.request_index].rendered = .{
-                    .bytes = owned_bytes,
-                    .pixel_format = rendered.pixel_format,
-                    .width = rendered.width,
-                    .height = rendered.height,
-                    .stride = rendered.stride,
-                    .requested_dpi = rendered.requested_dpi,
-                    .effective_dpi = rendered.effective_dpi,
-                    .quality = rendered.quality,
-                    .diagnostics = rendered.diagnostics,
-                };
+                var owned = rendered;
+                owned.bytes = owned_bytes;
+                results[candidate.request_index].rendered = owned;
                 retained_output_bytes = next_retained;
             }
         }
