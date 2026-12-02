@@ -51,12 +51,6 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     // measure it. Historical seven-unit samples do not qualify this archive.
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
-    // Observed 13,097,746,432 bytes on the native arm64 macOS ReleaseFast build.
-    if (unit == .serverless and profile.optimize == .fast and !profile.strip and
-        profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
-        target.os.tag == .macos and target.cpu.arch == .aarch64)
-        return 16 * 1024 * 1024 * 1024;
-
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
     if (profile.linux_macos_sdk26_release and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
@@ -259,11 +253,10 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
         // without reducing Linux runner concurrency.
         .distributed => @as(usize, if (target.os.tag == .macos) 18 else 11) * 1024 * 1024 * 1024,
         .enrichment_compute => 4 * 1024 * 1024 * 1024,
-        // This is deliberately a separate non-PIC product unit. The
-        // cold aarch64-macOS ReleaseFast build peaks near 2 GiB;
-        // the 10 GiB reservation keeps it serialized with the macOS
-        // storage kernel until both release runners confirm that.
-        .serverless => 10 * 1024 * 1024 * 1024,
+        // Native arm64 macOS ReleaseFast peaked at 13,097,746,432 bytes.
+        // Use this conservative fallback outside the qualified profiles above.
+        .serverless => @as(usize, if (profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+            target.os.tag == .macos and target.cpu.arch == .aarch64) 16 else 10) * 1024 * 1024 * 1024,
         // The broad aarch64-macOS ReleaseFast inference root
         // previously reached roughly 13.6 GB after storage integration;
         // the 16 GiB claim has since been reported as exceeded on macOS.
@@ -430,6 +423,8 @@ pub fn testPartitionCompileMaxRss(name: []const u8, host: std.Target, target: st
 test "macOS reservations cover reported storage peak and prevent unsafe overlap" {
     const macos = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
     const profile: CompileMemoryProfile = .{ .host = macos, .target = macos, .optimize = .fast, .strip = false, .cpu_inference = true };
+    const serverless_peak: usize = 13_097_746_432;
+    try std.testing.expect(runtimeCompileMaxRss(.serverless, profile) >= serverless_peak + serverless_peak / 4);
     const reported_api_bytes: usize = 19_808_337_920;
     try std.testing.expect(runtimeCompileMaxRss(.api_kernel, profile) >= reported_api_bytes + reported_api_bytes / 4);
     const reported_storage_bytes: usize = 23_000_000_000;
