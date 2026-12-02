@@ -5261,6 +5261,7 @@ const PostingCheckpointPacing = struct {
     forced: std.atomic.Value(bool) = .init(false),
     serving_debt: std.atomic.Value(bool) = .init(false),
     yield_after_ns: u64 = 0,
+    foreground_pause_ns: u64 = work_slice_ns,
     const work_slice_ns = 4 * std.time.ns_per_ms;
 };
 
@@ -5290,7 +5291,7 @@ fn yieldExperimentalCheckpointForForeground(
             if (worker.forced.load(.acquire)) return;
             if (worker.serving_debt.load(.acquire)) {
                 if (nowNs() < worker.yield_after_ns) return;
-                platform.time.sleepNs(PostingCheckpointPacing.work_slice_ns);
+                platform.time.sleepNs(worker.foreground_pause_ns);
                 if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
                 worker.yield_after_ns = nowNs() +| PostingCheckpointPacing.work_slice_ns;
                 return;
@@ -10221,9 +10222,13 @@ pub const HBCIndex = struct {
         };
         build.* = .{
             .owner_alloc = self.alloc,
-            .pacing = .{ .serving_debt = .init(compact_obsolete_scans and
-                source_wal_bytes >= managedPostingIdleCheckpointWalBytes and
-                !postingCheckpointRunsInline(posting_store.storage)) },
+            .pacing = .{
+                // Compare longer foreground pauses with identical work slices and admission.
+                .foreground_pause_ns = PostingCheckpointPacing.work_slice_ns * @as(u64, if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_POSTING_CHECKPOINT_LONG_PAUSE")) 3 else 1),
+                .serving_debt = .init(compact_obsolete_scans and
+                    source_wal_bytes >= managedPostingIdleCheckpointWalBytes and
+                    !postingCheckpointRunsInline(posting_store.storage)),
+            },
             .queued_ns = nowNs(),
             .source_generation = source_generation,
             .metadata = source_metadata,
