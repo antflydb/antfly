@@ -26,8 +26,8 @@ pub const current_prefix = "duf7:";
 pub const current_state_version: u8 = 7;
 const current_domain = "antfly-document-unit-fingerprint-v7";
 
-/// Versions whose persisted units can still be authenticated. Only v7 is
-/// emitted by current writers or accepted as completed-state reuse evidence.
+/// Current writers retain v7 for ordinary units and use v8 for reader identity.
+/// Older persisted versions remain readable for authenticated migration.
 pub const PersistedVersion = enum { v5, v6, v7, v8 };
 
 pub fn persistedVersion(fingerprint: []const u8) ?PersistedVersion {

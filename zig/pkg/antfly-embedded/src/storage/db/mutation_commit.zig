@@ -963,6 +963,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         var extracted_rows = try preparation_alloc.alloc(mapper.ExtractedWrite, rows.len);
                         defer preparation_alloc.free(extracted_rows);
                         for (rows, 0..) |maybe_row, index| extracted_rows[index] = maybe_row.?.extracted;
+                        // The source row version stays fixed across seed-only writes.
+                        // Fence the retained inputs that off-lock asset preparation
+                        // can read, including ordinary extraction after a repair.
+                        if (decoded_prepared == null and preparation.generated_snapshot.entries.len == 0) capture: {
+                            for (preparation.generated_plan.?.rows) |row| for (row.requests) |producer| {
+                                if (producer.kind != .asset) continue;
+                                preparation.generated_snapshot = try self.captureGeneratedWriteReadSnapshot(preparation_alloc, effective_req.writes);
+                                break :capture;
+                            };
+                        }
                         preparation.generated = if (decoded_prepared) |packet| if (opts.transaction_resolution != null) try restorePreparedEnrichments(preparation_alloc, packet.value) else try restorePreparedEnrichmentsForRows(self, preparation_alloc, effective_req, extracted_rows, preparation.write_plan.?.plan(), packet.value) else try prepareGeneratedEnrichments(
                             self,
                             preparation_alloc,
@@ -3042,8 +3052,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;
-            if (opts.force_generated_artifact_names.len != 0) {
+            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or (decoded_prepared != null and decoded_prepared.?.value.mode == .seeds)) {
                 for (precomputed_generated.artifact_writes) |write| {
+                    const records = @import("artifact_seed_chunks.zig");
+                    if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);
                     if (!internal_keys.isAssetReprocessReceiptKey(write.key)) continue;
                     try @import("artifact_reprocess_intent.zig").stampReceipt(@constCast(write.value), sequence);
                     staged_reprocess_sequence = sequence;

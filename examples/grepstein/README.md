@@ -964,6 +964,10 @@ a box. The helper reads the inference credential from `ANTFLY_INFERENCE_TOKEN`.
 python3 repair_ocr_page.py plan.json --read-url https://platform.antfly.io/ai/v1/read > repair.json
 ```
 
+The reader must return the pinned model name and a completion status or finish
+reason for every image. Aggregate token usage cannot establish that each crop
+finished.
+
 After checking the transcription against the image, submit `repair.json` to
 the table's ordinary batch endpoint. Wait for the artifact generation to
 advance, compare the status of any other failed pages, and run

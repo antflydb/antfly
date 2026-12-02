@@ -6920,16 +6920,6 @@ components:
       properties:
         text:
           type: string
-        reader_model:
-          type: string
-          minLength: 1
-          maxLength: 512
-          description: Required only for page repair. Caller-asserted reader model.
-        reader_revision:
-          type: string
-          minLength: 1
-          maxLength: 512
-          description: Required only for page repair. Caller-asserted immutable reader revision.
         unit_type:
           type: string
           pattern: "^[a-z0-9_]{1,64}$"
@@ -6963,6 +6953,16 @@ components:
           description: Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`.
           items:
             $ref: "#/components/schemas/TextBoxSeed"
+        reader_model:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted reader model.
+        reader_revision:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted immutable reader revision.
     TextBoxSeed:
       type: object
       additionalProperties: false

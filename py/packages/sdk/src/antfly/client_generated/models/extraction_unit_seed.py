@@ -27,8 +27,6 @@ class ExtractionUnitSeed:
 
         Attributes:
             text (str):
-            reader_model (str | Unset): Required only for page repair. Caller-asserted reader model.
-            reader_revision (str | Unset): Required only for page repair. Caller-asserted immutable reader revision.
             unit_type (str | Unset): Defaults to `page` with a page number, `transcript` with spans, else `document` (the
                 plain text route's unit).
             page_number (int | Unset):
@@ -40,11 +38,11 @@ class ExtractionUnitSeed:
                 Requires `page_bbox`.
             text_blocks (list[TextBoxSeed] | Unset): Reading-order text blocks, listed in reading order (an explicit
                 `reading_order` must equal the position). Requires `page_bbox`.
+            reader_model (str | Unset): Required only for page repair. Caller-asserted reader model.
+            reader_revision (str | Unset): Required only for page repair. Caller-asserted immutable reader revision.
     """
 
     text: str
-    reader_model: str | Unset = UNSET
-    reader_revision: str | Unset = UNSET
     unit_type: str | Unset = UNSET
     page_number: int | Unset = UNSET
     page_label: str | Unset = UNSET
@@ -53,13 +51,11 @@ class ExtractionUnitSeed:
     spans: list[TranscriptSpanSeed] | Unset = UNSET
     text_regions: list[TextBoxSeed] | Unset = UNSET
     text_blocks: list[TextBoxSeed] | Unset = UNSET
+    reader_model: str | Unset = UNSET
+    reader_revision: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         text = self.text
-
-        reader_model = self.reader_model
-
-        reader_revision = self.reader_revision
 
         unit_type = self.unit_type
 
@@ -96,6 +92,10 @@ class ExtractionUnitSeed:
                 text_blocks_item = text_blocks_item_data.to_dict()
                 text_blocks.append(text_blocks_item)
 
+        reader_model = self.reader_model
+
+        reader_revision = self.reader_revision
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -103,10 +103,6 @@ class ExtractionUnitSeed:
                 "text": text,
             }
         )
-        if reader_model is not UNSET:
-            field_dict["reader_model"] = reader_model
-        if reader_revision is not UNSET:
-            field_dict["reader_revision"] = reader_revision
         if unit_type is not UNSET:
             field_dict["unit_type"] = unit_type
         if page_number is not UNSET:
@@ -123,6 +119,10 @@ class ExtractionUnitSeed:
             field_dict["text_regions"] = text_regions
         if text_blocks is not UNSET:
             field_dict["text_blocks"] = text_blocks
+        if reader_model is not UNSET:
+            field_dict["reader_model"] = reader_model
+        if reader_revision is not UNSET:
+            field_dict["reader_revision"] = reader_revision
 
         return field_dict
 
@@ -133,10 +133,6 @@ class ExtractionUnitSeed:
 
         d = dict(src_dict)
         text = d.pop("text")
-
-        reader_model = d.pop("reader_model", UNSET)
-
-        reader_revision = d.pop("reader_revision", UNSET)
 
         unit_type = d.pop("unit_type", UNSET)
 
@@ -180,10 +176,12 @@ class ExtractionUnitSeed:
 
                 text_blocks.append(text_blocks_item)
 
+        reader_model = d.pop("reader_model", UNSET)
+
+        reader_revision = d.pop("reader_revision", UNSET)
+
         extraction_unit_seed = cls(
             text=text,
-            reader_model=reader_model,
-            reader_revision=reader_revision,
             unit_type=unit_type,
             page_number=page_number,
             page_label=page_label,
@@ -192,6 +190,8 @@ class ExtractionUnitSeed:
             spans=spans,
             text_regions=text_regions,
             text_blocks=text_blocks,
+            reader_model=reader_model,
+            reader_revision=reader_revision,
         )
 
         return extraction_unit_seed

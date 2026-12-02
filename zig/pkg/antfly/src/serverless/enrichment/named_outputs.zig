@@ -634,7 +634,7 @@ fn validateAndCompareSeed(alloc: Allocator, cfg: EnrichmentConfig, value: std.js
     try artifact_seeds.validateArtifactEnvelope(value);
     if (value.object.get("source")) |source| if (source.object.contains("source_hash")) return error.ArtifactSeedNotAccepted;
     const inner = value.object.get("value") orelse return error.InvalidArtifactSeed;
-    if (cfg.kind == .asset and cfg.producer_json.len != 0 and inner == .object and inner.object.contains("repair") and inner.object.contains("units")) {
+    if (cfg.kind == .asset and cfg.producer_json.len != 0 and inner == .object and inner.object.contains("repair")) {
         const producer = try std.json.parseFromSlice(struct { type: []const u8 = "" }, a, cfg.producer_json, .{ .ignore_unknown_fields = true });
         if (std.mem.eql(u8, producer.value.type, "document_extraction")) return error.ArtifactSeedNotAccepted;
     }
@@ -838,6 +838,18 @@ test "serverless named outputs accept seeds and keep them while their input stan
     var forged = try acceptAlloc(alloc, declarations, "doc:b", null, "{\"body\":\"x\",\"_enrichment\":{\"named\":{\"summary_v1\":{\"origin\":\"seeded\"}}}}", .keep);
     defer forged.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, forged.body, "\"origin\"") == null);
+}
+
+test "serverless named outputs reject page repair only for extraction producers" {
+    const a = std.testing.allocator;
+    const seed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"value":{"repair":{"generation":1,"source_fingerprint":"s"}}}
+    , .{});
+    defer seed.deinit();
+    var config: EnrichmentConfig = .{ .name = "output", .kind = .asset, .field = "input", .producer_json = "{\"type\":\"document_extraction\"}" };
+    try std.testing.expectError(error.ArtifactSeedNotAccepted, validateAndCompareSeed(a, config, seed.value, null));
+    config.producer_json = "{\"type\":\"copy\"}";
+    try std.testing.expect(!try validateAndCompareSeed(a, config, seed.value, null));
 }
 
 test "serverless named seed declarations generate template values from source fields" {

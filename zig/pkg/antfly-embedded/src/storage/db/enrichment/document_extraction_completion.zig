@@ -235,6 +235,23 @@ const ArrayLength = struct {
     }
 };
 
+/// Retained replay needs one authenticated descriptor per published page.
+pub fn repairStateMatches(a: std.mem.Allocator, state: ?[]const u8, fingerprint: []const u8, pages: u32) !bool {
+    const Header = struct {
+        fingerprint: []const u8 = "",
+        children_pending: bool = false,
+        unit_keys: ArrayLength = .{},
+        unit_descriptors: []const struct { fingerprint: []const u8 = "" } = &.{},
+    };
+    const header = try std.json.parseFromSlice(Header, a, state orelse return false, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const h = header.value;
+    if (h.children_pending or pages == 0 or h.unit_keys.len != pages or h.unit_descriptors.len != pages or
+        !std.mem.eql(u8, h.fingerprint, fingerprint)) return false;
+    for (h.unit_descriptors) |unit| if (@import("document_unit_fingerprint.zig").persistedVersion(unit.fingerprint) == null) return false;
+    return true;
+}
+
 pub fn repairPageCount(a: std.mem.Allocator, manifest: ?[]const u8, url: []const u8, fingerprint: []const u8) !?u32 {
     const Header = struct {
         unit_count: u32 = 0,
@@ -264,6 +281,7 @@ test "page repair admits a converged PDF with failed OCR using the stored merge 
     ;
     try std.testing.expectEqual(@as(?u32, 2), try repairPageCount(a, manifest, "gs://test/file", "rev"));
     try std.testing.expectEqual(@as(?u32, null), try repairPageCount(a, manifest, "gs://test/file", "old"));
+    try std.testing.expect(!try repairStateMatches(a, "{\"fingerprint\":\"rev\",\"unit_keys\":[\"p\"]}", "rev", 1));
     const pending = try std.mem.replaceOwned(u8, a, manifest, "converged", "in_progress");
     defer a.free(pending);
     try std.testing.expectEqual(@as(?u32, null), try repairPageCount(a, pending, "gs://test/file", "rev"));

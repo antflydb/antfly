@@ -12098,10 +12098,6 @@ export interface components {
          */
         ExtractionUnitSeed: {
             text: string;
-            /** @description Required only for page repair. Caller-asserted reader model. */
-            reader_model?: string;
-            /** @description Required only for page repair. Caller-asserted immutable reader revision. */
-            reader_revision?: string;
             /** @description Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit). */
             unit_type?: string;
             page_number?: number;
@@ -12115,6 +12111,10 @@ export interface components {
             text_regions?: components["schemas"]["TextBoxSeed"][];
             /** @description Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`. */
             text_blocks?: components["schemas"]["TextBoxSeed"][];
+            /** @description Required only for page repair. Caller-asserted reader model. */
+            reader_model?: string;
+            /** @description Required only for page repair. Caller-asserted immutable reader revision. */
+            reader_revision?: string;
         };
         /**
          * @description Geometry of a span of unit text on its page. `span` holds UTF-8 byte

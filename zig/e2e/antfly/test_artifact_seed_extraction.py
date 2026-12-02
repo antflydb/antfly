@@ -339,6 +339,21 @@ def test_page_repair_republishes_only_selected_ocr(
                     "sync_level": "write",
                 }
 
+            # Mixing source and seed operations bypasses the ordinary
+            # seed-only binding rule. A repair still needs the observed row.
+            unbound = batch()
+            transform = unbound["transforms"][0]
+            del transform["expected_version"]
+            transform["operations"].append(
+                {"op": "$set", "path": "version", "value": "2"}
+            )
+            assert not call("POST", "/tables/docs/batch", json=unbound).ok
+            direct = batch()
+            direct["commit_requires"] = "direct_enrichments"
+            assert not call("POST", "/tables/docs/batch", json=direct).ok
+            repair["source_fingerprint"] = "other-source"
+            assert not call("POST", "/tables/docs/batch", json=batch()).ok
+            repair["source_fingerprint"] = original["source_fingerprint"]
             unit["page_number"] = 3
             assert not call("POST", "/tables/docs/batch", json=batch()).ok
             unit["page_number"] = 1
@@ -382,9 +397,40 @@ def test_page_repair_republishes_only_selected_ocr(
                 )
 
             assert wait_until(indexed, timeout_s=30, interval_s=0.25)
+
+            def repair_second_page():
+                repair["generation"] = updated["generation"]
+                unit.clear()
+                unit.update(
+                    page_number=2,
+                    text="second repair",
+                    reader_model="other-reader",
+                    reader_revision="revision-b",
+                )
+                put("POST", "/tables/docs/batch", batch())
+                final = wait_until(
+                    lambda: published(updated["generation"]),
+                    timeout_s=60,
+                    interval_s=0.2,
+                )
+                assert final is not None
+                manifest = json.loads(final["manifest_json"])
+                assert manifest["incomplete_unit_count"] == 0
+                assert (
+                    manifest["reprocess_sequence"]
+                    > json.loads(updated["manifest_json"])["reprocess_sequence"]
+                    > 0
+                )
+                after = pages()
+                assert after[1] == found[1]
+                assert after[2]["text"] == "second repair"
+                assert after[2]["provenance"]["reader_revision"] == "revision-b"
+                assert pdf_ocr_e2e_server.stats()["requests"] == reads
+
             # Lite serves live reads. The cross-request snapshot used by the
             # grep CLI is available on the native engine used by Grepstein.
             if storage_engine == "lite":
+                repair_second_page()
                 failed = False
                 return
 
@@ -451,6 +497,7 @@ def test_page_repair_republishes_only_selected_ocr(
             assert result is not None, "indexed grep did not find the repaired PDF page"
             assert b"incomplete extraction coverage" in result.stderr
             assert unit["text"].encode() in result.stdout
+            repair_second_page()
         failed = False
     finally:
         server.stop(test_failed=failed)

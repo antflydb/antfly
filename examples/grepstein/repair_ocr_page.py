@@ -48,22 +48,20 @@ def make_batch(plan, result):
     model, delimiter, revision = plan["reader"].rpartition("@")
     if not delimiter or not model or not revision:
         raise ValueError("reader requires a pinned model@revision")
-    if result["model"] not in (plan["reader"], model):
+    if result["model"] != plan["reader"]:
         raise ValueError("unexpected reader in response")
     items = sorted(result["data"], key=lambda item: item["index"])
     images = plan["images"]
     if not images or [item["index"] for item in items] != list(range(len(images))):
         raise ValueError("missing, duplicate or unexpected reader result")
-    # Raw image responses historically omit a per-item finish reason. A
-    # saturated aggregate cannot establish that every region was complete.
-    usage = (result.get("usage") or {}).get("completion_tokens")
-    if any("status" not in item and "finish_reason" not in item for item in items):
-        if type(usage) is not int or not 0 <= usage < plan["max_tokens"]:
-            raise ValueError("cannot certify completion from the reader response")
     text = []
     regions = []
     end = 0
     for image, item in zip(images, items):
+        # Raw-reader usage can estimate tokens from text. Only the per-item
+        # terminal status can distinguish EOS from an exhausted output budget.
+        if "status" not in item and "finish_reason" not in item:
+            raise ValueError("reader omitted crop completion status")
         if item.get("status", "complete") != "complete" or item.get(
             "finish_reason", "stop"
         ) not in ("stop", "complete"):

@@ -46,6 +46,10 @@ pub fn isProducerInputKey(key: []const u8) bool {
     return false;
 }
 
+pub fn isRepairKey(key: []const u8) bool {
+    return hasSeedPrefix(seedName(key) orelse return false, repair_record_name_prefix);
+}
+
 pub fn isScalarSeedKey(key: []const u8) bool {
     return hasSeedPrefix(seedName(key) orelse return false, record_name_prefix);
 }
@@ -337,6 +341,8 @@ test "staged chunk vectors bind their chunk record and embedder revision" {
 }
 
 const partial_magic = "antfly-partial-extraction-v1\x00";
+const repair_sequence_tag = "PR02";
+const repair_header_size = 40 + repair_sequence_tag.len + 8;
 const repair_record_name_prefix = "\x00page-repairs\x00";
 const partial_record_name_prefix = "\x00partial-extraction\x00";
 
@@ -379,48 +385,83 @@ pub fn partialExtractionSeed(record: ?[]const u8, source_url: []const u8, config
 
 // The revision covers both the source binding and every repaired page. Its
 // fixed-size prefix can be checked under the publication transaction.
-pub fn repairRevision(record: ?[]const u8) !?[32]u8 {
+pub const RepairRevision = struct { digest: [32]u8, acceptance: u64 };
+/// The binding and one byte of JSON suffice for checking the source and
+/// pending generation; completed replays do not copy the accumulated pages.
+pub const repair_probe_bytes = repair_header_size + partial_magic.len + 32 + 1;
+
+pub fn repairRevision(record: ?[]const u8) !?RepairRevision {
     const bytes = record orelse return null;
-    if (bytes.len <= 40) return error.InvalidArtifactSeed;
-    return bytes[0..32].*;
+    const offset = try repairPayloadOffset(bytes);
+    return .{ .digest = bytes[0..32].*, .acceptance = if (offset == 40) 0 else std.mem.readInt(u64, bytes[44..52], .little) };
 }
 
-pub fn repairGeneration(record: []const u8) u64 {
-    return std.mem.readInt(u64, record[32..40], .little);
+fn repairPayloadOffset(bytes: []const u8) !usize {
+    if (bytes.len <= 40) return error.InvalidArtifactSeed;
+    if (std.mem.startsWith(u8, bytes[40..], partial_magic)) return 40;
+    if (bytes.len <= repair_header_size or !std.mem.eql(u8, bytes[40..][0..4], repair_sequence_tag)) return error.InvalidArtifactSeed;
+    return repair_header_size;
+}
+
+pub fn stampRepairSequence(record: []u8, sequence: u64) !void {
+    if (try repairPayloadOffset(record) == repair_header_size)
+        std.mem.writeInt(u64, record[44..52], sequence, .little);
+}
+
+pub fn repairPending(record: []const u8, generation: u64, receipt_sequence: u64) !bool {
+    const offset = try repairPayloadOffset(record);
+    if (std.mem.readInt(u64, record[32..40], .little) != generation) return false;
+    // Old records used generation alone. A newly accepted full reprocess
+    // supersedes a repair even when both target the same next generation.
+    return if (offset == 40) receipt_sequence == 0 else std.mem.readInt(u64, record[44..52], .little) == receipt_sequence;
 }
 
 pub fn repairSeed(record: ?[]const u8, url: []const u8, config: []const u8) !?[]const u8 {
-    _ = try repairRevision(record);
-    return if (record) |bytes| partialExtractionSeed(bytes[40..], url, config) else null;
+    const bytes = record orelse return null;
+    return partialExtractionSeed(bytes[try repairPayloadOffset(bytes)..], url, config);
 }
 
 /// Accumulate independently submitted page repairs for this exact source and
 /// recipe. The latest accepted repair replaces only its named pages.
 pub fn mergeRepairAlloc(alloc: Allocator, old: ?[]const u8, url: []const u8, config: []const u8, value: []const u8) ![]u8 {
+    const limit = @import("commit_requirements.zig").max_output_bytes;
+    if (value.len > limit) return error.CommitRequirementTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     var next = try std.json.parseFromSliceLeaky(std.json.Value, a, value, .{ .parse_numbers = false });
     const guard = (try artifact_seeds.extractionRepair(next)) orelse return error.InvalidArtifactSeed;
-    const items = next.object.getPtr("units").?;
+    const items = next.object.getPtr("units") orelse return error.InvalidArtifactSeed;
+    if (items.* != .array or items.array.items.len == 0) return error.InvalidArtifactSeed;
     var numbers: std.AutoHashMapUnmanaged(u32, void) = .empty;
     for (items.array.items) |page| try numbers.put(a, try artifact_seeds.pageNumber(page), {});
     if (try repairSeed(old, url, config)) |raw| {
         const prev = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false });
         const prior = (try artifact_seeds.extractionRepair(prev)) orelse return error.InvalidArtifactSeed;
         if (std.mem.eql(u8, prior.source_fingerprint, guard.source_fingerprint)) {
-            for (prev.object.get("units").?.array.items) |page| {
+            const prior_units = prev.object.get("units") orelse return error.InvalidArtifactSeed;
+            if (prior_units != .array) return error.InvalidArtifactSeed;
+            for (prior_units.array.items) |page| {
                 if (!numbers.contains(try artifact_seeds.pageNumber(page))) try items.array.append(page);
             }
         }
     }
     if (items.array.items.len > artifact_seeds.max_extraction_units) return error.InvalidArtifactSeed;
-    const payload = try encodePartialExtractionAlloc(a, url, config, try std.json.Stringify.valueAlloc(a, next, .{}));
-    var revision: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(payload, &revision, .{});
-    var generation: [8]u8 = undefined;
-    std.mem.writeInt(u64, &generation, guard.generation, .little);
-    return std.mem.concat(alloc, u8, &.{ &revision, &generation, payload });
+    // The accumulated record is a single replicated mutation. Bound it even
+    // when many individually admissible page repairs arrive over time.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    out.writer.splatByteAll(0, 40) catch return error.OutOfMemory;
+    out.writer.writeAll(repair_sequence_tag) catch return error.OutOfMemory;
+    out.writer.splatByteAll(0, 8) catch return error.OutOfMemory;
+    out.writer.writeAll(partial_magic) catch return error.OutOfMemory;
+    out.writer.writeAll(&extractionSourceDigest(url, config)) catch return error.OutOfMemory;
+    std.json.Stringify.value(next, .{}, &out.writer) catch return error.OutOfMemory;
+    if (out.written().len > limit) return error.CommitRequirementTooLarge;
+    const bytes = try out.toOwnedSlice();
+    std.crypto.hash.sha2.Sha256.hash(bytes[repair_header_size..], bytes[0..32], .{});
+    std.mem.writeInt(u64, bytes[32..40], guard.generation, .little);
+    return bytes;
 }
 
 const extraction_magic = "antfly-seeded-extraction-v1\x00";
@@ -745,6 +786,9 @@ test "page repair accumulation binds all supplied outputs to the exact source" {
         \\{"repair":{"generation":1,"source_fingerprint":"source-a"},"units":[{"page_number":1,"text":"one","reader_model":"small","reader_revision":"v1"}]}
     );
     defer a.free(first);
+    try stampRepairSequence(first, 81);
+    try std.testing.expect(try repairPending(first, 1, 81));
+    try std.testing.expect(!try repairPending(first, 1, 82));
     const second = try mergeRepairAlloc(a, first, "pdf", "recipe",
         \\{"repair":{"generation":2,"source_fingerprint":"source-a"},"units":[{"page_number":2,"text":"two","reader_model":"large","reader_revision":"v2"}]}
     );

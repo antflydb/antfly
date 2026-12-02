@@ -34,7 +34,10 @@ class PageRepairTests(unittest.TestCase):
         )
         self.result = {
             "model": "reader@revision",
-            "data": [{"index": 1, "text": "second"}, {"index": 0, "text": "café"}],
+            "data": [
+                {"index": 1, "text": "second", "status": "complete"},
+                {"index": 0, "text": "café", "finish_reason": "stop"},
+            ],
             "usage": {"completion_tokens": 9},
         }
 
@@ -51,7 +54,8 @@ class PageRepairTests(unittest.TestCase):
         self.assertEqual(page["reader_revision"], "revision")
 
     def test_unknown_completion_at_cap_and_reported_truncation_are_rejected(self):
-        self.result["usage"]["completion_tokens"] = 32
+        del self.result["data"][0]["status"]
+        self.result["usage"]["completion_tokens"] = 1
         with self.assertRaises(ValueError):
             make_batch(self.plan, self.result)
         self.result["usage"]["completion_tokens"] = 1
@@ -64,6 +68,9 @@ class PageRepairTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             make_batch(self.plan, self.result)
         self.result["model"] = "reader"
+        with self.assertRaises(ValueError):
+            make_batch(self.plan, self.result)
+        self.result["model"] = self.plan["reader"]
         self.plan["images"][0]["bbox"][1] = -1
         with self.assertRaises(ValueError):
             make_batch(self.plan, self.result)

@@ -8897,7 +8897,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     (metadata_fingerprint != null and !std.mem.eql(u8, metadata_fingerprint.?, repair.source_fingerprint))) return error.ArtifactSeedNotAccepted;
                 const completion = @import("enrichment/document_extraction_completion.zig");
                 const page_count = (try completion.repairPageCount(alloc, existing_manifest, source_url, repair.source_fingerprint)) orelse return error.ArtifactSeedNotAccepted;
-                if (existing_state == null or !documentExtractionStateFingerprintMatches(alloc, existing_state.?, repair.source_fingerprint)) return error.ArtifactSeedNotAccepted;
+                if (!try completion.repairStateMatches(alloc, existing_state, repair.source_fingerprint, page_count)) return error.ArtifactSeedNotAccepted;
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
@@ -8943,8 +8943,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             if (extraction_seed) |seed| {
-                const repair_key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
-                try appendPreparedOwnedDelete(alloc, artifact_delete_keys, repair_key);
+                // A newly supplied seed supersedes any outstanding extraction
+                // target. Otherwise its old receipt can force replay over the
+                // replacement, or repeatedly chase a deleted generation.
+                const intent = @import("artifact_reprocess_intent.zig");
+                inline for (.{ artifact_seed_chunks.repairKeyAlloc, intent.keyAlloc, intent.receiptKeyAlloc }) |make_key|
+                    try appendPreparedOwnedDelete(alloc, artifact_delete_keys, try make_key(alloc, request.doc_key, artifact_name));
                 const partial_key = try artifact_seed_chunks.partialExtractionKeyAlloc(alloc, request.doc_key, artifact_name);
                 var partial_key_owned = true;
                 defer if (partial_key_owned) alloc.free(partial_key);

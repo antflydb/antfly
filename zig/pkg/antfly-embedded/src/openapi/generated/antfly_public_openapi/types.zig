@@ -5759,10 +5759,6 @@ pub const ExternalIoProtocol = enum {
 /// One unit of a rich document extraction seed. Only data the caller has is recorded; nothing absent (coordinates, timing) is fabricated. Unit ids are `<unit_type>:<ordinal>`, numbered from 000001 in order. A page repair retains the published unit id and original page geometry. Its additional string fields `reader_model` and `reader_revision` name the reader that produced the replacement text.
 pub const ExtractionUnitSeed = struct {
     text: []const u8,
-    /// Required only for page repair. Caller-asserted reader model.
-    reader_model: ?[]const u8 = null,
-    /// Required only for page repair. Caller-asserted immutable reader revision.
-    reader_revision: ?[]const u8 = null,
     /// Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit).
     unit_type: ?[]const u8 = null,
     page_number: ?i64 = null,
@@ -5775,12 +5771,14 @@ pub const ExtractionUnitSeed = struct {
     text_regions: ?[]const TextBoxSeed = null,
     /// Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`.
     text_blocks: ?[]const TextBoxSeed = null,
+    /// Required only for page repair. Caller-asserted reader model.
+    reader_model: ?[]const u8 = null,
+    /// Required only for page repair. Caller-asserted immutable reader revision.
+    reader_revision: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "text", "text", false },
-        .{ "reader_model", "reader_model", true },
-        .{ "reader_revision", "reader_revision", true },
         .{ "unit_type", "unit_type", true },
         .{ "page_number", "page_number", true },
         .{ "page_label", "page_label", true },
@@ -5789,6 +5787,8 @@ pub const ExtractionUnitSeed = struct {
         .{ "spans", "spans", true },
         .{ "text_regions", "text_regions", true },
         .{ "text_blocks", "text_blocks", true },
+        .{ "reader_model", "reader_model", true },
+        .{ "reader_revision", "reader_revision", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5803,14 +5803,6 @@ pub const ExtractionUnitSeed = struct {
         try jw.beginObject();
         try jw.objectField("text");
         try jw.write(self.text);
-        if (self.reader_model) |value| {
-            try jw.objectField("reader_model");
-            try jw.write(value);
-        }
-        if (self.reader_revision) |value| {
-            try jw.objectField("reader_revision");
-            try jw.write(value);
-        }
         if (self.unit_type) |value| {
             try jw.objectField("unit_type");
             try jw.write(value);
@@ -5841,6 +5833,14 @@ pub const ExtractionUnitSeed = struct {
         }
         if (self.text_blocks) |value| {
             try jw.objectField("text_blocks");
+            try jw.write(value);
+        }
+        if (self.reader_model) |value| {
+            try jw.objectField("reader_model");
+            try jw.write(value);
+        }
+        if (self.reader_revision) |value| {
+            try jw.objectField("reader_revision");
             try jw.write(value);
         }
         try jw.endObject();

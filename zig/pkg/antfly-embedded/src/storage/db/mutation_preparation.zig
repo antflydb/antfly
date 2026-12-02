@@ -1349,6 +1349,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (prepared_producers.items) |request| alloc.free(request.doc_key);
                 prepared_producers.deinit(alloc);
             }
+            var versioned_documents: std.StringHashMapUnmanaged(void) = .empty;
+            defer versioned_documents.deinit(alloc);
             var pending_child_work = false;
             var output_budget = if (precompute_mode == .direct)
                 try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes)
@@ -1731,10 +1733,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     for (unit_vector_results.keys()) |name| alloc.free(name);
                                     unit_vector_results.deinit(alloc);
                                 }
+                                const repair = if (seed) |entry| try artifact_seeds.extractionRepair(entry.artifact.value) else null;
+                                if (repair != null) {
+                                    if (precompute_mode == .direct) return error.CommitRequirementFailed;
+                                    if (versioned_documents.count() == 0) {
+                                        for (req.predicates) |predicate| try versioned_documents.put(alloc, predicate.key, {});
+                                    }
+                                    if (!versioned_documents.contains(request.doc_key)) return error.ArtifactSeedSourceBindingRequired;
+                                }
                                 var extraction_deferred = false;
                                 const extraction_seed: ?S.ExtractionSeed = if (seed) |entry| .{
                                     .partial = artifact_seeds.extractionSeedPartial(entry.artifact.value),
-                                    .repair = try artifact_seeds.extractionRepair(entry.artifact.value),
+                                    .repair = repair,
                                     .deferred = &extraction_deferred,
                                     .text = extraction_identity orelse try artifact_seeds.assetText(entry.artifact.value),
                                     .units = extraction_units,
@@ -1772,7 +1782,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 for (unit_vector_results.keys(), unit_vector_results.values()) |name, result| _ = try seed_outcomes.addNamed(request.doc_key, name, result);
                                 // A partial extraction seed is extracted on replay.
                                 if (extraction_deferred) {
-                                    if (extraction_seed.?.repair) |repair| try appendExtractionReprocessIntent(alloc, request, repair.generation, &artifact_writes);
+                                    if (repair) |target| try appendExtractionReprocessIntent(alloc, request, target.generation, &artifact_writes);
                                     try appendGeneratedEnrichmentRef(alloc, &planned, request);
                                 }
                             }
@@ -2681,12 +2691,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         try artifact_delete_keys.append(alloc, state_key);
                     }
                     // A dropped extraction also drops its seeded pages.
-                    const partial_key = try @import("artifact_seed_chunks.zig").partialExtractionKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
-                    errdefer alloc.free(partial_key);
-                    try artifact_delete_keys.append(alloc, partial_key);
-                    const repair_key = try @import("artifact_seed_chunks.zig").repairKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
-                    errdefer alloc.free(repair_key);
-                    try artifact_delete_keys.append(alloc, repair_key);
+                    const records = @import("artifact_seed_chunks.zig");
+                    const intent = @import("artifact_reprocess_intent.zig");
+                    inline for (.{ records.partialExtractionKeyAlloc, records.repairKeyAlloc, intent.keyAlloc, intent.receiptKeyAlloc }) |make_key| {
+                        const key = try make_key(alloc, request.doc_key, requestArtifactName(request));
+                        errdefer alloc.free(key);
+                        try artifact_delete_keys.append(alloc, key);
+                    }
                 },
                 .dense_embedding => {
                     // Chunk-derived vectors regenerate in preparation instead.

@@ -323,13 +323,23 @@ const ExtractionReceiptFence = struct {
     }
 };
 
+const PageRepairFence = struct {
+    key: []const u8,
+    revision: ?@import("../artifact_seed_chunks.zig").RepairRevision,
+
+    fn validate(self: @This(), txn: anytype) !void {
+        const stored = txn.get(self.key) catch |err| if (err == error.NotFound) null else return err;
+        if (!std.meta.eql(try @import("../artifact_seed_chunks.zig").repairRevision(stored), self.revision)) return error.EnrichmentSourceChanged;
+    }
+};
+
 pub const GeneratedSourceGuard = struct {
     key: []const u8,
     expected_digest: ?[32]u8,
     document_key: ?[]const u8 = null,
     source_sequence: u64 = 0,
     extraction: ?ExtractionReceiptFence = null,
-    page_repair: ?struct { key: []const u8, revision: ?[32]u8 } = null,
+    page_repair: ?PageRepairFence = null,
     embedding: ?struct {
         name: []const u8,
         generation: u64,
@@ -353,10 +363,7 @@ fn validateGeneratedSourceAfterCatalog(alloc: Allocator, txn: anytype, guard: Ge
 }
 
 fn validateGeneratedSourceRecord(alloc: Allocator, txn: anytype, guard: GeneratedSourceGuard) !void {
-    if (guard.page_repair) |repair| {
-        const stored = txn.get(repair.key) catch |err| if (err == error.NotFound) null else return err;
-        if (!std.meta.eql(try @import("../artifact_seed_chunks.zig").repairRevision(stored), repair.revision)) return error.EnrichmentSourceChanged;
-    }
+    if (guard.page_repair) |repair| try repair.validate(txn);
     if (guard.extraction) |receipt| try receipt.validate(txn);
     if (guard.document_key) |doc_key| if (guard.source_sequence != 0) {
         if (try @import("../doc_identity.zig").lookupOrdinalTxn(alloc, txn, doc_key)) |ordinal| {
@@ -22520,7 +22527,9 @@ fn skipRuntimeDocumentExtractionByFingerprint(
     return true;
 }
 
-fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink) !void {
+const RepairPublication = @import("document_unit_payload.zig").RepairPublication;
+
+fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication) !void {
     const descriptors = try documentExtractionStateUnitDescriptorsAlloc(a, state);
     defer freeDocumentExtractionUnitDescriptors(a, descriptors);
     try sink.on_begin(sink.ptr, info);
@@ -22530,7 +22539,7 @@ fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []
         if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, doc_key) or !std.mem.eql(u8, ref.name, artifact)) return error.InvalidDocumentExtractionState;
         const bytes = (try storeGetOptionalWithAllocator(runtime, a, descriptor.key, false)) orelse return error.InvalidDocumentExtractionState;
         defer a.free(bytes);
-        var saved = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = doc_key, .producer = artifact, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint });
+        var saved = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = doc_key, .producer = artifact, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint, .repair_publication = repair_publication });
         defer saved.deinit();
         try sink.on_unit(sink.ptr, &saved.unit);
     }
@@ -22560,6 +22569,17 @@ fn processDocumentExtractionAsset(
     try document_extraction_mod.applyExecutionPolicy(runtime.alloc, &config, request.execution_json);
     try document_extraction_mod.applySourceMetadataFromJson(runtime.alloc, &config, raw_doc);
 
+    // Capture the repair acceptance before reading the manifest/receipt. Any
+    // later repair then invalidates both success and failure publication.
+    const records = @import("../artifact_seed_chunks.zig");
+    const repair_key = try records.repairKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
+    defer runtime.alloc.free(repair_key);
+    var probe = AllocatedStoreReader{ .runtime = runtime, .alloc = runtime.alloc, .max_bytes = records.repair_probe_bytes };
+    const header = readAllocWithRetry(&probe, repair_key, AllocatedStoreReader.read) catch |err| if (err == error.NotFound) null else return err;
+    defer if (header) |bytes| runtime.alloc.free(bytes);
+    const repair_revision = try records.repairRevision(header);
+    const repair_bound = (try records.repairSeed(header, source_url, config_json)) != null;
+
     const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
     defer runtime.alloc.free(state_key);
     const existing_state = try storeGetOptionalAllocWithRetry(runtime, state_key);
@@ -22582,14 +22602,8 @@ fn processDocumentExtractionAsset(
         return error.EnrichmentSourceChanged;
     const force_reprocess = reprocess.pending;
 
-    const records = @import("../artifact_seed_chunks.zig");
-    const repair_key = try records.repairKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
-    defer runtime.alloc.free(repair_key);
-    const repair_record = try storeGetOptionalAllocWithRetry(runtime, repair_key);
-    defer if (repair_record) |raw| runtime.alloc.free(raw);
-    const repair_json = try records.repairSeed(repair_record, source_url, config_json);
     // A completed repair adds no JSON decoding to the fingerprint fast path.
-    const pending_repair = repair_json != null and records.repairGeneration(repair_record.?) == from_generation;
+    const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
 
     // A prior owner may have crashed after spilling finalized units. Scavenge
     // under the current lease epoch before either fingerprint fast path so an
@@ -22670,7 +22684,7 @@ fn processDocumentExtractionAsset(
         .document_key = request.doc_key,
         .source_sequence = request.sequence,
         .extraction = receipt_fence,
-        .page_repair = .{ .key = repair_key, .revision = try records.repairRevision(repair_record) },
+        .page_repair = .{ .key = repair_key, .revision = repair_revision },
     };
     // Past this point the declared digest (if any) did not already prove
     // this extraction unnecessary: the source is about to be fetched for
@@ -22711,7 +22725,7 @@ fn processDocumentExtractionAsset(
             existing_state,
             from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            receipt_fence,
+            source_guard,
             request.execution_json,
             window,
             scope,
@@ -22748,7 +22762,7 @@ fn processDocumentExtractionAsset(
                 existing_state,
                 from_generation,
                 if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-                receipt_fence,
+                source_guard,
                 request.execution_json,
                 window,
                 scope,
@@ -22786,7 +22800,7 @@ fn processDocumentExtractionAsset(
             existing_state,
             from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            receipt_fence,
+            source_guard,
             request.execution_json,
             window,
             scope,
@@ -22823,13 +22837,22 @@ fn processDocumentExtractionAsset(
     const collection_alloc = if (collection_budgeted) |*allocator| allocator.allocator() else runtime.alloc;
 
     const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded.content_type, downloaded.data);
+    const repair_record = if (repair_bound) try storeGetOptionalWithAllocator(runtime, collection_alloc, repair_key, false) else null;
+    defer if (repair_record) |bytes| collection_alloc.free(bytes);
+    if (repair_bound and !std.meta.eql(try records.repairRevision(repair_record), repair_revision)) return error.EnrichmentSourceChanged;
+    const repair_json = try records.repairSeed(repair_record, source_url, config_json);
     const repair_parsed = if (repair_json) |raw| try std.json.parseFromSlice(std.json.Value, collection_alloc, raw, .{ .parse_numbers = false }) else null;
     defer if (repair_parsed) |parsed| parsed.deinit();
     const repair = if (repair_parsed) |parsed| try @import("../artifact_seeds.zig").extractionRepair(parsed.value) else null;
     const repair_matches = if (repair) |guard| std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) else false;
-    const repair_retained = pending_repair and repair_matches and existing_state != null and
-        documentExtractionStateFingerprintMatches(collection_alloc, existing_state.?, source_fingerprint) and
-        (try extraction_completion.repairPageCount(collection_alloc, existing_manifest, source_url, source_fingerprint)) != null;
+    if (pending_repair and !repair_matches and request.sequence <= reprocess.sequence)
+        return error.ArtifactSeedNotAccepted;
+    const repair_retained = pending_repair and repair_matches;
+    if (repair_retained) {
+        const pages = (try extraction_completion.repairPageCount(collection_alloc, existing_manifest, source_url, source_fingerprint)) orelse return error.InvalidDocumentExtractionState;
+        if (!try extraction_completion.repairStateMatches(collection_alloc, existing_state, source_fingerprint, pages)) return error.InvalidDocumentExtractionState;
+    }
+    const repair_publication: ?RepairPublication = if (repair_retained) .{ .generation = from_generation, .source_fingerprint = source_fingerprint } else null;
     const retained_route: ?[]const u8 = if (repair_retained) "pdf" else if (request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
     // future document transform) can exceed the ordinary lease TTL. Keep the
@@ -22888,7 +22911,7 @@ fn processDocumentExtractionAsset(
                 existing_state,
                 from_generation,
                 if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-                receipt_fence,
+                source_guard,
                 request.execution_json,
                 window,
                 scope,
@@ -23014,7 +23037,7 @@ fn processDocumentExtractionAsset(
         .owner = preparedSourceOwnerProbe(&inspection_owner),
     };
     const extraction_result = if (retained_route) |route|
-        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = route }, repaired_sink)
+        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = route }, repaired_sink, repair_publication)
     else if (prepared_pdf_source) |source| pdf: {
         prepared_pdf_session = document_extraction_mod.PdfRenderSession.initFromFrozen(
             document_extraction_alloc,
@@ -23040,7 +23063,6 @@ fn processDocumentExtractionAsset(
         if (page_text_spool) |*spool| try spool.finish();
     } else |_| {}
     extraction_result catch |raw_err| {
-        if (repair_retained) return raw_err;
         collect_ctx.releasePdfCoordinator();
         config.pdf_decode_limits = configured_pdf_decode_limits;
         config.pdf_render_max_inflight_bytes = configured_pdf_render_inflight_bytes;
@@ -23054,7 +23076,7 @@ fn processDocumentExtractionAsset(
             documentExtractionBudgetDenialError(&prepared_sources.budgeted.?)
         else
             raw_err;
-        if (try scope.shouldYield(runtime, err)) return err;
+        if (repair_retained or try scope.shouldYield(runtime, err)) return err;
         var failure_message_buffer: [192]u8 = undefined;
         const failure_message = if (err == error.PdfInspectionTimeout)
             std.fmt.bufPrint(&failure_message_buffer, "PDF inspection timed out (page={?d}, budget_ms={d}, wall_elapsed_ms={d})", .{
@@ -23080,7 +23102,7 @@ fn processDocumentExtractionAsset(
             existing_state,
             from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            receipt_fence,
+            source_guard,
             request.execution_json,
             window,
             scope,
@@ -23266,6 +23288,8 @@ fn processDocumentExtractionAsset(
 
     const max_window_items = generatedReplayWindowItems();
     var store_ctx = RuntimeDocumentExtractionMaterializeContext{
+        .repair_publication = repair_publication,
+        .prior_units = previous_state.unit_descriptors,
         .unit_seeds = &unit_seeds,
         .runtime = runtime,
         .config = config,
@@ -23300,7 +23324,7 @@ fn processDocumentExtractionAsset(
             error.DocumentExtractionWorkingSetTooLarge
         else
             raw_err;
-        if (try scope.shouldYield(runtime, err)) return err;
+        if (repair_retained or try scope.shouldYield(runtime, err)) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -23317,7 +23341,7 @@ fn processDocumentExtractionAsset(
             existing_state,
             from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            receipt_fence,
+            source_guard,
             request.execution_json,
             window,
             scope,
@@ -23495,7 +23519,7 @@ fn writeDocumentExtractionFailureManifest(
     existing_state: ?[]const u8,
     from_generation: u64,
     reprocess_sequence: u64,
-    receipt_fence: ?ExtractionReceiptFence,
+    source_guard: GeneratedSourceGuard,
     execution_json: []const u8,
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
@@ -23546,7 +23570,8 @@ fn writeDocumentExtractionFailureManifest(
     storePutBatchGuardedWithRetry(runtime, &.{.{ .key = manifest_key, .value = manifest }}, &.{}, .{
         .doc_key = doc_key,
         .digest = sourceRecordDigest(raw_doc),
-        .extraction = receipt_fence,
+        .extraction = source_guard.extraction,
+        .page_repair = source_guard.page_repair,
     }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, manifest_key) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     recordArtifactBytes(runtime, .asset, manifest.len);
@@ -31392,6 +31417,8 @@ fn flushRuntimeKVBatchAndClear(
 }
 
 const RuntimeDocumentExtractionMaterializeContext = struct {
+    repair_publication: ?RepairPublication = null,
+    prior_units: []const DocumentExtractionUnitDescriptor = &.{},
     runtime: *EnrichmentRuntime,
     unit_seeds: *const ExtractionUnitSeeds,
     config: document_extraction_mod.Config,
@@ -31478,7 +31505,7 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
     }
 
     fn onUnitWithAllocator(self: *@This(), working_alloc: Allocator, unit: *document_extraction_mod.Unit) !void {
-        if (runtimeGeneratedTextNeeded(self.config, self.info.route_type, unit.*)) {
+        if (self.repair_publication == null and runtimeGeneratedTextNeeded(self.config, self.info.route_type, unit.*)) {
             const generated_units = self.generated_units orelse return error.MissingGeneratedUnitCache;
             const cached = generated_units.get(unit.unit_id) orelse return error.MissingGeneratedUnitCache;
             try replaceDocumentExtractionUnitWithClone(self.unit_alloc, unit, cached.*);
@@ -31501,7 +31528,13 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
         const unit_range_id = try documentExtractionRangeIdAlloc(working_alloc, self.unit_range_index);
         defer working_alloc.free(unit_range_id);
         const unit_route = documentExtractionRangeRoute(self.previous_child_ranges, unit_range_id, "unit", self.artifact_name);
-        const payload = try documentUnitPayloadAlloc(
+        const transition: ?@import("document_unit_payload.zig").RepairTransition = if (self.repair_publication) |publication| blk: {
+            if (self.unit_index >= self.prior_units.len) return error.InvalidDocumentExtractionState;
+            const prior = self.prior_units[self.unit_index];
+            if (!std.mem.eql(u8, prior.key, unit_key)) return error.InvalidDocumentExtractionState;
+            break :blk .{ .publication = publication, .parent = prior.fingerprint };
+        } else null;
+        const payload = try @import("document_unit_payload.zig").encodeWithTransitionAlloc(
             working_alloc,
             self.doc_key,
             self.artifact_name,
@@ -31510,6 +31543,7 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
             self.source_url,
             self.info.content_type,
             unit_route,
+            transition,
         );
         defer working_alloc.free(payload);
 
@@ -45030,10 +45064,15 @@ fn initRuntimeStore(alloc: Allocator, store: anytype) !RuntimeStoreHandle {
 const AllocatedStoreReader = struct {
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
+    max_bytes: usize = std.math.maxInt(usize),
 
     pub fn read(self: *@This(), key: []const u8) ![]u8 {
-        if (active_recovery_source) |source| if (source.runtime == self.runtime)
-            return source.view.get_owned(source.view.ptr, self.alloc, key);
+        if (active_recovery_source) |source| if (source.runtime == self.runtime) {
+            const bytes = try source.view.get_owned(source.view.ptr, self.alloc, key);
+            if (bytes.len <= self.max_bytes) return bytes;
+            defer self.alloc.free(bytes);
+            return self.alloc.dupe(u8, bytes[0..self.max_bytes]);
+        };
         // This read returns one owned value and needs no transaction-wide
         // snapshot. A short point lease avoids retaining a full read view
         // while copying the source value for the caller.
@@ -45041,7 +45080,8 @@ const AllocatedStoreReader = struct {
         defer txn.abort();
         // The lease ends after the owned copy. Ordinary probe gets already
         // copy values, which would duplicate large source documents twice.
-        return self.alloc.dupe(u8, try txn.getLeased(key));
+        const bytes = try txn.getLeased(key);
+        return self.alloc.dupe(u8, bytes[0..@min(bytes.len, self.max_bytes)]);
     }
 
     fn readDocument(self: *@This(), key: []const u8) ![]u8 {
@@ -45260,6 +45300,7 @@ const LocalSourceFence = struct {
     artifact_key: []const u8 = "",
     artifact_fence: ?ArtifactOutputFence = null,
     extraction: ?ExtractionReceiptFence = null,
+    page_repair: ?PageRepairFence = null,
     upstream_name: []const u8 = "",
     upstream_digest: ?[32]u8 = null,
     upstream_absent: bool = false,
@@ -45391,6 +45432,7 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
         const digest: ?[32]u8 = if (current) |bytes| sourceRecordDigest(bytes) else null;
         if (!std.meta.eql(digest, fence.digest)) return error.EnrichmentSourceChanged;
     }
+    if (guard.page_repair) |repair| try repair.validate(txn);
     if (guard.extraction) |receipt| try receipt.validate(txn);
     if (guard.producer_recipe) |expected| {
         const entry = runtime.index_manager.getEnrichment(.asset, guard.producer_name) orelse return error.EnrichmentSourceChanged;

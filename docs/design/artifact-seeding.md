@@ -684,14 +684,19 @@ supplied text. Use the published page box and source-page coordinates. For a
 whole-page read, omit the regions. Model and revision are asserted by the
 caller. A repair creates no change to the table's configured reader.
 
-A successful write accepts the repair for replay. Verify the next published
+A successful write accepts the repair for replay. An explicit
+`commit_requires: direct_enrichments` conflicts with deferred publication and
+rejects the batch. Verify the next published
 generation, the repaired unit and its downstream search index separately.
 Replay verifies source identity, streams retained siblings through normal
 materialization and recomputes coverage. A different failed page still
 contributes to the failure count. Repairs on the same source accumulate by
 page number. On subsequent full extraction a repair follows the same source
 fingerprint and recipe. Dropping the seed or replacing the extraction's seed
-set clears these overrides.
+set clears these overrides. The accumulated repair record is limited to 8 MiB
+per document and extraction. Repair requires a converged generation with
+versioned unit fingerprints. Reprocess an older extraction first if its
+published pages predate those fingerprints.
 
 ## Not yet accepted
 
