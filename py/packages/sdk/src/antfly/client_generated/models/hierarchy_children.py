@@ -10,6 +10,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.hierarchy_child_parent import HierarchyChildParent
+    from ..models.hierarchy_children_literal_hint import HierarchyChildrenLiteralHint
 
 
 T = TypeVar("T", bound="HierarchyChildren")
@@ -28,17 +29,25 @@ class HierarchyChildren:
             Scalar member payloads are returned as {"$": value} in _source so
             every query hit retains an object-shaped projection. Continuation
             requires the remote_snapshot returned with the first page.
+        literal_hint (HierarchyChildrenLiteralHint | Unset): Optional case-sensitive necessary literal for member
+            traversal. The server may omit members only when their published text cannot contain it at the retained cut.
+            Callers verify returned members. Unsupported or unproven plans may return the full traversal.
         artifact (str | Unset): Producer name; required for member traversal and omitted for unit traversal.
     """
 
     parent: HierarchyChildParent
     level: HierarchyChildrenLevel
+    literal_hint: HierarchyChildrenLiteralHint | Unset = UNSET
     artifact: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         parent = self.parent.to_dict()
 
         level = self.level.value
+
+        literal_hint: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.literal_hint, Unset):
+            literal_hint = self.literal_hint.to_dict()
 
         artifact = self.artifact
 
@@ -50,6 +59,8 @@ class HierarchyChildren:
                 "level": level,
             }
         )
+        if literal_hint is not UNSET:
+            field_dict["literal_hint"] = literal_hint
         if artifact is not UNSET:
             field_dict["artifact"] = artifact
 
@@ -58,17 +69,26 @@ class HierarchyChildren:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.hierarchy_child_parent import HierarchyChildParent
+        from ..models.hierarchy_children_literal_hint import HierarchyChildrenLiteralHint
 
         d = dict(src_dict)
         parent = HierarchyChildParent.from_dict(d.pop("parent"))
 
         level = HierarchyChildrenLevel(d.pop("level"))
 
+        _literal_hint = d.pop("literal_hint", UNSET)
+        literal_hint: HierarchyChildrenLiteralHint | Unset
+        if isinstance(_literal_hint, Unset):
+            literal_hint = UNSET
+        else:
+            literal_hint = HierarchyChildrenLiteralHint.from_dict(_literal_hint)
+
         artifact = d.pop("artifact", UNSET)
 
         hierarchy_children = cls(
             parent=parent,
             level=level,
+            literal_hint=literal_hint,
             artifact=artifact,
         )
 

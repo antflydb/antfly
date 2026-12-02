@@ -281,6 +281,11 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     var parents = Fetch{ .table = parent_table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = filter, .http = http, .fields = try record_view.parentFields(a, table.fields.?) };
     defer search.summary.index_requests += parents.summary.index_requests;
     var children = Fetch{ .table = table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = null, .http = http, .fields = try tableProjectionFields(a, search.options, table) };
+    if (search.options.fixed and canPrune(search.options) and search.options.ask == null and stream.index != null and !std.mem.eql(u8, stream.field, "$")) {
+        if (try search.matcher.requiredLiterals(a)) |literals| {
+            if (literals.len == 1 and literals[0].len <= 4096 and std.unicode.utf8ValidateSlice(literals[0])) children.member_literal = literals[0];
+        }
+    }
     defer search.summary.index_requests += children.summary.index_requests;
     var continuation = std.heap.ArenaAllocator.init(search.a);
     defer continuation.deinit();
@@ -1344,6 +1349,7 @@ const Fetch = struct {
     fields: []const []const u8,
     ordered: bool = true,
     artifact_parents: ?[]const []const u8 = null,
+    member_literal: ?[]const u8 = null,
     media_selection: ?MediaSelection = null,
     http: *httpx.Client,
     summary: struct { index_requests: usize = 0 } = .{},
@@ -1454,6 +1460,7 @@ const Fetch = struct {
                     .parent = .{ .level = "source", .ids = parents },
                     .level = "member",
                     .artifact = self.table.selected_stream.?.artifact.?,
+                    .literal_hint = if (self.member_literal) |literal| .{ .index = full_text_index.?, .field = self.table.selected_stream.?.field, .contains = literal } else null,
                 } },
                 .fields = fields,
                 .order_by = [_]Sort{.{ .field = "_hierarchy.position" }},
@@ -1541,6 +1548,10 @@ const Fetch = struct {
                 defer if (!transferred) response.deinit();
                 const status = response.status.code;
                 if (self.options.trace) std.debug.print("antfly-grep: indexed query requests_total={d} parents={d} limit={d} continued={} http={d} bytes={d}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.snapshot != null, status, if (response.body) |bytes| bytes.len else 0 });
+                if ((status == 400 or status == 422) and self.member_literal != null) {
+                    self.member_literal = null;
+                    continue :resize;
+                }
                 if ((status == 400 or status == 422) and conditional) {
                     // Older servers may reject unsupported expressions. Retry
                     // ordinary source fields once without changing filters.
@@ -1623,6 +1634,10 @@ const Fetch = struct {
                             continue :resize;
                         }
                     };
+                }
+                if ((result_status == 400 or result_status == 422) and self.member_literal != null) {
+                    self.member_literal = null;
+                    continue :resize;
                 }
                 if (result_status == 413 and !self.ordered) return error.IndexProjectionTooLarge;
                 if (result_status == 413 and page_size.* > 1) {

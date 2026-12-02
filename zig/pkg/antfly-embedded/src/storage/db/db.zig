@@ -54993,9 +54993,139 @@ pub const DB = struct {
         return results.toOwnedSlice(alloc);
     }
 
+    // Only the immutable database that owns this read cut can certify a negative.
+    // The physical baseline, source-gap guard and replay seal are independent
+    // of extraction completeness. A missing proof leaves enumeration untouched.
+    fn memberLiteralCandidates(self: *DB, a: Allocator, req: types.SearchRequest, artifact: []const u8) !?std.StringHashMapUnmanaged(void) {
+        const hint = req.hierarchy_children.?.literal_hint orelse return null;
+        if (self.retained_value_scope == null or req.privacy_policy_version != null or !std.mem.eql(u8, hint.field, "text")) return null;
+        // Native chunks and document-extraction units have a canonical text
+        // member. Arbitrary asset payloads may omit it or use another type;
+        // those must reach the caller for its normal validation.
+        const typed = for (self.core.index_manager.enrichments.items) |producer| {
+            if (!std.mem.eql(u8, producer.name, artifact)) continue;
+            if (producer.kind == .chunk) break true;
+            if (producer.kind != .asset) break false;
+            var cfg = try asset_producer_mod.parseProducerConfig(a, producer.producer_json);
+            defer cfg.deinit(a);
+            break cfg.type == .document_extraction;
+        } else false;
+        if (!typed) return null;
+        const entry = self.core.textIndexEntry(hint.index) orelse return null;
+        if (entry.backfill_active.load(.acquire) != 0 or entry.isPrivacyProjection() or entry.source_artifact_names.len != 1 or
+            !std.mem.eql(u8, entry.source_artifact_names[0], artifact) or self.observeResidentIndexAdmission(a, hint.index, null) != .admitted) return null;
+        const selected = if (entry.source_selected_fields.len == 1) entry.source_selected_fields[0] orelse entry.selected_field else entry.selected_field;
+        if (selected == null or !std.mem.eql(u8, selected.?, hint.field)) return null;
+        const fragment = db_query_search.longestAsciiFragment(hint.contains) orelse return null;
+        entry.lockAnalysisShared();
+        defer entry.unlockAnalysisShared();
+        const physical = (try db_query_search.valueRepresentation(a, entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, hint.field, "substring")) orelse return null;
+        const seal = (try entry.persistent.loadProjectionSeal(a)) orelse return null;
+        if (seal.root != self.core.index_manager.artifact_projection_root or seal.generation != entry.config.coverage_generation or
+            seal.config_hash != types.indexConfigHash(entry.config)) return null;
+        const baseline = seal.baseline orelse return null;
+        {
+            var txn = try self.core.store.beginReadTxn();
+            defer txn.abort();
+            const authority = (try @import("artifact_publication.zig").authority(&txn)) orelse return null;
+            if (!std.mem.eql(u8, &authority.namespace, &seal.namespace)) return null;
+            baseline.requireCurrent(&txn) catch |err| switch (err) {
+                error.EnrichmentSourceChanged, error.ArtifactCatalogDrift, error.ArtifactPublicationPending => return null,
+                else => return err,
+            };
+        }
+        if (try self.managedIndexReplayTargetSequence(a, hint.index, .full_text, seal.applied_sequence) > seal.applied_sequence) return null;
+        const text_snapshot = entry.persistent.acquireSnapshot();
+        defer text_snapshot.release();
+        const folded = try std.ascii.allocLowerString(a, fragment);
+        var matches = try text_snapshot.executeFilterBitmap(a, .{ .prefix = .{ .field = physical, .prefix = folded, .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns } } });
+        defer matches.deinit();
+        // Common prefixes are cheaper to traverse directly; never retain an
+        // unbounded shard-wide set of keys for one parent batch.
+        if (matches.cardinality() > 256) return null;
+        var ids: std.StringHashMapUnmanaged(void) = .empty;
+        var key_bytes: usize = 0;
+        var it = matches.iterator();
+        while (it.next()) |n| {
+            try checkHierarchyNavigationCancelled(req);
+            const key = (try text_snapshot.storedIdScoped(a, n)) orelse return null;
+            key_bytes += key.len;
+            if (key_bytes > 512 * 1024 or (try artifact_ids.decodeArtifactRefAlloc(a, key)) == null) return null;
+            try ids.put(a, try a.dupe(u8, key), {});
+        }
+        return ids;
+    }
+
     /// Sequential producer traversal seeks native keys inside one authorized
     /// source. It never scores, sorts, or hydrates the global text population.
     fn navigateArtifactMembers(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8) !types.SearchResult {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const hint = req.hierarchy_children.?.literal_hint orelse return self.navigateArtifactMemberPage(alloc, req, artifact_name, null);
+        const projected = req.include_all_fields or for (req.fields) |field| {
+            if (std.mem.eql(u8, field, hint.field)) break true;
+        } else false;
+        if (!projected or !req.include_stored or req.privacy_policy_version != null) return self.navigateArtifactMemberPage(alloc, req, artifact_name, null);
+        const candidates = try self.memberLiteralCandidates(scratch, req, artifact_name);
+        if (candidates != null) return self.navigateArtifactMemberPage(alloc, req, artifact_name, candidates);
+        // Recheck the canonical projected bytes when a physical generation
+        // cannot prove absence. A full output page may span many input pages.
+        var output: std.ArrayList(types.SearchHit) = .empty;
+        errdefer {
+            for (output.items) |*h| h.deinit(alloc);
+            output.deinit(alloc);
+        }
+        var cursor_arena = std.heap.ArenaAllocator.init(alloc);
+        defer cursor_arena.deinit();
+        var next = req;
+        var inspected_pages: usize = 0;
+        while (output.items.len < req.limit) {
+            try checkHierarchyNavigationCancelled(req);
+            next.limit = @min(req.limit, 100);
+            var page = try self.navigateArtifactMemberPage(alloc, next, artifact_name, null);
+            defer page.deinit();
+            const last_page = page.hits.len < next.limit;
+            if (!last_page) {
+                _ = cursor_arena.reset(.retain_capacity);
+                const after = page.hits[page.hits.len - 1].sort_values;
+                const saved = try cursor_arena.allocator().alloc(std.json.Value, after.len);
+                for (after, saved) |v, *copy| copy.* = .{ .string = try cursor_arena.allocator().dupe(u8, v.string) };
+                next.search_after = saved;
+            }
+            inspected_pages += 1;
+            for (page.hits) |*h| {
+                // After four residual pages, pass the next members through
+                // unfiltered. Pagination keeps the remainder of the scan fair.
+                if (inspected_pages <= 4) if (h.stored_data) |body| {
+                    if (try projectedMemberExcludesLiteral(alloc, body, hint)) continue;
+                };
+                try output.append(alloc, h.*);
+                h.* = .{ .id = &.{} };
+                if (output.items.len == req.limit) break;
+            }
+            if (last_page) break;
+        }
+        const n = output.items.len;
+        return .{ .alloc = alloc, .hits = try output.toOwnedSlice(alloc), .total_hits = @intCast(n) };
+    }
+
+    fn projectedMemberExcludesLiteral(alloc: Allocator, body: []const u8, hint: types.MemberLiteralHint) !bool {
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        defer parsed.deinit();
+        var value = parsed.value;
+        var path = std.mem.splitScalar(u8, hint.field, '.');
+        while (path.next()) |component| {
+            if (value != .object) return false;
+            value = value.object.get(component) orelse return false;
+        }
+        return value == .string and std.mem.indexOf(u8, value.string, hint.contains) == null;
+    }
+
+    fn navigateArtifactMemberPage(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8, candidates: ?std.StringHashMapUnmanaged(void)) !types.SearchResult {
         const navigation = req.hierarchy_children.?;
         const single = [_][]const u8{navigation.parent_id};
         const parents = if (navigation.parent_ids.len != 0) navigation.parent_ids else &single;
@@ -55054,6 +55184,7 @@ pub const DB = struct {
             defer alloc.free(expected);
             if (!std.mem.eql(u8, expected, req.search_after[0].string)) return error.HierarchyCursorStale;
         }
+        if (candidates) |keys| if (keys.count() == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
         var hits = std.ArrayListUnmanaged(types.SearchHit).empty;
         errdefer {
             for (hits.items) |*hit| hit.deinit(alloc);
@@ -55072,6 +55203,7 @@ pub const DB = struct {
                     var ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, key)) orelse continue;
                     defer ref.deinit(alloc);
                     if (ref.kind != member_kind) continue;
+                    if (candidates) |keys_to_visit| if (!keys_to_visit.contains(key)) continue;
                     if (member_kind == .asset and extraction and ref.unit_id == null) continue;
                     if (member_kind == .chunk and ref.chunk_id == null) continue;
                     var hit = types.SearchHit{ .id = try alloc.dupe(u8, key), .score = 1 };

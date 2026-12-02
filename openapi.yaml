@@ -37608,6 +37608,29 @@ components:
             every query hit retains an object-shaped projection. Continuation
 
             requires the remote_snapshot returned with the first page.
+        literal_hint:
+          type: object
+          additionalProperties: false
+          required:
+            - index
+            - field
+            - contains
+          description: Optional case-sensitive necessary literal for member traversal. The server may
+            omit members only when their published text cannot contain it at the retained cut. Callers
+            verify returned members. Unsupported or unproven plans may return the full traversal.
+          properties:
+            index:
+              type: string
+              minLength: 1
+              maxLength: 256
+            field:
+              type: string
+              minLength: 1
+              maxLength: 256
+            contains:
+              type: string
+              minLength: 3
+              maxLength: 4096
         artifact:
           type: string
           minLength: 1

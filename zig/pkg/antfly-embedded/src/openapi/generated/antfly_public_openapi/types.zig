@@ -7575,6 +7575,8 @@ pub const HierarchyChildren = struct {
     parent: HierarchyChildParent,
     /// Child level to enumerate. Unit traversal reads the versioned extraction hierarchy rather than a relevance index, so empty and failed units are included. Member traversal requires artifact and seeks that producer's native storage prefixes within the selected source or parent.ids batch (up to 100). One global cursor orders the selected members; it includes generic assets and chunks. Scalar member payloads are returned as {"$": value} in _source so every query hit retains an object-shaped projection. Continuation requires the remote_snapshot returned with the first page.
     level: []const u8,
+    /// Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal.
+    literal_hint: ?std.json.Value = null,
     /// Producer name; required for member traversal and omitted for unit traversal.
     artifact: ?[]const u8 = null,
 
@@ -7582,6 +7584,7 @@ pub const HierarchyChildren = struct {
     pub const openApiFieldMetadata = .{
         .{ "parent", "parent", false },
         .{ "level", "level", false },
+        .{ "literal_hint", "literal_hint", true },
         .{ "artifact", "artifact", true },
     };
 
@@ -7599,6 +7602,10 @@ pub const HierarchyChildren = struct {
         try jw.write(self.parent);
         try jw.objectField("level");
         try jw.write(self.level);
+        if (self.literal_hint) |value| {
+            try jw.objectField("literal_hint");
+            try jw.write(value);
+        }
         if (self.artifact) |value| {
             try jw.objectField("artifact");
             try jw.write(value);

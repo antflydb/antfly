@@ -2805,6 +2805,7 @@ pub fn canonicalHierarchyChildrenRequestIsValid(req: SearchRequest) bool {
     @setEvalBranchQuota(100_000);
     comptime auditHierarchyChildrenSearchRequestFields();
     const children = req.hierarchy_children orelse return !req.hierarchy_parent_admitted;
+    if (children.literal_hint) |hint| if (children.artifact_name == null or !hint.valid()) return false;
     if (req.hierarchy_parent_admitted and children.artifact_name == null) return false;
     if (children.parent_level != .source or children.level != .unit) return false;
     if (children.parent_ids.len != 0) {
@@ -3027,7 +3028,17 @@ pub const HierarchyGroupLevel = enum {
     unit,
 };
 
+pub const MemberLiteralHint = struct {
+    index: []const u8,
+    field: []const u8,
+    contains: []const u8,
+
+    pub fn valid(self: @This()) bool {
+        return self.index.len > 0 and self.index.len <= 256 and self.field.len > 0 and self.field.len <= 256 and self.contains.len >= 3 and self.contains.len <= 4096;
+    }
+};
 pub const HierarchyChildrenRequest = struct {
+    literal_hint: ?MemberLiteralHint = null,
     artifact_name: ?[]const u8 = null,
     parent_id: []const u8 = "",
     parent_ids: []const []const u8 = &.{},
