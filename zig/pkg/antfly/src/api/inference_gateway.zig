@@ -28,6 +28,10 @@ const generating = sources.generating_mod;
 
 pub const public_paths: []const []const u8 = &.{ "/ai/v1/models", "/ai/v1/chat/completions", "/ai/v1/embeddings", "/ai/v1/decisions", "/ai/v1/read", "/ai/v1/extract", "/ai/v1/rewrite", "/ai/v1/rerank", "/ai/v1/chunk", "/ai/v1/dictate", "/ai/v1/synthesize", "/ai/v1/embed", "/ai/v1/generate", "/ai/v1/generate/batch", "/ml/v1/predict", "/ml/v1/predictors", "/ml/v1/models", "/ai/v1/transcription/sessions", "/ai/v1/transcription/sessions/:session_id", "/ai/v1/transcription/sessions/:session_id/audio", "/ai/v1/transcription/sessions/:session_id/events", "/ai/v1/transcription/sessions/:session_id/stream", "/ai/v1/read/jobs", "/ai/v1/read/jobs/:job_id", "/ai/v1/read/jobs/:job_id/result", "/ai/v1/read/jobs/:job_id/events", "/ai/v1/read/jobs/:job_id/resume", "/ai/v1/read/jobs/:job_id/cancel", "/ai/v1/extract/jobs", "/ai/v1/extract/jobs/:job_id", "/ai/v1/extract/jobs/:job_id/result", "/ai/v1/extract/jobs/:job_id/events", "/ai/v1/extract/jobs/:job_id/resume", "/ai/v1/extract/jobs/:job_id/cancel" };
 
+fn providerRequestConfig() !httpx.ClientConfig {
+    return .{ .keep_alive = false, .equivalent_route = try sources.common_config.provider_transport_route.configured() };
+}
+
 pub fn taskForOperation(operation: []const u8) ?gateway.Task {
     const Pair = struct { []const u8, gateway.Task };
     for ([_]Pair{ .{ "generate", .generate }, .{ "chat/completions", .generate }, .{ "embeddings", .embed }, .{ "embed", .embed }, .{ "decisions", .decide }, .{ "decide", .decide }, .{ "rerank", .rerank }, .{ "chunk", .chunk }, .{ "read", .read }, .{ "extract", .extract }, .{ "rewrite", .rewrite }, .{ "dictate", .transcribe }, .{ "synthesize", .synthesize }, .{ "predict", .predict } }) |pair| if (std.mem.eql(u8, pair[0], operation)) return pair[1];
@@ -165,7 +169,7 @@ pub fn session(server: anytype, ctx: *httpx.Context, principal: []const u8, meth
     const owner = try server.inferenceConnectionAdmissionOwner(connection, operation);
     if (owner == .caller and !server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
     defer if (owner == .caller) server.releaseInference();
-    var client = httpx.Client.initWithConfig(a, server.inferenceIo(), .{ .keep_alive = false });
+    var client = httpx.Client.initWithConfig(a, server.inferenceIo(), try providerRequestConfig());
     defer client.deinit();
     var transport = @import("antfly_runtime_abi").http_bridge.Outbound{ .context = ctx };
     const streaming = std.mem.eql(u8, action, "/events") or std.mem.eql(u8, action, "/stream");
@@ -912,7 +916,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
     if (caller_owns_admission and !server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
     defer if (caller_owns_admission) server.releaseInference();
     const scoped = execution_options.provider_http_config != null;
-    const client_config = execution_options.provider_http_config orelse httpx.ClientConfig{ .keep_alive = false };
+    const client_config = execution_options.provider_http_config orelse try providerRequestConfig();
     var client = httpx.Client.initWithConfig(if (scoped) std.heap.smp_allocator else a, server.inferenceIo(), client_config);
     defer client.deinit();
     var executor = executorFor(server, ctx, &client, named, generator_override);
@@ -1077,22 +1081,31 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
             for (result.items, data, 0..) |item, *out, i| {
                 // A reading adapter's complete row carries source identity,
                 // temporal evidence and provenance in addition to its text.
-                if (item.document_json) |json| {
-                    out.* = try std.json.parseFromSliceLeaky(Json, a, json, .{});
-                    continue;
+                out.* = if (item.document_json) |json|
+                    try std.json.parseFromSliceLeaky(Json, a, json, .{ .parse_numbers = false })
+                else
+                    try std.json.parseFromSliceLeaky(Json, a, try std.json.Stringify.valueAlloc(a, Item{
+                        .index = i,
+                        .text = item.text,
+                        .status = switch (item.completion) {
+                            .complete => "complete",
+                            .length => "truncated",
+                            .unresolved => "unresolved",
+                        },
+                        .origin = if (audio != null) "transcription" else null,
+                        .fields = if (item.fields_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
+                        .regions = if (item.regions_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
+                    }, .{}), .{});
+                if (out.* != .object) return error.InvalidInferenceResponse;
+                const completed_report = if (out.object.get("status")) |status| status == .string and std.mem.eql(u8, status.string, "complete") else true;
+                if (images != null and completed_report and item.completion == .complete and !out.object.contains("tables")) {
+                    const structure = try @import("antfly_documents").tabular.TextFormat.ocr_markup.structure(a, item.text);
+                    const encoded = try std.json.Stringify.valueAlloc(a, structure, .{ .emit_null_optional_fields = false });
+                    const fields = try std.json.parseFromSliceLeaky(Json, a, encoded, .{});
+                    for (fields.object.keys(), fields.object.values()) |key, value| {
+                        if (!out.object.contains(key)) try out.object.put(a, key, value);
+                    }
                 }
-                out.* = try std.json.parseFromSliceLeaky(Json, a, try std.json.Stringify.valueAlloc(a, Item{
-                    .index = i,
-                    .text = item.text,
-                    .status = switch (item.completion) {
-                        .complete => "complete",
-                        .length => "truncated",
-                        .unresolved => "unresolved",
-                    },
-                    .origin = if (audio != null) "transcription" else null,
-                    .fields = if (item.fields_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
-                    .regions = if (item.regions_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
-                }, .{}), .{});
             }
             return ctx.json(.{ .object = "list", .model = model, .data = data, .usage = result.usage, .execution = result.execution });
         },
@@ -1217,7 +1230,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
                 var cleanup_executor = executor;
                 // Recognition and cleanup can target different provider connections.
                 var cleanup_client: ?httpx.Client = if (scoped)
-                    httpx.Client.initWithConfig(a, server.inferenceIo(), .{ .keep_alive = false })
+                    httpx.Client.initWithConfig(a, server.inferenceIo(), try providerRequestConfig())
                 else
                     null;
                 defer if (cleanup_client) |*ordinary| ordinary.deinit();
@@ -1359,7 +1372,7 @@ fn executeNativeEmbedding(server: anytype, ctx: *httpx.Context, a: std.mem.Alloc
         if ((try sources.common_provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled()) return error.UnsupportedLocalRateLimit;
         response = try forward(server, ctx, sources.common_config.local_inference_connection_id, options.operation orelse "embeddings", body, false, observation, execution);
     } else {
-        var client = httpx.Client.initWithConfig(a, server.inferenceIo(), .{ .keep_alive = false });
+        var client = httpx.Client.initWithConfig(a, server.inferenceIo(), try providerRequestConfig());
         defer client.deinit();
         const executor = executorFor(server, ctx, &client, named, null);
         var binding = try executor.nativeEmbedding(a, name, identity);
@@ -2043,7 +2056,7 @@ fn predictorCatalog(a: std.mem.Allocator, server: anytype, control: @import("ant
     const named = try view(server);
     var result: Json = .{ .object = .empty };
     const config = server.cfg.node_config;
-    var client = httpx.Client.initWithConfig(a, control.io, .{ .keep_alive = false });
+    var client = httpx.Client.initWithConfig(a, control.io, try providerRequestConfig());
     defer client.deinit();
     const connections = @import("connections.zig");
     const deadline = @min(@import("antfly_platform").time.monotonicNs() + 5 * std.time.ns_per_s, control.deadline_ns orelse std.math.maxInt(u64));
@@ -2369,7 +2382,7 @@ fn forward(server: anytype, ctx: *httpx.Context, connection: []const u8, operati
     const client: ?*httpx.Client = if (owner == .target) null else if (std.mem.eql(u8, operation, "read"))
         try server.embedding_provider_runtime.assetHttpClient()
     else blk: {
-        owned_client = httpx.Client.initWithConfig(ctx.allocator, server.inferenceIo(), .{ .keep_alive = false });
+        owned_client = httpx.Client.initWithConfig(ctx.allocator, server.inferenceIo(), try providerRequestConfig());
         break :blk &owned_client.?;
     };
     var result = connections.invokeInferenceConnectionWithRequest(ctx.allocator, client, server.cfg.node_config, server.cfg.local_inference_connection_target, server.cfg.secret_store, connection, operation, encoded, cancellation, ctx.application_deadline_ns orelse connections.inferenceInvocationDeadlineNs(), if (options.response_delivery == .buffered) .{} else if (fallback) guard.sink() else observed, .post, .{ .attribution_principal = attributionPrincipal(ctx), .attribution_scope = attributionScope(ctx), .request_id = observation.request_id, .shared_attempt_sequence = providerAttemptSequence(ctx), .backend_model = observation.backend_model, .stream_observation = if (options.response_delivery == .buffered) null else observation, .content_type = if (options.attachments != null) httpx.attachment_envelope.content_type else "application/json", .attempt_observer = observeAttempt(ctx, options.attempt_observer) }) catch |err| {
@@ -2392,7 +2405,7 @@ fn forwardEndpoint(server: anytype, ctx: *httpx.Context, endpoint: []const u8, a
     if (!server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
     defer server.releaseInference();
     const a = ctx.allocator;
-    var client = httpx.Client.initWithConfig(a, server.inferenceIo(), .{ .keep_alive = false });
+    var client = httpx.Client.initWithConfig(a, server.inferenceIo(), try providerRequestConfig());
     defer client.deinit();
     const base = try gateway.apiBaseAlloc(a, endpoint);
     defer a.free(base);

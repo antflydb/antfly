@@ -209,6 +209,8 @@ pub const MergeReplicationCheckpoint = struct {
 /// Private data-Raft command used by the distributed transaction protocol.
 /// Every value that can affect durable state is carried in the command so
 /// replay is deterministic on followers and after restart.
+pub const DagDomainPrepare = transactions_mod.DagDomainPrepare;
+
 pub const TransactionMutation = union(enum) {
     begin: struct {
         document_revision_scope: ?@import("../document_revision_reservation.zig").Scope = null,
@@ -234,11 +236,15 @@ pub const TransactionMutation = union(enum) {
         source_checkpoint_receipts: bool = false,
     },
     prepare: struct {
+        dag_source_seal_version: ?u64 = null,
+        dag_publication_upload: ?@import("artifact_publication_transport.zig").DagSeal = null,
+        dag_source_provisional: bool = false,
         replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
         document_revision_handoff: ?@import("../document_revision_reservation.zig").Handoff = null,
         publication_capture: ?@import("../../system_catalog/logical_replication_capture.zig").Demand = null,
         txn_id: TxnId,
         topology_epoch: u64,
+        dag_domains: []const DagDomainPrepare = &.{},
         external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
         external_activation: bool = false,
         external_vote_admitted_at_ns: u64 = 0,
@@ -250,6 +256,8 @@ pub const TransactionMutation = union(enum) {
         source_checkpoint: ?@import("../source_checkpoint.zig").Command = null,
     },
     resolve: struct {
+        dag_source_acceptances: []const DagSourceAcceptance = &.{},
+        dag_publication_cycle: bool = false,
         replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
         completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
         source_purpose: ?[32]u8 = null,
@@ -297,7 +305,30 @@ pub const TransactionMutation = union(enum) {
 /// decode as legacy. The admission timestamp is separate from the revision.
 pub const DocumentVersionScheme = enum { legacy, revision_v1, admit_current };
 
+/// Process-local receiver of a write's per-item seed outcomes (#1791). The
+/// proposing Raft leader reports the outcomes of its seed preparation packet
+/// (`{"seeds":[...]}` items, as JSON) through it, and a forwarding receiver
+/// relays them. Borrowed for the synchronous call: never serialized (it
+/// encodes as null and refuses a non-null decode).
+pub const SeedReportSink = struct {
+    ptr: *anyopaque,
+    report: *const fn (ptr: *anyopaque, seeds_json: []const u8) void,
+
+    pub fn jsonStringify(_: @This(), jw: anytype) !void {
+        try jw.write(null);
+    }
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        try source.skipValue();
+        return error.UnexpectedToken;
+    }
+    pub fn jsonParseFromValue(_: std.mem.Allocator, _: std.json.Value, _: std.json.ParseOptions) !@This() {
+        return error.UnexpectedToken;
+    }
+};
+
 pub const BatchRequest = struct {
+    /// See `SeedReportSink`; set only on a single-group public write.
+    seed_report: ?SeedReportSink = null,
     graph_preparation: ?@import("prepared_graph_effects.zig").Admission = null,
     /// Private owner-leader checked lock control; never public batch JSON.
     sql_lock: ?@import("../pessimistic_lock/control.zig").Command = null,
@@ -336,6 +367,7 @@ pub const BatchRequest = struct {
     online_source: ?@import("online_source_contract.zig").Command = null,
     /// Ordered complete artifact catalog; accepted only by private Raft ingress.
     artifact_catalog: ?@import("artifact_inventory.zig").Command = null,
+    dag_source_fence: ?@import("../../graph/dag_authority.zig").SourceFenceCommand = null,
     /// Leader-planned context-dependency effects or delivered change notices
     /// (see enrichment/context_dependency_command.zig). Private Raft ingress
     /// only; replicas validate the read set and apply verbatim.
@@ -533,6 +565,8 @@ pub const BatchRequest = struct {
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
         inline for (comptime std.meta.fieldNames(@This())) |reflected_name| {
+            // Process-local; the wire carries no field for it.
+            if (comptime std.mem.eql(u8, reflected_name, "seed_report")) continue;
             try jw.objectField(reflected_name);
             if (comptime std.mem.eql(u8, reflected_name, "relational_integrity_generation_set") or std.mem.eql(u8, reflected_name, "restore_staging_scope") or std.mem.eql(u8, reflected_name, "restore_staging_plan_id")) {
                 if (@field(self, reflected_name)) |digest| {
@@ -813,15 +847,18 @@ pub const EnrichmentConfig = struct {
     /// objects are canonicalized into this form at the API edge.
     context_sources_json: []const u8 = "",
     execution: ?EnrichmentExecutionConfig = null,
+    /// Canonical artifact seed field mapping (`artifact_seeds.Mapping`); the
+    /// public `seed` object is canonicalized into this form at the API edge.
+    seed_json: []const u8 = "",
 
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json" }) |field| @field(out, field) = "";
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json", "seed_json" }) |field| @field(out, field) = "";
         out.source = null;
         out.prior_context = null;
         out.neighbor_context = null;
         errdefer out.deinit(alloc);
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json" }) |field| {
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json", "seed_json" }) |field| {
             const value = @field(cfg, field);
             if (value.len > 0) @field(out, field) = try alloc.dupe(u8, value);
         }
@@ -843,6 +880,7 @@ pub const EnrichmentConfig = struct {
         if (self.content_type.len > 0) alloc.free(self.content_type);
         if (self.producer_json.len > 0) alloc.free(self.producer_json);
         if (self.context_sources_json.len > 0) alloc.free(self.context_sources_json);
+        if (self.seed_json.len > 0) alloc.free(self.seed_json);
         if (self.neighbor_context) |*context| context.deinit(alloc);
         self.* = undefined;
     }
@@ -888,6 +926,8 @@ pub const EnrichmentNeighborContextConfig = struct {
 };
 
 pub const EnrichmentExecutionConfig = struct {
+    max_encoded_bytes_per_attachment: ?u64 = null,
+    max_ocr_recovery_regions: ?u8 = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?u32 = null,
     batch_bytes: ?u64 = null,
@@ -1589,6 +1629,17 @@ pub fn supportsIntegrityReadProof(include_primary_digest: bool, jobs_json: []con
     return include_primary_digest or jobs_json.len != 0;
 }
 
+/// Rendering of reserved artifact fields on reads. `seed` emits exactly the
+/// `_artifacts`/`_chunks` write shapes (`artifact_seed_view.zig`).
+pub const ArtifactView = enum {
+    descriptive,
+    seed,
+
+    pub fn parse(text: []const u8) ?ArtifactView {
+        return std.meta.stringToEnum(ArtifactView, text);
+    }
+};
+
 pub const LookupOptions = struct {
     /// Borrowed trusted preparation authority. Routing binds it to the exact
     /// captured native descriptor; it is never serialized on lookup wires.
@@ -1644,6 +1695,13 @@ pub const LookupOptions = struct {
     generation_handoff_install_read_index_certified: bool = false,
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
+    /// How selected `_artifacts`/`_chunks` render: descriptive metadata, or
+    /// the seed write shapes (vectors included) that round-trip as a write.
+    artifact_view: ArtifactView = .descriptive,
+    /// Private seed planning request (`artifact_seed_plan.zig`): the owner
+    /// plans the batch subset and answers with per-seed outcomes instead of a
+    /// document. Public lookup parsers never populate it.
+    seed_plan_json: []const u8 = "",
     /// Internal, absolute monotonic deadline used by routed lookups. It is not
     /// part of the public lookup projection contract and is never serialized.
     execution_deadline_ns: ?u64 = null,
@@ -1815,6 +1873,7 @@ pub const ScanOptions = struct {
     limit: u32 = 0,
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
+    artifact_view: ArtifactView = .descriptive,
     filter_query_json: []const u8 = "",
     /// Internal Cypher visitation only. Reserved document identities consume
     /// progress but must not be decoded by a user row filter. Never serialized.
@@ -2046,6 +2105,8 @@ pub const TransactionVersionPredicate = struct {
 pub const TransactionIntegrityOperation = @import("relational/integrity/contract.zig").Operation;
 
 pub const TransactionIntentRequest = struct {
+    dag_source_provisional: bool = false,
+    dag_domains: []const DagDomainPrepare = &.{},
     replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
     document_revision_handoff: ?@import("../document_revision_reservation.zig").Handoff = null,
     publication_capture: ?@import("../../system_catalog/logical_replication_capture.zig").Demand = null,
@@ -2121,8 +2182,9 @@ pub const TransactionIntentRequest = struct {
     pub fn asAtomicBatch(self: @This()) !BatchRequest {
         if (self.replication_source_permit != null or self.document_revision_handoff != null or self.external_decision_owner != null or self.external_activation or self.external_vote_admitted_at_ns != 0 or self.publication_capture != null or self.completion_owner != null or self.completion_ordinary_producer or self.completion_legacy_producer or self.completion_source_purpose != null or self.completion_source_scope != null or self.completion_source_checkpoint != null or self.source_admission != null or self.completion_input_digest != null) return error.InvalidTxnRequest;
         var batch: BatchRequest = .{};
+        @setEvalBranchQuota(2000);
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
             if (!@hasField(BatchRequest, name)) @compileError("atomic intent field requires batch transport: " ++ name);
             @field(batch, name) = @field(self, name);
         }
@@ -2133,8 +2195,9 @@ pub const TransactionIntentRequest = struct {
     pub fn fromAtomicBatch(batch: BatchRequest) !@This() {
         try batch.requireAtomicIntentShape();
         var request: @This() = .{};
+        @setEvalBranchQuota(2000);
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
             if (!@hasField(BatchRequest, name)) @compileError("atomic intent field requires batch transport: " ++ name);
             @field(request, name) = @field(batch, name);
         }
@@ -2142,9 +2205,10 @@ pub const TransactionIntentRequest = struct {
     }
 
     pub fn asBatch(self: @This(), txn_id: TxnId, topology_epoch: u64) BatchRequest {
-        var batch: BatchRequest = .{ .transaction = .{ .prepare = .{ .replication_source_permit = self.replication_source_permit, .txn_id = txn_id, .topology_epoch = topology_epoch, .external_decision_owner = self.external_decision_owner, .external_activation = self.external_activation, .external_vote_admitted_at_ns = self.external_vote_admitted_at_ns, .document_revision_handoff = self.document_revision_handoff, .publication_capture = self.publication_capture, .completion_owner = self.completion_owner, .ordinary_producer = self.completion_ordinary_producer, .legacy_producer = self.completion_legacy_producer, .source_purpose = self.completion_source_purpose, .source_scope = self.completion_source_scope, .source_checkpoint = self.completion_source_checkpoint } } };
+        var batch: BatchRequest = .{ .transaction = .{ .prepare = .{ .dag_domains = self.dag_domains, .dag_source_provisional = self.dag_source_provisional, .replication_source_permit = self.replication_source_permit, .txn_id = txn_id, .topology_epoch = topology_epoch, .external_decision_owner = self.external_decision_owner, .external_activation = self.external_activation, .external_vote_admitted_at_ns = self.external_vote_admitted_at_ns, .document_revision_handoff = self.document_revision_handoff, .publication_capture = self.publication_capture, .completion_owner = self.completion_owner, .ordinary_producer = self.completion_ordinary_producer, .legacy_producer = self.completion_legacy_producer, .source_purpose = self.completion_source_purpose, .source_scope = self.completion_source_scope, .source_checkpoint = self.completion_source_checkpoint } } };
+        @setEvalBranchQuota(2000);
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
             if (!@hasField(BatchRequest, name)) @compileError("transaction intent field requires batch transport: " ++ name);
             @field(batch, name) = @field(self, name);
         }
@@ -2154,9 +2218,10 @@ pub const TransactionIntentRequest = struct {
     pub fn fromBatch(batch: BatchRequest) !@This() {
         const transaction = batch.transaction orelse return error.InvalidBatchRequest;
         if (transaction != .prepare) return error.InvalidBatchRequest;
-        var request: @This() = .{ .replication_source_permit = transaction.prepare.replication_source_permit, .external_decision_owner = transaction.prepare.external_decision_owner, .external_activation = transaction.prepare.external_activation, .external_vote_admitted_at_ns = transaction.prepare.external_vote_admitted_at_ns, .document_revision_handoff = transaction.prepare.document_revision_handoff, .publication_capture = transaction.prepare.publication_capture, .completion_owner = transaction.prepare.completion_owner, .completion_ordinary_producer = transaction.prepare.ordinary_producer, .completion_legacy_producer = transaction.prepare.legacy_producer, .completion_source_purpose = transaction.prepare.source_purpose, .completion_source_scope = transaction.prepare.source_scope, .completion_source_checkpoint = transaction.prepare.source_checkpoint };
+        var request: @This() = .{ .dag_domains = transaction.prepare.dag_domains, .dag_source_provisional = transaction.prepare.dag_source_provisional, .replication_source_permit = transaction.prepare.replication_source_permit, .external_decision_owner = transaction.prepare.external_decision_owner, .external_activation = transaction.prepare.external_activation, .external_vote_admitted_at_ns = transaction.prepare.external_vote_admitted_at_ns, .document_revision_handoff = transaction.prepare.document_revision_handoff, .publication_capture = transaction.prepare.publication_capture, .completion_owner = transaction.prepare.completion_owner, .completion_ordinary_producer = transaction.prepare.ordinary_producer, .completion_legacy_producer = transaction.prepare.legacy_producer, .completion_source_purpose = transaction.prepare.source_purpose, .completion_source_scope = transaction.prepare.source_scope, .completion_source_checkpoint = transaction.prepare.source_checkpoint };
+        @setEvalBranchQuota(2000);
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
             if (!@hasField(BatchRequest, name)) @compileError("transaction intent field requires batch transport: " ++ name);
             @field(request, name) = @field(batch, name);
         }
@@ -4955,7 +5020,11 @@ pub const ExternalTransactionBegin = struct {
     admission_timestamp_ns: u64 = 0,
 };
 
+pub const DagSourceAcceptance = @import("dag_graph_effects.zig").PreparedSource.Acceptance;
+
 pub const ExternalTransactionResolution = struct {
+    dag_source_acceptances: []const DagSourceAcceptance = &.{},
+    dag_publication_cycle: bool = false,
     completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
     replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
     txn_id: TxnId,
@@ -6025,9 +6094,12 @@ pub const IndexTargetVisibility = struct {
 /// though it uses the existing batch envelope. A catalog with the new floor
 /// must pass the same all-member barrier before any opaque upload can use it.
 pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
-    const floor = @import("artifact_inventory.zig").scalar_window_retirement_protocol;
-    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
     if (req.artifact_publication) |publication| if (publication.execution_identity != null and publication.mutations.len > 1) return true;
+    return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").scalar_window_retirement_protocol);
+}
+
+pub fn requiresCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {
+    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
     if (req.online_source) |source| if (source == .admit) {
         if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
     };
@@ -6050,7 +6122,7 @@ pub fn requiresDenseArtifactFlagsProtocol(req: BatchRequest) bool {
     if (req.leann_record != null) return true; // apply may emit an int8 stub
     if (req.artifact_publication_transport) |transport| switch (transport.action) {
         .begin, .chunk, .finalize => return true,
-        .prune, .abandon => {},
+        .prune, .abandon, .discard => {},
     };
     for (req.writes) |write| if (hasDenseArtifactFlags(write.value)) return true;
     for (req.merge_artifacts) |write| if (hasDenseArtifactFlags(write.value)) return true;
@@ -6116,6 +6188,7 @@ pub fn requiresGraphRelationshipProtocol(req: BatchRequest) bool {
 /// Shared binary-safe planner response and ordered maintenance request.
 /// Missing afterimages decode as an empty page for historical planners.
 pub const GraphEndpointCleanupStatus = struct {
+    dag_activation_pending: bool = false,
     pending: bool = false,
     guards: []const @import("../graph_cleanup_contract.zig").Guard = &.{},
     graph_deletes: []const GraphEdgeDelete = &.{},

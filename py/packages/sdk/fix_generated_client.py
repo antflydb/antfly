@@ -30,8 +30,8 @@ SCOPED_MERGE_HEADER = 'headers["Content-Type"] = "application/vnd.antfly.scoped-
 NDJSON_HEADER = 'headers["Content-Type"] = "application/x-ndjson"'
 RELATIONAL_QUERY = Path("api/data_operations/query_relational_rows.py")
 WRITE_OPERATIONS = {
-    "batch_write": (403, 500, 503),
-    "batch_namespace_table": (403, 500, 503),
+    "batch_write": (403, 409, 500, 503),
+    "batch_namespace_table": (403, 409, 500, 503),
     "multi_batch_write": (403, 409, 500, 503),
     "commit_transaction": (403, 409, 500, 503),
     "commit_transaction_session": (403, 409, 503),

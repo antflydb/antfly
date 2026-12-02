@@ -230,6 +230,7 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "createTable", .class = .none },
     .{ .operation_id = "dropTable", .class = .none },
     .{ .operation_id = "listArtifactEnrichments", .class = .none },
+    .{ .operation_id = "countEnrichmentOutputs", .class = .query },
     .{ .operation_id = "putArtifactEnrichment", .class = .none },
     .{ .operation_id = "deleteArtifactEnrichment", .class = .none },
     .{ .operation_id = "reprocessDocumentArtifactRange", .class = .none },
@@ -301,6 +302,11 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "stageTransactionSession", .class = .none },
     .{ .operation_id = "stageTransactionWrite", .class = .none },
 };
+
+/// Background research and retrieval passes one tenant may have queued or
+/// running at once on a node, so one tenant's long jobs cannot occupy the
+/// whole background lane.
+pub const max_background_agent_passes_per_tenant: usize = 2;
 
 pub fn publicOperationClass(operation_id: []const u8) ?Class {
     for (public_operation_policies) |policy| {

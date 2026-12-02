@@ -118,8 +118,7 @@ Durable job details (`research_jobs.zig`):
   connections.
 - An owner may hold 16 active jobs. Records expire after seven days.
 - Local standalone mode stores jobs in `<replica_root>/api-research-jobs`, and an interrupted attempt is queued again
-  on restart. Lite keeps jobs in memory until it has a reserved namespace for them. In a multi-node cluster a job
-  lives on the node that created it.
+  on restart. Lite keeps jobs in memory until it has a reserved namespace for them. In a multi-node cluster the metadata leader serves replicated job state.
 
 ## Fetch
 
@@ -158,8 +157,9 @@ Deep web research needs full pages, so the retrieval agent's `fetch` tool (`web_
 
 ## Open work
 
-- A server-owned driver that advances queued jobs in the background, with per-tenant concurrency limits in
-  `request_admission_policy.zig`.
-- A reserved Lite namespace for research jobs, and cluster-wide job visibility.
+- Server-driven REST jobs. MCP-created jobs already run in the background under a stored delegation on the
+  metadata leader, with replicated, cluster-visible state (see "Durable Agent Jobs" in [MCP.md](MCP.md)).
+  REST-created jobs stay client-driven.
+- A reserved Lite namespace for research jobs.
 - A tokenizer-backed budget when the generator's tokenizer is available locally.
 - Writing reports back into a table so research compounds across runs.

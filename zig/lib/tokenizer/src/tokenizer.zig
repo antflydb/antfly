@@ -88,6 +88,9 @@ pub const Tokenizer = struct {
         encodeForModelUnpadded: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize) anyerror!EncodeResult = null,
         /// Encode text for causal generation, optionally with BOS-aware start-of-sequence semantics.
         encodeGeneration: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!EncodeResult,
+        /// Optional generation encoding with the same BOS and truncation rules
+        /// and output sized to the active tokens.
+        encodeGenerationUnpadded: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!EncodeResult = null,
         /// Decode token IDs back to text.
         decode: *const fn (ptr: *anyopaque, allocator: std.mem.Allocator, ids: []const i32) anyerror![]u8,
         /// Bytes contributed by one generated token. Continuations must retain
@@ -277,6 +280,11 @@ pub const Tokenizer = struct {
         add_bos_token: bool,
     ) !EncodeResult {
         return self.vtable.encodeGeneration(self.ptr, allocator, text, max_length, add_bos_token);
+    }
+
+    pub fn encodeForGenerationUnpadded(self: Tokenizer, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) !EncodeResult {
+        const encode_prompt = self.vtable.encodeGenerationUnpadded orelse self.vtable.encodeGeneration;
+        return encode_prompt(self.ptr, allocator, text, max_length, add_bos_token);
     }
 
     /// Generic fallback for tokenizers that don't need BOS-aware pre-tokenization.

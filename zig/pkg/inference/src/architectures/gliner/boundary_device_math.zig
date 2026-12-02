@@ -524,9 +524,9 @@ pub const Context = struct {
         const products_bytes = if (bf16_cuda) blk: {
             // Full-BF16 qualification may retain an F32 first dot when the
             // immutable bias cache is denied. Cover that wider fallback too;
-            // the shared activation staging has its own retained admission.
+            // both projections and activation staging share the same bank.
             const worst = @import("../../ops/cuda/gliner25_bf16_ffn.zig").planWithFloatDot(rows, hidden, intermediate, true).?;
-            break :blk worst.temporary_bytes - worst.staged;
+            break :blk worst.temporary_bytes;
         } else try bytes(try std.math.add(usize, intermediate_elements, hidden_elements));
         // Both arena products coexist until the epilogue, alongside one final
         // owned output. The arena itself is admitted separately by the model.

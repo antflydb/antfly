@@ -72,7 +72,11 @@ from .artifact_not_current import ArtifactNotCurrent
 from .artifact_not_current_error import ArtifactNotCurrentError
 from .artifact_repair_kind import ArtifactRepairKind
 from .artifact_repair_reason import ArtifactRepairReason
+from .artifact_seed import ArtifactSeed
+from .artifact_seed_provenance import ArtifactSeedProvenance
+from .artifact_seed_source import ArtifactSeedSource
 from .artifact_sources_capability_state import ArtifactSourcesCapabilityState
+from .artifact_view import ArtifactView
 from .audio_chunk_options import AudioChunkOptions
 from .audio_read_options import AudioReadOptions
 from .auth_subject import AuthSubject
@@ -189,11 +193,13 @@ from .chunk_output_target import ChunkOutputTarget
 from .chunk_output_target_kind import ChunkOutputTargetKind
 from .chunk_output_target_skip_windows_item import ChunkOutputTargetSkipWindowsItem
 from .chunk_outputs import ChunkOutputs
+from .chunk_seed import ChunkSeed
 from .chunk_source_reference import ChunkSourceReference
 from .chunk_source_reference_type import ChunkSourceReferenceType
 from .chunk_source_reference_version_kind import ChunkSourceReferenceVersionKind
 from .chunk_speaker_span import ChunkSpeakerSpan
 from .chunk_transcript_span import ChunkTranscriptSpan
+from .chunk_vector_seed import ChunkVectorSeed
 from .chunker_config import ChunkerConfig
 from .chunker_config_full_text_index import ChunkerConfigFullTextIndex
 from .chunker_provider import ChunkerProvider
@@ -515,9 +521,12 @@ from .enrichment_context_source import EnrichmentContextSource
 from .enrichment_context_source_overflow import EnrichmentContextSourceOverflow
 from .enrichment_context_source_tracking import EnrichmentContextSourceTracking
 from .enrichment_context_sql import EnrichmentContextSql
+from .enrichment_counts import EnrichmentCounts
+from .enrichment_counts_request import EnrichmentCountsRequest
 from .enrichment_kind import EnrichmentKind
 from .enrichment_neighbor_context_config import EnrichmentNeighborContextConfig
 from .enrichment_neighbor_context_config_direction import EnrichmentNeighborContextConfigDirection
+from .enrichment_origin_count import EnrichmentOriginCount
 from .enrichment_producer_config import EnrichmentProducerConfig
 from .enrichment_producer_config_config_type_2 import EnrichmentProducerConfigConfigType2
 from .enrichment_producer_config_type import EnrichmentProducerConfigType
@@ -526,6 +535,9 @@ from .enrichment_refresh_config_mode import EnrichmentRefreshConfigMode
 from .enrichment_runtime_status import EnrichmentRuntimeStatus
 from .enrichment_runtime_status_active_phase import EnrichmentRuntimeStatusActivePhase
 from .enrichment_runtime_status_stall_reason import EnrichmentRuntimeStatusStallReason
+from .enrichment_seed_mapping import EnrichmentSeedMapping
+from .enrichment_seed_mapping_format import EnrichmentSeedMappingFormat
+from .enrichment_seed_mapping_on_missing import EnrichmentSeedMappingOnMissing
 from .entity_consumer_progress_page import EntityConsumerProgressPage
 from .entity_consumer_progress_page_results_item import EntityConsumerProgressPageResultsItem
 from .entity_curation_result import EntityCurationResult
@@ -715,6 +727,8 @@ from .extraction_structure_schema_fields import ExtractionStructureSchemaFields
 from .extraction_structure_schema_mode import ExtractionStructureSchemaMode
 from .extraction_structure_schema_occurrence_policy import ExtractionStructureSchemaOccurrencePolicy
 from .extraction_token import ExtractionToken
+from .extraction_unit_seed import ExtractionUnitSeed
+from .extraction_unit_seed_page_rotation import ExtractionUnitSeedPageRotation
 from .failed_operation import FailedOperation
 from .failed_operation_operation import FailedOperationOperation
 from .fetch_config import FetchConfig
@@ -857,6 +871,8 @@ from .graph_bindings_return import GraphBindingsReturn
 from .graph_bounded_traversal_config import GraphBoundedTraversalConfig
 from .graph_bounded_traversal_config_law import GraphBoundedTraversalConfigLaw
 from .graph_catalog_entry import GraphCatalogEntry
+from .graph_constraint_write_error import GraphConstraintWriteError
+from .graph_constraint_write_error_code import GraphConstraintWriteErrorCode
 from .graph_definition import GraphDefinition
 from .graph_definition_update import GraphDefinitionUpdate
 from .graph_distinct_budget_exceeded_error import GraphDistinctBudgetExceededError
@@ -1162,6 +1178,11 @@ from .inference_document_job_request import InferenceDocumentJobRequest
 from .inference_document_job_request_request import InferenceDocumentJobRequestRequest
 from .inference_document_job_state import InferenceDocumentJobState
 from .inference_document_job_usage import InferenceDocumentJobUsage
+from .inference_document_markup_block import InferenceDocumentMarkupBlock
+from .inference_document_markup_block_kind import InferenceDocumentMarkupBlockKind
+from .inference_document_table import InferenceDocumentTable
+from .inference_document_table_cell import InferenceDocumentTableCell
+from .inference_document_table_origin import InferenceDocumentTableOrigin
 from .inference_embed_request import InferenceEmbedRequest
 from .inference_embed_request_encoding_format import InferenceEmbedRequestEncodingFormat
 from .inference_embed_request_error_policy import InferenceEmbedRequestErrorPolicy
@@ -1277,7 +1298,6 @@ from .inference_read_result_kind import InferenceReadResultKind
 from .inference_read_result_origin import InferenceReadResultOrigin
 from .inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
 from .inference_read_result_status import InferenceReadResultStatus
-from .inference_read_result_tables_item import InferenceReadResultTablesItem
 from .inference_read_result_transform import InferenceReadResultTransform
 from .inference_request_limits_config import InferenceRequestLimitsConfig
 from .inference_rerank_object import InferenceRerankObject
@@ -1302,7 +1322,6 @@ from .inference_text_region import InferenceTextRegion
 from .inference_text_region_children_item import InferenceTextRegionChildrenItem
 from .inference_text_region_fields_type_0 import InferenceTextRegionFieldsType0
 from .inference_text_region_origin import InferenceTextRegionOrigin
-from .inference_text_region_tables_item import InferenceTextRegionTablesItem
 from .inference_tool import InferenceTool
 from .inference_tool_call_delta import InferenceToolCallDelta
 from .inference_tool_call_delta_type import InferenceToolCallDeltaType
@@ -2513,6 +2532,8 @@ from .restore_request import RestoreRequest
 from .restore_routine_mapping import RestoreRoutineMapping
 from .result_extract_document_job_response_200 import ResultExtractDocumentJobResponse200
 from .result_read_document_job_response_200 import ResultReadDocumentJobResponse200
+from .retained_query_snapshot_unavailable_error import RetainedQuerySnapshotUnavailableError
+from .retained_query_snapshot_unavailable_error_error import RetainedQuerySnapshotUnavailableErrorError
 from .retrieval_agent_request import RetrievalAgentRequest
 from .retrieval_agent_result import RetrievalAgentResult
 from .retrieval_agent_steps import RetrievalAgentSteps
@@ -2558,6 +2579,12 @@ from .secret_list import SecretList
 from .secret_status import SecretStatus
 from .secret_store_status import SecretStoreStatus
 from .secret_write_request import SecretWriteRequest
+from .seed_conflict_policy import SeedConflictPolicy
+from .seed_outcome import SeedOutcome
+from .seed_outcome_existing_origin import SeedOutcomeExistingOrigin
+from .seed_outcome_outcome import SeedOutcomeOutcome
+from .seed_outcome_via import SeedOutcomeVia
+from .seed_plan_response import SeedPlanResponse
 from .semantic_query_mode import SemanticQueryMode
 from .serper_search_config import SerperSearchConfig
 from .serper_search_config_provider import SerperSearchConfigProvider
@@ -2577,6 +2604,7 @@ from .source_content_part_source import SourceContentPartSource
 from .source_content_part_source_type import SourceContentPartSourceType
 from .source_content_part_source_version_kind import SourceContentPartSourceVersionKind
 from .source_content_part_type import SourceContentPartType
+from .sparse_chunk_vector_seed import SparseChunkVectorSeed
 from .sql_array_column_schema import SQLArrayColumnSchema
 from .sql_array_column_schema_type import SQLArrayColumnSchemaType
 from .sql_array_dimension import SQLArrayDimension
@@ -2736,6 +2764,7 @@ from .text_analysis_config_field_analyzers import TextAnalysisConfigFieldAnalyze
 from .text_analysis_config_field_date_time_parsers import TextAnalysisConfigFieldDateTimeParsers
 from .text_analysis_config_token_filters import TextAnalysisConfigTokenFilters
 from .text_analysis_config_tokenizers import TextAnalysisConfigTokenizers
+from .text_box_seed import TextBoxSeed
 from .text_chunk_options import TextChunkOptions
 from .text_content_part import TextContentPart
 from .text_content_part_type import TextContentPartType
@@ -2797,6 +2826,7 @@ from .transaction_stage_write_request_document import TransactionStageWriteReque
 from .transaction_status_response import TransactionStatusResponse
 from .transaction_write_error import TransactionWriteError
 from .transcriber_enrichment_config import TranscriberEnrichmentConfig
+from .transcript_span_seed import TranscriptSpanSeed
 from .transform import Transform
 from .transform_op import TransformOp
 from .transform_op_type import TransformOpType
@@ -2923,7 +2953,11 @@ __all__ = (
     "ArtifactNotCurrentError",
     "ArtifactRepairKind",
     "ArtifactRepairReason",
+    "ArtifactSeed",
+    "ArtifactSeedProvenance",
+    "ArtifactSeedSource",
     "ArtifactSourcesCapabilityState",
+    "ArtifactView",
     "AudioChunkOptions",
     "AudioReadOptions",
     "AuthSubject",
@@ -3043,11 +3077,13 @@ __all__ = (
     "ChunkOutputTarget",
     "ChunkOutputTargetKind",
     "ChunkOutputTargetSkipWindowsItem",
+    "ChunkSeed",
     "ChunkSourceReference",
     "ChunkSourceReferenceType",
     "ChunkSourceReferenceVersionKind",
     "ChunkSpeakerSpan",
     "ChunkTranscriptSpan",
+    "ChunkVectorSeed",
     "ClassificationStepConfig",
     "ClassificationTransformationResult",
     "ClosePreparedSQLResponse200",
@@ -3364,9 +3400,12 @@ __all__ = (
     "EnrichmentContextSourceOverflow",
     "EnrichmentContextSourceTracking",
     "EnrichmentContextSql",
+    "EnrichmentCounts",
+    "EnrichmentCountsRequest",
     "EnrichmentKind",
     "EnrichmentNeighborContextConfig",
     "EnrichmentNeighborContextConfigDirection",
+    "EnrichmentOriginCount",
     "EnrichmentProducerConfig",
     "EnrichmentProducerConfigConfigType2",
     "EnrichmentProducerConfigType",
@@ -3375,6 +3414,9 @@ __all__ = (
     "EnrichmentRuntimeStatus",
     "EnrichmentRuntimeStatusActivePhase",
     "EnrichmentRuntimeStatusStallReason",
+    "EnrichmentSeedMapping",
+    "EnrichmentSeedMappingFormat",
+    "EnrichmentSeedMappingOnMissing",
     "EntityConsumerProgressPage",
     "EntityConsumerProgressPageResultsItem",
     "EntityCurationResult",
@@ -3558,6 +3600,8 @@ __all__ = (
     "ExtractionStructureSchemaMode",
     "ExtractionStructureSchemaOccurrencePolicy",
     "ExtractionToken",
+    "ExtractionUnitSeed",
+    "ExtractionUnitSeedPageRotation",
     "FailedOperation",
     "FailedOperationOperation",
     "FetchConfig",
@@ -3700,6 +3744,8 @@ __all__ = (
     "GraphBoundedTraversalConfig",
     "GraphBoundedTraversalConfigLaw",
     "GraphCatalogEntry",
+    "GraphConstraintWriteError",
+    "GraphConstraintWriteErrorCode",
     "GraphDefinition",
     "GraphDefinitionUpdate",
     "GraphDistinctBudgetExceededError",
@@ -4005,6 +4051,11 @@ __all__ = (
     "InferenceDocumentJobRequestRequest",
     "InferenceDocumentJobState",
     "InferenceDocumentJobUsage",
+    "InferenceDocumentMarkupBlock",
+    "InferenceDocumentMarkupBlockKind",
+    "InferenceDocumentTable",
+    "InferenceDocumentTableCell",
+    "InferenceDocumentTableOrigin",
     "InferenceEmbeddingBatchSummary",
     "InferenceEmbeddingContentInput",
     "InferenceEmbeddingGroup",
@@ -4120,7 +4171,6 @@ __all__ = (
     "InferenceReadResultOrigin",
     "InferenceReadResultRasterToSourceType0",
     "InferenceReadResultStatus",
-    "InferenceReadResultTablesItem",
     "InferenceReadResultTransform",
     "InferenceRequestLimitsConfig",
     "InferenceRerankObject",
@@ -4145,7 +4195,6 @@ __all__ = (
     "InferenceTextRegionChildrenItem",
     "InferenceTextRegionFieldsType0",
     "InferenceTextRegionOrigin",
-    "InferenceTextRegionTablesItem",
     "InferenceTool",
     "InferenceToolCallDelta",
     "InferenceToolCallDeltaType",
@@ -5134,6 +5183,8 @@ __all__ = (
     "RestoreRoutineMapping",
     "ResultExtractDocumentJobResponse200",
     "ResultReadDocumentJobResponse200",
+    "RetainedQuerySnapshotUnavailableError",
+    "RetainedQuerySnapshotUnavailableErrorError",
     "RetrievalAgentRequest",
     "RetrievalAgentResult",
     "RetrievalAgentSteps",
@@ -5179,6 +5230,12 @@ __all__ = (
     "SecretStatus",
     "SecretStoreStatus",
     "SecretWriteRequest",
+    "SeedConflictPolicy",
+    "SeedOutcome",
+    "SeedOutcomeExistingOrigin",
+    "SeedOutcomeOutcome",
+    "SeedOutcomeVia",
+    "SeedPlanResponse",
     "SemanticQueryMode",
     "SerperSearchConfig",
     "SerperSearchConfigProvider",
@@ -5198,6 +5255,7 @@ __all__ = (
     "SourceContentPartSourceType",
     "SourceContentPartSourceVersionKind",
     "SourceContentPartType",
+    "SparseChunkVectorSeed",
     "SQLArrayColumnSchema",
     "SQLArrayColumnSchemaType",
     "SQLArrayDimension",
@@ -5357,6 +5415,7 @@ __all__ = (
     "TextAnalysisConfigFieldDateTimeParsers",
     "TextAnalysisConfigTokenFilters",
     "TextAnalysisConfigTokenizers",
+    "TextBoxSeed",
     "TextChunkOptions",
     "TextContentPart",
     "TextContentPartType",
@@ -5418,6 +5477,7 @@ __all__ = (
     "TransactionStatusResponse",
     "TransactionWriteError",
     "TranscriberEnrichmentConfig",
+    "TranscriptSpanSeed",
     "Transform",
     "TransformOp",
     "TransformOpType",

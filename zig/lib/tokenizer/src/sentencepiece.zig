@@ -589,6 +589,7 @@ pub const Processor = struct {
         .encodeInto = &vtableEncodeInto,
         .encodeForModel = &vtableEncodeForModel,
         .encodeGeneration = &vtableEncodeGeneration,
+        .encodeGenerationUnpadded = &vtableEncodeGenerationUnpadded,
         .decode = &vtableDecode,
         .decodeToken = &vtableDecodeToken,
         .tokenPiece = &vtableTokenPiece,
@@ -657,6 +658,14 @@ pub const Processor = struct {
     }
 
     fn vtableEncodeGeneration(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!@import("tokenizer.zig").EncodeResult {
+        return vtableEncodeGenerationWithPadding(ptr, allocator, text, max_length, add_bos_token, true);
+    }
+
+    fn vtableEncodeGenerationUnpadded(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!@import("tokenizer.zig").EncodeResult {
+        return vtableEncodeGenerationWithPadding(ptr, allocator, text, max_length, add_bos_token, false);
+    }
+
+    fn vtableEncodeGenerationWithPadding(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool, padded: bool) anyerror!@import("tokenizer.zig").EncodeResult {
         const self: *const Processor = @ptrCast(@alignCast(ptr));
         const info = self.modelInfo();
         const bos_piece = if (add_bos_token and info.bos_id >= 0) self.pieces[@intCast(info.bos_id)].text else "";
@@ -679,8 +688,10 @@ pub const Processor = struct {
         const prepend_bos = add_bos_token and info.bos_id >= 0 and max_length > 0;
         const available = if (prepend_bos) max_length - 1 else max_length;
         const token_count = @min(tokens.len, available);
-        const ids = try allocator.alloc(i32, max_length);
-        const mask = try allocator.alloc(i32, max_length);
+        const output_len = if (padded) max_length else token_count + @intFromBool(prepend_bos);
+        const ids = try allocator.alloc(i32, output_len);
+        errdefer allocator.free(ids);
+        const mask = try allocator.alloc(i32, output_len);
 
         var pos: usize = 0;
         if (prepend_bos) {
@@ -693,7 +704,7 @@ pub const Processor = struct {
             mask[pos + i] = 1;
         }
         const pad_id: i32 = if (info.pad_id >= 0) info.pad_id else 0;
-        for (pos + token_count..max_length) |i| {
+        for (pos + token_count..output_len) |i| {
             ids[i] = pad_id;
             mask[i] = 0;
         }
@@ -1269,6 +1280,11 @@ test "encodeGeneration preserves inline specials after literal bos prefix" {
 
     try std.testing.expectEqual(@as(i32, 1), encoded.ids[0]);
     try std.testing.expectEqual(@as(i32, 105), encoded.ids[1]);
+    const active = std.mem.indexOfScalar(i32, encoded.attention_mask, 0) orelse encoded.ids.len;
+    var compact = try processor.tokenizer().encodeForGenerationUnpadded(allocator, "<bos><start_of_turn>user", 262144, true);
+    defer compact.deinit();
+    try std.testing.expectEqualSlices(i32, encoded.ids[0..active], compact.ids);
+    try std.testing.expectEqualSlices(i32, encoded.attention_mask[0..active], compact.attention_mask);
 }
 
 test "encodeGeneration default mode does not preserve external specials after literal bos prefix" {

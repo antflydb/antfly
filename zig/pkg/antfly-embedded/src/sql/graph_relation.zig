@@ -383,6 +383,7 @@ pub const Cursor = struct {
     weight_passes: []const WeightPass = &.{},
     weight_pass: usize = 0,
     scalar_fields: []const []const u8 = &.{},
+    datetime_fields: []const []const u8 = &.{},
     scalar_binding: Binding,
     scalar_admission: ?*const cypher.ast.Expr = null,
     scalar_admission_valid: bool = false,
@@ -480,10 +481,11 @@ pub const Cursor = struct {
         copied.primary_key = if (request.primary_key) |key| try owned.dupe(u8, key) else null;
         if ((empty and resume_position != 0) or (result != null and resume_position > result.?.rows.len)) return error.InvalidSqlBackendResponse;
         var scalar_fields: std.ArrayList([]const u8) = .empty;
+        var datetime_fields: std.ArrayList([]const u8) = .empty;
         for (binding.definition.query.clauses[1].operation.project.value.items) |item| {
-            if (item.expression.value != .property) continue;
             switch (expressionType(binding, item.expression)) {
-                .integer, .string, .boolean => try scalar_fields.append(owned, try owned.dupe(u8, item.alias.?)),
+                .integer, .string, .boolean => if (item.expression.value == .property) try scalar_fields.append(owned, try owned.dupe(u8, item.alias.?)),
+                .datetime => try datetime_fields.append(owned, try owned.dupe(u8, item.alias.?)),
                 else => {},
             }
         }
@@ -519,7 +521,7 @@ pub const Cursor = struct {
                 break;
             };
         }
-        self.* = .{ .scalar_binding = scalar_binding, .scalar_admission = scalar_admission, .scalar_admission_valid = scalar_admission_valid, .scalar_fields = scalar_fields.items, .a = a, .arena = arena, .result = result, .stream = stream, .request = copied, .position = if (stream != null) 0 else resume_position, .resume_position = resume_position, .optimized = optimized, .ordered = ordered, .empty = empty };
+        self.* = .{ .scalar_binding = scalar_binding, .scalar_admission = scalar_admission, .scalar_admission_valid = scalar_admission_valid, .scalar_fields = scalar_fields.items, .datetime_fields = datetime_fields.items, .a = a, .arena = arena, .result = result, .stream = stream, .request = copied, .position = if (stream != null) 0 else resume_position, .resume_position = resume_position, .optimized = optimized, .ordered = ordered, .empty = empty };
         return .{ .order_satisfied = ordered, .ptr = self, .next = next, .close = close, .count_rows = countRows, .enable_weights = enableWeights, .enable_groups = enableGroups, .enable_aggregate_weights = enableAggregateWeights, .estimated_rows = if (empty) 0 else if (result) |value| value.rows.len else null };
     }
     const GroupState = struct {
@@ -764,6 +766,14 @@ pub const Cursor = struct {
         if (self.stream) |stream| return stream.countRows();
         return if (self.result) |result| result.rows.len else null;
     }
+    /// Graph properties carry timestamps as exact epoch nanoseconds; a column
+    /// declared as one is a typed SQL instant.
+    fn rowCell(self: *const Cursor, a: A, row: catalog.Row, name: []const u8) !scalar.Datum {
+        const raw = try row.cell(name);
+        for (self.datetime_fields) |field| if (std.mem.eql(u8, field, name))
+            return @import("document_row.zig").declaredCell(a, .{ .name = name, .path = name, .type = .datetime, .nullable = true }, raw);
+        return raw;
+    }
     fn next(ptr: *anyopaque, a: A, limit: u32) !catalog.Page {
         const self: *Cursor = @ptrCast(@alignCast(ptr));
         if (limit == 0 or limit > 4096) return error.InvalidSqlParameters;
@@ -816,7 +826,7 @@ pub const Cursor = struct {
                 const row: catalog.Row = .{ .id = row_id, .version = 0, .value = .{ .object = all } };
                 var accepted = true;
                 for (self.request.conditions) |condition| {
-                    const cell = try row.cell(condition.column);
+                    const cell = try self.rowCell(temporary, row, condition.column);
                     const operand = condition.datum();
                     const matches = switch (condition.op) {
                         .is_null => cell.sql_null,
@@ -842,7 +852,7 @@ pub const Cursor = struct {
                 }
                 if (!accepted) continue;
                 const cells = try owned.alloc(scalar.Datum, self.request.fields.len);
-                for (self.request.fields, cells) |field, *out| out.* = try @import("operators.zig").cloneDatum(owned, try row.cell(field));
+                for (self.request.fields, cells) |field, *out| out.* = try @import("operators.zig").cloneDatum(owned, try self.rowCell(temporary, row, field));
                 try output.append(owned, try catalog.Row.fromDatums(owned, try owned.dupe(u8, row_id), layout, cells));
                 if (self.stream) |stream| if (stream.weighted) {
                     try weights.append(owned, stream.last_weights.items[row_index]);

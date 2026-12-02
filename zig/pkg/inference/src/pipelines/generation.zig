@@ -146,6 +146,11 @@ pub fn messagesHaveAudio(messages: []const Message) bool {
     return false;
 }
 
+pub fn needsAudioProjectorMetadata(messages: []const Message) bool {
+    for (messages) |message| if (message.hasAudio() or message.video_bytes != null) return true;
+    return false;
+}
+
 /// Extra positions introduced when model-declared image placeholders expand.
 /// Audio expansion is measured after projection because its token count varies
 /// with the clip and projector metadata.
@@ -192,69 +197,20 @@ pub const NativeGenerationMediaAdmission = struct {
     token_allowance: usize = 0,
     host_scratch_bytes: usize = 0,
     backend_scratch_bytes: usize = 0,
-};
+    prompt_images: ?qwen3vl_projector.PromptImages = null,
+    frame_workspace: qwen3vl_projector.FrameWorkspace = .{},
 
-/// One source of truth for multimodal scheduler and process-wide admission.
-/// Qwen3-VL probes encoded image headers and applies the exact smart-resize
-/// geometry used by its projector; no image is decoded or projected here.
-fn qwenVisionLimits(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config) !qwen3vl_projector.Limits {
-    if (config.family != .qwen3_5) return .{};
-    const prep = try qwen2vl_mm.loadPreprocessorConfig(allocator, model_dir);
-    if (prep.patch_size != config.vision_patch_size or prep.merge_size != config.vision_spatial_merge_size or
-        prep.temporal_patch_size != config.vision_temporal_patch_size or
-        prep.resample != .bicubic or
-        !prep.do_resize or !prep.do_normalize or !prep.do_rescale or !prep.do_convert_rgb or
-        !std.math.approxEqAbs(f32, prep.rescale_factor, 1.0 / 255.0, 1e-9) or
-        !std.mem.eql(f32, &prep.image_mean, &.{ 0.5, 0.5, 0.5 }) or
-        !std.mem.eql(f32, &prep.image_std, &.{ 0.5, 0.5, 0.5 })) return error.UnsupportedQwen2VlPreprocessorConfig;
-    // Preserve the shared projector safety cap for high-resolution pages.
-    const max_tokens = @min(try qwen2vl_mm.maxImageTokenCount(prep), 4096);
-    const factor = @as(usize, prep.patch_size) * prep.merge_size;
-    const min_tokens = @max(@as(usize, 4), @as(usize, prep.min_pixels) / (factor * factor));
-    return .{ .min_merged_tokens = min_tokens, .max_merged_tokens = max_tokens, .hard_max_merged_tokens = max_tokens };
-}
-
-/// Cold optional pinned-input planning only. Reuses the exact resident CUDA
-/// producer's resize geometry and prompt-limited vision policy. The caller may
-/// precommit-decline this optimization on metadata failure; the ordinary image
-/// validation/CPU preprocessing still executes once at its original boundary.
-/// No image payload, SDK object, cache or quota is created here.
-pub fn nativeCudaPinnedPatchUploadBytes(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize) !usize {
-    return nativeCudaPinnedPatchUploadBytesAtMost(allocator, model_dir, config, messages, requested_output_tokens, std.math.maxInt(usize));
-}
-pub fn nativeCudaPinnedPatchUploadBytesAtMost(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize, maximum_upload_bytes: usize) !usize {
-    if (!config.hasQwen35VisionArchitectureContract() or !messagesHaveImages(messages)) return 0;
-    const images = try collectImagesInPromptOrder(allocator, messages);
-    defer allocator.free(images);
-    if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
-    const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
-    var limits = try qwenVisionLimits(allocator, model_dir, config);
-    const per_image_budget = expanded_limit / images.len;
-    if (per_image_budget < limits.min_merged_tokens) return error.InputTokenLimitExceeded;
-    limits.max_merged_tokens = @min(limits.max_merged_tokens, per_image_budget);
-    return qwen3vl_projector.planResidentCudaPatchUploadBytesAtMost(config, images, limits, maximum_upload_bytes);
-}
-
-/// Same prompt-limited singleton geometry as the ordinary numerical path.
-/// Outside callers use the returned value only to request fresh optional quota.
-pub fn nativeCudaVisionPublicationBytes(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize, maximum_batch_items: usize) !usize {
-    if (!config.hasQwen35VisionArchitectureContract() or !messagesHaveImages(messages)) return 0;
-    const images = try collectImagesInPromptOrder(allocator, messages);
-    defer allocator.free(images);
-    if (images.len != 1) return 0;
-    const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
-    var limits = try qwenVisionLimits(allocator, model_dir, config);
-    if (expanded_limit < limits.min_merged_tokens) return error.InputTokenLimitExceeded;
-    limits.max_merged_tokens = @min(limits.max_merged_tokens, expanded_limit);
-    if (maximum_batch_items > 1) {
-        const batch: ?qwen3vl_projector.ResidentBatchGeometry = qwen3vl_projector.residentBatchGeometry(.cuda, config, images[0], limits) catch |err| switch (err) {
-            error.UnsupportedBatchedVision => null,
-            else => return err,
-        };
-        if (batch) |shape| if (@min(maximum_batch_items, shape.max_items) > 1) return 0;
+    pub fn imageLimits(self: *const NativeGenerationMediaAdmission) ?qwen3vl_projector.Limits {
+        return if (self.prompt_images) |*images| images.limits else null;
     }
-    return qwen3vl_projector.planResidentFeaturePublicationBytes(config, images, limits);
-}
+
+    pub fn residentImageWorkspace(self: *const NativeGenerationMediaAdmission, config: gpt_mod.Config, requested_output_tokens: usize, want_publication: bool, upload_limit: ?usize) !qwen3vl_projector.ImageWorkspace {
+        const images = if (self.prompt_images) |*prepared| prepared else return .{};
+        if (!config.hasQwen35VisionArchitectureContract()) return .{};
+        const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
+        return images.workspace(config, expanded_limit, want_publication, upload_limit);
+    }
+};
 
 /// The fallback owner is selected only without an external projector or the
 /// integrated Qwen3-VL architecture contract. Other media owners budget their
@@ -306,12 +262,16 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
     inspection: ?*@import("embedding_gemma2_video.zig").InspectionScope,
 ) !NativeGenerationMediaAdmission {
     try control.check();
+    const video_bytes = try singleVideoInput(messages);
     if (config.family == .qwen3_vl or config.hasQwen35VisionArchitectureContract()) {
         const images = try collectImagesInPromptOrder(allocator, messages);
         defer allocator.free(images);
         if (images.len == 0) return .{};
-        const projector = try qwen3vl_projector.estimateAdmissionForBackend(images, config, try qwenVisionLimits(allocator, model_dir, config), backend);
+        const prepared = try qwen3vl_projector.PromptImages.inspect(images, try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, config));
+        const projector = try prepared.estimate(config, backend);
         return .{
+            .prompt_images = prepared,
+            .frame_workspace = projector.frame_workspace,
             // The text encode already contains an image placeholder. Retaining
             // one additional token per image preserves the existing
             // conservative allowance contract while the visual span itself is
@@ -323,13 +283,15 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         };
     }
     if (config.family == .qwen3_5) {
-        const image_count = nativeGenerationImageCount(messages);
-        if (image_count == 0) return .{};
-        const prep_config = try qwen2vl_mm.loadPreprocessorConfig(allocator, model_dir);
-        const max_image_tokens = try qwen2vl_mm.maxImageTokenCount(prep_config);
+        if (nativeGenerationImageCount(messages) == 0) return .{};
         const images = try collectImagesInPromptOrder(allocator, messages);
         defer allocator.free(images);
-        return .{ .token_allowance = image_count *| (max_image_tokens +| 1), .host_scratch_bytes = try qwen2vl_mm.imageWorkingBytes(images, prep_config) };
+        const prep_config = try qwen2vl_mm.loadPreprocessorConfig(allocator, model_dir);
+        const image_admission = try qwen2vl_mm.imageAdmission(images, prep_config);
+        return .{
+            .token_allowance = std.math.add(usize, image_admission.visual_tokens, images.len) catch return error.PromptTooLong,
+            .host_scratch_bytes = image_admission.host_working_bytes,
+        };
     }
     var admission: NativeGenerationMediaAdmission = .{ .token_allowance = nativeGenerationImageTokenAllowance(messages, config) };
     if (projector_file) |file| if (messagesHaveAudio(messages)) {
@@ -339,19 +301,51 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
     };
     // CUDA decodes on the device. Portable decoding runs in host memory, and
     // CUDA's fallback to it admits that memory only when the fallback happens.
-    for (messages) |message| if (message.video_bytes) |bytes| {
+    if (video_bytes) |bytes| {
         // Malformed inputs retain the decoder's detailed diagnostic. The
         // scheduling estimate is permitted to be conservative in that case.
         admission.token_allowance +|= gemma4_video.promptAllowance(allocator, bytes, control, inspection) catch |err| switch (err) {
             error.OutOfMemory, error.VideoInputTooLarge, error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded => return err,
             else => gemma4_video.token_allowance,
         };
-        if (backend == .cuda) continue;
-        const reserved = try gemma4_video.reservationControlled(bytes, control);
-        admission.host_scratch_bytes = reserved.host_bytes;
-        admission.backend_scratch_bytes = reserved.surface_bytes;
-    };
+        if (projector_file) |file| if (try gemma4_video.soundtrack(bytes, file, control)) |track| {
+            admission.host_scratch_bytes = @import("inference_audio").default_decode_working_bytes;
+            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(file, &.{track});
+            admission.token_allowance = try std.math.add(usize, admission.token_allowance, extra);
+        };
+        if (backend != .cuda) {
+            const reserved = try gemma4_video.reservationControlled(bytes, control);
+            admission.host_scratch_bytes = @max(admission.host_scratch_bytes, reserved.host_bytes);
+            admission.backend_scratch_bytes = reserved.surface_bytes;
+        }
+    }
     return admission;
+}
+
+fn singleVideoInput(messages: []const Message) !?[]const u8 {
+    var video: ?[]const u8 = null;
+    for (messages) |message| if (message.video_bytes) |bytes| {
+        if (video != null) return error.VideoLimitExceeded;
+        video = bytes;
+    };
+    return video;
+}
+
+test "native generation rejects multiple videos before sizing scratch" {
+    const messages = [_]Message{
+        .{ .role = "user", .content = "first", .video_bytes = "invalid" },
+        .{ .role = "user", .content = "second", .video_bytes = "invalid" },
+    };
+    try std.testing.expectError(error.VideoLimitExceeded, nativeGenerationMediaAdmissionWithInspection(
+        std.testing.allocator,
+        "",
+        &messages,
+        .{ .family = .gemma },
+        .cuda,
+        null,
+        .{},
+        null,
+    ));
 }
 
 /// Media allowance that can safely constrain the text-only encode before
@@ -1092,16 +1086,15 @@ pub fn openGemma4FinalChannelForGrammar(
     allocator: std.mem.Allocator,
     prompt: []const u8,
 ) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ prompt, try gemma4GrammarSuffix(prompt) });
+}
+
+fn gemma4GrammarSuffix(prompt: []const u8) ![]const u8 {
     const trimmed = std.mem.trimEnd(u8, prompt, &std.ascii.whitespace);
-    if (canonicalGemma4Prompt(prompt)) |private| {
-        if (std.mem.endsWith(u8, trimmed, gemma4_thought_channel_prompt_suffix)) return allocator.dupe(u8, prompt);
-        // Close an empty thought block before the grammar's first public token.
-        return std.mem.concat(allocator, u8, &.{ prompt, if (private) "<channel|>" else "<|channel>thought\n<channel|>" });
-    }
-    if (std.mem.endsWith(u8, trimmed, gemma4_final_channel_prompt_suffix)) {
-        return allocator.dupe(u8, prompt);
-    }
-    return error.GrammarRequiresGemma4ChannelPrompt;
+    if (std.mem.endsWith(u8, trimmed, gemma4_thought_channel_prompt_suffix) or
+        std.mem.endsWith(u8, trimmed, gemma4_final_channel_prompt_suffix)) return "";
+    const private = canonicalGemma4Prompt(trimmed) orelse return error.GrammarRequiresGemma4ChannelPrompt;
+    return if (private) "<channel|>" else gemma4_thought_channel_prompt_suffix;
 }
 
 fn finalChannelContentStart(token_ids: []const i64, marker_id: ?i32) ?usize {
@@ -2363,7 +2356,6 @@ const retryDirectPrefillAfterMemoryBudgetExceeded = decoder_prefill.retryAfterMe
 const MixedBatchDecodeItem = decode_batch.Item;
 const buildOwnedMixedBatchDecodeContextWithMrope = decode_batch.buildWithPositions;
 const buildOwnedMixedBatchDecodeContextLayout = decode_batch.buildLayout;
-const buildOwnedLightOnGraphDecodeContext = decode_batch.buildPackedDecode;
 
 const Qwen3VlParityImageJson = struct {
     source_width: usize,
@@ -2473,6 +2465,22 @@ fn writeQwen3VlParityEvidence(
 
 const writeF32LeFile = @import("../util/c_file.zig").writeF32LeFile;
 
+/// The literal marker is emitted by the fallback chat template. Released
+/// Qwen templates already emit tokenizer-native vision start/pad/end tokens.
+pub const QwenImageMarkers = struct {
+    image: i32,
+    start: i32,
+    end: i32,
+
+    const literal = "<start_of_image>";
+
+    pub fn forPrompt(config: gpt_mod.Config, prompt: []const u8) ?QwenImageMarkers {
+        if ((config.family != .qwen3_5 and config.family != .qwen3_vl) or
+            std.mem.indexOf(u8, prompt, literal) == null) return null;
+        return .{ .image = config.image_token_index, .start = config.boi_token_index, .end = config.eoi_token_index };
+    }
+};
+
 /// Prompt tokenization computed before the pipeline runs (e.g. by server
 /// admission). All slices are borrowed; the owner must keep them alive for the
 /// whole generate call and frees them afterwards.
@@ -2482,6 +2490,11 @@ pub const PreEncodedPrompt = struct {
     /// Truncation limit the encode was validated against. Reuse requires an
     /// exact match with the limit the pipeline derives for the request.
     prompt_token_limit: usize,
+    qwen_markers: ?QwenImageMarkers = null,
+
+    fn matches(self: PreEncodedPrompt, limit: usize, markers: ?QwenImageMarkers) bool {
+        return self.ids.len == self.attention_mask.len and self.prompt_token_limit == limit and std.meta.eql(self.qwen_markers, markers);
+    }
 };
 
 /// Native generation pipeline using ComputeBackend + GPT arch directly.
@@ -2548,6 +2561,7 @@ pub const NativeGenerationPipeline = struct {
     /// Optional pre-encoded tokenization of `preformatted_prompt`. Used only
     /// when its recorded token limit matches the request's derived limit.
     pre_encoded_prompt: ?PreEncodedPrompt = null,
+    prompt_image_limits: ?qwen3vl_projector.Limits = null,
     /// Optional lightweight cancellation/progress hook. Unlike TokenCallback,
     /// this is polled for every decoded step even when channel projection is
     /// intentionally withholding private reasoning text.
@@ -2568,6 +2582,7 @@ pub const NativeGenerationPipeline = struct {
     /// The model's open projector file for Gemma media prompts. Null makes
     /// the pipeline open (and parse) the projector for the request.
     projector_store: ?*gemma4_projector.ProjectorStore = null,
+    projector_mapping_admission: ?ComputeBackend.AuxiliaryWeights.Admission = null,
     /// Preserve cached acquisition failures for media without penalizing a
     /// text-only request or retrying through an unbound pathname fallback.
     projector_store_error: ?anyerror = null,
@@ -2585,7 +2600,7 @@ pub const NativeGenerationPipeline = struct {
     execution_gate: ?*execution_control_mod.ExecutionLane = null,
     execution_pause: ?*const execution_control_mod.ExecutionPause = null,
     execution_cleanup_owner: ?*const @import("../execution/cleanup_owner.zig").Owner = null,
-    vision_publication: if (build_options.enable_cuda) ?*@import("../execution/architecture_session.zig").PreparedComputeAdmission.SupplementalStorage else ?*void = null,
+    vision_publication: ?*@import("../execution/architecture_session.zig").VisionPublicationStorage = null,
     /// Invocation-local receiver, never retained by a cached runtime or graph.
     request_finish: ?*graph_mod.model_runtime.RequestFinish = null,
     draft_execution_cleanup_owner: ?*const @import("../execution/cleanup_owner.zig").Owner = null,
@@ -3046,8 +3061,9 @@ pub const NativeGenerationPipeline = struct {
             prompt = try formatMessages(allocator, messages);
         }
         defer if (!prompt_borrowed) allocator.free(prompt);
-        if (grammar_opens_public_final_channel) {
-            const public_prompt = try openGemma4FinalChannelForGrammar(allocator, prompt);
+        const grammar_suffix = if (grammar_opens_public_final_channel) try gemma4GrammarSuffix(prompt) else "";
+        if (grammar_suffix.len != 0) {
+            const public_prompt = try std.mem.concat(allocator, u8, &.{ prompt, grammar_suffix });
             if (!prompt_borrowed) allocator.free(prompt);
             prompt = public_prompt;
             prompt_borrowed = false;
@@ -3058,11 +3074,7 @@ pub const NativeGenerationPipeline = struct {
         const formatted_prompt_at = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else std.Io.Timestamp.zero;
         if (self.failure_trace) |trace| trace.mark(.tokenize);
 
-        var video_bytes: ?[]const u8 = null;
-        for (messages) |message| if (message.video_bytes) |bytes| {
-            if (video_bytes != null) return error.VideoLimitExceeded;
-            video_bytes = bytes;
-        };
+        const video_bytes = try singleVideoInput(messages);
         if (video_bytes != null) {
             if (!self.cb.supportsCopyRows2D() or self.gpt_config.family != .gemma or !self.gpt_config.usesGemma4Channels() or self.gguf_projector_path == null) return error.UnsupportedVideoBackend;
             for (messages) |message| {
@@ -3154,12 +3166,20 @@ pub const NativeGenerationPipeline = struct {
             speculative_bonus_tokens,
             preliminary_media_allowance,
         );
+        const projector_kind = if (has_images or has_audio)
+            if (self.gguf_projector_path) |path| try projector_format_mod.detectPath(allocator, path) else null
+        else
+            null;
+        const qwen_markers = if (has_images and !has_audio and (projector_kind == null or projector_kind.? == .clip_qwen3vl_image))
+            QwenImageMarkers.forPrompt(self.gpt_config, prompt)
+        else
+            null;
         // Reuse the caller's pre-encode only when it tokenized these exact
         // prompt bytes under this exact truncation limit; the grammar channel
         // rewrite above changes the prompt and invalidates both.
-        const reusable_pre_encoded: ?PreEncodedPrompt = if (use_preformatted_prompt and !grammar_opens_public_final_channel)
+        const reusable_pre_encoded: ?PreEncodedPrompt = if (use_preformatted_prompt and grammar_suffix.len == 0)
             if (self.pre_encoded_prompt) |pre|
-                (if (pre.prompt_token_limit == text_prompt_token_limit) pre else null)
+                (if (pre.matches(text_prompt_token_limit, qwen_markers)) pre else null)
             else
                 null
         else
@@ -3172,13 +3192,14 @@ pub const NativeGenerationPipeline = struct {
             encoded_ids = pre.ids;
             encoded_attention_mask = pre.attention_mask;
         } else {
-            owned_encoded = try encodeNativeGenerationPrompt(
+            owned_encoded = try encodeNativePromptWithMarkers(
                 self.tokenizer,
                 allocator,
                 prompt,
                 text_prompt_token_limit,
                 self.add_bos_token,
                 self.bos_token,
+                qwen_markers,
             );
             encoded_ids = owned_encoded.?.ids;
             encoded_attention_mask = owned_encoded.?.attention_mask;
@@ -3220,8 +3241,7 @@ pub const NativeGenerationPipeline = struct {
             debugGenerationStage("multimodal collected images={d} audio={d}", .{ images.len, audio_clips.len });
 
             if (self.gguf_projector_path) |projector_path| {
-                const projector_kind = try projector_format_mod.detectPath(allocator, projector_path);
-                if (projector_format_mod.isAntfly(projector_kind)) {
+                if (projector_format_mod.isAntfly(projector_kind.?)) {
                     if (has_audio) return error.NativeAudioGenerationNotImplemented;
                     if (!self.gpt_config.isMultimodal()) return error.InvalidModelForGeneration;
                     const model_dir = self.model_dir orelse return error.MissingModelDirForMultimodal;
@@ -3250,7 +3270,7 @@ pub const NativeGenerationPipeline = struct {
                         images.len,
                         images,
                     );
-                } else if (projector_kind == .clip_qwen3vl_image) {
+                } else if (projector_kind.? == .clip_qwen3vl_image) {
                     if (has_audio or !has_images) return error.NativeAudioGenerationNotImplemented;
                     if (self.gpt_config.family != .qwen3_vl or !decode_state.isPaged()) return error.InvalidModelForGeneration;
                     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
@@ -3277,24 +3297,11 @@ pub const NativeGenerationPipeline = struct {
                             .{ .max_images = 8, .max_merged_tokens = per_image_limit },
                         );
                     defer projected.deinit();
-                    var qwen_encoded = try encodeQwenPromptWithImagePlaceholders(
-                        self.tokenizer,
-                        allocator,
-                        prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                        self.gpt_config,
-                    );
-                    defer qwen_encoded.deinit();
-                    var qwen_prompt_tokens: usize = 0;
-                    while (qwen_prompt_tokens < qwen_encoded.attention_mask.len and qwen_encoded.attention_mask[qwen_prompt_tokens] != 0) : (qwen_prompt_tokens += 1) {}
-                    if (qwen_prompt_tokens == 0) return error.EmptyPrompt;
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,
                         allocator,
                         self.gpt_config,
-                        qwen_encoded.ids[0..qwen_prompt_tokens],
+                        encoded_ids[0..actual_prompt_tokens],
                         projected,
                         expanded_prompt_token_limit,
                     );
@@ -3304,7 +3311,7 @@ pub const NativeGenerationPipeline = struct {
                             self.io orelse return error.MissingIo,
                             path,
                             config.qwen3vl_parity_patch_path,
-                            qwen_encoded.ids[0..qwen_prompt_tokens],
+                            encoded_ids[0..actual_prompt_tokens],
                             &prepared_qwen3vl_prompt.?,
                             &projected,
                         );
@@ -3322,7 +3329,8 @@ pub const NativeGenerationPipeline = struct {
                         null;
                     defer if (request_projector) |store| store.close();
                     const projector = if (self.projector_store != null) self.projector_store else request_projector;
-                    var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&self.cb, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
+                    const media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
+                    var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&media_backend, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
                     defer if (projected_video) |*video| video.deinit();
                     var compiled_images = if (pjrt_session != null and images.len != 0)
                         try @import("../execution/media_projection.zig").companionImages(pjrt_session.?, allocator, images, self.execution_control)
@@ -3330,17 +3338,23 @@ pub const NativeGenerationPipeline = struct {
                         null;
                     defer if (compiled_images) |*projected| projected.deinit();
                     var native_images = if (pjrt_session == null)
-                        try gemma4_projector.PromptImageInput.begin(&self.cb, allocator, projector.?, images)
+                        try gemma4_projector.PromptImageInput.begin(&media_backend, allocator, projector.?, images)
                     else
                         null;
                     defer if (native_images) |*projected| projected.deinit();
-                    const video_prompt = if (projected_video) |*video| try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us) else null;
+                    const video_audio: ?gemma4_projector.AudioInput = if (video_bytes) |bytes| track: {
+                        const metadata = if (projector) |store| &store.gguf.parsed else session_factory.getAuxiliaryProjectorMetadata(pjrt_session.?) orelse break :track null;
+                        break :track try gemma4_video.soundtrack(bytes, metadata, self.execution_control orelse .{});
+                    } else null;
+                    const soundtrack_clip = [1]gemma4_projector.AudioInput{video_audio orelse undefined};
+                    const prompt_audio: []const gemma4_projector.AudioInput = if (video_audio != null) &soundtrack_clip else audio_clips;
+                    const video_prompt = if (projected_video) |*video| try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us, video_audio != null) else null;
                     defer if (video_prompt) |text| allocator.free(text);
                     if (native_images) |*projected| try projected.prepareHost();
                     defer if (native_images) |*projected| projected.releaseHost();
                     const image_rows: ?decoder_prefill.ProjectedInputRows = if (projected_video) |*video| video.images.promptRows() else if (compiled_images) |*projected| projected.promptRows() else if (native_images) |*projected| try projected.rows() else null;
-                    var projected_audio = if (audio_clips.len > 0)
-                        (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, audio_clips, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&self.cb, allocator, projector.?, audio_clips))
+                    var projected_audio = if (prompt_audio.len > 0)
+                        (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, prompt_audio, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&media_backend, allocator, projector.?, prompt_audio))
                     else
                         null;
                     defer if (projected_audio) |*projected| projected.deinit();
@@ -3380,11 +3394,8 @@ pub const NativeGenerationPipeline = struct {
                 const model_dir = self.model_dir orelse return error.MissingModelDirForMultimodal;
                 if (self.gpt_config.family == .qwen3_vl or self.gpt_config.hasQwen35VisionArchitectureContract()) {
                     if (!decode_state.isPaged() and !self.usesPjrtSession()) return error.InvalidModelForGeneration;
-                    if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
-                    const per_image_budget = expanded_prompt_token_limit / images.len;
-                    var vision_limits = try qwenVisionLimits(allocator, model_dir, self.gpt_config);
-                    if (per_image_budget < vision_limits.min_merged_tokens) return error.InputTokenLimitExceeded;
-                    vision_limits.max_merged_tokens = @min(vision_limits.max_merged_tokens, per_image_budget);
+                    const base_limits = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, self.gpt_config);
+                    const vision_limits = try base_limits.forPrompt(expanded_prompt_token_limit, images.len);
                     // The shared vision owner collects compatible requests
                     // before taking the GPU lock. Prompt assembly stays under
                     // the ordinary lock after projected outputs return.
@@ -3409,24 +3420,11 @@ pub const NativeGenerationPipeline = struct {
                     else
                         try self.encodeResidentProjected(allocator, images, vision_limits);
                     defer projected.deinitWithCleanup(.{ .boundary = if (self.execution_cleanup_owner) |owner| owner.epoch() else null, .operation = self.cb.operationToken() });
-                    var qwen_encoded = try encodeQwenPromptWithImagePlaceholders(
-                        self.tokenizer,
-                        allocator,
-                        prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                        self.gpt_config,
-                    );
-                    defer qwen_encoded.deinit();
-                    var qwen_prompt_tokens: usize = 0;
-                    while (qwen_prompt_tokens < qwen_encoded.attention_mask.len and qwen_encoded.attention_mask[qwen_prompt_tokens] != 0) : (qwen_prompt_tokens += 1) {}
-                    if (qwen_prompt_tokens == 0) return error.EmptyPrompt;
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,
                         allocator,
                         self.gpt_config,
-                        qwen_encoded.ids[0..qwen_prompt_tokens],
+                        encoded_ids[0..actual_prompt_tokens],
                         projected,
                         expanded_prompt_token_limit,
                     );
@@ -3436,7 +3434,7 @@ pub const NativeGenerationPipeline = struct {
                             self.io orelse return error.MissingIo,
                             parity_path,
                             config.qwen3vl_parity_patch_path,
-                            qwen_encoded.ids[0..qwen_prompt_tokens],
+                            encoded_ids[0..actual_prompt_tokens],
                             &prepared_qwen3vl_prompt.?,
                             &projected,
                         );
@@ -3446,28 +3444,14 @@ pub const NativeGenerationPipeline = struct {
                 } else if (self.gpt_config.family == .qwen3_5) {
                     debugGenerationStage("qwen3.5 multimodal load preprocessor", .{});
                     const prep_cfg = try qwen2vl_mm.loadPreprocessorConfig(allocator, model_dir);
-                    debugGenerationStage("qwen3.5 multimodal encode prompt max_tokens={d}", .{expanded_prompt_token_limit});
-                    var qwen_encoded = try encodeQwenPromptWithImagePlaceholders(
-                        self.tokenizer,
-                        allocator,
-                        prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                        self.gpt_config,
-                    );
-                    defer qwen_encoded.deinit();
-                    var qwen_prompt_tokens: usize = 0;
-                    while (qwen_prompt_tokens < qwen_encoded.attention_mask.len and qwen_encoded.attention_mask[qwen_prompt_tokens] != 0) : (qwen_prompt_tokens += 1) {}
-                    if (qwen_prompt_tokens == 0) return error.EmptyPrompt;
 
-                    debugGenerationStage("qwen3.5 multimodal prepare embeddings prompt_tokens={d}", .{qwen_prompt_tokens});
+                    debugGenerationStage("qwen3.5 multimodal prepare embeddings prompt_tokens={d}", .{actual_prompt_tokens});
                     const qwen_prepared = qwen2vl_mm.prepareExpandedPromptEmbeddings(
                         &self.cb,
                         try image_memory.allocator(),
                         self.gpt_config,
                         prep_cfg,
-                        qwen_encoded.ids[0..qwen_prompt_tokens],
+                        encoded_ids[0..actual_prompt_tokens],
                         images,
                     ) catch |err| return image_memory.failure(err);
                     debugGenerationStage("qwen3.5 multimodal prepared tokens={d}", .{qwen_prepared.token_ids.len});
@@ -3589,7 +3573,8 @@ pub const NativeGenerationPipeline = struct {
             .sampled_ring_qualified = exact_hybrid_sampled_ring_qualification_override,
         });
         debugGenerationStage("prepare compiled generation runtime begin prompt_token_count={d} token_hint={d}", .{ prompt_token_count, runtime_prepare_token_hint });
-        const runtime_prepared = try self.prepareCompiledGenerationRuntime(runtime_prepare_token_hint);
+        var prepared_decoder = self.physicalDecoder();
+        const runtime_prepared = try prepared_decoder.prepareCompiledGenerationRuntime(runtime_prepare_token_hint);
         debugGenerationStage("prepare compiled generation runtime end prepared={}", .{runtime_prepared});
         if (self.memory_trace_plan) |plan| if (self.session) |session| {
             const model_key = std.hash.Wyhash.hash(0, self.model_dir orelse "");
@@ -4046,27 +4031,7 @@ pub const NativeGenerationPipeline = struct {
                         };
                     }
                     if (mtp_first_outcome) |_| {
-                        const seeded_from_prefill = if (prefill_last_hidden) |hidden|
-                            try self.replaceGemma4MtpActivationFromPrefillHidden(
-                                &mtp_activation,
-                                hidden,
-                                prefill_last_hidden_rows,
-                                mtp_hidden_source,
-                                can_use_resident_mtp,
-                                &draft_pipeline.cb,
-                            )
-                        else
-                            false;
-                        if (!seeded_from_prefill) {
-                            try self.replaceGemma4MtpActivationFromPrompt(
-                                &mtp_activation,
-                                token_ids[0..seq_len],
-                                seq_len,
-                                mtp_hidden_source,
-                                can_use_resident_mtp,
-                                &draft_pipeline.cb,
-                            );
-                        }
+                        try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, can_use_resident_mtp, &draft_pipeline.cb);
                     } else {
                         debugGemma4Mtp("first_token_prefill host_logits_fallback", .{});
                         var seed_state = NativeDecodeState.initContiguous(allocator);
@@ -4074,36 +4039,17 @@ pub const NativeGenerationPipeline = struct {
                         seed_state.configureForGptConfig(self.gpt_config);
                         var seed_runtime = BorrowedDecodeStateRuntime.init(&seed_state);
                         const target_ctx = seed_runtime.makeDecodeContext(seq_len, seq_len);
-                        var target_prefill = try self.forwardAllLogitsAndHiddenHost(token_ids[0..seq_len], 1, seq_len, &target_ctx);
+                        var verification_decoder = self.physicalDecoder();
+                        var target_prefill = try verification_decoder.forwardAllLogitsAndHiddenHost(token_ids[0..seq_len], 1, seq_len, &target_ctx);
                         defer target_prefill.deinit();
                         prefill_last_logits = try allocator.dupe(
                             f32,
                             target_prefill.logits[(seq_len - 1) * vocab_size ..][0..vocab_size],
                         );
                         if (can_use_resident_mtp) {
-                            const seeded_from_prefill = if (prefill_last_hidden) |hidden|
-                                try self.replaceGemma4MtpActivationFromPrefillHidden(
-                                    &mtp_activation,
-                                    hidden,
-                                    prefill_last_hidden_rows,
-                                    mtp_hidden_source,
-                                    true,
-                                    &draft_pipeline.cb,
-                                )
-                            else
-                                false;
-                            if (!seeded_from_prefill) {
-                                try self.replaceGemma4MtpActivationFromPrompt(
-                                    &mtp_activation,
-                                    token_ids[0..seq_len],
-                                    seq_len,
-                                    mtp_hidden_source,
-                                    true,
-                                    &draft_pipeline.cb,
-                                );
-                            }
+                            try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, true, &draft_pipeline.cb);
                         } else {
-                            mtp_activation.replaceHost(try self.dupeMtpTargetHiddenRow(&target_prefill, seq_len - 1, mtp_hidden_source));
+                            mtp_activation.replaceHost(try verification_decoder.dupeTargetHiddenRow(&target_prefill, seq_len - 1, mtp_hidden_source));
                         }
                     }
                 } else {
@@ -4116,27 +4062,7 @@ pub const NativeGenerationPipeline = struct {
                     );
                 }
             } else if (use_gemma4_mtp and mtp_activation.host == null and mtp_activation.device == null) {
-                const seeded_from_prefill = if (prefill_last_hidden) |hidden|
-                    try self.replaceGemma4MtpActivationFromPrefillHidden(
-                        &mtp_activation,
-                        hidden,
-                        prefill_last_hidden_rows,
-                        mtp_hidden_source,
-                        can_use_resident_mtp,
-                        &draft_pipeline.cb,
-                    )
-                else
-                    false;
-                if (!seeded_from_prefill) {
-                    try self.replaceGemma4MtpActivationFromPrompt(
-                        &mtp_activation,
-                        token_ids[0..seq_len],
-                        seq_len,
-                        mtp_hidden_source,
-                        can_use_resident_mtp,
-                        &draft_pipeline.cb,
-                    );
-                }
+                try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, can_use_resident_mtp, &draft_pipeline.cb);
             }
 
             // Use prefill last logits for the first token
@@ -4185,7 +4111,8 @@ pub const NativeGenerationPipeline = struct {
                 first_outcome.grammar_complete,
             );
             if (use_gemma4_mtp and enter_speculative_loop) {
-                mtp_activation.cached_target_choice = try self.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, mtp_hidden_source);
+                var accepted_decoder = self.physicalDecoder();
+                mtp_activation.cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, mtp_hidden_source);
             }
 
             // Speculative decode loop
@@ -5108,19 +5035,21 @@ pub const NativeGenerationPipeline = struct {
         allow_resident_greedy: bool,
     ) !PrefillOutput {
         if (prepared.plan.tokenCount() != seq_len or !decode_state.isPaged()) return error.InvalidPreparedPrompt;
-        // A chunk-sized epoch workspace cannot admit the direct full-prefix
-        // fallback. Reject unsupported routing before cache or GPU mutation.
-        if (self.prepared_qwen_prefill_chunk_rows != 0 and
-            (self.qwen_prefill_batch == null or prepared.deepstack_layer_count != 0)) return error.InvalidPreparedPrompt;
+        const route = try decoder_prefill.PositionedRoute.select(
+            self.prepared_qwen_prefill_chunk_rows,
+            self.qwen_prefill_batch != null,
+            prepared.deepstack_layer_count,
+        );
         var numerical = self.prefillRuntime(decode_state, directPrefillExecutionMutex(true, false, false, self.execution_lock));
         try numerical.resetRecurrentPrompt();
-        if (self.qwen_prefill_batch) |hook| if (prepared.deepstack_layer_count == 0) {
+        if (route == .scheduled) {
+            const hook = self.qwen_prefill_batch.?;
             var publication = StepPublication{ .scheduler = self.scheduler orelse return error.InvalidBatchDecodeState, .lease = self.scheduler_lease orelse return error.InvalidBatchDecodeState, .vocab_size = self.gpt_config.vocab_size };
             const wants_greedy = numerical.positionedWantsGreedy(decoderRouteRequest(config), allow_resident_greedy, self.prefillNeedsHostLogits(config));
             var request = try self.positionedRequest(prepared, decode_state, seq_len, wants_greedy, publication.interface());
             defer self.mergeStepExecutor(&request.executor);
             return hook.run_fn(hook.ptr, &request);
-        };
+        }
         const direct_prefill_turn_acquired = try self.beginPreparedPrefillTurn(seq_len);
         defer if (direct_prefill_turn_acquired) self.scheduler.?.finishTurn(self.scheduler_lease.?, .prefill);
         const work_trace = enableGenerationStageDebug();
@@ -5715,6 +5644,7 @@ pub const NativeGenerationPipeline = struct {
         return .{
             .observation = @import("../execution/pending_observation.zig").Source.fromSession(self.session, if (self.scheduler_lease) |lease| lease.request_id else null),
             .allocator = self.allocator,
+            .boundary = if (self.execution_cleanup_owner) |owner| owner.epoch() else null,
             .backend = &self.cb,
             .model = &self.gpt_config,
             .state = state,
@@ -5747,7 +5677,6 @@ pub const NativeGenerationPipeline = struct {
         pending.drainPrefetch();
         // A driver error may follow a committed submission. Cleanup owns the
         // lane until cancel/drain complete; only explicit false can decline.
-        errdefer pending.abort();
         if (!try pending.arm(token_ids[seq_len.* - 1], seq_len.*)) return false;
         while (tokens_generated.* < max_tokens) {
             if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated.*), @intCast(max_tokens));
@@ -5768,16 +5697,14 @@ pub const NativeGenerationPipeline = struct {
             if (next_token < 0) return error.InvalidModelOutput;
             const token: usize = @intCast(next_token);
             if (self.shouldStopOnEos(config, token, work_trace)) {
-                if (stepped) {
-                    pending.cancelPending();
-                }
+                try pending.retire();
                 finish_reason.* = "stop";
                 return true;
             }
             if (stepped) {
                 const submit_ok = try pending.submit();
                 if (!submit_ok) {
-                    pending.cancelPending();
+                    try pending.cancelPending();
                     stepped = false;
                 }
             }
@@ -5795,7 +5722,7 @@ pub const NativeGenerationPipeline = struct {
                     on_token_ctx.?,
                 );
                 if (!keep_streaming) {
-                    _ = pending.awaitToken() catch {};
+                    try pending.retire();
                     finish_reason.* = "stop";
                     return true;
                 }
@@ -5837,8 +5764,8 @@ pub const NativeGenerationPipeline = struct {
         if (max_tokens < 2) return null;
 
         const allocator = self.allocator;
-        var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
-        if (decode_runtime.kvView() == null) return null;
+        if (decode_state.kvView() == null) return null;
+        const context = self.pendingStepContext(decode_state);
         const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
         defer phase_timer.finish();
 
@@ -5868,12 +5795,7 @@ pub const NativeGenerationPipeline = struct {
                             try input_token.seed(token);
                             decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
                         }
-                        token_ids[seq_len.*] = @intCast(token);
-                        seq_len.* += 1;
-                        tokens_generated += 1;
-                        _ = try decode_runtime.appendGeneratedToken();
-                        try penalty_state.noteToken(allocator, @intCast(token));
-                        self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                        try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                         if (!try self.emitCudaPendingTokenReadbackDelta(
                             token_ids,
                             seq_len.*,
@@ -5905,12 +5827,7 @@ pub const NativeGenerationPipeline = struct {
                             try input_token.seed(token);
                             decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
                         }
-                        token_ids[seq_len.*] = @intCast(token);
-                        seq_len.* += 1;
-                        tokens_generated += 1;
-                        _ = try decode_runtime.appendGeneratedToken();
-                        try penalty_state.noteToken(allocator, @intCast(token));
-                        self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                        try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                         if (!try self.emitCudaPendingTokenReadbackDelta(
                             token_ids,
                             seq_len.*,
@@ -5965,12 +5882,7 @@ pub const NativeGenerationPipeline = struct {
                             decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
                         }
                         input_token.replace(next_token.take());
-                        token_ids[seq_len.*] = @intCast(resolved.token);
-                        seq_len.* += 1;
-                        tokens_generated += 1;
-                        _ = try decode_runtime.appendGeneratedToken();
-                        try penalty_state.noteToken(allocator, @intCast(resolved.token));
-                        self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                        try self.commitReadbackToken(context, resolved.token, token_ids, seq_len, &tokens_generated, penalty_state);
                         if (!try self.emitCudaPendingTokenReadbackDelta(
                             token_ids,
                             seq_len.*,
@@ -5996,12 +5908,7 @@ pub const NativeGenerationPipeline = struct {
                     finish_reason = "stop";
                     break;
                 }
-                token_ids[seq_len.*] = @intCast(token);
-                seq_len.* += 1;
-                tokens_generated += 1;
-                _ = try decode_runtime.appendGeneratedToken();
-                try penalty_state.noteToken(allocator, @intCast(token));
-                self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                 if (!try self.emitCudaPendingTokenReadbackDelta(
                     token_ids,
                     seq_len.*,
@@ -6017,18 +5924,13 @@ pub const NativeGenerationPipeline = struct {
                 continue;
             }
 
-            var pending = (try pending_step.Readback.begin(self.pendingStepContext(decode_state), candidate)) orelse {
+            var pending = (try pending_step.Readback.begin(context, candidate)) orelse {
                 const token = try candidate_token.resolve(allocator);
                 if (self.shouldStopOnEos(config, token, work_trace)) {
                     finish_reason = "stop";
                     break;
                 }
-                token_ids[seq_len.*] = @intCast(token);
-                seq_len.* += 1;
-                tokens_generated += 1;
-                _ = try decode_runtime.appendGeneratedToken();
-                try penalty_state.noteToken(allocator, @intCast(token));
-                self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                 if (!try self.emitCudaPendingTokenReadbackDelta(
                     token_ids,
                     seq_len.*,
@@ -6065,7 +5967,7 @@ pub const NativeGenerationPipeline = struct {
             _ = try pending.reservePosition();
             var lookahead_runtime = self.physicalDecoder();
             var lookahead_events = decoder_forward.PendingCandidateEvents{};
-            const lookahead = lookahead_runtime.pendingTensorCandidate(decode_state, .{
+            const lookahead = pending.encodeLookahead(&lookahead_runtime, .{
                 .token_ids = token_ids,
                 .sequence_length = seq_len.*,
                 .generated_tokens = tokens_generated + 1,
@@ -6078,18 +5980,16 @@ pub const NativeGenerationPipeline = struct {
                 return err;
             };
             notePendingCandidateEvents(work_trace, @intFromPtr(self), seq_len.*, true, lookahead_events);
-            if (lookahead) |next| {
-                try pending.retainLookahead(next);
-            } else if (candidate_token.tensor == null) {
+            if (!lookahead and candidate_token.tensor == null) {
                 // The graph path retired its input after the gathers. The
                 // completed scalar can seed an ordinary continuation.
                 try candidate_token.seed(token);
             }
 
+            try penalty_state.noteToken(allocator, @intCast(token));
             try pending.commit();
             uncommitted_cursor = false;
             tokens_generated += 1;
-            try penalty_state.noteToken(allocator, @intCast(token));
             self.noteDecodeProgressNoMicrobatch(tokens_generated);
 
             if (!try self.emitCudaPendingTokenReadbackDelta(
@@ -6100,7 +6000,7 @@ pub const NativeGenerationPipeline = struct {
                 on_token_ctx,
                 emitted_text,
             )) {
-                pending.discardLookahead();
+                try pending.discardLookahead();
                 candidate_token.clear();
                 finish_reason = "stop";
                 break;
@@ -6118,6 +6018,19 @@ pub const NativeGenerationPipeline = struct {
             .{ tokens_generated, finish_reason },
         );
         return .{ .tokens_generated = tokens_generated, .finish_reason = finish_reason };
+    }
+
+    fn commitReadbackToken(self: *NativeGenerationPipeline, context: pending_step.Context, token: usize, token_ids: []i64, seq_len: *usize, generated: *usize, penalties: *SamplingPenaltyState) !void {
+        const original = context.state.total_tokens;
+        errdefer if (context.state.total_tokens > original) {
+            context.state.truncateTokensWithCleanup(context.state.total_tokens - original, context.cleanup()) catch platform.inference_process_supervisor.restartWorker();
+        };
+        try context.state.appendGeneratedTokenWithCleanup(context.cleanup());
+        try penalties.noteToken(self.allocator, @intCast(token));
+        token_ids[seq_len.*] = @intCast(token);
+        seq_len.* += 1;
+        generated.* += 1;
+        self.noteDecodeProgressNoMicrobatch(generated.*);
     }
 
     fn emitCudaPendingTokenReadbackDelta(
@@ -6246,49 +6159,13 @@ pub const NativeGenerationPipeline = struct {
         return .{ .backend = &self.cb, .access = if (self.execution_lock) |mutex| self.executionAccess(mutex) else null };
     }
 
-    fn prepareCompiledGenerationRuntime(
-        self: *NativeGenerationPipeline,
-        kv_tokens_hint: usize,
-    ) !bool {
-        var decoder = self.physicalDecoder();
-        return decoder.prepareCompiledGenerationRuntime(kv_tokens_hint);
-    }
-
     fn forwardAllLogits(self: *NativeGenerationPipeline, input_ids: []const i64, batch: usize, seq_len: usize, decode_context: *const gpt_arch.DecodeContext) ![]f32 {
         return decoder_step_executor.forwardAll(&self.graphExecutionContext(), self.graph_cache, input_ids, batch, seq_len, decode_context, &decoder_runtime_debug_stats.replay_last_logits_fallbacks);
     }
 
-    const ForwardAllWithHiddenHost = decoder_forward.ForwardAllWithHiddenHost;
-
     const ForwardAllWithHiddenDevice = decoder_forward.ForwardAllWithHiddenDevice;
 
-    const ForwardHiddenDevice = decoder_forward.ForwardHiddenDevice;
-
     const Gemma4MtpActivationState = speculative_activation.State;
-
-    fn replaceGemma4MtpActivationFromPrompt(
-        self: *NativeGenerationPipeline,
-        activation: *Gemma4MtpActivationState,
-        prompt_ids: []const i64,
-        seq_len: usize,
-        source: Gemma4MtpTargetHiddenSource,
-        resident: bool,
-        draft: *const ComputeBackend,
-    ) !void {
-        return activation.replaceFromPrompt(self.physicalDecoder(), prompt_ids, seq_len, source, resident, draft, "gpt.mtp_seed_prompt_hidden");
-    }
-
-    fn replaceGemma4MtpActivationFromPrefillHidden(
-        self: *NativeGenerationPipeline,
-        activation: *Gemma4MtpActivationState,
-        hidden: ops.CT,
-        rows: usize,
-        source: Gemma4MtpTargetHiddenSource,
-        resident: bool,
-        draft: *const ComputeBackend,
-    ) !bool {
-        return activation.replaceFromPrefillHidden(self.physicalDecoder(), hidden, rows, source, resident, draft);
-    }
 
     fn cachedMtpDraftTargetEmbedding(
         self: *NativeGenerationPipeline,
@@ -6311,101 +6188,6 @@ pub const NativeGenerationPipeline = struct {
             };
         };
         return activation.cachedTargetEmbedding(self.physicalDecoder(), &draft_pipeline.gpt_config, token_id);
-    }
-
-    fn forwardAllLogitsAndHiddenHost(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardAllWithHiddenHost {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardAllLogitsAndHiddenHost(input_ids, batch, seq_len, decode_context);
-    }
-
-    fn forwardHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardHiddenDevice(input_ids, batch, seq_len, decode_context);
-    }
-
-    fn tryMetalGemmaFinalHiddenFrame(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        retained_prefix_tokens: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !?ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.tryMetalFinalHiddenFrame(input_ids, batch, seq_len, retained_prefix_tokens, decode_context);
-    }
-
-    fn forwardFinalHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        retained_prefix_tokens: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardFinalHiddenDevice(input_ids, batch, seq_len, retained_prefix_tokens, decode_context);
-    }
-
-    fn forwardMtpTargetHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-        hidden_source: Gemma4MtpTargetHiddenSource,
-        replay_label: []const u8,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardTargetHiddenDevice(input_ids, batch, seq_len, decode_context, hidden_source, replay_label);
-    }
-
-    fn forwardAllLogitsAndHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardAllWithHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardAllLogitsAndHiddenDevice(input_ids, batch, seq_len, decode_context);
-    }
-
-    fn dupeMtpTargetHiddenRow(
-        self: *NativeGenerationPipeline,
-        result: *const ForwardAllWithHiddenHost,
-        row: usize,
-        source: Gemma4MtpTargetHiddenSource,
-    ) ![]f32 {
-        var decoder = self.physicalDecoder();
-        return decoder.dupeTargetHiddenRow(result, row, source);
-    }
-
-    /// Run the forward pass through the graph IR: trace once, cache the
-    /// graph, and replay it via the interpreter on subsequent calls.
-    /// Returns logits for the last position, same as the eager path.
-    fn graphForward(
-        self: *NativeGenerationPipeline,
-        cache: *graph_mod.cache.GraphCache,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) ![]f32 {
-        var decoder = self.physicalDecoder();
-        return decoder.graphForward(cache, input_ids, batch, seq_len, decode_context);
     }
 
     fn physicalDecoder(self: *NativeGenerationPipeline) decoder_forward.Runtime {
@@ -6470,9 +6252,14 @@ pub const NativeGenerationPipeline = struct {
         gbnf_grammar: ?*grammar_mod.GbnfGrammar,
     ) !SpeculativeRoundResult {
         const allocator = self.allocator;
+        if (decode_state == draft_decode_state) return error.InvalidSpeculativeState;
         const round_start = seq_len.*;
-        var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
-        var draft_runtime = BorrowedDecodeStateRuntime.init(draft_decode_state);
+        var target_decoder = self.physicalDecoder();
+        var draft_decoder = draft_pipeline.physicalDecoder();
+        const target_start = decode_state.total_tokens;
+        const draft_start = draft_decode_state.total_tokens;
+        errdefer target_decoder.abortSuffix(decode_state, target_start) catch platform.inference_process_supervisor.restartWorker();
+        errdefer draft_decoder.abortSuffix(draft_decode_state, draft_start) catch platform.inference_process_supervisor.restartWorker();
         var round_penalties = try penalty_state.clone(allocator);
         defer round_penalties.deinit(allocator);
 
@@ -6488,7 +6275,6 @@ pub const NativeGenerationPipeline = struct {
             _ = di;
             // Run draft model forward on the last token
             const draft_seq = seq_len.* + draft_count;
-            var draft_decoder = draft_pipeline.physicalDecoder();
             var draft_logits = try draft_decoder.speculativeDraftLogits(token_ids, draft_seq, draft_decode_state);
             defer draft_logits.deinit();
 
@@ -6501,7 +6287,7 @@ pub const NativeGenerationPipeline = struct {
             draft_count += 1;
 
             // Advance draft KV cache
-            _ = try draft_runtime.appendGeneratedToken();
+            try draft_decoder.appendGenerated(draft_decode_state, 1);
         }
 
         if (draft_count == 0) return .{
@@ -6522,8 +6308,7 @@ pub const NativeGenerationPipeline = struct {
         //  and so on through seq_len+draft_count-1 which predicts the bonus token)
         const verify_seq = seq_len.* + draft_count;
 
-        var target_decoder = self.physicalDecoder();
-        var target_logits = try target_decoder.speculativeVerificationLogits(token_ids, verify_seq, draft_count, decode_state, draft_decode_state);
+        var target_logits = try target_decoder.speculativeVerificationLogits(token_ids, verify_seq, draft_count, decode_state, &draft_decoder, draft_decode_state);
         defer target_logits.deinit();
 
         const verify_result = try self.acceptVerifiedDraftTokens(
@@ -6550,20 +6335,18 @@ pub const NativeGenerationPipeline = struct {
         // Roll back to the matched draft prefix. Any correction token or bonus
         // token must be materialized separately because the verify pass only
         // wrote KV for the actual draft inputs it consumed.
-        const rollback = draft_count - matched_drafts;
-        if (rollback > 0) {
-            try decode_runtime.truncateGeneratedTokens(rollback);
-            try draft_runtime.truncateGeneratedTokens(rollback);
-        }
+        if (matched_drafts > draft_count) return error.InvalidSpeculativeState;
+        try target_decoder.truncateTo(decode_state, target_start + matched_drafts);
+        try draft_decoder.truncateTo(draft_decode_state, draft_start + matched_drafts);
 
         if (correction_added or had_bonus) {
             const accepted_seq_len = seq_len.* + accepted;
-            try self.materializeAcceptedTokenKv(token_ids, accepted_seq_len, decode_state);
-            try draft_pipeline.materializeAcceptedTokenKv(token_ids, accepted_seq_len, draft_decode_state);
+            try target_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, decode_state);
+            try draft_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, draft_decode_state);
         }
 
+        try penalty_state.noteTokens(allocator, token_ids[round_start..][0..accepted]);
         seq_len.* += accepted;
-        try penalty_state.noteTokens(allocator, token_ids[round_start..seq_len.*]);
 
         return .{
             .drafted = draft_count,
@@ -6594,7 +6377,6 @@ pub const NativeGenerationPipeline = struct {
     ) !SpeculativeRoundResult {
         const allocator = self.allocator;
         const round_start = seq_len.*;
-        var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
         var round_penalties = try penalty_state.clone(allocator);
         defer round_penalties.deinit(allocator);
 
@@ -6620,7 +6402,7 @@ pub const NativeGenerationPipeline = struct {
         const canonical_materialize_available = gemma4MtpActiveMaterializeEnabled() and
             hidden_source == .final and
             self.cb.kind() == .metal;
-        const cached_first_target_choice = if (use_greedy_device_verifier and decode_runtime.kvView() != null and gemma4MtpCachedFirstChoiceAllowed(actual_k, canonical_materialize_available))
+        const cached_first_target_choice = if (use_greedy_device_verifier and decode_state.kvView() != null and gemma4MtpCachedFirstChoiceAllowed(actual_k, canonical_materialize_available))
             mtp_activation.cached_target_choice
         else
             null;
@@ -6737,7 +6519,8 @@ pub const NativeGenerationPipeline = struct {
 
         const verify_seq = seq_len.* + draft_count;
         var target_decoder = self.physicalDecoder();
-        const verification = try target_decoder.beginPredictorVerification(decode_state, verify_seq, draft_count, entry_pending, cached_first_target_choice != null);
+        var verification = try target_decoder.beginPredictorVerification(decode_state, verify_seq, draft_count, entry_pending, cached_first_target_choice != null);
+        errdefer verification.abort(&target_decoder, mtp_activation.pendingCount()) catch platform.inference_process_supervisor.restartWorker();
         mtp_activation.cached_target_choice = null;
         const verify_len = verification.logical_rows;
         const target_query_len = verification.query_rows;
@@ -6774,22 +6557,20 @@ pub const NativeGenerationPipeline = struct {
             if (cached_first_target_choice) |cached_choice| {
                 if (draft_count == 1 and target_query_len == 1) {
                     const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-                    const canonical_result = self.materializeMtpCanonicalHidden(
+                    var canonical_decoder = self.physicalDecoder();
+                    const canonical_result = try canonical_decoder.materializeMtpCanonicalHidden(
                         token_ids,
                         verify_seq,
                         &target_ctx,
                         hidden_source,
-                    ) catch |err| {
-                        verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                        return err;
-                    };
+                    );
                     {
                         var canonical_hidden = canonical_result;
                         defer canonical_hidden.deinit();
                         mtp_activation.notePendingKvWritten();
 
                         const next_choice = canonical_hidden.greedy_token_id orelse
-                            try self.greedyTargetChoiceFromFinalHiddenDevice(canonical_hidden.hidden) orelse
+                            try canonical_decoder.greedyTargetChoiceFromFinalHiddenDevice(canonical_hidden.hidden) orelse
                             return error.UnsupportedBackend;
                         const combined_choices = [2]u32{ cached_choice, next_choice };
                         if (verify_len != combined_choices.len) return error.InvalidSpeculativeState;
@@ -6839,10 +6620,7 @@ pub const NativeGenerationPipeline = struct {
                 const target_lm_rows = verification.forward_rows;
                 const logit_base_row = target_query_len - target_lm_rows;
                 const suppress_token_ids = self.gpt_config.suppressTokenIds();
-                var target_hidden = target_decoder.forwardPredictorHidden(&verification, token_ids, hidden_source, suppress_token_ids) catch |err| {
-                    verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                    return err;
-                };
+                var target_hidden = try target_decoder.forwardPredictorHidden(&verification, token_ids, hidden_source, suppress_token_ids);
                 defer target_hidden.deinit();
                 var prepared_tail_choices = target_hidden.prepared_tail_choices;
                 target_hidden.prepared_tail_choices = null;
@@ -7073,15 +6851,13 @@ pub const NativeGenerationPipeline = struct {
 
             if (!used_fused_verify) {
                 const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-                var target_result = self.forwardAllLogitsAndHiddenDevice(
+                var verification_decoder = self.physicalDecoder();
+                var target_result = try verification_decoder.forwardAllLogitsAndHiddenDevice(
                     token_ids[verify_start..verify_seq],
                     1,
                     verify_seq,
                     &target_ctx,
-                ) catch |err| {
-                    verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                    return err;
-                };
+                );
                 defer target_result.deinit();
                 mtp_activation.notePendingKvWritten();
 
@@ -7124,15 +6900,13 @@ pub const NativeGenerationPipeline = struct {
             }
         } else if (!used_cached_first_reject) {
             const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-            var target_result = self.forwardAllLogitsAndHiddenHost(
+            var verification_decoder = self.physicalDecoder();
+            var target_result = try verification_decoder.forwardAllLogitsAndHiddenHost(
                 token_ids[verify_start..verify_seq],
                 1,
                 verify_seq,
                 &target_ctx,
-            ) catch |err| {
-                verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                return err;
-            };
+            );
             defer target_result.deinit();
             mtp_activation.notePendingKvWritten();
 
@@ -7199,10 +6973,7 @@ pub const NativeGenerationPipeline = struct {
                 mtp_profile.commit_forwards_avoided += 1;
             }
         }
-        const rollback = draft_count - matched_drafts;
-        if (rollback > 0) {
-            try decode_runtime.truncateGeneratedTokens(rollback);
-        }
+        try verification.commitMatched(&target_decoder, matched_drafts);
 
         if (verify_result.correction_added or verify_result.had_bonus) {
             if (defer_materialize) {
@@ -7228,7 +6999,8 @@ pub const NativeGenerationPipeline = struct {
                 const hidden_only_materialize = gemma4MtpHiddenOnlyMaterializeEnabled();
                 const have_predictor_activation = draft_round.next_device != null or draft_round.next_host != null;
                 if (have_predictor_activation and !(seed_requested and use_resident_draft and !defer_materialize)) {
-                    next_cached_target_choice = try self.materializeAcceptedTokenKvForMtp(token_ids, accepted_seq_len, decode_state, hidden_source);
+                    var accepted_decoder = self.physicalDecoder();
+                    next_cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, accepted_seq_len, decode_state, hidden_source);
                 } else {
                     next_cached_target_choice = try draft_round.materializeNext(token_ids, accepted_seq_len, decode_state, hidden_source, use_resident_draft, mtp_profile.sync_enabled);
                     next_cached_choice_matches_activation = next_cached_target_choice != null;
@@ -7806,48 +7578,6 @@ pub const NativeGenerationPipeline = struct {
         return false;
     }
 
-    fn materializeAcceptedTokenKv(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        total_seq_len: usize,
-        decode_state: *NativeDecodeState,
-    ) !void {
-        var decoder = self.physicalDecoder();
-        return decoder.materializeAcceptedTokenKv(token_ids, total_seq_len, decode_state);
-    }
-
-    fn greedyTargetChoiceFromFinalHiddenDevice(
-        self: *NativeGenerationPipeline,
-        final_hidden: ops.CT,
-    ) !?u32 {
-        var decoder = self.physicalDecoder();
-        return decoder.greedyTargetChoiceFromFinalHiddenDevice(final_hidden);
-    }
-
-    /// Active materialization deliberately declines long split-window contexts.
-    /// Preserve the full KV view through the existing one-token hidden path.
-    fn materializeMtpCanonicalHidden(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        total_seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-        hidden_source: Gemma4MtpTargetHiddenSource,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.materializeMtpCanonicalHidden(token_ids, total_seq_len, decode_context, hidden_source);
-    }
-
-    fn materializeAcceptedTokenKvForMtp(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        total_seq_len: usize,
-        decode_state: *NativeDecodeState,
-        hidden_source: Gemma4MtpTargetHiddenSource,
-    ) !?u32 {
-        var decoder = self.physicalDecoder();
-        return decoder.materializeAcceptedTokenKvForMtp(token_ids, total_seq_len, decode_state, hidden_source);
-    }
-
     /// Flush a pending unmaterialized token (defer-materialize fold) before
     /// entering any decode path that assumes decode_state.total_tokens ==
     /// seq_len — e.g. the mid-generation standardDecode fallbacks. Restores
@@ -7865,7 +7595,8 @@ pub const NativeGenerationPipeline = struct {
         if (mtp_activation.pendingCount() == 0) return;
         try mtp_activation.validateKvTokensInSync(decode_state, seq_len);
         const flush_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-        mtp_activation.cached_target_choice = try self.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, hidden_source);
+        var accepted_decoder = self.physicalDecoder();
+        mtp_activation.cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, hidden_source);
         mtp_activation.notePendingKvWritten();
         try mtp_activation.validateKvTokensInSync(decode_state, seq_len);
         if (mtp_profile.enabled) {
@@ -7884,12 +7615,12 @@ pub const NativeGenerationPipeline = struct {
 
     fn encodeResidentProjected(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, images: []const []const u8, limits: qwen3vl_projector.Limits) !qwen3vl_projector.ProjectedImages {
         if (self.usesPjrtSession()) return @import("../execution/media_projection.zig").patchImages(self.session.?, allocator, self.gpt_config, images, limits, self.execution_control);
-        if (comptime build_options.enable_cuda) if (self.vision_publication) |publication| {
+        if (self.vision_publication) |publication| {
             const owner = self.execution_cleanup_owner orelse return error.MissingCurrentCleanupEpoch;
             const current = @import("../execution/cleanup_context.zig").Context{ .boundary = owner.epoch(), .operation = self.cb.operationToken() };
-            const admission = qwen3vl_projector.FeaturePublicationAdmission{ .capability = try publication.bind(&self.cb, current), .expected_target = publication.target.target.cuda, .cleanup = current };
+            const admission = qwen3vl_projector.FeaturePublicationAdmission{ .capability = try publication.bind(&self.cb, current), .expected_target = publication.target.target, .cleanup = current };
             return qwen3vl_projector.encodeProjectedImagesResidentWithPublication(&self.cb, allocator, self.gpt_config, images, limits, admission);
-        };
+        }
         return qwen3vl_projector.encodeProjectedImagesResident(&self.cb, allocator, self.gpt_config, images, limits);
     }
 
@@ -7939,12 +7670,10 @@ pub const NativeGenerationPipeline = struct {
             return @min(self.max_tokens - self.generated, self.token_ids.len - self.seq_len.*);
         }
 
-        fn acceptToken(self: *@This(), token: u32) !void {
-            return self.acceptTokens(&.{token}, 0);
-        }
-
-        fn acceptTokens(self: *@This(), tokens: []const u32, reserved: usize) !void {
+        fn acceptTokens(self: *@This(), tokens: []const u32, reserved: usize, current: @import("../execution/cleanup_context.zig").Context) !void {
             var accepted = try pending_step.AcceptedTokens.init(self.work.decode_state, tokens.len, reserved);
+            accepted.current = current;
+            errdefer accepted.discardUnpublished() catch platform.inference_process_supervisor.restartWorker();
             // Publish every accepted output while the work is still borrowed;
             // enqueue exactly once, after the last accepted output. Enqueue
             // may transfer this stack continuation to an idle canceller.
@@ -7955,16 +7684,18 @@ pub const NativeGenerationPipeline = struct {
                 debugNativeWorkSelected(self.trace_enabled, self.trace_pipeline, token, stop);
                 if (stop) {
                     self.finish_reason = "stop";
+                    try accepted.discardUnpublished();
                     self.work.ready.store(true, .release);
                     return;
                 }
                 if (self.seq_len.* >= self.token_ids.len) return error.InvalidBatchDecodeState;
+                try accepted.commitNext();
                 self.token_ids[self.seq_len.*] = @intCast(token);
                 self.seq_len.* += 1;
                 self.generated += 1;
-                try accepted.commitNext();
                 self.scheduler.noteDecodeProgress(self.lease, self.generated);
                 if (self.generated >= self.max_tokens) {
+                    try accepted.discardUnpublished();
                     self.work.ready.store(true, .release);
                     return;
                 }
@@ -7990,10 +7721,10 @@ pub const NativeGenerationPipeline = struct {
         return false;
     }
 
-    fn publishGreedyToken(work: *PendingDecodeBatchWork, token: u32) void {
+    fn publishGreedyToken(work: *PendingDecodeBatchWork, token: u32, current: @import("../execution/cleanup_context.zig").Context) void {
         if (cancelledDecodeWork(work)) return;
         if (pendingSequence(work)) |sequence| {
-            sequence.acceptToken(token) catch |err| {
+            sequence.acceptTokens(&.{token}, 0, current) catch |err| {
                 work.failure = err;
                 work.ready.store(true, .release);
             };
@@ -8134,7 +7865,6 @@ pub const NativeGenerationPipeline = struct {
             .io = self.io orelse return error.MissingIo,
             .control = self.execution_control,
             .continuation = self.continuationControl(),
-            .chunk_rows = self.prepared_qwen_prefill_chunk_rows,
             .wants_greedy = wants_greedy,
             .executor = self.stepExecutor(),
             .publication = publication,
@@ -8227,12 +7957,13 @@ pub const NativeGenerationPipeline = struct {
     }
 
     const SuccessfulStepPublisher = struct {
+        current: @import("../execution/cleanup_context.zig").Context = .{},
         vocab_size: usize,
         greedy_tokens: ?[]const u32 = null,
         packed_greedy_tokens: ?[]const u32 = null,
         prefix_logits_layout: PrefixLogitsLayout = .all_host_rows,
         second_greedy_tokens: ?[]const u32 = null,
-        logits: ?[]const f32,
+        logits: ?[]f32,
         max_query_seq_len: usize,
 
         last_rows_only: bool = false,
@@ -8246,7 +7977,7 @@ pub const NativeGenerationPipeline = struct {
                 }
             }
             if (self.packed_greedy_tokens) |tokens| {
-                dispatchPackedGreedyResultsWithLayout(self.vocab_size, claimed, self.logits, tokens, self.prefix_logits_layout);
+                dispatchPackedGreedyResultsWithLayout(self.vocab_size, claimed, self.logits, tokens, self.prefix_logits_layout, self.current);
                 return;
             }
             if (self.greedy_tokens) |tokens| {
@@ -8267,15 +7998,15 @@ pub const NativeGenerationPipeline = struct {
                         var choices: [max_gpu_token_burst_width]u32 = undefined;
                         choices[0] = token;
                         for (1..count) |step| choices[step] = second[(step - 1) * claimed.len + row];
-                        sequence.acceptTokens(choices[0..count], count - 1) catch |err| {
+                        sequence.acceptTokens(choices[0..count], count - 1, self.current) catch |err| {
                             work.failure = err;
                             work.ready.store(true, .release);
                         };
-                    } else publishGreedyToken(work, token);
+                    } else publishGreedyToken(work, token, self.current);
                 }
                 return;
             }
-            dispatchStepLogitsLayout(self.vocab_size, claimed, self.logits, self.max_query_seq_len, self.last_rows_only);
+            dispatchStepLogitsLayout(self.vocab_size, claimed, self.logits, self.max_query_seq_len, self.last_rows_only, self.current);
         }
     };
 
@@ -8289,13 +8020,14 @@ pub const NativeGenerationPipeline = struct {
             return .{ .ptr = self, .publish_fn = publish };
         }
 
-        fn publish(raw: *anyopaque, claimed: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!StepForwardResult) void {
+        fn publish(raw: *anyopaque, claimed: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!StepForwardResult, current: @import("../execution/cleanup_context.zig").Context) void {
             const self: *StepPublication = @ptrCast(@alignCast(raw));
             const result = outcome catch |err| {
                 completeClaimedStepBeforePublish(self.scheduler, self.lease, claimed, FailedStepPublisher{ .err = err });
                 return;
             };
             completeClaimedStepBeforePublish(self.scheduler, self.lease, claimed, SuccessfulStepPublisher{
+                .current = current,
                 .vocab_size = self.vocab_size,
                 .logits = result.logits,
                 .greedy_tokens = result.greedy_tokens,
@@ -8337,17 +8069,17 @@ pub const NativeGenerationPipeline = struct {
     fn dispatchStepLogits(
         vocab_size: usize,
         claimed: []const runtime.scheduler.native_generate.StepItem,
-        logits: ?[]const f32,
+        logits: ?[]f32,
         max_query_seq_len: usize,
     ) void {
-        dispatchStepLogitsLayout(vocab_size, claimed, logits, max_query_seq_len, false);
+        dispatchStepLogitsLayout(vocab_size, claimed, logits, max_query_seq_len, false, .{});
     }
 
     fn dispatchPackedGreedyResults(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, tokens: []const u32) void {
-        dispatchPackedGreedyResultsWithLayout(vocab_size, claimed, logits, tokens, .all_host_rows);
+        dispatchPackedGreedyResultsWithLayout(vocab_size, claimed, logits, tokens, .all_host_rows, .{});
     }
 
-    fn dispatchPackedGreedyResultsWithLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, tokens: []const u32, layout: PrefixLogitsLayout) void {
+    fn dispatchPackedGreedyResultsWithLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, tokens: []const u32, layout: PrefixLogitsLayout, current: @import("../execution/cleanup_context.zig").Context) void {
         var prefills: usize = 0;
         var valid = tokens.len == claimed.len;
         for (claimed) |item| switch (item.phase) {
@@ -8379,7 +8111,7 @@ pub const NativeGenerationPipeline = struct {
         }
         var row: usize = 0;
         for (claimed, tokens) |item, token| switch (item.phase) {
-            .decode => publishGreedyToken(@ptrCast(@alignCast(item.work_ptr)), token),
+            .decode => publishGreedyToken(@ptrCast(@alignCast(item.work_ptr)), token, current),
             .prefill => {
                 const work: *PendingPrefillBatchWork = @ptrCast(@alignCast(item.work_ptr));
                 if (work.wants_greedy) {
@@ -8397,7 +8129,7 @@ pub const NativeGenerationPipeline = struct {
         };
     }
 
-    fn dispatchStepLogitsLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, max_query_seq_len: usize, last_rows_only: bool) void {
+    fn dispatchStepLogitsLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]f32, max_query_seq_len: usize, last_rows_only: bool, current: @import("../execution/cleanup_context.zig").Context) void {
         const logits_buf = logits orelse {
             for (claimed) |item| {
                 switch (item.phase) {
@@ -8428,16 +8160,9 @@ pub const NativeGenerationPipeline = struct {
                         continue;
                     };
                     if (pendingSequence(work)) |sequence| {
-                        const allocator = work.allocator;
-                        const masked = allocator.dupe(f32, slice) catch |err| {
-                            work.failure = err;
-                            work.ready.store(true, .release);
-                            continue;
-                        };
-                        applySuppressTokenMask(masked, sequence.model_config.suppressTokenIds());
-                        const token = activations.argmax(masked);
-                        allocator.free(masked);
-                        publishGreedyToken(work, @intCast(token));
+                        // Each ordinal owns a disjoint row until publication returns.
+                        const token = activations.argmaxSuppressedInPlace(slice, sequence.model_config.suppressTokenIds());
+                        publishGreedyToken(work, @intCast(token), current);
                         continue;
                     }
                     if (work.allocator.dupe(f32, slice)) |buf| {
@@ -8649,6 +8374,11 @@ pub fn validateNativeGenerationPromptTokenCount(
     if (prompt_tokens > limit) return error.PromptTooLong;
 }
 
+pub fn encodeNativePromptWithMarkers(tokenizer: tokenizer_mod.Tokenizer, allocator: std.mem.Allocator, prompt: []const u8, limit: usize, add_bos: bool, bos: []const u8, markers: ?QwenImageMarkers) !tokenizer_mod.EncodeResult {
+    if (markers) |ids| return encodeQwenPromptWithImagePlaceholders(tokenizer, allocator, prompt, limit, add_bos, bos, ids);
+    return encodeNativeGenerationPrompt(tokenizer, allocator, prompt, limit, add_bos, bos);
+}
+
 /// Encode one native-generation prompt without silently dropping tokens at the
 /// model boundary. The extra slot distinguishes an exact fit from overflow.
 pub fn encodeNativeGenerationPrompt(
@@ -8661,14 +8391,7 @@ pub fn encodeNativeGenerationPrompt(
 ) !tokenizer_mod.EncodeResult {
     if (prompt_token_limit == 0) return error.PromptTooLong;
     const detection_limit = std.math.add(usize, prompt_token_limit, 1) catch prompt_token_limit;
-    var encoded = try encodePromptForGeneration(
-        tokenizer,
-        allocator,
-        prompt,
-        detection_limit,
-        add_bos_token,
-        bos_token,
-    );
+    var encoded = try tokenizer.encodeForGenerationUnpadded(allocator, prompt, detection_limit, shouldAddBosToken(prompt, add_bos_token, bos_token));
     errdefer encoded.deinit();
 
     var token_count: usize = 0;
@@ -8690,9 +8413,9 @@ fn encodeQwenPromptWithImagePlaceholders(
     max_length: usize,
     add_bos_token: bool,
     bos_token: []const u8,
-    config: gpt_mod.Config,
+    markers: QwenImageMarkers,
 ) !tokenizer_mod.EncodeResult {
-    const marker = "<start_of_image>";
+    const marker = QwenImageMarkers.literal;
     var ids = std.ArrayListUnmanaged(i32).empty;
     errdefer ids.deinit(allocator);
 
@@ -8709,7 +8432,7 @@ fn encodeQwenPromptWithImagePlaceholders(
             if (first_text) bos_token else "",
         );
         first_text = false;
-        try appendQwenVisualPlaceholderTokens(allocator, &ids, max_length, config);
+        try appendQwenVisualPlaceholderTokens(allocator, &ids, max_length, markers);
         read_pos = idx + marker.len;
     }
 
@@ -8724,6 +8447,7 @@ fn encodeQwenPromptWithImagePlaceholders(
     );
 
     const mask = try allocator.alloc(i32, ids.items.len);
+    errdefer allocator.free(mask);
     @memset(mask, 1);
     return .{
         .ids = try ids.toOwnedSlice(allocator),
@@ -8755,16 +8479,16 @@ fn appendQwenVisualPlaceholderTokens(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(i32),
     max_length: usize,
-    config: gpt_mod.Config,
+    markers: QwenImageMarkers,
 ) !void {
-    if (config.image_token_index < 0) return error.InvalidMultimodalConfig;
+    if (markers.image < 0) return error.InvalidMultimodalConfig;
     const needed: usize = 1 +
-        (if (config.boi_token_index >= 0) @as(usize, 1) else 0) +
-        (if (config.eoi_token_index >= 0) @as(usize, 1) else 0);
+        (if (markers.start >= 0) @as(usize, 1) else 0) +
+        (if (markers.end >= 0) @as(usize, 1) else 0);
     if (out.items.len + needed > max_length) return error.PromptTooLong;
-    if (config.boi_token_index >= 0) try out.append(allocator, config.boi_token_index);
-    try out.append(allocator, config.image_token_index);
-    if (config.eoi_token_index >= 0) try out.append(allocator, config.eoi_token_index);
+    if (markers.start >= 0) try out.append(allocator, markers.start);
+    try out.append(allocator, markers.image);
+    if (markers.end >= 0) try out.append(allocator, markers.end);
 }
 
 test "completed streaming fallback emits full text exactly once when callback stops" {
@@ -8891,6 +8615,32 @@ test "Qwen3-VL media admission uses exact image geometry before scheduling" {
     );
 }
 
+test "Qwen fallback admission budgets actual ordered visual rows" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "preprocessor_config.json", .data = "{}" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+
+    var header: [24]u8 = @splat(0);
+    @memcpy(header[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, header[8..12], 13, .big);
+    @memcpy(header[12..16], "IHDR");
+    std.mem.writeInt(u32, header[16..20], 56, .big);
+    std.mem.writeInt(u32, header[20..24], 56, .big);
+
+    const messages = [_]Message{.{
+        .role = "user",
+        .content = "compare",
+        .image_bytes = &.{&header},
+        .content_parts = &.{ .{ .image = 0 }, .{ .text = "compare" }, .{ .image = 0 } },
+    }};
+    const admission = try nativeGenerationMediaAdmission(a, path, &messages, .{ .family = .qwen3_5 });
+    try std.testing.expectEqual(@as(usize, 10), admission.token_allowance);
+    try std.testing.expect(admission.host_scratch_bytes > 0);
+}
+
 test "encodePromptForGeneration does not duplicate literal bos prefix" {
     const allocator = std.testing.allocator;
     const tokenizer_json =
@@ -8915,6 +8665,13 @@ test "encodePromptForGeneration does not duplicate literal bos prefix" {
     try std.testing.expectEqual(@as(i32, 2), encoded.ids[0]);
     try std.testing.expectEqual(@as(i32, 3), encoded.ids[1]);
     try std.testing.expectEqual(@as(i32, 0), encoded.attention_mask[2]);
+
+    var storage: [32 * 1024]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+    var compact = try encodeNativeGenerationPrompt(tok.tokenizer(), fixed.allocator(), "<bos>Hello", 259072, true, "<bos>");
+    defer compact.deinit();
+    try std.testing.expectEqualSlices(i32, &.{ 2, 3 }, compact.ids);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 1 }, compact.attention_mask);
 
     try std.testing.expectError(
         error.PromptTooLong,
@@ -9637,7 +9394,7 @@ test "dispatchStepLogits dupes per-item rows and respects wants_last_logits" {
     // floats. The dispatch reads the (query_sequence_len - 1)th row.
     const vocab_size: usize = 2;
     const max_query: usize = 2;
-    const logits = [_]f32{
+    var logits = [_]f32{
         // Item 0 (decode, q=1) → row 0 starts at 0; (q-1) = 0
         10, 11, 0,  0,
         // Item 1 (prefill q=2, wants logits) → (q-1)=1 → row at idx*max_query + 1 = 3
@@ -9695,7 +9452,7 @@ test "dispatchStepLogits records dupe failure per-work without aborting peers" {
     defer if (dec_c.logits) |buf| allocator.free(buf);
 
     const vocab_size: usize = 2;
-    const logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
     const items = [_]runtime.scheduler.native_generate.StepItem{
         .{ .work_ptr = @ptrCast(&dec_a), .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 1, .kv_sequence_len = 1, .kv_position_offset = 0 },
         .{ .work_ptr = @ptrCast(&dec_b), .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 1, .kv_sequence_len = 1, .kv_position_offset = 0 },
@@ -10958,7 +10715,7 @@ test "speculative draft A4B multi-row verification fails before target state mut
     var blocked_runtime = BorrowedDecodeStateRuntime.init(&blocked_state);
     try std.testing.expectError(
         error.Gemma4A4bMetalSpeculativeVerificationNotQualified,
-        reserveSpeculativeTargetVerification(&blocked_runtime, .metal, a4b_config, 5, 4),
+        reserveSpeculativeTargetVerification(&blocked_runtime, .metal, a4b_config, 5, 4, .{}),
     );
     try std.testing.expectEqual(@as(usize, 2), blocked_state.total_tokens);
 
@@ -10966,7 +10723,7 @@ test "speculative draft A4B multi-row verification fails before target state mut
     defer allowed_state.deinit();
     try allowed_state.notePrefill(2);
     var allowed_runtime = BorrowedDecodeStateRuntime.init(&allowed_state);
-    try reserveSpeculativeTargetVerification(&allowed_runtime, .cuda, a4b_config, 5, 4);
+    try reserveSpeculativeTargetVerification(&allowed_runtime, .cuda, a4b_config, 5, 4, .{});
     try std.testing.expectEqual(@as(usize, 6), allowed_state.total_tokens);
 
     if (comptime !build_options.enable_native) return;
@@ -10989,7 +10746,7 @@ test "speculative draft A4B multi-row verification fails before target state mut
     var draft_state = NativeDecodeState.initContiguous(std.testing.allocator);
     defer draft_state.deinit();
     try draft_state.notePrefill(3);
-    try std.testing.expectError(error.Gemma4A4bMetalSpeculativeVerificationNotQualified, decoder.speculativeVerificationLogits(&.{ 0, 0, 0 }, 3, 1, &blocked_state, &draft_state));
+    try std.testing.expectError(error.Gemma4A4bMetalSpeculativeVerificationNotQualified, decoder.speculativeVerificationLogits(&.{ 0, 0, 0 }, 3, 1, &blocked_state, &decoder, &draft_state));
     try std.testing.expectEqual(@as(usize, 2), blocked_state.total_tokens);
     try std.testing.expectEqual(@as(usize, 2), draft_state.total_tokens);
 }
@@ -11064,6 +10821,29 @@ test "cuda prefill first token path supports multi-token pure greedy generation"
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.native, true, false, true));
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.metal, true, false, true));
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.cuda, true, false, false));
+}
+
+test "pending readback penalty allocation failure leaves the unpublished KV and token cursor unchanged" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var pipeline = model.pipeline(failing.allocator(), .{});
+    var state = NativeDecodeState.initContiguous(a);
+    defer state.deinit();
+    try state.notePrefill(1);
+    var tokens = [_]i64{ 4, -1 };
+    var length: usize = 1;
+    var generated: usize = 0;
+    var penalties = SamplingPenaltyState.init(true);
+    defer penalties.deinit(failing.allocator());
+    try std.testing.expectError(error.OutOfMemory, pipeline.commitReadbackToken(pipeline.pendingStepContext(&state), 7, &tokens, &length, &generated, &penalties));
+    try std.testing.expectEqual(@as(usize, 1), state.total_tokens);
+    try std.testing.expectEqual(@as(usize, 1), length);
+    try std.testing.expectEqual(@as(usize, 0), generated);
+    try std.testing.expectEqual(@as(i64, -1), tokens[1]);
 }
 
 test "cuda pending token readback owns the eligible prefill result" {
@@ -12947,20 +12727,19 @@ test "qwen image placeholders encode from config token ids" {
     };
 
     var byte_tokenizer = ByteTokenizer{};
-    var encoded = try encodeQwenPromptWithImagePlaceholders(
-        byte_tokenizer.tokenizer(),
-        allocator,
-        "User: <start_of_image>Read",
-        128,
-        true,
-        "",
-        .{
-            .image_token_index = 248056,
-            .boi_token_index = 248053,
-            .eoi_token_index = 248054,
-        },
-    );
+    const cfg = gpt_mod.Config{ .family = .qwen3_5, .image_token_index = 248056, .boi_token_index = 248053, .eoi_token_index = 248054 };
+    const prompt = "User: <start_of_image>Read";
+    const markers = QwenImageMarkers.forPrompt(cfg, prompt) orelse return error.MissingQwenMarkers;
+    try std.testing.expect(QwenImageMarkers.forPrompt(cfg, "<|vision_start|><|image_pad|><|vision_end|>") == null);
+    var encoded = try encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, prompt, 128, true, "", markers);
     defer encoded.deinit();
+    const pre = PreEncodedPrompt{ .ids = encoded.ids, .attention_mask = encoded.attention_mask, .prompt_token_limit = 128, .qwen_markers = markers };
+    try std.testing.expect(pre.matches(128, markers));
+    try std.testing.expect(!pre.matches(127, markers));
+    try std.testing.expect(!pre.matches(128, null));
+    var other = markers;
+    other.image += 1;
+    try std.testing.expect(!pre.matches(128, other));
 
     try std.testing.expectEqual(@as(i32, 101), encoded.ids[0]);
     try std.testing.expectEqual(@as(i32, 'U'), encoded.ids[1]);
@@ -12968,6 +12747,14 @@ test "qwen image placeholders encode from config token ids" {
     try std.testing.expectEqual(@as(i32, 248056), encoded.ids[8]);
     try std.testing.expectEqual(@as(i32, 248054), encoded.ids[9]);
     try std.testing.expectEqual(@as(i32, 'R'), encoded.ids[10]);
+
+    const adjacent = "<start_of_image><start_of_image>";
+    var exact = try encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, adjacent, 7, true, "", markers);
+    defer exact.deinit();
+    try std.testing.expectEqualSlices(i32, &.{ 101, markers.start, markers.image, markers.end, markers.start, markers.image, markers.end }, exact.ids);
+    try std.testing.expectError(error.PromptTooLong, encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, adjacent, 6, true, "", markers));
+    try std.testing.expectError(error.PromptTooLong, encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, "<start_of_image>X", 3, false, "", markers));
+    try std.testing.expectError(error.InvalidMultimodalConfig, encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, "<start_of_image>", 3, false, "", .{ .image = -1, .start = -1, .end = -1 }));
 }
 
 fn collectImagesInPromptOrder(allocator: std.mem.Allocator, messages: []const Message) ![]const []const u8 {
@@ -13240,7 +13027,8 @@ test "graph forward executes the decoder once on cache miss and hit" {
         Probe.calls = 0;
         var prepared: ?*@import("../execution/executable.zig").Executable = null;
         for (0..2) |iteration| {
-            const actual = try pipeline.graphForward(&cache, &.{ 0, 1 }, 1, 2, &context);
+            var test_decoder = pipeline.physicalDecoder();
+            const actual = try test_decoder.graphForward(&cache, &.{ 0, 1 }, 1, 2, &context);
             defer a.free(actual);
             if (wrapped) try std.testing.expectEqual(iteration + 1, Probe.calls);
             const current = cache.specializations.entries.items[0].single_device_executable.?;
@@ -13354,7 +13142,8 @@ test "MTP canonical hidden falls back when the active backend route is unavailab
     try model.putWeight(a, "model.embed_tokens.weight", &.{ 2, 4 }, &.{ 0, 0, 0, 0, 1, 2, 3, 4 });
     var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .vocab_size = 2, .num_hidden_layers = 0, .position_encoding = .rope });
     const context = gpt_arch.DecodeContext{ .attention_mode = .full_recompute, .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 };
-    var result = try pipeline.materializeMtpCanonicalHidden(&.{1}, 1, &context, .final);
+    var test_decoder = pipeline.physicalDecoder();
+    var result = try test_decoder.materializeMtpCanonicalHidden(&.{1}, 1, &context, .final);
     defer result.deinit();
     const values = try pipeline.cb.toFloat32(result.hidden, a);
     defer a.free(values);
@@ -14039,7 +13828,8 @@ test "LightOnOCR3 GPU token burst publishes widths two through eight with EOS le
             const accepted: usize = if (scenario == 0 or scenario == 4) 0 else if (scenario == 1 or scenario == 7) width - 1 else if (scenario == 5) 1 else if (scenario == 6) width / 2 else width;
             try std.testing.expectEqual(@as(usize, 6) + accepted, len);
             try std.testing.expectEqual(@as(usize, 1) + accepted, sequence.generated);
-            try std.testing.expectEqual(@as(usize, 6 + width - 1 + @intFromBool(accepted == width)), state.total_tokens);
+            try std.testing.expectEqual(@as(usize, 6 + accepted), state.total_tokens);
+            try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
             for (0..accepted) |i| try std.testing.expectEqual(@as(i64, @intCast(11 + i)), tokens[6 + i]);
             try std.testing.expectEqual(@as(i64, -1), tokens[len]);
             if (scenario == 3) {
@@ -14074,7 +13864,7 @@ test "LightOnOCR3 packed last logits publish independent rows for unequal query 
         .{ .work_ptr = &prefill, .phase = .prefill, .query_sequence_len = 554, .total_sequence_len = 554, .kv_sequence_len = 0, .kv_position_offset = 0 },
     };
     var logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &logits, 555, true);
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &logits, 555, true, .{});
     logits[0] = 99;
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3 }, decode.logits.?);
     try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6 }, prefill.logits.?);
@@ -14086,7 +13876,8 @@ test "LightOnOCR3 packed last logits publish independent rows for unequal query 
     decode.ready.store(false, .release);
     prefill.ready.store(false, .release);
 
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 7, 8, 9 }, 555, true);
+    var short_row = [_]f32{ 7, 8, 9 };
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &short_row, 555, true, .{});
     try std.testing.expectEqualSlices(f32, &.{ 7, 8, 9 }, decode.logits.?);
     try std.testing.expectEqual(error.InvalidBatchDecodeState, prefill.failure.?);
     try std.testing.expect(prefill.logits == null and prefill.ready.load(.acquire));
@@ -14294,33 +14085,32 @@ test "LightOnOCR3 CUDA wide graph contexts own explicit unequal page positions t
     }
     try std.testing.expectError(error.InvalidPackedQueryShape, buildOwnedMixedBatchDecodeContextLayout(a, &items, null, &lengths));
     for ([_]usize{ 66, 128 }) |rows| {
-        const bytes = 128 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.Qwen35LinearCache) + 3 * @sizeOf(u32)) + 128;
-        var metadata: [bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&metadata);
-        var owned = try buildOwnedLightOnGraphDecodeContext(fba.allocator(), items[0..rows], lengths[0..rows]);
-        defer owned.deinit();
-        try std.testing.expectEqual(rows, owned.context.query_sequence_len);
-        try std.testing.expectEqual(rows, owned.context.kv_batch.?.len);
-        try std.testing.expectEqualSlices(usize, lengths[0..rows], owned.context.packed_query_lengths.?);
+        var workspace: decode_batch.PackedDecodeWorkspace = .{};
+        const context = try workspace.build(items[0..rows]);
+        try std.testing.expectEqual(rows, context.query_sequence_len);
+        try std.testing.expectEqual(rows, context.kv_batch.?.len);
+        try std.testing.expectEqualSlices(usize, lengths[0..rows], context.packed_query_lengths.?);
         for (0..3) |axis| for (0..rows) |i| {
-            try std.testing.expectEqual(@as(u32, @intCast(4 + i % 3 - 1 + 100 + i)), owned.context.mrope_positions.?[axis * rows + i]);
+            try std.testing.expectEqual(@as(u32, @intCast(4 + i % 3 - 1 + 100 + i)), context.mrope_positions.?[axis * rows + i]);
         };
         @memset(&states[0].qwen3vl_decode_positions, 99999);
-        try std.testing.expectEqual(@as(u32, 103), owned.context.mrope_positions.?[0]);
+        try std.testing.expectEqual(@as(u32, 103), context.mrope_positions.?[0]);
     }
 }
 
-test "LightOnOCR3 CUDA prepared prefill greedy eligibility preserves sampled constrained and raw output requests" {
+test "LightOnOCR3 prepared prefill greedy eligibility preserves sampled constrained and raw output requests" {
     const model = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
-    try std.testing.expect(shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, true, false, true));
-    for ([_]ops.BackendKind{ .native, .metal }) |backend| try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, false, true));
-    for ([_]GenerationConfig{ .{ .temperature = 0.2 }, .{ .grammar = "json" }, .{ .repetition_penalty = 1.1 }, .{ .presence_penalty = 1 }, .{ .kv_cache_mode = .select_v1 }, .{ .cache_compaction_ratio = 0.5 } }) |config| try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, config, true, false, true));
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, false, false, true));
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, true, true, true));
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, true, false, false));
+    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.native, model, .{}, true, false, true));
     var softcap = model;
     softcap.final_logit_softcapping = 10;
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, softcap, .{}, true, false, true));
+    for ([_]ops.BackendKind{ .metal, .cuda }) |backend| {
+        try std.testing.expect(shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, false, true));
+        for ([_]GenerationConfig{ .{ .temperature = 0.2 }, .{ .grammar = "json" }, .{ .repetition_penalty = 1.1 }, .{ .presence_penalty = 1 }, .{ .kv_cache_mode = .select_v1 }, .{ .cache_compaction_ratio = 0.5 } }) |config| try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, config, true, false, true));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, false, false, true));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, true, true));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, false, false));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, softcap, .{}, true, false, true));
+    }
 }
 
 test "LightOnOCR3 packed prefix publication separates device choices host logits and intermediate chunks" {
@@ -14567,79 +14357,14 @@ test "physical materialization rolls back paged KV reservations on failed forwar
     var draft_state = NativeDecodeState.initPaged(a, &manager, pool, null);
     defer draft_state.deinit();
     try draft_state.notePrefill(3);
-    try std.testing.expectError(error.MissingWeight, decoder.speculativeVerificationLogits(&ids, 3, 1, &state, &draft_state));
+    try std.testing.expectError(error.MissingWeight, decoder.speculativeVerificationLogits(&ids, 3, 1, &state, &decoder, &draft_state));
     try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
     try std.testing.expectEqual(@as(usize, 2), draft_state.total_tokens);
     try std.testing.expectEqual(@as(usize, 2), manager.tokenCount(state.sequence_id.?).?);
     try std.testing.expectEqual(@as(usize, 2), manager.tokenCount(draft_state.sequence_id.?).?);
 }
 
-test "pipelined decode arm enters the actual published execution lane" {
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const Probe = struct {
-        lane: *execution_control_mod.ExecutionLane,
-        mutex: *std.atomic.Mutex,
-        entered: bool = false,
-        lane_owned: bool = false,
-        mutex_owned: bool = false,
-        fn kind(_: *anyopaque) ops.BackendKind {
-            return .metal;
-        }
-        fn weight(_: *anyopaque, _: []const u8) !ops.CT {
-            return @ptrFromInt(8);
-        }
-        fn free(_: *anyopaque, _: ops.CT) void {}
-        fn drain(_: *anyopaque, _: usize) void {}
-        fn decode(raw: *anyopaque, request: *const ops.DecoderRuntimeDecodeRequest) !bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (request.phase != .submit_only) return error.UnexpectedTestDecodePhase;
-            self.entered = true;
-            self.lane_owned = self.lane.owned;
-            self.mutex_owned = !self.mutex.tryLock();
-            if (!self.mutex_owned) self.mutex.unlock();
-            // Exit before any numerical submission. This is the real method's
-            // real backend callback boundary, with bounded CPU fault injection.
-            return error.InjectedPipelinedArmFailure;
-        }
-    };
-    var lane = execution_control_mod.ExecutionLane{};
-    var mutex: std.atomic.Mutex = .unlocked;
-    var probe = Probe{ .lane = &lane, .mutex = &mutex };
-    var table = @import("../ops/native_compute.zig").vtable_impl;
-    table.backendKind = Probe.kind;
-    table.getWeight = Probe.weight;
-    table.getEmbeddingWeight = Probe.weight;
-    table.freeTensor = Probe.free;
-    table.drainPrefetchBudget = Probe.drain;
-    table.regions.decoder.decode = Probe.decode;
-    var pipeline = NativeGenerationPipeline{
-        .allocator = std.testing.allocator,
-        .cb = .{ .ptr = &probe, .vtable = &table },
-        .gpt_config = .{ .family = .gemma, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .intermediate_size = 8, .vocab_size = 16, .ple_hidden_size = 1 },
-        .tokenizer = undefined,
-        .execution_lock = &mutex,
-        .execution_gate = &lane,
-    };
-    var state = NativeDecodeState.initContiguous(std.testing.allocator);
-    defer state.deinit();
-    try state.notePrefill(2);
-    state.kv_view = .{ .sequence_id = 0, .pool_id = 0, .logical_block_count = 1, .tail_tokens = 2, .token_count = 2, .position_offset = 0 };
-    var tokens = [_]i64{ 1, 2, 0, 0 };
-    var length: usize = 2;
-    var generated: usize = 0;
-    var reason: []const u8 = "length";
-    var penalty = SamplingPenaltyState.init(false);
-    defer penalty.deinit(std.testing.allocator);
-    try std.testing.expectError(error.InjectedPipelinedArmFailure, pipeline.runPipelinedGreedyTail(&tokens, &length, &state, .{}, &penalty, 2, 2, null, null, null, &generated, &reason, false));
-    try std.testing.expect(probe.entered);
-    try std.testing.expect(probe.lane_owned);
-    try std.testing.expect(probe.mutex_owned);
-    try std.testing.expect(!lane.owned);
-    try std.testing.expect(mutex.tryLock());
-    mutex.unlock();
-}
-
-test "pipelined arm error cannot decline after a possible committed submission" {
+test "pipelined arm enters the execution lane and propagates a possible committed submission" {
     try expectPipelinedCommittedFault(.arm);
 }
 test "pipelined step error cancels and drains before releasing its lane" {
@@ -14665,7 +14390,7 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
         awaits_after_failure: usize = 0,
         replays_after_failure: usize = 0,
         injected: bool = false,
-        cleanup_owned_lane: bool = true,
+        callbacks_owned_lane: bool = true,
         fn kind(_: *anyopaque) ops.BackendKind {
             return .metal;
         }
@@ -14674,10 +14399,10 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
         }
         fn free(_: *anyopaque, _: ops.CT) void {}
         fn drain(_: *anyopaque, _: usize) void {}
-        fn checkCleanup(self: *@This()) void {
+        fn checkLane(self: *@This()) void {
             const acquired = self.mutex.tryLock();
             if (acquired) self.mutex.unlock();
-            self.cleanup_owned_lane = self.cleanup_owned_lane and self.lane.owned and !acquired;
+            self.callbacks_owned_lane = self.callbacks_owned_lane and self.lane.owned and !acquired;
         }
         fn decode(raw: *anyopaque, request: *const ops.DecoderRuntimeDecodeRequest) !bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -14688,6 +14413,7 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
             request.output_token_ids[0] = 7;
             switch (request.phase) {
                 .submit_only => {
+                    self.checkLane();
                     self.arms += 1;
                     if (self.mode == .arm or (self.mode == .rearm and self.arms == 2)) {
                         self.injected = true; // Simulate a driver returning after possible commit.
@@ -14711,11 +14437,11 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
                 },
                 .cancel_pending => {
                     self.cancels += 1;
-                    self.checkCleanup();
+                    self.checkLane();
                 },
                 .await_only => if (self.injected) {
                     self.awaits_after_failure += 1;
-                    self.checkCleanup();
+                    self.checkLane();
                 },
                 else => return error.UnexpectedTestDecodePhase,
             }
@@ -14755,7 +14481,7 @@ fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
     try std.testing.expectEqual(@as(usize, 0), probe.replays_after_failure);
     try std.testing.expectEqual(@as(usize, 1), probe.cancels);
     try std.testing.expectEqual(@as(usize, 1), probe.awaits_after_failure);
-    try std.testing.expect(probe.cleanup_owned_lane);
+    try std.testing.expect(probe.callbacks_owned_lane);
     try std.testing.expect(!lane.owned);
     try std.testing.expect(mutex.tryLock());
     mutex.unlock();
@@ -15176,12 +14902,13 @@ test "generation audio PCM follows content part order and validates alignment" {
     try std.testing.expectError(error.InvalidMessageAudioIndex, collectAudioInPromptOrder(a, &.{message}));
 }
 
-test "LightOn cold pinned patch hint matches actual prompt limited temporal array and text stays allocation free" {
+test "LightOn cold pinned patch hint reuses admitted image geometry and matches the prompt limited spatial upload" {
     const a = std.testing.allocator;
     var cfg = try gpt_mod.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     cfg.max_position_embeddings = 1024;
     var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try std.testing.expectEqual(@as(usize, 0), try nativeCudaPinnedPatchUploadBytes(fail.allocator(), "missing-must-not-be-read", cfg, &.{.{ .role = "user", .content = "text only" }}, 128));
+    const text = try nativeGenerationMediaAdmissionForBackend(fail.allocator(), "missing-must-not-be-read", &.{.{ .role = "user", .content = "text only" }}, cfg, .cuda, null);
+    try std.testing.expectEqual(@as(usize, 0), (try text.residentImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes);
     try std.testing.expect(!fail.has_induced_failure);
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -15190,23 +14917,23 @@ test "LightOn cold pinned patch hint matches actual prompt limited temporal arra
     defer a.free(model_dir);
     const image = @embedFile("../models/testdata/lightonocr3/invoice.png");
     const messages = [_]Message{.{ .role = "user", .content = "read", .image_bytes = &.{ image, image }, .content_parts = &.{ .{ .image = 0 }, .{ .image = 1 }, .{ .text = "read" } } }};
-    const bytes = try nativeCudaPinnedPatchUploadBytes(a, model_dir, cfg, &messages, 128);
-    var limits = try qwenVisionLimits(a, model_dir, cfg);
+    const media = try nativeGenerationMediaAdmissionForBackend(a, model_dir, &messages, cfg, .cuda, null);
+    try dir.dir.deleteFile(std.testing.io, "preprocessor_config.json");
+    const bytes = (try media.residentImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes;
+    var limits = media.imageLimits().?;
     limits.max_merged_tokens = @min(limits.max_merged_tokens, (1024 - 128) / 2);
     var actual = try qwen3vl_projector.prepareProjectedImageResident(a, cfg, image, limits, .{});
     defer actual.deinit();
-    const temporal = try actual.cudaTemporalPatchRows(a);
-    defer a.free(temporal);
-    try std.testing.expectEqual(std.mem.sliceAsBytes(temporal).len, bytes); // two images never sum their upload spans
+    try std.testing.expectEqual(std.mem.sliceAsBytes(actual.patch_rows).len, bytes); // two images never sum their upload spans
     try std.testing.expect(bytes > 1024 * 1024);
     try std.testing.expectEqual(bytes, try actual.cudaPatchUploadBytes(cfg, limits));
     // Two real request policies can select different exact spans. A larger
     // ineligible upload must not hide a smaller eligible page in their cohort.
-    const small = try nativeCudaPinnedPatchUploadBytes(a, model_dir, cfg, &messages, 600);
+    const small = (try media.residentImageWorkspace(cfg, 600, false, std.math.maxInt(usize))).upload_bytes;
     try std.testing.expect(small > 0 and small < bytes);
     const maximum = small + (bytes - small) / 2;
-    const large_bounded = try nativeCudaPinnedPatchUploadBytesAtMost(a, model_dir, cfg, &messages, 128, maximum);
-    const small_bounded = try nativeCudaPinnedPatchUploadBytesAtMost(a, model_dir, cfg, &messages, 600, maximum);
+    const large_bounded = (try media.residentImageWorkspace(cfg, 128, false, maximum)).upload_bytes;
+    const small_bounded = (try media.residentImageWorkspace(cfg, 600, false, maximum)).upload_bytes;
     try std.testing.expectEqual(@as(usize, 0), large_bounded);
     try std.testing.expectEqual(small, @max(large_bounded, small_bounded));
 }
@@ -15225,8 +14952,8 @@ test "cooperative decode publication cancels only the expired row after a shared
     expired.execution_control = .{ .check_fn = Probe.check };
     var x = NativeGenerationPipeline.PendingDecodeBatchWork{ .allocator = a, .decode_state = &expired, .token_id = 1, .seq_len = 100 };
     var y = NativeGenerationPipeline.PendingDecodeBatchWork{ .allocator = a, .decode_state = &healthy, .token_id = 2, .seq_len = 9000 };
-    NativeGenerationPipeline.publishGreedyToken(&x, 17);
-    NativeGenerationPipeline.publishGreedyToken(&y, 29);
+    NativeGenerationPipeline.publishGreedyToken(&x, 17, .{});
+    NativeGenerationPipeline.publishGreedyToken(&y, 29, .{});
     try std.testing.expectEqual(@as(?anyerror, error.DeadlineExceeded), x.failure);
     try std.testing.expect(x.greedy_token == null and x.ready.load(.acquire));
     try std.testing.expect(y.failure == null and y.ready.load(.acquire));
@@ -15238,7 +14965,8 @@ test "cooperative decode publication cancels only the expired row after a shared
         .{ .work_ptr = &x, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 100, .kv_sequence_len = 100, .kv_position_offset = 0 },
         .{ .work_ptr = &y, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 9000, .kv_sequence_len = 9000, .kv_position_offset = 0 },
     };
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 1, 2, 3, 4, 5, 6 }, 1, false);
+    var logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &logits, 1, false, .{});
     try std.testing.expect(x.logits == null and x.ready.load(.acquire));
     defer a.free(y.logits.?);
     try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6 }, y.logits.?);
@@ -15286,7 +15014,7 @@ test "speculative runtime query windows match original cached and recomputed phy
         try std.testing.expectEqual(draft_outputs.allocated_bytes, draft_outputs.freed_bytes);
         try std.testing.expectEqual(@as(usize, 2), draft.total_tokens);
         try draft.appendGeneratedTokens(2);
-        var actual_verify = try decoder.speculativeVerificationLogits(&ids, 4, 2, &target, &draft);
+        var actual_verify = try decoder.speculativeVerificationLogits(&ids, 4, 2, &target, &decoder, &draft);
         defer actual_verify.deinit();
         const verify_rows: usize = if (paged) 3 else 4;
         var target_physical = BorrowedDecodeStateRuntime.init(&target);
@@ -15721,9 +15449,9 @@ test "model processor resampling rejects native projector mismatch" {
         defer a.free(json);
         try tmp.dir.writeFile(io, .{ .sub_path = "processor_config.json", .data = json });
         if (resample == 3) {
-            const limits = try qwenVisionLimits(a, path, config);
+            const limits = try qwen3vl_projector.loadPreprocessorLimits(a, path, config);
             try std.testing.expect(limits.max_merged_tokens > 0);
-        } else try std.testing.expectError(error.UnsupportedQwen2VlPreprocessorConfig, qwenVisionLimits(a, path, config));
+        } else try std.testing.expectError(error.UnsupportedQwen2VlPreprocessorConfig, qwen3vl_projector.loadPreprocessorLimits(a, path, config));
     }
 }
 

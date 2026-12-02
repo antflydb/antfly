@@ -38,6 +38,14 @@ func main() {
 	}
 }
 func run() error {
+	if len(os.Args) >= 2 && os.Args[1] == "connect" {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		return connectMicrosoft(ctx, os.Args[2:], os.Stdout, os.Stderr, microsoftConnectDependencies{})
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "coverage" {
+		return coverageCommand(os.Args[2:], os.Stdout)
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "knowledge" {
 		return knowledgeCommand(os.Args[2:])
 	}
@@ -58,9 +66,11 @@ func run() error {
 	profile := flags.String("config", "", "source profile JSON")
 	state := flags.String("state-dir", "", "private durable state directory")
 	catalog := flags.String("catalog-out", "", "portable search catalog path")
+	sourceID := flags.String("source", "", "sync only this source UUID")
+	retryQuarantined := flags.Bool("retry-quarantined", false, "retry quarantined files now while reusing successful content")
 	restart := flags.Bool("restart", false, "discard a failed pinned selection and enumerate afresh (retain ownership)")
 	if len(os.Args) < 2 || os.Args[1] != "sync" {
-		return fmt.Errorf("usage: antfly-source sync --config FILE --state-dir DIR [--catalog-out FILE] [--restart]; or antfly-source serve --config FILE --state-dir DIR --public-url URL; or antfly-source migrate-local --source ID --from-connection NAME --to-connection NAME --to-bucket BUCKET [--server URL | (--config FILE --state-dir DIR --public-url URL)] [--from-prefix PREFIX] [--to-prefix PREFIX] [--dry-run]")
+		return fmt.Errorf("usage: antfly-source connect microsoft-365 [--config FILE --connection NAME] [--service sharepoint|onedrive] [--client-id UUID] [--device-code|--no-browser]; or antfly-source coverage --state-dir DIR --source UUID [--format json|csv] [--reason REASON]; or antfly-source sync --config FILE --state-dir DIR [--catalog-out FILE] [--source UUID] [--retry-quarantined] [--restart]; or antfly-source serve --config FILE --state-dir DIR --public-url URL; or antfly-source migrate-local --source ID --from-connection NAME --to-connection NAME --to-bucket BUCKET [--server URL | (--config FILE --state-dir DIR --public-url URL)] [--from-prefix PREFIX] [--to-prefix PREFIX] [--dry-run]")
 	}
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		return err
@@ -75,7 +85,7 @@ func run() error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	runner := sources.Runner{KnowledgeAudience: *knowledgeAudience, Profile: configuration, StateDir: *state, CatalogPath: *catalog, Restart: *restart}
+	runner := sources.Runner{MicrosoftGraphKey: sources.OSMicrosoftGraphKey, KnowledgeAudience: *knowledgeAudience, Profile: configuration, StateDir: *state, CatalogPath: *catalog, Restart: *restart, SourceID: *sourceID, RetryQuarantined: *retryQuarantined}
 	return runner.Sync(ctx)
 }
 
@@ -90,6 +100,11 @@ func loadProfile(path string) (sources.Profile, error) {
 	if err != nil {
 		return configuration, err
 	}
+	return decodeProfile(data)
+}
+
+func decodeProfile(data []byte) (sources.Profile, error) {
+	var configuration sources.Profile
 	if len(data) > 1<<20 {
 		return configuration, fmt.Errorf("source profile exceeds 1 MiB")
 	}

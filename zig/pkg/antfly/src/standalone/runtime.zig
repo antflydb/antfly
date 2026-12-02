@@ -70,7 +70,7 @@ const LocalSchemaProgressProvider = struct {
 };
 const default_public_port: u16 = 8080;
 const cors_default_methods = [_][]const u8{ "GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH" };
-const cors_default_headers = [_][]const u8{ "Content-Type", "Authorization", "X-Requested-With", "Accept", "Origin", "If-Match", "Idempotency-Key" };
+const cors_default_headers = [_][]const u8{ "Content-Type", "Authorization", "X-Requested-With", "Accept", "Origin", "If-Match", "Idempotency-Key", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "Mcp-Session-Id", "Last-Event-ID" };
 const cors_default_exposed_headers = [_][]const u8{
     "X-Request-ID",
     "Retry-After",
@@ -82,6 +82,8 @@ const cors_default_exposed_headers = [_][]const u8{
     "X-RateLimit-Reset",
     "X-Antfly-Next-Cursor",
     "Antfly-Changefeed-Cursor",
+    "MCP-Protocol-Version",
+    "Mcp-Session-Id",
 };
 const cors_default_max_age: u32 = 3600;
 const antfarm_max_file_bytes: usize = 64 * 1024 * 1024;
@@ -864,6 +866,7 @@ const LocalStandaloneMetadata = struct {
         committed: bool = false,
 
         fn upsertTable(self: *CatalogMutation, metadata: *LocalStandaloneMetadata, table: antfly.metadata.TableRecord) !void {
+            if (try antfly.metadata.table_manager.indexSetDeclaresDag(metadata.alloc, table.indexes_json)) return error.UnsupportedCreateTableRequest;
             if (metadata.lifecycle_store) |store| {
                 if (!try store.resolverProjectionValid(metadata.alloc, group_ids.main_metadata_group_id, table)) return error.ResolverCurationConflict;
             }
@@ -1591,6 +1594,12 @@ const LocalStandaloneMetadata = struct {
         var locked = try self.lockMutation();
         defer locked.deinit();
         try self.requireRestoreJobTermLocked(term);
+        if (antfly.metadata.job_state.isDeletion(key, value)) {
+            try self.applyJobCommandLocked(.{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected orelse return false } });
+            const remaining = try self.lifecycle_store.?.getJobState(self.alloc, group_ids.main_metadata_group_id, key);
+            defer if (remaining) |bytes| self.alloc.free(bytes);
+            return remaining == null;
+        }
         if (expected == null and std.mem.startsWith(u8, key, "documents/")) {
             var parsed = try std.json.parseFromSlice(struct { owner: []const u8, state: enum { queued, running, succeeded, failed, cancelled } }, self.alloc, value, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
@@ -4971,6 +4980,8 @@ const LocalStandaloneMetadata = struct {
         var resolved_req = req;
         resolved_req.storage = try antfly.common.table_storage.Settings.resolveStandaloneCreate(req.storage, req.num_shards orelse 1, replicated, self.storage_engine != .local);
         var table = try deriveStandaloneTableRecord(self.storage_engine, table_name, resolved_req);
+        // Raft-free metadata has no table-wide owner for DAG activation or votes.
+        if (try antfly.metadata.table_manager.indexSetDeclaresDag(self.alloc, table.indexes_json)) return error.InvalidCreateTableRequest;
         if (self.lifecycle_store) |store| {
             table.table_id = try store.resolveTableCreateIdentity(group_ids.main_metadata_group_id, table.table_id);
         }
@@ -5824,7 +5835,7 @@ const LocalStandaloneMetadata = struct {
             switch (try self.reconcileRelationsRound(.startup)) {
                 .published => {
                     const work = try store.relationReconciliationWork(group_ids.main_metadata_group_id);
-                    if (work.root != null and work.epoch != null and work.published_epoch != null and work.published_epoch.?.eql(work.epoch.?) and work.published_coverage == .constraint_names) return;
+                    if (RelationCoordinator.startupPublicationReady(work)) return;
                     try io.sleep(.fromMilliseconds(20), .awake);
                 },
                 .applied, .scanning => continue,
@@ -8175,6 +8186,7 @@ pub fn runFromIterator(
     if (standaloneNativeAuthorityInitiallyPermitted(cli)) {
         data_server.provisioned_storage.setDenseNativeAuthorityPermitted(true);
     }
+    data_server.stops_borrowed_context_on_shutdown = control_only_storage_sources;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     // Control callers are joined by the later unified lifecycle defer. Release
     // borrowed resource-manager charges before DataServer destroys that owner.
@@ -8357,12 +8369,9 @@ pub fn runFromIterator(
         std.log.err("standalone startup failed step=register_node err={}", .{err});
         return err;
     };
-    // Warm the query owner before starting recovery. The warmup completion is
-    // the single handoff into provisioned startup catch-up; launching both
-    // workers concurrently lets catch-up win the gate while warmup exits as
-    // "already active", leaving neither a query owner nor a retry for the
-    // warmup. If warmup itself cannot be scheduled, retain availability by
-    // falling back to the durable catch-up owner directly.
+    // Prepare retained donors and any read-only caches, then hand off to
+    // startup catch-up. Linked serving owners are opened by catch-up or the
+    // first request. Scheduling catch-up independently can race the handoff.
     data_server.requestProvisionedCacheWarmup() catch |warmup_err| {
         std.log.warn("standalone startup provisioned cache warmup skipped err={}", .{warmup_err});
         data_server.requestProvisionedStartupCatchUpNow() catch |catch_up_err| {
@@ -8464,6 +8473,7 @@ pub fn runFromIterator(
     };
     var future_awaited = false;
     defer if (!future_awaited) {
+        data_server.stopPhysicalMaintenance();
         unified_lifecycle.stop();
         _ = unified_future.await(control_io);
     };
@@ -8511,6 +8521,7 @@ pub fn runFromIterator(
     }
 
     const process_shutdown_deadline = supervisor.deadline();
+    data_server.stopPhysicalMaintenance();
     unified_lifecycle.shutdown(process_shutdown_deadline);
     _ = unified_future.await(control_io);
     future_awaited = true;
@@ -12621,7 +12632,7 @@ test "standalone CORS middleware enforces dynamic configuration for system catal
         try std.testing.expectEqual(@as(u16, 209), response.status.code);
         try std.testing.expectEqualStrings("*", response.headers.get("Access-Control-Allow-Origin").?);
         try std.testing.expectEqualStrings(
-            "X-Request-ID, Retry-After, ETag, X-Antfly-Raft-Mutation-Outcome, Deprecation, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-Antfly-Next-Cursor, Antfly-Changefeed-Cursor",
+            "X-Request-ID, Retry-After, ETag, X-Antfly-Raft-Mutation-Outcome, Deprecation, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-Antfly-Next-Cursor, Antfly-Changefeed-Cursor, MCP-Protocol-Version, Mcp-Session-Id",
             response.headers.get("Access-Control-Expose-Headers").?,
         );
     }
@@ -12631,12 +12642,12 @@ test "standalone CORS middleware enforces dynamic configuration for system catal
             .OPTIONS,
             "https://any.example",
             "POST",
-            "content-type, AUTHORIZATION, idempotency-key",
+            "content-type, AUTHORIZATION, idempotency-key, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, last-event-id",
         );
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 204), response.status.code);
         try std.testing.expectEqualStrings("GET, POST, PUT, DELETE, OPTIONS, PATCH", response.headers.get("Access-Control-Allow-Methods").?);
-        try std.testing.expectEqualStrings("Content-Type, Authorization, X-Requested-With, Accept, Origin, If-Match, Idempotency-Key", response.headers.get("Access-Control-Allow-Headers").?);
+        try std.testing.expectEqualStrings("Content-Type, Authorization, X-Requested-With, Accept, Origin, If-Match, Idempotency-Key, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id, Last-Event-ID", response.headers.get("Access-Control-Allow-Headers").?);
         try std.testing.expectEqualStrings("3600", response.headers.get("Access-Control-Max-Age").?);
     }
     {
@@ -18762,6 +18773,12 @@ test "system catalog standalone startup migrates old relation seals before repor
     }
     const old = try store.relationReconciliationWork(group);
     try std.testing.expectEqual(.relations, old.published_coverage.?);
+    // Bound the regression: a relations-only publication at the current
+    // epoch must make migration progress before the listener can open.
+    for (0..32) |_| {
+        if (try metadata.reconcileRelationsRound(.startup) == .published) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.constraint_names, (try store.relationReconciliationWork(group)).published_coverage.?);
     var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
     try metadata.awaitInitialRelationPublication(std.testing.io, cancellation.token());
     const ready = try store.relationReconciliationWork(group);

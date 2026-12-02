@@ -3856,7 +3856,7 @@ const Capture = struct {
         return if (self.projection_keys) |keys| keys[slot] else projectionKey(self.reader_selection, self.clip_hash, self.selected, slot, self.decoder.policy);
     }
     fn storeDevice(self: *Capture, slot: usize, tensor: CT, tokens: usize) void {
-        if (self.cache) |cache| cache.storeDevice(self.key(slot) orelse return, tensor, tokens);
+        if (self.cache) |cache| cache.storeDevice(self.cb, self.key(slot) orelse return, tensor, tokens);
     }
     fn finishDuplicates(self: *Capture) !void {
         for (self.selected, 0..) |id, slot| {

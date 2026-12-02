@@ -28,13 +28,17 @@ pub const Input = struct {
     /// The source and value are borrowed only through synchronous submission.
     resident: ?struct { backend: *const ops.ComputeBackend, value: ops.CT } = null,
 
+    /// The resident decoder already owns this operand through immutable K/V.
+    /// Its shape is available for tracing, but execution must eliminate its binding.
+    shape_only: bool = false,
     /// Host control/visibility metadata that determines graph structure. Its
     /// bytes participate in specialization; ordinary activation/ID values do not.
     specialize: bool = false,
     state: bool = false,
 
     pub fn shape(self: Input) !ml.graph.Shape {
-        if (self.resident == null) return inputShape(self.tensor);
+        if (!self.shape_only and self.resident == null) return inputShape(self.tensor);
+        if (self.shape_only and self.resident != null) return error.InvalidInputShape;
         if (self.specialize or self.tensor.data.len != 0 or self.tensor.shape.len > ml.graph.shape.max_rank) return error.InvalidInputShape;
         const result = ml.graph.Shape.init(switch (self.tensor.dtype) {
             inline else => |dtype| @field(ml.graph.DType, @tagName(dtype)),
@@ -44,6 +48,7 @@ pub const Input = struct {
     }
 
     pub fn value(self: Input, cb: *const ops.ComputeBackend) !ops.CT {
+        if (self.shape_only) return tracing.TracingCompute.namedRuntimeInput(cb, self.tensor.name, try self.shape());
         if (self.resident) |held| {
             if (cb.kind() == .graph) return tracing.TracingCompute.namedRuntimeInput(cb, self.tensor.name, try self.shape());
             if (try cb.copyTensorFromBackend(held.backend, held.value)) |copied| return copied;
@@ -206,7 +211,7 @@ pub fn trace(allocator: std.mem.Allocator, forward: Forward, inputs: []const Inp
     defer bindings.deinit(allocator);
     for (inputs) |input| {
         const shape = try input.shape();
-        const node = if (input.resident != null)
+        const node = if (input.shape_only or input.resident != null)
             try tracer.bindRuntimeInputShape(input.tensor.name, shape)
         else
             try tracer.bindRuntimeInput(input.tensor.name, shape, input.tensor.data);

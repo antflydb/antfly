@@ -134,7 +134,10 @@ pub fn build(b: *std.Build) void {
             }
             const module = artifact.root_module;
             const target = module.resolved_target.?.result;
-            const baseline = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+            // Product targets are baseline plus CMPXCHG16B, which Lite's lock
+            // region requires on every x86_64 build (dependencies.zig).
+            var baseline = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+            baseline.features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
             if (target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu or
                 target.cpu.model != baseline.model or !target.cpu.features.eql(baseline.features) or
                 module.optimize != .debug or module.strip != true)

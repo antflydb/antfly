@@ -1287,9 +1287,27 @@ pub const PreparationCapture = struct {
     json: ?[]u8 = null,
 };
 
+/// Validation-only seed planning: preparation runs exactly as for a write,
+/// then the per-seed outcomes are captured as JSON and nothing is committed.
+pub const SeedPlanCapture = struct {
+    alloc: Allocator,
+    json: ?[]u8 = null,
+};
+
 pub const BatchExecutionOptions = struct {
     // Process-local checked plan, never serialized or derived from JSON.
     checked_native_atomic: ?*const CheckedNativeAtomic = null,
+    seed_plan: ?*SeedPlanCapture = null,
+    /// Receives the per-item outcomes of the seeds a committed write carried
+    /// (a JSON array; left null when the write carried none). An explicit
+    /// option, not thread state: shared-core builds run preparation in the
+    /// storage engine's own compilation, which a consumer's thread-local
+    /// would never reach.
+    seed_report: ?*SeedPlanCapture = null,
+    /// Leader seed preparation: run the write's preparation under the apply
+    /// lock exactly as for a commit, then capture a `seeds` packet
+    /// (`PreparedEnrichments.mode`) and return before staging anything.
+    seed_preparation: ?*PreparationCapture = null,
     preparation_context: ?@import("antfly_inference_execution_context").RequestContext = null,
     preparation_capture: ?*PreparationCapture = null,
     resolver_review_command: ?*const @import("resolver_review.zig").Command = null,
@@ -1309,6 +1327,10 @@ pub const BatchExecutionOptions = struct {
     /// Borrowed upload identity. Finalization retires staged bytes in the
     /// same transaction as either accepted effects or a durable rejection.
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
+    dag_publication_resolution: ?struct {
+        upload: @import("artifact_publication_transport.zig").DagCustody,
+        request: types.ExternalTransactionResolution,
+    } = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
     snapshot_mutation: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
@@ -1354,6 +1376,8 @@ pub const BatchExecutionOptions = struct {
     extra_store_deletes: []const []const u8 = &.{},
     merge_chunk_expected_progress: ?[32]u8 = null,
     transaction_resolution: ?TransactionResolution = null,
+    /// Internal consumer of the final graph artifact plan while apply is held.
+    dag_source_preview: ?DagSourcePreview = null,
     prepared_graph_indexes: []const @import("prepared_graph_effects.zig").Index = &.{},
     durable_rows: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     /// lite-single-commit-write-path.md §3.3c. `.none` (default): a
@@ -1393,7 +1417,17 @@ pub const BatchExecutionOptions = struct {
 
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
 
+pub const DagSourcePreview = struct {
+    owner: ?transactions_mod.ExternalDecisionOwner,
+    ordered_receipt: ?OrderedApplyReceipt = null,
+    already_applied: *bool,
+    scratch: std.mem.Allocator,
+    budget: *@import("../../graph/dag_validation.zig").Budget,
+    result: *?@import("dag_graph_effects.zig").PreparedSource,
+};
+
 pub const TransactionResolution = struct {
+    dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
     replication_resolution: ?transactions_mod.ReplicationOrderedPhase = null,
     document_revision_references: []const @import("../document_revision_reservation.zig").Reference = &.{},
     prepared_graph_effects_checked: bool = false,
@@ -1599,6 +1633,8 @@ pub const DocumentExtractionChunkView = struct {
     text_indexes: [][]u8 = &.{},
     dense_embeddings: []DocumentExtractionEmbeddingView = &.{},
     sparse_embeddings: []DocumentExtractionEmbeddingView = &.{},
+    /// Borrowed for one extraction, shared by its materialization and validation passes.
+    unit_seeds: ?*const @import("artifact_seed_chunks.zig").UnitIndex = null,
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         if (self.name.len > 0) alloc.free(@constCast(self.name));
@@ -1993,6 +2029,8 @@ pub const PrecomputedCoverageCandidate = struct {
 
 pub const GeneratedBatchWritePlan = struct {
     alloc: Allocator,
+    // Map buffers and strings borrow the request's pinned plan.
+    seed_catalog: @import("catalog/enrichment_catalog.zig").SeedCatalog = .{},
     // Borrowed from the request's pinned write-plan lease. Direct preparation
     // expands only one window, never the full document/producer cross product.
     catalog: ?index_manager_mod.IndexManager.WritePlanSnapshot = null,
@@ -2023,6 +2061,7 @@ pub const GeneratedSparseMemoJob = struct {
 };
 
 pub const ChunkCacheEntry = struct {
+    used_seed: bool = false,
     key: []u8,
     chunks: []chunker_mod.Chunk,
 };
@@ -2306,6 +2345,24 @@ pub const PreparedEnrichments = struct {
     coverage: []const PrecomputedCoverageOutcome,
     producers: []const PreparedProducer,
     pending_children: bool = false,
+    /// `seeds`: the leader accepted the write's artifact seeds and ran no
+    /// producer; replicas apply its output instead of accepting the seeds
+    /// against their own embedder configuration. Omitted from `direct`
+    /// packets, whose encoding predates it.
+    mode: Mode = .direct,
+    /// Per-item seed outcomes, reported to the proposing caller.
+    seeds: []const @import("artifact_seeds.zig").OutcomeEntry = &.{},
+    /// Documents written only by seed-only transforms: replicas keep their
+    /// primary row and version (`artifact_seeds.seedOnlyDocumentsAlloc`).
+    seed_only_documents: []const []const u8 = &.{},
+
+    pub const Mode = enum { direct, seeds };
+
+    /// `direct` packets keep their original encoding (older decoders reject
+    /// unknown members).
+    pub fn nativeJsonSkipField(self: PreparedEnrichments, name: []const u8) bool {
+        return self.mode == .direct and (std.mem.eql(u8, name, "mode") or std.mem.eql(u8, name, "seeds") or std.mem.eql(u8, name, "seed_only_documents"));
+    }
 
     pub fn requestDigest(a: Allocator, req: types.BatchRequest) ![32]u8 {
         const value = .{
@@ -2366,6 +2423,9 @@ pub const PrecomputedGeneratedBatch = struct {
     sparse_embeddings: []const derived_types.DerivedSparseEmbeddingWrite = &.{},
     generated_enrichment_refs: []const enrichment_types.GeneratedEnrichmentRef = &.{},
     coverage_outcomes: []PrecomputedCoverageOutcome = &.{},
+    /// Per-seed acceptance results (`artifact_seeds.OutcomeEntry`); keys and
+    /// names are owned. Planning reports them; commit rejects conflicts.
+    seed_outcomes: []@import("artifact_seeds.zig").OutcomeEntry = &.{},
 
     // Batch cleanup is shared by many fallible preparation exits. Keep its
     // allocation walks out of those exits; each batch pays one call while LLVM
@@ -2390,6 +2450,11 @@ pub const PrecomputedGeneratedBatch = struct {
         derived_types.deinitDerivedBatch(alloc, &derived_batch);
         for (self.coverage_outcomes) |outcome| outcome.deinit(alloc);
         if (self.coverage_outcomes.len > 0) alloc.free(self.coverage_outcomes);
+        for (self.seed_outcomes) |entry| {
+            alloc.free(entry.key);
+            alloc.free(entry.name);
+        }
+        if (self.seed_outcomes.len > 0) alloc.free(self.seed_outcomes);
         self.* = undefined;
     }
 };
@@ -2901,6 +2966,8 @@ pub const EmbeddingArtifactOrigin = union(enum) {
     /// (dense artifacts carry `text_input`; sparse ones treat it as
     /// `generated`).
     generated_text: ?u64,
+    /// Caller-supplied artifact seed bound to the producer input identity.
+    seeded: ?u64,
 };
 
 pub const StoreWritePositions = std.StringHashMapUnmanaged(usize);

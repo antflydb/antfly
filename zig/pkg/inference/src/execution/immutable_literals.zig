@@ -582,9 +582,9 @@ const LiteralCallbackProbe = struct {
             self.compute.allocator = failing.allocator();
             defer self.compute.allocator = original;
             self.view_failures += 1;
-            return native.vtable_impl.kernels.?.physicalTensorView.?(raw, request);
+            return native.physicalTensorViewForTestTable(raw, request, &table);
         }
-        return native.vtable_impl.kernels.?.physicalTensorView.?(raw, request);
+        return native.physicalTensorViewForTestTable(raw, request, &table);
     }
     const physical_policy: ops.physical_storage.Policy = .{ .allocate = allocate };
     const kernels: ops.KernelBackend = blk: {

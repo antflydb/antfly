@@ -105,6 +105,9 @@ pub const Ops = struct {
     pub fn plainText(doc: *c.Document) ![]u8 {
         return reader(doc).value.extractPlainTextAlloc();
     }
+    pub fn emptyRuledGrid(doc: *c.Document, page: usize) !?c.pdf.EmptyRuledGrid {
+        return reader(doc).value.emptyRuledGrid(page);
+    }
     pub fn analysis(doc: *c.Document, page: usize, limit: usize) !pdf.reader.PageTextAnalysis {
         return reader(doc).value.extractPageTextAnalysisWithRunLimitAlloc(page, limit);
     }
@@ -167,7 +170,7 @@ pub const Ops = struct {
         defer batch.deinit(a);
         const results = try a.alloc(c.PngResult, batch.results.len);
         for (results, batch.results, 0..) |*out, *value, index| {
-            out.* = .{ .page_number = value.page_number, .rendered = value.rendered, .failure = if (value.failure) |err| lease.failure(err) else .{}, .render_elapsed_ns = value.render_elapsed_ns };
+            out.* = .{ .page_number = value.page_number, .max_output_bytes = value.max_output_bytes, .rendered = value.rendered, .failure = if (value.failure) |err| lease.failure(err) else .{}, .render_elapsed_ns = value.render_elapsed_ns };
             if (plans) |original| if (original[index].failure.ptr != null) {
                 out.failure = original[index].failure;
             };
@@ -231,5 +234,5 @@ fn Bridge(comptime name: []const u8) type {
 }
 pub fn exportOperations() void {
     inline for (@typeInfo(c.Methods).@"struct".field_names) |name|
-        @export(&Bridge(name).get, .{ .name = "antfly_pdf_native_" ++ name ++ "_v4", .visibility = .hidden });
+        @export(&Bridge(name).get, .{ .name = "antfly_pdf_native_" ++ name ++ "_v5", .visibility = .hidden });
 }

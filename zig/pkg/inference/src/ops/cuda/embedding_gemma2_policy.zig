@@ -101,6 +101,7 @@ pub const Policy = struct {
     audio_fft: bool = false,
     audio_frontend_fused: bool = false,
     audio_graph: bool = false,
+    source_grouped_gemm: bool = false,
 
     pub fn resolve(self: Policy, device: Device, stage: Stage, batch: usize, sequence: usize) Policy {
         var result = self;
@@ -129,7 +130,7 @@ pub const Policy = struct {
         return if (self.native_vision and native_available) .online_wmma_bf16 else .tiled_bf16;
     }
     pub fn arithmeticBits(self: Policy) u32 {
-        return @as(u32, @intFromBool(self.extended_flash)) | (@as(u32, @intFromBool(self.fused_vision)) << 1) | (@as(u32, @intFromBool(self.packed_projections)) << 2) | (@as(u32, @intFromBool(self.graph_replay)) << 3) | (@as(u32, @intFromBool(self.image_batch)) << 4) | (@as(u32, @intFromBool(self.native_vision)) << 5) | (@as(u32, @intFromBool(self.media_batch)) << 6) | (@as(u32, @intFromBool(self.fused_backbone)) << 7) | (@as(u32, @intFromBool(self.tuned_gemm)) << 8) | (@as(u32, @intFromBool(self.spatial_pool)) << 9) | (@as(u32, @intFromBool(self.audio_conv_gemm)) << 10) | (@as(u32, @intFromBool(self.audio_conv_bf16)) << 11) | (@as(u32, @intFromBool(self.audio_fft)) << 12) | (@as(u32, @intFromBool(self.audio_frontend_fused)) << 13) | (@as(u32, @intFromBool(self.audio_graph)) << 14) | (@as(u32, @intFromBool(self.matmul_arithmetic == .full_f32)) << 15) | (@as(u32, @intFromBool(self.audio_arithmetic == .full_f32)) << 16) | (@as(u32, @intFromBool(self.source_vision_geometry == .legacy_dense)) << 17) | (@as(u32, @intFromBool(self.prefix_rf_q64_k64)) << 18) | (@as(u32, @intFromBool(self.source_bias_workspace == .source_1mib)) << 19) | (@as(u32, @intFromBool(self.source_convolution == .backend_graph)) << 20) | (@as(u32, @intFromBool(self.matmul_arithmetic == .bf16_f32_accumulate)) << 21) | (@as(u32, @intFromBool(self.global_gemm)) << 22);
+        return @as(u32, @intFromBool(self.extended_flash)) | (@as(u32, @intFromBool(self.fused_vision)) << 1) | (@as(u32, @intFromBool(self.packed_projections)) << 2) | (@as(u32, @intFromBool(self.graph_replay)) << 3) | (@as(u32, @intFromBool(self.image_batch)) << 4) | (@as(u32, @intFromBool(self.native_vision)) << 5) | (@as(u32, @intFromBool(self.media_batch)) << 6) | (@as(u32, @intFromBool(self.fused_backbone)) << 7) | (@as(u32, @intFromBool(self.tuned_gemm)) << 8) | (@as(u32, @intFromBool(self.spatial_pool)) << 9) | (@as(u32, @intFromBool(self.audio_conv_gemm)) << 10) | (@as(u32, @intFromBool(self.audio_conv_bf16)) << 11) | (@as(u32, @intFromBool(self.audio_fft)) << 12) | (@as(u32, @intFromBool(self.audio_frontend_fused)) << 13) | (@as(u32, @intFromBool(self.audio_graph)) << 14) | (@as(u32, @intFromBool(self.matmul_arithmetic == .full_f32)) << 15) | (@as(u32, @intFromBool(self.audio_arithmetic == .full_f32)) << 16) | (@as(u32, @intFromBool(self.source_vision_geometry == .legacy_dense)) << 17) | (@as(u32, @intFromBool(self.prefix_rf_q64_k64)) << 18) | (@as(u32, @intFromBool(self.source_bias_workspace == .source_1mib)) << 19) | (@as(u32, @intFromBool(self.source_convolution == .backend_graph)) << 20) | (@as(u32, @intFromBool(self.matmul_arithmetic == .bf16_f32_accumulate)) << 21) | (@as(u32, @intFromBool(self.global_gemm)) << 22) | (@as(u32, @intFromBool(self.source_grouped_gemm)) << 23);
     }
 };
 const promoted_fields = .{ "extended_flash", "global_gemm", "packed_projections", "graph_replay", "fused_backbone" };
@@ -174,6 +175,7 @@ pub fn configured() Policy {
         .audio_conv_gemm = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_CONV_GEMM"),
         .audio_conv_bf16 = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_CONV_BF16"),
         .audio_graph = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_GRAPH"),
+        .source_grouped_gemm = env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM"),
         .audio_frontend_fused = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_FRONTEND_FUSED"),
         .audio_fft = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_FFT"),
         .spatial_pool = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_SPATIAL_POOL", false),
@@ -255,7 +257,7 @@ test "embeddinggemma2 CUDA arithmetic automatic defaults honor explicit enables 
 }
 
 test "embeddinggemma2 CUDA arithmetic profiles are disjoint including graph padding and image cohorts" {
-    const profiles = [_]Policy{ .{}, .{ .global_gemm = true }, .{ .matmul_arithmetic = .full_f32 }, .{ .matmul_arithmetic = .bf16_f32_accumulate }, .{ .extended_flash = true }, .{ .fused_vision = true }, .{ .packed_projections = true }, .{ .graph_replay = true }, .{ .image_batch = true }, .{ .native_vision = true }, .{ .prefix_rf_q64_k64 = true }, .{ .source_bias_workspace = .source_1mib }, .{ .source_convolution = .backend_graph }, .{ .media_batch = true }, .{ .fused_backbone = true }, .{ .tuned_gemm = true }, .{ .spatial_pool = true }, .{ .audio_conv_gemm = true }, .{ .audio_conv_bf16 = true }, .{ .audio_fft = true }, .{ .audio_frontend_fused = true }, .{ .audio_graph = true }, .{ .tuned_gemm = true, .packed_projections = true }, .{ .tuned_gemm = true, .fused_backbone = true, .graph_replay = true } };
+    const profiles = [_]Policy{ .{}, .{ .global_gemm = true }, .{ .matmul_arithmetic = .full_f32 }, .{ .matmul_arithmetic = .bf16_f32_accumulate }, .{ .extended_flash = true }, .{ .fused_vision = true }, .{ .packed_projections = true }, .{ .graph_replay = true }, .{ .image_batch = true }, .{ .native_vision = true }, .{ .prefix_rf_q64_k64 = true }, .{ .source_bias_workspace = .source_1mib }, .{ .source_convolution = .backend_graph }, .{ .source_grouped_gemm = true }, .{ .media_batch = true }, .{ .fused_backbone = true }, .{ .tuned_gemm = true }, .{ .spatial_pool = true }, .{ .audio_conv_gemm = true }, .{ .audio_conv_bf16 = true }, .{ .audio_fft = true }, .{ .audio_frontend_fused = true }, .{ .audio_graph = true }, .{ .tuned_gemm = true, .packed_projections = true }, .{ .tuned_gemm = true, .fused_backbone = true, .graph_replay = true } };
     for (profiles, 0..) |left, i| for (profiles[i + 1 ..]) |right| try std.testing.expect(left.arithmeticBits() != right.arithmeticBits());
 }
 

@@ -39,12 +39,15 @@ so indexed writes never form groups.
 Every indexed copy of a document carries a **version**, a u64 unique to that
 copy:
 
-    version = (replay sequence of the write) << 20 | (copy's index in its batch)
+    version = (source replay sequence << 24) | one-based position in changed_doc_keys
 
-Replay sequences are unique per batch and increase in commit order across
-processes (the journal refuses an append below its committed cut), so
-versions order copies of one key by when they were written. A version never
-changes: a merge copies it into its output unchanged.
+Inline publication, replay and bounded replay chunks use the position in the
+original journal record, before index filtering, sorting or coalescing.
+Position zero is reserved for a key's delete marker. This lets replay process
+the overwrite separately from its replacement copy. A live entry for the
+same key and source sequence already covers that copy, including entries
+written with an older position assignment. A merge preserves the version.
+A full rebuild assigns versions from the rebuild cut while indexing primary rows.
 
 Liveness is a property of the version, not of where the copy sits. A copy is
 live exactly when its version is the current version of its key and that

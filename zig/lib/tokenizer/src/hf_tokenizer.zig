@@ -816,6 +816,7 @@ pub const HfTokenizer = struct {
         .encodeForModel = @ptrCast(&encodeForModel),
         .encodeForModelUnpadded = @ptrCast(&encodeForModelUnpadded),
         .encodeGeneration = @ptrCast(&encodeGeneration),
+        .encodeGenerationUnpadded = @ptrCast(&encodeGenerationUnpadded),
         .decode = @ptrCast(&decode),
         .decodeToken = @ptrCast(&decodeToken),
         .tokenPiece = @ptrCast(&tokenPieceForVTable),
@@ -6129,6 +6130,18 @@ pub const HfTokenizer = struct {
         self.parallel_bpe_config = config;
     }
 
+    pub const FixedCacheCharge = struct { observer_id: usize, bytes: usize };
+
+    /// The installed tables remain allocated until teardown. Configuration
+    /// finishes before publication. Entry and parallel workspace lifetimes
+    /// are independent of the tables.
+    pub fn fixedCacheCharge(self: *const HfTokenizer) ?FixedCacheCharge {
+        const cache = self.bpe_cache orelse return null;
+        if (cache.resource_budget == null) return null;
+        const bulk = if (cache.bulk_slots) |slots| slots.len * @sizeOf(std.atomic.Value(usize)) else 0;
+        return .{ .observer_id = self.cache_resource_budget_observer_id, .bytes = @sizeOf(BpeCache) + bulk };
+    }
+
     pub fn bpeCacheStats(self: *const HfTokenizer) BpeCacheStats {
         var worker_tables: usize = 0;
         var worker_entries: usize = 0;
@@ -7457,6 +7470,14 @@ pub const HfTokenizer = struct {
     }
 
     fn encodeGeneration(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!@import("tokenizer.zig").EncodeResult {
+        return encodeGenerationWithPadding(ptr, allocator, text, max_length, add_bos_token, true);
+    }
+
+    fn encodeGenerationUnpadded(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!@import("tokenizer.zig").EncodeResult {
+        return encodeGenerationWithPadding(ptr, allocator, text, max_length, add_bos_token, false);
+    }
+
+    fn encodeGenerationWithPadding(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool, padded: bool) anyerror!@import("tokenizer.zig").EncodeResult {
         const self: *HfTokenizer = @ptrCast(@alignCast(ptr));
         var raw = std.ArrayListUnmanaged(i32).empty;
         defer raw.deinit(allocator);
@@ -7480,9 +7501,10 @@ pub const HfTokenizer = struct {
         const prepend_bos = add_bos_token and tok_iface.specialTokens().cls_id >= 0 and max_length > 0;
         const available = if (prepend_bos) max_length - 1 else max_length;
         const token_count = @min(raw_ids.len, available);
-        const ids = try allocator.alloc(i32, max_length);
+        const output_len = if (padded) max_length else token_count + @intFromBool(prepend_bos);
+        const ids = try allocator.alloc(i32, output_len);
         errdefer allocator.free(ids);
-        const mask = try allocator.alloc(i32, max_length);
+        const mask = try allocator.alloc(i32, output_len);
 
         var pos: usize = 0;
         if (prepend_bos) {
@@ -7494,7 +7516,7 @@ pub const HfTokenizer = struct {
             ids[pos + i] = raw_ids[i];
             mask[pos + i] = 1;
         }
-        for (pos + token_count..max_length) |i| {
+        for (pos + token_count..output_len) |i| {
             ids[i] = tok_iface.specialTokens().pad_id;
             mask[i] = 0;
         }
@@ -10578,6 +10600,7 @@ test "worker BPE caches honor external resource-budget denial" {
             .observe = Budget.observe,
         },
     });
+    try std.testing.expectEqual(HfTokenizer.FixedCacheCharge{ .observer_id = tok.cache_resource_budget_observer_id, .bytes = base_bytes }, tok.fixedCacheCharge().?);
     try tok.configureParallelBpe(.{
         .worker_cache_count = 4,
         .worker_cache_slots = 1024,

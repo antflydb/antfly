@@ -77,6 +77,19 @@ def test_created_graph_index_exposes_artifact_mapping_and_planning() -> None:
     assert created.to_dict()["algebraic_planning"]["bounded_traversal"]["law"] == ("provenance_semiring")
 
 
+def test_execution_policy_preserves_positional_page_limit() -> None:
+    legacy = ExecutionPolicy(128, 8, 4096, 12)
+    assert legacy.to_dict() == {
+        "max_output_tokens_per_item": 128,
+        "batch_items": 8,
+        "batch_bytes": 4096,
+        "max_document_pages": 12,
+    }
+    capped = ExecutionPolicy(128, 8, 4096, 12, 2048)
+    assert capped.to_dict() == {**legacy.to_dict(), "max_encoded_bytes_per_attachment": 2048}
+    assert ExecutionPolicy.from_dict(capped.to_dict()) == capped
+
+
 def test_graph_index_read_models_preserve_discriminated_source_config() -> None:
     graph = {
         "name": "relations_graph",

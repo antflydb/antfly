@@ -273,6 +273,14 @@ pub const Session = struct {
         transform.ty = transform.ty * scale + (destination.size.height - page_height * scale) / 2;
         CGContextConcatCTM(context, transform);
         CGContextDrawPDFPage(context, page);
-        return .{ .rgba = rgba, .width = width, .height = height };
+        return .{
+            .rgba = rgba,
+            .width = width,
+            .height = height,
+            .compatibility_transform = if (transform.b == 0 and transform.c == 0 and transform.a > 0 and transform.d > 0)
+                .{ .scale_x = transform.a, .scale_y = transform.d, .offset_x = transform.tx, .offset_y = transform.ty }
+            else
+                null,
+        };
     }
 };

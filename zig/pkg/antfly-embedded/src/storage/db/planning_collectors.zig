@@ -51,7 +51,7 @@ fn scanPrimaryDocCount(core: *db_core.DBCore) !u64 {
     const byte_range = core.byteRange();
     const lower = try core.documentRangeLowerAlloc(byte_range.start);
     defer core.alloc.free(lower);
-    const upper = if (byte_range.end.len > 0) try core.documentRangeUpperAlloc(byte_range.end) else null;
+    const upper = try core.documentRangeEndAlloc(byte_range.end);
     defer if (upper) |buf| core.alloc.free(buf);
 
     var doc_count: u64 = 0;
@@ -172,7 +172,7 @@ pub fn estimateStructuredFilterSample(
     const byte_range = core.byteRange();
     const lower = try core.documentRangeLowerAlloc(byte_range.start);
     defer alloc.free(lower);
-    const upper = if (byte_range.end.len > 0) try core.documentRangeUpperAlloc(byte_range.end) else null;
+    const upper = try core.documentRangeEndAlloc(byte_range.end);
     defer if (upper) |buf| alloc.free(buf);
 
     const docs = try core.scanStoreRange(alloc, lower, if (upper) |buf| buf else "");

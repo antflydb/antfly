@@ -27,6 +27,60 @@ const document_extraction = @import("antfly_local_sources").storage_db_enrichmen
 const template = @import("antfly_local_sources").template;
 const fixture = @import("pdf_integration_fixture");
 
+fn verifyEmptyRuledTables(alloc: std.mem.Allocator) !void {
+    // Empty form with a footer in the image margin, faint mark, overlaid
+    // native text, extra paint, white-out, annotation, a textless form, rotation, split content, and media clipping.
+    const source = .{ .data = fixture.empty_ruled_grid_pdf, .content_type = "application/pdf" };
+    const Observer = struct {
+        alloc: std.mem.Allocator,
+        seen: usize = 0,
+        mode: document_extraction.OcrMode,
+        fn begin(_: *anyopaque, _: document_extraction.StreamInfo) !void {}
+        fn end(_: *anyopaque) !void {}
+        fn unit(ptr: *anyopaque, u: *document_extraction.Unit) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const empty = self.mode == .auto and (self.seen == 0 or self.seen == 6 or self.seen == 7);
+            if ((u.tables_json != null) != empty or !std.mem.eql(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), if (self.seen == 6 or self.seen == 8) "" else "ID") or
+                !std.mem.eql(u8, u.method, if (empty) "pdf_text" else "pdf_ocr_pending")) return error.IntegrationWrongGridRoute;
+            if (u.tables_json) |json| {
+                const fingerprints = @import("antfly_local_sources").storage_db_enrichment_document_unit_fingerprint;
+                const payload = @import("antfly_local_sources").storage_db_enrichment_document_unit_payload;
+                const fp = try fingerprints.fingerprintAlloc(self.alloc, u.*);
+                defer self.alloc.free(fp);
+                if (!fingerprints.isCurrent(fp) or !std.mem.startsWith(u8, fp, "duf7:")) return error.IntegrationWrongGridFingerprint;
+                const wire = try payload.encodeAlloc(self.alloc, "fixture", "pages", u.*, fp, "grid.pdf", "application/pdf", .{ .range_id = "r" });
+                defer self.alloc.free(wire);
+                var saved = try payload.decodeAlloc(self.alloc, wire, .{ .document = "fixture", .producer = "pages", .unit = u.unit_id, .fingerprint = fp });
+                defer saved.deinit();
+                if (!std.mem.eql(u8, saved.unit.tables_json orelse return error.IntegrationGridLost, json)) return error.IntegrationGridLost;
+                var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, json, .{});
+                defer parsed.deinit();
+                const grid = parsed.value.array.items[0].object;
+                const rotated = self.seen == 7;
+                if (grid.get("rows").?.integer != @as(i64, if (rotated) 2 else 3) or grid.get("columns").?.integer != @as(i64, if (rotated) 3 else 2) or grid.get("cells").?.array.items.len != 0) return error.IntegrationWrongGridGeometry;
+            }
+            self.seen += 1;
+        }
+    };
+    for ([_]document_extraction.OcrMode{ .auto, .always }) |mode| {
+        const config = document_extraction.Config{ .ocr_enabled = true, .ocr_mode = mode };
+        var observer = Observer{ .alloc = alloc, .mode = mode };
+        var result = try document_extraction.extractDownloadedAlloc(alloc, source, "grid.pdf", config);
+        defer result.deinit(alloc);
+        for (result.units) |*u| try Observer.unit(&observer, u);
+        if (observer.seen != 10) return error.IntegrationWrongGridPageCount;
+        observer.seen = 0;
+        try document_extraction.extractDownloadedStreaming(alloc, source, "grid.pdf", config, .{ .ptr = &observer, .on_begin = Observer.begin, .on_unit = Observer.unit, .on_end = Observer.end });
+        if (observer.seen != 10) return error.IntegrationWrongGridPageCount;
+        if (mode == .auto) {
+            const client = @import("antfly_local_sources").storage_db_enrichment_document_extraction_client;
+            observer.seen = 0;
+            try client.extractDownloadedStreaming(alloc, source, "grid.pdf", "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"fixture\"}}}", "{}", .{ .ptr = &observer, .on_begin = Observer.begin, .on_unit = Observer.unit, .on_end = Observer.end });
+            if (observer.seen != 10) return error.IntegrationWrongGridPageCount;
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer std.debug.assert(gpa.deinit() == 0);
@@ -49,11 +103,13 @@ pub fn main(init: std.process.Init) !void {
         return try runRealModelQualification(alloc, &client);
     }
 
+    try verifyEmptyRuledTables(alloc);
     const LocalReaderBoundary = struct {
         read_calls: std.atomic.Value(usize) = .init(0),
         generator_calls: usize = 0,
         embed_calls: usize = 0,
         revisioned: bool = false,
+        webp_only: bool = false,
         prefetch_entered: std.atomic.Value(usize) = .init(0),
 
         fn provider(self: *@This()) managed_embedder.AntflyProvider {
@@ -112,7 +168,8 @@ pub fn main(init: std.process.Init) !void {
                 },
                 .accepted_mime_types = .{
                     .text_plain = task != .read,
-                    .image_png = true,
+                    .image_png = !self.webp_only,
+                    .image_webp = self.webp_only,
                     .image_jpeg = true,
                 },
                 .input_granularity = .page,
@@ -202,8 +259,10 @@ pub fn main(init: std.process.Init) !void {
                 !std.mem.eql(u8, request.prompt.?, "<OCR>"))
                 return error.InvalidIntegrationReaderBatch;
             for (request.images) |image| {
-                if (!std.mem.eql(u8, image.mime_type, "image/png") or image.bytes.len < 24 or
-                    !std.mem.eql(u8, image.bytes[0..8], &.{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' }))
+                if (self.webp_only) {
+                    if (!std.mem.eql(u8, image.mime_type, "image/webp") or image.bytes.len < 25 or !std.mem.eql(u8, image.bytes[8..16], "WEBPVP8L") or image.bytes[20] != 0x2f)
+                        return error.InvalidIntegrationReaderImage;
+                } else if (!std.mem.eql(u8, image.mime_type, "image/png") or image.bytes.len < 24 or !std.mem.eql(u8, image.bytes[0..8], "\x89PNG\r\n\x1a\n"))
                     return error.InvalidIntegrationReaderImage;
             }
             const results = try result_alloc.alloc(readers.Result, request.images.len);
@@ -213,14 +272,9 @@ pub fn main(init: std.process.Init) !void {
                 result_alloc.free(results);
             }
             for (request.images, results) |image, *result| {
-                const width = (@as(u32, image.bytes[16]) << 24) |
-                    (@as(u32, image.bytes[17]) << 16) |
-                    (@as(u32, image.bytes[18]) << 8) |
-                    image.bytes[19];
-                const height = (@as(u32, image.bytes[20]) << 24) |
-                    (@as(u32, image.bytes[21]) << 16) |
-                    (@as(u32, image.bytes[22]) << 8) |
-                    image.bytes[23];
+                const dimensions = if (self.webp_only) std.mem.readInt(u32, image.bytes[21..25], .little) else 0;
+                const width = if (self.webp_only) 1 + (dimensions & 0x3fff) else std.mem.readInt(u32, image.bytes[16..20], .big);
+                const height = if (self.webp_only) 1 + ((dimensions >> 14) & 0x3fff) else std.mem.readInt(u32, image.bytes[20..24], .big);
                 if (width < 20 or height < 20) return error.InvalidIntegrationReaderImage;
                 const text = try result_alloc.dupe(
                     u8,
@@ -323,7 +377,7 @@ pub fn main(init: std.process.Init) !void {
     var mixed_reader_requests: [9]asset_producer.Request = undefined;
     for (&mixed_reader_requests, 0..) |*request, i| {
         const png = rendered.results[i % rendered.results.len].rendered orelse return error.IntegrationPageRenderFailed;
-        mixed_reader_media[i][0] = .{ .bytes = png.png, .mime_type = "image/png" };
+        mixed_reader_media[i][0] = .{ .bytes = png.encoded, .mime_type = png.mime() };
         request.* = .{
             .producer_type = .reader,
             .config_json = "{\"provider\":\"antfly\",\"model\":\"multistage-integration\"}",
@@ -351,7 +405,7 @@ pub fn main(init: std.process.Init) !void {
     var generator_requests: [2]asset_producer.Request = undefined;
     for (rendered.results, 0..) |page, i| {
         const png = page.rendered orelse return page.failure orelse error.IntegrationPageRenderFailed;
-        generator_media[i][0] = .{ .bytes = png.png, .mime_type = "image/png" };
+        generator_media[i][0] = .{ .bytes = png.encoded, .mime_type = png.mime() };
         generator_requests[i] = .{
             .producer_type = .generator,
             .config_json = "{\"provider\":\"antfly\",\"model\":\"gemma4-integration\"}",
@@ -400,6 +454,9 @@ pub fn main(init: std.process.Init) !void {
         @import("storage/memory_budget.zig").smartResourceBudgets(0).options,
     );
     if (local.read_calls.load(.monotonic) != 4) return error.IntegrationGroundingReaderWasNotInvoked;
+    // Force WebP through capability discovery, speculative rendering and the
+    // encoded reader. The preceding runs cover the PNG-only contract.
+    local.webp_only = true;
     local.revisioned = true;
     const bounded_runtime = try asset_producer_runtime.Runtime.createOwned(alloc, io_impl.io(), .{ .antfly_provider = local.provider() });
     const bounded_producer = bounded_runtime.ownedProducer();
@@ -448,7 +505,7 @@ fn runRealModelQualification(alloc: std.mem.Allocator, client: *httpx.Client) !v
     var reader_requests: [2]asset_producer.Request = undefined;
     for (rendered.results, 0..) |page, i| {
         const png = page.rendered orelse return page.failure orelse error.IntegrationPageRenderFailed;
-        reader_media[i][0] = .{ .bytes = png.png, .mime_type = "image/png" };
+        reader_media[i][0] = .{ .bytes = png.encoded, .mime_type = png.mime() };
         reader_requests[i] = .{
             .producer_type = .reader,
             .config_json = reader_config,
@@ -480,7 +537,7 @@ fn runRealModelQualification(alloc: std.mem.Allocator, client: *httpx.Client) !v
     var generator_requests: [2]asset_producer.Request = undefined;
     for (rendered.results, 0..) |page, i| {
         const png = page.rendered orelse return page.failure orelse error.IntegrationPageRenderFailed;
-        generator_media[i][0] = .{ .bytes = png.png, .mime_type = "image/png" };
+        generator_media[i][0] = .{ .bytes = png.encoded, .mime_type = png.mime() };
         generator_requests[i] = .{
             .producer_type = .generator,
             .config_json = generator_config,

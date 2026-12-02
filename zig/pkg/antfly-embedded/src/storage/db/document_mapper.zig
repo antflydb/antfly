@@ -28,6 +28,7 @@ const runtime_schema = @import("../schema.zig");
 const relational_row_codec = @import("algebraic/relational_row_codec.zig");
 const document_content_hash = @import("document_content_hash.zig");
 const types = @import("types.zig");
+const artifact_seeds = @import("artifact_seeds.zig");
 
 pub const schema_less_exact_field_suffix = ".keyword";
 pub const schema_less_exact_max_bytes: usize = 1024;
@@ -102,6 +103,10 @@ pub const ExtractedWrite = struct {
     sparse_embeddings: []SparseEmbeddingWrite,
     /// Explicit null directives; omission leaves caller-owned vectors intact.
     deleted_embedding_indexes: [][]u8 = &.{},
+    /// Canonical `_artifacts`/`_chunks` seed JSON (see `artifact_seeds.zig`).
+    /// Envelope-validated at extraction; producer preparation accepts each
+    /// seed against its enrichment. Owned like the other extracted fields.
+    artifact_seeds_json: ?[]u8 = null,
     /// Transient logical source for immediate full-text application. The tree
     /// borrows `prepared_region` and is deliberately never cloned or serialized;
     /// durable replay reconstructs the typed root from the committed AROW.
@@ -195,6 +200,7 @@ pub const ExtractedWrite = struct {
         };
         out.mentioned_graph_indexes = try cloneNames(alloc, self.mentioned_graph_indexes);
         out.deleted_embedding_indexes = try cloneNames(alloc, self.deleted_embedding_indexes);
+        if (self.artifact_seeds_json) |seeds| out.artifact_seeds_json = try alloc.dupe(u8, seeds);
         out.dense_embeddings = entries: {
             const items = try alloc.alloc(DenseEmbeddingWrite, self.dense_embeddings.len);
             errdefer alloc.free(items);
@@ -312,6 +318,7 @@ pub const ExtractedWrite = struct {
         if (self.dense_embeddings.len > 0) alloc.free(self.dense_embeddings);
         for (self.sparse_embeddings) |embedding| freeSparseEmbedding(alloc, embedding);
         if (self.sparse_embeddings.len > 0) alloc.free(self.sparse_embeddings);
+        if (self.artifact_seeds_json) |seeds| alloc.free(seeds);
         self.* = undefined;
     }
 };
@@ -390,9 +397,7 @@ pub const PreparedDocumentBatch = struct {
             // producer must never turn an embeddings/edges-only command into
             // a destructive primary-row replacement. Preserved restore rows
             // still require complete, verified generated values.
-            if (!preserve and value == .object and
-                (value.object.contains("_edges") or value.object.contains("_embeddings")) and !hasNonSpecialFields(value))
-            {
+            if (!preserve and isArtifactOnlyUpdate(value)) {
                 if (write.json_null_fields.len != 0) return error.InvalidBatchRequest;
                 root.* = value;
                 continue;
@@ -610,6 +615,8 @@ pub const PreparedRelationalWrite = struct {
             error.InvalidVectorValue,
             error.InvalidSparseVector,
             error.UnsupportedReservedField,
+            error.InvalidArtifactSeed,
+            error.ArtifactSeedNotAccepted,
             error.InvalidCharacter,
             error.Overflow,
             error.InvalidNumber,
@@ -1046,6 +1053,7 @@ pub const TextProjectionBatchBuilder = struct {
     observed_field_analyzers: ?*std.ArrayListUnmanaged(ObservedFieldAnalyzer),
     selected_field: ?[]const u8 = null,
     store_source_columns: bool = false,
+    selected_plans: std.StringHashMapUnmanaged(SelectedValueFields) = .empty,
     text_docs: std.ArrayListUnmanaged(introducer_mod.TextDocument) = .empty,
     numeric_coverage_terminals: std.StringHashMapUnmanaged(*NumericCoverageNode) = .empty,
     numeric_coverage_emitted: std.ArrayListUnmanaged(*NumericCoverageNode) = .empty,
@@ -1106,6 +1114,14 @@ pub const TextProjectionBatchBuilder = struct {
         return self.appendSourceDocForIndex(doc, selected_field, false);
     }
 
+    fn selectedPlan(self: *TextProjectionBatchBuilder, field: []const u8) !SelectedValueFields {
+        const schema = self.schema orelse return .{};
+        if (self.selected_plans.get(field)) |plan| return plan;
+        const plan = SelectedValueFields.resolve(schema, field);
+        try self.selected_plans.put(self.arena, try self.arena.dupe(u8, field), plan);
+        return plan;
+    }
+
     /// Empty primary rows still belong to a complete default index. Retain
     /// their identities for match_all, filters and sorting without inventing
     /// postings. The catalog supplies this proof per source document.
@@ -1118,7 +1134,7 @@ pub const TextProjectionBatchBuilder = struct {
         const has_selected_field = selected_field != null;
         const extraction_root = doc.typed_source orelse doc.root;
         const extracted = if (selected_field) |field|
-            try extractSelectedTextField(self.arena, extraction_root, field)
+            try extractSelectedTextField(self.arena, extraction_root, field, try self.selectedPlan(field), self.text_analysis)
         else if (self.schema == null and doc.schema_less_fast_projection)
             ExtractedTextFields{ .fields = doc.schema_less_text_fields }
         else
@@ -1231,9 +1247,10 @@ pub const TextProjectionBatchBuilder = struct {
             var values: std.ArrayListUnmanaged([]const u8) = .empty;
             try collectFieldValues(self.arena, &values, value, "");
             var fields: std.ArrayListUnmanaged(introducer_mod.TextField) = .empty;
+            const plan = try self.selectedPlan(field);
             for (values.items) |text| {
                 input_bytes +|= text.len;
-                try appendSchemaLessStringTextFields(self.arena, &fields, field, text);
+                try plan.append(self.arena, &fields, field, text, self.text_analysis);
             }
             if (fields.items.len != 0) try self.text_docs.append(self.arena, .{ .id = key, .stored_data = "", .text_fields = fields.items, .typed_fields = &.{}, .index_sort_projection_valid = false });
             return input_bytes;
@@ -1269,6 +1286,52 @@ fn putTextProjectionPath(a: Allocator, root: *std.json.Value, path: []const u8, 
     } else try root.object.put(a, path, value);
 }
 
+/// The same source-to-representation resolution used for exact value queries.
+pub const SelectedValueFields = struct {
+    keyword: ?[]const u8 = null,
+    substring: ?[]const u8 = null,
+
+    pub fn resolve(schema: runtime_schema.TableSchema, field: []const u8) SelectedValueFields {
+        return .{
+            .keyword = runtime_schema.resolveLogicalTextRepresentation(schema, field, "keyword"),
+            .substring = runtime_schema.resolveLogicalTextRepresentation(schema, field, "substring"),
+        };
+    }
+
+    pub fn changesPostings(self: SelectedValueFields, schema: runtime_schema.TableSchema, source: []const u8) bool {
+        // Since before selected companions, the writer emits the selected root
+        // for every string. The catalog installs declared root analyzers from
+        // full_text_documents (except _all), with index overrides winning.
+        for ([_]?[]const u8{ self.keyword, self.substring }) |name| {
+            const emitted = name orelse continue;
+            if (schema.full_text_documents.len == 0 or std.mem.eql(u8, source, "_all") or !std.mem.eql(u8, emitted, source)) return true;
+        }
+        return false;
+    }
+
+    fn append(self: SelectedValueFields, a: Allocator, out: *std.ArrayListUnmanaged(introducer_mod.TextField), field: []const u8, text: []const u8, analysis: introducer_mod.TextAnalysisConfig) !void {
+        const start = out.items.len;
+        try appendSchemaLessStringTextFields(a, out, field, text);
+        inline for (.{ self.keyword, self.substring }, .{ "keyword", "substring" }) |maybe_name, analyzer| {
+            if (maybe_name) |name| {
+                // The root, _all and the bounded legacy exact field may already
+                // have been emitted for this value. Never double its positions.
+                for (out.items[start..]) |*emitted| {
+                    if (std.mem.eql(u8, emitted.field_name, name)) {
+                        emitted.analyzer = introducer_mod.resolveAnalyzerName(analyzer, analysis);
+                        break;
+                    }
+                } else try out.append(a, .{
+                    .field_name = name,
+                    .source_field = out.items[start].source_field,
+                    .text = text,
+                    .analyzer = introducer_mod.resolveAnalyzerName(analyzer, analysis),
+                });
+            }
+        }
+    }
+};
+
 /// Project exactly one source field while retaining the original stored
 /// document. Missing, null, and non-text values produce no postings. Arrays
 /// are traversed so a selected multi-valued string field remains searchable.
@@ -1276,6 +1339,8 @@ fn extractSelectedTextField(
     alloc: Allocator,
     root: std.json.Value,
     field: []const u8,
+    plan: SelectedValueFields,
+    analysis: introducer_mod.TextAnalysisConfig,
 ) !ExtractedTextFields {
     var values = std.ArrayListUnmanaged([]const u8).empty;
     defer values.deinit(alloc);
@@ -1284,7 +1349,7 @@ fn extractSelectedTextField(
 
     var fields = std.ArrayListUnmanaged(introducer_mod.TextField).empty;
     defer fields.deinit(alloc);
-    for (values.items) |value| try appendSchemaLessStringTextFields(alloc, &fields, field, value);
+    for (values.items) |value| try plan.append(alloc, &fields, field, value, analysis);
     return .{ .fields = try alloc.dupe(introducer_mod.TextField, fields.items) };
 }
 
@@ -2640,8 +2705,15 @@ fn extractWriteFromParsedPrepared(
         }
     }
 
-    const has_special_fields = root.object.contains("_edges") or root.object.contains("_embeddings");
+    // Seeds bind to the source version in the same write. A write carrying
+    // only seeds has no source to bind to; seed-only updates of an existing
+    // document go through transforms, which supply the stored source fields.
+    const artifact_seeds_json = try artifact_seeds.extractCanonicalAlloc(alloc, root.object);
+    var artifact_seeds_moved = false;
+    errdefer if (!artifact_seeds_moved) if (artifact_seeds_json) |seeds| alloc.free(seeds);
+    const has_special_fields = root.object.contains("_edges") or root.object.contains("_embeddings") or artifact_seeds_json != null;
     const has_non_special_fields = hasNonSpecialFields(root);
+    if (artifact_seeds_json != null and !has_non_special_fields) return error.InvalidArtifactSeed;
     const cleaned_value = if (has_special_fields) blk: {
         if (!has_non_special_fields) break :blk null;
         if (logical_without_special_fields) |logical|
@@ -2658,6 +2730,8 @@ fn extractWriteFromParsedPrepared(
         .sparse_embeddings = &.{},
     };
     errdefer result.deinit(alloc);
+    result.artifact_seeds_json = artifact_seeds_json;
+    artifact_seeds_moved = true;
     result.graph_writes = try graph_writes.toOwnedSlice(alloc);
     result.mentioned_graph_indexes = try mentioned_indexes.toOwnedSlice(alloc);
     result.deleted_embedding_indexes = try deleted_embedding_indexes.toOwnedSlice(alloc);
@@ -2725,7 +2799,7 @@ fn extractWriteFastDenseEmbeddingsOnlyImpl(alloc: Allocator, key: []const u8, da
             continue;
         }
         if (std.mem.eql(u8, field_name, "_summaries")) return error.UnsupportedReservedField;
-        if (std.mem.eql(u8, field_name, "_edges")) return null;
+        if (std.mem.eql(u8, field_name, "_edges") or artifact_seeds.isSeedField(field_name)) return null;
         if (!(try appendFastScalarField(alloc, &scanner, field_name, &json_writer))) return null;
         has_non_special_fields = true;
     }
@@ -2878,6 +2952,9 @@ fn canUseOpaqueJsonFastPath(data: []const u8) bool {
     if (std.mem.indexOf(u8, data, "_edges") != null) return false;
     if (std.mem.indexOf(u8, data, "_embeddings") != null) return false;
     if (std.mem.indexOf(u8, data, "_summaries") != null) return false;
+    if (std.mem.indexOf(u8, data, artifact_seeds.artifacts_field) != null) return false;
+    if (std.mem.indexOf(u8, data, artifact_seeds.chunks_field) != null) return false;
+    if (std.mem.indexOf(u8, data, artifact_seeds.conflict_field) != null) return false;
     return true;
 }
 
@@ -2996,7 +3073,7 @@ pub fn highlightTextFieldsFromValueWithSelectedField(
     schema: ?runtime_schema.TableSchema,
     selected_field: ?[]const u8,
 ) ![]const HighlightTextField {
-    const extracted = if (selected_field) |field| try extractSelectedTextField(alloc, root, field) else try extractTextFieldsFromValue(alloc, root, text_analysis, schema, null, null);
+    const extracted = if (selected_field) |field| try extractSelectedTextField(alloc, root, field, if (schema) |v| SelectedValueFields.resolve(v, field) else .{}, text_analysis) else try extractTextFieldsFromValue(alloc, root, text_analysis, schema, null, null);
     var fields = std.ArrayListUnmanaged(HighlightTextField).empty;
     for (extracted.fields) |field| {
         try fields.append(alloc, .{
@@ -4414,6 +4491,10 @@ fn jsonNumberToF64(value: std.json.Value) !f64 {
     };
 }
 
+pub fn isArtifactOnlyUpdate(root: std.json.Value) bool {
+    return root == .object and (root.object.contains("_edges") or root.object.contains("_embeddings")) and !hasNonSpecialFields(root);
+}
+
 fn hasNonSpecialFields(root: std.json.Value) bool {
     var it = root.object.iterator();
     while (it.next()) |entry| {
@@ -4753,7 +4834,8 @@ pub fn freeJsonValue(alloc: Allocator, value: *std.json.Value) void {
 
 fn isSpecialField(field_name: []const u8) bool {
     return std.mem.eql(u8, field_name, "_edges") or
-        std.mem.eql(u8, field_name, "_embeddings");
+        std.mem.eql(u8, field_name, "_embeddings") or
+        artifact_seeds.isSeedField(field_name);
 }
 
 fn appendUniqueString(alloc: Allocator, list: *std.ArrayListUnmanaged([]u8), value: []const u8) !void {

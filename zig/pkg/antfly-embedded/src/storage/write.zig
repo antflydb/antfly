@@ -548,6 +548,7 @@ pub fn chunkProviderForRuntime(
     var result = db_mod.enrichment_runtime.ChunkProvider{
         .execution = .{
             .default_endpoint = inference_api_url,
+            .equivalent_route = try @import("../common/provider_transport_route.zig").configured(),
             .capability_cache = resolved_cache,
             .io = io,
             .routing = .{ .source_table = source_table },
@@ -1585,7 +1586,7 @@ pub fn resolveWritesForSchemaValidation(
         const existing_from_db = if (!has_request_state) try db.get(alloc, transform.key) else null;
         defer if (existing_from_db) |body| alloc.free(body);
         const existing = existing_from_request orelse existing_from_db;
-        const resolved = db_mod.transform.resolveDocumentTransform(alloc, existing, transform) catch |err| switch (err) {
+        const resolved = db_mod.transform.resolveDocumentTransformWithReservedFields(alloc, existing, transform) catch |err| switch (err) {
             error.InvalidArgument, error.UnsupportedTransformOperation => return error.InvalidBatchRequest,
             else => return err,
         } orelse continue;
@@ -1704,6 +1705,7 @@ pub fn applyLocalTableSchemaJson(
 /// Installed producer configuration for a live compiled owner. Reconciliation
 /// of unchanged catalog JSON must not cancel/join the same runtime again.
 pub const OwnerManagedConfig = struct {
+    missing_graph_index: bool = false,
     fingerprint: ?[32]u8 = null,
 
     fn digest(indexes_json: []const u8) [32]u8 {
@@ -1876,7 +1878,7 @@ pub fn configureStorageKernelOwnerDbAtOpen(
             remote_content,
             inference.connections,
         );
-        _ = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, db, indexes_json, .{
+        const reconciled = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, db, indexes_json, .{
             .drain_resolver_backfill = false,
             .source_table = table_name,
             .embedding_options = .{
@@ -1889,6 +1891,7 @@ pub fn configureStorageKernelOwnerDbAtOpen(
                 .enable_index_attribution = true,
             },
         });
+        if (installed) |state| state.missing_graph_index = reconciled.missing_graph_index;
         if (replace) try db.resumeEnrichmentRuntimeAfterReconfigure("owner configuration", "*");
         if (!installed_matches) try persistOwnerCatalogContract(alloc, db, indexes_json);
         if (installed) |state| state.publish(indexes_json);

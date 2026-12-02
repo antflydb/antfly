@@ -253,6 +253,7 @@ required_symbols=(
   antfly_rms_contiguous_source_bf16_values_f32
   termite_round_bf16_f32
   termite_source_pack_bf16
+  termite_pack_batched_bf16_matrices
   termite_source_widen_bf16
   termite_source_softplus_bf16_values_f32
   termite_layer_norm_source_bf16_values_f32

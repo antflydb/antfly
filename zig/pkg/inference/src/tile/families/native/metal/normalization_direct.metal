@@ -168,11 +168,13 @@ kernel void termite_apply_mrope(device const float *input [[buffer(0)]], device 
     if (gid >= total) return;
     uint chunk = gid / p.head_dim;
     uint d = gid - chunk * p.head_dim;
-    uint half_dim = p.head_dim / 2u;
+    uint rotary_dim = p.mode == 2u ? 2u * (p.section_t + p.section_h + p.section_w) : p.head_dim;
+    if (d >= rotary_dim) { output[gid] = input[gid]; return; }
+    uint half_dim = rotary_dim / 2u;
     uint pair = d < half_dim ? d : d - half_dim;
     uint axis = 0u;
     uint local_pair = pair;
-    uint exponent_dim = p.head_dim;
+    uint exponent_dim = rotary_dim;
     if (p.mode == 1u) {
         uint pairs_per_axis = half_dim / 2u;
         uint4 rotary_pair=antfly_rotary_pair_indices<false,true>(pair,pairs_per_axis);

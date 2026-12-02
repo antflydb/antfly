@@ -26,7 +26,7 @@ const image = @import("antfly_image");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const A = std.mem.Allocator;
 const V = std.json.Value;
-const adapter_version = "antfly-documents-v15";
+const adapter_version = "antfly-documents-v16";
 const durable = @import("durable.zig");
 
 /// Payloads are borrowed for the complete synchronous operation. Durable runs
@@ -1108,7 +1108,7 @@ pub fn Service(comptime Node: type) type {
                 const tables = try ir.cloneTables(a, page.tables, run.limits.max_regions);
                 try ir.transformRegions(regions, view.raster_to_source, offset, binding.output_origin == .interpretation);
                 try ir.transformTables(tables, view.raster_to_source, offset, binding.output_origin == .interpretation);
-                return .{ .text = page.text, .model = binding.model, .origin = ir.inheritOrigin(page.origin, binding.output_origin), .status = page.status, .regions = regions, .tables = tables, .fields = page.fields };
+                return .{ .text = page.text, .model = binding.model, .origin = ir.inheritOrigin(page.origin, binding.output_origin), .status = page.status, .regions = regions, .tables = tables, .blocks = page.blocks, .findings = page.findings, .fields = page.fields };
             }
             const pinned = try self.verifyBinding(a, binding);
             const request = readers.EncodedRequest{
@@ -1839,7 +1839,7 @@ test "document nested composites share one budget and one rendered view" {
             const results = try a.alloc(readers.Result, 1);
             results[0] = .{ .text = "Receipt total 12.50", .completion = if (self.incomplete) .length else .complete, .prompt_tokens = if (self.measured) @as(usize, 10) else null, .completion_tokens = if (self.measured) @as(usize, 256) else null };
             if (self.structured) results[0].document_json =
-                \\{"text":"Receipt total 12.50","origin":"interpretation","status":"complete","regions":[{"id":42,"text":"Receipt total 12.50","bbox":null,"origin":"native","children":[{"id":7,"text":"Receipt total 12.50","origin":"transcription"}]}],"tables":[{"id":3,"rows":1,"columns":1,"cells":[{"row":0,"column":0,"text":"12.50","bbox":null}]}]}
+                \\{"text":"Receipt total 12.50","origin":"interpretation","status":"complete","blocks":[{"kind":"table","start":0,"end":19,"table_id":3}],"findings":["unresolved_table_markup"],"regions":[{"id":42,"text":"Receipt total 12.50","bbox":null,"origin":"native","children":[{"id":7,"text":"Receipt total 12.50","origin":"transcription"}]}],"tables":[{"id":3,"rows":1,"columns":1,"cells":[{"row":0,"column":0,"text":"12.50","bbox":null}]}]}
             ;
             return .{ .items = results, .usage = try readers.measuredUsage(results), .execution = .{ .requested_items = 1, .serial_items = 1 } };
         }
@@ -1934,6 +1934,22 @@ test "document nested composites share one budget and one rendered view" {
     try std.testing.expect(hosted_region.object.get("bbox").? == .null);
     try std.testing.expectEqualStrings("interpretation", hosted_region.object.get("children").?.array.items[0].object.get("origin").?.string);
     try std.testing.expectEqualStrings("12.50", hosted_page.object.get("tables").?.array.items[0].object.get("cells").?.array.items[0].object.get("text").?.string);
+    const document = try Service(Fake).readJson(&fake, a,
+        \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"image/png"}]}
+    , .{});
+    defer a.free(document);
+    var document_result = try std.json.parseFromSlice(V, a, document, .{});
+    defer document_result.deinit();
+    const document_page = document_result.value.object.get("data").?.array.items[0];
+    try std.testing.expectEqual(@as(i64, 3), hosted_page.object.get("blocks").?.array.items[0].object.get("table_id").?.integer);
+    try std.testing.expectEqualStrings("unresolved_table_markup", hosted_page.object.get("findings").?.array.items[0].string);
+    for ([_][]const u8{ "text", "tables", "blocks", "findings" }) |key| {
+        const expected = try std.json.Stringify.valueAlloc(a, hosted_page.object.get(key).?, .{});
+        defer a.free(expected);
+        const actual = try std.json.Stringify.valueAlloc(a, document_page.object.get(key).?, .{});
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
     fake = .{};
     try testDurableReading(Fake, &fake, false);
     // Document composition must preserve model defaults and larger explicit

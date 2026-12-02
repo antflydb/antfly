@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -211,6 +212,21 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     return detail
 
 
+def _pdf_from_objects(objects):
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, contents in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf += f"{number} 0 obj\n".encode() + contents + b"\nendobj\n"
+    xref = len(pdf)
+    pdf += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        pdf += f"{offset:010d} 00000 n \n".encode()
+    root = " /Root 1 0 R" if objects else ""
+    pdf += f"trailer\n<< /Size {len(objects) + 1}{root} >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(pdf)
+
+
 @pytest.mark.parametrize(
     ("objects", "error_code"),
     [
@@ -236,18 +252,7 @@ def test_malformed_pdf_reprocess_publishes_terminal_manifest(
             "indexes": {"document_units_graph": _document_units_index_config()},
         },
     )
-    # Valid xref offsets isolate structural errors beyond malformed headers.
-    pdf = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for number, contents in enumerate(objects, 1):
-        offsets.append(len(pdf))
-        pdf += f"{number} 0 obj\n".encode() + contents + b"\nendobj\n"
-    xref = len(pdf)
-    pdf += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
-    for offset in offsets:
-        pdf += f"{offset:010d} 00000 n \n".encode()
-    root = " /Root 1 0 R" if objects else ""
-    pdf += f"trailer\n<< /Size {len(objects) + 1}{root} >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    pdf = _pdf_from_objects(objects)
     stateful_api.batch_write(
         table_name,
         inserts={
@@ -434,6 +439,188 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     )
     assert terminal_advance["phase"] == "succeeded"
     assert terminal_advance["scanned"] == current["scanned"]
+
+
+def _region_window_pdf(pages, inline_image=False):
+    kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    images = []
+    for n in range(1, pages + 1):
+        resources = "/Font << /F1 3 0 R >>"
+        text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
+        grid = ""
+        if n in (9, 17):
+            # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
+            # line ends square and aligned at the outer grid intersections.
+            width, height = 200 + n, 180
+            image = bytearray([255]) * (width * height)
+            for y in range(10, 161):
+                for x in (10, 100, 190):
+                    image[y * width + x] = 128
+            for y in range(10, 161, 25):
+                image[y * width + 10 : y * width + 191] = bytes([128]) * 181
+            if inline_image:
+                grid = (
+                    f"q {width} 0 0 {height} 0 0 cm BI /W {width} /H {height} "
+                    f"/CS /G /BPC 8 /F /AHx /I false ID {image.hex()}> EI Q "
+                )
+            else:
+                image_ref = 4 + 2 * pages + len(images)
+                resources += f" /XObject << /Grid {image_ref} 0 R >>"
+                images.append(
+                    (
+                        f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+                        f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate false "
+                        f"/Length {len(image)} >>\nstream\n"
+                    ).encode()
+                    + image
+                    + b"\nendstream"
+                )
+                grid = f"q {width} 0 0 {height} 0 0 cm /Grid Do Q "
+        stream = f"{grid}BT /F1 18 Tf 20 50 Td ({text}) Tj ET".encode()
+        objects.extend(
+            [
+                (
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {200 + n} 180] "
+                    f"/Resources << {resources} >> /Contents {2 * n + 3} 0 R >>"
+                ).encode(),
+                f"<< /Length {len(stream)} >>\nstream\n".encode()
+                + stream
+                + b"\nendstream",
+            ]
+        )
+    return _pdf_from_objects(objects + images)
+
+
+@pytest.mark.parametrize(
+    ("pages", "limit", "crop_text", "failed", "inline_image"),
+    [
+        (2, None, "FIRST PAGE", [1], False),
+        (2, 2, "FIRST PAGE", [], False),
+        (2, 2, "FIRST", [1], False),
+        (25, 5, "MATCH", [17], False),
+        pytest.param(
+            25,
+            5,
+            "MATCH",
+            [17],
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform != "darwin", reason="CoreGraphics renderer"
+            ),
+        ),
+    ],
+)
+def test_pdf_region_recovery_after_reader_truncation(
+    stateful_api, pdf_ocr_e2e_server, pages, limit, crop_text, failed, inline_image
+):
+    server = pdf_ocr_e2e_server
+    server.recovery_crop_text = crop_text
+    source = server.pdf_url
+    if pages == 25:
+        # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
+        server.truncating_widths = {209, 217}
+        pdf = _region_window_pdf(pages, inline_image)
+        source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
+    table = f"pdf_region_recovery_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72 if pages == 25 else 150},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    if limit is not None:
+        artifact["execution"] = {"max_ocr_recovery_regions": limit}
+    stateful_api.put(
+        f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", artifact
+    )
+    result = stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "two-page.pdf",
+                "mime_type": "application/pdf",
+                "url": source,
+            }
+        },
+        sync_level="write",
+    )
+    assert result["inserted"] == 1
+    path = (
+        f"{_document_artifact_path(table, 'pdf', DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
+    )
+
+    def published():
+        try:
+            manifest = stateful_api.get(path)
+        except requests.HTTPError:
+            return None
+        return manifest if manifest.get("unit_count") == pages else None
+
+    manifest = wait_until(published, timeout_s=90.0, interval_s=0.25)
+    assert manifest is not None, server.stats()
+    assert manifest["ocr_failed_page_numbers"] == failed
+    assert manifest["ocr_attempted_count"] == pages
+    if pages == 25 or not failed:
+        response = stateful_api.post(
+            f"/tables/{table}/query",
+            {
+                "fields": ["provenance"],
+                "hierarchy": {
+                    "children": {
+                        "parent": {"level": "source", "id": "pdf"},
+                        "level": "unit",
+                    }
+                },
+                "order_by": [{"field": "_hierarchy.position"}],
+                "limit": 9 if pages == 25 else 2,
+            },
+        )
+        units = [
+            hit["_source"]["provenance"]
+            for hit in response["responses"][0]["hits"]["hits"]
+        ]
+        recovered, ordinary = (units[8], units[0]) if pages == 25 else units
+        assert recovered["method"] == "ocr_text_regions"
+        assert recovered["ocr_render_policy"]["sampling"] == "pdf"
+        assert recovered["ocr_rendered_bytes"] == (
+            recovered["ocr_rendered_width"] * recovered["ocr_rendered_height"] * 4
+        )
+        [region] = recovered["text_regions"]
+        assert region["span"] == [0, len(crop_text.encode())]
+        x0, y0, x1, y1 = region["bbox"]
+        left, bottom, right, top = recovered["page_bbox"]
+        assert left <= x0 < x1 <= right and bottom <= y0 < y1 <= top
+        if pages == 25:
+            # The visible label begins at (20, 50) in PDF page coordinates.
+            assert x0 <= 22 < x1 and y0 <= 52 < y1
+            warning = recovered["extraction_warning"] or ""
+            assert (
+                "pdf_render_quality:compatibility_backend:" in warning
+            ) == inline_image
+        assert ordinary["ocr_render_policy"]["sampling"] == "auto"
+    if pages == 2:
+        assert manifest["ocr_selected_count"] == pages - len(failed)
+    if failed:
+        [detail] = json.loads(manifest["manifest_json"])["ocr_failure_details"]
+        assert detail["page_number"] == failed[0]
+        assert "ReadOutputTruncated" in detail["error_message"]
+    images = [img for call in server.stats()["requests"] for img in call["images"]]
+    assert sum(bool(img.get("crop")) for img in images) == (
+        2 if pages == 25 else int(limit is not None)
+    )
+    # The ordinary reader may isolate a truncated batch into singleton reads.
+    assert len({img["sha256"] for img in images if not img.get("crop")}) == pages
 
 
 def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
@@ -832,6 +1019,94 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
     reader_stats = pdf_ocr_e2e_server.stats()
     assert reader_stats["png_requests"] == 1, reader_stats
     assert reader_stats["jpeg_requests"] == 0, reader_stats
+
+
+def test_selected_artifact_field_logical_queries_find_published_pdf_pages(stateful_api):
+    table = f"selected_page_values_{time.time_ns()}"
+    path = f"/tables/{table}"
+    mapping = {"type": "string", "x-antfly-types": ["text", "substring", "keyword"]}
+    stateful_api.post(
+        path,
+        {
+            "num_shards": 1,
+            "schema": {
+                "default_type": "doc",
+                "document_schemas": {
+                    "doc": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {"text": mapping, "unit_id": mapping},
+                        }
+                    }
+                },
+            },
+        },
+    )
+    producer = _document_units_asset_enrichment()
+    producer["producer_json"] = json.dumps(producer["producer_json"])
+    stateful_api.put(
+        f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", producer
+    )
+    stateful_api.post(
+        f"{path}/indexes/pages",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": DOCUMENT_UNITS_ARTIFACT, "field": "text"}],
+        },
+    )
+    pdf = (
+        Path(__file__).resolve().parents[2]
+        / "lib/pdf/testdata/two_page_text_fixture.pdf"
+    ).read_bytes()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "parent": {
+                "filename": "two.pdf",
+                "mime_type": "application/pdf",
+                "version": "1",
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+            }
+        },
+        sync_level="full_index",
+    )
+
+    def query(predicate, allow_scan=False):
+        return stateful_api.post(
+            f"{path}/query",
+            {
+                "full_text_index": "pages",
+                "full_text_search": predicate,
+                "execution": {"value_verification": {"allow_scan": allow_scan}},
+                "hierarchy": {"ancestors": {"source": {"fields": ["filename"]}}},
+                "fields": ["unit_id", "text"],
+                "limit": 4,
+            },
+        )["responses"][0]
+
+    def pages(predicate, allow_scan=False):
+        response = query(predicate, allow_scan)
+        assert response["status"] == 200, response
+        return {hit["_source"]["unit_id"] for hit in response["hits"]["hits"]}
+
+    assert wait_until(
+        lambda: len(pages({"match": "PAGE", "field": "text"})) == 2, timeout_s=30
+    )
+    for predicate in [
+        {"contains": "IRS", "field": "text"},
+        {"matches": "IRS.*PAGE", "field": "text"},
+    ]:
+        assert pages(predicate) == {"page:000001"}
+    first = query({"match": "FIRST", "field": "text"})["hits"]["hits"][0]["_source"]
+    assert pages({"equals": first["text"], "field": "text"}) == {"page:000001"}
+    assert pages({"contains": "MISSING", "field": "text"}) == set()
+    # The retained artifact contains unit_id, but only text was projected.
+    # Even with a substring declaration on unit_id, it needs verification.
+    with pytest.raises(requests.HTTPError, match="value_verification_requires_scan"):
+        query({"contains": "000002", "field": "unit_id"})
+    assert pages({"contains": "000002", "field": "unit_id"}, allow_scan=True) == {
+        "page:000002"
+    }
 
 
 def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(

@@ -114,3 +114,38 @@ def test_generated_stateless_unknown_outcome_preserves_response(operation):
     assert response.parsed == message
     json_error = module._build_response(client=client, response=httpx.Response(500, json={"error": "internal"}))
     assert isinstance(json_error.parsed, Error)
+
+
+@pytest.mark.parametrize("operation", ["batch_write", "batch_namespace_table"])
+def test_generated_table_batch_decodes_validation_plan(operation):
+    from importlib import import_module
+
+    from antfly.client_generated import Client
+    from antfly.client_generated.models import SeedPlanResponse
+
+    module = import_module(f"antfly.client_generated.api.data_operations.{operation}")
+    plan = {"seeds": [{"key": "a", "name": "terms", "outcome": "unchanged"}]}
+    result = module._parse_response(client=Client(base_url="http://test"), response=httpx.Response(200, json=plan))
+    assert isinstance(result, SeedPlanResponse)
+    assert result.to_dict() == plan
+
+
+@pytest.mark.parametrize("operation", ["batch_write", "batch_namespace_table"])
+@pytest.mark.parametrize(
+    "status,code", [(409, "graph_cycle"), (503, "graph_constraint_capacity"), (503, "graph_constraint_not_ready")]
+)
+def test_generated_batch_dag_errors_preserve_semantics_and_legacy_text(operation, status, code):
+    from importlib import import_module
+
+    from antfly.client_generated.client import Client
+    from antfly.client_generated.models import GraphConstraintWriteError
+
+    parse = import_module(f"antfly.client_generated.api.data_operations.{operation}")._parse_response
+    client = Client(base_url="http://test")
+    payload = {"code": code, "retryable": status == 503}
+    error = parse(client=client, response=httpx.Response(status, json=payload))
+    assert isinstance(error, GraphConstraintWriteError)
+    assert error.to_dict() == payload
+    assert (
+        parse(client=client, response=httpx.Response(status, text="write outcome unknown")) == "write outcome unknown"
+    )

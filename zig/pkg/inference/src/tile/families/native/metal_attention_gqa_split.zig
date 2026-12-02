@@ -27,7 +27,7 @@ pub const source_0 =
             \\// Stage 2 merges split-local (O,S,M) with the global stable softmax.
             \\// Split is innermost so every SIMD lane reads one coalesced float4.
             \\
-        , .{ .windowed_stage = splitBody(split_stage, "tg.x", split_policy.windowed) })),
+        , .{ .windowed_stage = splitBody(split_stage, "tg.x", split_policy.windowed, false) })),
 
         \\           TERMITE_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(termite_paged_attention_kv_decode_gqa_split_reduce)
         \\
@@ -35,7 +35,7 @@ pub const source_0 =
         program.metal(program.render(
             \\{{windowed_reduce}}
             \\
-        , .{ .windowed_reduce = splitBody(split_reduce, "tg.x", split_policy.windowed) })),
+        , .{ .windowed_reduce = splitBody(split_reduce, "tg.x", split_policy.windowed, false) })),
 
         \\           // Qualified OCR global attention reuses the staged SIMD matrix algorithm.
         \\           TERMITE_MSL_ABI_PAGED_GQA_SPLIT_STAGE(termite_lightonocr3_gqa_split_stage)
@@ -46,7 +46,7 @@ pub const source_0 =
             \\// Stage 2 merges split-local (O,S,M) with the global stable softmax.
             \\// Split is innermost so every SIMD lane reads one coalesced float4.
             \\
-        , .{ .global_stage = splitBody(split_stage, "tg.x", split_policy.global_f16_h256) })),
+        , .{ .global_stage = splitBody(split_stage, "tg.x", split_policy.global_f16_h256, false) })),
 
         \\           TERMITE_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(termite_lightonocr3_gqa_split_reduce)
         \\
@@ -63,14 +63,8 @@ pub const source_0 =
             \\    termite_metal_paged_attention_params params;
             \\    termite_metal_decode_gqa_split_params schedule;
             \\};
-            \\kernel void termite_lightonocr3_gqa_batch_stage(constant termite_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
-            \\    constant termite_lighton_batch_row &row=rows[tg.x];
-            \\    constant termite_metal_paged_attention_params &p=row.params;
-            \\    constant termite_metal_decode_gqa_split_params &schedule=row.schedule;
-            \\    device const float *q=row.q; device const uchar *encoded_key=row.k; device const uchar *v_bytes=row.v;
-            \\    device const uint *block_table=row.blocks; device float4 *partial_o=row.partial_o;
-            \\
             \\{{batch_stage}}
+            \\{{register_stage}}
             \\kernel void termite_lightonocr3_gqa_batch_reduce(constant termite_lighton_batch_row *rows [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
             \\    constant termite_lighton_batch_row &row=rows[tg.x];
             \\    constant termite_metal_paged_attention_params &p=row.params;
@@ -188,7 +182,7 @@ pub const source_0 =
             \\    }
             \\}
             \\
-        , .{ .batch_stage = splitBody(split_stage, "0u", split_policy.global_f16_h256), .global_reduce = splitBody(split_reduce, "tg.x", split_policy.global_f16_h256), .batch_reduce = splitBody(split_reduce, "0u", split_policy.global_f16_h256) })),
+        , .{ .batch_stage = batchStage("termite_lightonocr3_gqa_batch_stage", false), .register_stage = batchStage("antfly_paged_gqa_f16_hd256_register_partials", true), .global_reduce = splitBody(split_reduce, "tg.x", split_policy.global_f16_h256, false), .batch_reduce = splitBody(split_reduce, "0u", split_policy.global_f16_h256, false) })),
     });
 
 // Static admission policies preserve historical shader symbols and local names.
@@ -207,11 +201,27 @@ const split_policy = .{
     },
 };
 
+// Existing clients construct the historical stage without supplying Metal
+// function constants. Emit separate static exports over one numerical family.
+fn batchStage(comptime name: []const u8, comptime registers: bool) []const u8 {
+    return program.render(
+        \\kernel void {{name}}(constant termite_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+        \\    constant termite_lighton_batch_row &row=rows[tg.x];
+        \\    constant termite_metal_paged_attention_params &p=row.params;
+        \\    constant termite_metal_decode_gqa_split_params &schedule=row.schedule;
+        \\    device const float *q=row.q; device const uchar *encoded_key=row.k; device const uchar *v_bytes=row.v;
+        \\    device const uint *block_table=row.blocks; device float4 *partial_o=row.partial_o;
+        \\
+        \\{{body}}
+    , .{ .name = name, .body = splitBody(split_stage, "0u", split_policy.global_f16_h256, registers) });
+}
+
 const split_stage =
     \\    const uint qi = {{query}}; const uint kv_h = tg.y; const uint split = tg.z; const uint hd = p.head_dim; const uint split_count = schedule.split_count;
     \\    {{geometry}}
     \\    if (p.kv_tokens == 0u || {{token_limit}}schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || kv_h >= p.num_kv_heads || split >= split_count || p.q_len == 0u || p.q_len {{query_limit}} || p.format != 3u || p.v_element_bytes != 2u || p.page_size == 0u || (p.page_size & 7u) != 0u || {{reject_geometry}} || p.key_row_bytes != 2u * p.num_kv_heads * hd || p.v_row_stride != p.num_kv_heads * hd || p.has_sinks != 0u || p.softcap != 0.0f) return;
-    \\    termite_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);
+    \\{{#registers}}    if (p.num_heads != 16u || p.num_kv_heads != 4u || p.page_size != 16u) return;
+    \\{{/registers}}    termite_paged_gqa_split_stage_body{{specialization}}(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, {{stage_dim}}, split_count);
     \\}
 ;
 
@@ -221,10 +231,13 @@ const split_reduce =
     \\}
 ;
 
-fn splitBody(comptime source: []const u8, comptime query: []const u8, comptime policy: anytype) []const u8 {
+fn splitBody(comptime source: []const u8, comptime query: []const u8, comptime policy: anytype, comptime registers: bool) []const u8 {
     return program.render(source, .{
         .query = query,
         .geometry = policy.geometry,
+        .registers = registers,
+        .specialization = if (registers) "<true>" else "",
+        .stage_dim = if (registers) "256u" else "hd",
         .token_limit = policy.token_limit,
         .query_limit = policy.query_limit,
         .reject_geometry = policy.reject_geometry,

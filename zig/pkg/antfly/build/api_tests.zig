@@ -447,6 +447,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "ARD extension package entries use trust provenance for artifact digests",
         "ARD search supports extension metadata filters",
         "ARD profile filter keeps only profile-compatible skills",
+        "ARD built-in skills ship source-controlled markdown for every manifest entry",
+        "ARD visible skills follow catalog permissions for MCP skill listings",
         "auth row filter resolver expands username references",
         "auth row filter resolver does not parse unused malformed metadata",
         "auth row filter resolver expands metadata references",
@@ -550,7 +552,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     // The real MCP transport/database security regression does not need the
     // monolithic library discovery root or its full-suite memory reservation.
-    const mcp_auth_filters = &.{ "api http server serves document lookup through mcp tool", "trusted principal table operations" };
+    const mcp_auth_filters = &.{ "api http server serves document lookup through mcp tool", "trusted principal table operations", "api http server serves stateless mcp discovery skills tasks and confirmations", "api agent task ids carry kind and job id", "api agent jobs delegate only rebuildable credentials", "api agent job driver runs only where it owns" };
     const mcp_auth_tests = b.addTest(.{
         .name = "api-mcp-auth-tests",
         .root_module = options.api_http_runtime_test_mod,
@@ -1069,6 +1071,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "document mapper validates schema index_sort field capabilities",
             "merge preserves common sorted segment index_sort metadata",
             "db text compaction preserves ordinal filters across reopen",
+            "structured ordinal membership reuses sidecars and reapplies primary visibility",
+            "ordinal projection preserves mixed native legacy deleted and duplicate ordinal rows",
             "structured filter doc set cache returns owned clones",
             "structured filter doc set cache separates shared namespace generation keys",
             "cache invalidates ownership move prefix without reviving pinned generations",
@@ -1471,6 +1475,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_public_table_http_docid_test_mod,
         .filters = &.{
             "public artifact enrichment",
+            "seed planning",
+            "enrichment counts",
             "public table batch handler maps doc identity unavailable errors",
             "public table batch handler maps write unavailable errors",
             "public table batch handler exposes pending HA durability without claiming rollback",

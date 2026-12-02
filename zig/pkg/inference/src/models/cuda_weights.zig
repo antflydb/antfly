@@ -390,6 +390,31 @@ fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2se
     return policy;
 }
 
+/// Resolve the compact visual block's four projection biases only after the
+/// full checkpoint is resident. Norms and every generic F32 consumer continue
+/// using their original storage.
+fn prepareCompactVisionBiases(compute: *cuda_compute_mod.CudaCompute, cfg: gpt_mod.Config) !void {
+    if (!cfg.hasQwen35VisionArchitectureContract() or !cfg.vision_use_gelu_tanh or
+        !cuda_compute_mod.CudaCompute.lightOnBf16VisionEnabled(&compute.computeBackend())) return;
+    const hidden = cfg.vision_hidden_size;
+    const layers = cfg.vision_num_hidden_layers;
+    if (!((hidden == 768 and layers == 12) or (hidden == 1024 and layers == 24)) or cfg.vision_intermediate_size != 4 * hidden) return;
+    const suffixes = [_][]const u8{ "attn.qkv.bias", "attn.proj.bias", "mlp.linear_fc1.bias", "mlp.linear_fc2.bias" };
+    const widths = [_]usize{ 3 * hidden, hidden, cfg.vision_intermediate_size, hidden };
+    var biases: [24 * suffixes.len]*cuda_compute_mod.CudaTensor = undefined;
+    var count: usize = 0;
+    var key_buf: [96]u8 = undefined;
+    for (0..layers) |layer| for (suffixes, widths) |suffix, width| {
+        const name = try std.fmt.bufPrint(&key_buf, "model.visual.blocks.{d}.{s}", .{ layer, suffix });
+        const tensor = compute.resident_weights.getPtr(name) orelse continue;
+        if (tensor.shape.len == 1 and tensor.elem_count == width) {
+            biases[count] = tensor;
+            count += 1;
+        }
+    };
+    try compute.prepareCompactVisionBiases(biases[0..count]);
+}
+
 fn uploadSeq2seqCudaWeight(compute: anytype, name: []const u8, loaded: *const LoadedWeight, precision: seq2seq_policy.Seq2seq.Precision) !void {
     if (precision == .f32 or loaded.tensor.shape.len != 2 or !std.mem.endsWith(u8, name, ".weight"))
         return compute.insertWeightFromLoaded(try compute.allocator.dupe(u8, name), loaded);
@@ -975,6 +1000,8 @@ pub fn prepareWithOptions(
     if (cuda_compute.gliner_q8_f16_mirrors) {
         std.log.info("cuda: attached {d} decoded Q8 FP16 projection mirrors; raw Q8 and F32 heads retained; original_decide={any}", .{ cuda_compute.gliner_boundary_f16_mirrors.count(), cuda_compute.qualified_decide_q8 });
     }
+    if (cuda_profile == .lightonocr3 and host_weights_owner.architecture == .gpt)
+        try prepareCompactVisionBiases(cuda_compute, host_weights_owner.architecture.gpt);
     const upload_stats = cuda_compute.snapshotStats();
     if (upload_stats.bf16_mirror_weight_count > 0) {
         // The default-on prefill mirrors trade device memory for cuBLASLt

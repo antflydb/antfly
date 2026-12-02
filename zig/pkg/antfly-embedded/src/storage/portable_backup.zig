@@ -860,6 +860,10 @@ fn exportSourceProofs(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutpu
 }
 
 fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutput, cohort: ?CohortProof, source_copy: ?SourceCopyProof) !void {
+    // The relational cohort and source-copy proofs enroll different state.
+    // No portable format carries the table-wide DAG ledger or pending votes.
+    if (try @import("db/artifact_inventory.zig").requiresDagCohort(alloc, scan))
+        return error.CoordinatedConstraintPortableBackupUnsupported;
     // Pending jobs are local control state, not portable primary records.
     // Refuse the immutable cut rather than silently omitting their authority.
     {
@@ -950,7 +954,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
         error.NotFound => null,
         else => return err,
     };
-    if (cohort == null and source_copy == null) try requireUncoordinatedIntegrityState(alloc, scan, integrity_catalog);
+    if (cohort == null and source_copy == null) try requireUncoordinatedRelationalState(alloc, scan, integrity_catalog);
     if (out.stats) |stats| stats.snapshot_passes += 1;
     const backup_id = @as([16]u8, @splat(0)); // zero UUID for now
     try out.writeHeader(.{
@@ -1457,6 +1461,12 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
 /// generation, CHECK activation, routed claim/reference/job, or orphaned state
 /// still requires the coordinated cohort path.
 pub fn requireUncoordinatedIntegrityState(alloc: Allocator, scan: *DocStore.Txn, raw_catalog: ?[]const u8) !void {
+    try requireUncoordinatedRelationalState(alloc, scan, raw_catalog);
+    if (try @import("db/artifact_inventory.zig").requiresDagCohort(alloc, scan))
+        return error.CoordinatedConstraintPortableBackupUnsupported;
+}
+
+fn requireUncoordinatedRelationalState(alloc: Allocator, scan: *DocStore.Txn, raw_catalog: ?[]const u8) !void {
     const catalog_mod = @import("db/relational/integrity/catalog.zig");
     if (raw_catalog) |bytes| {
         var catalog = try catalog_mod.decode(alloc, bytes);
@@ -6183,6 +6193,39 @@ test "portable backup refuses retained retirement and topology authority without
     try store.put(&admission_key, "retained authority");
     try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, exportPortable(alloc, &store, &output));
     try std.testing.expectEqual(@as(usize, 0), output.items.len);
+}
+
+test "ordered artifact inventory pending DAG activation excludes every portable proof" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(alloc, &tmp);
+    defer store.close();
+    const dag = @import("../graph/dag_authority.zig");
+    const fence: dag.SourceFence = .{ .activation = @splat(1), .snapshot = @splat(2) };
+    const job: dag.ActivationJobUpdate = .{ .next = .{ .fence = fence, .catalog_digest = @splat(3), .catalog_epoch = 1, .owner_epoch = 1 }, .plan_json = "{}" };
+    {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        try job.stage(alloc, &write, fence);
+        try write.commit();
+    }
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try dag.SourceFence.read(&read) == null);
+    try std.testing.expect(try dag.ActivationJobUpdate.hasPending(&read));
+    var objects: std.ArrayListUnmanaged(PortableObject) = .empty;
+    defer objects.deinit(alloc);
+    var out: PortableOutput = .{ .alloc = alloc, .mode = .{ .inventory = &objects } };
+    const ns: doc_identity.Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 };
+    const cohort: CohortProof = .{ .namespace = ns, .seal = .{ .fence = .{ .role = .backup_snapshot, .transition_id = 1, .attempt = 1, .peer_group_id = 2, .owner_group_id = 2, .namespace = ns, .catalog_digest = @splat(7) }, .digest = @splat(4) } };
+    const source: SourceCopyProof = .{ .scope = .{ .fence = .{ .role = .merge_source, .transition_id = 1, .attempt = 1, .peer_group_id = 4, .owner_group_id = 2, .namespace = ns, .catalog_digest = @splat(7) }, .receiver_namespace = .{ .table_id = 1, .shard_id = 4, .range_id = 5 }, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } }, .applied_index = 1, .retained_start = 0 };
+    _ = try cohort.encode();
+    _ = try source.encode();
+    try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, exportPortableSnapshot(alloc, &read, &out, null, null));
+    try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, exportPortableSnapshot(alloc, &read, &out, cohort, null));
+    try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, exportPortableSnapshot(alloc, &read, &out, null, source));
+    try std.testing.expectEqual(0, out.bytes_written);
 }
 
 test "portable standalone import detaches informational cohort without granting authority" {

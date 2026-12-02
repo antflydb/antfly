@@ -250,14 +250,14 @@ if __name__ == "__main__":
         (1, 0, 129, 17, 64, 3),
     ]
 
-    def run_case(*case, large_page=False):
-        cuda = Cuda(require_sm89=False)
-        try:
-            compare(cuda, cuda.load_module(opts.artifact), *case, large_page=large_page)
-        finally:
-            cuda.close()
-
-    for case in cases:
-        run_case(*case)
-    if opts.large_page:
-        run_case(1, 0, 65, 0, 64, 3, large_page=True)
+    cuda = Cuda(require_sm89=False)
+    try:
+        module = cuda.load_module(opts.artifact)
+        for case in cases:
+            compare(cuda, module, *case)
+            for pointer in reversed(cuda.allocations.copy()):
+                cuda.free(pointer)
+        if opts.large_page:
+            compare(cuda, module, 1, 0, 65, 0, 64, 3, large_page=True)
+    finally:
+        cuda.close()

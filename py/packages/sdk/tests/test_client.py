@@ -595,6 +595,15 @@ class TestAntflyClient:
             },
         )
 
+    @patch("antfly.client.Client")
+    def test_query_forwards_document_hierarchy(self, mock_client_class: MagicMock) -> None:
+        mock_httpx = MagicMock()
+        configure_response(mock_httpx, 200, {"responses": []})
+        mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
+        hierarchy = {"children": {"parent": {"level": "source", "id": "stock"}, "level": "unit"}}
+        AntflyClient(base_url="http://localhost:8080").query("files", hierarchy=hierarchy)
+        mock_httpx.stream.assert_called_once_with("POST", "/db/v1/tables/files/query", json={"hierarchy": hierarchy})
+
     def test_query_rejects_ambiguous_aggregation_aliases(self) -> None:
         client = AntflyClient(base_url="http://localhost:8080")
 

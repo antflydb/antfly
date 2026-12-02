@@ -26,7 +26,7 @@ pub const max_named = local.storage_transactions.max_external_prepared_transacti
 pub const max_session_commits = 128;
 pub const max_replication_transactions = 128;
 pub const max_active = max_named + max_session_commits + max_replication_transactions;
-pub const Kind = enum { named, session_commit, replication };
+pub const Kind = enum { named, session_commit, replication, graph_commit };
 pub const ReplicationReference = local.api_replication_source_reference.Reference;
 const ReplicationPermit = local.api_replication_source_apply.Permit;
 const ReplicationAck = local.api_replication_source_apply.AckCompletion;
@@ -44,11 +44,39 @@ pub const Participant = struct {
     schema_version: ?u32 = null,
     sql_locks: ?local.storage_pessimistic_lock_participant.Admission = null,
     publication_capture: ?local.system_catalog_logical_replication_capture.DemandReference = null,
+    dag: ?DagParticipant = null,
+
+    pub const DagParticipant = struct {
+        role: enum { source, authority, source_and_authority },
+        domains: []const [32]u8 = &.{},
+        publication_upload: ?local.storage_db_artifact_publication_transport.DagSeal = null,
+
+        pub fn jsonStringify(self: DagParticipant, writer: anytype) !void {
+            try writer.beginObject();
+            try writer.objectField("role");
+            try writer.write(self.role);
+            try writer.objectField("domains");
+            try writer.write(self.domains);
+            if (self.publication_upload) |upload| {
+                try writer.objectField("publication_upload");
+                try writer.write(upload);
+            }
+            try writer.endObject();
+        }
+
+        pub fn capturesSource(self: DagParticipant) bool {
+            return self.role != .authority;
+        }
+
+        pub fn votesAsAuthority(self: DagParticipant) bool {
+            return self.role != .source;
+        }
+    };
 
     pub fn jsonStringify(self: Participant, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Participant).@"struct".field_names) |field| {
-            const omitted = if (comptime std.mem.eql(u8, field, "sql_locks")) self.sql_locks == null else if (comptime std.mem.eql(u8, field, "publication_capture")) self.publication_capture == null else false;
+            const omitted = if (comptime std.mem.eql(u8, field, "sql_locks")) self.sql_locks == null else if (comptime std.mem.eql(u8, field, "publication_capture")) self.publication_capture == null else if (comptime std.mem.eql(u8, field, "dag")) self.dag == null else false;
             if (!omitted) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -72,6 +100,26 @@ pub const Participant = struct {
             self.route.route.identity_namespace.table_id != self.route.table_id or
             self.route.metadata_incarnation == null or !std.mem.eql(u8, &self.route.metadata_incarnation.?, &incarnation)) return error.InvalidCatalogMutation;
         if (self.route.route.execution == .native_local and self.route.native_participant == null) return error.InvalidCatalogMutation;
+        if (self.dag) |dag| {
+            if (self.route.route.execution == .native_local or self.publication_capture != null or
+                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0))
+                return error.InvalidCatalogMutation;
+            if (dag.publication_upload) |seal| {
+                const upload = seal.upload;
+                const physical = self.route.route.identity_namespace;
+                var namespace: [24]u8 = undefined;
+                std.mem.writeInt(u64, namespace[0..8], physical.table_id, .big);
+                std.mem.writeInt(u64, namespace[8..16], physical.shard_id, .big);
+                std.mem.writeInt(u64, namespace[16..24], physical.range_id, .big);
+                if (!dag.capturesSource() or !std.mem.eql(u8, &upload.namespace, &namespace) or upload.created_index == 0 or
+                    std.mem.allEqual(u8, &upload.digest, 0) or std.mem.allEqual(u8, &upload.root, 0) or std.mem.allEqual(u8, &seal.source_binding_digest, 0))
+                    return error.InvalidCatalogMutation;
+            }
+            for (dag.domains, 0..) |domain, index| {
+                if (index != 0 and std.mem.order(u8, &dag.domains[index - 1], &domain) != .lt)
+                    return error.InvalidCatalogMutation;
+            }
+        }
         if (self.publication_capture) |reference| {
             try reference.validate();
             if (reference.realm.group_id != self.route.metadata_group_id or
@@ -210,6 +258,7 @@ pub const Identity = struct {
 
     pub fn minimumDecoderVersion(self: Identity) u16 {
         const protocol = @import("../metadata/topology_protocol.zig");
+        if (self.kind == .graph_commit) return protocol.graph_external_commit_version;
         if (self.history_completion != null) return protocol.sql_external_completion_version;
         if (self.catalog_participant != null) return protocol.sql_catalog_completion_version;
         return decoderFloor(self.requiresConnectionDecoder(), self.lock_scope != null, self.lock_scope != null and self.kind == .named, self.notification_plan != null);
@@ -221,6 +270,10 @@ pub const Identity = struct {
         const decision_owner = try self.owner(a);
         return local.storage_pessimistic_lock_authority.preparedLease(.{ .home = .metadata, .group = group, .incarnation = incarnation }, self.database_id, self.session.?.owner_node_id, .{ .operation = decision_owner.operation_id, .admission = decision_owner.admission_digest });
     }
+    pub fn autoCommit(self: Identity) bool {
+        return self.kind == .session_commit or self.kind == .graph_commit;
+    }
+
     pub fn requiresConnectionDecoder(self: Identity) bool {
         return self.kind == .session_commit or (self.session != null and self.session.?.standalone);
     }
@@ -263,7 +316,10 @@ pub const Identity = struct {
         if (self.session) |session| try session.validate();
         try validateGid(self.gid);
         if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or self.session.?.connection_id == null)) return error.InvalidCatalogMutation;
-        if (self.kind == .session_commit and self.commit_sync_level == .propose) return error.InvalidCatalogMutation;
+        if (self.kind == .graph_commit and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
+            self.history_completion != null or self.catalog_participant != null))
+            return error.InvalidCatalogMutation;
+        if (self.autoCommit() and self.commit_sync_level == .propose) return error.InvalidCatalogMutation;
         if (self.kind == .named and self.commit_sync_level != .write) return error.InvalidCatalogMutation;
         try self.principal.validate();
         if (self.principal.kind == .public or self.database_id == 0 or self.begin_timestamp == 0 or
@@ -377,7 +433,27 @@ pub const DecisionInput = struct {
         try writer.endObject();
     }
 };
-pub const Decision = struct { status: enum { committed, aborted }, version: u64, sync_level: local.storage_db_types.SyncLevel = .write };
+pub const Decision = struct {
+    status: enum { committed, aborted },
+    version: u64,
+    sync_level: local.storage_db_types.SyncLevel = .write,
+    graph_cycle: bool = false,
+
+    pub fn jsonStringify(self: Decision, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("status");
+        try writer.write(self.status);
+        try writer.objectField("version");
+        try writer.write(self.version);
+        try writer.objectField("sync_level");
+        try writer.write(self.sync_level);
+        if (self.graph_cycle) {
+            try writer.objectField("graph_cycle");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
+};
 pub const NativeRetirement = struct { member: u8, digest: [32]u8 };
 const CaptureProofs = @import("../api/logical_replication_publisher_attestation.zig");
 const CapacityReceipt = CaptureProofs.CapacityReceipt;
@@ -770,7 +846,7 @@ pub const Record = struct {
         return self.identity.kind == .named and self.identity.lock_scope != null;
     }
     pub fn visibilityMask(self: Record) u64 {
-        return if (self.identity.kind == .session_commit and self.decision != null and self.decision.?.status == .committed and self.decision.?.sync_level != .write) self.mask() & ~self.catalog_retired else 0;
+        return if (self.identity.autoCommit() and self.decision != null and self.decision.?.status == .committed and self.decision.?.sync_level != .write) self.mask() & ~self.catalog_retired else 0;
     }
     pub fn nativeLockMask(self: Record) u64 {
         var result: u64 = 0;
@@ -853,9 +929,45 @@ pub const Record = struct {
         return result;
     }
 
+    fn hasGeneratedDagUpload(self: Record) bool {
+        if (self.identity.kind != .graph_commit) return false;
+        for (self.participants) |participant| {
+            if (participant.dag) |dag| if (dag.publication_upload != null) return true;
+        }
+        return false;
+    }
+
     pub fn validate(self: Record, a: A) !void {
         try self.identity.validate();
         try self.identity.validateHistoryCohort(self.participants);
+        for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
+            if (self.identity.kind != .graph_commit or
+                !std.mem.eql(u8, &self.identity.txn_id, &upload.upload.transactionId()))
+                return error.InvalidCatalogRecord;
+        };
+        if (self.identity.kind == .graph_commit) {
+            if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
+            const Roles = struct { source: bool = false, authority: bool = false };
+            var tables: std.AutoHashMapUnmanaged(u64, Roles) = .empty;
+            defer tables.deinit(a);
+            var domains: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+            defer domains.deinit(a);
+            for (self.participants) |part| {
+                if (part.route.route.execution != .raft or part.publication_capture != null) return error.InvalidCatalogRecord;
+                const dag = part.dag orelse continue;
+                if (dag.domains.len > 64) return error.InvalidCatalogRecord;
+                const table = try tables.getOrPut(a, part.route.table_id);
+                if (!table.found_existing) table.value_ptr.* = .{};
+                table.value_ptr.source = table.value_ptr.source or dag.capturesSource();
+                table.value_ptr.authority = table.value_ptr.authority or dag.votesAsAuthority();
+                for (dag.domains) |domain| {
+                    if ((try domains.getOrPut(a, domain)).found_existing) return error.InvalidCatalogRecord;
+                }
+            }
+            if (tables.count() == 0) return error.InvalidCatalogRecord;
+            var roles = tables.valueIterator();
+            while (roles.next()) |table| if (!table.source or !table.authority) return error.InvalidCatalogRecord;
+        }
         if (self.history_released & ~self.mask() != 0 or (self.history_released != 0 and self.history_certificate == null))
             return error.InvalidCatalogRecord;
         if (self.history_certificate) |certificate| {
@@ -958,7 +1070,8 @@ pub const Record = struct {
                 const decision = self.decision orelse return error.InvalidCatalogRecord;
                 if (decision.version <= self.identity.begin_timestamp) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and (!self.was_prepared or self.votes != all)) return error.InvalidCatalogRecord;
-                if (self.identity.kind == .session_commit and ((decision.status == .aborted and self.was_prepared) or (decision.status == .committed and decision.sync_level != self.identity.commit_sync_level))) return error.InvalidCatalogRecord;
+                if (self.identity.autoCommit() and ((decision.status == .aborted and self.was_prepared) or (decision.status == .committed and decision.sync_level != self.identity.commit_sync_level))) return error.InvalidCatalogRecord;
+                if (decision.graph_cycle and (decision.status != .aborted or !self.hasGeneratedDagUpload())) return error.InvalidCatalogRecord;
                 if (decision.status == .aborted and (self.activations != 0 or self.phase == .active)) return error.InvalidCatalogRecord;
                 if (decision.status == .committed and self.phase != .decided and self.activations != all) return error.InvalidCatalogRecord;
                 if ((self.phase == .resolved or self.phase == .retired) and self.resolutions != all) return error.InvalidCatalogRecord;
@@ -1046,6 +1159,7 @@ pub const Action = union(enum) {
     native_retired: []const NativeRetirement,
     commit: DecisionInput,
     abort: u64,
+    reject_graph_cycle: u64,
     activate: u64,
     catalog_complete: CatalogOutcome,
     resolve: u64,
@@ -1150,13 +1264,16 @@ pub fn advance(a: A, record: Record, expected_revision: u64, owner: Owner, actio
         },
         .commit => |decision| {
             if (record.identity.notification_plan) |notifications| if (notifications.discard) return error.InvalidPreparedTransactionPhase;
-            if (record.phase != .prepared or decision.version <= record.identity.begin_timestamp or (record.identity.kind == .session_commit and decision.sync_level != record.identity.commit_sync_level)) return error.InvalidPreparedTransactionPhase;
+            if (record.phase != .prepared or decision.version <= record.identity.begin_timestamp or (record.identity.autoCommit() and decision.sync_level != record.identity.commit_sync_level)) return error.InvalidPreparedTransactionPhase;
             next.decision = .{ .status = .committed, .version = decision.version, .sync_level = decision.sync_level };
             next.phase = if (all == 0 and record.identity.catalog_participant == null) .resolved else .decided;
         },
-        .abort => |version| {
-            if ((record.phase != .preparing and record.phase != .locking and record.phase != .prepared) or (record.identity.kind == .session_commit and record.phase == .prepared) or version <= record.identity.begin_timestamp) return error.InvalidPreparedTransactionPhase;
-            next.decision = .{ .status = .aborted, .version = version };
+        .abort, .reject_graph_cycle => |version| {
+            if ((record.phase != .preparing and record.phase != .locking and record.phase != .prepared) or (record.identity.autoCommit() and record.phase == .prepared) or version <= record.identity.begin_timestamp) return error.InvalidPreparedTransactionPhase;
+            const graph_cycle = action == .reject_graph_cycle;
+            if (graph_cycle and (record.phase != .preparing or !record.hasGeneratedDagUpload()))
+                return error.InvalidPreparedTransactionPhase;
+            next.decision = .{ .status = .aborted, .version = version, .graph_cycle = graph_cycle };
             next.phase = if (all == 0) .resolved else .decided;
         },
         .native_retired => |claims| {
@@ -1193,7 +1310,7 @@ pub fn advance(a: A, record: Record, expected_revision: u64, owner: Owner, actio
             next.native_lock_releases |= members;
         },
         .visibility => |progress| {
-            if (record.phase != .resolved or record.identity.kind != .session_commit or progress.complete == 0 or
+            if (record.phase != .resolved or !record.identity.autoCommit() or progress.complete == 0 or
                 progress.complete & ~record.visibilityMask() != 0 or progress.repair & ~progress.complete != 0) return error.InvalidPreparedTransactionPhase;
             // An already attested successful barrier cannot become an index
             // failure belonging to some later mutation of the same table.
@@ -1519,7 +1636,7 @@ pub fn completeCatalogTxn(a: A, txn: anytype, group: u64, binding: CatalogBindin
 pub fn recoveryDecision(record: Record, now_ns: u64) ?enum { abort, commit } {
     return switch (record.phase) {
         .preparing => if (now_ns >= record.identity.expires_at_unix_ns) .abort else null,
-        .prepared => if (record.identity.kind == .session_commit) .commit else null,
+        .prepared => if (record.identity.autoCommit()) .commit else null,
         .locking, .decided, .active, .resolved, .retired => null,
     };
 }
@@ -1853,7 +1970,7 @@ pub fn readOperation(a: A, txn: anytype, group: u64, id: [16]u8) !?Record {
     try record.validate(a);
     if (!std.mem.eql(u8, &record.identity.operation_id, &id) or record.phase == .retired) return error.InvalidCatalogRecord;
     const work = try optional(txn, try workKey(a, group, id));
-    const needs_sql_work = record.identity.kind != .replication and (record.phase != .prepared or record.identity.kind == .session_commit);
+    const needs_sql_work = record.identity.kind != .replication and (record.phase != .prepared or record.identity.autoCommit());
     if (needs_sql_work != (work != null) or (work != null and work.?.len != 0)) return error.InvalidCatalogRecord;
     return record;
 }
@@ -1911,7 +2028,7 @@ fn changeCount(a: A, txn: anytype, writes: *std.ArrayListUnmanaged(Write), delet
 fn kindFamily(kind: Kind) []const u8 {
     return switch (kind) {
         .named => "named_active",
-        .session_commit => "session_active",
+        .session_commit, .graph_commit => "session_active",
         .replication => "replication_active",
     };
 }
@@ -1919,7 +2036,7 @@ fn kindFamily(kind: Kind) []const u8 {
 fn kindMaximum(kind: Kind) u64 {
     return switch (kind) {
         .named => max_named,
-        .session_commit => max_session_commits,
+        .session_commit, .graph_commit => max_session_commits,
         .replication => max_replication_transactions,
     };
 }
@@ -2633,6 +2750,64 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     const parts = [_]Participant{ .{ .table_name = "u", .route = route }, .{ .table_name = "p", .route = permanent } };
     const identity: Identity = .{ .gid = "survives_crash", .database_id = 1, .principal = .bootstrap, .txn_id = @splat(2), .operation_id = @splat(3), .metadata_incarnation = epoch, .begin_timestamp = 10, .expires_at_unix_ns = 1000, .plan_digest = try planDigest("[]"), .manifest_digest = try manifestDigest(a, &parts, epoch) };
     var record: Record = .{ .identity = identity, .participants = &parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+    var dag_parts = parts;
+    dag_parts[1].dag = .{ .role = .authority, .domains = &.{@splat(9)} };
+    const dag_digest = try manifestDigest(a, &dag_parts, epoch);
+    try std.testing.expect(!std.mem.eql(u8, &dag_digest, &identity.manifest_digest));
+    const dag_bytes = try std.json.Stringify.valueAlloc(a, dag_parts, .{});
+    const decoded_parts = try std.json.parseFromSliceLeaky([2]Participant, a, dag_bytes, .{});
+    try std.testing.expectEqualDeep(dag_parts[1].dag, decoded_parts[1].dag);
+    try std.testing.expectEqual(dag_digest, try manifestDigest(a, &decoded_parts, epoch));
+    dag_parts[1].dag.?.role = .source_and_authority;
+    const mixed_digest = try manifestDigest(a, &dag_parts, epoch);
+    try std.testing.expect(!std.mem.eql(u8, &mixed_digest, &dag_digest));
+    const mixed_bytes = try std.json.Stringify.valueAlloc(a, dag_parts, .{});
+    const mixed = try std.json.parseFromSliceLeaky([2]Participant, a, mixed_bytes, .{});
+    try std.testing.expect(mixed[1].dag.?.capturesSource() and mixed[1].dag.?.votesAsAuthority());
+    try std.testing.expectEqual(mixed_digest, try manifestDigest(a, &mixed, epoch));
+    const graph_parts = mixed[1..];
+    var graph = identity;
+    graph.kind = .graph_commit;
+    graph.gid = "";
+    graph.commit_sync_level = .full_index;
+    graph.manifest_digest = try manifestDigest(a, graph_parts, epoch);
+    const graph_record: Record = .{ .identity = graph, .participants = graph_parts, .phase = .prepared, .was_prepared = true, .votes = 1 };
+    try graph_record.validate(a);
+    var incomplete = graph_record;
+    var source_only = graph_parts[0];
+    source_only.dag = .{ .role = .source };
+    incomplete.participants = &.{source_only};
+    incomplete.identity.manifest_digest = try manifestDigest(a, incomplete.participants, epoch);
+    try std.testing.expectError(error.InvalidCatalogRecord, incomplete.validate(a));
+    var generated_part = graph_parts[0];
+    var namespace: [24]u8 = undefined;
+    std.mem.writeInt(u64, namespace[0..8], permanent.table_id, .big);
+    std.mem.writeInt(u64, namespace[8..16], permanent.route.group_id, .big);
+    std.mem.writeInt(u64, namespace[16..24], permanent.route.range_id, .big);
+    generated_part.dag.?.publication_upload = .{ .upload = .{ .namespace = namespace, .digest = @splat(12), .root = @splat(13), .created_index = 7 }, .source_binding_digest = @splat(14) };
+    const generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
+    const generated_decoded = try std.json.parseFromSliceLeaky(Participant, a, generated_bytes, .{});
+    try std.testing.expectEqualDeep(generated_part.dag.?.publication_upload, generated_decoded.dag.?.publication_upload);
+    var generated_record = graph_record;
+    generated_record.participants = &.{generated_decoded};
+    generated_record.identity.manifest_digest = try manifestDigest(a, generated_record.participants, epoch);
+    try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
+    generated_record.identity.txn_id = generated_decoded.dag.?.publication_upload.?.upload.transactionId();
+    try generated_record.validate(a);
+    generated_record.phase = .preparing;
+    generated_record.was_prepared = false;
+    generated_record.votes = 0;
+    const rejected = try advance(a, generated_record, generated_record.revision, try generated_record.identity.owner(a), .{ .reject_graph_cycle = 11 });
+    try std.testing.expectEqual(Phase.decided, rejected.phase);
+    try std.testing.expect(rejected.decision.?.graph_cycle);
+    const rejected_bytes = try std.json.Stringify.valueAlloc(a, rejected.decision.?, .{});
+    try std.testing.expect((try std.json.parseFromSliceLeaky(Decision, a, rejected_bytes, .{})).graph_cycle);
+    try std.testing.expect(recoveryDecision(graph_record, 2000) == .commit);
+    const graph_owner = try graph.owner(a);
+    try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, graph_record, graph_record.revision, graph_owner, .{ .abort = 11 }));
+    try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, graph_record, graph_record.revision, graph_owner, .{ .commit = .{ .version = 11, .sync_level = .write } }));
+    const graph_decided = try advance(a, graph_record, graph_record.revision, graph_owner, .{ .commit = .{ .version = 11, .sync_level = .full_index } });
+    try std.testing.expectEqual(@as(u64, 1), graph_decided.visibilityMask());
     const owner = try identity.owner(a);
     try record.validate(a);
     const ordinary = try std.json.Stringify.valueAlloc(a, record, .{});

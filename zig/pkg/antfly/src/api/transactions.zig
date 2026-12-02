@@ -4612,6 +4612,10 @@ pub fn confirmedAbortCause(err: anyerror) ?error{ RowPolicyDenied, StorageReadTe
 
 pub fn classifyCommitRejection(first_attempt: bool, err: anyerror) CommitRejection {
     if (confirmedAbortCause(err) != null) return .confirmed;
+    switch (err) {
+        error.TransactionPrepareAbortedGraphCycle, error.TransactionPrepareAbortedGraphCapacity, error.TransactionPrepareAbortedGraphUnavailable => return .confirmed,
+        else => {},
+    }
     if (err == error.CatalogGenerationChanged) return .ambiguous;
     const rejected = switch (err) {
         error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged, error.TransactionTooLarge, error.InvalidBatchRequest, error.InvalidArgument, error.InvalidGraphEdges, error.UnsupportedTransformOperation, error.TopologyChanged, error.DecisionConflict, error.DocIdentityNamespaceMismatch, error.UnsupportedOperation, error.TableNotFound, error.UnknownGroup => true,
@@ -10314,7 +10318,7 @@ pub fn isEmptySessionCommitBody(body: []const u8) bool {
 fn parseTableBatch(alloc: std.mem.Allocator, value: std.json.Value) !batch_api.OwnedBatchRequest {
     var owned = try batch_api.public_codec.parseBatchValue(alloc, value);
     errdefer owned.deinit(alloc);
-    return batch_api.takePublic(&owned);
+    return try batch_api.takePublic(alloc, &owned);
 }
 
 fn applyReadSetPredicates(alloc: std.mem.Allocator, req: *OwnedTransactionCommitRequest) !void {
@@ -14248,15 +14252,38 @@ test "transaction session named savepoints shadow release and roll back nested s
 
 test "SQL transaction options update only the untouched owner session" {
     const alloc = std.testing.allocator;
-    var registry = SessionRegistry.init(null);
+    var backend = mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(alloc, .{ .name = "system/sql-transaction-options" });
+    defer store.deinit();
+    // Connection-bound sessions require durable ownership.
+    var durable = DurableSessionStore.initRuntime(alloc, &store);
+    var registry = SessionRegistry.init(&durable);
     defer registry.deinit(alloc);
-    const connection: [32]u8 = @splat(4);
-    const session = try registry.beginForPrincipalWithSettings(alloc, .{ .sql = .{
+    const connection: [32]u8 = @splat('4');
+    // The connection's beginning fence names the transaction before it exists.
+    const txn_id = newSessionTxnId(9);
+    {
+        var txn = try store.beginWrite();
+        errdefer txn.abort();
+        try sql_connection_record.putTxn(&txn, alloc, .{
+            .id = connection,
+            .principal = "alice",
+            .owner_node_id = 9,
+            .expires_at_ms = std.math.maxInt(u64),
+            .database = "app",
+            .namespace = "public",
+            .state = .beginning,
+            .active_txn = txn_id,
+        });
+        try txn.commit();
+    }
+    const session = try registry.beginForPrincipalWithSettingsAndId(alloc, .{ .sql = .{
         .database = "app",
         .namespace = "public",
         .isolation = .read_committed,
         .mode = .read_write,
-    } }, 9, "alice", &.{}, connection);
+    } }, 9, "alice", &.{}, connection, txn_id);
     const scope: @import("antfly_local_sources").sql_session.Scope = .{ .database = "app", .principal = "alice" };
     const guard = try registry.mutation(alloc, session.txn_id, 9);
     var invalid_guard = guard;
@@ -14533,7 +14560,7 @@ test "distributed txn SQL conflict guards retain first native observation throug
             try std.testing.expectError(error.CatalogGenerationChanged, occupied.mergeConflictGuards(alloc, .{ .generation_set = @splat(1), .commands = &first }));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
 }
 
 test "SQL staged statements coalesce writes deletes and retain first version" {
@@ -15734,9 +15761,10 @@ test "SQL pgwire native commit rejection requires a fresh execution" {
     }
     inline for (.{ true, false }) |fresh| try std.testing.expectEqual(CommitRejection.ambiguous, classifyCommitRejection(fresh, error.CatalogGenerationChanged));
     inline for (.{ true, false }) |first| {
-        inline for (.{ error.TransactionPrepareAbortedRowPolicyDenied, error.TransactionPrepareAbortedUnavailable }) |err|
+        inline for (.{ error.TransactionPrepareAbortedRowPolicyDenied, error.TransactionPrepareAbortedUnavailable, error.TransactionPrepareAbortedGraphCycle, error.TransactionPrepareAbortedGraphCapacity, error.TransactionPrepareAbortedGraphUnavailable }) |err|
             try std.testing.expectEqual(CommitRejection.confirmed, classifyCommitRejection(first, err));
         try std.testing.expectEqual(CommitRejection.none, classifyCommitRejection(first, error.AbortDecisionNotDurable));
+        try std.testing.expectEqual(CommitRejection.none, classifyCommitRejection(first, error.GraphCycle));
     }
     try std.testing.expectEqual(CommitRejection.none, classifyCommitRejection(true, error.CommitDecisionUnknown));
     const session: Session = .{ .txn_id = @splat(1), .owner_node_id = 0, .begin_timestamp = 1, .last_touched_timestamp = 1, .sync_level = .write, .commit_execution_started = true };

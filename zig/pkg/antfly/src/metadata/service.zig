@@ -4023,6 +4023,13 @@ test "relation mutation admission gates bound transaction sessions independently
     try std.testing.expectEqual(metadata_topology_protocol.compact_session_compare_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_transaction_sessions = &.{3} }));
 }
 
+// Older document maintenance owners interpret every documents/ row as a run.
+fn jobStateDecoderVersion(key: []const u8) u16 {
+    if (@import("job_state.zig").isAgentStateKey(key)) return metadata_topology_protocol.job_state_delete_version;
+    if (std.mem.startsWith(u8, key, "privacy/")) return metadata_topology_protocol.privacy_version;
+    return metadata_topology_protocol.job_state_version;
+}
+
 fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
     if (command == .promote_sql_extension_default) return metadata_topology_protocol.sql_extension_version;
     if (command == .upsert_extension_package and command.upsert_extension_package.sql != null) return metadata_topology_protocol.sql_extension_version;
@@ -4032,7 +4039,8 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
         if (@import("schema_reader_wire.zig").requiresSqlTruncatePreparation(request.value, request.plan_json)) return metadata_topology_protocol.sql_truncate_preparation_version;
     }
 
-    if (command == .compare_and_set_job_state) return if (std.mem.startsWith(u8, command.compare_and_set_job_state.key, "privacy/")) metadata_topology_protocol.privacy_version else metadata_topology_protocol.job_state_version;
+    if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     const paired = switch (command) {
         .apply_system_catalog, .apply_sql_policy_publication => |bytes| @import("schema_reader_wire.zig").requiresCoupledSchemaPolicy(bytes),
         else => false,
@@ -4215,6 +4223,13 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     const protocol = metadata_topology_protocol;
     const job: metadata_storage.TransitionCommand = .{ .compare_and_set_job_state = .{ .key = "documents/decoder", .expected_hash = "", .value = "{}" } };
     try std.testing.expectEqual(protocol.job_state_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, job)));
+    const agent: metadata_storage.TransitionCommand = .{ .compare_and_set_job_state = .{ .key = "documents/agents:research:id", .expected_hash = "", .value = "{}" } };
+    try std.testing.expectEqual(protocol.job_state_delete_version, try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, agent));
+    // Deleting job rows waits until every voter decodes the command.
+    const hash: [32]u8 = @splat(1);
+    const removal: metadata_storage.TransitionCommand = .{ .remove_job_state_if_matches = .{ .key = "documents/decoder", .expected_hash = &hash } };
+    try std.testing.expectEqual(protocol.job_state_delete_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, removal)));
+    try std.testing.expect(protocol.job_state_delete_version > protocol.job_state_version);
     // Main's new resolver records must not be admitted by earlier SQL-only
     // profiles that reused main's resolver numbers for unrelated catalog work.
     try std.testing.expect(protocol.resolver_namespaces_version > protocol.sql_column_transform_version);
@@ -4389,7 +4404,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         else => false,
     };
     if (population) return metadata_topology_protocol.sql_population_version;
-    if (command == .compare_and_set_job_state) return metadata_topology_protocol.job_state_version;
+    if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     if (command == .apply_resolver_authority or command == .advance_resolver_namespace) return metadata_topology_protocol.resolver_records_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresResourceComments(command.apply_system_catalog)) return metadata_topology_protocol.sql_resource_comments_version;
     if (command == .apply_fk_generation_publication and @import("schema_reader_wire.zig").requiresHistoricalReferences(command.apply_fk_generation_publication)) return metadata_topology_protocol.fk_historical_references_version;
@@ -20462,7 +20478,7 @@ fn accumulateStoreStatusBackfillProgress(
     };
     const range_start = try internal_keys.documentRangeLowerAlloc(alloc, range.start_key);
     defer alloc.free(range_start);
-    const range_end = if (range.end_key) |key| try internal_keys.documentRangeUpperAlloc(alloc, key) else null;
+    const range_end = if (range.end_key) |key| try internal_keys.documentRangeEndAlloc(alloc, key) else null;
     defer if (range_end) |key| alloc.free(key);
     progress_sum.* += backfill_state_mod.estimateProgressForKey(
         range_start,

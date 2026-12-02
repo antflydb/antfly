@@ -20,6 +20,7 @@ const std = @import("std");
 const abi = @import("antfly_runtime_abi").document_abi;
 const errors = @import("antfly_runtime_abi").error_abi;
 const httpx = @import("httpx");
+const document_failure = @import("document_failure.zig");
 const A = std.mem.Allocator;
 pub const content_type = "application/octet-stream";
 pub const header_bytes = 32;
@@ -221,6 +222,8 @@ pub const Owner = struct {
     final: ?Frame = null,
     last_id: u64 = 0,
     status: u16 = 0,
+    refusal_body: std.ArrayListUnmanaged(u8) = .empty,
+    retry_after_ms: ?*?u64 = null,
     pub fn init(a: A, io: std.Io, view: abi.View, request: []const u8) !Owner {
         try view.retain();
         errdefer view.release();
@@ -233,11 +236,16 @@ pub const Owner = struct {
         self.upload.close();
         self.upload.deinit();
         self.parser.deinit();
+        self.refusal_body.deinit(self.a);
         if (self.final) |frame| frame.deinit(self.a);
         self.view.release();
     }
     pub fn startResponse(self: *Owner, response: httpx.Response) !void {
         self.status = response.status.code;
+        // A refusal has no RPC frames. The duplex client cancels the upload
+        // once it has read the response, including when the peer closed early.
+        if (self.status == 503) return;
+        if (self.status == 429) @import("mod.zig").recordAdmissionRetryAfter(response, self.io, self.retry_after_ms);
         if (self.status != 200) {
             if (self.status == 400 or self.status == 401 or self.status == 403 or self.status == 404 or self.status == 405 or self.status == 415) return error.DocumentStorageNotConfigured;
             return error.InferenceTransportUnavailable;
@@ -246,7 +254,15 @@ pub const Owner = struct {
         if (!std.mem.eql(u8, mime, content_type)) return error.DocumentStorageNotConfigured;
     }
     pub fn writeAll(self: *Owner, bytes: []const u8) !void {
+        if (self.status == 503) {
+            if (bytes.len > document_failure.max_envelope_bytes - self.refusal_body.items.len) return error.InferenceTransportUnavailable;
+            return self.refusal_body.appendSlice(self.a, bytes);
+        }
         try self.parser.feed(bytes, self, dispatch);
+    }
+    /// Inspect only after the HTTP client received the complete response.
+    pub fn capacityRefused(self: *const Owner, retry_after_ms: ?*?u64) bool {
+        return document_failure.captureCapacityRefusal(self.a, self.status, self.refusal_body.items, retry_after_ms);
     }
     fn dispatch(self: *Owner, frame: Frame) !void {
         var owned = true;

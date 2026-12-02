@@ -876,7 +876,7 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
             buffers[1][page][j]=packed_inputs[k];handles[1][page][j]=(__bridge void*)packed_inputs[k];offsets[1][page][j]=offset;
         }
     }
-    if(pages>16) for(size_t alias=0;alias<4;alias++) {
+    if(pages>=7) for(size_t alias=0;alias<4;alias++) {
         if(termite_metal_decode_runtime_begin_frame(r)||termite_metal_decode_runtime_qwen35_core_batch_begin(r,pages)!=1)return 67;
         if(termite_metal_decode_runtime_qwen35_core_device(r,handles[1][0],offsets[1][0],1,kh,vh,128,4,1))return 68;
         void *bad[15];size_t off[15];memcpy(bad,handles[1][1],sizeof(bad));memcpy(off,offsets[1][1],sizeof(off));
@@ -896,6 +896,13 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
             return 10;
     }
     for (size_t step = 0; step < 8; step++) {
+        // Exercise the ordinary packet before the prepared eight-row packet.
+        // Both use the same inputs, state, and arithmetic. The last two
+        // steps remove the fast pipeline to exercise the full fallback.
+        const bool prepared = pages == 8 && step >= 2;
+        if (prepared) for (size_t page = 0; page < pages; ++page)
+            for (size_t j = 9; j <= 11; ++j)
+                memset((char *)workspace.contents + offsets[1][page][j], 0xef, counts[j] * sizeof(float));
         // GPU producer writes deliberately poisoned input; the consumer copies
         // the recurrent output before submission through the same planned scope.
         for (size_t page = 0; page < pages; page++)
@@ -941,7 +948,8 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
             if (termite_metal_decode_runtime_qwen35_core_device(r, handles[1][page], offsets[1][page], 1, kh,
                                                                 vh, 128, 4, step != 0 || page % 2))
                 return 4;
-        if (pages > 1 && termite_metal_decode_runtime_qwen35_core_batch_end(r))
+        if (pages > 1 && (prepared ? antfly_metal_finish_recurrent_batch(r, false) :
+                          termite_metal_decode_runtime_qwen35_core_batch_end(r)))
             return 5;
         for (size_t page = 0; page < pages; page++)
             if (termite_metal_buffer_slice_last_dim_2d(r, handles[1][page][14], offsets[1][page][14], 1,
@@ -965,6 +973,11 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
                 const size_t j = outputs[k];
                 const float *gold = (float *)((char *)buffers[0][page][j].contents + offsets[0][page][j]),
                             *got = (float *)((char *)buffers[1][page][j].contents + offsets[1][page][j]);
+                if (prepared && step < 6 && j >= 9 && j <= 11) {
+                    const uint32_t *poison = (const uint32_t *)((char *)workspace.contents + offsets[1][page][j]);
+                    for (size_t i = 0; i < counts[j]; ++i) if (poison[i] != UINT32_C(0xefefefef)) return 86;
+                    continue;
+                }
                 for (size_t i = 0; i < counts[j]; i++) {
                     if (!isfinite(got[i]) || !isfinite(gold[i]))
                         return 6;
@@ -2559,6 +2572,97 @@ static int wide_gate_up_check(termite_metal_decode_runtime *r, size_t rows, size
     }
 }
 
+static int compare_gpu_duration(const void *left, const void *right) {
+    const uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+// Time the recurrence alone using the same conv, gates, state and output buffers.
+// A reset dispatch ignores the preceding state. Pair order alternates after warmup.
+static int time_dense_recurrence(termite_metal_decode_runtime *r, id<MTLBuffer> __strong *buffers,
+                                 const size_t *offsets, size_t seq, size_t heads) {
+    id<MTLComputePipelineState> pipelines[2] = {r->qwen35_recurrent_pipeline, r->gated_delta_strict_columns4_pipeline};
+    if (!pipelines[0] || !pipelines[1]) return 1;
+    uint32_t params[] = {(uint32_t)seq, 16, (uint32_t)heads, 128, 4, 0};
+    enum { pairs = 8 };
+    uint64_t ns[2][pairs] = {0};
+    for (size_t trial = 0; trial <= pairs; ++trial) {
+        for (size_t order = 0; order < 2; ++order) {
+            size_t mode = order ^ (trial & 1);
+            if (termite_metal_decode_runtime_begin_frame(r)) return 2;
+            id<MTLComputeCommandEncoder> encoder = [r->active_frame_cb computeCommandEncoder];
+            if (!encoder) return 2;
+            [encoder setComputePipelineState:pipelines[mode]];
+            for (size_t i = 8; i <= 11; ++i) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+            [encoder setBytes:params length:sizeof(params) atIndex:15];
+            [encoder dispatchThreads:MTLSizeMake(heads * 128 * 32 / (mode ? 4 : 1), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(mode ? 32 : 128, 1, 1)];
+            [encoder endEncoding];
+            if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 2;
+            if (r->last_frame_gpu_nanos == 0) return 3;
+            if (trial != 0) ns[mode][trial-1] = r->last_frame_gpu_nanos;
+        }
+    }
+    for (size_t mode = 0; mode < 2; ++mode) qsort(ns[mode], pairs, sizeof(uint64_t), compare_gpu_duration);
+    const double a = ((double)ns[0][3] + (double)ns[0][4]) / 2000.0;
+    const double b = ((double)ns[1][3] + (double)ns[1][4]) / 2000.0;
+    fprintf(stderr, "dense_recurrence seq=%zu value_heads=%zu pairs=%d scalar_p50_gpu_us=%.2f strict4_p50_gpu_us=%.2f speedup=%.4f\n", seq, heads, pairs, a, b, a / b);
+    return b < a ? 0 : 4;
+}
+
+static int retained_sum_rms_check(termite_metal_decode_runtime *r, size_t rows, size_t width) {
+    @autoreleasepool {
+        const size_t n = rows * width, off = 16;
+        id<MTLBuffer> b[7];
+        for (size_t j = 0; j < 7; ++j) {
+            const size_t count = j == 2 ? width : n;
+            b[j] = [r->device newBufferWithLength:(count + 8) * sizeof(float) options:MTLResourceStorageModeShared];
+            if (!b[j]) return 1;
+            uint32_t *words = b[j].contents;
+            for (size_t k = 0; k < count + 8; ++k) words[k] = 0xdeadbeef;
+            float *x = (float *)(words + 4);
+            if (j < 3) for (size_t k = 0; k < count; ++k) {
+                float a = sinf((float)k * 0.023f) * (float)(1 + (k % 9));
+                x[k] = j == 0 ? a : j == 1 ? -a + cosf((float)k * 0.0031f) * 0.031f : 0.8f + a * 0.04f;
+            }
+        }
+        enum { pairs = 8, repetitions = 24 };
+        uint64_t ns[2][pairs] = {0};
+        for (size_t trial = 0; trial <= pairs; ++trial) for (size_t order = 0; order < 2; ++order) {
+            const size_t mode = order ^ (trial & 1);
+            if (termite_metal_decode_runtime_begin_frame(r) ||
+                termite_metal_decode_runtime_begin_planned_compute_scope(r, TERMITE_METAL_COMPUTE_SOURCE_LAYER, TERMITE_METAL_COMPUTE_REGION_FFN_NORM)) return 2;
+            void *lhs = (__bridge void *)b[0], *rhs = (__bridge void *)b[1], *weight = (__bridge void *)b[2];
+            void *sum = (__bridge void *)b[3 + 2 * mode], *norm = (__bridge void *)b[4 + 2 * mode];
+            if (trial == 0 && mode && (
+                antfly_metal_try_sum_rms_rows(r, lhs, off, rhs, off, weight, off, sum, off, sum, off, rows, width, 1e-6f) != 0 ||
+                antfly_metal_try_sum_rms_rows(r, lhs, 4u, rhs, off, weight, off, sum, off, norm, off, rows, width, 1e-6f) != 0)) return 3;
+            for (size_t repeat = 0; repeat < repetitions; ++repeat) {
+                if (mode) {
+                    if (antfly_metal_try_sum_rms_rows(r, lhs, off, rhs, off, weight, off, sum, off, norm, off, rows, width, 1e-6f) != 1) return 4;
+                } else if (termite_metal_decode_runtime_apply_add_device(r, lhs, off, rhs, off, n, sum, off) ||
+                           termite_metal_decode_runtime_apply_rms_norm_weight_device(r, sum, off, weight, off, rows, width, 1e-6f, norm, off)) return 5;
+            }
+            if (termite_metal_decode_runtime_end_planned_compute_scope(r) || termite_metal_decode_runtime_submit_frame(r) ||
+                termite_metal_decode_runtime_wait_frame(r) || !r->last_frame_gpu_nanos) return 6;
+            if (trial) ns[mode][trial - 1] = r->last_frame_gpu_nanos;
+        }
+        for (size_t j = 3; j < 7; ++j) {
+            uint32_t *words = b[j].contents;
+            for (size_t k = 0; k < 4; ++k) if (words[k] != 0xdeadbeef || words[n+4+k] != 0xdeadbeef) return 7;
+            float *x = (float *)(words + 4);
+            for (size_t k = 0; k < n; ++k) if (!isfinite(x[k])) return 8;
+            if (j < 5 && memcmp(x, (float *)b[j+2].contents + 4, n * sizeof(float))) return 9;
+        }
+        for (size_t mode = 0; mode < 2; ++mode) qsort(ns[mode], pairs, sizeof(uint64_t), compare_gpu_duration);
+        const double baseline = ((double)ns[0][3] + (double)ns[0][4]) / (2000.0 * repetitions);
+        const double fused = ((double)ns[1][3] + (double)ns[1][4]) / (2000.0 * repetitions);
+        fprintf(stderr, "retained_sum_rms rows=%zu width=%zu bitwise_both_outputs=pass baseline_gpu_us=%.3f fused_gpu_us=%.3f speedup=%.3f\n",
+                rows, width, baseline, fused, baseline / fused);
+        return fused < baseline ? 0 : 10;
+    }
+}
+
 static int prefill_columns_check(termite_metal_decode_runtime *r, size_t seq, size_t vh) {
     @autoreleasepool {
         size_t channels = (32 + vh) * 128;
@@ -2592,21 +2696,25 @@ static int prefill_columns_check(termite_metal_decode_runtime *r, size_t seq, si
                     setenv("TERMITE_METAL_DISABLE_QWEN35_PREFILL_COLUMNS", "1", 1);
                 else
                     unsetenv("TERMITE_METAL_DISABLE_QWEN35_PREFILL_COLUMNS");
-                id<MTLComputePipelineState> saved = r->qwen35_recurrent_columns4_pipeline;
-                if (mode == 1 && step == 2)
-                    r->qwen35_recurrent_columns4_pipeline = nil;
+                id<MTLComputePipelineState> __strong *selected = seq > 2048 ?
+                    &r->gated_delta_strict_columns4_pipeline : &r->qwen35_recurrent_columns4_pipeline;
+                id<MTLComputePipelineState> saved = *selected;
+                uint64_t calls = r->gated_delta_strict_columns4_calls;
+                if (mode == 1 && step == 2) *selected = nil;
                 if (termite_metal_decode_runtime_begin_frame(r) ||
                     termite_metal_decode_runtime_qwen35_core_device(r, handles[mode], offsets, seq, 16, vh,
                                                                     128, 4, step != 0) ||
                     termite_metal_decode_runtime_submit_frame(r) ||
                     termite_metal_decode_runtime_wait_frame(r))
                     return 2;
-                r->qwen35_recurrent_columns4_pipeline = saved;
+                *selected = saved;
+                if (seq > 2048 && r->gated_delta_strict_columns4_calls != calls + (mode == 1 && step != 2)) return 6;
             }
             const size_t changed[] = {7, 8, 9, 10, 11, 14};
             for (size_t k = 0; k < 6; k++) {
                 size_t j = changed[k];
                 float *gold = (float *)b[0][j].contents + 4, *got = (float *)b[1][j].contents + 4;
+                if (seq > 2048 && memcmp(gold, got, counts[j] * sizeof(float)) != 0) return 7;
                 for (size_t i = 0; i < counts[j]; i++) {
                     if (!isfinite(got[i]))
                         return 3;
@@ -2633,7 +2741,8 @@ static int prefill_columns_check(termite_metal_decode_runtime *r, size_t seq, si
                 "prefill_columns seq=%zu value_heads=%zu cold_continue_missing=pass canaries=pass offset=16 "
                 "max_abs=%g\n",
                 seq, vh, worst);
-        return worst > 2e-5f ? 5 : 0;
+        if (worst > 2e-5f) return 5;
+        return seq > 2048 ? time_dense_recurrence(r, b[0], offsets, seq, vh) : 0;
     }
 }
 
@@ -2659,7 +2768,7 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
     void *alias = (__bridge_retained void *)((__bridge id<MTLBuffer>)first);
     termite_metal_decode_runtime_release_buffer(r, first);
     termite_metal_decode_runtime_release_buffer(r, alias);
-    if (termite_metal_decode_runtime_submit_frame(r) || r->lighton_activation_bytes == 0 ||
+    if (termite_metal_decode_runtime_submit_frame(r) || r->activation_storage.bytes == 0 ||
         termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) != -2 ||
         termite_metal_lighton_activation_take(r, bytes) != NULL) return 5;
     // Encode another producer while the first frame's cache entry is fenced.
@@ -2672,7 +2781,7 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
     void *reused = termite_metal_buffer_alloc(r, bytes, 1);
     void *distinct = termite_metal_buffer_alloc(r, bytes, 1);
     if (!distinct || distinct == reused) return 21;
-    if ((uintptr_t)reused != first_identity || r->lighton_activation_hits != 1 ||
+    if ((uintptr_t)reused != first_identity || r->activation_storage.hits != 1 ||
         termite_metal_buffer_copy(r, inflight, 0, reused, 0, bytes) ||
         termite_metal_buffer_copy(r, reused, 0, (__bridge void *)output[1], 0, bytes)) return 9;
     termite_metal_decode_runtime_release_buffer(r, inflight);
@@ -2680,9 +2789,9 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
     termite_metal_decode_runtime_release_buffer(r, distinct);
     if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 10;
     for (size_t i = 0; i < 2; i++) if (memcmp(source[i].contents, output[i].contents, bytes)) return 11;
-    if (r->lighton_activation_bytes > 65536 || r->lighton_activation_peak > 65536 ||
-        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->lighton_activation_bytes != 0) return 12;
-    for (size_t i = 0; i < 128; i++) if (r->lighton_activation_buffers[i] != nil || r->lighton_activation_fences[i] != nil) return 13;
+    if (r->activation_storage.bytes > 65536 || r->lighton_activation_peak > 65536 ||
+        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->activation_storage.bytes != 0) return 12;
+    for (size_t i = 0; i < 128; i++) if (r->activation_storage.buffers[i] != nil || r->activation_storage.fences[i] != nil) return 13;
     // Prefill stays outside the retained decode cache; cancelled buffers never
     // acquire a completed-frame lease.
     if (termite_metal_decode_runtime_set_lighton_activation_pool(r, 65536)) return 14;
@@ -2695,7 +2804,7 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
         if (mode == 0) {
             if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 17;
         } else if (termite_metal_decode_runtime_cancel_frame(r)) return 18;
-        if (r->lighton_activation_bytes != 0 || r->lighton_activation_hits != 0) return 19;
+        if (r->activation_storage.bytes != 0 || r->activation_storage.hits != 0) return 19;
     }
     if (termite_metal_decode_runtime_set_lighton_activation_pool(r, 0)) return 20;
     r->whisper_pipelined_frames = pipelined;
@@ -2727,7 +2836,7 @@ static int prefill_activation_pool_check(termite_metal_decode_runtime *r) {
     void *alias = (__bridge_retained void *)((__bridge id<MTLBuffer>)first);
     termite_metal_decode_runtime_release_buffer(r, first);
     termite_metal_decode_runtime_release_buffer(r, alias);
-    if (termite_metal_decode_runtime_submit_frame(r) || r->lighton_activation_bytes < bytes ||
+    if (termite_metal_decode_runtime_submit_frame(r) || r->activation_storage.bytes < bytes ||
         termite_metal_decode_runtime_set_lighton_prefill_activation_pool(r, 0) != -2 ||
         termite_metal_lighton_activation_take(r, bytes) != NULL) return 5;
     if (termite_metal_decode_runtime_begin_frame(r) ||
@@ -2750,18 +2859,18 @@ static int prefill_activation_pool_check(termite_metal_decode_runtime *r) {
     termite_metal_decode_runtime_release_buffer(r, distinct);
     if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 10;
     for (size_t i = 0; i < 2; i++) if (memcmp(source[i].contents, output[i].contents, bytes)) return 11;
-    if (r->lighton_activation_peak > limit || r->lighton_activation_bytes > limit ||
+    if (r->lighton_activation_peak > limit || r->activation_storage.bytes > limit ||
         r->lighton_activation_duplicate_retirements != 1 || r->lighton_activation_peak <= 8u * 1024u * 1024u) return 12;
     if (termite_metal_decode_runtime_begin_frame(r) ||
         termite_metal_decode_runtime_set_active_frame_regime(r, TERMITE_METAL_FRAME_REGIME_PREFILL)) return 13;
     void *cancelled = termite_metal_buffer_alloc(r, bytes, 1);
     if (!cancelled) return 14;
-    const size_t retained_before_cancel = r->lighton_activation_bytes;
+    const size_t retained_before_cancel = r->activation_storage.bytes;
     termite_metal_decode_runtime_release_buffer(r, cancelled);
-    if (termite_metal_decode_runtime_cancel_frame(r) || r->lighton_activation_bytes != retained_before_cancel ||
-        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->lighton_activation_bytes != 0 ||
+    if (termite_metal_decode_runtime_cancel_frame(r) || r->activation_storage.bytes != retained_before_cancel ||
+        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->activation_storage.bytes != 0 ||
         r->lighton_activation_prefill) return 15;
-    for (size_t i = 0; i < 128; i++) if (r->lighton_activation_buffers[i] || r->lighton_activation_fences[i]) return 16;
+    for (size_t i = 0; i < 128; i++) if (r->activation_storage.buffers[i] || r->activation_storage.fences[i]) return 16;
     r->whisper_pipelined_frames = pipelined;
     fprintf(stderr, "prefill_activation_pool_check full_bytes=%zu two_frames=pass inflight_isolation=pass distinct_owners=pass bounds=pass cancellation=pass teardown=pass\n", bytes);
     return 0;
@@ -2933,12 +3042,143 @@ static int wide_mpp_check(termite_metal_decode_runtime *r,size_t rows,size_t in,
 // Compare one concurrent encoder against canonical per-page attention and a
 // double-precision CPU softmax. Query production occurs on the GPU in the same
 // planned frame. Pages have distinct logical lengths and permuted block tables.
-static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
+// The historical export is also an external standalone entrypoint. Construct
+// both PSOs by name, without specialization values or runtime selection.
+// Compare full identity-mapped writes with partial writes into reversed pages.
+// Every encoded byte, padded V lane and untouched row has to survive the split.
+static bool check_paged_kv_suffix_mapping(termite_metal_decode_runtime *r) {
+    enum { pages = 1031, page = 2, capacity = pages * page, tokens = capacity - 1,
+           width = 32, v_stride = 36, slot = 1 };
+    uint32_t blocks[2][pages];
+    for (size_t i = 0; i < pages; ++i) {
+        blocks[0][i] = (uint32_t)(i * page);
+        blocks[1][i] = (uint32_t)((pages - 1 - i) * page);
+    }
+    id<MTLBuffer> keys = [r->device newBufferWithLength:(1 + tokens * width) * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> values = [r->device newBufferWithLength:(3 + tokens * v_stride) * sizeof(float) options:MTLResourceStorageModeShared];
+    if (!keys || !values) return false;
+    for (size_t i = 0; i < keys.length / sizeof(float); ++i)
+        ((float *)keys.contents)[i] = ((int)(i % 127) - 63) * .015625f;
+    for (size_t i = 0; i < values.length / sizeof(float); ++i)
+        ((float *)values.contents)[i] = ((int)(i % 181) - 90) * .0078125f;
+    const size_t base_bytes[] = {width / 2, width * 3 / 8, width * 4, width * 2, width + 4};
+    for (uint32_t format = 0; format < 5; ++format) {
+        const size_t key_bytes = base_bytes[format] + (format == 1 ? 4 : 0);
+        const size_t v_bytes = v_stride * (format == 3 ? 2 : 4);
+        id<MTLBuffer> k[2], v[2];
+        for (size_t arm = 0; arm < 2; ++arm) {
+            k[arm] = [r->device newBufferWithLength:capacity * key_bytes options:MTLResourceStorageModeShared];
+            v[arm] = [r->device newBufferWithLength:capacity * v_bytes options:MTLResourceStorageModeShared];
+            if (!k[arm] || !v[arm]) return false;
+            memset(k[arm].contents, 0xab, k[arm].length);
+            memset(v[arm].contents, 0xcd, v[arm].length);
+            r->attention_span_encoded_key_buffers[slot] = k[arm];
+            r->attention_span_v_buffers[slot] = v[arm];
+            r->attention_span_encoded_key_capacities[slot] = k[arm].length;
+            r->attention_span_v_capacities[slot] = v[arm].length;
+            const size_t ends[] = {tokens - 4, tokens - 1, tokens};
+            size_t start = 0;
+            for (size_t step = arm ? 0 : 2; step < 3; ++step) {
+                size_t end = ends[step];
+                const int rc = termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+                        r, slot, format, (__bridge void *)keys, (1 + start * width) * sizeof(float),
+                        (__bridge void *)values, (3 + start * v_stride) * sizeof(float), end,
+                        end - start, 1, width, key_bytes, base_bytes[format], v_stride, 0,
+                        blocks[arm], pages, page);
+                if (rc != 0) {
+                    fprintf(stderr, "paged suffix seed failed format=%u start=%zu end=%zu rc=%d\n", format, start, end, rc);
+                    return false;
+                }
+                start = end;
+            }
+        }
+        for (size_t i = 0; i < capacity; ++i) {
+            size_t mapped = blocks[1][i / page] + i % page;
+            if (memcmp((const uint8_t *)k[0].contents + i * key_bytes,
+                       (const uint8_t *)k[1].contents + mapped * key_bytes, key_bytes) ||
+                memcmp((const uint8_t *)v[0].contents + i * v_bytes,
+                       (const uint8_t *)v[1].contents + mapped * v_bytes, v_bytes)) {
+                fprintf(stderr, "paged suffix differs at format=%u logical=%zu physical=%zu\n", format, i, mapped);
+                return false;
+            }
+        }
+    }
+    fprintf(stderr, "paged suffix mapping passed for all five KV formats, including padded values and reversed pages\n");
+    return true;
+}
+
+static bool check_paged_gqa_static_exports(termite_metal_decode_runtime *r, bool registers) {
+  NSArray<NSString *> *names = registers ?
+      @[@"termite_lightonocr3_gqa_batch_stage", @"antfly_paged_gqa_f16_hd256_register_partials"] :
+      @[@"termite_lightonocr3_gqa_batch_stage"];
+  for (NSString *name in names) {
+    id<MTLFunction> fn = [r->precise_library newFunctionWithName:name];
+    NSError *error = nil;
+    if (!fn || ![r->device newComputePipelineStateWithFunction:fn error:&error]) {
+      fprintf(stderr, "ATTENTION_STATIC_EXPORT_FAIL name=%s error=%s\n", name.UTF8String,
+              error.localizedDescription.UTF8String ?: "missing function");
+      return false;
+    }
+  }
+  const antfly_metal_page_extent contiguous = antfly_metal_page_extent_for_offsets((uint32_t[]){32,48,64}, 3, 16, 33);
+  const antfly_metal_page_extent scattered = antfly_metal_page_extent_for_offsets((uint32_t[]){0,64,16}, 3, 16, 33);
+  const antfly_metal_page_extent wrapped = antfly_metal_page_extent_for_offsets((uint32_t[]){UINT32_MAX}, 1, 16, 2);
+  return contiguous.contiguous && contiguous.physical_tokens == 80 && !scattered.contiguous &&
+      scattered.physical_tokens == 80 && !wrapped.contiguous && wrapped.physical_tokens == (uint64_t)UINT32_MAX + 16;
+}
+
+static bool check_frame_page_tables(termite_metal_decode_runtime *r) {
+  const uint32_t maps[][3] = {{0, 48, 16}, {0, 32, 16}};
+  const size_t bytes = sizeof(maps[0]);
+  id<MTLBuffer> readback = [r->device newBufferWithLength:2 * bytes options:MTLResourceStorageModeShared];
+  if (!readback) return false;
+  // The immutable snapshots must survive replacement even when the GPU
+  // borrows resource references. Cancellation starts another lookup scope.
+  const bool unretained = termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER"));
+  if (unretained) r->fast_prepared_frame_enabled = true;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (termite_metal_decode_runtime_begin_prepared_frame(r) ||
+        (bool)r->active_frame_cb.retainedReferences == unretained ||
+        objc_getAssociatedObject(r->active_frame_cb, &antfly_paged_attention_table_key)) return false;
+    const CFIndex prior = r->active_frame_retained_resources ? CFArrayGetCount(r->active_frame_retained_resources) : 0;
+    @autoreleasepool {
+      id<MTLBlitCommandEncoder> copy = [r->active_frame_cb blitCommandEncoder];
+      if (!copy) return false;
+      for (size_t i = 0; i < 2; ++i) {
+        uint32_t caller[3];
+        memcpy(caller, maps[i], bytes);
+        id<MTLBuffer> table = antfly_metal_frame_page_table(r, caller, bytes);
+        memset(caller, 0xee, bytes);
+        if (!table || memcmp(table.contents, maps[i], bytes) ||
+            antfly_metal_frame_page_table(r, maps[i], bytes) != table ||
+            !r->active_frame_retained_resources || CFArrayGetCount(r->active_frame_retained_resources) != prior + (CFIndex)i + 1)
+          return false;
+        [copy copyFromBuffer:table sourceOffset:0 toBuffer:readback destinationOffset:i * bytes size:bytes];
+      }
+      [copy endEncoding];
+    }
+    if (attempt == 0) {
+      if (termite_metal_decode_runtime_cancel_frame(r)) return false;
+    } else if (termite_metal_decode_runtime_submit_frame(r) ||
+               termite_metal_decode_runtime_wait_frame(r) || memcmp(readback.contents, maps, sizeof(maps))) return false;
+  }
+  return true;
+}
+
+typedef enum { shared_test_pages, contiguous_pages, shuffled_pages } attention_test_layout;
+
+static int compare_gpu_times(const void *left, const void *right) {
+  const double a = *(const double *)left, b = *(const double *)right;
+  return (a > b) - (a < b);
+}
+
+static int ocr_attention_batch_check_layout(termite_metal_decode_runtime *r,
                                      size_t rows, size_t heads, size_t first_tokens,
-                                     bool benchmark) {
-  const size_t dim = 256, kv_heads = heads / 4, page = 128, width = heads * dim;
+                                     bool benchmark, attention_test_layout layout) {
+  const size_t dim = 256, kv_heads = heads / 4, page = 16, width = heads * dim;
   const size_t block_count = (first_tokens + (rows - 1) * 13 + page - 1) / page;
-  const size_t physical = block_count * page;
+  const bool compare_layouts = layout != shared_test_pages;
+  const size_t physical = block_count * page * (compare_layouts ? rows : 1);
   id<MTLBuffer> source =
       [r->device newBufferWithLength:rows * width * 4
                              options:MTLResourceStorageModeShared];
@@ -2965,25 +3205,93 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
   __fp16 *ks = k.contents, *vs = v.contents;
   for (size_t j = 0; j < rows * width; j++)
     qs[j] = sinf((float)(j % 1049) * .31f) * .6f;
+  __fp16 key_pattern[997], value_pattern[991];
+  for (size_t i = 0; i < 997; ++i) key_pattern[i] = cosf((float)i * .17f) * .5f;
+  for (size_t i = 0; i < 991; ++i) value_pattern[i] = sinf((float)i * .29f) * .8f;
   for (size_t j = 0; j < physical * kv_heads * dim; j++) {
-    ks[j] = cosf((float)(j % 997) * .17f) * .5f;
-    vs[j] = sinf((float)(j % 991) * .29f) * .8f;
+    ks[j] = key_pattern[j % 997];
+    vs[j] = value_pattern[j % 991];
   }
   r->attention_span_encoded_key_buffers[0] = k;
   r->attention_span_v_buffers[0] = v;
   r->attention_span_slot_key_row_bytes[0] = kv_heads * dim * 2;
   r->attention_span_slot_v_row_stride[0] = kv_heads * dim;
-  uint32_t blocks[block_count];
-  for (size_t i = 0; i < block_count; i++)
-    blocks[i] = (uint32_t)((block_count - 1 - i) * page);
-  double elapsed[2] = {0};
-  const size_t trials = benchmark ? 16 : 1;
-  for (size_t trial = 0; trial < trials; trial++)
-    for (size_t m = 0; m < (benchmark ? 2u : 5u); m++) {
-      const size_t variant = (trial & 1) ? 1 - m : m;
+  uint32_t blocks[rows][block_count];
+  for (size_t row = 0; row < rows; ++row) {
+    for (size_t i = 0; i < block_count; ++i) {
+      size_t index;
+      switch (layout) {
+        case shared_test_pages: index = row % 2 ? block_count - 1 - i : i; break;
+        case contiguous_pages: index = row * block_count + i; break;
+        // Independent physical pages interleaved in the same Metal KV planes.
+        case shuffled_pages: index = ((block_count - 1 - i + row * 13) % block_count) * rows + row; break;
+      }
+      blocks[row][i] = (uint32_t)(index * page);
+    }
+    if (compare_layouts) for (size_t pos = first_tokens + row * 13; pos < block_count * page; ++pos) {
+      const size_t offset = (blocks[row][pos/page] + pos%page) * kv_heads * dim;
+      for (size_t d = 0; d < kv_heads * dim; ++d) {
+        ks[offset + d] = (__fp16)((d & 1) ? NAN : INFINITY);
+        vs[offset + d] = (__fp16)((d & 1) ? -INFINITY : NAN);
+      }
+    }
+  }
+  id<MTLBuffer> consumed = benchmark ? nil : [r->device newBufferWithLength:rows * width * 4
+                                                                     options:MTLResourceStorageModeShared];
+  if (!benchmark && !consumed) return 1;
+  const char *rollback = "ANTFLY_INFERENCE_METAL_DISABLE_PAGED_ATTENTION_ENCODER_REUSE";
+  const char *previous = getenv(rollback);
+  NSString *prior_rollback = previous ? [NSString stringWithUTF8String:previous] : nil;
+  const bool prior_concurrent = r->concurrent_planned_dispatch_requested;
+  double elapsed[3] = {0}, measurements[3][18] = {0};
+  const size_t trials = benchmark ? (compare_layouts ? 18 : 16) : 1;
+  id<MTLComputePipelineState> original_stage = r->paged_gqa_register_stage;
+  id<MTLBuffer> frozen_partials = nil;
+  if (compare_layouts && !original_stage) return 16;
+  // Timings retain the original three-arm schedule. Correctness also submits
+  // both stages through the concurrent encoder used by dense 4B serving.
+  const size_t arms = benchmark ? 3 : compare_layouts ? 5 : 8;
+  enum { per_row, borrowed_shared, borrowed_registers, owned_shared, owned_registers };
+  for (size_t trial = 0; trial < trials + (compare_layouts && benchmark); trial++)
+    for (size_t m = 0; m < arms; m++) {
+      // The timing arms use the same weights, inputs, output spans and physical maps.
+      // Warm each arm, then balance all ordered pairs and all positions.
+      static const size_t order[6][3] = {{0,1,2},{1,2,0},{2,0,1},{2,1,0},{0,2,1},{1,0,2}};
+      const size_t arm = compare_layouts ? (trial ? order[(trial-1)%6][m] : m) :
+          benchmark && (trial & 1) ? 2 - m : m;
+      const bool owned = compare_layouts && (arm == owned_shared || arm == owned_registers);
+      const bool register_candidate = compare_layouts && (arm == borrowed_registers || arm == owned_registers);
+      const size_t variant = compare_layouts ? (owned ? 7 : arm != per_row) : benchmark && arm == 2 ? 5 : arm;
       const size_t mode = variant ? 1 : 0;
-      const uint64_t batch_kernel_before =
-          r->lighton_attention_batch_kernel_calls;
+      r->paged_gqa_register_stage = register_candidate ? original_stage : nil;
+      const uint64_t register_before = r->paged_gqa_register_stage_calls;
+      const bool check_partials = compare_layouts && trial == 0 && mode;
+      static const uint8_t partial_poison[] = {0, 0xa5, 0x5a, 0x39, 0xc6};
+      id<MTLBuffer> intermediate = nil;
+      size_t intermediate_bytes = 0;
+      if (check_partials) {
+        // Dirty both previously allocated banks, with a different pattern for
+        // each layout. A skipped output cannot pass by reusing an old result.
+        id<MTLCommandBuffer> scrub = [r->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [scrub blitCommandEncoder];
+        for (size_t bank = 0; bank < 2; ++bank) {
+          id<MTLBuffer> b = r->lighton_attention_batch_scratch[bank];
+          if (!b) {
+            b = antfly_observe_metal_buffer([r->device newBufferWithLength:TERMITE_METAL_LIGHTON_BATCH_SCRATCH
+                options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+            if (!b) return 18;
+            r->lighton_attention_batch_scratch[bank] = b;
+          }
+          [blit fillBuffer:b range:NSMakeRange(0, b.length) value:partial_poison[arm]];
+        }
+        [blit endEncoding]; [scrub commit]; [scrub waitUntilCompleted];
+        if (scrub.status != MTLCommandBufferStatusCompleted) return 18;
+      }
+      if (setenv(rollback, variant == 5 ? "1" : "0", 1) ||
+          termite_metal_decode_runtime_set_concurrent_planned_dispatch(r, variant == 7)) return 13;
+      const uint64_t borrowed_before = r->batched_paged_attention_serial_encoder_calls;
+      const uint64_t batch_kernel_before = r->lighton_attention_batch_kernel_calls;
+      const uint64_t collected_rows_before = r->lighton_attention_batch_rows;
       if (variant == 4)
         setenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_BATCHED_GQA_KERNEL", "1", 1);
       id<MTLComputePipelineState> saved_stage =
@@ -3003,32 +3311,82 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
               r, (__bridge void *)source, 0, (__bridge void *)zero, 0,
               rows * width, (__bridge void *)q, 0))
         return 2;
+      if (variant == 6) termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+      id<MTLComputeCommandEncoder> prior_encoder = r->active_planned_compute_encoder;
+      if ((variant == 1 || variant == 5) && (!prior_encoder || prior_encoder.dispatchType != MTLDispatchTypeSerial)) return 13;
+      if (variant == 7 && (!prior_encoder || prior_encoder.dispatchType != MTLDispatchTypeConcurrent)) return 13;
       if (mode && termite_metal_decode_runtime_lighton_attention_batch_begin(r))
         return 3;
       for (size_t row = 0; row < rows; row++) {
         const size_t tokens = first_tokens + row * 13;
         if (termite_metal_decode_runtime_encode_paged_attention_slot_ex(
-                r, r, r->active_frame_cb, 0, 3, q, row * width * 4, blocks, block_count, NULL, 0,
+                r, r, r->active_frame_cb, 0, 3, q, row * width * 4, blocks[row], block_count, NULL, 0,
                 page, 1, tokens, heads, kv_heads, dim, kv_heads * dim * 2,
                 kv_heads * dim * 2, tokens - 1, 0, 0, 0, NULL, 0, result[mode],
                 16 + row * width * 4))
           return 4;
       }
       if (mode) {
-        if (r->lighton_attention_batch->count !=
-                ((variant == 2 || variant == 3) ? 0 : rows) ||
-            termite_metal_decode_runtime_lighton_attention_batch_end(r))
-          return 5;
+        if (check_partials) {
+          if (!r->lighton_attention_batch || r->lighton_attention_batch->count != rows) return 18;
+          intermediate = r->lighton_attention_batch->scratch;
+          intermediate_bytes = r->lighton_attention_batch->scratch_bytes;
+          const size_t expected = rows * heads * 32 * (dim + 2) * sizeof(float);
+          if (!intermediate || intermediate_bytes != expected || intermediate.length < expected + 256) return 18;
+        }
+        if (termite_metal_decode_runtime_lighton_attention_batch_end(r) ||
+            r->lighton_attention_batch_rows - collected_rows_before !=
+                ((variant == 2 || variant == 3) ? 0 : rows)) return 5;
       }
+      if (variant == 1 && (!prior_encoder || r->active_planned_compute_encoder != prior_encoder)) return 14;
+      if (variant >= 5 && r->active_planned_compute_encoder != nil) return 14;
+      if (!benchmark && termite_metal_decode_runtime_apply_add_device(r, (__bridge void *)result[mode], 16,
+          (__bridge void *)zero, 0, rows * width, (__bridge void *)consumed, 0)) return 15;
       id<MTLCommandBuffer> cb = r->active_frame_cb;
       if (termite_metal_decode_runtime_end_planned_compute_scope(r) ||
           termite_metal_decode_runtime_submit_frame(r) ||
           termite_metal_decode_runtime_wait_frame(r))
         return 6;
-      if (variant == 1 &&
-          r->lighton_attention_batch_kernel_calls != batch_kernel_before + 1)
-        return 10;
-      if (variant != 1 &&
+      if (!benchmark) for (size_t j = 0; j < rows * width; j++)
+        if (((float *)consumed.contents)[j] != ((float *)out)[4+j]) return 15;
+      if (compare_layouts) {
+        const bool expect_registers = register_candidate && rows == 8 && heads == 16 && first_tokens >= 2048;
+        const uint64_t register_calls = r->paged_gqa_register_stage_calls - register_before;
+        if (register_calls != (uint64_t)expect_registers) {
+          fprintf(stderr, "ATTENTION_REGISTER_DISPATCH_FAIL arm=%zu expected=%d actual=%llu\n",
+                  arm, expect_registers, (unsigned long long)register_calls);
+          return 16;
+        }
+        if (check_partials) {
+          id<MTLBuffer> snapshot = [r->device newBufferWithLength:intermediate_bytes + 256 options:MTLResourceStorageModeShared];
+          if (!snapshot) return 18;
+          id<MTLCommandBuffer> copy = [r->queue commandBuffer];
+          id<MTLBlitCommandEncoder> blit = [copy blitCommandEncoder];
+          [blit copyFromBuffer:intermediate sourceOffset:0 toBuffer:snapshot destinationOffset:0 size:intermediate_bytes + 256];
+          [blit endEncoding]; [copy commit]; [copy waitUntilCompleted];
+          if (copy.status != MTLCommandBufferStatusCompleted) return 18;
+          const uint8_t *bytes = (const uint8_t *)snapshot.contents;
+          for (size_t j = intermediate_bytes; j < intermediate_bytes + 256; ++j)
+            if (bytes[j] != partial_poison[arm]) return 18;
+          if (arm == borrowed_shared) frozen_partials = snapshot;
+          else if (!frozen_partials || frozen_partials.length != intermediate_bytes + 256 ||
+                   memcmp(snapshot.contents, frozen_partials.contents, intermediate_bytes)) return 18;
+        }
+        // Controls are deterministic over all trials including the rotated
+        // order. The untimed first iteration always initializes the control.
+        if (arm && memcmp(out + 4, (uint32_t *)result[0].contents + 4, rows * width * sizeof(float))) return 17;
+      }
+      if (variant == 1 || variant >= 5) {
+        const size_t packets = r->lighton_attention_batch_kernel_calls - batch_kernel_before;
+        const size_t expected = rows == 16 && first_tokens == 9400 ? 2 : 1;
+        if (packets != expected || r->batched_paged_attention_serial_encoder_calls - borrowed_before !=
+            (variant == 1 ? expected : 0)) return 10;
+        // Later rollback arms reuse result[1]. Check the real grouped kernel
+        // against the canonical split reduction before its output is replaced.
+        if (!benchmark && memcmp(out + 4, (uint32_t *)result[0].contents + 4,
+                                 rows * width * sizeof(float)) != 0) return 12;
+      }
+      if (variant != 1 && variant < 5 &&
           r->lighton_attention_batch_kernel_calls != batch_kernel_before)
         return 11;
       if (variant == 4)
@@ -3036,11 +3394,16 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
       r->lightonocr3_gqa_split_stage_pipeline = saved_stage;
       if (variant == 3)
         unsetenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_GQA_SPLIT");
-      elapsed[mode] += (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+      const double us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+      if (compare_layouts && benchmark && trial) measurements[arm][trial - 1] = us;
+      if (variant == 0 || variant == 1 || variant == 5) elapsed[variant == 5 ? 2 : mode] += us;
       for (size_t j = 0; j < 4; j++)
         if (out[j] != 0xdeadbeef || out[rows * width + 4 + j] != 0xdeadbeef)
           return 7;
     }
+  r->paged_gqa_register_stage = original_stage;
+  if (prior_rollback) setenv(rollback, prior_rollback.UTF8String, 1); else unsetenv(rollback);
+  if (termite_metal_decode_runtime_set_concurrent_planned_dispatch(r, prior_concurrent)) return 13;
   double worst = 0, cpu_worst = 0;
   for (size_t row = 0; row < rows; row++) {
     const size_t tokens = first_tokens + row * 13;
@@ -3056,7 +3419,7 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
              kh = h / 4;
       double best = -INFINITY, denom = 0, numer = 0;
       for (size_t t = 0; t < tokens; t++) {
-        size_t phys = blocks[t / page] + t % page;
+        size_t phys = blocks[row][t / page] + t % page;
         double dot = 0;
         for (size_t d1 = 0; d1 < dim; d1++)
           dot += (double)qs[row * width + h * dim + d1] *
@@ -3074,16 +3437,34 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
                ((float *)result[1].contents)[4 + row * width + h * dim + d]));
     }
   }
-  fprintf(stderr,
-          "attention_batch rows=%zu heads=%zu max_abs=%g cpu_max_abs=%g "
-          "canonical_gpu_us=%.2f batch_gpu_us=%.2f\n",
-          rows, heads, worst, cpu_worst, elapsed[0] / trials,
-          elapsed[1] / trials);
+  if (compare_layouts) {
+    const char *names[] = {"canonical_per_row", "borrowed_grouped", "register_partials"};
+    for (size_t i = 0; benchmark && i < 3; ++i) {
+      qsort(measurements[i], trials, sizeof(double), compare_gpu_times);
+      fprintf(stderr, "attention_registers arm=%s layout=%s rows=%zu heads=%zu first_kv_tokens=%zu last_kv_tokens=%zu "
+              "physical_kv_bytes=%zu p50_gpu_us=%.3f p95_gpu_us=%.3f trials=%zu\n", names[i],
+              layout == contiguous_pages ? "contiguous" : "shuffled", rows, heads, first_tokens,
+              first_tokens + (rows - 1) * 13, (size_t)(k.length + v.length),
+              (measurements[i][8] + measurements[i][9]) / 2, measurements[i][17], trials);
+    }
+    fprintf(stderr,"attention_registers_exact layout=%s rows=%zu heads=%zu first_kv_tokens=%zu encoders=%s all_outputs=bitwise split_o_m_s=bitwise cpu_max_abs=%g\n",
+            layout == contiguous_pages ? "contiguous" : "shuffled", rows, heads, first_tokens,
+            benchmark ? "borrowed_serial" : "borrowed_serial,owned_concurrent", cpu_worst);
+  } else fprintf(stderr,
+          "attention_batch rows=%zu heads=%zu first_kv_tokens=%zu max_abs=%g cpu_max_abs=%g "
+          "canonical_gpu_us=%.2f batch_gpu_us=%.2f dedicated_batch_gpu_us=%.2f\n",
+          rows, heads, first_tokens, worst, cpu_worst, elapsed[0] / trials,
+          elapsed[1] / trials, elapsed[2] / trials);
   if (worst > 2e-5 || cpu_worst > 2e-5)
     return 9;
   return 0;
 }
 
+
+static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
+    size_t rows, size_t heads, size_t first_tokens, bool benchmark) {
+  return ocr_attention_batch_check_layout(r, rows, heads, first_tokens, benchmark, shared_test_pages);
+}
 
 // Six distinct GPU-produced inputs share one prefill frame. Reuse must not
 // preserve old input contents or leak across a submitted frame or standalone
@@ -4001,11 +4382,11 @@ static int frame_metadata_check(termite_metal_decode_runtime *r) {
 
 static int batch_argmax_check(termite_metal_decode_runtime *r) {
     const size_t dim = 248320;
-    const size_t row_cases[] = {1, 2, 16, 33, 64, 65};
+    const size_t row_cases[] = {1, 2, 8, 16, 33, 64, 65};
     const int32_t suppress_ids[] = {-1, 2, 1024};
     id<MTLBuffer> suppress = [r->device newBufferWithBytes:suppress_ids length:sizeof(suppress_ids) options:MTLResourceStorageModeShared];
     if (suppress == nil) return 70;
-    for (size_t ri = 0; ri < 6; ++ri) {
+    for (size_t ri = 0; ri < sizeof(row_cases) / sizeof(row_cases[0]); ++ri) {
         const size_t rows = row_cases[ri], bytes = (rows * dim + 8) * sizeof(float);
         id<MTLBuffer> source = [r->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> input = [r->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -4016,13 +4397,22 @@ static int batch_argmax_check(termite_metal_decode_runtime *r) {
             for (size_t i = 0; i < dim; ++i) x[i] = sinf((float)(i % 10007) * .031f);
             x[0] = NAN; x[2] = 100; x[3] = 100;
             x[7] = INFINITY; x[1024] = INFINITY; x[1025] = INFINITY;
-            if (row % 3 == 1) { for (size_t i = 0; i < dim; ++i) x[i] = -INFINITY; }
-            if (row % 3 == 2) { for (size_t i = 0; i < dim; ++i) x[i] = NAN; }
+            if (row % 4 == 1) { for (size_t i = 0; i < dim; ++i) x[i] = -INFINITY; }
+            if (row % 4 == 2) { for (size_t i = 0; i < dim; ++i) x[i] = NAN; }
+            if (row % 4 == 3) {
+                for (size_t i = 0; i < dim; ++i) x[i] = -1.0f;
+                // Equal signed zeros in separate SIMD lanes, the last token in
+                // a partial, and a suppressed winner in the first partial.
+                x[2] = 1.0f;
+                x[97u * 1024u - 1u] = -0.0f;
+                x[dim - 1u] = 0.0f;
+            }
         }
         for (size_t count = 0; count <= 3; count += 3) {
             uint32_t baseline[65];
-            for (int mode = 0; mode < 5; ++mode) {
-                setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX", mode == 0 ? "0" : "1", 1);
+            for (int mode = 0; mode < 7; ++mode) {
+                if (mode >= 5) unsetenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX");
+                else setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX", mode == 0 ? "0" : "1", 1);
                 id<MTLComputePipelineState> saved = r->lighton_batch_argmax_partials_pipeline;
                 id<MTLComputePipelineState> saved_reduce = r->lighton_batch_argmax_reduce_pipeline;
                 if (mode == 2) r->lighton_batch_argmax_partials_pipeline = nil;
@@ -4031,6 +4421,7 @@ static int batch_argmax_check(termite_metal_decode_runtime *r) {
                 uint32_t *storage = r->token_buffer.contents;
                 for (size_t i = 0; i < rows + 4; ++i) storage[i] = 0x1234abcdu;
                 if (termite_metal_decode_runtime_begin_frame(r) ||
+                    (mode != 6 && termite_metal_decode_runtime_set_active_frame_regime(r, TERMITE_METAL_FRAME_REGIME_DECODE)) ||
                     termite_metal_decode_runtime_begin_planned_compute_scope(r, TERMITE_METAL_COMPUTE_SOURCE_OTHER, TERMITE_METAL_COMPUTE_REGION_OTHER) ||
                     termite_metal_buffer_slice_last_dim_2d(r, (__bridge void *)source, 16, 1, rows * dim, 0, rows * dim, (__bridge void *)input, 16)) return 72;
                 if (mode == 3 && (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r))) return 81;
@@ -4040,10 +4431,10 @@ static int batch_argmax_check(termite_metal_decode_runtime *r) {
                 r->lighton_batch_argmax_partials_pipeline = saved;
                 r->lighton_batch_argmax_reduce_pipeline = saved_reduce;
                 if (rc != 0 || r->active_frame_cb != nil || r->submitted_frame_cb != nil) return 73;
-                const bool selected = (mode == 1 || mode == 3) && rows > 1 && rows <= 64;
+                const bool selected = (mode == 1 || mode == 3 || mode == 5) && rows > 1 && rows <= 64;
                 if (r->lighton_batch_argmax_calls - before != (selected ? 1u : 0u)) return 74;
                 for (size_t row = 0; row < rows; ++row) {
-                    uint32_t expected = row % 3 == 0 ? 7u : 0u;
+                    uint32_t expected = row % 4 == 0 ? 7u : row % 4 == 3 ? (count ? 97u * 1024u - 1u : 2u) : 0u;
                     if (got[row] != expected || (mode != 0 && got[row] != baseline[row])) return 75;
                     if (mode == 0) baseline[row] = got[row];
                 }
@@ -4184,24 +4575,35 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
     setenv("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME", "1", 1);
     setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX", "1", 1);
     const size_t vocab = 248320, slot = TERMITE_METAL_LINEAR_SLOT_CAPACITY - 1;
-    const size_t dims[] = {1024,2560}, counts[] = {2,16,64};
-    for (size_t di=0;di<2;di++) for(size_t ci=0;ci<3;ci++) {
+    const size_t dims[] = {1024,2560}, counts[] = {1,2,8,16,64};
+    for (size_t di=0;di<2;di++) for(size_t ci=0;ci<sizeof(counts)/sizeof(counts[0]);ci++) {
         @autoreleasepool {
             const size_t dim=dims[di],rows=counts[ci],bytes=rows*vocab*sizeof(float);
-            id<MTLBuffer> weight=[r->device newBufferWithLength:vocab*dim*2 options:MTLResourceStorageModeShared];
+            const size_t weight_bytes = vocab * dim * sizeof(uint16_t);
+            void *mapped_weight = NULL;
+            if (posix_memalign(&mapped_weight, (size_t)getpagesize(), weight_bytes) != 0) return 150;
             id<MTLBuffer> source=[r->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             id<MTLBuffer> later=[r->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             id<MTLBuffer> logits=[r->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
             id<MTLBuffer> embed=[r->device newBufferWithLength:(rows*dim+8)*4 options:MTLResourceStorageModeShared];
-            if(!weight||!source||!later||!logits||!embed)return 150;
-            uint16_t *w=weight.contents;
+            if(!source||!later||!logits||!embed)return 150;
+            uint16_t *w=mapped_weight;
             for(size_t t=7;t<=23;t++)for(size_t d=0;d<dim;d++) {float f=(float)(t*2+(d%17))/8;uint32_t b;memcpy(&b,&f,4);w[t*dim+d]=(uint16_t)(b>>16);}
             float *a=source.contents,*b=later.contents,*out=embed.contents;
             for(size_t i=0;i<rows*vocab;i++){a[i]=-1;b[i]=-1;}
             for(size_t row=0;row<rows;row++){a[row*vocab+(row%2?13:7)]=9;b[row*vocab+(row%2?23:21)]=9;}
             for(size_t i=0;i<rows*dim+8;i++)out[i]=-999;
-            r->linear_weight_buffers[slot]=weight;r->linear_in_dims[slot]=dim;r->linear_out_dims[slot]=vocab;
-            r->linear_weight_dtypes[slot]=TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16;r->linear_slot_prepared[slot]=1;
+            // Exercise the same generation-stamped BF16 declaration as a mapped checkpoint.
+            // Keep the original allocation alive until the no-copy slot is cleared.
+            float *bias = calloc(vocab, sizeof(*bias));
+            if (!bias) return 150;
+            int prepared = termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+                r, slot, mapped_weight, weight_bytes, bias, dim, vocab);
+            free(bias);
+            if (prepared) {
+                fprintf(stderr, "gpu_token_burst prepare dim=%zu rows=%zu rc=%d\n", dim, rows, prepared);
+                return 151;
+            }
             if(termite_metal_decode_runtime_reserve_argmax_rows(r,rows+4,vocab))return 151;
             uint32_t *tokens=r->token_buffer.contents;for(size_t i=0;i<rows+4;i++)tokens[i]=0x1234abcd;
             uint32_t unused=77,first[64],second[64];
@@ -4215,7 +4617,8 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
             if(antfly_metal_lighton_read_tokens(r,first,rows)!=-1||first[0]!=0x55)return 156;
             if(termite_metal_decode_runtime_begin_frame(r)||termite_metal_decode_runtime_begin_planned_compute_scope(r,TERMITE_METAL_COMPUTE_SOURCE_OTHER,TERMITE_METAL_COMPUTE_REGION_OTHER))return 157;
             // Rejected geometry/PSO/dtype must encode no fallback or output.
-            if(antfly_metal_lighton_embed_tokens(r,slot,1,dim,(__bridge void*)embed,16)!=-1)return 158;
+            if(antfly_metal_lighton_embed_tokens(r,slot,0,dim,(__bridge void*)embed,16)!=-1 ||
+               antfly_metal_lighton_embed_tokens(r,slot,65,dim,(__bridge void*)embed,16)!=-1)return 158;
             id<MTLComputePipelineState> saved=r->embedding_lookup_bf16_pipeline;r->embedding_lookup_bf16_pipeline=nil;
             int rc=antfly_metal_lighton_embed_tokens(r,slot,rows,dim,(__bridge void*)embed,16);r->embedding_lookup_bf16_pipeline=saved;
             if(rc!=-1)return 159;
@@ -4256,7 +4659,8 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
             if(termite_metal_decode_runtime_begin_frame(r)||termite_metal_decode_runtime_begin_planned_compute_scope(r,TERMITE_METAL_COMPUTE_SOURCE_OTHER,TERMITE_METAL_COMPUTE_REGION_OTHER)||
                 termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(r,(__bridge void*)logits,0,rows,vocab,NULL,0,&unused,2)||termite_metal_decode_runtime_cancel_frame(r))return 168;
             for(size_t row=0;row<rows;row++)if(tokens[row]!=second[row])return 169;
-            r->linear_weight_buffers[slot]=nil;r->linear_slot_prepared[slot]=0;
+            if (termite_metal_decode_runtime_clear_linear_slot(r, slot) != 0) return 171;
+            free(mapped_weight);
             fprintf(stderr,"gpu_token_burst dim=%zu rows=%zu frames=%zu gpu_tokens=pass exact_bf16_embedding=pass ordered_readback=pass canaries=pass fail_closed=pass cancel=pass\n",dim,rows,width);
         }
     }
@@ -4267,24 +4671,25 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
 static int frame_staging_lifetime_check(void) {
     for (int mode = 0; mode < 3; mode++) {
         __weak id<MTLBuffer> slots[2] = {nil, nil};
-        __weak id<MTLComputePipelineState> bias_pipeline = nil;
+        __weak id bias_slot_witness = nil;
         __weak MPSMatrixMultiplication *dot_plan = nil;
         __weak MPSMatrixMultiplication *gemm_plan = nil;
         size_t retained_after_destroy = 0;
         @autoreleasepool {
             termite_metal_decode_runtime *runtime = termite_metal_decode_runtime_create();
             if (!runtime) return 1;
-            bias_pipeline = runtime->linear_bias_pipeline;
             dot_plan = termite_metal_decode_runtime_cached_dot_general_mps_mm(runtime, 4, 4, 4, 1);
             gemm_plan = termite_metal_decode_runtime_cached_gemm_mps_mm(runtime, 4, 4, 4, 0, 1, 1.0f, 0.0f);
             if (!dot_plan || !gemm_plan) return 13;
             float zeros[4] = {0};
             id<MTLBuffer> zero = [runtime->device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
             id<MTLBuffer> output = [runtime->device newBufferWithLength:sizeof(zeros) options:MTLResourceStorageModeShared];
-            if (!zero || !output || !bias_pipeline) return 2;
+            if (!zero || !output || !runtime->linear_bias_pipeline) return 2;
             for (int frame = 0; frame < 2; frame++) {
                 if (termite_metal_decode_runtime_begin_frame(runtime)) return 3;
-                if (termite_metal_decode_runtime_ensure_host_staging_buffer(runtime, false, 8u * 1024u * 1024u)) return 4;
+                termite_metal_host_staging_slice staging;
+                if (termite_metal_decode_runtime_reserve_host_staging(runtime, 8u * 1024u * 1024u, false, &staging) ||
+                    staging.offset != 0 || staging.buffer != runtime->active_frame_host_staging_buffer) return 4;
                 size_t index = runtime->frame_host_staging_index & 1u;
                 slots[index] = runtime->active_frame_host_staging_buffer;
                 if (!slots[index]) return 5;
@@ -4302,12 +4707,19 @@ static int frame_staging_lifetime_check(void) {
                 }
             }
             if (!slots[0] || !slots[1]) return 10;
+            // The per-library cache also owns the real PSO. Give this runtime
+            // slot its own witness after encoding, so a leaked reference is observable.
+            id witness = [NSObject new];
+            runtime->linear_bias_pipeline = witness;
+            bias_slot_witness = witness;
+            witness = nil;
+            if (!bias_slot_witness) return 14;
             termite_metal_decode_runtime_destroy(runtime);
             if (mode != 0) for (size_t i = 0; i < 4; i++) if (((float *)output.contents)[i] != 0) return 11;
         }
         for (size_t i = 0; i < 2; i++) retained_after_destroy += slots[i] != nil;
-        fprintf(stderr, "FRAME_STAGING_LIFETIME mode=%d retained_buffers=%zu bias_pipeline_retained=%d mps_plans_retained=%d\n", mode, retained_after_destroy, bias_pipeline != nil, (dot_plan != nil) + (gemm_plan != nil));
-        if (retained_after_destroy || bias_pipeline != nil || dot_plan != nil || gemm_plan != nil) return 12;
+        fprintf(stderr, "FRAME_STAGING_LIFETIME mode=%d retained_buffers=%zu bias_slot_retained=%d mps_plans_retained=%d\n", mode, retained_after_destroy, bias_slot_witness != nil, (dot_plan != nil) + (gemm_plan != nil));
+        if (retained_after_destroy || bias_slot_witness != nil || dot_plan != nil || gemm_plan != nil) return 12;
     }
     return 0;
 }
@@ -4319,12 +4731,14 @@ static int partial_runtime_ownership_check(void) {
     @autoreleasepool {
         termite_metal_decode_runtime *runtime = calloc(1, sizeof(*runtime));
         if (runtime == NULL) return 1;
+        antfly_metal_binding_generations_init(runtime);
         termite_metal_jit_exact_dispatch_stats_init(runtime);
         termite_metal_paged_kv_slot_leases_init(runtime);
         id pipeline = [NSObject new];
         witness = pipeline;
         runtime->q3_k_pipeline = pipeline;
-        runtime->optional_dummy_buffer = [NSObject new];
+        id dummy = [NSObject new];
+        runtime->optional_dummy_buffer = dummy;
         termite_metal_decode_runtime_destroy(runtime);
     }
     if (witness != nil) {
@@ -4362,6 +4776,12 @@ static int pipeline_preparation_check(void) {
     }
     termite_metal_decode_runtime *legacy = termite_metal_decode_runtime_create();
     if (legacy == NULL || legacy->pipeline_quant_formats != UINT16_MAX) return 5;
+    if (!legacy->bf16_gemv_pair_asymmetric_pipeline ||
+        !legacy->bf16_projection_pair_split_k8_pipeline ||
+        !legacy->bf16_projection_pair_split_k16_pipeline) {
+        fprintf(stderr, "production constructor did not prepare the paired BF16 projections\n");
+        return 8;
+    }
     for (size_t i = 0; i < ANTFLY_METAL_PIPELINE_COUNT; ++i) {
         if (termite_metal_prepare_catalog_entry(i, q8) &&
             *termite_metal_catalog_slot(selected, i) != *termite_metal_catalog_slot(legacy, i)) return 6;
@@ -4384,6 +4804,10 @@ int main(int argc, const char **argv) {
         if (argc == 2 && strcmp(argv[1], "--check-partial-runtime-ownership") == 0) return 0;
         if (argc == 2 && strcmp(argv[1], "--check-device-policy") == 0) return device_policy_check();
         if (argc == 2 && strcmp(argv[1], "--check-frame-staging-lifetime") == 0) return frame_staging_lifetime_check();
+        const bool sum_rms = argc == 2 && strcmp(argv[1], "--check-retained-sum-rms") == 0;
+        if (sum_rms) setenv("ANTFLY_INFERENCE_METAL_RETAINED_SUM_RMS", "1", 1);
+        const bool dense_recurrence = argc == 2 && strcmp(argv[1], "--check-dense-prefill-columns") == 0;
+        if (dense_recurrence) setenv("ANTFLY_INFERENCE_METAL_RECURRENT_STRICT_COLUMNS4", "1", 1);
         termite_metal_decode_runtime *r = termite_metal_decode_runtime_create();
         if (!r)
             return 1;
@@ -4397,6 +4821,27 @@ int main(int argc, const char **argv) {
             return 2;
         }
         termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(r, 1);
+        if (sum_rms) {
+            const size_t widths[] = {1024, 2560}, rows[] = {1, 2, 8, 9, 16, 32, 33, 64};
+            int status = 0;
+            for (size_t h = 0; h < sizeof(widths)/sizeof(widths[0]); ++h)
+                for (size_t i = 0; i < sizeof(rows)/sizeof(rows[0]); ++i) {
+                    const int rc = retained_sum_rms_check(r, rows[i], widths[h]);
+                    if (rc) { fprintf(stderr, "retained_sum_rms failed rows=%zu width=%zu rc=%d\n", rows[i], widths[h], rc); status = rc; }
+                }
+            termite_metal_decode_runtime_destroy(r);
+            return status;
+        }
+        if (dense_recurrence) {
+            int rc = 0;
+            for (size_t heads = 16; heads <= 32; heads *= 2) {
+                const int result = prefill_columns_check(r, 4029, heads);
+                fprintf(stderr, "dense_prefill_columns heads=%zu rc=%d\n", heads, result);
+                if (result != 0) rc = result;
+            }
+            termite_metal_decode_runtime_destroy(r);
+            return rc;
+        }
         if (argc == 2 && strcmp(argv[1], "--check-wide-recurrent") == 0) {
             unsetenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_WIDE_RECURRENT");
             if(termite_metal_decode_runtime_begin_frame(r))return 145;
@@ -4404,7 +4849,7 @@ int main(int argc, const char **argv) {
             setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_WIDE_RECURRENT","1",1);
             setenv("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME","1",1);
             setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL","1",1);
-            const size_t pages[]={2,16,17,24,28,29,31,32,48,63,64};
+            const size_t pages[]={2,7,8,16,17,24,28,29,31,32,48,63,64};
             for(size_t heads=16;heads<=32;heads+=16)for(size_t i=0;i<sizeof(pages)/sizeof(pages[0]);i++) {
                 int rc=wide_batch_core_check(r,16,heads,pages[i]);
                 if(rc){fprintf(stderr,"WIDE_RECURRENT_FAIL pages=%zu heads=%zu rc=%d\n",pages[i],heads,rc);return rc;}
@@ -4616,16 +5061,44 @@ int main(int argc, const char **argv) {
           termite_metal_decode_runtime_destroy(r);
           return 0;
         }
+        if (argc == 2 && strcmp(argv[1], "--check-frame-page-tables") == 0) {
+            const bool ok = check_frame_page_tables(r);
+            termite_metal_decode_runtime_destroy(r);
+            return ok ? 0 : 125;
+        }
         if (argc == 2 && (strcmp(argv[1], "--check-batch-attention") == 0 || strcmp(argv[1], "--benchmark-batch-attention") == 0)) {
+            const bool registers = termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_GQA_REGISTER_PARTIALS"));
+            if (strcmp(argv[1], "--check-batch-attention") == 0 &&
+                (!check_paged_gqa_static_exports(r, registers) || !check_paged_kv_suffix_mapping(r))) return 125;
+            if (registers) {
+                const size_t contexts[] = {4029, 4992, 5977};
+                const bool timed = strstr(argv[1], "benchmark") != NULL;
+                for (size_t i = 0; i < sizeof(contexts) / sizeof(contexts[0]); ++i) {
+                    for (attention_test_layout layout = contiguous_pages; layout <= shuffled_pages; ++layout) {
+                        @autoreleasepool {
+                            int rc = ocr_attention_batch_check_layout(r, 8, 16, contexts[i], timed, layout);
+                            if (rc) { fprintf(stderr, "ATTENTION_REGISTER_FAIL rc=%d\n", rc); return 125; }
+                        }
+                    }
+                }
+                if (!timed && ocr_attention_batch_check_layout(r, 8, 8, 5977, false, shuffled_pages)) return 125;
+                termite_metal_decode_runtime_destroy(r);
+                return 0;
+            }
             for(size_t heads=8;heads<=16;heads+=8)for(size_t rows=2;rows<=16;rows*=2){
                 int rc=ocr_attention_batch_check(r,rows,heads,432,strstr(argv[1],"benchmark")!=NULL);
                 if(rc){fprintf(stderr,"ATTENTION_BATCH_FAIL rc=%d\n",rc);return 125;}
             }
-            if (strstr(argv[1], "benchmark") == NULL) {
-                const size_t long_contexts[] = {4090, 16345};
+            if (strstr(argv[1], "benchmark") != NULL) {
                 for (size_t heads = 8; heads <= 16; heads += 8)
-                    for (size_t i = 0; i < 2; i++) {
-                        int rc = ocr_attention_batch_check(r, 4, heads, long_contexts[i], false);
+                    if (ocr_attention_batch_check(r, 8, heads, 5977, true)) return 125;
+            } else {
+                // Both sides of the old 256-page limit, the dense C8 serving
+                // window, a full packet slab, and the physical schedule limit.
+                const size_t long_contexts[][2] = {{4, 4090}, {8, 5977}, {16, 9400}, {4, 16345}};
+                for (size_t heads = 8; heads <= 16; heads += 8)
+                    for (size_t i = 0; i < sizeof(long_contexts) / sizeof(long_contexts[0]); i++) {
+                        int rc = ocr_attention_batch_check(r, long_contexts[i][0], heads, long_contexts[i][1], false);
                         if (rc) { fprintf(stderr, "ATTENTION_BATCH_LONG_FAIL rc=%d\n", rc); return 125; }
                     }
             }

@@ -18,6 +18,7 @@
 const std = @import("std");
 pub const c = @import("contract.zig");
 const A = std.mem.Allocator;
+const tabular = @import("antfly_documents").tabular;
 const ir = @import("representation.zig");
 const support = @import("source_support.zig");
 pub const Action = c.Action;
@@ -29,6 +30,8 @@ pub const Candidate = struct {
     text: []const u8,
     regions: []const c.Region = &.{},
     tables: []const c.Table = &.{},
+    blocks: []const tabular.Block = &.{},
+    findings: []const []const u8 = &.{},
     fields: ?std.json.Value = null,
     /// Quality judgments are advisory, never source-evidence proofs.
     confidence: ?f64 = null,
@@ -173,6 +176,11 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
             },
             else => return err,
         };
+        if (std.mem.indexOfScalar(bool, revisions, true) != null) {
+            page.blocks = &.{};
+            try ir.finding(a, &page, "unresolved_table_markup", false);
+            try ir.finding(a, &page, "table_reference_unresolved", false);
+        }
         const projection = try ir.projectRevisedTables(a, page.tables, page.regions, revisions, run.limits.max_regions);
         page.tables = projection.tables;
         if (!projection.resolved) {
@@ -185,6 +193,9 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
         page.status = .unresolved;
         try ir.finding(a, &page, "native_text_coverage_incomplete", true);
     } else try ir.finding(a, &page, "native_text_coverage_incomplete", false);
+    if (page.kind != .audio and page.status == .complete and page.blocks.len == 0)
+        try completeMarkup(a, &page, run.limits.max_regions);
+    try ir.validateBlocks(page, run.limits.max_regions);
     const output_bytes = try run.outputJson(page);
     try run.emit(.{ .phase = if (page.status == .complete) .accepted else .unresolved, .source_id = page.source_id, .page_number = page.number });
     return .{ .page = page, .output_bytes = output_bytes };
@@ -267,7 +278,7 @@ fn refineParallel(a: A, def: c.Definition, driver: Driver, page_index: usize, pa
             if (revised.status != .complete and page.status != .truncated) page.status = revised.status;
             if (revised.regions.len == 1) regions[next + index] = (try ir.cloneRegions(a, revised.regions, run.limits.max_regions))[0];
             revisions[next + index] = task.changed;
-            for (revised.findings) |finding| try ir.finding(a, page, finding, true);
+            try addReaderFindings(a, page, revised.findings);
             for (task.run.events.items) |event| {
                 try run.control.emit(event);
                 try run.retainEvent(event);
@@ -290,6 +301,51 @@ fn annotate(a: A, page: *c.Page) !void {
     }
 }
 
+// A text-only reader or a revised region has no block offsets for the final
+// transcription. Keep authoritative table geometry when recovering its blocks.
+fn completeMarkup(a: A, page: *c.Page, limit: usize) !void {
+    const parsed = try tabular.TextFormat.ocr_markup.structure(a, page.text);
+    if (parsed.blocks.len > limit) return error.DocumentRegionLimitExceeded;
+    for (parsed.findings) |code| try ir.finding(a, page, code, true);
+    if (page.tables.len == 0) {
+        const tables = try ir.cloneTables(a, parsed.tables, limit);
+        for (tables) |*table| table.origin = ir.inheritOrigin(table.origin, page.origin);
+        page.tables = tables;
+        page.blocks = parsed.blocks;
+        return;
+    }
+    const blocks = try a.dupe(tabular.Block, parsed.blocks);
+    for (blocks) |*block| {
+        const id = block.table_id orelse continue;
+        const grid = parsed.tables[id];
+        var matches: usize = 0;
+        block.table_id = null;
+        for (page.tables) |table| {
+            if (table.rows != grid.rows or table.columns != grid.columns or table.cells.len != grid.cells.len) continue;
+            for (table.cells, grid.cells) |lhs, rhs| {
+                if (lhs.row != rhs.row or lhs.column != rhs.column or lhs.row_span != rhs.row_span or lhs.column_span != rhs.column_span or !std.mem.eql(u8, lhs.text, rhs.text)) break;
+            } else {
+                matches += 1;
+                block.table_id = table.id;
+                if (table.id == id) {
+                    matches = 1;
+                    break;
+                }
+            }
+        }
+        if (matches != 1) {
+            block.table_id = null;
+            try ir.finding(a, page, "table_reference_unresolved", true);
+        }
+    }
+    page.blocks = blocks;
+}
+
+fn addReaderFindings(a: A, page: *c.Page, findings: []const []const u8) !void {
+    for (findings) |code| if (!ir.hasFinding(page.*, code))
+        try ir.finding(a, page, try a.dupe(u8, code), true);
+}
+
 fn applyPage(a: A, supplied: c.Page, candidate: Candidate, model: []const u8, limit: usize) !c.Page {
     var page = supplied;
     if (candidate.silent_audio and (page.kind != .audio or candidate.text.len != 0 or candidate.truncated)) return error.InvalidDocumentModelResult;
@@ -298,6 +354,15 @@ fn applyPage(a: A, supplied: c.Page, candidate: Candidate, model: []const u8, li
     page.text = try a.dupe(u8, candidate.text);
     page.regions = try ir.cloneRegions(a, candidate.regions, limit);
     page.tables = try ir.cloneTables(a, candidate.tables, limit);
+    const blocks = try a.dupe(tabular.Block, candidate.blocks);
+    for (blocks) |*block| if (block.grounding_label) |label| {
+        block.grounding_label = try a.dupe(u8, label);
+    };
+    page.blocks = blocks;
+    try ir.validateBlocks(page, limit);
+    try ir.finding(a, &page, "unresolved_table_markup", false);
+    try ir.finding(a, &page, "table_reference_unresolved", false);
+    try addReaderFindings(a, &page, candidate.findings);
     page.fields = try ir.cloneValue(a, candidate.fields);
     page.model = model;
     page.origin = candidate.origin;
@@ -399,6 +464,7 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
         if (validation == .source_supported and meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete)) {
             changed.* = true;
             if (current.*) |*v| {
+                try addReaderFindings(a, page, candidate.findings);
                 v.text = try a.dupe(u8, candidate.text);
                 v.model = binding.model;
                 v.origin = candidate.origin;
@@ -705,7 +771,7 @@ test "document missing native coverage routes a whole-page repair before accepta
 test "document accepted regional revision can remove a previously projected table" {
     const Fake = struct {
         fn read(_: *anyopaque, _: A, binding: c.Binding, _: usize, _: ?[4]f64, _: *c.Run) !Candidate {
-            if (std.mem.eql(u8, binding.name, "fast")) return .{ .text = "Incorrect", .regions = &.{.{ .id = 7, .text = "Incorrect", .label = "table", .bbox = .{ 0, 0, 10, 10 } }}, .tables = &.{.{ .id = 0, .region_id = 7, .rows = 1, .columns = 1, .cells = &.{.{ .row = 0, .column = 0, .text = "Incorrect" }} }} };
+            if (std.mem.eql(u8, binding.name, "fast")) return .{ .text = "Incorrect", .blocks = &.{.{ .kind = .table, .start = 0, .end = 9, .table_id = 0 }}, .regions = &.{.{ .id = 7, .text = "Incorrect", .label = "table", .bbox = .{ 0, 0, 10, 10 } }}, .tables = &.{.{ .id = 0, .region_id = 7, .rows = 1, .columns = 1, .cells = &.{.{ .row = 0, .column = 0, .text = "Incorrect" }} }} };
             return .{ .text = "Correct prose", .tables = &.{} };
         }
         fn validate(_: *anyopaque, _: c.Page, _: ?c.Region, _: Candidate, _: *c.Run) !Validation {
@@ -717,6 +783,9 @@ test "document accepted regional revision can remove a previously projected tabl
     var run = c.Run{ .limits = .{} };
     const def = c.Definition{ .models = &.{ .{ .name = "fast", .model = "fast", .operation = .read }, .{ .name = "table", .model = "table", .operation = .read } }, .read = .{ .reader = "fast", .table_reader = "table" } };
     const page = try readPage(arena.allocator(), def, .{ .ptr = undefined, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{ .source_id = "photo", .number = 1, .kind = .image }, &run);
+    try std.testing.expectEqual(@as(usize, 1), page.blocks.len);
+    try std.testing.expect(page.blocks[0].kind == .paragraph and page.blocks[0].table_id == null);
+    try std.testing.expectEqualStrings("Correct prose", page.text[page.blocks[0].start..page.blocks[0].end]);
     try std.testing.expectEqual(@as(usize, 0), page.tables.len);
 }
 

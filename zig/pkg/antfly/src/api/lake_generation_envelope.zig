@@ -23,6 +23,7 @@ pub const Envelope = struct { id: []const u8, bytes: usize, generation: ?[]u8 = 
 pub fn artifactId(prefix: []const u8, token: []const u8) ![]const u8 {
     if (!std.mem.startsWith(u8, token, prefix)) return error.InvalidQueryRequest;
     const end = std.mem.lastIndexOfScalar(u8, token, ':') orelse return error.InvalidQueryRequest;
+    if (end <= prefix.len) return error.InvalidQueryRequest;
     const body = token[prefix.len..end];
     return if (std.mem.indexOf(u8, body, ":g:")) |split| body[0..split] else body;
 }
@@ -37,7 +38,7 @@ pub fn encode(a: A, prefix: []const u8, metadata: stores.ArtifactMetadata) ![]u8
 }
 pub fn decode(a: A, prefix: []const u8, token: []const u8, limit: usize) !Envelope {
     const id = try artifactId(prefix, token);
-    _ = try stores.sha256ChecksumFromArtifactId(id);
+    _ = stores.sha256ChecksumFromArtifactId(id) catch return error.InvalidQueryRequest;
     const end = std.mem.lastIndexOfScalar(u8, token, ':').?;
     const length = std.fmt.parseUnsigned(usize, token[end + 1 ..], 10) catch return error.InvalidQueryRequest;
     if (length == 0 or length > limit) return error.InvalidQueryRequest;

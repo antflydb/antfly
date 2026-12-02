@@ -285,7 +285,11 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		t.Fatal(err)
 	}
 	loadArgs := []string{"--state", root, "--url", endpoint, "--table", "gcs_e2e", "--source-connection", "gcs-e2e", "--reader-config", readerConfig, "--transcriber-config", transcriberConfig, "--inference-secret", inferenceSecret, "--inference-url", inferenceURL}
-	if err := corpusLoadCmd(append(append([]string{}, loadArgs...), "--create-table")); err != nil {
+	createArgs := append(append([]string{}, loadArgs...), "--create-table")
+	if !pictures && !ocr && !hostedSTT {
+		createArgs = append(createArgs, "--substring-index")
+	}
+	if err := corpusLoadCmd(createArgs); err != nil {
 		t.Fatalf("native corpus load: %v", err)
 	}
 	if err := corpusLoadCmd(loadArgs); err != nil {
@@ -431,6 +435,16 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 				t.Fatal(err)
 			}
 			before := reads.Load()
+			if profile == "pdf" && !ocr {
+				// A native identity-only lexical hit must carry the source key
+				// needed to verify this match against the published PDF pages.
+				cmd := exec.CommandContext(ctx, grepBinary, "--table-config", filepath.Join(root, "grep.json"), "-qF", "--trace", "evidence")
+				cmd.Dir = root
+				output, err := cmd.CombinedOutput()
+				if err != nil || !bytes.Contains(output, []byte("artifact candidate verified_match=true")) {
+					t.Fatalf("quiet grep did not verify a native index hit: %v\n%s", err, output)
+				}
+			}
 			for _, stream := range []string{"extracted", "chunks"} {
 				args := []string{"--table-config", filepath.Join(root, "grep.json"), "--json"}
 				if stream == "chunks" {

@@ -46,8 +46,9 @@ requests to reach the scheduler. Public `max_items_per_request: 1` does not
 prevent batching independent callers.
 
 On Ampere-or-newer CUDA devices, LightOn's automatic kernel policy uses split
-paged decode attention and tensor-core prefill for the two supported checkpoint
-geometries. Unsupported layouts retain the existing CUDA path. Explicit
+paged decode attention. Single-stream 0.8B page prefill uses cooperative F32
+accumulation to preserve close first-token rankings on scans. The 4B reader
+uses the tensor-core prefill route for its supported geometry. Explicit
 `ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION=0` and
 `ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off` disable the respective selections.
 These choices do not raise memory or request ceilings. Decoder row batching is
@@ -169,6 +170,7 @@ preload configuration are treated as unspecified in both JSON and CLI output.
 
 ## Capacity, admission, and memory
 
+- **HTTP concurrency.** On a dedicated inference listener, the run flags `--http-max-connections` and `--http-max-request-tasks` independently bound accepted connections and executing HTTP handlers. Each defaults to 64 and requires a positive count. Health checks and metrics scrapes share these limits. `GET /ml/v1/metrics` reports the listener limits, peak activity, and connection, request, and HTTP/2 stream dispatch rejections.
 - **Request admission.** `resources.inference.admission.max_concurrent_requests` (default 32; `--max-concurrent-requests` on `antfly inference run`; 0 disables the limit) bounds concurrent inference requests. `resources.inference.admission.max_work_units` independently sizes weighted work/media capacity; when omitted it derives from request concurrency. A few heavy requests can exhaust work capacity before the request count is reached. Standalone shares one budget across direct enrichment and query calls, `/ai/v1`, and `/ml/v1`. Requests are never queued. When capacity is exhausted, HTTP callers get `503` with `Retry-After: 1` and a JSON body carrying `retryable: true`.
 - **Model residency.** At most `max_loaded_models` models stay loaded (default 10; 0 means unlimited), and the least recently used idle model is evicted to make room. Idle models unload after `inference.keep_alive` (default `5m`; `"0"` disables idle unloading). Concurrent requests for the same unloaded model share one load.
 - **Memory.** Model loads and requests reserve memory before they allocate. The reservation comes from one process envelope shared with storage and caches. Set the envelope with `--process-memory-budget-mb` or `ANTFLY_PROCESS_MEMORY_BUDGET_MB` on `antfly standalone` or `antfly inference run`. Otherwise the cgroup limit is used, and host memory without a cgroup limit. In Kubernetes Burstable pods, set it below the container limit. A request that can never fit returns `MODEL_RESOURCE_LIMIT`. Temporary pressure returns a retryable `MODEL_RESOURCE_BUSY` once idle models have been evicted.

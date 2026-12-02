@@ -467,6 +467,11 @@ pub fn invokeInferenceConnectionWithRequest(
             .cookies_enabled = false,
         }, &transport, null, null);
         defer response.deinit();
+        if (transport.capacityRefused(null)) {
+            const response_body = try alloc.dupe(u8, transport.refusal_body.items);
+            errdefer alloc.free(response_body);
+            return .{ .status = 503, .body = response_body, .retry_after = if (response.header("Retry-After")) |value| try alloc.dupe(u8, value) else null };
+        }
         const final = transport.final orelse return error.InferenceTransportUnavailable;
         if (!transport.parser.complete()) return error.InvalidDocumentCheckpoint;
         const response_body = try alloc.dupe(u8, final.body());
@@ -943,6 +948,7 @@ const ModelsJob = struct {
         const io = job.io orelse fallback_io_impl.?.io();
         var client = httpx.Client.initWithConfig(alloc, io, .{
             .keep_alive = false,
+            .equivalent_route = try common_config.provider_transport_route.configured(),
             .attempt_result_observer = if (job.attempts) |*attempts| attempts.observer() else null,
             .tls_ca_file = job.tls_ca_file,
             .address_filter = common_config.inferenceAddressFilter(job.allow_private_ips),

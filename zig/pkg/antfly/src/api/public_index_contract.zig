@@ -80,6 +80,7 @@ pub const CreatedObjectShape = enum {
     index_execution,
     execution_policy,
     enrichment_neighbor_context,
+    enrichment_seed_mapping,
     relational_keys,
     relational_key,
     relational_predicates,
@@ -291,6 +292,7 @@ fn createdObjectHasRequiredFields(shape: CreatedObjectShape, object: std.json.Ob
         .relational_keys, .relational_predicates => &.{},
         .graph_metrics, .graph_metric, .graph_metric_filter => &.{},
         .enrichment_neighbor_context => &.{"graph_index"},
+        .enrichment_seed_mapping => &.{"field"},
         .unrestricted, .enrichments, .artifact_sources, .full_text_sources, .graph_sources, .edge_types, .graph_resolvers, .graph_scorer_comparisons, .graph_scorer_levels, .graph_scorer_combine, .graph_scorer_decision, .graph_nodes, .graph_edge, .graph_context, .graph_algebraic_planning, .chunker_text, .chunker_audio, .chunker_policy, .chunker_diarization, .index_execution, .execution_policy => &.{},
     };
     for (required_fields) |field| {
@@ -310,6 +312,8 @@ pub fn createdObjectShapeForChild(parent: CreatedObjectShape, field: []const u8)
             .execution_policy
         else if (std.mem.eql(u8, field, "neighbor_context"))
             .enrichment_neighbor_context
+        else if (std.mem.eql(u8, field, "seed"))
+            .enrichment_seed_mapping
         else if (std.mem.eql(u8, field, "chunker"))
             .chunker
         else
@@ -414,6 +418,7 @@ pub fn isAllowedCreatedObjectField(shape: CreatedObjectShape, field: []const u8)
         .index_execution => isAllowedIndexExecutionField(field),
         .execution_policy => isAllowedExecutionPolicyField(field),
         .enrichment_neighbor_context => isAllowedEnrichmentNeighborContextField(field),
+        .enrichment_seed_mapping => isAllowedEnrichmentSeedMappingField(field),
     };
 }
 
@@ -552,6 +557,7 @@ pub fn createdFieldValueMatches(shape: CreatedObjectShape, field: []const u8, va
         .index_execution => value == .object,
         .execution_policy => isInteger(value),
         .enrichment_neighbor_context => enrichmentNeighborContextFieldValueMatches(field, value),
+        .enrichment_seed_mapping => enrichmentSeedMappingFieldValueMatches(field, value),
     };
 }
 
@@ -564,6 +570,21 @@ fn enrichmentNeighborContextFieldValueMatches(field: []const u8, value: std.json
                 std.mem.eql(u8, value.string, "in") or
                 std.mem.eql(u8, value.string, "both"));
     if (std.mem.eql(u8, field, "limit")) return value == .integer and value.integer >= 1 and value.integer <= 64;
+    return false;
+}
+
+/// `EnrichmentSeedMapping`: `artifact_seeds.canonicalMappingAlloc` owns which
+/// formats fit which enrichment kind.
+fn enrichmentSeedMappingFieldValueMatches(field: []const u8, value: std.json.Value) bool {
+    if (std.mem.eql(u8, field, "field")) return isNonEmptyString(value);
+    const allowed: []const []const u8 = if (std.mem.eql(u8, field, "format"))
+        &.{ "auto", "text", "json", "vector", "chunk_vectors", "chunks" }
+    else if (std.mem.eql(u8, field, "on_missing"))
+        &.{ "generate", "fail", "pending" }
+    else
+        return false;
+    if (value != .string) return false;
+    for (allowed) |name| if (std.mem.eql(u8, value.string, name)) return true;
     return false;
 }
 
@@ -617,6 +638,7 @@ fn enrichmentFieldValueMatches(field: []const u8, value: std.json.Value) bool {
     if (std.mem.eql(u8, field, "execution") or
         std.mem.eql(u8, field, "transcriber") or
         std.mem.eql(u8, field, "neighbor_context") or
+        std.mem.eql(u8, field, "seed") or
         std.mem.eql(u8, field, "chunker")) return value == .object;
     if (std.mem.eql(u8, field, "vector_space")) return isNonEmptyString(value);
     return isString(value);
@@ -922,7 +944,14 @@ pub fn isAllowedCreatedEnrichmentField(field: []const u8) bool {
         std.mem.eql(u8, field, "full_text_index") or
         std.mem.eql(u8, field, "content_type") or
         std.mem.eql(u8, field, "neighbor_context") or
+        std.mem.eql(u8, field, "seed") or
         std.mem.eql(u8, field, "execution");
+}
+
+pub fn isAllowedEnrichmentSeedMappingField(field: []const u8) bool {
+    return std.mem.eql(u8, field, "field") or
+        std.mem.eql(u8, field, "format") or
+        std.mem.eql(u8, field, "on_missing");
 }
 
 pub fn isAllowedEnrichmentNeighborContextField(field: []const u8) bool {
@@ -948,6 +977,8 @@ pub fn isAllowedIndexExecutionField(field: []const u8) bool {
 
 pub fn isAllowedExecutionPolicyField(field: []const u8) bool {
     return std.mem.eql(u8, field, "max_output_tokens_per_item") or
+        std.mem.eql(u8, field, "max_encoded_bytes_per_attachment") or
+        std.mem.eql(u8, field, "max_ocr_recovery_regions") or
         std.mem.eql(u8, field, "batch_items") or
         std.mem.eql(u8, field, "batch_bytes") or
         std.mem.eql(u8, field, "max_document_pages");

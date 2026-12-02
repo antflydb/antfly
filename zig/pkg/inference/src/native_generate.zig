@@ -513,7 +513,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     else
         try generation.formatMessages(allocator, &messages);
     defer allocator.free(rendered_prompt);
-    const prompt_projector = if (opts.audio_count != 0) try model.ensureProjectorStore() else null;
+    const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
     const prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
@@ -521,7 +521,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         opts.model_dir,
         &messages,
         gpt_config,
-        if (model.session.backend() == .cuda) .cuda else .generic,
+        @import("architectures/qwen3vl_projector.zig").AdmissionBackend.forBackend(model.session.backend()),
         if (prompt_projector) |store| &store.gguf.parsed else null,
         .{},
         &transport_inspection,
@@ -875,13 +875,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         graph_mod.executor_stats.printBypass("inference.generate", "native_generation_direct_decoder_runtime");
     }
 
-    const VisionPublication = if (build_options.enable_cuda) @import("execution/architecture_session.zig").PreparedComputeAdmission.SupplementalStorage else struct {};
+    const VisionPublication = @import("execution/architecture_session.zig").VisionPublicationStorage;
     var vision_publication: ?VisionPublication = null;
-    defer if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication.deinit();
-    if (comptime build_options.enable_cuda) if (generation_resources.resources) |*primary| {
-        const publication_bytes = if (backend_kind == .cuda and draft_model == null and config.qwen3vl_parity_json_path == null) generation.nativeCudaVisionPublicationBytes(allocator, opts.model_dir, gpt_config, &messages, @intCast(@max(config.max_tokens, 1)), 1) catch 0 else 0;
+    defer if (vision_publication) |*publication| publication.deinit();
+    if (generation_resources.resources) |*primary| {
+        const publication_bytes = if ((backend_kind == .cuda or backend_kind == .metal) and draft_model == null and config.qwen3vl_parity_json_path == null) (prompt_media_admission.residentImageWorkspace(gpt_config, @intCast(@max(config.max_tokens, 1)), true, null) catch @import("architectures/qwen3vl_projector.zig").ImageWorkspace{}).publication_bytes else 0;
         vision_publication = try VisionPublication.prepareVisionPublication(model.session, primary, publication_bytes, 1, budget_limits, .{});
-    };
+    }
     var publication_cleanup: ?@import("execution/cleanup_owner.zig").Owner = if (vision_publication != null) try @import("execution/cleanup_owner.zig").Owner.beginAdmitted(model.session) else null;
     defer if (publication_cleanup) |*owner| owner.finishAfterUnlock();
 
@@ -978,9 +978,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         if (compiled_attachment_target != .whole_model or draft_model != null or opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0) return error.UnsupportedPjrtFeature;
     }
 
-    defer if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication.finish(.{ .boundary = if (publication_cleanup) |*owner| owner.epoch() else null, .operation = cb.operationToken() });
+    defer if (vision_publication) |*publication| publication.finish(.{ .boundary = if (publication_cleanup) |*owner| owner.epoch() else null, .operation = cb.operationToken() });
     var pipeline = generation.NativeGenerationPipeline{
-        .vision_publication = if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication else null else null,
+        .vision_publication = if (vision_publication) |*publication| publication else null,
         .execution_cleanup_owner = if (publication_cleanup) |*owner| owner else null,
         .allocator = allocator,
         .io = io,
@@ -999,6 +999,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .chat_template = if (opts.no_chat_template) null else model.chat_tmpl,
         .prompt_override = if (opts.raw_prompt and explicit_partition_backend != .pjrt) rendered_prompt else null,
         .preformatted_prompt = if (explicit_partition_backend == .pjrt) rendered_prompt else null,
+        .prompt_image_limits = prompt_media_admission.imageLimits(),
         .pre_encoded_prompt = if (explicit_partition_backend == .pjrt) .{ .ids = prompt_encoded.ids, .attention_mask = prompt_encoded.attention_mask, .prompt_token_limit = prompt_token_limit } else null,
         .return_raw_token_ids = opts.print_token_ids,
         .print_timing = opts.print_timing,
@@ -1631,7 +1632,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                         .{
                             generate_stats.launch_attention_gqa_decode,
                             generate_stats.launch_attention_gqa_decode_generated,
@@ -1651,6 +1652,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.launch_attention_gqa_prefill_tiled,
                             generate_stats.launch_attention_gqa_prefill_mma,
                             generate_stats.launch_attention_gqa_prefill_mma_m32,
+                            generate_stats.launch_attention_gqa_prefill_paged_f16_d256,
                             generate_stats.launch_attention_gqa_prefill_tiled_f16_exact,
                             generate_stats.launch_attention_gqa_prefill_tiled_f16_exact_hd256,
                             generate_stats.launch_attention_gqa_prefill_tiled_f16_exact_hd512,
@@ -1940,7 +1942,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                     .{
                         cuda_stats.launch_attention_gqa_decode,
                         cuda_stats.launch_attention_gqa_decode_generated,
@@ -1960,6 +1962,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         cuda_stats.launch_attention_gqa_prefill_tiled,
                         cuda_stats.launch_attention_gqa_prefill_mma,
                         cuda_stats.launch_attention_gqa_prefill_mma_m32,
+                        cuda_stats.launch_attention_gqa_prefill_paged_f16_d256,
                         cuda_stats.launch_attention_gqa_prefill_tiled_f16_exact,
                         cuda_stats.launch_attention_gqa_prefill_tiled_f16_exact_hd256,
                         cuda_stats.launch_attention_gqa_prefill_tiled_f16_exact_hd512,
@@ -5839,68 +5842,6 @@ fn writeJsonTiming(
             cuda_generate_json,
             draft_cuda_json,
             draft_cuda_generate_json,
-        },
-    );
-    defer allocator.free(json);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
-}
-
-fn writeLiveWholeModelJsonTiming(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    model_dir: []const u8,
-    backend_name: []const u8,
-    tokens: usize,
-    finish_reason: []const u8,
-    load_model_ms: u64,
-    prompt_prep_ms: u64,
-    backend_setup_ms: u64,
-    runtime_prewarm_ms: u64,
-    generate_ms: u64,
-    total_ms: u64,
-    prefill_ms: u64,
-    decode_ms: u64,
-) !void {
-    const json = try std.fmt.allocPrint(
-        allocator,
-        \\{{
-        \\"model_dir":{f},
-        \\"backend":{f},
-        \\"tokens":{d},
-        \\"finish_reason":{f},
-        \\"decode_tok_per_s":{d:.6},
-        \\"timing_ms":{{
-        \\"load_model":{d},
-        \\"prompt_prep":{d},
-        \\"scheduler":0,
-        \\"backend_setup":{d},
-        \\"runtime_prewarm":{d},
-        \\"decode_setup":0,
-        \\"generate":{d},
-        \\"total":{d},
-        \\"prefill_inner":{d},
-        \\"decode_inner":{d},
-        \\"total_inner":{d}
-        \\}}
-        \\}}
-        \\
-    ,
-        .{
-            std.json.fmt(model_dir, .{}),
-            std.json.fmt(backend_name, .{}),
-            tokens,
-            std.json.fmt(finish_reason, .{}),
-            tokensPerSecond(tokens, decode_ms),
-            load_model_ms,
-            prompt_prep_ms,
-            backend_setup_ms,
-            runtime_prewarm_ms,
-            generate_ms,
-            total_ms,
-            prefill_ms,
-            decode_ms,
-            prefill_ms + decode_ms,
         },
     );
     defer allocator.free(json);

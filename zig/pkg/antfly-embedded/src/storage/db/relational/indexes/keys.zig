@@ -1243,7 +1243,7 @@ test "relational index system SQL tuples bind precise direct and expression doma
 test "relational index system array dependent scalar keys share cold dictionary and pinned row bytes" {
     const a = std.testing.allocator;
     const sources = @import("../../../rowsource/types.zig");
-    const table: schema.TableSchema = .{ .version = 1, .storage_mode = .relational, .requires_array_expressions = true, .relational_columns = &.{
+    const table: schema.TableSchema = .{ .version = 1, .storage_mode = .relational, .requires_public_schema = true, .requires_array_expressions = true, .relational_columns = &.{
         .{ .name = "a", .path = "a", .column_type = .sql_array, .sql_element_type = .int64 },
     } };
     var layout = try rows.PhysicalLayout.init(a, table);

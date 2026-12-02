@@ -426,48 +426,69 @@ fn collectShapeTemplateReferences(allocator: std.mem.Allocator, graph: onnx_grap
 
 const cache_branch_name = "use_cache_branch";
 
-/// After concrete input-shape specialization, Shape reads no payload. Reject
-/// nested captures and direct graph outputs unless their custody is explicit.
+/// The cached selector is bound on the top-level graph. Every other subgraph
+/// can execute, including lexical captures inside a nested If or Loop.
 fn cachedEncoderUsesOnlyShape(graph: *const onnx_graph.GraphProto) bool {
-    const encoder = "encoder_hidden_states";
-    for (graph.outputs) |output| if (std.mem.eql(u8, output.name, encoder)) return false;
     var found_cache_branch = false;
-    for (graph.nodes) |node| {
-        if (!nodeUsesEncoderShapeOnly(node)) return false;
-        const cache = std.mem.eql(u8, node.op_type, "If") and node.domain.len == 0 and
-            node.inputs.len == 1 and std.mem.eql(u8, node.inputs[0], cache_branch_name);
-        if (!cache) {
-            for (node.attributes) |attr| if (attr.g != null or attr.graphs.len != 0) return false;
-            continue;
-        }
-        if (found_cache_branch) return false;
-        var then_branch: ?*const onnx_graph.GraphProto = null;
-        for (node.attributes) |*attr| {
-            if (attr.graphs.len != 0) return false;
-            if (attr.g) |*nested| {
-                if (std.mem.eql(u8, attr.name, "then_branch")) {
-                    if (then_branch != null) return false;
-                    then_branch = nested;
-                } else if (!std.mem.eql(u8, attr.name, "else_branch")) return false;
-            }
-        }
-        const cached = then_branch orelse return false;
-        for (cached.outputs) |output| if (std.mem.eql(u8, output.name, encoder)) return false;
-        for (cached.nodes) |child| {
-            if (!nodeUsesEncoderShapeOnly(child)) return false;
-            for (child.attributes) |attr| if (attr.g != null or attr.graphs.len != 0) return false;
-        }
-        found_cache_branch = true;
-    }
-    return found_cache_branch;
+    return graphUsesOnlyEncoderShape(graph, &found_cache_branch) and found_cache_branch;
 }
 
-fn nodeUsesEncoderShapeOnly(node: onnx_graph.NodeProto) bool {
-    for (node.inputs) |input| {
-        if (!std.mem.eql(u8, input, "encoder_hidden_states")) continue;
-        if (node.inputs.len != 1 or node.domain.len != 0 or !std.mem.eql(u8, node.op_type, "Shape")) return false;
+fn graphUsesOnlyEncoderShape(graph: *const onnx_graph.GraphProto, top_level_cache: ?*bool) bool {
+    const encoder = "encoder_hidden_states";
+    for (graph.outputs) |output| if (std.mem.eql(u8, output.name, encoder)) return false;
+    for (graph.nodes) |node| {
+        for (node.inputs) |input| {
+            if (!std.mem.eql(u8, input, encoder)) continue;
+            // Both operators fold to constants once the input dimensions bind.
+            if (node.inputs.len != 1 or node.domain.len != 0 or
+                !(std.mem.eql(u8, node.op_type, "Shape") or std.mem.eql(u8, node.op_type, "Size"))) return false;
+        }
+        const cached = top_level_cache != null and std.mem.eql(u8, node.op_type, "If") and node.domain.len == 0 and
+            node.inputs.len == 1 and std.mem.eql(u8, node.inputs[0], cache_branch_name);
+        var saw_then = false;
+        for (node.attributes) |*attr| {
+            if (attr.g) |*nested| {
+                if (cached) {
+                    if (std.mem.eql(u8, attr.name, "else_branch")) continue;
+                    if (!std.mem.eql(u8, attr.name, "then_branch") or saw_then) return false;
+                    saw_then = true;
+                }
+                if (!graphUsesOnlyEncoderShape(nested, null)) return false;
+            }
+            for (attr.graphs) |*nested| if (!graphUsesOnlyEncoderShape(nested, null)) return false;
+        }
+        if (cached) {
+            if (!saw_then) return false;
+            top_level_cache.?.* = true;
+        }
     }
     return true;
+}
+
+test "cached ONNX decoder retires shape-only nested captures and retains payload users" {
+    const proto = onnx_graph.proto;
+    var encoder = [_][]const u8{"encoder_hidden_states"};
+    var selector = [_][]const u8{cache_branch_name};
+    var fresh_nodes = [_]proto.NodeProto{.{ .op_type = "Identity", .inputs = &encoder }};
+    var inner_nodes = [_]proto.NodeProto{.{ .op_type = "Size", .inputs = &encoder }};
+    var inner = [_]proto.AttributeProto{.{ .name = "body", .g = .{ .nodes = &inner_nodes } }};
+    var nested = [_]proto.NodeProto{.{ .op_type = "Loop", .attributes = &inner }};
+    var branches = [_]proto.AttributeProto{
+        .{ .name = "then_branch", .g = .{ .nodes = &nested } },
+        .{ .name = "else_branch", .g = .{ .nodes = &fresh_nodes } },
+    };
+    var nodes = [_]proto.NodeProto{.{ .op_type = "If", .inputs = &selector, .attributes = &branches }};
+    const graph = proto.GraphProto{ .nodes = &nodes };
+    try std.testing.expect(cachedEncoderUsesOnlyShape(&graph));
+    inner_nodes[0].op_type = "Identity";
+    try std.testing.expect(!cachedEncoderUsesOnlyShape(&graph));
+    inner_nodes[0].op_type = "Shape";
+    inner_nodes[0].domain = "vendor";
+    try std.testing.expect(!cachedEncoderUsesOnlyShape(&graph));
+    inner_nodes[0].domain = "";
+    var outputs = [_]proto.ValueInfoProto{.{ .name = encoder[0] }};
+    inner[0].g.?.outputs = &outputs;
+    try std.testing.expect(!cachedEncoderUsesOnlyShape(&graph));
 }
 
 /// Only the declared ONNX decoder control is specialized. A runtime data
@@ -888,11 +909,18 @@ fn needsBeforeExecution(session: Session) !bool {
     const model = session.model_lifetime orelse return false;
     if (model.owner != session.ptr) return error.ForeignManagedCacheModel;
     const self: *ImportedOnnxSession = @ptrCast(@alignCast(session.ptr));
-    // This is a call-order hint for complete fixed heads only. Dynamic roots
-    // keep their existing explicit Source/specialization preparation path.
-    const head = @import("../ops/kernel_descriptor.zig").metalProjectionHead(self.executable.graph) orelse return false;
-    if (head.linears[0].operation.linear.rows <= 1) return false;
-    return managedProjectionPackReceiver(session, &self.cb);
+    // Fixed graphs with cold packs need an opportunity to fund them before
+    // model entry. Dynamic shapes use their specialized Source preparation.
+    const graph = self.executable.graph;
+    if (@import("../ops/kernel_descriptor.zig").metalProjectionHead(graph)) |head| {
+        if (head.linears[0].operation.linear.rows > 1) return managedProjectionPackReceiver(session, &self.cb);
+    }
+    const pool = self.executable.runtime.physical_pool orelse return false;
+    for (pool.metal_dispatch_requirements) |requirement| {
+        if (requirement == .qkv and graph.node(requirement.qkv.outputs[0]).output_shape.dim(0) > 1)
+            return managedProjectionPackReceiver(session, &self.cb);
+    }
+    return false;
 }
 
 fn acceptsPreparedInvocation(session: Session) bool {
@@ -1207,7 +1235,15 @@ pub fn cachedEncoderShapeOnly(session: Session) bool {
     return self.cached_encoder_shape_only;
 }
 
-/// Resident CUDA execution uses the stable shared compute context's stream,
+/// A resident stage may retain this exact provider through its output holder.
+pub fn residentStageContext(session: Session) ?*SharedBackendContext {
+    if (!acceptsPreparedInvocation(session)) return null;
+    const owner: *ImportedOnnxSession = @ptrCast(@alignCast(session.ptr));
+    if (session.model_lifetime != &owner.model_lifetime or session.shared_compute_context != owner.shared_backend_ctx) return null;
+    return owner.shared_backend_ctx;
+}
+
+/// Resident CUDA execution uses the stable shared compute context stream,
 /// including prepared graph replay and stream-ordered host reads.
 pub fn acceptsStreamOrderedStageInputs(session: Session) bool {
     return acceptsPreparedInvocation(session) and session.backend() == .cuda;
@@ -1249,23 +1285,6 @@ pub fn supportsMergedCacheBranch(session: Session) bool {
 pub fn sharedBackendContext(session: Session) ?*SharedBackendContext {
     return session.shared_compute_context;
 }
-
-fn releaseResidentContext(owner: *anyopaque, _: std.mem.Allocator) void {
-    const context: *SharedBackendContext = @ptrCast(@alignCast(owner));
-    context.release();
-}
-
-fn acceptsResidentContextCleanup(outputs: *const ResidentOutputs) bool {
-    if (outputs.deinit_backend_owner != releaseResidentContext or outputs.backend_owner_cleanup_services != &resident_context_cleanup_services) return false;
-    const raw = outputs.backend_owner orelse return false;
-    const context: *SharedBackendContext = @ptrCast(@alignCast(raw));
-    return outputs.backend == context.stableBackend();
-}
-fn releaseResidentContextWithCleanup(raw: *anyopaque, _: std.mem.Allocator, current: @import("../execution/cleanup_context.zig").Context) void {
-    const context: *SharedBackendContext = @ptrCast(@alignCast(raw));
-    context.releaseWithCleanup(current);
-}
-const resident_context_cleanup_services = ResidentOutputs.BackendOwnerCleanupServices{ .accepts = acceptsResidentContextCleanup, .deinit = releaseResidentContextWithCleanup };
 
 pub const ExecutionStats = struct {
     strategy: graph_runtime_mod.Strategy,
@@ -1728,17 +1747,7 @@ fn runConcreteObservedWithOutputs(
     for (dynamic_inputs[0..imported_count]) |ri| {
         if (resident_inputs == null) self.cb.free(ri.value);
     }
-    return .{
-        .outputs = outputs,
-        .backend = self.shared_backend_ctx.stableBackend(),
-        .backend_owner = self.shared_backend_ctx.retain(),
-        .deinit_backend_owner = releaseResidentContext,
-        .backend_owner_cleanup_services = if (comptime build_options.enable_metal)
-            if (self.shared_backend_ctx.ctx == .metal_hosted and self.shared_backend_ctx.ctx.metal_hosted.weight_store.tier_cache != null) &resident_context_cleanup_services else null
-        else
-            null,
-        .allocator = exec_result.allocator,
-    };
+    return self.shared_backend_ctx.ownOutputs(outputs, exec_result.allocator);
 }
 
 fn validateResidentInput(self: *ImportedOnnxSession, input: ResidentInput) !void {
@@ -3776,9 +3785,9 @@ test "ONNX host outputs export directly from a final CPU fallback" {
             return native_mod.vtable_impl.relu(ctx, input);
         }
 
-        fn copy(ctx: *anyopaque, src: *anyopaque, kind: ops_mod.BackendKind, tensor: ops_mod.CT) anyerror!?ops_mod.CT {
+        fn copy(ctx: *anyopaque, src: *const ops_mod.ComputeBackend, tensor: ops_mod.CT) anyerror!?ops_mod.CT {
             copies += 1;
-            return original.?(ctx, src, kind, tensor);
+            return original.?(ctx, src, tensor);
         }
     };
     const fallback = impl.executable.runtime.fallback_native.?;
@@ -5445,12 +5454,17 @@ fn prepareProjectionPackBeforeProfile(session: *const Session, target: *Imported
     if (comptime !build_options.enable_metal) return null;
     if (!try managedProjectionPackReceiver(session.*, &target.cb)) return null;
     if (root_pool.immutable_bindings == null) return null;
+    var cold: std.ArrayList(@import("dense_projection_pack.zig").Request) = .empty;
+    defer cold.deinit(target.allocator);
     const request = collected: {
         var metadata = try @import("../execution/backend_operation.zig").enter(target.cb, target.executable.graph, null, .metadata);
         defer metadata.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        break :collected try metal_compute_mod.MetalCompute.collectProjectionPackRequest(&target.cb, target.executable.graph, root_pool);
+        const head = try metal_compute_mod.MetalCompute.collectProjectionPackRequest(&target.cb, target.executable.graph, root_pool);
+        if (head == null) try metal_compute_mod.MetalCompute.collectColdFramePacks(&target.cb, target.executable.graph, root_pool, target.allocator, &cold);
+        break :collected head;
     };
-    if (request) |value| return try session.prepareProjectionPackBeforeExecution(&target.cb, target.executable.graph, value, cleanup, control);
+    if (request) |value| return try session.prepareProjectionPacksBeforeExecution(&target.cb, target.executable.graph, .{ .head = value }, target.allocator, cleanup, control);
+    if (cold.items.len != 0) return try session.prepareProjectionPacksBeforeExecution(&target.cb, target.executable.graph, .{ .frame = cold.items }, target.allocator, cleanup, control);
     return null;
 }
 
@@ -5506,6 +5520,12 @@ fn selectPhysicalInvocationControlled(prepared: *prepared_mod.PreparedInvocation
             if (prepared.routes == null) prepared.routes = try root_pool.prepareRoutesWithProfileAndCleanup(inputs, selection_policy, profile, cleanup);
         } else prepared.routes = null;
         const pool = if (prepared.routes) |routes| routes.pool else root_pool;
+        if (pool.requires_region_cleanup_epoch and !try managedProjectionPackReceiver(session.*, &target.cb)) {
+            prepared.releasePhysicalPreparationWithCleanup(cleanup);
+            if (selection_policy == .compatibility_regions) return error.InvalidPreparedRegionClaim;
+            selection_policy = .compatibility_regions;
+            continue;
+        }
         if (session.run_admission) |admission| prepared.frame_claim = try pool.claimWarm(.{ .controller = admission.controller, .backend_class = admission.backend_class });
         const acquisition = try pool.claimRegions(allocator, if (prepared.frame_claim) |*claim| claim else null, selected_inputs);
         switch (acquisition) {
@@ -6615,7 +6635,7 @@ test "complete Imported Metal Frame encoder owns shared ingress aliases outputs 
         for (dispatch.base.partitions, 0..) |part, part_index| {
             std.debug.print("METAL_ATTEST_PART index={d} backend={s} executor={} device={d} nodes={any}\n", .{ part_index, @tagName(part.backend), part.executor != null, dispatch.device_assignment[part_index], part.node_ids });
             if (part.backend == .metal) if (part.executor) |actual| {
-                const decline = try @import("../graph/metal_partition_executor.zig").MetalPartitionExecutor.ownedFrameDispatchDecline(actual, impl.executable.graph, &impl.cb, part.node_ids, impl.executable.analysis.reachable, impl.executable.analysis.last_use, null);
+                const decline = try @import("../graph/metal_partition_executor.zig").MetalPartitionExecutor.ownedFrameDispatchDecline(actual, impl.executable.graph, &impl.cb, part.node_ids, impl.executable.analysis.reachable, impl.executable.runtime.partition_last_use orelse return error.MissingGraphRuntimePlan, null);
                 std.debug.print("METAL_ATTEST_POST_CONSTRUCTION part={d} decline={s}\n", .{ part_index, if (decline) |reason| @tagName(reason) else "none" });
             };
             for (part.node_ids) |id| {
@@ -6733,7 +6753,9 @@ test "complete Imported Metal Frame encoder owns shared ingress aliases outputs 
         }) orelse return error.MissingResidentResult;
         defer result.deinit();
         const stats = stage_session.executionDiagnostics().?.execution.?;
-        try std.testing.expectEqual(@as(u64, if (offset_view) payload else 0), stats.physical_input_copy_bytes);
+        // The slice holds the allocation and reports its exact readable range.
+        // Both inputs bind directly; the sentinel first row must stay excluded.
+        try std.testing.expectEqual(@as(u64, 0), stats.physical_input_copy_bytes);
         try std.testing.expectEqual(@as(u64, 0), stats.actual_download_bytes);
         try std.testing.expectEqual(@as(?u64, 1), observation.snapshot().metal_command_submissions);
         const actual = try result.backend.toFloat32(result.outputs[0], a);
@@ -7746,7 +7768,7 @@ fn qualifyT5CachedRows(a: std.mem.Allocator, session: Session, selected: []const
                     rows[offset] = row;
                     row_count += 1;
                     if (session.run_admission != null) {
-                        const slots = state.resident_slots orelse return error.MissingResidentT5Cache;
+                        const slots = state.publishedCacheSlots() orelse return error.MissingResidentT5Cache;
                         var independent_self: usize = 0;
                         var independent_cross: usize = 0;
                         for (state.roles, slots) |role, slot| switch (role) {
@@ -7909,7 +7931,7 @@ test "complete Imported Metal standalone dot publishes assigned output" {
     try qualifyCompleteMetalPrimitive(.dot, false);
 }
 
-test "Imported Metal dot with a downstream consumer keeps compatibility ownership" {
+test "complete Imported Metal dot and its downstream consumer publish independent assigned outputs" {
     try qualifyCompleteMetalPrimitive(.dot, true);
 }
 
@@ -7995,8 +8017,7 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
             if (active) std.debug.print("Metal fused scalar node {d}: {s} {any}\n", .{ index, @tagName(node.op), node.output_shape });
         }
     }
-    try std.testing.expectEqual(!consumed, proof.hasCompleteOwnedPayload());
-    if (consumed) return;
+    try std.testing.expect(proof.hasCompleteOwnedPayload());
     var result = (try session.runResident(inputs, a)) orelse return error.MissingResidentResult;
     defer result.deinit();
     if (kind == .fused_scalar) {
@@ -8005,7 +8026,7 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
         } else return error.MissingFusedScalar;
     }
     const stats = session.executionDiagnostics().?.execution.?;
-    try std.testing.expect(stats.assigned_kernel_dispatches >= (if (kind == .rms or kind == .layer_norm) @as(u64, 2) else 1));
+    try std.testing.expect(stats.assigned_kernel_dispatches >= (if (kind == .rms or kind == .layer_norm or consumed) @as(u64, 2) else 1));
     try std.testing.expectEqual(@as(u64, 0), stats.graph_plan_slots_reserved);
     try std.testing.expectEqual(@as(u64, 0), stats.actual_download_bytes);
     const actual = try result.backend.toFloat32(result.outputs[0], a);
@@ -8017,4 +8038,11 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
         .layer_norm => -0.25,
     };
     for (actual) |item| try std.testing.expectApproxEqAbs(expected, item, 2e-5);
+    if (consumed) {
+        try std.testing.expectEqual(@as(usize, 2), result.outputs.len);
+        const negative = try result.backend.toFloat32(result.outputs[1], a);
+        defer a.free(negative);
+        try std.testing.expectEqual(actual.len, negative.len);
+        for (negative) |item| try std.testing.expectApproxEqAbs(-expected, item, 2e-5);
+    }
 }

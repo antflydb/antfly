@@ -1111,6 +1111,10 @@ pub const ResourceManager = struct {
     memory: MutableMemory,
     latency_sensitive_derived_replay_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     latency_sensitive_derived_replay_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    /// Permanent owner teardown. Optional physical staging can abandon its
+    /// unpublished output while WAL flushes and manifest installation drain.
+    physical_maintenance_stopping: std.atomic.Value(bool) = .init(false),
+
     foreground_query_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_query_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_write_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1160,7 +1164,7 @@ pub const ResourceManager = struct {
     dense_exact_mapped: bool = true,
     dense_read_inline: bool = false,
     dense_read_single_helper: bool = true,
-    dense_read_adaptive: bool = false,
+    dense_read_adaptive: ?bool = null,
     dense_read_profile: bool = false,
     native_chunks: std.atomic.Value(?*NativeChunks) = .init(null),
     native_chunks_mutex: std.atomic.Mutex = .unlocked,
@@ -1265,7 +1269,7 @@ pub const ResourceManager = struct {
             .dense_member_bindings = dense_perf.enabledDefault("ANTFLY_SOURCE_VECTOR_MEMBER_BINDINGS", true),
             .dense_read_inline = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_INLINE"),
             .dense_read_single_helper = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_VECTOR_READ_SINGLE_HELPER", true),
-            .dense_read_adaptive = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE"),
+            .dense_read_adaptive = dense_perf.enabledOverride("ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE"),
             .dense_read_profile = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE"),
             .identity_allocator = options.identity_allocator,
         };

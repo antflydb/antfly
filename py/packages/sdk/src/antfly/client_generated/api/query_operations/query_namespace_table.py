@@ -10,6 +10,7 @@ from ...models.document_artifact_publication_failed_error import DocumentArtifac
 from ...models.error import Error
 from ...models.hierarchy_cursor_stale_error import HierarchyCursorStaleError
 from ...models.query_responses import QueryResponses
+from ...models.retained_query_snapshot_unavailable_error import RetainedQuerySnapshotUnavailableError
 from ...models.stateful_query_request import StatefulQueryRequest
 from ...models.topology_changed_error import TopologyChangedError
 from ...types import File, Response
@@ -52,6 +53,7 @@ def _parse_response(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | QueryResponses
@@ -76,7 +78,12 @@ def _parse_response(
 
         def _parse_response_409(
             data: object,
-        ) -> DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError:
+        ) -> (
+            DocumentArtifactPublicationFailedError
+            | HierarchyCursorStaleError
+            | RetainedQuerySnapshotUnavailableError
+            | TopologyChangedError
+        ):
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
@@ -88,16 +95,24 @@ def _parse_response(
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                componentsschemas_query_conflict_error_type_1 = TopologyChangedError.from_dict(data)
+                componentsschemas_query_conflict_error_type_1 = RetainedQuerySnapshotUnavailableError.from_dict(data)
 
                 return componentsschemas_query_conflict_error_type_1
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_conflict_error_type_2 = TopologyChangedError.from_dict(data)
+
+                return componentsschemas_query_conflict_error_type_2
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_conflict_error_type_2 = DocumentArtifactPublicationFailedError.from_dict(data)
+            componentsschemas_query_conflict_error_type_3 = DocumentArtifactPublicationFailedError.from_dict(data)
 
-            return componentsschemas_query_conflict_error_type_2
+            return componentsschemas_query_conflict_error_type_3
 
         response_409 = _parse_response_409(response.json())
 
@@ -124,6 +139,7 @@ def _build_response(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | QueryResponses
@@ -147,6 +163,7 @@ def sync_detailed(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | QueryResponses
@@ -171,7 +188,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses]
+        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryResponses]
     """
 
     kwargs = _get_kwargs(
@@ -199,6 +216,7 @@ def sync(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | QueryResponses
@@ -224,7 +242,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses
+        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryResponses
     """
 
     return sync_detailed(
@@ -247,6 +265,7 @@ async def asyncio_detailed(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | QueryResponses
@@ -271,7 +290,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses]
+        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryResponses]
     """
 
     kwargs = _get_kwargs(
@@ -297,6 +316,7 @@ async def asyncio(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | QueryResponses
@@ -322,7 +342,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses
+        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryResponses
     """
 
     return (

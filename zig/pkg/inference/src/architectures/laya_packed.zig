@@ -650,7 +650,7 @@ fn trunkRows(row: tree.Row) ?TrunkRows {
 /// Trunk tensors stay on Metal devices across requests; elsewhere they are
 /// host memory and re-uploaded per request (cheap on CPU).
 fn deviceCache(cb: *const ops.ComputeBackend) bool {
-    return build_options.enable_metal and cb.kind() == .metal;
+    return build_options.enable_metal and metal_compute.MetalCompute.isCanonicalVTable(cb.vtable);
 }
 
 const DeviceTrunk = if (build_options.enable_metal) struct {
@@ -724,6 +724,7 @@ fn fillTrunkWithAuxiliary(cb: *const ops.ComputeBackend, a: std.mem.Allocator, c
 /// A request-local f32 tensor for one cached trunk layer (`which` 0 = keys).
 fn trunkTensor(cb: *const ops.ComputeBackend, a: std.mem.Allocator, entry: *const trunk_cache.Entry, layer: usize, which: usize) !ops.CT {
     if (comptime build_options.enable_metal) if (entry.device) |raw| {
+        if (!deviceCache(cb)) return error.UnsupportedLayaDeviceCache;
         const trunk: *const DeviceTrunk = @ptrCast(@alignCast(raw));
         const compute: *metal_compute.MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const tensor = &trunk.tensors[2 * layer + which];

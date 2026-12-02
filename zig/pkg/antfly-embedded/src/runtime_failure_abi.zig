@@ -1079,6 +1079,24 @@ pub const Status = enum(u32) {
     invalid_schema_owner_control = 1125,
     invalid_schema_validation_page_command = 1126,
     invalid_nullability_replay = 1127,
+    invalid_artifact_seed = 1128,
+    unknown_artifact_seed = 1129,
+    artifact_seed_not_accepted = 1130,
+    artifact_seed_document_not_found = 1131,
+    artifact_seed_source_binding_required = 1132,
+    artifact_seed_conflict = 1133,
+    artifact_seed_missing = 1134,
+    artifact_seed_source_mismatch = 1135,
+    graph_cycle = 1136,
+    graph_constraint_not_ready = 1137,
+    graph_constraint_busy = 1138,
+    graph_constraint_capacity = 1139,
+    graph_constraint_revision_changed = 1140,
+    graph_constraint_owner_changed = 1141,
+    graph_constraint_attempt_conflict = 1142,
+    graph_constraint_not_validated = 1143,
+    graph_constraint_already_exists = 1144,
+    transaction_prepare_aborted_graph_cycle = 1145,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1123,11 +1141,12 @@ test "concurrent main and SQL statuses retain distinct wire identities" {
     try std_test.testing.expectEqual(@as(u32, 778), @backingInt(Status.seed_replica_policy_mismatch));
     try std_test.testing.expectEqual(@as(u32, 779), @backingInt(Status.document_artifact_publication_failed));
     try std_test.testing.expectEqual(@as(u32, 834), @backingInt(Status.grouped_source_owner_changed));
-    // Main owns 838-848; SQL catalog occupancy appends after existing IDs.
     try std_test.testing.expectEqual(@as(u32, 838), @backingInt(Status.unsupported_exact_sort));
     try std_test.testing.expectEqual(@as(u32, 839), @backingInt(Status.invalid_document_checkpoint));
     try std_test.testing.expectEqual(@as(u32, 840), @backingInt(Status.too_many_active_jobs));
-    try std_test.testing.expectEqual(@as(u32, 913), @backingInt(Status.catalog_occupancy_not_ready));
+    // Catalog occupancy appends after the IDs main published through 1096.
+    try std_test.testing.expectEqual(@as(u32, 913), @backingInt(Status.storage_owner_admission_pending));
+    try std_test.testing.expectEqual(@as(u32, 1097), @backingInt(Status.catalog_occupancy_not_ready));
 }
 
 test "released native value search Status identifiers retain their numeric values" {

@@ -21,6 +21,7 @@ from ...models.query_dependency_error import QueryDependencyError
 from ...models.query_filter_error import QueryFilterError
 from ...models.query_temporarily_unavailable_error import QueryTemporarilyUnavailableError
 from ...models.reranker_candidate_limit_exceeded_error import RerankerCandidateLimitExceededError
+from ...models.retained_query_snapshot_unavailable_error import RetainedQuerySnapshotUnavailableError
 from ...models.stateful_query_request import StatefulQueryRequest
 from ...models.stateful_query_responses import StatefulQueryResponses
 from ...models.table_storage_unreadable_error import TableStorageUnreadableError
@@ -62,6 +63,7 @@ def _parse_response(
 ) -> (
     DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | Error
@@ -103,7 +105,12 @@ def _parse_response(
 
         def _parse_response_409(
             data: object,
-        ) -> DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError:
+        ) -> (
+            DocumentArtifactPublicationFailedError
+            | HierarchyCursorStaleError
+            | RetainedQuerySnapshotUnavailableError
+            | TopologyChangedError
+        ):
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
@@ -115,16 +122,24 @@ def _parse_response(
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                componentsschemas_query_conflict_error_type_1 = TopologyChangedError.from_dict(data)
+                componentsschemas_query_conflict_error_type_1 = RetainedQuerySnapshotUnavailableError.from_dict(data)
 
                 return componentsschemas_query_conflict_error_type_1
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_conflict_error_type_2 = TopologyChangedError.from_dict(data)
+
+                return componentsschemas_query_conflict_error_type_2
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_conflict_error_type_2 = DocumentArtifactPublicationFailedError.from_dict(data)
+            componentsschemas_query_conflict_error_type_3 = DocumentArtifactPublicationFailedError.from_dict(data)
 
-            return componentsschemas_query_conflict_error_type_2
+            return componentsschemas_query_conflict_error_type_3
 
         response_409 = _parse_response_409(response.json())
 
@@ -318,6 +333,7 @@ def _build_response(
 ) -> Response[
     DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | Error
@@ -355,6 +371,7 @@ def sync_detailed(
 ) -> Response[
     DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | Error
@@ -390,7 +407,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses]
+        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses]
     """
 
     kwargs = _get_kwargs(
@@ -413,6 +430,7 @@ def sync(
 ) -> (
     DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | Error
@@ -449,7 +467,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses
+        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses
     """
 
     return sync_detailed(
@@ -467,6 +485,7 @@ async def asyncio_detailed(
 ) -> Response[
     DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | Error
@@ -502,7 +521,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses]
+        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses]
     """
 
     kwargs = _get_kwargs(
@@ -523,6 +542,7 @@ async def asyncio(
 ) -> (
     DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
     | Error
@@ -559,7 +579,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses
+        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryTemporarilyUnavailableError | StatefulQueryResponses
     """
 
     return (

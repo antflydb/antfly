@@ -43,6 +43,8 @@ const McpToolKind = enum {
     backup,
     restore,
     batch,
+    retrieval,
+    research,
 };
 
 const McpToolSpec = struct {
@@ -87,6 +89,31 @@ const backup_input_schema_json = @embedFile("generated/mcp_backup_input_schema.j
 const restore_input_schema_json = @embedFile("generated/mcp_restore_input_schema.json");
 const batch_input_schema_json = @embedFile("generated/mcp_batch_input_schema.json");
 
+const agent_queries_schema_json =
+    \\{"type":"array","description":"Retrieval queries in QueryRequest shape. Each needs a table; add semantic_search or full_text_search, indexes, fields and limit as for the query tool.","items":{"type":"object","properties":{"table":{"type":"string"}},"required":["table"]}}
+;
+
+const retrieval_input_schema_json =
+    \\{"type":"object","properties":{"query":{"type":"string","description":"The user's question, verbatim."},"tableName":{"type":"string","description":"Shorthand for one full-text query against this table. Ignored when queries is set."},"limit":{"type":"integer","minimum":1,"maximum":50,"default":5,"description":"Hits for the tableName shorthand."},"queries":
+++ agent_queries_schema_json ++
+    \\,"steps":{"type":"object","description":"Native retrieval steps, for example generation with a generator or chain. Without a generation step the result is ranked evidence."},"max_internal_iterations":{"type":"integer","minimum":1}},"required":["query"]}
+;
+
+const research_input_schema_json =
+    \\{"type":"object","properties":{"query":{"type":"string","description":"The research question."},"tableName":{"type":"string","description":"Shorthand for researching one table. Ignored when queries is set."},"queries":
+++ agent_queries_schema_json ++
+    \\,"generator":{"type":"object","description":"Generator for every phase. Reference credentials through connections, the secret store or the environment; inline API keys are rejected."},"chain":{"type":"array","items":{"type":"object"}},"steps":{"type":"object","description":"Per-phase generators for plan, research and write."},"budget":{"type":"object","description":"Limits on phases, queries and tokens."},"tools":{"description":"Agent tools such as web search, when the deployment enables them."},"agent_knowledge":{"description":"Background knowledge for the researcher."}},"required":["query"]}
+;
+
+const research_requires_tasks_text = "research runs as a durable MCP task. Use a client that declares the io.modelcontextprotocol/tasks extension (MCP 2026-07-28), or the REST job API: POST /db/v1/agents/research/jobs, then POST /db/v1/agents/research/jobs/{id}/advance until the job is terminal.";
+
+const mcp_server_instructions =
+    \\Antfly database tools. Load the antfly-* skills for workflows: antfly-query-builder before writing queries,
+    \\antfly-retrieval for retrieval and hierarchical documents, antfly-research for long investigations. The
+    \\retrieval and research tools run Antfly's native agents and return MCP tasks when the client supports them.
+    \\Destructive tools ask the user to confirm when the client supports form elicitation.
+;
+
 const query_request_description_json =
     \\{
     \\  "openapi_schema": "specs/openapi/antfly/metadata.yaml#/components/schemas/QueryRequest",
@@ -125,7 +152,7 @@ const query_request_description_json =
 ;
 
 const mcp_capabilities_description_json =
-    \\{"protocol":"mcp","protocol_version":"2025-06-18","transport":"streamable_http","endpoint":"/mcp/v1","sessions":{"initialize_returns_session_id":true,"delete_closes_session":true,"last_event_id_cursor_supported":true,"historical_replay":false},"query_builder":"Use the A2A query-builder skill for agentic natural-language query planning. MCP stays focused on deterministic database tools and raw QueryRequest execution.","tools":{"deterministic":["list_tables","describe_table","list_indexes","describe_indexes","get_document","sample_documents","query","describe_query_request"],"write":["create_table","drop_table","create_index","drop_index","batch","backup","restore"],"schema_helpers":["describe_query_request","describe_mcp_capabilities"]},"query":{"raw_query_request":true,"raw_query_request_argument":"queryRequest","shorthand_arguments":["fullTextSearch","fullTextSearchField","fullTextIndex","semanticSearch","fields","limit","orderBy","indexes","filterPrefix"],"raw_mode_exclusive":true}}
+    \\{"protocol":"mcp","protocol_version":"2025-06-18","protocol_versions":["2026-07-28","2025-06-18"],"stateless_protocol_version":"2026-07-28","transport":"streamable_http","endpoint":"/mcp/v1","sessions":{"initialize_returns_session_id":true,"delete_closes_session":true,"last_event_id_cursor_supported":true,"historical_replay":false,"stateless_requests_ignore_sessions":true},"extensions":{"io.modelcontextprotocol/skills":{"skills":"built-in antfly-* skills and visible extension skills, served as skill:// resources"},"io.modelcontextprotocol/tasks":{"tools":["retrieval","research","restore"],"driver":"jobs admitted with a database user or API key run in the background on the metadata leader under that credential's live grants, limited to the admitted tables; jobs admitted with an upstream token advance while polled"}},"elicitation":{"form":["drop_table","drop_index","restore"]},"agents":{"retrieval":"durable retrieval job; task when supported, otherwise synchronous","research":"durable research job; requires the tasks extension"},"query_builder":"Use the A2A query-builder skill for agentic natural-language query planning. MCP stays focused on deterministic database tools and raw QueryRequest execution.","tools":{"deterministic":["list_tables","describe_table","list_indexes","describe_indexes","get_document","sample_documents","query","describe_query_request"],"write":["create_table","drop_table","create_index","drop_index","batch","backup","restore"],"schema_helpers":["describe_query_request","describe_mcp_capabilities"]},"query":{"raw_query_request":true,"raw_query_request_argument":"queryRequest","shorthand_arguments":["fullTextSearch","fullTextSearchField","fullTextIndex","semanticSearch","fields","limit","orderBy","indexes","filterPrefix"],"raw_mode_exclusive":true}}
 ;
 
 const mcp_tool_specs = [_]McpToolSpec{
@@ -275,6 +302,24 @@ const mcp_tool_specs = [_]McpToolSpec{
         .table_argument = "tableName",
         .input_schema_json = batch_input_schema_json,
     },
+    .{
+        .kind = .retrieval,
+        .name = "retrieval",
+        .description = "Run Antfly's retrieval agent over one or more tables and optionally generate a cited answer. Runs as a durable MCP task when the client supports tasks; otherwise returns the result directly.",
+        // Visibility only. Every table in the request is authorized when the
+        // job is created and again on every query the agent runs.
+        .permission = .read,
+        .wildcard_table = true,
+        .input_schema_json = retrieval_input_schema_json,
+    },
+    .{
+        .kind = .research,
+        .name = "research",
+        .description = "Run Antfly's research agent: plan, research tables (and the web when enabled) and write a cited report. Runs as a durable MCP task and requires the MCP tasks extension; poll the task while it works.",
+        .permission = .read,
+        .wildcard_table = true,
+        .input_schema_json = research_input_schema_json,
+    },
 };
 
 const ExtensionMcpTool = struct {
@@ -331,6 +376,10 @@ pub const McpRequest = struct {
     trusted_principal: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     last_event_id: ?[]const u8 = null,
+    /// `MCP-Protocol-Version`, required on stateless (2026-07-28) POSTs.
+    protocol_version: ?[]const u8 = null,
+    mcp_method: ?[]const u8 = null,
+    mcp_name: ?[]const u8 = null,
     body: []const u8 = "",
 };
 
@@ -351,7 +400,25 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
         spec: McpToolSpec,
 
         fn handler(ctx: *@This()) mcp.ToolHandler {
-            return .{ .ptr = ctx, .call_fn = call };
+            return .{ .ptr = ctx, .call_fn = call, .call_with_context_fn = callWithContext };
+        }
+
+        fn callWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, args: std.json.Value, context: mcp.CallContext) !mcp.ToolOutcome {
+            const ctx: *@This() = @ptrCast(@alignCast(ptr));
+            if (!mcpToolInvocationAllowed(ctx.spec, args, ctx.permissions)) {
+                return .{ .complete = try mcpError(alloc, "permission denied") };
+            }
+            switch (ctx.spec.kind) {
+                .drop_table, .drop_index, .restore => if (try confirmDestructiveTool(ctx.server, alloc, ctx.spec, args, context, ctx.authenticated_identity)) |outcome| return outcome,
+                .retrieval => return try runAgentJobTool(ctx.server, alloc, .retrieval, args, context, ctx.authenticated_identity),
+                .research => return try runAgentJobTool(ctx.server, alloc, .research, args, context, ctx.authenticated_identity),
+                else => {},
+            }
+            const result = try call(ptr, alloc, args);
+            if (ctx.spec.kind == .restore and context.canCreateTasks() and !result.is_error) {
+                if (try restoreTaskFromView(ctx.server, alloc, result.structured)) |task| return .{ .task = task };
+            }
+            return .{ .complete = result };
         }
 
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, args: std.json.Value) !mcp.CallToolResult {
@@ -376,6 +443,8 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
                 .backup => try ctx.backupRestore(alloc, args, "backup"),
                 .restore => try ctx.backupRestore(alloc, args, "restore"),
                 .batch => try ctx.batch(alloc, args),
+                // Context-aware only: callWithContext handles them.
+                .retrieval, .research => try mcpError(alloc, "this tool requires an MCP request context"),
             };
         }
 
@@ -670,13 +739,32 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
         input_schema_count += 1;
     }
 
+    var skill_arena = std.heap.ArenaAllocator.init(server_ptr.alloc);
+    defer skill_arena.deinit();
+    const SkillCatalog = struct {
+        server: Server,
+        arena: std.mem.Allocator,
+        snapshot: @TypeOf(snapshot_opt),
+        identity: @TypeOf(authenticated_identity),
+        extension: ?[]const u8,
+        fn load(raw: *anyopaque, protocol: *mcp.Server) !void {
+            const catalog: *@This() = @ptrCast(@alignCast(raw));
+            try registerVisibleSkills(catalog.server, catalog.arena, protocol, catalog.snapshot, catalog.identity, catalog.extension);
+        }
+    };
+    var catalog = SkillCatalog{ .server = server_ptr, .arena = skill_arena.allocator(), .snapshot = snapshot_opt, .identity = authenticated_identity, .extension = extension_name_filter };
+    var task_provider = AgentTaskProvider(Server, @TypeOf(authenticated_identity)){ .server = server_ptr, .identity = authenticated_identity };
     var protocol_server = mcp.Server{
         .implementation = .{ .name = "antfly", .version = "1.0.0" },
+        .instructions = if (extension_name_filter == null) mcp_server_instructions else null,
         .session_store = server_ptr.mcp_sessions.iface(),
+        .skill_loader = .{ .ptr = &catalog, .load = SkillCatalog.load },
+        .task_provider = if (extension_name_filter == null) task_provider.iface() else null,
         .max_tool_result_bytes = server_ptr.cfg.mcp_max_tool_result_bytes,
         .tool_result_too_large_text = mcp_tool_result_too_large_text,
     };
     defer protocol_server.deinit(server_ptr.alloc);
+
     if (extension_name_filter == null) {
         for (&contexts, mcp_tool_specs, 0..) |*ctx, spec, i| {
             if (!mcpToolVisibleForIdentity(spec, authenticated_identity)) continue;
@@ -805,6 +893,7 @@ pub fn executeMemoryMcpProfileRequest(server_ptr: anytype, request: McpRequest, 
         .tool_result_too_large_text = "Memory result exceeds the MCP response budget. Reduce limit, token_budget or explanation bounds and retry.",
     };
     defer protocol_server.deinit(server_ptr.alloc);
+    try registerMemorySkill(server_ptr.alloc, &protocol_server);
     inline for (tools, 0..) |tool, i| {
         const action = comptime @field(memory_api.memory.Action, tool.action);
         contexts[i] = .{ .server = server_ptr, .identity = authenticated_identity, .request = request.context, .action = action, .agent = profile == .agent };
@@ -835,12 +924,15 @@ fn executeMcpTransport(server_ptr: anytype, protocol_server: *mcp.Server, reques
             error.McpEventIdExhausted => return try contextual_operations.textAlloc(server_ptr.alloc, 409, "MCP event sequence exhausted"),
             else => return err,
         },
-        .post => protocol_server.handleStreamableHttpPostWithSession(
+        .post => protocol_server.handleStreamableHttpPostRequest(
             server_ptr.alloc,
             request.body,
-            request.session_id,
+            .{ .session_id = request.session_id, .protocol_version = request.protocol_version, .method = request.mcp_method, .name = request.mcp_name },
         ) catch |err| switch (err) {
             error.McpSessionCapacityExceeded => return try contextual_operations.textAlloc(server_ptr.alloc, 429, "MCP session capacity exceeded"),
+            // Agent and restore jobs are replicated: followers send callers
+            // to the metadata leader with the standard retryable response.
+            error.NotLeader => return try server_ptr.retryableNotLeaderResponse(),
             else => return err,
         },
         .delete => try protocol_server.handleStreamableHttpDelete(server_ptr.alloc, request.session_id),
@@ -848,6 +940,372 @@ fn executeMcpTransport(server_ptr: anytype, protocol_server: *mcp.Server, reques
     };
     defer transport.deinit(server_ptr.alloc);
     return try contextualResponseFromMcpResult(server_ptr.alloc, transport);
+}
+
+// --- MCP skills ------------------------------------------------------------
+
+/// Register the skills this caller may load: built-in Antfly skills and
+/// visible extension skills on `/mcp/v1`, or only one extension's skills on
+/// its own endpoint. The catalog applies the same rules as ARD.
+fn registerVisibleSkills(
+    server_ptr: anytype,
+    arena: std.mem.Allocator,
+    protocol_server: *mcp.Server,
+    snapshot_opt: anytype,
+    authenticated_identity: anytype,
+    extension_name_filter: ?[]const u8,
+) !void {
+    const ard_catalog = @import("ard_catalog.zig");
+    const options = try server_ptr.ardCatalogOptions(arena, .tenant, "", authenticated_identity);
+    const extension_context = server_ptr.ardExtensionCatalogContext(snapshot_opt, authenticated_identity);
+    const visible = try ard_catalog.visibleSkillsAlloc(arena, options, extension_context, extension_name_filter);
+    for (visible) |skill| {
+        const files = try arena.alloc(mcp.skills.SkillFile, skill.files.len);
+        for (skill.files, files) |source, *file| file.* = .{ .path = source.path, .content = source.content };
+        protocol_server.addSkill(server_ptr.alloc, .{
+            .path = skill.path,
+            .name = skill.name,
+            .description = skill.description,
+            .body = skill.body,
+            .files = files,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // One malformed extension skill must not hide the others.
+            else => std.log.warn("skipping MCP skill path={s} err={s}", .{ skill.path, @errorName(err) }),
+        };
+    }
+}
+
+const memory_skill_body = @embedFile("mcp_skills/antfly-memory/SKILL.md");
+
+fn registerMemorySkill(alloc: std.mem.Allocator, protocol_server: *mcp.Server) !void {
+    try protocol_server.addSkill(alloc, .{
+        .path = "antfly/antfly-memory",
+        .name = "antfly-memory",
+        .description = "Use Antfly native memory: brief, recall, observe, correct and forget evidence-backed agent memory.",
+        .body = memory_skill_body,
+    });
+}
+
+// --- Elicitation for destructive tools -------------------------------------
+
+const confirm_input_key = "confirm";
+const confirm_ttl_ms: u64 = 10 * std.time.ms_per_min;
+const confirm_schema_json =
+    \\{"type":"object","properties":{"confirm":{"type":"string","title":"Confirm name","description":"Type the exact name shown in the message."}},"required":["confirm"]}
+;
+
+/// Ask the user to confirm a destructive call by typing the target's name.
+/// Returns null when the call may proceed: the client cannot elicit (legacy
+/// behavior is unchanged), or the user typed the exact name on a retry that
+/// carries a valid sealed `requestState` for this principal, tool and
+/// arguments.
+fn confirmDestructiveTool(
+    server_ptr: anytype,
+    alloc: std.mem.Allocator,
+    spec: McpToolSpec,
+    args: std.json.Value,
+    context: mcp.CallContext,
+    authenticated_identity: anytype,
+) !?mcp.ToolOutcome {
+    if (!context.canElicitForm()) {
+        if (context.input_responses != null or context.request_state != null)
+            return .{ .complete = try mcpError(alloc, "confirmation retry requires form elicitation") };
+        return null;
+    }
+    const table_name = jsonStringArg(args, "tableName") orelse return null;
+    const target_name = switch (spec.kind) {
+        .drop_index => jsonStringArg(args, "indexName") orelse return null,
+        else => table_name,
+    };
+    const purpose = switch (spec.kind) {
+        .drop_table => "confirm-drop-table",
+        .drop_index => "confirm-drop-index",
+        else => "confirm-restore",
+    };
+    const principal: []const u8 = if (authenticated_identity) |identity| (if (identity.credential_principal.len > 0) identity.credential_principal else identity.username) else "";
+    const digest = try mcp.request_state.argumentsDigest(alloc, args);
+    const sealer: mcp.request_state.Sealer = .{ .key = try server_ptr.mcpRequestStateKey(server_ptr.inferenceIo()) };
+    const expected: mcp.request_state.Claims = .{ .principal = principal, .tool = spec.name, .arguments = &digest, .purpose = purpose, .expires_at_ms = 0 };
+    const now_ms = @import("research_jobs.zig").nowMillis();
+
+    if (context.inputResponse(confirm_input_key)) |raw| {
+        const state = context.request_state orelse return .{ .complete = try mcpError(alloc, "confirmation is missing its requestState; call the tool again") };
+        sealer.open(alloc, state, expected, now_ms) catch |err| return .{ .complete = try mcpError(alloc, switch (err) {
+            error.ExpiredRequestState => "confirmation expired; nothing was changed. Call the tool again.",
+            else => "confirmation does not match this request; nothing was changed. Call the tool again.",
+        }) };
+        const response = mcp.elicitation.parseResponse(raw) orelse return .{ .complete = try mcpError(alloc, "invalid confirmation response; nothing was changed") };
+        switch (response.action) {
+            .decline, .cancel => return .{ .complete = try mcpError(alloc, "cancelled by the user; nothing was changed") },
+            .accept => {},
+        }
+        const typed = mcp.elicitation.acceptedString(response, confirm_input_key) orelse "";
+        if (!std.mem.eql(u8, std.mem.trim(u8, typed, " \t\r\n"), target_name)) {
+            return .{ .complete = try mcpError(alloc, "the typed name did not match; nothing was changed") };
+        }
+        return null;
+    }
+
+    var sealed = expected;
+    sealed.expires_at_ms = now_ms +| confirm_ttl_ms;
+    const token = try sealer.seal(alloc, sealed);
+    const message = switch (spec.kind) {
+        .drop_table => try std.fmt.allocPrint(alloc, "Drop table \"{s}\" and all of its data? This cannot be undone. Type the table name to confirm.", .{table_name}),
+        .drop_index => try std.fmt.allocPrint(alloc, "Drop index \"{s}\" on table \"{s}\"? Queries that use it will fail. Type the index name to confirm.", .{ target_name, table_name }),
+        else => try std.fmt.allocPrint(alloc, "Restore backup \"{s}\" into table \"{s}\"? Type the table name to confirm.", .{ jsonStringArg(args, "backupId") orelse "", table_name }),
+    };
+    var requests = std.json.ObjectMap.empty;
+    try requests.put(alloc, confirm_input_key, try mcp.elicitation.formRequest(alloc, message, confirm_schema_json));
+    return .{ .input_required = .{ .input_requests = .{ .object = requests }, .request_state = token } };
+}
+
+// --- Durable agent jobs as MCP tasks ---------------------------------------
+
+/// Build the native agent request from MCP arguments. `queries` wins over
+/// the `tableName` shorthand. Returns null when the arguments are unusable.
+fn agentJobBody(alloc: std.mem.Allocator, args: std.json.Value, comptime research: bool) !?std.json.Value {
+    const question = jsonStringArg(args, "query") orelse return null;
+    if (std.mem.trim(u8, question, " \t\r\n").len == 0) return null;
+    var body = std.json.ObjectMap.empty;
+    try body.put(alloc, "query", .{ .string = question });
+    if (jsonValueArg(args, "queries")) |queries| {
+        if (queries != .array) return null;
+        try body.put(alloc, "queries", queries);
+    } else if (jsonStringArg(args, "tableName")) |table| {
+        var query_obj = std.json.ObjectMap.empty;
+        try query_obj.put(alloc, "table", .{ .string = table });
+        if (!research) {
+            var full_text = std.json.ObjectMap.empty;
+            try full_text.put(alloc, "query", .{ .string = question });
+            try query_obj.put(alloc, "full_text_search", .{ .object = full_text });
+            try query_obj.put(alloc, "limit", .{ .integer = (jsonIntArg(alloc, args, "limit") catch return null) orelse 5 });
+        }
+        var queries = std.json.Array.init(alloc);
+        try queries.append(.{ .object = query_obj });
+        try body.put(alloc, "queries", .{ .array = queries });
+    } else if (!research) return null else {
+        // Research may run web-only when the deployment enables web tools.
+        try body.put(alloc, "queries", .{ .array = std.json.Array.init(alloc) });
+    }
+    const passthrough: []const []const u8 = if (research)
+        &.{ "generator", "chain", "steps", "budget", "tools", "agent_knowledge" }
+    else
+        &.{ "steps", "max_internal_iterations" };
+    for (passthrough) |field| if (jsonValueArg(args, field)) |value| try body.put(alloc, field, value);
+    return .{ .object = body };
+}
+
+fn agentJobErrorText(err: anyerror) []const u8 {
+    return switch (err) {
+        error.InlineCredentialNotAllowed => "durable agent jobs must reference credentials through the secret store, environment or server connections",
+        error.InvalidResearchState => "research_state was modified or issued by another server",
+        error.Forbidden => "forbidden",
+        error.TableNotFound, error.NotFound => "not found",
+        error.TableTopologyProtocolUpgradeRequired => "agent job storage requires a cluster upgrade",
+        error.AgentJobStateTooLarge => "agent job exceeds the storage limit",
+        error.TooManyActiveJobs => "too many active agent jobs; wait for one to finish or cancel it",
+        error.MissingGenerationConfig => "research requires a top-level generator or chain, or generators for plan, research and write",
+        else => "invalid agent request",
+    };
+}
+
+fn runAgentJobTool(
+    server_ptr: anytype,
+    alloc: std.mem.Allocator,
+    comptime kind: std.meta.Child(@TypeOf(server_ptr)).AgentJobKind,
+    args: std.json.Value,
+    context: mcp.CallContext,
+    authenticated_identity: anytype,
+) !mcp.ToolOutcome {
+    if (kind == .research and !context.canCreateTasks()) {
+        if (context.era == .modern) return .{ .requires_tasks = research_requires_tasks_text };
+        return .{ .complete = try mcpError(alloc, research_requires_tasks_text) };
+    }
+    const body = (try agentJobBody(alloc, args, kind == .research)) orelse
+        return .{ .complete = try mcpError(alloc, "invalid arguments: query is required, with queries or tableName") };
+    const created = server_ptr.createAgentJob(kind, alloc, body, authenticated_identity, context.canCreateTasks()) catch |err| switch (err) {
+        error.OutOfMemory, error.NotLeader => return err,
+        else => return .{ .complete = try mcpError(alloc, agentJobErrorText(err)) },
+    };
+    if (context.canCreateTasks()) {
+        _ = server_ptr.kickAgentJob(kind, created, authenticated_identity) catch |err| {
+            std.log.warn("agent job kick failed job={s} err={s}", .{ created.job_id, @errorName(err) });
+        };
+        // Task creation only returns a handle. The poll carries the result.
+        return .{ .task = try agentJobTask(server_ptr, alloc, kind, created) };
+    }
+    // Clients without tasks get the same durable job, run to completion now.
+    // A synchronous caller has no task id with which to resume or cancel.
+    var completed = false;
+    defer if (!completed) {
+        _ = server_ptr.cancelAgentJob(kind, alloc, created.job_id, authenticated_identity) catch |err| {
+            std.log.warn("agent job cancellation failed job={s} err={s}", .{ created.job_id, @errorName(err) });
+        };
+    };
+    try server_ptr.runAgentJobPass(kind, created.job_id, authenticated_identity, 10);
+    const finished = (try server_ptr.loadAgentJob(kind, alloc, created.job_id, authenticated_identity)) orelse created;
+    if (!finished.terminal()) return .{ .complete = try mcpError(alloc, "the agent is busy; retry shortly") };
+    completed = true;
+    return .{ .complete = try agentJobToolResult(alloc, finished) };
+}
+
+fn agentJobToolResult(alloc: std.mem.Allocator, record: anytype) !mcp.CallToolResult {
+    const json = @import("antfly-json");
+    const result_value: ?std.json.Value = if (record.result) |raw| (if (raw.len > 2) json.parseValueLosslessLeaky(alloc, raw) catch null else null) else null;
+    return switch (record.state) {
+        .succeeded => if (result_value) |value| try mcp.jsonToolResultAlloc(alloc, value) else .{ .text = "completed without a result" },
+        .cancelled => .{ .is_error = true, .text = "cancelled" },
+        else => blk: {
+            const job = try json.parseValueLosslessLeaky(alloc, try @import("research_jobs.zig").jobJson(alloc, record));
+            break :blk .{
+                .is_error = true,
+                .text = try std.fmt.allocPrint(alloc, "agent job failed: {s}", .{record.last_error orelse "unknown error"}),
+                .structured = job,
+            };
+        },
+    };
+}
+
+fn agentJobTask(server_ptr: anytype, alloc: std.mem.Allocator, kind: anytype, record: anytype) !mcp.tasks.Task {
+    const research = kind == .research;
+    const status: mcp.tasks.Status = switch (record.state) {
+        .queued, .running => .working,
+        .succeeded, .failed => .completed,
+        .cancelled => .cancelled,
+    };
+    const status_message: []const u8 = switch (record.state) {
+        .queued, .running => if (record.last_error) |err|
+            try std.fmt.allocPrint(alloc, "{s}; retrying after {s}", .{ if (research) record.phase else "retrieving", err })
+        else if (research)
+            try std.fmt.allocPrint(alloc, "phase: {s}", .{record.phase})
+        else
+            "retrieving",
+        .succeeded => "completed",
+        .failed => record.last_error orelse "failed",
+        .cancelled => "cancelled",
+    };
+    const result: ?mcp.tasks.ToolResult = if (status == .completed) blk: {
+        const called = try agentJobToolResult(alloc, record);
+        break :blk .{ .is_error = called.is_error, .text = called.text, .structured = called.structured };
+    } else null;
+    return .{
+        .task_id = try server_ptr.agentTaskIdAlloc(alloc, if (research) .research else .retrieval, record.job_id),
+        .status = status,
+        .status_message = status_message,
+        .created_at_ms = record.created_at_ms,
+        .last_updated_at_ms = record.updated_at_ms,
+        .ttl_ms = record.expires_at_ms -| record.created_at_ms,
+        .poll_interval_ms = if (research) 10_000 else 2_000,
+        .result = result,
+    };
+}
+
+/// Map the public RestoreJob view onto a task, or null when the view does
+/// not describe a job (for example a validation error body).
+fn restoreTaskFromView(server_ptr: anytype, alloc: std.mem.Allocator, view: ?std.json.Value) !?mcp.tasks.Task {
+    const value = view orelse return null;
+    if (value != .object) return null;
+    const job_id = jsonStringObjectField(value.object, "job_id") orelse return null;
+    const phase = jsonStringObjectField(value.object, "phase") orelse return null;
+    const created = (jsonIntObjectField(alloc, value.object, "created_at_ms") catch null) orelse 0;
+    const updated = (jsonIntObjectField(alloc, value.object, "updated_at_ms") catch null) orelse created;
+    const status: mcp.tasks.Status = if (std.mem.eql(u8, phase, "succeeded") or std.mem.eql(u8, phase, "failed"))
+        .completed
+    else if (std.mem.eql(u8, phase, "cancelled"))
+        .cancelled
+    else
+        .working;
+    const failed = std.mem.eql(u8, phase, "failed");
+    const expires = if (value.object.get("expires_at_ms")) |expiry|
+        if (expiry == .null) null else try jsonIntObjectField(alloc, value.object, "expires_at_ms")
+    else
+        null;
+    return .{
+        .task_id = try server_ptr.agentTaskIdAlloc(alloc, .restore, job_id),
+        .status = status,
+        .status_message = if (failed) jsonStringObjectField(value.object, "error") orelse "restore failed" else try std.fmt.allocPrint(alloc, "restore {s}", .{phase}),
+        .created_at_ms = @intCast(@max(created, 0)),
+        .last_updated_at_ms = @intCast(@max(updated, 0)),
+        .ttl_ms = if (expires) |end| @intCast(@max(end -| created, 0)) else null,
+        .poll_interval_ms = 5_000,
+        .result = if (status == .completed) .{
+            .is_error = failed,
+            .text = try stringifyJsonValue(alloc, value),
+            .structured = value,
+        } else null,
+    };
+}
+
+/// Task lookups for one authenticated request. Every lookup is scoped to
+/// the caller: another principal's task reads as unknown.
+fn AgentTaskProvider(comptime Server: type, comptime Identity: type) type {
+    return struct {
+        server: Server,
+        identity: Identity,
+
+        const ServerType = std.meta.Child(Server);
+
+        fn iface(self: *@This()) mcp.TaskProvider {
+            return .{ .ptr = self, .get_fn = get, .update_fn = update, .cancel_fn = cancel };
+        }
+
+        fn agentKind(kind: ServerType.AgentTaskKind) ?ServerType.AgentJobKind {
+            return switch (kind) {
+                .research => .research,
+                .retrieval => .retrieval,
+                .restore => null,
+            };
+        }
+
+        fn get(ptr: *anyopaque, alloc: std.mem.Allocator, task_id: []const u8) !?mcp.tasks.Task {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const parsed = ServerType.parseAgentTaskId(task_id) orelse return null;
+            if (agentKind(parsed.kind)) |kind| {
+                const record = (try self.server.loadAgentJob(kind, alloc, parsed.job_id, self.identity)) orelse return null;
+                // The poll is the owner's authenticated request: let the
+                // server run the next pass under these grants.
+                const kick = self.server.kickAgentJob(kind, record, self.identity) catch |err| blk: {
+                    std.log.warn("agent job kick failed job={s} err={s}", .{ record.job_id, @errorName(err) });
+                    break :blk .not_needed;
+                };
+                const current = if (kick == .ran_inline)
+                    (try self.server.loadAgentJob(kind, alloc, parsed.job_id, self.identity)) orelse return null
+                else
+                    record;
+                return try agentJobTask(self.server, alloc, kind, current);
+            }
+            return try self.restoreTask(alloc, parsed.job_id, false);
+        }
+
+        fn restoreTask(self: *@This(), alloc: std.mem.Allocator, raw_id: []const u8, cancel_job: bool) !?mcp.tasks.Task {
+            const job_id = std.fmt.parseUnsigned(u64, raw_id, 10) catch return null;
+            if (self.identity) |identity| {
+                if (!(try self.server.restoreJobAllowed(alloc, identity, job_id))) return null;
+            }
+            var response = try self.server.handlePublicRestoreJob(job_id, cancel_job);
+            defer response.deinit(self.server.alloc);
+            if (response.status == 404) return null;
+            if (response.status < 200 or response.status >= 300) return error.RestoreJobUnavailable;
+            const view = try @import("antfly-json").parseValueLosslessLeaky(alloc, try alloc.dupe(u8, response.body));
+            return try restoreTaskFromView(self.server, alloc, view);
+        }
+
+        fn update(ptr: *anyopaque, alloc: std.mem.Allocator, task_id: []const u8, _: std.json.Value) !bool {
+            // Antfly tasks never ask for input; acknowledge known tasks only.
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const parsed = ServerType.parseAgentTaskId(task_id) orelse return false;
+            if (agentKind(parsed.kind)) |kind| return (try self.server.loadAgentJob(kind, alloc, parsed.job_id, self.identity)) != null;
+            return (try self.restoreTask(alloc, parsed.job_id, false)) != null;
+        }
+
+        fn cancel(ptr: *anyopaque, alloc: std.mem.Allocator, task_id: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const parsed = ServerType.parseAgentTaskId(task_id) orelse return false;
+            if (agentKind(parsed.kind)) |kind| return (try self.server.cancelAgentJob(kind, alloc, parsed.job_id, self.identity)) != null;
+            return (try self.restoreTask(alloc, parsed.job_id, true)) != null;
+        }
+    };
 }
 
 fn mcpToolVisibleForIdentity(spec: McpToolSpec, authenticated_identity: anytype) bool {

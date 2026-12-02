@@ -25,12 +25,13 @@ const Mutation = @import("../api/types.zig").DocumentMutation;
 
 pub const Overlay = struct {
     alloc: A,
-    by_id: std.StringHashMapUnmanaged(Mutation) = .empty,
+    by_id: std.StringHashMapUnmanaged(VersionedMutation) = .empty,
     ordered: []const []const u8 = &.{},
     cutoff: u64,
     bytes: usize = 0,
     max_bytes: usize = 0,
     resolver: ?BodyResolver = null,
+    const VersionedMutation = struct { mutation: Mutation, lsn: u64 };
     pub const BodyResolver = struct { ptr: *anyopaque, resolve: *const fn (*anyopaque, A, []const u8) anyerror![]u8 };
     pub const Lookup = union(enum) { unchanged, deleted, present: []const u8 };
 
@@ -54,7 +55,7 @@ pub const Overlay = struct {
             if (record.lsn != published_lsn + i + 1) return error.InvalidWal;
             // Charge every admitted mutation before decoding. A chain of
             // updates cannot hide unbounded parsing/allocator work.
-            self.bytes = std.math.add(usize, self.bytes, record.payload.len + @sizeOf(Mutation) + 64) catch return error.WalReadBudgetExceeded;
+            self.bytes = std.math.add(usize, self.bytes, record.payload.len + @sizeOf(VersionedMutation) + 64) catch return error.WalReadBudgetExceeded;
             if (self.bytes > self.max_bytes) return error.WalReadBudgetExceeded;
             var mutation = try codec.decodeMutationAlloc(alloc, record.payload);
             if (mutation.kind == .catalog) {
@@ -66,12 +67,12 @@ pub const Overlay = struct {
             if (old.found_existing) {
                 // Keep the map's existing owned key stable while replacing its
                 // value. The incoming duplicate identity is not retained.
-                const key = old.value_ptr.doc_id;
+                const key = old.value_ptr.mutation.doc_id;
                 alloc.free(mutation.doc_id);
-                if (old.value_ptr.body) |body| alloc.free(body);
+                if (old.value_ptr.mutation.body) |body| alloc.free(body);
                 mutation.doc_id = key;
             }
-            old.value_ptr.* = mutation;
+            old.value_ptr.* = .{ .mutation = mutation, .lsn = record.lsn };
         }
         const ordered = try alloc.alloc([]const u8, self.by_id.count());
         alloc.free(self.ordered);
@@ -91,33 +92,35 @@ pub const Overlay = struct {
         var copy = Overlay{ .alloc = alloc, .cutoff = self.cutoff, .bytes = self.bytes, .max_bytes = max_bytes, .resolver = resolver };
         errdefer copy.deinit();
         var it = self.by_id.valueIterator();
-        while (it.next()) |mutation| {
+        while (it.next()) |entry| {
+            const mutation = entry.mutation;
             const id = try alloc.dupe(u8, mutation.doc_id);
             errdefer alloc.free(id);
             const body = if (mutation.body) |bytes| try alloc.dupe(u8, bytes) else null;
             errdefer if (body) |bytes| alloc.free(bytes);
-            try copy.by_id.put(alloc, id, .{ .kind = mutation.kind, .doc_id = id, .body = body });
+            try copy.by_id.put(alloc, id, .{ .mutation = .{ .kind = mutation.kind, .doc_id = id, .body = body }, .lsn = entry.lsn });
         }
         const ordered = try alloc.alloc([]const u8, self.ordered.len);
         copy.ordered = ordered;
-        for (self.ordered, ordered) |id, *key| key.* = copy.by_id.get(id).?.doc_id;
+        for (self.ordered, ordered) |id, *key| key.* = copy.by_id.get(id).?.mutation.doc_id;
         return copy;
     }
     pub fn retainedBytes(self: *const Overlay) usize {
-        var bytes = self.ordered.len * @sizeOf([]const u8) + self.by_id.capacity() * (@sizeOf(Mutation) + @sizeOf([]const u8) + 32);
+        var bytes = self.ordered.len * @sizeOf([]const u8) + self.by_id.capacity() * (@sizeOf(VersionedMutation) + @sizeOf([]const u8) + 32);
         var it = self.by_id.valueIterator();
-        while (it.next()) |mutation| bytes += mutation.doc_id.len + if (mutation.body) |body| body.len else @as(usize, 0);
+        while (it.next()) |entry| bytes += entry.mutation.doc_id.len + if (entry.mutation.body) |body| body.len else @as(usize, 0);
         return bytes;
     }
     pub fn deinit(self: *Overlay) void {
         self.alloc.free(self.ordered);
         var it = self.by_id.valueIterator();
-        while (it.next()) |mutation| mutation.deinit(self.alloc);
+        while (it.next()) |entry| entry.mutation.deinit(self.alloc);
         self.by_id.deinit(self.alloc);
         self.* = undefined;
     }
     pub fn lookup(self: *Overlay, id: []const u8) !Lookup {
-        const mutation = self.by_id.getPtr(id) orelse return .unchanged;
+        const entry = self.by_id.getPtr(id) orelse return .unchanged;
+        const mutation = &entry.mutation;
         if (mutation.kind == .delete) return .deleted;
         if (mutation.kind == .checkpoint or (mutation.kind == .enriched or mutation.kind == .prepared)) {
             const raw = mutation.body orelse return error.InvalidDocumentBody;

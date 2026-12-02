@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -16,14 +15,15 @@
 
 """Black-box stream contracts; real native extraction lives in sources' E2E test."""
 
+import io
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 
@@ -39,16 +39,41 @@ class NativeStreams(unittest.TestCase):
         self.index_timestamp = {"indexed_at": 1793740000}
         self.wrong_field = False
         self.requests = []
+        self.hint_status = 200
+        self.hint_parent = None
+        self.parent_filter_status = 200
+        self.ignore_parent_filter = False
+        self.filtered_snapshot = "retained-1"
+        self.parent_ids = ["recording"]
         self.readers = ["user:self"]
         owner = self
+
+        def project(records, body):
+            if "fields" not in body:
+                return
+            for row in records:
+                projected = {}
+                for path in body["fields"]:
+                    value = row["_source"]
+                    parts = path.split(".")
+                    for part in parts:
+                        if not isinstance(value, dict) or part not in value:
+                            break
+                        value = value[part]
+                    else:
+                        target = projected
+                        for part in parts[:-1]:
+                            target = target.setdefault(part, {})
+                        target[parts[-1]] = value
+                row["_source"] = projected
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
 
-            def reply(self, body):
+            def reply(self, body, status=200):
                 raw = json.dumps(body).encode()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -106,18 +131,36 @@ class NativeStreams(unittest.TestCase):
                 if owner.binary:
                     parent["content"] = {"resource": {"type": "source"}}
                 children = body.get("hierarchy", {}).get("children")
-                if children is None:
-                    records = (
-                        []
-                        if body.get("search_after")
-                        else [
+                if "full_text_search" in body:
+                    if owner.hint_status != 200:
+                        self.reply({"error": "index unavailable"}, owner.hint_status)
+                        return
+                    hits = []
+                    if owner.hint_parent:
+                        # Stale lexical text must never satisfy the exact matcher.
+                        hits.append(
                             {
-                                "_id": "recording",
-                                "_sort": ["recording"],
-                                "_source": parent,
+                                "hierarchy": {"parent_doc_key": owner.hint_parent},
+                                "_source": {"text": "fabricated"},
                             }
-                        ]
-                    )
+                        )
+                    self.reply({"responses": [{"status": 200, "hits": {"hits": hits}}]})
+                    return
+                if children is None:
+                    if "filter_query" in body and owner.parent_filter_status != 200:
+                        self.reply(
+                            {"error": "filtered lookup failed"},
+                            owner.parent_filter_status,
+                        )
+                        return
+                    after = (body.get("search_after") or [""])[0]
+                    ids = body.get("filter_query", {}).get("ids")
+                    records = [
+                        {"_id": key, "_sort": [key], "_source": parent}
+                        for key in owner.parent_ids
+                        if key > after
+                        and (ids is None or owner.ignore_parent_filter or key in ids)
+                    ][: body["limit"]]
                     query = json.dumps(body.get("query"))
                     if (
                         owner.binary
@@ -125,28 +168,17 @@ class NativeStreams(unittest.TestCase):
                         and "content.resource.type" not in query
                     ):
                         records = []
-                    if "fields" in body:
-                        projected = {}
-                        for path in body["fields"]:
-                            value = parent
-                            parts = path.split(".")
-                            for part in parts:
-                                if not isinstance(value, dict) or part not in value:
-                                    break
-                                value = value[part]
-                            else:
-                                target = projected
-                                for part in parts[:-1]:
-                                    target = target.setdefault(part, {})
-                                target[parts[-1]] = value
-                        for row in records:
-                            row["_source"] = projected
+                    project(records, body)
                     self.reply(
                         {
                             "responses": [
                                 {
                                     "status": 200,
-                                    "remote_snapshot": "retained-1",
+                                    "remote_snapshot": (
+                                        owner.filtered_snapshot
+                                        if ids is not None
+                                        else "retained-1"
+                                    ),
                                     "hits": {"hits": records},
                                 }
                             ]
@@ -184,9 +216,12 @@ class NativeStreams(unittest.TestCase):
                         ["Tuesday arrived", "meeting started", "Tuesday ended"]
                     )
                 ]
-                if artifact == "summary":
+                if "recording" not in children["parent"]["ids"]:
+                    records = []
+                if artifact == "summary" and records:
                     records = records[:1]
                     records[0]["_source"] = {"$": "Tuesday summary"}
+                project(records, body)
                 cursor = body.get("search_after")
                 start = int(cursor[1].split("-")[-1]) + 1 if cursor else 0
                 self.reply(
@@ -259,13 +294,163 @@ class NativeStreams(unittest.TestCase):
         self.thread.join()
         self.tmp.cleanup()
 
-    def run_grep(self, pattern, *flags):
+    def cli(self, pattern, *flags):
         return subprocess.run(
-            [BINARY, "--table-config", str(self.config), "--json", *flags, pattern],
+            [BINARY, "--table-config", str(self.config), *flags, pattern],
+            check=False,
             capture_output=True,
             text=True,
             timeout=20,
         )
+
+    def run_grep(self, pattern, *flags):
+        return self.cli(pattern, "--json", *flags)
+
+    def quiet(self, pattern, *flags):
+        return self.cli(pattern, "-q", *flags)
+
+    def test_quiet_lexical_hit_verifies_canonical_members_and_coverage(self):
+        self.parent_ids = ["earlier", "recording"]
+        self.hint_parent = "recording"
+        self.complete = False
+        result = self.quiet("Tuesday")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        posts = [b for method, b in self.requests if method == "POST"]
+        self.assertEqual(
+            posts[0]["full_text_search"], {"match": "Tuesday", "field": "text"}
+        )
+        self.assertEqual(posts[0]["limit"], 1)
+        self.assertEqual(posts[0]["hierarchy"], {})
+        self.assertEqual(posts[0]["fields"], [])
+        self.assertEqual(posts[1]["filter_query"]["ids"], ["recording"])
+        self.assertEqual(
+            posts[2]["hierarchy"]["children"]["parent"]["ids"], ["recording"]
+        )
+        self.assertEqual(posts[2]["remote_snapshot"], "retained-1")
+        self.assertEqual(len(posts), 3)
+
+    def test_quiet_phrase_candidate_still_checks_the_entire_pattern(self):
+        self.hint_parent = "recording"
+        for phrase, code in [("TUESDAY ARRIVED", 0), ("TUESDAY FAKE", 1)]:
+            with self.subTest(phrase=phrase):
+                self.requests.clear()
+                result = self.quiet(phrase, "-Fi")
+                self.assertEqual(result.returncode, code, result.stderr)
+                hint = next(b for method, b in self.requests if method == "POST")
+                self.assertEqual(
+                    hint["full_text_search"], {"match": "TUESDAY", "field": "text"}
+                )
+
+        self.requests.clear()
+        result = self.quiet("Tuesday.*arrived")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hint = next(b for method, b in self.requests if method == "POST")
+        self.assertIn(hint["full_text_search"]["match"], ("Tuesday", "arrived"))
+
+    def test_quiet_lexical_fallback_and_access(self):
+        self.parent_ids = ["earlier", "recording"]
+        for hint, query, code in [
+            (None, "Tuesday", 0),
+            ("earlier", "Tuesday", 0),
+            ("recording", "fabricated", 1),
+            ("missing", "Tuesday", 0),
+        ]:
+            with self.subTest(hint=hint, query=query):
+                self.requests.clear()
+                self.hint_parent = hint
+                result = self.quiet(query)
+                self.assertEqual(result.returncode, code, result.stderr)
+                posts = [b for method, b in self.requests if method == "POST"]
+                self.assertIn("full_text_search", posts[0])
+                parents = [b for b in posts[1:] if "hierarchy" not in b]
+                self.assertTrue(any("filter_query" not in b for b in parents))
+                if hint:
+                    self.assertEqual(parents[1]["remote_snapshot"], "retained-1")
+        self.hint_parent = "recording"
+        self.readers = ["someone-else"]
+        self.requests.clear()
+        self.assertEqual(self.quiet("Tuesday").returncode, 1)
+        self.assertFalse(
+            any(
+                "children" in b.get("hierarchy", {})
+                for m, b in self.requests
+                if m == "POST"
+            )
+        )
+
+    def test_quiet_index_probe_is_optional_and_preserves_query_scope(self):
+        self.hint_status = 422
+        self.assertEqual(self.quiet("Tuesday").returncode, 0)
+        self.hint_status = 403
+        self.requests.clear()
+        denied = self.quiet("Tuesday")
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("IndexAuthorizationFailed", denied.stderr)
+        self.assertEqual(sum(m == "POST" for m, _ in self.requests), 1)
+        for flags in [
+            ("--table-filter", '{"ids":["recording"]}'),
+            ("--max-requests", "7"),
+        ]:
+            self.requests.clear()
+            result = self.quiet("Tuesday", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(
+                any("full_text_search" in b for m, b in self.requests if m == "POST")
+            )
+
+    def test_quiet_parent_lookup_capability_and_authorization(self):
+        self.hint_parent = "recording"
+        for status, expected in [(422, 0), (403, 2)]:
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.parent_filter_status = status
+                result = self.quiet("Tuesday")
+                self.assertEqual(result.returncode, expected, result.stderr)
+                posts = [b for m, b in self.requests if m == "POST"]
+                self.assertEqual(posts[1]["filter_query"], {"ids": ["recording"]})
+                if status == 403:
+                    self.assertIn("IndexAuthorizationFailed", result.stderr)
+                    self.assertEqual(len(posts), 2)
+                else:
+                    self.assertNotIn("filter_query", posts[2])
+
+    def test_quiet_unusable_filtered_parent_page_resumes_from_the_start(self):
+        self.parent_ids = ["earlier", "recording"]
+        self.hint_parent = "recording"
+        for ignore, snapshot in [(True, "retained-1"), (False, None)]:
+            with self.subTest(ignore=ignore, snapshot=snapshot):
+                self.requests.clear()
+                self.ignore_parent_filter = ignore
+                self.filtered_snapshot = snapshot
+                result = self.quiet("Tuesday")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                posts = [b for m, b in self.requests if m == "POST"]
+                self.assertEqual(posts[1]["filter_query"], {"ids": ["recording"]})
+                self.assertNotIn("filter_query", posts[2])
+                self.assertNotIn("search_after", posts[2])
+                self.assertEqual(posts[2].get("remote_snapshot"), snapshot)
+
+    def test_quiet_parent_request_exceeding_page_memory_falls_back(self):
+        config = json.loads(self.config.read_text())
+        config["max_page_memory"] = 64 * 1024
+        self.config.write_text(json.dumps(config))
+        # The borrowed key fits in a response. Encoding it into a filtered
+        # query can still exhaust the bounded request allocator.
+        self.hint_parent = "k" * (48 * 1024)
+        result = self.quiet("Tuesday")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        posts = [b for m, b in self.requests if m == "POST"]
+        self.assertIn("full_text_search", posts[0])
+        self.assertTrue(
+            any("hierarchy" not in b and "filter_query" not in b for b in posts)
+        )
+
+    def test_quiet_explicit_request_budget_preserves_exhaustive_miss(self):
+        # One readiness check at each end, three parent pages and five member pages.
+        self.parent_ids = ["earlier", "recording"]
+        result = self.quiet("absent", "--max-requests", "10")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(self.requests), 10)
 
     def test_pagination_identity_and_boundaries(self):
         result = self.run_grep("Tuesday")
@@ -289,6 +474,128 @@ class NativeStreams(unittest.TestCase):
                 if body.get("hierarchy")
             )
         )
+
+    def test_member_query_errors_stop_without_recapturing(self):
+        handler = self.server.RequestHandlerClass
+        original = handler.do_POST
+        requests = []
+
+        def post(request):
+            raw = request.rfile.read(int(request.headers["Content-Length"]))
+            body = json.loads(raw)
+            requests.append(body)
+            if body.get("hierarchy", {}).get("children"):
+                self.assertEqual(body["remote_snapshot"], "retained-1")
+                if enveloped:
+                    request.reply({"responses": [{"status": status, "error": code}]})
+                else:
+                    request.reply({"error": code}, status)
+                return
+            request.rfile = io.BytesIO(raw)
+            return original(request)
+
+        handler.do_POST = post
+        for enveloped in (True, False):
+            for status, code, expected in (
+                (409, "retained_query_snapshot_unavailable", "IndexSnapshotExpired"),
+                (409, "document_artifact_publication_failed", "IndexQueryFailed"),
+                (403, "forbidden", "IndexAuthorizationFailed"),
+            ):
+                with self.subTest(enveloped=enveloped, code=code):
+                    requests.clear()
+                    result = self.run_grep("absent")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertFalse(
+                        json.loads(result.stdout.splitlines()[-1])["stats"][
+                            "scan_complete"
+                        ]
+                    )
+                    self.assertEqual(len(requests), 2)
+
+    def test_location_projection_preserves_member_location(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["tables"][0]["streams"][0]["location_projection"] = [
+            "start_time_ms",
+        ]
+        self.config.write_text(json.dumps(cfg))
+        result = self.run_grep("Tuesday")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        children = [
+            body
+            for method, body in self.requests
+            if method == "POST" and body.get("hierarchy", {}).get("children")
+        ]
+        self.assertTrue(children)
+        for body in children:
+            self.assertEqual(
+                body["fields"],
+                ["text", "provenance.start_time_ms"],
+            )
+        locations = [
+            row["source"]["location"]
+            for row in map(json.loads, result.stdout.splitlines())
+            if row["type"] == "match"
+        ]
+        self.assertEqual(locations, [{"start_time_ms": 0}, {"start_time_ms": 2000}])
+
+    def test_member_cursor_keeps_negotiated_page_size(self):
+        cfg = json.loads(self.config.read_text())
+        self.parent_ids = [f"recording-{n}" for n in range(9)]
+        cfg.update(page_size=8, max_response_bytes=4096)
+        self.config.write_text(json.dumps(cfg))
+        handler = self.server.RequestHandlerClass
+        original = handler.do_POST
+        sizes = []
+
+        def post(request):
+            raw = request.rfile.read(int(request.headers["Content-Length"]))
+            body = json.loads(raw)
+            if not body.get("hierarchy", {}).get("children"):
+                request.rfile = io.BytesIO(raw)
+                return original(request)
+            parent_id = body["hierarchy"]["children"]["parent"]["ids"][0]
+            size = body["limit"]
+            sizes.append(size)
+            start = (
+                int(body["search_after"][0].split(":")[-1]) + 1
+                if "search_after" in body
+                else 0
+            )
+            hits = []
+            for i in range(start, min(start + size, 16)):
+                key = f"{parent_id}:{i:03}"
+                hits.append(
+                    {
+                        "_id": key,
+                        "_sort": [key, key],
+                        "_source": {"text": "x" * 1050},
+                        "hierarchy": {
+                            "parent_doc_key": parent_id,
+                            "artifact": {"name": "speech", "revision": "1"},
+                        },
+                    }
+                )
+            request.reply(
+                {
+                    "responses": [
+                        {
+                            "status": 200,
+                            "remote_snapshot": "retained-1",
+                            "hits": {"hits": hits},
+                        }
+                    ]
+                }
+            )
+
+        handler.do_POST = post
+        result = self.run_grep("absent")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout.splitlines()[-1])["stats"]["files"], 32
+        )
+        self.assertEqual(sizes[:3], [8, 4, 2])
+        self.assertTrue(all(size == 2 for size in sizes[3:]), sizes)
 
     def test_native_stream_accepts_unknown_index_timestamp(self):
         self.index_timestamp = {}
@@ -333,12 +640,7 @@ class NativeStreams(unittest.TestCase):
             config["tables"][0]["streams"] = [source] + extra
             self.config.write_text(json.dumps(config))
             for flags in [[], ["--json"]]:
-                result = subprocess.run(
-                    [BINARY, "--table-config", str(self.config), *flags, "Tuesday"],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
+                result = self.cli("Tuesday", *flags)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("NativeArtifactStreamRequired", result.stderr)
         queries = [
@@ -448,12 +750,7 @@ class NativeStreams(unittest.TestCase):
         }
         self.config.write_text(json.dumps(config))
         # Plain output enables candidate pruning; JSON mode deliberately does not.
-        result = subprocess.run(
-            [BINARY, "--table-config", str(self.config), "Tuesday"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        result = self.cli("Tuesday")
         self.assertEqual(result.returncode, 0, result.stderr)
         parents = [
             body

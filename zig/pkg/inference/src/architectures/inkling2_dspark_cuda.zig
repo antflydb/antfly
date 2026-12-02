@@ -49,7 +49,6 @@ const argmax_tile = 4096;
 const LayerWeight = enum { context_norm, input_norm, post_norm, q_norm, k_norm, context_k_norm, q, k, v, context_k, context_v, attention_out, gate, up, down };
 const HeadWeight = enum { mask, norm, context_norm, rnn, rnn_bias, previous, latent_out, latent_bias };
 const Temp = enum {
-    context_mix,
     context_rnn,
     residual,
     normed,
@@ -122,10 +121,6 @@ fn decodeBf16(bytes: []const u8, i: usize) f32 {
     return @bitCast(@as(u32, std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)) << 16);
 }
 
-fn alloc(ctx: *Context, len: usize) !DeviceBuffer {
-    return DeviceBuffer.allocWithPurpose(ctx, len, .command_workspace);
-}
-
 const feature_stage_count = 4;
 
 pub const Draft = struct {
@@ -138,11 +133,14 @@ pub const Draft = struct {
     taps: [3]u8,
     capacity: u32 = 0,
     max_capacity: u32,
+    feature_bank: DeviceBuffer = .{},
+    context_mix: DeviceBuffer = .{},
     stage: [feature_stage_count]DeviceBuffer = @splat(.{}),
     mix_weights: [4][4]f32 = undefined,
     layers: [num_layers]Buffers(LayerWeight) = @splat(@splat(.{})),
     kv: [num_layers][2]DeviceBuffer = @splat(@splat(.{})),
     head: Buffers(HeadWeight) = @splat(.{}),
+    command_workspace: DeviceBuffer = .{},
     temps: Buffers(Temp) = @splat(.{}),
     folded: DeviceBuffer = .{},
     fold_bias: DeviceBuffer = .{},
@@ -257,7 +255,6 @@ pub const Draft = struct {
         }
         const vocab: usize = shared.padded_vocab;
         const work_bytes: std.EnumArray(Temp, usize) = .init(.{
-            .context_mix = 0,
             .context_rnn = 2 * width * 2,
             .residual = block_rows * width * 2,
             .normed = block_rows * width * 2,
@@ -276,9 +273,9 @@ pub const Draft = struct {
             .token = 4 * block_rows,
             .blas = 8 * 1024 * 1024,
         });
-        for (std.enums.values(Temp)) |key| {
-            if (key != .context_mix) self.temps[@backingInt(key)] = try alloc(ctx, work_bytes.get(key));
-        }
+        const storage = try buffer.WorkspaceLayout(Temp).init(work_bytes);
+        self.command_workspace = try DeviceBuffer.allocWithPurpose(ctx, storage.bytes, .command_workspace);
+        self.temps = try storage.bind(self.command_workspace);
         self.result = try buffer.HostBuffer.alloc(ctx, 4 * block_rows);
         self.folded = try DeviceBuffer.allocWithPurpose(ctx, vocab * rank * 2, .model_cache);
         self.fold_bias = try DeviceBuffer.allocWithPurpose(ctx, vocab * 2, .model_cache);
@@ -292,13 +289,15 @@ pub const Draft = struct {
     }
 
     pub fn beginRequest(self: *Draft, capacity: u32, feature_rows: u32) !void {
-        std.debug.assert(self.capacity == 0);
+        if (self.capacity != 0) return error.InvalidInkling2DraftContext;
         if (capacity == 0 or capacity > self.max_capacity or feature_rows == 0)
             return error.InvalidInkling2Context;
         const ctx = self.ctx;
         errdefer self.endRequest();
-        for (&self.stage) |*plane| plane.* = try alloc(ctx, @as(usize, feature_rows) * width * 2);
-        self.temps[@backingInt(Temp.context_mix)] = try alloc(ctx, @as(usize, feature_rows) * width * 2);
+        const bytes = @as(usize, feature_rows) * width * 2;
+        self.feature_bank = try DeviceBuffer.allocWithPurpose(ctx, requestWorkspaceBytes(feature_rows), .command_workspace);
+        for (&self.stage, 0..) |*plane, i| plane.* = try self.feature_bank.borrowRange(i * bytes, bytes);
+        self.context_mix = try self.feature_bank.borrowRange(feature_stage_count * bytes, bytes);
         for (&self.kv) |*layer| for (layer) |*plane| {
             plane.* = try DeviceBuffer.allocWithPurpose(ctx, requestKvBytes(capacity) / (num_layers * 2), .kv_state);
         };
@@ -315,8 +314,9 @@ pub const Draft = struct {
 
     pub fn endRequest(self: *Draft) void {
         for (&self.kv) |*layer| for (layer) |*plane| plane.free(self.ctx);
-        for (&self.stage) |*plane| plane.free(self.ctx);
-        self.temps[@backingInt(Temp.context_mix)].free(self.ctx);
+        self.stage = @splat(.{});
+        self.context_mix = .{};
+        self.feature_bank.free(self.ctx);
         self.capacity = 0;
         self.position = 0;
         self.rnn_side = 0;
@@ -324,7 +324,7 @@ pub const Draft = struct {
 
     pub fn deinit(self: *Draft) void {
         const ctx = self.ctx;
-        ctx.synchronize() catch {};
+        ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         self.program.deinit(ctx);
         self.mix.deinit(ctx);
         self.result.free(ctx);
@@ -332,7 +332,7 @@ pub const Draft = struct {
         self.fold_bias.free(ctx);
         self.folded.free(ctx);
         self.endRequest();
-        for (&self.temps) |*value| value.free(ctx);
+        self.command_workspace.free(ctx);
         for (&self.head) |*value| value.free(ctx);
         for (&self.layers) |*layer| for (layer) |*value| value.free(ctx);
     }
@@ -384,7 +384,7 @@ pub const Draft = struct {
     pub fn stageContext(self: *Draft, blas: *Blas, start: u32, count: u32) !void {
         if (start != self.position or count == 0 or count > self.capacity - start or
             @as(usize, count) * width * 2 > self.stage[0].len) return error.InvalidInkling2DraftContext;
-        const mix = self.get(.context_mix);
+        const mix = self.context_mix;
         for (0..num_layers) |i| {
             try self.mixFeatures(mix, 0, count, i, self.layerWeight(i, .context_norm));
             const k = rows(self.kv[i][0], start, count, kv_width);

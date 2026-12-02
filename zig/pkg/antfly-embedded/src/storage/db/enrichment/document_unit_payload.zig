@@ -19,6 +19,39 @@ const std = @import("std");
 const extraction = @import("document_extraction.zig");
 const fingerprints = @import("document_unit_fingerprint.zig");
 const Allocator = std.mem.Allocator;
+const documents = @import("antfly_documents");
+
+/// Only the new structure omits absent fields. Existing metadata still emits
+/// the explicit nulls that older unit readers authenticate.
+fn Compact(comptime T: type) type {
+    return struct {
+        value: T,
+        pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+            const previous = jw.options.emit_null_optional_fields;
+            jw.options.emit_null_optional_fields = false;
+            defer jw.options.emit_null_optional_fields = previous;
+            try jw.write(self.value);
+        }
+    };
+}
+
+const PublishedTables = union(enum) {
+    native: []const u8,
+    transcription: []const documents.types.Table,
+    absent,
+
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        switch (self) {
+            .native => |value| {
+                try jw.beginWriteRaw();
+                try jw.writer.writeAll(value);
+                jw.endWriteRaw();
+            },
+            .transcription => |value| try jw.write(Compact([]const documents.types.Table){ .value = value }),
+            .absent => try jw.write(null),
+        }
+    }
+};
 
 pub const Route = struct {
     range_id: []const u8,
@@ -34,11 +67,35 @@ pub const Route = struct {
         } else return error.InvalidDocumentExtractionManifest;
     }
 };
+/// Publication promotes bounded windows before the manifest. A retry may
+/// therefore encounter a successor of a descriptor from the observed state.
+/// Bind that transition to both fingerprints and the exact source generation.
+pub const RepairPublication = struct {
+    generation: u64,
+    source_fingerprint: []const u8,
+
+    fn transition(self: @This(), parent: []const u8, successor: []const u8) [64]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var generation: [8]u8 = undefined;
+        std.mem.writeInt(u64, &generation, self.generation, .little);
+        hash.update(&generation);
+        hash.update(self.source_fingerprint);
+        hash.update("\x00");
+        hash.update(parent);
+        hash.update("\x00");
+        hash.update(successor);
+        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    }
+};
+
+pub const RepairTransition = struct { publication: RepairPublication, parent: []const u8 };
+
 pub const Identity = struct {
     document: []const u8,
     producer: []const u8,
     unit: []const u8,
     fingerprint: ?[]const u8 = null,
+    repair_publication: ?RepairPublication = null,
 };
 pub const Owned = struct {
     arena: std.heap.ArenaAllocator,
@@ -109,7 +166,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const owned = arena.allocator();
-    const value = std.json.parseFromSliceLeaky(std.json.Value, owned, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, owned, raw, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionManifest,
     };
@@ -128,6 +185,15 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     if (version == .v5 and (object.contains("ocr_render_policy") or provenance.contains("ocr_render_policy"))) return error.InvalidDocumentExtractionManifest;
     var unit: extraction.Unit = .{ .unit_id = undefined, .unit_type = undefined, .text = undefined, .method = undefined };
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types, @typeInfo(extraction.Unit).@"struct".field_attrs) |reflected_name, field_type, field_attrs| {
+        if (comptime std.mem.eql(u8, reflected_name, "tables_json")) {
+            if (!unitFromOcr(provenance)) {
+                if (object.get("tables")) |tables| if (tables != .null) {
+                    if (tables != .array) return error.InvalidDocumentExtractionManifest;
+                    unit.tables_json = try std.json.Stringify.valueAlloc(owned, tables, .{});
+                };
+            }
+            continue;
+        }
         const root = comptime std.mem.eql(u8, reflected_name, "unit_id") or std.mem.eql(u8, reflected_name, "unit_type") or std.mem.eql(u8, reflected_name, "text");
         if (root and provenance.contains(reflected_name)) return error.InvalidDocumentExtractionManifest;
         const selected = (if (root) object else provenance).get(reflected_name);
@@ -145,7 +211,11 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     try validateCoordinates(unit);
     try validateFormatMirrors(object, provenance, unit, version);
     if (!try fingerprints.matchesPersistedFingerprint(owned, unit, fingerprint)) return error.InvalidDocumentExtractionManifest;
-    if (expected.fingerprint) |declared| if (!std.mem.eql(u8, fingerprint, declared)) return error.InvalidDocumentExtractionManifest;
+    if (expected.fingerprint) |declared| if (!std.mem.eql(u8, fingerprint, declared)) {
+        const repair = expected.repair_publication orelse return error.InvalidDocumentExtractionManifest;
+        const stamp = try string(object, "_artifact_repair_transition");
+        if (!std.mem.eql(u8, stamp, &repair.transition(declared, fingerprint))) return error.InvalidDocumentExtractionManifest;
+    };
     const route: Route = .{
         .range_id = try string(object, "_artifact_range_id"),
         .route_status = try string(object, "_artifact_route_status"),
@@ -153,6 +223,11 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     };
     try route.validate();
     return .{ .arena = arena, .unit = unit, .fingerprint = fingerprint, .route = route };
+}
+
+fn unitFromOcr(provenance: std.json.ObjectMap) bool {
+    const used = provenance.get("ocr_used") orelse return false;
+    return used == .bool and used.bool;
 }
 
 fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.ObjectMap, unit: extraction.Unit, version: fingerprints.PersistedVersion) !void {
@@ -171,11 +246,15 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
     }
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types) |reflected_name, field_type| {
         const excluded = comptime std.mem.eql(u8, reflected_name, "unit_id") or std.mem.eql(u8, reflected_name, "unit_type") or
-            std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
+            std.mem.eql(u8, reflected_name, "tables_json") or std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
-            if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
-                if (version == .v6 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
+            if (comptime std.mem.eql(u8, reflected_name, "reader_model") or std.mem.eql(u8, reflected_name, "reader_revision")) {
+                if (format.get(reflected_name)) |item| {
+                    if (!matches(field_type, @field(unit, reflected_name), item)) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v8) return error.InvalidDocumentExtractionManifest;
+            } else if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
+                if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
         }
     }
@@ -208,10 +287,36 @@ fn validateCoordinates(unit: extraction.Unit) !void {
 }
 
 pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit: extraction.Unit, unit_fingerprint: []const u8, source_url: []const u8, content_type: []const u8, route: Route) ![]u8 {
+    return encodeWithTransitionAlloc(alloc, doc_key, artifact_name, unit, unit_fingerprint, source_url, content_type, route, null);
+}
+
+pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit: extraction.Unit, unit_fingerprint: []const u8, source_url: []const u8, content_type: []const u8, route: Route, transition: ?RepairTransition) ![]u8 {
     try route.validate();
     const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
     const confidence = unit.ocr_confidence orelse unit.transcript_confidence;
-    return std.json.Stringify.valueAlloc(alloc, .{
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const format: documents.tabular.TextFormat = if (unit.ocr_used) .ocr_markup else .plain;
+    var structure = try format.structure(scratch, unit.text);
+    if (unit.tables_json != null) {
+        if (unit.extraction_warning) |warnings| {
+            var native_findings: std.ArrayList([]const u8) = .empty;
+            var codes = std.mem.splitSequence(u8, warnings, ", ");
+            while (codes.next()) |code| try native_findings.append(scratch, code);
+            structure.findings = native_findings.items;
+        }
+    }
+    const tables: PublishedTables = if (unit.tables_json) |raw| native: {
+        // Validate external compute results without retaining a JSON object for every cell.
+        const bytes = std.mem.trim(u8, raw, " \r\n\t");
+        if (bytes.len == 0 or bytes[0] != '[' or !try std.json.validate(scratch, bytes)) return error.InvalidDocumentExtractionManifest;
+        break :native .{ .native = bytes };
+    } else if (unit.ocr_used)
+        .{ .transcription = structure.tables }
+    else
+        .absent;
+    const payload = .{
         ._parent_doc_key = doc_key,
         ._artifact_name = artifact_name,
         ._artifact_range_id = route.range_id,
@@ -224,6 +329,9 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
         .text = unit.text,
         .content_type = "text/plain",
         .language = "",
+        .tables = tables,
+        .blocks = Compact([]const documents.tabular.Block){ .value = structure.blocks },
+        .findings = structure.findings,
         .source_path = unit.source_path,
         .extraction_status = unit.extraction_status,
         .source_sha256 = unit.source_sha256,
@@ -239,6 +347,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
         .ocr_rendered_height = unit.ocr_rendered_height,
         .ocr_rendered_bytes = unit.ocr_rendered_bytes,
         .ocr_failure_stage = unit.ocr_failure_stage,
+        .reader_model = unit.reader_model,
+        .reader_revision = unit.reader_revision,
         .ocr_failure_retryable = unit.ocr_failure_retryable,
         .ocr_trigger_reasons = unit.ocr_trigger_reasons,
         .ocr_embedded_quality = unit.ocr_embedded_quality,
@@ -267,6 +377,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
             .ocr_rendered_height = unit.ocr_rendered_height,
             .ocr_rendered_bytes = unit.ocr_rendered_bytes,
             .ocr_failure_stage = unit.ocr_failure_stage,
+            .reader_model = unit.reader_model,
+            .reader_revision = unit.reader_revision,
             .ocr_failure_retryable = unit.ocr_failure_retryable,
             .ocr_trigger_reasons = unit.ocr_trigger_reasons,
             .ocr_embedded_quality = unit.ocr_embedded_quality,
@@ -307,6 +419,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
                 .ocr_rendered_height = unit.ocr_rendered_height,
                 .ocr_rendered_bytes = unit.ocr_rendered_bytes,
                 .ocr_failure_stage = unit.ocr_failure_stage,
+                .reader_model = unit.reader_model,
+                .reader_revision = unit.reader_revision,
                 .ocr_failure_retryable = unit.ocr_failure_retryable,
                 .ocr_trigger_reasons = unit.ocr_trigger_reasons,
                 .ocr_embedded_quality = unit.ocr_embedded_quality,
@@ -324,7 +438,20 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
                 .text_blocks = unit.text_blocks,
             },
         },
-    }, .{});
+    };
+    const repair = transition orelse return std.json.Stringify.valueAlloc(alloc, payload, .{});
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    json.beginObject() catch return error.OutOfMemory;
+    json.objectField("_artifact_repair_transition") catch return error.OutOfMemory;
+    json.write(&repair.publication.transition(repair.parent, unit_fingerprint)) catch return error.OutOfMemory;
+    inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names) |name| {
+        json.objectField(name) catch return error.OutOfMemory;
+        json.write(@field(payload, name)) catch return error.OutOfMemory;
+    }
+    json.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 test "ordered artifact inventory typed unit payload owns fields and authenticates identity metadata and fingerprint" {
@@ -541,4 +668,25 @@ test "OCR sampling persisted v5 refuses tampering unknown versions and unhashed 
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{});
+}
+
+test "page repair retries authenticate a partially promoted unit against the observed generation" {
+    const a = std.testing.allocator;
+    const unit: extraction.Unit = .{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast("changed"), .method = @constCast("ocr_repair"), .reader_model = @constCast("model"), .reader_revision = @constCast("revision") };
+    const publication: RepairPublication = .{ .generation = 4, .source_fingerprint = "source" };
+    const fingerprint = try fingerprints.fingerprintAlloc(a, unit);
+    defer a.free(fingerprint);
+    const raw = try encodeWithTransitionAlloc(a, "doc", "pages", unit, fingerprint, "pdf", "application/pdf", .{ .range_id = "r" }, .{ .publication = publication, .parent = "original" });
+    defer a.free(raw);
+    var expected: Identity = .{ .document = "doc", .producer = "pages", .unit = unit.unit_id, .fingerprint = "original", .repair_publication = publication };
+    var accepted = try decodeAlloc(a, raw, expected);
+    accepted.deinit();
+    expected.repair_publication.?.generation += 1;
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, decodeAlloc(a, raw, expected));
+    expected.repair_publication = publication;
+    expected.fingerprint = "different parent";
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, decodeAlloc(a, raw, expected));
+    expected.fingerprint = "original";
+    expected.repair_publication = null;
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, decodeAlloc(a, raw, expected));
 }

@@ -38,8 +38,8 @@ class _LibraryWithout:
         return self._functions.setdefault(name, _Function())
 
 
-def test_configure_accepts_a_library_without_the_binary_batch_export() -> None:
-    lib = _LibraryWithout("antfly_db_batch_wire")
+def test_configure_accepts_a_library_without_additive_batch_and_count_exports() -> None:
+    lib = _LibraryWithout("antfly_db_batch_wire", "antfly_db_artifact_origin_counts_json")
     _ffi._configure(lib)  # type: ignore[arg-type]
     assert lib.antfly_db_batch_json.argtypes is not None
 

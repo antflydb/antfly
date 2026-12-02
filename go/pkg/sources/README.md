@@ -92,6 +92,106 @@ export ANTFLY_GREP_TABLE_TOKEN="$ANTFLY_READ_KEY"
 antfly-grep --source-catalog ./catalog.json --source manuals 'retry budget'
 ```
 
+### Coverage reports and quarantine
+
+Sources that report item coverage keep a private report in the state directory.
+Export its not-included files as JSON or CSV, optionally filtered by reason:
+
+```sh
+antfly-source coverage --state-dir /var/lib/antfly-sources \
+  --source 11111111-1111-4111-8111-111111111111
+antfly-source coverage --state-dir /var/lib/antfly-sources \
+  --source 11111111-1111-4111-8111-111111111111 --format csv --reason protected
+antfly-source sync --config sources.json --state-dir /var/lib/antfly-sources \
+  --source 11111111-1111-4111-8111-111111111111 --retry-quarantined
+```
+
+The report says whether publication was confirmed and whether the inventory was
+complete. Each listed file has a safe reason (`format_not_supported`, `protected`,
+`too_large` or `could_not_be_read`), an attempt count and a next retry time. A
+`retained_previous_copy` entry means an additive run still serves an older indexed
+revision. Explicit retry bypasses failure backoff while retaining all authority
+checks and publication gates. Successful content remains cached.
+
+Microsoft acquisition supports this coverage contract; its connection setup and
+hosted rollout are tracked in [Colony #1115](https://github.com/antflydb/colony/issues/1115).
+
+### Microsoft 365 sign-in and URL selection
+
+A Microsoft source entry may use a top-level browser `url` instead of manually
+entering drive and folder IDs:
+
+```json
+{
+  "id": "11111111-1111-4111-8111-111111111111",
+  "alias": "research",
+  "connection": "microsoft-work",
+  "table": "knowledge",
+  "publication": "text",
+  "url": "https://contoso.sharepoint.com/sites/research/Documents",
+  "config": {"suffixes": [".txt", ".pdf", ".docx", ".pptx"]},
+  "permissions": {"public": false, "readers": ["user:my-user-id"]}
+}
+```
+
+Connect and write an opaque credential reference into an existing profile:
+
+```sh
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work
+# OneDrive-only scope, or an explicit device-code fallback:
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work --service onedrive
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work --device-code
+# Customer-owned Entra desktop public client:
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work --client-id YOUR_CLIENT_UUID
+```
+
+The default Antfly registration still needs publisher verification and native-client
+configuration before live qualification. These commands have local fixture evidence,
+not a qualified Microsoft pilot. A custom client must configure the native redirect
+`http://localhost/microsoft/callback`, public-client/device-code support as needed,
+and the optional `acct` ID-token claim used to distinguish member accounts.
+
+Browser sign-in binds only to IPv4 loopback, uses a localhost ephemeral-port
+redirect, and verifies state, PKCE and a signed ID-token nonce before enrollment.
+`--no-browser` prints the URL and waits for the callback. When the browser cannot
+start, the command tries device-code sign-in; cancellation/denial does not trigger
+that fallback. Device polling honors pending/slow-down and expiry and reports
+policy/consent failures. Only work or school member accounts are supported.
+
+Tokens are encrypted in private record files with per-credential AES-GCM keys
+protected by the current user's OS keystore, before profile writeback. Records live
+under the OS user configuration directory at `antfly-source/microsoft-credentials`;
+only the small encryption keys are stored as native keyring items.
+The connection contains only `provider`, `services` and the opaque
+`microsoft_credential` UUID. Without `--config`, the command prints that connection
+as JSON. A locked or unavailable keystore has no plaintext fallback. Refresh-token
+rotation is persisted with generation-based compare-and-swap. Reconnect must keep
+the same account and public client; changing either requires a new connection.
+Reconnect reuses the original client ID and requested service by default. Use
+`--service` to change the requested access explicitly.
+
+Profile updates are locked, written atomically with mode 0600 and preserve source
+config JSON numbers. If the profile changes during sign-in, the command keeps the
+current file and reports the saved credential reference for recovery. The command
+updates the selected file; it does not edit a running service's separate persisted
+management profile. Applications can alternatively inject a trusted `Runner.Factory`
+with validated Microsoft identity and delegated `AccessTokenSnapshot` evidence.
+
+Before catalog or destination writes, the runner resolves the browser path and
+checks current root access, then durably records its site/drive/folder IDs in
+`SOURCE_ID.microsoft-url.json` under the private state directory. Subsequent runs
+resolve again and reject different content or a changed account, connection,
+URL or destination. Existing explicit IDs must agree with the resolved selection.
+A site-only URL requires a library or folder link. URL query parameters are
+removed before provider resolution and are not persisted in the pin. Pins contain
+no access token or extracted content and use mode 0600.
+
+Keep the state directory across runs, including failed acquisitions and
+`--restart`. A changed link does not automatically replace a pinned selection;
+configure a new source identity for different content. Retarget detection does
+not delete or renew a prior accepted catalog. Its existing access deadline still
+applies. URL pins do not replace the normal per-run content and permission audits.
+
 The runner creates a missing destination through the normal table API, writes
 canonical rows with a write barrier, and checks revision, content digest and
 permissions through a snapshot-capable query before declaring them searchable. On Lite, which
@@ -738,6 +838,37 @@ ETag is this original-byte SHA-256. Provider ETags/checksums remain separate.
 Catalog bindings advertise media document version 2; text consumers skip media
 bindings and continue accepting version-1 text. Older pre-hash media descriptors
 are revoked; resync to issue verified descriptors after upgrading.
+
+### Opting a text stream into indexed substring search
+
+Use `substring_index: true` in a processing preset, or set
+`TextProcessingPreset.SubstringIndex` in Go. The preview returns the native
+index and stream binding alongside `processing.substring_fields` containing
+the physical source path (normally `text`). The choice belongs to table
+indexing policy: changing it preserves artifact names, producer recipes,
+timestamps and access predicates. Use a server containing Antfly #1942 or its
+v0.3.x backport before enabling field-selected substring search.
+
+Table creation combines the substring fields of all sources in the profile
+that share the destination. When promoting an undeclared string under open
+dynamic indexing, the proposed mapping retains cross-field search and the
+keyword representation. An explicit keyword representation also indexes long
+values that dynamic indexing would omit, so include it in storage estimates.
+
+For an existing shared table, preview the fields declared by a source with
+this read-only command:
+
+```sh
+antfly-source processing --config profile.json --source "$SOURCE_ID" --plan-schema
+```
+
+Review the proposed schema and existing full-text rebuild candidates before
+performing a table schema migration. Use the preview’s `if_match` value as the
+`If-Match` header when submitting its `schema`. A 409 means the schema has
+changed and needs a fresh preview. Reconciliation reports missing mappings
+before submitting any indexes. A single table field can feed several indexes.
+Budget for build time, temporary disk usage, and persistent postings on each
+consumer. Plain lexical indexing stays the default.
 
 ### Shared control protocol and SDKs
 

@@ -78,6 +78,10 @@ func (c *GoogleConnector) StableMediaRanges() bool { return c.ProviderName == Pr
 // already combine these checks; an embedding wrapper may override CheckAccess
 // while promoting the native CheckMedia method.
 func checkMediaAccess(ctx context.Context, connector Connector, media MediaConnector, request Request, item Item) error {
+	if c, ok := connector.(*CollaborationConnector); ok && c.ProviderName == ProviderMicrosoft365 {
+		return errMicrosoftMedia
+	}
+
 	switch connector.(type) {
 	case *S3Connector, *GoogleConnector, *driveMediaConnector, *CollaborationConnector:
 	default:

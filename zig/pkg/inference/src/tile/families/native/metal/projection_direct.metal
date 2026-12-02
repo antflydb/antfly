@@ -340,3 +340,36 @@ threadgroup_barrier(mem_flags::mem_threadgroup);}
 simdgroup_store(acc0,c+(uint(sg)/4)*16*32+(uint(sg)%4)*8,32);simdgroup_store(acc1,c+((uint(sg)/4)*16+8)*32+(uint(sg)%4)*8,32);threadgroup_barrier(mem_flags::mem_threadgroup);
 for(uint i=tid;i<1024;i+=256) {uint r=r0+i/32,o=o0+i%32;if(r<p.rows && o<p.out_dim) {float x=c[i];if(p.flags&4) x=max(x,p.output_min);if(p.flags&8) x=min(x,p.output_max);if(p.flags&16) x=x/(1.f+exp(-x));out[r*p.out_dim+o]=x;}}
 }
+// native-program:entry antfly_bf16_gemv_pair_asymmetric_vec4
+// native-program:indent 11
+kernel void antfly_bf16_gemv_pair_asymmetric_vec4(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant uint *dims [[buffer(7)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+    if(group<dims[2])
+        antfly_bf16_gemv_vec4<1,2,true>(x,wa,wb,ba,bb,ya,dims[0],dims[2],group,lane,yb);
+    else
+        antfly_bf16_gemv_vec4<1,1>(x,wa,wa,ba,ba,ya,dims[0],dims[1],group,lane);
+}
+// native-program:entry antfly_bf16_projection_pair_split_k8
+// native-program:indent 11
+template<uint Splits> inline void antfly_project_bf16_pair_split_k(
+    device const float *x, device const ushort *w, device const float *b, device float *y,
+    constant termite_lightonocr3_local_params &p, uint group, uint sg, uint lane, uint tid,
+    threadgroup float *scratch) {
+    switch(p.rows) {
+    case 1: termite_lightonocr3_recurrent_gate_body<1,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 2: termite_lightonocr3_recurrent_gate_body<2,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 3: termite_lightonocr3_recurrent_gate_body<3,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 4: termite_lightonocr3_recurrent_gate_body<4,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 5: termite_lightonocr3_recurrent_gate_body<5,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 6: termite_lightonocr3_recurrent_gate_body<6,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 7: termite_lightonocr3_recurrent_gate_body<7,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 8: termite_lightonocr3_recurrent_gate_body<8,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    }
+}
+kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
+    antfly_project_bf16_pair_split_k<8>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
+}
+// native-program:entry antfly_bf16_projection_pair_split_k16
+// native-program:indent 11
+kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
+    antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
+}

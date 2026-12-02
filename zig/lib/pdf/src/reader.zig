@@ -1410,6 +1410,9 @@ fn contentHasNontextPaint(alloc: Allocator, bytes: []const u8, cancellation: Can
 }
 
 pub const PageTextAnalysis = @import("pdf_values").PageTextAnalysis;
+const ruled_grid = @import("ruled_grid.zig");
+pub const EmptyRuledGrid = @import("pdf_values").EmptyRuledGrid;
+const GridMemo = struct { ref: syntax.ObjRef, shape: ?ruled_grid.Shape };
 
 const SharedImageRgba = @import("pdf_values").SharedImageRgba;
 
@@ -5127,6 +5130,7 @@ pub const Reader = struct {
     xref_entries: []XrefEntry,
     trailer: syntax.Object,
     page_index: ?[]PageIndexEntry = null,
+    grid_memo: [8]?GridMemo = @splat(null),
     font_cache: *std.AutoHashMapUnmanaged(u64, PageFont),
     image_cache: ?*DecodedImageCache = null,
     encryption: ?EncryptionContext = null,
@@ -6250,6 +6254,153 @@ pub const Reader = struct {
         }
 
         return try self.extractDecodedTextRunsAlloc(decoded_content, stream_ranges.?, fonts, gstates, forms, color_spaces);
+    }
+
+    /// Prove that the only non-text ink on a page is a rectangular grid.
+    /// This optional fast path has its own small decode limits. Unknown or
+    /// over-budget representations keep the caller's ordinary OCR route.
+    pub fn emptyRuledGrid(self: *Reader, page_num: usize) !?EmptyRuledGrid {
+        try self.checkCancellation();
+        if (page_num == 0 or page_num > try self.pageCount()) return null;
+        // Limit the complete optional probe, including indirect metadata and
+        // intermediate filters. Only value-type image evidence outlives it.
+        const limit: usize = @min(self.decode_limits.max_working_set_bytes, 4 * ruled_grid.max_samples);
+        var budget = DecodeBudgetAllocator.initWithCumulativeLimit(self.alloc, 0, limit, limit * 4);
+        var probe = self.*;
+        probe.alloc = budget.allocator();
+        probe.decode_limits.max_working_set_bytes = limit;
+        probe.object_depth_limit = @min(self.object_depth_limit, 128);
+        var scan = metadataScanControl(&probe);
+        probe.metadata_scan = &scan;
+        probe.metadata_frames = null;
+        var encrypted_streams: std.AutoHashMapUnmanaged(usize, syntax.ObjRef) = .empty;
+        defer encrypted_streams.deinit(probe.alloc);
+        probe.encrypted_streams = &encrypted_streams;
+        probe.encrypted_stream_generation = 0;
+        const result = probe.inspectEmptyGrid(&self.page_index.?[page_num - 1].object) catch |err| switch (err) {
+            error.OutOfMemory => if (budget.limit_exceeded) return null else return err,
+            error.Canceled, error.Cancelled => return err,
+            else => return null,
+        };
+        self.grid_memo = probe.grid_memo;
+        return result;
+    }
+
+    fn inspectEmptyGrid(self: *Reader, page: *const syntax.Object) anyerror!?EmptyRuledGrid {
+        if (page.get("Annots") != null or page.get("Group") != null) return null;
+        const resources = page.get("Resources") orelse return null;
+        if (resources.* != .dict or resources.get("ColorSpace") != null) return null;
+        const images = resources.get("XObject") orelse return null;
+        if (images.* != .dict or images.dict.len != 1) return null;
+        const image = images.dict[0];
+        if (image.value != .obj_ref) return null;
+        const ref = image.value.obj_ref;
+        const memo = &self.grid_memo[ref.id % self.grid_memo.len];
+        if (memo.*) |hit| if (std.meta.eql(ref, hit.ref) and hit.shape == null) return null;
+        var font_name: ?[]const u8 = null;
+        if (resources.get("Font")) |fonts| {
+            if (fonts.* != .dict or fonts.dict.len != 1) return null;
+            const entry = fonts.dict[0];
+            var font = try self.resolveValue(&entry.value);
+            defer font.deinit(self.alloc);
+            if (!named(&font, "Subtype", "Type1") or font.get("FontDescriptor") != null or font.get("Widths") != null or font.get("ToUnicode") != null) return null;
+            if (font.get("Encoding") != null and !named(&font, "Encoding", "WinAnsiEncoding") and !named(&font, "Encoding", "StandardEncoding")) return null;
+            if (!named(&font, "BaseFont", "Helvetica") and !named(&font, "BaseFont", "Times-Roman") and !named(&font, "BaseFont", "Courier")) return null;
+            font_name = entry.key;
+        }
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(self.alloc);
+        const contents = page.get("Contents") orelse return null;
+        const refs = if (contents.* == .array) contents.array else &[_]syntax.Object{contents.*};
+        if (refs.len > 16) return null;
+        for (refs) |*content_ref| {
+            if (content_ref.* != .obj_ref or content.items.len >= 16384) return null;
+            var stream = try self.resolveValue(content_ref);
+            defer stream.deinit(self.alloc);
+            if (stream != .stream or stream.get("F") != null or stream.stream.data_length > 16384) return null;
+            const part = try self.readDecodedStreamDataWithLimitsAndFinalLimit(&stream, self.decode_limits, 16384 - content.items.len);
+            defer self.alloc.free(part);
+            try content.appendSlice(self.alloc, part);
+            try content.append(self.alloc, '\n');
+        }
+        var plate = (try ruled_grid.imagePlate(self.alloc, content.items, image.key, font_name, self.cancellation)) orelse return null;
+        defer plate.text_bounds.deinit(self.alloc);
+        const rotation = (try self.gridPageRotation(page, plate.box)) orelse return null;
+        const cached = memo.* != null and std.meta.eql(ref, memo.*.?.ref);
+        var shape = if (cached) memo.*.?.shape.? else found: {
+            const shape = try self.inspectGridImage(&image.value);
+            memo.* = .{ .ref = ref, .shape = shape };
+            break :found shape orelse return null;
+        };
+        const bounds = shape.placedBounds(plate.box);
+        for (plate.text_bounds.items) |box| if (!ruled_grid.disjoint(bounds, box)) return null;
+        if (rotation == .clockwise_90 or rotation == .clockwise_270) std.mem.swap(usize, &shape.rows, &shape.columns);
+        return .{ .shape = shape, .image_box = plate.box, .text_chars = plate.text_chars };
+    }
+
+    // MediaBox, CropBox and Rotate inherit independently. Clip against both
+    // boxes and orient the table on the displayed page, even on cache hits.
+    fn gridPageRotation(self: *Reader, page: *const syntax.Object, box: PageBox) !?@import("pdf_values").PageRotation {
+        var node = page;
+        var parent: syntax.Object = .null;
+        defer parent.deinit(self.alloc);
+        var media = false;
+        var crop = false;
+        var rotation: ?i32 = null;
+        for (0..128) |_| {
+            inline for (.{ "MediaBox", "CropBox" }, .{ &media, &crop }) |key, seen| {
+                if (!seen.*) if (node.get(key)) |raw| {
+                    var resolved = try self.resolveValue(raw);
+                    defer resolved.deinit(self.alloc);
+                    if (!ruled_grid.contains(try parsePageBox(&resolved), box)) return null;
+                    seen.* = true;
+                };
+            }
+            if (rotation == null) if (node.get("Rotate")) |raw| {
+                var resolved = try self.resolveValue(raw);
+                defer resolved.deinit(self.alloc);
+                rotation = std.math.cast(i32, resolved.asInteger() orelse return null) orelse return null;
+            };
+            if (media and crop and rotation != null or node.get("Parent") == null) {
+                return if (media) try @import("pdf_values").normalizedPageRotation(rotation) else null;
+            }
+            const ref = node.get("Parent").?;
+            if (ref.* != .obj_ref) return null;
+            const next = try self.readIndirectObjectProjected(ref.obj_ref, .resource_entries);
+            parent.deinit(self.alloc);
+            parent = next;
+            if (parent != .dict) return null;
+            node = &parent;
+        }
+        return null;
+    }
+
+    fn named(obj: *const syntax.Object, key: []const u8, value: []const u8) bool {
+        const field = obj.get(key) orelse return false;
+        return std.mem.eql(u8, field.asName() orelse return false, value);
+    }
+
+    fn inspectGridImage(self: *Reader, ref: *const syntax.Object) !?ruled_grid.Shape {
+        var obj = try self.resolveValue(ref);
+        defer obj.deinit(self.alloc);
+        if (obj != .stream or !named(&obj, "Subtype", "Image")) return null;
+        for ([_][]const u8{ "Mask", "SMask", "ImageMask", "Decode", "DecodeParms", "Alternates", "OC", "F" }) |key| if (obj.get(key) != null) return null;
+        const space = obj.get("ColorSpace") orelse return null;
+        var resolved = try self.resolveValue(space);
+        defer resolved.deinit(self.alloc);
+        if (!std.mem.eql(u8, resolved.asName() orelse return null, "DeviceGray")) return null;
+        if (obj.get("Filter")) |filter| {
+            const f = if (filter.* == .array and filter.array.len == 1) &filter.array[0] else filter;
+            if (!std.mem.eql(u8, f.asName() orelse return null, "FlateDecode")) return null;
+        }
+        const w = std.math.cast(usize, (obj.get("Width") orelse return null).asInteger() orelse return null) orelse return null;
+        const h = std.math.cast(usize, (obj.get("Height") orelse return null).asInteger() orelse return null) orelse return null;
+        const samples = ruled_grid.sampleCount(w, h) orelse return null;
+        if (obj.stream.data_length > ruled_grid.max_samples or (obj.get("BitsPerComponent") orelse return null).asInteger() != 8) return null;
+        if (samples + (w + h) * @sizeOf(u16) > self.decode_limits.max_working_set_bytes) return error.PdfDecodeWorkingSetTooLarge;
+        const bytes = try self.readDecodedStreamDataWithLimitsAndFinalLimit(&obj, self.decode_limits, samples);
+        defer self.alloc.free(bytes);
+        return ruled_grid.classify(self.alloc, bytes, w, h, self.cancellation);
     }
 
     pub fn extractPageImageRunsAlloc(self: *Reader, page_num: usize) ![]ImageRun {
@@ -39570,4 +39721,36 @@ test "fill stroke operators retain two point rule strokes" {
         try std.testing.expectApproxEqAbs(@as(f64, 10), shapes[0].points[0][0], 0.0001);
         try std.testing.expectApproxEqAbs(@as(f64, 90), shapes[0].points[1][0], 0.0001);
     }
+}
+
+test "empty ruled grid proof reuses only image evidence across PDF pages" {
+    var reader = try Reader.init(std.testing.allocator, @embedFile("../testdata/empty_ruled_grid_fixture.pdf"));
+    defer reader.deinit();
+    const grid = (try reader.emptyRuledGrid(1)) orelse return error.MissingEmptyGrid;
+    try std.testing.expectEqual(@as(usize, 3), grid.shape.rows);
+    try std.testing.expectEqual(@as(usize, 2), grid.shape.columns);
+    try std.testing.expectEqual(@as(usize, 2), grid.text_chars);
+    try std.testing.expectEqual(null, try reader.emptyRuledGrid(2)); // faint mark inside a cell
+    try std.testing.expectEqual(null, try reader.emptyRuledGrid(3)); // text inside the grid
+    for (4..7) |page| try std.testing.expectEqual(null, try reader.emptyRuledGrid(page));
+    const rotated = (try reader.emptyRuledGrid(8)) orelse return error.MissingRotatedGrid;
+    try std.testing.expectEqual(@as(usize, 2), rotated.shape.rows);
+    try std.testing.expectEqual(@as(usize, 3), rotated.shape.columns);
+    try std.testing.expectEqual(null, try reader.emptyRuledGrid(9)); // paint after an end-of-stream comment
+    try std.testing.expectEqual(null, try reader.emptyRuledGrid(10)); // MediaBox clips a larger CropBox
+}
+
+test "empty ruled grid treats a scratch budget refusal as optional" {
+    var reader = try Reader.init(std.testing.allocator, @embedFile("../testdata/empty_ruled_grid_fixture.pdf"));
+    defer reader.deinit();
+    _ = try reader.pageCount();
+    const limits = reader.decode_limits;
+    reader.decode_limits.max_working_set_bytes = 128;
+    try std.testing.expectEqual(null, try reader.emptyRuledGrid(1));
+    reader.decode_limits = limits;
+    try std.testing.expect((try reader.emptyRuledGrid(1)) != null);
+}
+
+test {
+    _ = ruled_grid;
 }

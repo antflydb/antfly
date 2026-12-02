@@ -373,6 +373,10 @@ pub fn mapError(err: anyerror) ErrorCode {
 fn classifyError(err: anyerror) ErrorCode {
     if (err == error.GeneratedColumnRewriteRequired) return .intent_conflict;
     return switch (err) {
+        error.GraphCycle, error.InvalidDagDomain, error.InvalidDagMutation => .invalid_argument,
+        error.GraphConstraintNotReady, error.GraphConstraintCapacity, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged => .busy,
+        error.GraphConstraintAttemptConflict => .intent_conflict,
+        error.CoordinatedConstraintPortableBackupUnsupported, error.CoordinatedConstraintRestoreRequired => .unsupported,
         error.IndexReplacementFailed => .replacement_failed,
         error.IndexReplacementPending => .replacement_pending,
         error.IndexReplacementConfigurationMismatch => .replacement_configuration_mismatch,
@@ -433,6 +437,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.EmptyEntityKey,
         error.InvalidArgument,
         error.SqlArraySubscriptError,
+        error.SqlInvalidTextRepresentation,
         error.RelationalExpressionOverflow,
         error.RelationalExpressionDivisionByZero,
         error.SqlInvalidPowerArgument,
@@ -440,6 +445,14 @@ fn classifyError(err: anyerror) ErrorCode {
         error.InvalidRelationalExpressionInput,
         error.InvalidRelationalGeneratedValue,
         error.InvalidBatchRequest,
+        error.InvalidArtifactSeed,
+        error.UnknownArtifactSeed,
+        error.ArtifactSeedNotAccepted,
+        error.ArtifactSeedDocumentNotFound,
+        error.ArtifactSeedSourceBindingRequired,
+        error.ArtifactSeedConflict,
+        error.ArtifactSeedMissing,
+        error.ArtifactSeedSourceMismatch,
         error.TransactionTooLarge,
         error.UnsupportedBatchRequestEncoding,
         error.ValueTooLong,
@@ -590,6 +603,15 @@ fn classifyError(err: anyerror) ErrorCode {
             return .internal;
         },
     };
+}
+
+test "DAG violations retain their identity and distinguish retryable admission at the C boundary" {
+    try std.testing.expectEqual(ErrorCode.invalid_argument, mapError(error.GraphCycle));
+    try std.testing.expectEqualStrings("GraphCycle", std.mem.span(lastErrorDetail()));
+    for ([_]anyerror{ error.GraphConstraintCapacity, error.GraphConstraintNotReady, error.GraphConstraintRevisionChanged, error.GraphConstraintBusy }) |err| {
+        try std.testing.expectEqual(ErrorCode.busy, mapError(err));
+        try std.testing.expectEqualStrings(@errorName(err), std.mem.span(lastErrorDetail()));
+    }
 }
 
 test "run until idle no-progress error maps to a dedicated stalled ABI code, not internal" {

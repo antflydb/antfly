@@ -24,6 +24,49 @@ const retirement = @import("resource_retirement.zig");
 const sink = @import("retirement_sink.zig");
 const Cleanup = @import("cleanup_context.zig").Context;
 
+/// Synchronous loan in the actual receiving operation. This value must be
+/// closed before its backend and invocation context leave scope. The durable
+/// receipt below retains neither of those objects.
+pub const MetalReceiver = struct {
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const Context = @import("invocation_context.zig").Context;
+    const Backend = @import("../ops/ops.zig").ComputeBackend;
+
+    owner: *Owner,
+    binding: Metal.WorkspaceInvocationBinding,
+
+    pub fn open(cb: *Backend, context: ?*const Context, receipt: ?*Owner, preentry: ?*bool) !?MetalReceiver {
+        const owner = receipt orelse {
+            Metal.validateNoWorkspaceInvocation(cb) catch |err| switch (err) {
+                error.UnpreparedWorkspaceUses => return changed(preentry),
+                else => return err,
+            };
+            return null;
+        };
+        const active = context orelse return error.MissingWorkspaceCleanupEpoch;
+        if (active.workspace_uses != try owner.receiverUses()) return error.ForeignWorkspaceUse;
+        const binding = Metal.bindExistingWorkspaceInvocation(cb, active, owner.runtime_address, &owner.expected, &owner.validation) catch |err| switch (err) {
+            error.WorkspaceCensusChanged, error.WorkspaceCensusCapacityChanged => return changed(preentry),
+            else => return err,
+        };
+        return .{ .owner = owner, .binding = binding };
+    }
+
+    pub fn changed(preentry: ?*bool) error{WorkspaceReceiptChangedBeforeExecution} {
+        if (preentry) |marker| marker.* = true;
+        return error.WorkspaceReceiptChangedBeforeExecution;
+    }
+
+    pub fn close(receiver: *?MetalReceiver) !void {
+        if (receiver.*) |*loan| {
+            // Only a reconciled receiver may return a recoverable quota denial.
+            const outcome = Metal.finishExistingWorkspaceInvocationReported(&loan.binding, &loan.owner.final_owned, loan.owner.roots) catch platform.inference_process_supervisor.restartWorker();
+            receiver.* = null;
+            try outcome.check();
+        }
+    }
+};
+
 pub const Owner = struct {
     allocator: std.mem.Allocator,
     runtime_address: usize,

@@ -245,6 +245,24 @@ retries. Pages that still truncate at the allowed ceiling require inspection and
 an explicitly qualified extraction strategy; never discard their warnings or
 mark them repaired merely because a manifest exists.
 
+For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
+on its extraction artifact to a number from 1 to 8. After a pinned reader
+reports `ReadOutputTruncated`, Antfly can make up to that many additional
+one-image reads for the affected page. It groups visible marks into
+top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
+locates text by accounting for long, thin rulings between cell intersections.
+Crops keep the original pixels, including punctuation and rules that touch text.
+The automatic retry uses the PDF's declared image interpolation. An explicit
+sampling policy still takes precedence. Other layouts use the bounded band
+planner. Antfly keeps each accepted band's bounding box in the original PDF coordinate system. It accepts the combined
+result only when every band succeeds and the tokens, including case and
+punctuation, agree with the embedded text in order. This deliberately leaves
+pages with ambiguous layouts, rotated pages, image-only scans, and divergent
+transcriptions available for manual review. Omission disables the fallback.
+Updating the execution setting preserves completed artifacts. Use a targeted
+reprocess to try it on previously failed work. Qualification on individual
+pages does not establish the recovery rate for the corpus.
+
 The LightOnOCR models return
 Markdown, including table structure, through the same native reader API.
 `ocr.render.sampling` defaults to `auto`: smooth continuous-tone PDF images
@@ -392,10 +410,105 @@ BYO Vertex connection UI/CLI, and Document AI OCR are separate follow-ups.
 export, derived-bucket upload, or source re-ingestion:
 
 ```sh
-./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL"
-antfly-grep --table-config ./grepstein-corpus/grep.json 'pattern'
+./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL" --table "$PDF_TABLE"
+antfly-grep --table-config ./grepstein-corpus/grep.json --json 'pattern'
 antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
+
+### Substring indexing for pages and transcripts
+
+On a database containing [Antfly #1942](https://github.com/antflydb/antfly/pull/1942)
+or its [v0.3.x backport](https://github.com/antflydb/antfly/pull/1944), add
+`--substring-index` to `grepstein load --create-table` to opt in for a new
+table. The sources schema planner keeps the existing `simple` word analyzer
+and adds a substring representation for `text`. The OCR and transcription
+recipes, artifact IDs, and grep bindings stay the same.
+
+For an existing table, preview the full proposed schema and its current
+full-text indexes using the same instance credentials as `load`:
+
+```sh
+./grepstein plan-search --url "$ANTFLY_URL" --table "$PDF_TABLE"
+./grepstein plan-search --url "$ANTFLY_URL" --table "$TRANSCRIPT_TABLE"
+```
+
+An empty `changed_fields` means the table already declares the requested
+mapping. Otherwise review the schema through your normal table migration
+workflow. Submit the `schema` with the preview’s `if_match` value as the
+`If-Match` header so a concurrent schema change returns 409. The listed indexes are a conservative rebuild inventory. Both
+`document_units_text` and `document_text` select `text`, so overlapping chunks
+can add postings for words already indexed in pages or segments. Allow disk
+space for the old and new generations during migration. Existing published
+units supply the text for rebuilding. Check index readiness separately before
+requiring indexed queries. The substring mapping accelerates eligible database
+predicates. The current grep CLI can still read every published member for an
+exhaustive match or count.
+
+On a local sample of 64 published pages and three transcript segments, the
+first rare-literal query verified one member with substring postings and all
+67 with lexical indexing. The derived index occupied about five times as many
+bytes. The sample supports opting in when exact search matters; it does not
+estimate total production disk or whole-corpus grep latency.
+[Measurements and reproduction](benchmarks/substring-search.md)
+
+For an existence check, try `antfly-grep --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
+With an unfiltered table binding, grep can use a word from the literal pattern
+or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit first.
+It checks the parent permissions and runs the local matcher on its published
+pages. A stale hint, a lexical miss, or a substring inside a larger word can
+still lead to a match elsewhere. Grep continues the normal scan when needed.
+An explicit finite `--max-requests` reserves the budget for the normal scan
+and coverage checks. The usual extraction-coverage exit status applies even
+after a verified hit.
+
+To find indexed OCR pages by word, send this body to
+`POST /db/v1/tables/<table>/query`. The response includes the member ID, parent
+PDF key, and page number. `limit` bounds this result page. Use grep when you
+need ripgrep's exact substring, regex, line, or count semantics.
+
+```json
+{
+  "full_text_index": "document_units_text",
+  "full_text_search": { "match": "Trump", "field": "text" },
+  "hierarchy": { "ancestors": { "source": { "fields": ["filename"] } } },
+  "fields": ["provenance.page_number"],
+  "limit": 25
+}
+```
+
+| Search | Requirements for exhaustive artifact grep acceleration |
+|---|---|
+| List every occurrence of a literal, including substrings and punctuation | A lossless candidate query on the **artifact member text**, bound to the same snapshot as the published members. It must include unindexed or changed members for local verification, or report that a scan is required. Token hits and a top-K result cannot certify absence. |
+| Case-insensitive, Unicode, and regular-expression search | A candidate predicate compatible with the matcher's case folding and encoding, or a provably required literal. Expressions without a selective predicate can still require reading every member. |
+| Inverted searches, zero counts and full scan statistics | The authorized member inventory at that snapshot, including members with zero hits. Line-level inversion also needs the original text or an equivalent line index. |
+
+Set `PDF_TABLE` to the table you published (the hosted PDF example uses
+`grepstein_corpus_rc11`). In the JSON output, each `match` includes its parent
+document and artifact unit. PDF bindings select page and character coordinates
+from native provenance. Use an `antfly-grep` build that supports
+`location_projection` with the generated PDF binding. Older builds can read the
+binding after you remove that property, which requests full provenance.
+For a split PDF, the original page is the window’s starting page plus
+`source.location.page_number - 1`. The final `summary.stats` describes the search:
+
+| `scan_complete` | `coverage_complete` | How to interpret the result |
+|---|---|---|
+| true | true | The scan finished and grep observed complete, stable source coverage. Exit 0 means a match and exit 1 means no match. |
+| true | false | Grep finished searching the published text. Matches are usable. Missing OCR or changing coverage can leave content unsearched, so an empty result is inconclusive. Exit 2. |
+| false | either | The scan stopped early. Keep the matches already emitted and inspect the error and stderr before retrying. Exit 2 for this command. |
+
+For example, a truncated OCR page can retain its PDF text and still contribute
+matches. Use `--require-complete` when an exhaustive result is required.
+Use `--trace` to diagnose an interrupted scan. The `summary.stats.index_requests` count
+includes retried queries. An exit status of 2 alone does not identify which
+limit or operation interrupted a scan.
+
+An ordered scan uses one retained database snapshot. If that snapshot expires,
+rerun the whole search to obtain a new one. Combining pages from different
+snapshots can mix document revisions. On self-hosted databases where a compact
+scan still exceeds the five-minute default, size
+`lake_indexes.query_cursors.retention_ms` against the measured scan time and
+retained-storage budget (maximum one hour).
 
 Qualification checks both extraction-unit and chunk index readiness, then
 streams the sealed manifest through at most four concurrent
@@ -927,3 +1040,48 @@ Changing a reader file alone does not update an existing table's execution
 policy. Use artifact PUT to set `execution.max_output_tokens_per_item`, preserving
 the stored producer, then an explicit incomplete-only reprocess job if needed.
 The loader's binding migration performs no table writes or OCR.
+
+### Repair a truncated OCR page
+
+Use a database build that supports extraction page repair. Fetch the raw
+extraction manifest and source row version. Render the pinned PDF window at
+its verified source revision. Use one PNG for the whole page, or crop several
+regions and list them in reading order. Each cropped PNG needs its box in
+source PDF points. The page number is relative to that window.
+
+Save a plan beside the images, for example:
+
+```json
+{
+  "document": "document-key",
+  "document_version": "4182",
+  "artifact": "document_units_v1",
+  "generation": 12,
+  "source_fingerprint": "<copy from the raw manifest>",
+  "page_number": 9,
+  "page_bbox": [0, 0, 612, 792],
+  "reader": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+  "max_tokens": 512,
+  "images": [
+    {"file": "top.png", "bbox": [25, 690, 450, 750]},
+    {"file": "bottom.png", "bbox": [25, 120, 450, 210]}
+  ]
+}
+```
+
+Run the reader and inspect the resulting batch before submitting it. For a
+whole-page retry, choose a pinned 0.8B reader and supply one image without
+a box. The helper reads the inference credential from `ANTFLY_INFERENCE_TOKEN`.
+
+```sh
+python3 repair_ocr_page.py plan.json --read-url https://platform.antfly.io/ai/v1/read > repair.json
+```
+
+The reader must return the pinned model name and a completion status or finish
+reason for every image. Aggregate token usage cannot establish that each crop
+finished.
+
+After checking the transcription against the image, submit `repair.json` to
+the table's ordinary batch endpoint. Wait for the artifact generation to
+advance, compare the status of any other failed pages, and run
+`antfly-grep --table-config grep.json 'repaired phrase'`.

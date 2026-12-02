@@ -1055,7 +1055,14 @@ pub const HandleGuard = struct {
         if (!self.lane_managed or !self.writer_lane_released) return error.EnrichmentSourceChanged;
         _ = try self.resumeWriterLaneAfterIndexedWait(true, null);
         const root = self.resumed_root orelse self.lane_pinned_root orelse return error.EnrichmentSourceChanged;
-        try root.database().finishBatchOnReplacementRuntime(req, continuation);
+        // A table handle's write belongs to its table, in this runtime. One
+        // dropped and recreated meanwhile cannot answer for it.
+        const database = if (self.handle.selected_table_name) |name| table: {
+            const current = try @import("tables.zig").get(root, name);
+            if (current.core.identity_namespace.table_id != self.handle.selected_table_id) return error.EnrichmentSourceChanged;
+            break :table current;
+        } else root.database();
+        try database.finishBatchOnReplacementRuntime(req, continuation);
     }
 
     pub fn releaseWriterLaneBeforeWait(self: *HandleGuard) void {
@@ -1797,14 +1804,27 @@ pub fn trackedBatchWithWriterLaneHook(
     table_name: ?[]const u8,
     writer_lane_release_before_wait: ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook,
 ) anyerror!void {
+    return trackedBatchReportingSeeds(database, req, primary_committed, table_name, writer_lane_release_before_wait, null);
+}
+
+/// `trackedBatchWithWriterLaneHook` that also captures the per-item outcomes
+/// of the write's artifact seeds.
+pub fn trackedBatchReportingSeeds(
+    database: *db_mod.DB,
+    req: db_mod.types.BatchRequest,
+    primary_committed: *bool,
+    table_name: ?[]const u8,
+    writer_lane_release_before_wait: ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook,
+    seed_report: ?*@import("../storage/db/execution_resources.zig").SeedPlanCapture,
+) anyerror!void {
     if ((req.source_producer != .unlabelled and req.source_producer != .ordinary) or req.transaction != null or req.online_source != null) return error.SourceTransactionIdentityConflict;
     var ordinary = req;
     ordinary.source_producer = .ordinary;
     const receipts = @import("outcome_receipts.zig");
-    const writer = receipts.activeWriter() orelse return database.batchTrackedWithMarkerAndWriterLaneHook(ordinary, primary_committed, null, writer_lane_release_before_wait);
+    const writer = receipts.activeWriter() orelse return database.batchTrackedReportingSeeds(ordinary, primary_committed, null, writer_lane_release_before_wait, seed_report);
     const named = if (table_name) |name| (if (std.mem.eql(u8, name, "default")) null else name) else null;
     const marker = writer.next(named);
-    database.batchTrackedWithMarkerAndWriterLaneHook(ordinary, primary_committed, marker, writer_lane_release_before_wait) catch |err| {
+    database.batchTrackedReportingSeeds(ordinary, primary_committed, marker, writer_lane_release_before_wait, seed_report) catch |err| {
         if (!primary_committed.* and antfly.capi_dependencies.sql_errors.isUnknownOutcome(err))
             writer.retire(marker, if (named) |name| .{ .name = name, .id = database.core.identity_namespace.table_id } else null);
         return err;
@@ -1813,9 +1833,9 @@ pub fn trackedBatchWithWriterLaneHook(
 
 /// Whether a batch that failed after its primary write committed, because
 /// its runtime was replaced while it waited, reached its sync level on the
-/// replacement. Table handles keep the stalled report.
-fn committedOnReplacedRuntime(guard: *HandleGuard, handle: *Handle, err: anyerror, primary_committed: bool, req: db_mod.types.BatchRequest) bool {
-    if (!primary_committed or err != error.EnrichmentSourceChanged or handle.selected_db != null) return false;
+/// replacement.
+fn committedOnReplacedRuntime(guard: *HandleGuard, err: anyerror, primary_committed: bool, req: db_mod.types.BatchRequest) bool {
+    if (!primary_committed or err != error.EnrichmentSourceChanged) return false;
     guard.finishCommittedOnCurrentRuntime(req) catch return false;
     return true;
 }
@@ -3697,6 +3717,20 @@ pub fn openLiteHandleAllocWithSharedInference(
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
     inference_source: ?*Handle,
 ) !*Handle {
+    return @import("lite_connection.zig").callOnOpenStack(null, openLiteHandleOnOpenStack, .{
+        alloc, path, resolved, create, borrowed_io, backend_runtime, inference_source,
+    });
+}
+
+fn openLiteHandleOnOpenStack(
+    alloc: Allocator,
+    path: []const u8,
+    resolved: LiteResolvedOpenOptions,
+    create: bool,
+    borrowed_io: ?std.Io,
+    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
+    inference_source: ?*Handle,
+) !*Handle {
     if (create and !liteOpenModeCanWrite(resolved.open_mode)) return error.InvalidArgument;
     var handle_owns_resources = false;
     @import("io_lifetime.zig").acquire();
@@ -3898,7 +3932,9 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     // Restore providers before any generated replay can start. Resolution and
     // other optional runtimes may still be constructed by the ordinary open.
     if (resolved.profile == .native) options.enrichment = null;
-    var db = try db_mod.DB.open(alloc, path, options);
+    // On a sized stack, like every other runtime open: Debug frames on this
+    // path take megabytes, and the caller's thread is not ours.
+    var db = try @import("lite_connection.zig").callOnOpenStack(null, db_mod.DB.open, .{ alloc, path, options });
     var handle_owns_db = false;
     errdefer if (!handle_owns_db) db.close();
     const handle = alloc.create(Handle) catch return error.OutOfMemory;
@@ -5610,18 +5646,40 @@ pub fn antfly_db_batch_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    var owned = batch_api.parseBatchRequest(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
+    var owned = batch_api.parseBatchOrPlan(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
     defer owned.deinit(handle.alloc);
+    // Public `expected_version` preconditions are the batch version
+    // predicates, checked atomically with the commit.
+    const predicates = handle.alloc.alloc(db_mod.types.TransactionVersionPredicate, owned.expected_versions.len) catch |err| return capi.mapError(err);
+    defer handle.alloc.free(predicates);
+    for (owned.expected_versions, predicates) |expected, *predicate| predicate.* = .{ .key = expected.key, .expected_version = expected.version };
+    var req = db_mod.types.fromPublicMutation(owned.req);
+    req.predicates = predicates;
+
+    if (owned.validate_only) {
+        const plan = handle.database().planArtifactSeeds(std.heap.c_allocator, .{
+            .writes = req.writes,
+            .transforms = req.transforms,
+            .deletes = req.deletes,
+            .predicates = predicates,
+        }) catch |err| return capi.mapError(err);
+        out_buf.* = .{ .ptr = plan.ptr, .len = plan.len };
+        return .ok;
+    }
 
     const receipt_scope = beginOutcomeReceipts(guard.lock_handle);
     defer receipt_scope.end();
     var primary_committed = false;
+    // Per-item outcomes of the write's artifact seeds, for the response.
+    const execution_resources = @import("../storage/db/execution_resources.zig");
+    var seed_report = execution_resources.SeedPlanCapture{ .alloc = std.heap.c_allocator };
+    defer if (seed_report.json) |json| std.heap.c_allocator.free(json);
     // A table handle commits to its table's database, which holds the marker.
-    trackedBatchWithWriterLaneHook(handle.database(), db_mod.types.fromPublicMutation(owned.req), &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard)) catch |err| {
-        if (!committedOnReplacedRuntime(&guard, handle, err, primary_committed, db_mod.types.fromPublicMutation(owned.req))) return batchFailureCode(err, primary_committed);
+    trackedBatchReportingSeeds(handle.database(), req, &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard), &seed_report) catch |err| {
+        if (!committedOnReplacedRuntime(&guard, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
     };
     // Committed: a response failure must not read as a failed batch.
-    const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch
+    const response = batchResponseWithSeedsAlloc(owned.result(), seed_report.json) catch
         return capi.recordError(.stalled, "batch committed; its response could not be encoded; do not retry the batch");
     out_buf.* = .{
         .ptr = response.ptr,
@@ -5630,14 +5688,25 @@ pub fn antfly_db_batch_json(
     return .ok;
 }
 
+/// The batch response, with the per-item outcomes of its artifact seeds
+/// (`seeds`) when the write carried any.
+fn batchResponseWithSeedsAlloc(result: batch_api.BatchResult, seeds_json: ?[]const u8) ![]u8 {
+    const response = try batch_api.encodeBatchResponse(std.heap.c_allocator, result);
+    const seeds = seeds_json orelse return response;
+    defer std.heap.c_allocator.free(response);
+    if (response.len == 0 or response[response.len - 1] != '}') return error.InvalidBatchResponse;
+    return try std.mem.concat(std.heap.c_allocator, u8, &.{ response[0 .. response.len - 1], ",\"seeds\":", seeds, "}" });
+}
+
 /// Binary counterpart to `antfly_db_batch_json`: `request_buf` is the
 /// length-prefixed wire encoding documented in `capi/batch_wire.zig` and the
 /// public header, instead of a JSON object. Parsing is zero-copy (every write
 /// key/value and delete key borrows directly from `request_buf`, which the
 /// `antfly_slice` contract already requires stay valid for the call) and does
 /// no per-field allocation, unlike the JSON path's `std.json` tree plus one
-/// `dupe` per field. Transforms and graph writes/deletes are JSON-only; this
-/// entry point only carries writes, deletes, and the sync-level option.
+/// `dupe` per field. Version 2 adds transforms, parsed by the JSON codec so
+/// both entry points accept the same transforms; graph writes/deletes are
+/// JSON-only.
 pub fn antfly_db_batch_wire(
     handle_ptr: ?*anyopaque,
     request_buf: capi.Slice,
@@ -5657,17 +5726,27 @@ pub fn antfly_db_batch_wire(
     var decoded = batch_wire.decodeBatchRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
     defer decoded.deinit(handle.alloc);
 
+    const expected_versions = decoded.expectedVersions();
+    const predicates = handle.alloc.alloc(db_mod.types.TransactionVersionPredicate, expected_versions.len) catch |err| return capi.mapError(err);
+    defer handle.alloc.free(predicates);
+    for (expected_versions, predicates) |expected, *predicate| predicate.* = .{ .key = expected.key, .expected_version = expected.version };
+    var req = db_mod.types.fromPublicMutation(decoded.asRequest());
+    req.predicates = predicates;
+
     const receipt_scope = beginOutcomeReceipts(guard.lock_handle);
     defer receipt_scope.end();
     var primary_committed = false;
-    const req = decoded.asRequest();
-    trackedBatchWithWriterLaneHook(handle.database(), db_mod.types.fromPublicMutation(req), &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard)) catch |err| {
-        if (!committedOnReplacedRuntime(&guard, handle, err, primary_committed, db_mod.types.fromPublicMutation(req))) return batchFailureCode(err, primary_committed);
+    const execution_resources = @import("../storage/db/execution_resources.zig");
+    var seed_report = execution_resources.SeedPlanCapture{ .alloc = std.heap.c_allocator };
+    defer if (seed_report.json) |json| std.heap.c_allocator.free(json);
+    trackedBatchReportingSeeds(handle.database(), req, &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard), &seed_report) catch |err| {
+        if (!committedOnReplacedRuntime(&guard, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
     };
-    const response = batch_api.encodeBatchResponse(std.heap.c_allocator, .{
+    const response = batchResponseWithSeedsAlloc(.{
         .inserted = @as(u32, @intCast(decoded.writes.len)),
         .deleted = @as(u32, @intCast(decoded.deletes.len)),
-    }) catch
+        .transformed = @as(u32, @intCast(req.transforms.len)),
+    }, seed_report.json) catch
         return capi.recordError(.stalled, "batch committed; its response could not be encoded; do not retry the batch");
     out_buf.* = .{
         .ptr = response.ptr,
@@ -6152,6 +6231,29 @@ pub fn antfly_db_pending_work_stats_json(
     defer guard.leave();
     const handle = guard.handle;
     out_buf.* = pendingWorkStatsJson(handle) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    return .ok;
+}
+
+/// Migration progress (#1791): per-enrichment output counts by origin over
+/// one page of documents from `from_key` (`DB.artifactOriginCountsJson`).
+pub fn antfly_db_artifact_origin_counts_json(
+    handle_ptr: ?*anyopaque,
+    from_key: capi.Slice,
+    limit: u32,
+    out_buf_ptr: ?*capi.Buffer,
+) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_artifact_origin_counts_json), .{ .name = "antfly_db_artifact_origin_counts_json" }), .{ handle_ptr, from_key, limit, out_buf_ptr });
+    capi.clearLastError();
+    const out_buf = resetOutBuffer(out_buf_ptr) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output buffer pointer must not be null");
+    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    if (guard.entry_error) |code| {
+        guard.leave();
+        return capi.ensureError(code, @src().fn_name);
+    }
+    defer guard.leave();
+    const json = guard.handle.database().*.artifactOriginCountsJson(std.heap.c_allocator, from_key.bytes(), limit) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    out_buf.* = .{ .ptr = json.ptr, .len = json.len };
     return .ok;
 }
 
@@ -11917,6 +12019,7 @@ comptime {
         "antfly_db_run_until_idle",
         "antfly_db_run_until_idle_json",
         "antfly_db_pending_work_stats_json",
+        "antfly_db_artifact_origin_counts_json",
         "antfly_db_update_range",
         "antfly_db_get_range_json",
         "antfly_db_get_split_state_json",

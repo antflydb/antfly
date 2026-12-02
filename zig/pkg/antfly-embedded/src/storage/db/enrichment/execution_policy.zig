@@ -17,10 +17,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const ExecutionPolicy = struct {
+    max_encoded_bytes_per_attachment: ?usize = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?usize = null,
     batch_bytes: ?usize = null,
     max_document_pages: ?usize = null,
+    max_ocr_recovery_regions: ?u8 = null,
 };
 
 pub fn parseExecutionPolicyJson(alloc: Allocator, execution_json: []const u8) !ExecutionPolicy {
@@ -38,6 +40,13 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
         if (std.mem.eql(u8, entry.key_ptr.*, "max_output_tokens_per_item")) {
             if (entry.value_ptr.* == .null) continue;
             out.max_output_tokens_per_item = std.math.cast(u32, try parsePositiveExecutionInteger(entry.value_ptr.*)) orelse return error.InvalidEnrichmentExecutionConfig;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "max_encoded_bytes_per_attachment")) {
+            if (entry.value_ptr.* == .null) continue;
+            out.max_encoded_bytes_per_attachment = try parsePositiveExecutionInteger(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "max_ocr_recovery_regions")) {
+            if (entry.value_ptr.* == .null) continue;
+            const limit = try parsePositiveExecutionInteger(entry.value_ptr.*);
+            out.max_ocr_recovery_regions = try validateOcrRecoveryLimit(limit);
         } else if (std.mem.eql(u8, entry.key_ptr.*, "batch_items")) {
             if (entry.value_ptr.* == .null) continue;
             out.batch_items = try parsePositiveExecutionInteger(entry.value_ptr.*);
@@ -52,6 +61,11 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
         }
     }
     return out;
+}
+
+pub fn validateOcrRecoveryLimit(limit: usize) !u8 {
+    if (limit == 0 or limit > @import("ocr_region_recovery.zig").max_regions) return error.InvalidEnrichmentExecutionConfig;
+    return @intCast(limit);
 }
 
 fn parsePositiveExecutionInteger(value: std.json.Value) !usize {
@@ -88,7 +102,11 @@ test "execution policy admits a positive PDF document page ceiling" {
 /// Materialize an invocation-only generation budget. The caller retains the
 /// original producer JSON for fingerprints; this allocation is never a recipe.
 pub fn withGenerationBudgetAlloc(alloc: Allocator, config_json: []const u8, execution_json: []const u8) !?[]u8 {
-    const budget = (try parseExecutionPolicyJson(alloc, execution_json)).max_output_tokens_per_item orelse return null;
+    return withOutputTokenBudgetAlloc(alloc, config_json, (try parseExecutionPolicyJson(alloc, execution_json)).max_output_tokens_per_item);
+}
+
+pub fn withOutputTokenBudgetAlloc(alloc: Allocator, config_json: []const u8, max_tokens: ?u32) !?[]u8 {
+    const budget = max_tokens orelse return null;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidEnrichmentExecutionConfig;
@@ -107,5 +125,13 @@ test "execution output budget overrides only invocation configuration" {
     try std.testing.expect(std.mem.indexOf(u8, recipe, "512") != null);
     try std.testing.expectEqual(@as(?[]u8, null), try withGenerationBudgetAlloc(a, recipe, "{}"));
     inline for (.{ "{\"max_output_tokens_per_item\":0}", "{\"max_output_tokens_per_item\":-1}", "{\"max_output_tokens_per_item\":4294967296}" }) |invalid|
+        try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseExecutionPolicyJson(a, invalid));
+}
+
+test "region recovery execution policy is opt-in and bounded" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(?u8, null), (try parseExecutionPolicyJson(a, "{}")).max_ocr_recovery_regions);
+    try std.testing.expectEqual(@as(?u8, 8), (try parseExecutionPolicyJson(a, "{\"max_ocr_recovery_regions\":8}")).max_ocr_recovery_regions);
+    inline for (.{ "{\"max_ocr_recovery_regions\":0}", "{\"max_ocr_recovery_regions\":9}", "{\"max_ocr_recovery_regions\":1.5}" }) |invalid|
         try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseExecutionPolicyJson(a, invalid));
 }

@@ -129,6 +129,9 @@ pub const SearchRequest = struct {
     query: []const f32,
     k: usize,
     rerank_k: ?usize = null,
+    /// Complete estimated scores in the ranked prefix returned to the caller.
+    /// Candidate admission and the explicit never-rerank policy are unchanged.
+    exact_result_scores: bool = false,
     /// Normalized public search effort. The storage layer may still provide a
     /// tuned search_width, but HBC owns topology-sensitive semantics such as
     /// effort 1.0 exhausting the published search snapshot.
@@ -181,6 +184,9 @@ pub fn checkCancelled(req: SearchRequest) !void {
         if (cancellation.isCancelled()) return error.Cancelled;
     }
 }
+
+pub const NativeLeafMiss = enum { overlay, wal, delta, no_directory, no_row, ineligible, invalid };
+pub const NativeLeafMissCounts = std.EnumArray(NativeLeafMiss, u64);
 
 pub const SearchProfile = struct {
     /// Deterministic float16 screening performed by complete-snapshot search.
@@ -332,6 +338,8 @@ pub const SearchProfile = struct {
     leaf_payload_missing: u64 = 0,
     native_leaf_scan_hits: u64 = 0,
     native_leaf_scan_fallbacks: u64 = 0,
+    native_leaf_misses: NativeLeafMissCounts = .initFill(0),
+    fallback_leaf_score_ns: u64 = 0,
     subgroup_leaves_scored: u64 = 0,
     subgroup_vectors_skipped: u64 = 0,
     subgroup_compact_groups_scored: u64 = 0,

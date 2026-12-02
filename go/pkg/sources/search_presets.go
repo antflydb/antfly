@@ -28,16 +28,17 @@ import (
 // and secret references are explicit native producer settings, never inferred
 // from a provider connection. An empty Producer uses acquired inline text.
 type TextProcessingPreset struct {
-	OutputField   string
-	ContentType   string
-	Name          string
-	Field         string
-	ResourceField string
-	Purpose       string
-	Generated     bool
-	Producer      map[string]any
-	VectorSpace   *VectorSpace
-	Embedder      map[string]any
+	SubstringIndex bool
+	OutputField    string
+	ContentType    string
+	Name           string
+	Field          string
+	ResourceField  string
+	Purpose        string
+	Generated      bool
+	Producer       map[string]any
+	VectorSpace    *VectorSpace
+	Embedder       map[string]any
 }
 
 func BuildTextProcessing(preset TextProcessingPreset) (ProcessingDeclaration, SearchStream, ArtifactBinding, error) {
@@ -113,6 +114,9 @@ func BuildTextProcessing(preset TextProcessingPreset) (ProcessingDeclaration, Se
 	}
 	stream := SearchStream{Name: preset.Name, Artifact: units, Field: projectionField, Purpose: preset.Purpose, Generated: preset.Generated, Boundary: "unit", LocationField: "provenance", Retrieval: &RetrievalBindings{Exact: &management.ExactRetrieval{Default: !preset.Generated}, FullText: &management.FullTextRetrieval{Index: textName, Default: !preset.Generated}}}
 	plan := ProcessingDeclaration{Indexes: []management.NativeIndexDeclaration{{Name: textName, Config: textConfig}}}
+	if preset.SubstringIndex {
+		plan.SubstringFields = []string{outputField}
+	}
 	artifact := ArtifactBinding{Name: preset.Name, Artifact: units, Purpose: preset.Purpose, Generated: preset.Generated, ContentType: contentType, LocationField: "provenance"}
 	if preset.VectorSpace != nil {
 		if preset.VectorSpace.DocumentModality != "text" {

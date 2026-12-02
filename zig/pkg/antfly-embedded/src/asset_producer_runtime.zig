@@ -567,31 +567,7 @@ const ModelExecutionIdentity = struct {
     }
 };
 
-fn immutableAntflyModel(model: ?[]const u8) bool {
-    const raw = model orelse return false;
-    const name = if (std.mem.startsWith(u8, raw, "hf:")) raw[3..] else raw;
-    const separator = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
-    const revision = name[separator + 1 ..];
-    if (revision.len != 40 and revision.len != 64) return false;
-    for (revision) |c| if (!std.ascii.isHex(c)) return false;
-    // Only registry references enforce the revision at model selection. A
-    // mutable directory or friendly alias named "model@<sha>" is not a pin.
-    const reference = name[0..separator];
-    const slash = std.mem.indexOfScalar(u8, reference, '/') orelse return false;
-    const owner = reference[0..slash];
-    const rest = reference[slash + 1 ..];
-    const model_end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
-    for ([_][]const u8{ owner, rest[0..model_end] }) |component| {
-        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-        for (component) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
-    }
-    if (model_end < rest.len) {
-        const variant = rest[model_end + 1 ..];
-        if (variant.len == 0) return false;
-        for (variant) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return false;
-    }
-    return true;
-}
+const immutableAntflyModel = asset_producer.immutableAntflyModel;
 
 pub const Runtime = struct {
     alloc: Allocator,
@@ -602,6 +578,7 @@ pub const Runtime = struct {
     borrowed_google_credentials: ?*transcribing.CredentialManager = null,
     execution: execution_context.Context = .{},
     request_progress: ?execution_context.ProgressSink = null,
+    retry_after_ms: ?*?u64 = null,
     model_execution_identity: ?*ModelExecutionIdentity = null,
     owned_provider_runtime: ?*managed_embedder.ProviderRuntime = null,
     owned_default_endpoint: ?[]u8 = null,
@@ -668,6 +645,7 @@ pub const Runtime = struct {
             .google_credentials = transcribing.CredentialManager.init(alloc, http.io),
             .execution = .{
                 .default_endpoint = options.inference_api_url,
+                .equivalent_route = if (http.config.request_origin == null) http.config.equivalent_route else null,
                 .capability_cache = options.remote_capability_cache,
                 .http_client = http,
                 .io = http.io,
@@ -862,10 +840,11 @@ pub const Runtime = struct {
 
     fn routeGeneratorConfig(self: *const Runtime, alloc: Allocator, cfg: *generating_runtime.GeneratorConfig) !void {
         if (cfg.provider != .antfly) return;
-        if (cfg.url.len == 0) {
-            if (self.linkedGeneratorAvailable()) return;
-            const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).generatorEndpoint(null) orelse return;
-            cfg.url = try alloc.dupe(u8, endpoint);
+        const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).generatorEndpoint(cfg.url) orelse return;
+        if (!std.mem.eql(u8, cfg.url, endpoint)) {
+            const owned = try alloc.dupe(u8, endpoint);
+            if (cfg.url.len != 0) alloc.free(cfg.url);
+            cfg.url = owned;
         }
         // Inherited or named explicitly, the effective URL decides: only the
         // default endpoint gets the default credential. The generation backend
@@ -977,10 +956,12 @@ pub const Runtime = struct {
             return;
         }
         if (cfg.provider != .antfly) return;
-        if (cfg.resolvedUrl() == null) {
-            if (self.linkedExtractorAvailable()) return;
-            const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).extractorEndpoint(null) orelse return;
-            cfg.url = try alloc.dupe(u8, endpoint);
+        const original = cfg.resolvedUrl();
+        const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).extractorEndpoint(original) orelse return;
+        if (original == null or !std.mem.eql(u8, original.?, endpoint)) {
+            const owned = try alloc.dupe(u8, endpoint);
+            if (cfg.url.len != 0) alloc.free(cfg.url);
+            cfg.url = owned;
         }
         // `extracting` sends `api_key` verbatim, so resolve the default
         // reference for this request-scoped config only, and only when the
@@ -1649,6 +1630,7 @@ pub const Runtime = struct {
             if (self.execution.max_response_bytes) |configured| @min(requested, configured) else requested
         else
             self.execution.max_response_bytes;
+        scoped.retry_after_ms = context.retry_after_ms;
         scoped.request_progress = context.progress orelse self.request_progress;
         scoped.document_checkpoints = context.document_checkpoints orelse self.document_checkpoints;
         return scoped;
@@ -4130,6 +4112,7 @@ pub const Runtime = struct {
         }
         var transport = try protocol.Owner.init(a, http.io, binding.view(), bytes);
         defer transport.deinit();
+        transport.retry_after_ms = self.retry_after_ms;
         var response = http.requestToWriter(.POST, url, .{
             .headers = headers[0..count],
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
@@ -4148,12 +4131,16 @@ pub const Runtime = struct {
             return err;
         };
         defer response.deinit();
+        if (transport.capacityRefused(self.retry_after_ms)) {
+            readers.recordAdmissionRetryAfter(response, transport.io, self.retry_after_ms);
+            return error.InferenceCapacityUnavailable;
+        }
         // A rejected HTTP request has no framed final. Preserve its status
         // instead of retrying authentication/model errors as transport loss.
         if (response.status.code < 200 or response.status.code >= 300) return documentRemoteStatus(response.status.code);
         const final = transport.final orelse return error.InferenceTransportUnavailable;
         if (!transport.parser.complete()) return error.InvalidDocumentCheckpoint;
-        if (final.header.code < 200 or final.header.code >= 300) return documentRemoteError(a, final.header.code, final.body());
+        if (final.header.code < 200 or final.header.code >= 300) return documentRemoteError(a, final.header.code, final.body(), self.retry_after_ms);
         if (final.body().len > self.responseLimitForTask(if (is_extract) .extractor else .reader, 1)) return error.ResponseTooLarge;
         return a.dupe(u8, final.body());
     }
@@ -4707,6 +4694,7 @@ pub const Runtime = struct {
 
     fn dispatchReaderUris(self: *Runtime, capability_cache: *remote_capabilities.Cache, http: *httpx.Client, alloc: Allocator, execution_cfg: readers.Config, request: readers.Request, capability_auth_headers: []const [2][]const u8, caps: ?inference_work.InferenceCapabilities, json_size_hint: ?usize) !readers.BatchResult {
         return readers.readWithConfigReported(alloc, http, execution_cfg, request, .{
+            .retry_after_ms = self.retry_after_ms,
             .source_table = self.execution.routing.source_table,
             .max_request_bytes = if (caps) |value| value.remote_json_max_request_bytes else null,
             .json_size_hint = json_size_hint,
@@ -4902,6 +4890,7 @@ pub const Runtime = struct {
 
         if (use_framed_transport) {
             return readers.readEncodedWithConfigReported(alloc, http, execution_cfg, request, .{
+                .retry_after_ms = self.retry_after_ms,
                 .source_table = self.execution.routing.source_table,
                 .max_request_bytes = capabilities.?.remote_framed_max_request_bytes,
                 .max_attachments = capabilities.?.remote_framed_max_attachments,
@@ -5159,6 +5148,7 @@ pub const Runtime = struct {
             },
             .{
                 .credential_manager = self.googleCredentialManager(),
+                .max_encoded_bytes_per_attachment = request.max_encoded_bytes_per_attachment,
                 .resolved_audio = if (request.media.len == 1) request.media[0].bytes else null,
                 .resolved_audio_content_type = if (request.media.len == 1) request.media[0].mime_type else null,
                 .source_table = self.execution.routing.source_table,
@@ -10782,7 +10772,8 @@ test "index document checkpoint producer replays accepted work and completed out
     try std.testing.expectEqual(@as(usize, 2), local.calls);
 }
 
-fn documentRemoteError(a: Allocator, status: i32, body: []const u8) anyerror {
+fn documentRemoteError(a: Allocator, status: i32, body: []const u8, retry_after_ms: ?*?u64) anyerror {
+    if (status == 503 and readers.document_failure.captureCapacityRefusal(a, 503, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
     if (readers.document_failure.recognized(a, body)) |failure| return failure.cause.?;
     return documentRemoteStatus(status);
 }
@@ -10882,6 +10873,7 @@ test "index document checkpoint producer uses duplex remote execution with table
     const Peer = struct {
         calls: std.atomic.Value(usize) = .init(0),
         reject_status: std.atomic.Value(u16) = .init(0),
+        refuse_after_start: std.atomic.Value(bool) = .init(false),
         const Exchange = struct {
             writer: *httpx.Context.StreamWriter,
             reader: *httpx.Context.RequestBodyReader,
@@ -10907,6 +10899,11 @@ test "index document checkpoint producer uses duplex remote execution with table
         fn run(self: *@This(), ctx: *httpx.Context) !httpx.Response {
             _ = self.calls.fetchAdd(1, .monotonic);
             const rejection = self.reject_status.load(.acquire);
+            if (rejection == 503) {
+                try ctx.setHeader("Retry-After", "17");
+                return ctx.status(503).json(.{ .@"error" = "SERVICE_UNAVAILABLE", .reason = "inference_admission", .retryable = true });
+            }
+            if (rejection == 429) try ctx.setHeader("Retry-After", "23");
             if (rejection != 0) return ctx.status(rejection).text("document execution rejected");
             try std.testing.expectEqualStrings("source_table", ctx.header("X-Antfly-Source-Table").?);
             try std.testing.expectEqualStrings("agent", ctx.header("X-Antfly-Document-Model").?);
@@ -10916,6 +10913,16 @@ test "index document checkpoint producer uses duplex remote execution with table
             defer opening.deinit(ctx.allocator);
             try std.testing.expectEqual(.start, opening.header.kind);
             var writer = try ctx.streamResponseWithContentType(200, protocol.content_type);
+            if (self.refuse_after_start.load(.acquire)) {
+                const body =
+                    \\{"error":"SERVICE_UNAVAILABLE","reason":"inference_admission","retryable":true,"retry_after_ms":2300}
+                ;
+                const head = try (protocol.Header{ .kind = .result, .code = 503, .body_len = body.len }).encode();
+                try writer.write(&head);
+                try writer.write(body);
+                try writer.close();
+                return ctx.response.build();
+            }
             var remote: protocol.Remote = .{ .a = ctx.allocator, .io = ctx.io, .context = undefined, .send_fn = Exchange.send };
             defer remote.deinit();
             var exchange = Exchange{ .writer = &writer, .reader = &reader, .remote = &remote };
@@ -10964,7 +10971,8 @@ test "index document checkpoint producer uses duplex remote execution with table
     defer http.deinit();
     var runtime = Runtime.initWithOptions(a, &http, .{ .inference_api_url = url, .source_table = "source_table" });
     defer runtime.deinit();
-    const producer = runtime.producer().withInvocationContext(.{ .io = io, .document_checkpoints = owner.factory() });
+    var delay: ?u64 = null;
+    const producer = runtime.producer().withInvocationContext(.{ .io = io, .document_checkpoints = owner.factory(), .retry_after_ms = &delay });
     const request: asset_producer.Request = .{ .producer_type = .reader, .config_json = "{\"provider\":\"antfly\",\"model\":\"agent\"}", .source_text = "https://example.test/source.pdf", .content_type = "text/plain" };
     peer.reject_status.store(403, .release);
     try std.testing.expectError(error.InferenceEndpointAccessDenied, producer.produce(a, request));
@@ -10972,14 +10980,27 @@ test "index document checkpoint producer uses duplex remote execution with table
     try std.testing.expectError(error.ModelNotFound, producer.produce(a, request));
     peer.reject_status.store(405, .release);
     try std.testing.expectError(error.DocumentStorageNotConfigured, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, null), delay);
+    peer.reject_status.store(429, .release);
+    try std.testing.expectError(error.InferenceUpstreamRateLimited, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 23_000), delay);
+    delay = null;
+    peer.reject_status.store(503, .release);
+    try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 17000), delay);
     peer.reject_status.store(0, .release);
+    peer.refuse_after_start.store(true, .release);
+    delay = null;
+    try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 2300), delay);
+    peer.refuse_after_start.store(false, .release);
     const output = try producer.produce(a, request);
     defer a.free(output);
     try std.testing.expectEqualStrings("remote page", output);
     const replay = try producer.produce(a, request);
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
-    try std.testing.expectEqual(@as(usize, 4), peer.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
 }
 
 test "index document checkpoint producer preserves source part prompt and locator precedence" {

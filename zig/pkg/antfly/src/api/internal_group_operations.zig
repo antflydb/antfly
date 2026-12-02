@@ -49,7 +49,7 @@ fn logUnknownTransitionFailure(group_id: u64, action: metadata_mod.TransitionAct
     std.log.warn("private transition failed group_id={} action={s} err={s}", .{ group_id, @tagName(action), @errorName(err) });
 }
 
-pub const Error = @import("external_transaction_errors.zig").Error || @import("source_transaction_errors.zig").Error || operation.ApiError || @import("relational_integrity_errors.zig").Error || @import("relational_row_errors.zig").Error || error{
+pub const Error = @import("external_transaction_errors.zig").Error || @import("source_transaction_errors.zig").Error || operation.ApiError || @import("dag_errors.zig").Error || @import("relational_integrity_errors.zig").Error || @import("relational_row_errors.zig").Error || error{
     SqlRelationOwnerChanged,
     SqlTemporaryRelationNotOwned,
     SqlRelationRecoveryIncomplete,
@@ -509,6 +509,7 @@ pub const Operations = struct {
     }
 
     fn batchWithRoute(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: db_mod.types.BatchRequest, fence: ?metadata_api.CatalogRouteFence) Error!batch_api.BatchResult {
+        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) return error.InvalidArgument;
         try request.ensureActive();
         if (self.reject_unrouted_batch and fence == null) return error.Unsupported;
         var admitted = input;
@@ -586,6 +587,11 @@ pub const Operations = struct {
         input: db_mod.types.BatchRequest,
         forwarding: internal_batch_forwarding.Context,
     ) Error!batch_api.BatchResult {
+        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) {
+            if (!request.internal_dag_source_resolution or request.catalog_route_fence_json.len == 0 or
+                txn.resolve.external_decision_owner == null or txn.resolve.status != .committed or txn.resolve.commit_version == 0)
+                return error.InvalidArgument;
+        };
         try request.ensureActive();
         const validator = self.batch_validator orelse return error.Unavailable;
         validator.validate(request, table_name, input.writes) catch |err| switch (err) {
@@ -626,6 +632,7 @@ pub const Operations = struct {
             if (parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol and
                 (input.transaction == null or input.transaction.? != .resolve)) return error.InvalidArgument;
             if (parsed_fence.?.value.route.group_id != group_id) return error.InvalidArgument;
+            if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .raft) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
             parsed_fence.?.value.admission_deadline_io = request.deadline_io;
             parsed_fence.?.value.admission_cancellation = request.cancellation;
@@ -765,6 +772,7 @@ pub const Operations = struct {
                 if (@import("source_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
+                if (@import("dag_errors.zig").classify(err)) |reason| return reason;
                 std.log.err("routed Raft batch failed group_id={} table={s} err={s}", .{
                     group_id,
                     table_name,
@@ -845,7 +853,7 @@ pub const Operations = struct {
 
     pub fn txnPrepare(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnPrepareRequest) Error!void {
         try ensurePreDecisionRequestActive(request);
-        if (input.req.range_guards.len != 0 and input.route_fence == null) return error.InvalidArgument;
+        if ((input.req.range_guards.len != 0 or input.req.dag_domains.len != 0) and input.route_fence == null) return error.InvalidArgument;
         if (input.route_fence) |fence| {
             if (fence.route.group_id != group_id or fence.topology_epoch != input.topology_epoch) return error.TopologyChanged;
         }
@@ -917,6 +925,7 @@ pub const Operations = struct {
                 // One registry drives Raft terminal results and participant
                 // transport; adding a lifecycle fence must not silently turn
                 // its recoverable typed rejection into an HTTP 500.
+                if (@import("dag_errors.zig").classify(err)) |reason| return reason;
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
@@ -1201,10 +1210,23 @@ pub const Operations = struct {
     ) Error!table_reads.LookupResponse {
         try request.ensureActive();
         if (input.options.relational_topology_json.len != 0) {
-            if (input.options.relational_topology_json.len > 4096) return error.InvalidArgument;
+            const dag_activation = @import("antfly_local_sources").storage_db_dag_activation_contract;
+            const max_topology_bytes = if (dag_activation.isLookupControl(input.options.relational_topology_json)) dag_activation.max_lookup_control_bytes else 4096;
+            if (input.options.relational_topology_json.len > max_topology_bytes) return error.InvalidArgument;
             const Probe = struct { transition_id: ?u64 = null, mode: ?[]const u8 = null };
             var probe = std.json.parseFromSlice(Probe, alloc, input.options.relational_topology_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidArgument;
             defer probe.deinit();
+            if (probe.value.mode) |mode| {
+                if (dag_activation.isLookupMode(mode)) {
+                    if (!dag_activation.isLookupControl(input.options.relational_topology_json) or
+                        input.key.len != 0 or input.consistency != .read_index or input.options.restore_staging_scope != null or
+                        input.options.restore_staging_plan_id != null or input.options.include_primary_digest or
+                        input.options.fields.len != 0 or input.options.relational_integrity_catalog or
+                        input.options.relational_integrity_action or input.options.relational_integrity_jobs_json.len != 0 or
+                        input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or
+                        input.options.relational_activation_json.len != 0 or probe.value.transition_id != null) return error.InvalidArgument;
+                }
+            }
             if (probe.value.mode) |mode| if (std.mem.eql(u8, mode, "online_source_status")) {
                 const StatusRequest = struct { mode: enum { online_source_status }, scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope };
                 var scoped = std.json.parseFromSlice(StatusRequest, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
@@ -1265,7 +1287,12 @@ pub const Operations = struct {
             input.key,
             options,
             input.consistency,
-        ) catch |err| return mapCommonReadError(err) orelse mapLookupError(err);
+        ) catch |err| {
+            if (@import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(options.relational_topology_json)) {
+                if (@import("dag_errors.zig").classify(err)) |reason| return reason;
+            }
+            return mapCommonReadError(err) orelse mapLookupError(err);
+        };
         if (result) |value| return value;
         try request.ensureActive();
         if (input.consistency == .read_index and reads.route_fence != null and reads.strict_read_index_absence) return error.AuthoritativeLookupMissing;
@@ -2318,6 +2345,26 @@ fn consumerTests() type {
                 state.visibility_error = failure;
                 try std.testing.expectError(error.GroupLeaderUnavailable, operations.routedBatch(std.testing.allocator, request, 17, "documents", .{}, forwarding));
             }
+
+            state.visibility_error = null;
+            const acceptances: []const db_mod.types.DagSourceAcceptance = &.{undefined};
+            const dag_resolution: db_mod.types.BatchRequest = .{ .transaction = .{ .resolve = .{
+                .txn_id = @splat(1),
+                .status = .committed,
+                .commit_version = 10,
+                .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+                .dag_source_acceptances = acceptances,
+            } } };
+            const prior_calls = state.calls;
+            try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", dag_resolution, forwarding));
+            var authenticated = request;
+            authenticated.internal_dag_source_resolution = true;
+            authenticated.catalog_route_fence_json = "";
+            try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding));
+            try std.testing.expectEqual(prior_calls, state.calls);
+            authenticated.catalog_route_fence_json = request.catalog_route_fence_json;
+            _ = try operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding);
+            try std.testing.expectEqual(prior_calls + 1, state.calls);
         }
 
         test "typed internal query workers preserve identity generation validation" {

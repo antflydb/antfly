@@ -103,3 +103,38 @@ func TestDocumentExtractionAppleTranscriptionTimestamps(t *testing.T) {
 		})
 	}
 }
+
+func TestDocumentTableReferencesAndNumbers(t *testing.T) {
+	var block InferenceDocumentMarkupBlock
+	var table InferenceDocumentTable
+	for _, tc := range []struct {
+		raw, key string
+		target   any
+	}{
+		{`{"kind":"table","start":0,"end":4,"table_id":0}`, "table_id", &block},
+		{`{"id":0,"rows":1,"columns":1,"cells":[],"region_id":0}`, "region_id", &table},
+	} {
+		if err := json.Unmarshal([]byte(tc.raw), tc.target); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(tc.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if string(fields[tc.key]) != "0" {
+			t.Fatalf("lost %s in %s", tc.key, data)
+		}
+	}
+	var cell InferenceDocumentTableCell
+	if err := json.Unmarshal([]byte(`{"row":0,"column":0,"text":"16777217","value":16777217}`), &cell); err != nil {
+		t.Fatal(err)
+	}
+	n, err := cell.Value.AsInferenceDocumentTableCellValue1()
+	if err != nil || n != 16777217 {
+		t.Fatalf("native value = %v, err = %v", n, err)
+	}
+}

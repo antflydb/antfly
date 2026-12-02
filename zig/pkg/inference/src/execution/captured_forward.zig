@@ -439,6 +439,7 @@ pub const Cache = struct {
                     }
                 } else false;
                 if (!required) continue;
+                if (input.shape_only) return error.MissingProgramInput;
                 values[value_count] = .{
                     .node = binding.node_id,
                     .value = try provider.import(provider.context, &frame.backend, &input.tensor, allocator),
@@ -515,6 +516,7 @@ pub const Cache = struct {
             }
             const id = node orelse return error.MissingProgramInput;
             if (id == @import("ml").graph.null_node) continue;
+            if (input.shape_only) return error.MissingProgramInput;
             const value = if (input.resident != null)
                 try input.value(&frame.backend)
             else
