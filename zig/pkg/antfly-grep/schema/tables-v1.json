@@ -54,6 +54,11 @@
             "type": "string",
             "default": "grep"
           },
+          "scan_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "Match projected content locally on ordered pages."
+          },
           "candidate_index": {
             "type": "object",
             "additionalProperties": false,

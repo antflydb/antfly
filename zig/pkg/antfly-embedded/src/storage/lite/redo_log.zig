@@ -932,10 +932,11 @@ pub fn copyVerifiedPrefix(
     sequence: u64,
     slot_sequence: u64,
     output: *File.Writer,
+    cancellation: @import("antfly_cancellation").CancellationToken,
 ) anyerror!ReplayOutcome {
     const scratch = try allocator.alloc(u8, @intCast(@min(capacity, 64 * 1024)));
     defer allocator.free(scratch);
-    var window: ReplayReadWindow = .{ .scratch = scratch, .output = output };
+    var window: ReplayReadWindow = .{ .scratch = scratch, .output = output, .cancellation = cancellation };
     return replayBoundedWithWindow(allocator, file, io, base_offset, capacity, folded, sequence, slot_sequence, null, null, &window);
 }
 
@@ -944,6 +945,7 @@ const ReplayReadWindow = struct {
     start: u64 = 0,
     len: usize = 0,
     output: ?*File.Writer = null,
+    cancellation: @import("antfly_cancellation").CancellationToken = .none,
 
     fn read(window: *ReplayReadWindow, file: File, io: Io, out: []u8, offset: u64, limit: u64) !usize {
         if (out.len == 0) return 0;
@@ -998,6 +1000,7 @@ fn replayBoundedWithWindow(
     const restartable = (start_after_sequence orelse 0) != 0;
 
     while (true) {
+        try window.cancellation.check();
         const remaining = capacity - pos;
         var raw_header: [header_len]u8 = undefined;
         const want: usize = @intCast(@min(remaining, header_len));

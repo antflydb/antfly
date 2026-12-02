@@ -403,6 +403,10 @@ only public documents pass that check. This client-side intersection does not
 replace server authorization. CLI credentials never enter source provenance, fixtures
 or query-cache records, and credentialed requests do not follow redirects.
 
+Set `scan_only: true` on a table when an adapter projects the grep document after reading the underlying table. The CLI then evaluates its pattern locally over ordered pages and still applies configured permission and scope filters.
+
+Exact searches request `Prefer: retained-snapshot`. Standalone Lite captures a bounded, expiring local checkpoint on this request. Ordinary ordered first pages on Lite continue to use live reads. Older Lite servers report that retained reads are unavailable. The server release archive includes the matching grep executable.
+
 Exact searches enumerate projected documents in stable ID order and replay
 `remote_snapshot` with each typed `_sort` cursor. Missing, changed or expired
 snapshots fail explicitly and retain earlier results; scans never restart silently

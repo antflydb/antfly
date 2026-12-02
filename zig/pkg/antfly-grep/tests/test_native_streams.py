@@ -39,6 +39,7 @@ class NativeStreams(unittest.TestCase):
         self.index_timestamp = {"indexed_at": 1793740000}
         self.wrong_field = False
         self.requests = []
+        self.member_hint_status = 200
         self.hint_status = 200
         self.hint_parent = None
         self.parent_filter_status = 200
@@ -185,6 +186,11 @@ class NativeStreams(unittest.TestCase):
                         }
                     )
                     return
+                if children.get("literal_hint") and owner.member_hint_status != 200:
+                    self.reply(
+                        {"error": "unsupported literal hint"}, owner.member_hint_status
+                    )
+                    return
                 artifact = children["artifact"]
                 records = [
                     {
@@ -308,6 +314,81 @@ class NativeStreams(unittest.TestCase):
 
     def quiet(self, pattern, *flags):
         return self.cli(pattern, "-q", *flags)
+
+    def test_fixed_member_hint_retries_older_server_at_same_authorized_cut(self):
+        self.member_hint_status = 422
+        self.complete = False
+        result = self.cli("Tuesday", "-F")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Tuesday arrived", result.stdout)
+        self.assertIn("Tuesday ended", result.stdout)
+        self.assertNotIn("meeting started", result.stdout)
+        pages = [
+            b
+            for method, b in self.requests
+            if method == "POST" and b.get("hierarchy", {}).get("children")
+        ]
+        self.assertGreaterEqual(len(pages), 2)
+        self.assertTrue(
+            all(
+                "literal_hint" not in page["hierarchy"]["children"]
+                for page in pages[1:]
+            )
+        )
+        first = pages[0]["hierarchy"]["children"]
+        self.assertEqual(first["literal_hint"]["contains"], "Tuesday")
+        self.assertNotIn("literal_hint", pages[1]["hierarchy"]["children"])
+        self.assertEqual(first["parent"], pages[1]["hierarchy"]["children"]["parent"])
+        self.assertEqual(pages[0]["remote_snapshot"], pages[1]["remote_snapshot"])
+
+    def test_fixed_member_hint_respects_request_budget_and_unicode_length(self):
+        for pattern, flags in [("Tuesday", ["--max-requests", "10"]), ("水", [])]:
+            self.requests.clear()
+            result = self.cli(pattern, "-F", *flags)
+            self.assertEqual(
+                result.returncode, 0 if pattern == "Tuesday" else 1, result.stderr
+            )
+            children = [
+                b["hierarchy"]["children"]
+                for method, b in self.requests
+                if method == "POST" and b.get("hierarchy", {}).get("children")
+            ]
+            self.assertTrue(children)
+            self.assertFalse(any("literal_hint" in child for child in children))
+
+    def test_fixed_literal_miss_keeps_document_validation_errors(self):
+        for flags, failure in [
+            (["--max-file-size", "1"], "FileTooBig"),
+            (["--sort", "modified"], "IndexedTimestampUnavailable"),
+        ]:
+            with self.subTest(flags=flags):
+                self.requests.clear()
+                result = self.cli("absent", "-F", *flags)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(failure, result.stderr)
+                children = [
+                    body["hierarchy"]["children"]
+                    for method, body in self.requests
+                    if method == "POST" and body.get("hierarchy", {}).get("children")
+                ]
+                self.assertTrue(children)
+                self.assertFalse(any("literal_hint" in child for child in children))
+
+    def test_scan_only_matches_artifact_text_without_index_hints(self):
+        config = json.loads(self.config.read_text())
+        config["tables"][0]["scan_only"] = True
+        self.config.write_text(json.dumps(config))
+        result = self.quiet("Tuesday", "-F")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        posts = [body for method, body in self.requests if method == "POST"]
+        self.assertFalse(any("full_text_search" in body for body in posts))
+        children = [
+            body["hierarchy"]["children"]
+            for body in posts
+            if body.get("hierarchy", {}).get("children")
+        ]
+        self.assertTrue(children)
+        self.assertFalse(any("literal_hint" in child for child in children))
 
     def test_quiet_lexical_hit_verifies_canonical_members_and_coverage(self):
         self.parent_ids = ["earlier", "recording"]

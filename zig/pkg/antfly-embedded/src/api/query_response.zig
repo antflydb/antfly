@@ -52,6 +52,7 @@ pub const ResultView = struct {
 /// transports to reject a response before committing headers. Backpressure and
 /// disconnects propagate through write; no background producer outlives a query.
 pub const Delivery = struct {
+    prefer_retained_snapshot: bool = false,
     ptr: *anyopaque,
     /// Optional in-process consumer of the same admitted public result. The
     /// borrow ends when consume returns; retain only caller-owned copies.
