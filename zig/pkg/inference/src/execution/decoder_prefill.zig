@@ -910,7 +910,7 @@ pub const Runtime = struct {
         const typed = self.forward.graph_cache == null and context.compiled_partition_backend == null;
         const fit_probe = platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE");
         const exact = platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_EXACT_PREFILL_PROBE");
-        if (exact and (!build_options.enable_cuda or backend != .cuda or context.kv_dtype != .f16 or
+        if (exact and ((if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(context.cb) == null else true) or context.kv_dtype != .f16 or
             model.family != .gemma or !model.usesGemma4Channels() or !fit_probe or !typed or
             request.has_draft or request.has_prompt_cache or request.capture_hidden or request.prefilled_tokens != 0 or
             request.prompt_tokens > 32768 or !self.state.isPaged() or request.selected_kv or decoder_forward.cudaReplayLastLogitsEnabled()))
@@ -1004,15 +1004,12 @@ pub const Runtime = struct {
         if (comptime build_options.enable_cuda) {
             if (request.exact_repeat_probe and request.token_ids.len > 1) {
                 if (request.token_ids.len > 512) return error.UnsupportedCompactionQueryRoute;
-                const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.forward.context.cb.ptr));
-                repeat = try compute.beginAttentionMatchRepeat(true, request.token_ids.len);
-                compute.kernels.attention_match_repeat_check_ctx = self;
-                compute.kernels.attention_match_repeat_check_fn = checkWork;
+                repeat = try cuda_compute.CudaCompute.AttentionMatchRepeatScope.begin(self.forward.context.cb, true, request.token_ids.len, .{ .context = self, .check_fn = checkWork });
             }
         }
         defer if (comptime build_options.enable_cuda) {
             if (repeat) |*scope| {
-                if (request.exact_repeat_calls) |calls| calls.* += scope.compute.kernels.attention_match_repeat_split_launches;
+                if (request.exact_repeat_calls) |calls| calls.* += scope.counts().split_launches;
                 scope.deinit();
             }
         };
@@ -1339,7 +1336,7 @@ pub const Runtime = struct {
             request,
             allow,
             needs_host_logits,
-            firstTokenEnabled() and greedyTokenEnabled(),
+            context.cb.kind() != .cuda or (firstTokenEnabled() and greedyTokenEnabled()),
         );
     }
 
@@ -1592,6 +1589,19 @@ pub const ScheduledStep = struct {
     };
 };
 
+/// A scheduled prefix can use its chunk-sized epoch workspace. A direct
+/// prefix requires storage for the complete prompt, including deep-stack work.
+pub const PositionedRoute = enum {
+    direct,
+    scheduled,
+
+    pub fn select(chunk_rows: usize, scheduler_available: bool, deepstack_layers: usize) !PositionedRoute {
+        if (scheduler_available and deepstack_layers == 0) return .scheduled;
+        if (chunk_rows != 0) return error.InvalidPreparedPrompt;
+        return .direct;
+    }
+};
+
 /// One borrowed positioned-prefix request. Queue work and its prefix remain
 /// stack-owned until the existing wait protocol publishes ready or drains it.
 /// Physical execution never borrows a task pipeline or tokenizer.
@@ -1603,7 +1613,6 @@ pub const PositionedRequest = struct {
     io: std.Io,
     control: ?control.InferenceExecutionControl,
     continuation: control.InferenceExecutionControl,
-    chunk_rows: usize,
     wants_greedy: bool,
     executor: graph_mod.decoder_step_executor.Executor,
     publication: graph_mod.decoder_step_executor.Executor.Publication,
@@ -1617,7 +1626,8 @@ pub const PositionedRequest = struct {
         const lease = self.lease;
         const io = self.io;
         if (!self.item.model.hasQwen35VisionArchitectureContract() or state.total_tokens != 0 or self.item.geometry_tokens != seq or self.item.deepstack_layer_count != 0) return error.InvalidPreparedPrompt;
-        const chunk_rows = if (self.chunk_rows == 0) seq else @min(seq, self.chunk_rows);
+        const workspace_rows = self.executor.prepared_qwen_prefill_chunk_rows;
+        const chunk_rows = if (workspace_rows == 0) seq else @min(seq, workspace_rows);
         var processed: usize = 0;
         scheduler.notePrefillProgress(lease, 0, seq);
         while (processed < seq) {
@@ -1680,64 +1690,158 @@ fn forwardPositionedEmbeddingBatchUnobserved(items: []const PositionedEmbeddingB
     if (seq == 0 or !cfg.hasQwen35VisionArchitectureContract()) return error.UnsupportedBatchedPrefill;
     const total = try std.math.mul(usize, items.len, seq);
     if (try decoder_routes.positionedPrefillBatchLimitForBackend(cb.kind(), items.len, seq) != items.len) return error.UnsupportedBatchedPrefill;
+    const axes = try std.math.mul(usize, seq, 3);
+    // Every request transfers its own input handle and mutates its own KV.
+    // Reject an invalid group before reserving its first page.
+    for (items, 0..) |item, index| {
+        if (item.backend.ptr != cb.ptr or item.backend.vtable != cb.vtable or item.sequence_length != seq or
+            item.geometry_tokens != seq or item.position_ids.len != axes or
+            item.deepstack_layer_count != 0 or item.embeddings_owner.* == null or
+            item.state.total_tokens != 0) return error.InvalidPreparedPrompt;
+        for (items[0..index]) |prior| if (prior.state == item.state or
+            prior.embeddings_owner.* == item.embeddings_owner.*) return error.InvalidPreparedPrompt;
+    }
+    const Cleanup = @import("cleanup_context.zig").Context;
+    var cleanup: Cleanup = if (cb.call_context) |call| call.cleanup else .{};
+    if (cleanup.outside_execution) return error.MissingCurrentCleanupEpoch;
+    if (cleanup.operation == null) cleanup.operation = cb.operationToken();
+    var epoch = if (cleanup.boundary == null and cleanup.operation != null) try cleanup.operation.?.retainCleanupEpoch() else null;
+    defer if (epoch) |*retained| retained.release();
+    if (epoch) |*retained| cleanup.boundary = retained;
+    if (cleanup.operation != null) _ = try cleanup.operationFor(cb);
     const positions = try a.alloc(u32, try std.math.mul(usize, total, 3));
     defer a.free(positions);
     var mixed: [decoder_routes.max_positioned_prefill_items]graph_mod.decode_batch.Item = undefined;
-    var reserved: [decoder_routes.max_positioned_prefill_items]usize = @splat(0);
+    var reserved: [decoder_routes.max_positioned_prefill_items]usize = undefined;
     var prepared_count: usize = 0;
-    errdefer for (0..prepared_count) |index| {
-        var decode = BorrowedDecodeStateRuntime.init(items[index].state);
-        decode.rollbackReservedPrefill(reserved[index]) catch {};
+    errdefer for (items[0..prepared_count], reserved[0..prepared_count]) |item, tokens| {
+        graph_mod.decoder_step_executor.Executor.rollbackScheduledPrefillStateWithCleanup(item.state, tokens, cleanup) catch |err|
+            std.log.err("positioned prefill rollback failed: {s}", .{@errorName(err)});
     };
     for (items, 0..) |item, index| {
-        if (item.backend.ptr != cb.ptr or item.sequence_length != seq or
-            item.geometry_tokens != seq or item.position_ids.len != 3 * seq or
-            item.deepstack_layer_count != 0 or item.embeddings_owner.* == null or
-            item.state.total_tokens != 0) return error.InvalidPreparedPrompt;
         mixed[index] = .{ .state = item.state, .total_sequence_len = seq, .query_sequence_len = seq, .kv_sequence_len = 0, .kv_position_offset = 0, .attention_mode = .paged_prefill };
-        reserved[index] = try graph_mod.decoder_step_executor.Executor.reserveAndRefreshScheduledPrefill(&mixed[index], seq);
+        reserved[index] = try graph_mod.decoder_step_executor.Executor.reserveAndRefreshScheduledPrefillWithCleanup(&mixed[index], seq, cleanup);
         prepared_count += 1;
         for (0..3) |axis| @memcpy(positions[axis * total + index * seq ..][0..seq], item.position_ids[axis * seq ..][0..seq]);
     }
     var owned = try graph_mod.decode_batch.buildWithPositions(a, mixed[0..items.len], positions);
     defer owned.deinit();
+    owned.context.cleanup = cleanup;
     const combined = (try cb.allocUninitF32Shape(&.{ @intCast(total), @intCast(cfg.hidden_size) })) orelse return error.UnsupportedBatchedPrefill;
     var consumed = false;
-    defer if (!consumed) cb.free(combined);
+    defer if (!consumed) cb.freeWithCleanup(combined, cleanup);
     for (items, 0..) |item, index| {
         if (!try cb.copyRows2D(a, combined, index * seq, item.embeddings_owner.*.?, 0, seq, cfg.hidden_size)) return error.UnsupportedBatchedPrefill;
     }
     for (items) |item| {
-        cb.free(item.embeddings_owner.*.?);
+        cb.freeWithCleanup(item.embeddings_owner.*.?, cleanup);
         item.embeddings_owner.* = null;
     }
     consumed = true;
     const hidden = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, cfg, combined, .{}, items.len, seq, &owned.context, null);
-    defer cb.free(hidden.hidden);
+    defer cb.freeWithCleanup(hidden.hidden, cleanup);
     if (hidden.total_rows != total) return error.InvalidTensorShape;
-    const last = (try cb.allocUninitF32Shape(&.{ @intCast(items.len), @intCast(cfg.hidden_size) })) orelse return error.UnsupportedBatchedPrefill;
-    defer cb.free(last);
-    for (0..items.len) |index| if (!try cb.copyRows2D(a, last, index, hidden.hidden, (index + 1) * seq - 1, 1, cfg.hidden_size)) return error.UnsupportedBatchedPrefill;
+    var indices: [decoder_routes.max_positioned_prefill_items]i64 = undefined;
+    for (indices[0..items.len], 1..) |*row, end| row.* = @intCast(end * seq - 1);
+    const last = try decoder_forward.SelectedHeadInput.select(cb, a, hidden.hidden, total, cfg.hidden_size, indices[0..items.len]);
+    defer if (last.owned) cb.freeWithCleanup(last.tensor, cleanup);
     const weight = try gpt_arch.getLmHeadWeight(cb, cfg);
-    defer cb.free(weight);
-    const logits = try cb.linearNoBias(last, weight, items.len, cfg.hidden_size, cfg.vocab_size);
-    defer cb.free(logits);
+    defer cb.freeWithCleanup(weight, cleanup);
+    const logits = try cb.linearNoBias(last.tensor, weight, items.len, cfg.hidden_size, cfg.vocab_size);
+    defer cb.freeWithCleanup(logits, cleanup);
     const host = try cb.toFloat32(logits, a);
-    defer a.free(host);
     gpt_arch.applyFinalLogitSoftcapInPlace(cfg, host);
-    const output = try a.alloc([]f32, items.len);
-    var copied: usize = 0;
-    errdefer {
-        for (output[0..copied]) |row| a.free(row);
-        a.free(output);
-    }
-    for (output, 0..) |*row, index| {
-        row.* = try a.dupe(f32, host[index * cfg.vocab_size ..][0..cfg.vocab_size]);
-        copied += 1;
-    }
     if (platform.env.getenvBool("TERMITE_METAL_STAGE_TIMING_LOG_FRAMES"))
         std.debug.print("LIGHTONOCR3 profile_prefill_items={d} profile_prefill_query_tokens={d}\n", .{ items.len, seq });
+    return publishPositionedLogits(items, host, cfg.vocab_size);
+}
+
+fn publishPositionedLogits(items: []const PositionedEmbeddingBatchItem, host: []f32, vocab: usize) ![][]f32 {
+    std.debug.assert(items.len != 0);
+    const a = items[0].allocator;
+    var transferred = false;
+    defer if (!transferred) a.free(host);
+    if (vocab == 0 or host.len != try std.math.mul(usize, items.len, vocab)) return error.InvalidTensorShape;
+    const output = try items[0].allocator.alloc([]f32, items.len);
+    if (items.len == 1) {
+        output[0] = host;
+        transferred = true;
+        return output;
+    }
+    var copied: usize = 0;
+    errdefer {
+        for (items[0..copied], output[0..copied]) |item, row| item.allocator.free(row);
+        items[0].allocator.free(output);
+    }
+    for (items, output, 0..) |item, *row, index| {
+        row.* = try item.allocator.dupe(f32, host[index * vocab ..][0..vocab]);
+        copied += 1;
+    }
     return output;
+}
+
+test "positioned batch rejects shared inputs states and foreign tables before reserving KV" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    var cpu = try Context.init(a, .native, null);
+    defer cpu.deinit(a);
+    const cb = cpu.computeBackend();
+    const cfg = try @import("../models/gpt.zig").parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    var first = graph_mod.decode_state_runtime.NativeDecodeState.initContiguous(a);
+    defer first.deinit();
+    var second = graph_mod.decode_state_runtime.NativeDecodeState.initContiguous(a);
+    defer second.deinit();
+    var x: ?ops.CT = try cb.fromFloat32Shape(&.{3}, &.{1});
+    defer cb.free(x.?);
+    var y: ?ops.CT = try cb.fromFloat32Shape(&.{5}, &.{1});
+    defer cb.free(y.?);
+    const item = PositionedEmbeddingBatchItem{ .allocator = a, .backend = &cb, .model = &cfg, .state = &first, .embeddings_owner = &x, .geometry_tokens = 1, .position_ids = &.{ 0, 0, 0 }, .deepstack_layer_count = 0, .sequence_length = 1 };
+    var items = [_]PositionedEmbeddingBatchItem{ item, item };
+    items[1].state = &second;
+    try std.testing.expectError(error.InvalidPreparedPrompt, forwardPositionedEmbeddingBatch(&items));
+    items[1].embeddings_owner = &y;
+    items[1].state = &first;
+    try std.testing.expectError(error.InvalidPreparedPrompt, forwardPositionedEmbeddingBatch(&items));
+    items[1].state = &second;
+    var different_table = cb.vtable.*;
+    var foreign = cb;
+    foreign.vtable = &different_table;
+    items[1].backend = &foreign;
+    try std.testing.expectError(error.InvalidPreparedPrompt, forwardPositionedEmbeddingBatch(&items));
+    try std.testing.expectEqual(@as(usize, 0), first.total_tokens);
+    try std.testing.expectEqual(@as(usize, 0), second.total_tokens);
+    try std.testing.expect(x != null and y != null);
+}
+
+test "positioned batch publishes with each request allocator and transfers the single row without copying" {
+    const a = std.testing.allocator;
+    var items: [2]PositionedEmbeddingBatchItem = undefined;
+    items[0].allocator = a;
+    var buffer: [32]u8 align(@alignOf(f32)) = undefined;
+    var other = std.heap.FixedBufferAllocator.init(&buffer);
+    items[1].allocator = other.allocator();
+    const data = [_]f32{ 2, 4, 6, 8 };
+    {
+        const host = try a.dupe(f32, data[0..2]);
+        const rows = try publishPositionedLogits(items[0..1], host, 2);
+        defer a.free(rows);
+        defer a.free(rows[0]);
+        try std.testing.expectEqual(host.ptr, rows[0].ptr);
+    }
+    {
+        const rows = try publishPositionedLogits(&items, try a.dupe(f32, &data), 2);
+        defer a.free(rows);
+        defer a.free(rows[0]);
+        defer items[1].allocator.free(rows[1]);
+        try std.testing.expectEqual(@intFromPtr(&buffer), @intFromPtr(rows[1].ptr));
+        try std.testing.expectEqualSlices(f32, data[0..2], rows[0]);
+        try std.testing.expectEqualSlices(f32, data[2..], rows[1]);
+    }
+    var none = std.heap.FixedBufferAllocator.init(&.{});
+    items[1].allocator = none.allocator();
+    try std.testing.expectError(error.OutOfMemory, publishPositionedLogits(&items, try a.dupe(f32, &data), 2));
+    try std.testing.expectError(error.InvalidTensorShape, publishPositionedLogits(&items, try a.dupe(f32, &data), 3));
 }
 
 pub const Forward = struct {
@@ -2894,7 +2998,7 @@ test "positioned request cancellation preserves actual Native prefix and state b
         fn cancelled(_: ?*anyopaque) !void {
             return error.Cancelled;
         }
-        fn publish(raw: *anyopaque, _: []const runtime.scheduler.native_generate.StepItem, _: anyerror!graph_mod.decoder_step_executor.Result) void {
+        fn publish(raw: *anyopaque, _: []const runtime.scheduler.native_generate.StepItem, _: anyerror!graph_mod.decoder_step_executor.Result, _: @import("cleanup_context.zig").Context) void {
             const calls: *usize = @ptrCast(@alignCast(raw));
             calls.* += 1;
         }
@@ -2924,9 +3028,8 @@ test "positioned request cancellation preserves actual Native prefix and state b
                 .io = std.testing.io,
                 .control = null,
                 .continuation = .{ .check_fn = cancelled },
-                .chunk_rows = 1,
                 .wants_greedy = false,
-                .executor = .{ .context = .{ .allocator = a, .cb = &cb, .gpt_config = &cfg } },
+                .executor = .{ .context = .{ .allocator = a, .cb = &cb, .gpt_config = &cfg }, .prepared_qwen_prefill_chunk_rows = 1 },
                 .publication = .{ .ptr = &publications, .publish_fn = publish },
             };
             try std.testing.expectError(error.Cancelled, request.runScheduled());

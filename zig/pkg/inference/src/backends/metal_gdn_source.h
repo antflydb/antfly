@@ -66,7 +66,7 @@
     "    device const float *alog,device const float *dt,device const float *history,device float *next,\n" \
     "    device float *conv,device float *gates,constant antfly_gdn_params &p,uint h,uint d,uint lane,uint simd,\n" \
     "    threadgroup float *q,threadgroup float *k,threadgroup float *v,\n" \
-    "    threadgroup float *reduction,threadgroup float *scales) {\n" \
+    "    threadgroup float *reduction,threadgroup float *scales,bool store_intermediates=true) {\n" \
     "    uint ratio=p.value_heads/p.key_heads,kh=h/ratio;\n" \
     "    uint indices[3]={kh*128+d,(p.key_heads+kh)*128+d,2*p.key_heads*128+h*128+d};\n" \
     "    float values[3];\n" \
@@ -81,14 +81,14 @@
     "        float qs=0,ks=0;for(uint s=0;s<4;s++){qs+=reduction[s];ks+=reduction[4+s];}\n" \
     "        scales[0]=1.0f/sqrt(qs+1e-6f)/sqrt(128.0f);scales[1]=1.0f/sqrt(ks+1e-6f);\n" \
     "        float2 g=antfly_gdn_gates(a[h],dt[h],alog[h],beta[h]);scales[2]=g.x;scales[3]=g.y;\n" \
-    "        gates[h*2]=scales[2];gates[h*2+1]=scales[3];\n" \
+    "        if(store_intermediates){gates[h*2]=scales[2];gates[h*2+1]=scales[3];}\n" \
     "    }\n" \
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
     "    if(d<128){\n" \
     "        if constexpr(Staged){q[d]*=scales[0];k[d]*=scales[1];}\n" \
     "        else {q[d]=values[0]*scales[0];k[d]=values[1]*scales[1];}\n" \
-    "        if(h%ratio==0){conv[indices[0]]=q[d];conv[indices[1]]=k[d];}\n" \
-    "        if constexpr(Staged)conv[indices[2]]=v[d];else conv[indices[2]]=values[2];\n" \
+    "        if(store_intermediates && h%ratio==0){conv[indices[0]]=q[d];conv[indices[1]]=k[d];}\n" \
+    "        if(store_intermediates){if constexpr(Staged)conv[indices[2]]=v[d];else conv[indices[2]]=values[2];}\n" \
     "    }\n" \
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
     "    if constexpr(Staged)return 0.0f;else return values[2];\n" \

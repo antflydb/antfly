@@ -39,7 +39,8 @@ const eps = vision_schema.eps;
 const Layer = vision_schema.Layer;
 const Weight = vision_schema.Weight;
 const threads = 128;
-const Temp = enum { rgb, patches, patch_embed, embed, hidden, normed, q, k, v, attention, update, wide, merged, blas };
+const Temp = vision_schema.Plane;
+const WorkspaceRole = enum { planes, rgb, blas };
 
 fn Buffers(comptime T: type) type {
     return [@typeInfo(T).@"enum".field_names.len]DeviceBuffer;
@@ -51,12 +52,26 @@ fn upload(ctx: *Context, source: *const checkpoint.Checkpoint, arena: *Arena, pa
     return arena.uploadWeight(ctx, try source.reader.rawTensorBytes(path));
 }
 
-pub fn requestWorkspaceBytes(merged_rows: usize, pixels: usize) usize {
-    const patch_rows = merged_rows * 4;
-    const token_rows = patch_rows + 1;
-    return pixels * 3 + patch_rows * (patch_features + width) * 2 +
-        token_rows * (8 * width + inner) * 2 + merged_rows * (width * 4 + text_width) * 2 +
-        8 * 1024 * 1024;
+const WorkspacePlan = struct {
+    planes: vision_schema.WorkspacePlan,
+    storage: buffer.WorkspaceLayout(WorkspaceRole),
+    result_bytes: usize,
+
+    fn init(geometry: vision_schema.Geometry, rgb_bytes: usize) !WorkspacePlan {
+        const planes = vision_schema.WorkspacePlan.init(geometry);
+        return .{
+            .planes = planes,
+            .storage = try .init(.init(.{ .planes = planes.bytes, .rgb = rgb_bytes, .blas = 8 * 1024 * 1024 })),
+            .result_bytes = @as(usize, geometry.mergedRows()) * text_width * 2,
+        };
+    }
+};
+
+pub fn requestWorkspaceBytes(x: u32, y: u32) !usize {
+    if (x == 0 or y == 0 or x > vision_schema.max_image_side or y > vision_schema.max_image_side)
+        return error.InvalidInkling2Image;
+    const plan = try WorkspacePlan.init(vision_schema.Geometry.fromDimensions(x, y), @as(usize, x) * y * 3);
+    return std.math.add(usize, plan.storage.bytes, plan.result_bytes);
 }
 
 pub const Vision = struct {
@@ -127,49 +142,36 @@ pub const Vision = struct {
         const patch_rows = geometry.patchRows();
         var token_rows = patch_rows + 1;
         const merged_rows = geometry.mergedRows();
-        var arena: Buffers(Temp) = @splat(.{});
-        defer for (&arena) |*item| item.free(ctx);
+        const plan = try WorkspacePlan.init(geometry, rgb.len);
+        var backing = try DeviceBuffer.allocWithPurpose(ctx, plan.storage.bytes, .command_workspace);
+        defer backing.free(ctx);
+        const storage = try plan.storage.bind(backing);
+        const planes = storage[@backingInt(WorkspaceRole.planes)];
+        var arena: Buffers(Temp) = undefined;
+        for (plan.planes.offsets.values, plan.planes.elements.values, &arena) |offset, elements, *view|
+            view.* = try planes.borrowRange(offset, elements * @sizeOf(u16));
         var pinned = try buffer.HostBuffer.alloc(ctx, rgb.len);
         defer pinned.free(ctx);
-        var result: Embeddings = .{ .device = try DeviceBuffer.allocWithPurpose(ctx, @as(usize, merged_rows) * text_width * 2, .command_workspace), .rows = merged_rows };
+        var result: Embeddings = .{ .device = try DeviceBuffer.allocWithPurpose(ctx, plan.result_bytes, .command_workspace), .rows = merged_rows };
         errdefer result.deinit(ctx);
-        errdefer ctx.synchronize() catch {};
-        const narrow_bytes = @as(usize, token_rows) * width * 2;
-        const workspace_bytes: std.EnumArray(Temp, usize) = .init(.{
-            .rgb = rgb.len,
-            .patches = @as(usize, patch_rows) * patch_features * 2,
-            .patch_embed = @as(usize, patch_rows) * width * 2,
-            .embed = narrow_bytes,
-            .hidden = narrow_bytes,
-            .normed = narrow_bytes,
-            .q = narrow_bytes,
-            .k = narrow_bytes,
-            .v = narrow_bytes,
-            .attention = narrow_bytes,
-            .update = narrow_bytes,
-            .wide = @as(usize, token_rows) * inner * 2,
-            .merged = @as(usize, merged_rows) * width * 4 * 2,
-            .blas = 8 * 1024 * 1024,
-        });
-        inline for (std.enums.values(Temp)) |key| arena[@backingInt(key)] = try DeviceBuffer.allocWithPurpose(ctx, workspace_bytes.get(key), .command_workspace);
-        const workspace = arena[@backingInt(Temp.blas)];
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        const workspace = storage[@backingInt(WorkspaceRole.blas)];
         const hidden = arena[@backingInt(Temp.hidden)];
-        const normed = arena[@backingInt(Temp.normed)];
+        const normed = arena[@backingInt(Temp.normalized)];
         const update = arena[@backingInt(Temp.update)];
         const wide = arena[@backingInt(Temp.wide)];
         try self.program.init(ctx);
         @memcpy(pinned.bytes(), rgb);
-        try arena[@backingInt(Temp.rgb)].copyFromHost(ctx, pinned.constBytes());
+        try storage[@backingInt(WorkspaceRole.rgb)].copyFromHost(ctx, pinned.constBytes());
         var x = image_x;
         var y = image_y;
-        var p = [_]u64{ arena[@backingInt(Temp.patches)].ptr, arena[@backingInt(Temp.rgb)].ptr };
+        var p = [_]u64{ arena[@backingInt(Temp.patches)].ptr, storage[@backingInt(WorkspaceRole.rgb)].ptr };
         try self.launch(.patches, patch_rows, 1, .{ &p[0], &p[1], &x, &y, &gx });
-        const patch_embed = arena[@backingInt(Temp.patch_embed)];
+        const patch_embed = arena[@backingInt(Temp.embedded)];
         try blas.matmulBf16WeightBf16Out(ctx, patch_embed, arena[@backingInt(Temp.patches)], self.weights[@backingInt(Weight.patch)], workspace, patch_rows, patch_features, width);
-        const embed = arena[@backingInt(Temp.embed)];
-        var positions = [_]u64{ embed.ptr, patch_embed.ptr, self.weights[@backingInt(Weight.pos)].ptr, self.weights[@backingInt(Weight.cls)].ptr, self.weights[@backingInt(Weight.cls_pos)].ptr };
+        var positions = [_]u64{ normed.ptr, patch_embed.ptr, self.weights[@backingInt(Weight.pos)].ptr, self.weights[@backingInt(Weight.cls)].ptr, self.weights[@backingInt(Weight.cls_pos)].ptr };
         try self.launch(.positions, token_rows, 1, .{ &positions[0], &positions[1], &positions[2], &positions[3], &positions[4], &gx, &gy });
-        try self.layerNorm(hidden, embed, self.weights[@backingInt(Weight.pre)], self.weights[@backingInt(Weight.pre_bias)], token_rows);
+        try self.layerNorm(hidden, normed, self.weights[@backingInt(Weight.pre)], self.weights[@backingInt(Weight.pre_bias)], token_rows);
         const attention = arena[@backingInt(Temp.attention)];
         const q = arena[@backingInt(Temp.q)];
         const k = arena[@backingInt(Temp.k)];

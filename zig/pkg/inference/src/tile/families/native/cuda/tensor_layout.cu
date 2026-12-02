@@ -547,13 +547,19 @@ extern "C" __global__ void termite_round_bf16_f32(
 #include "../kernels/source_scalar_programs.cuh"
 extern "C" __global__ void termite_source_pack_bf16(
     __nv_bfloat16* output,const void* input,unsigned rows,unsigned columns,
-    unsigned input_bf16,unsigned flags) {
-    antfly_source_pack_bf16(output,input,rows,columns,input_bf16,flags);
+    unsigned input_bf16,unsigned flags,float low,float high) {
+    antfly_source_pack_bf16(output,input,rows,columns,input_bf16,flags,low,high);
 }
 // native-program:entry termite_source_widen_bf16
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_source_widen_bf16(float* output,const __nv_bfloat16* input,unsigned count) {
-    antfly_source_widen_bf16(output,input,count);
+extern "C" __global__ void termite_source_widen_bf16(
+    float* output, const __nv_bfloat16* input, unsigned count, unsigned flags, float low, float high) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float value = __bfloat162float(input[i]);
+    if (flags & 3u) value = antfly_source_bf16_value(antfly_source_clamp_value(value, flags, low, high));
+    if (flags & 4u) value = antfly_source_bf16_value(termite_decoder_activation_f32(value, 2u));
+    output[i] = value;
 }
 // native-program:entry termite_source_softplus_bf16_values_f32
 #include "../kernels/source_scalar_programs.cuh"
@@ -600,4 +606,23 @@ extern "C" __global__ void termite_source_clamp_bf16_values_f32(
 extern "C" __global__ void termite_bf16_to_f16_in_place(unsigned short* data, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) data[i] = __half_as_ushort(__float2half_rn(__uint_as_float((unsigned int)data[i] << 16)));
+}
+// native-program:entry termite_pack_batched_bf16_matrices
+#include "../kernels/source_scalar_programs.cuh"
+struct AntflyBatchMatrixRows {
+    unsigned offsets[8];
+};
+extern "C" __global__ void termite_pack_batched_bf16_matrices(
+    __nv_bfloat16* input_packed, const void* input, unsigned rows, unsigned width,
+    unsigned input_bf16, unsigned long long* addresses, const __nv_bfloat16* weight,
+    __nv_bfloat16* output, unsigned columns, unsigned count, AntflyBatchMatrixRows matrices,
+    unsigned flags, float low, float high) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const size_t first = matrices.offsets[i];
+        addresses[i] = reinterpret_cast<unsigned long long>(weight);
+        addresses[count + i] = reinterpret_cast<unsigned long long>(input_packed + first * width);
+        addresses[2 * count + i] = reinterpret_cast<unsigned long long>(output + first * columns);
+    }
+    antfly_source_pack_bf16(input_packed, input, rows, width, input_bf16, flags, low, high);
 }

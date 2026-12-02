@@ -6,19 +6,22 @@
 __device__ __forceinline__ float antfly_source_bf16_value(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
-// flags bit0 selects column-major output, bit1 repeats the input row.
+__device__ __forceinline__ float antfly_source_clamp_value(float value,unsigned flags,float low,float high) {
+    float lo=antfly_source_bf16_value(low),hi=antfly_source_bf16_value(high);
+    if((flags&1u) && value<lo) value=lo;
+    if((flags&2u) && value>hi) value=hi;
+    return value;
+}
+// Flags 0 and 1 select transpose and row repeat. Flags 2 and 3 select clamps.
 __device__ __forceinline__ void antfly_source_pack_bf16(
     __nv_bfloat16* output,const void* input,unsigned rows,unsigned columns,
-    unsigned input_bf16,unsigned flags) {
+    unsigned input_bf16,unsigned flags,float low,float high) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=(unsigned long long)rows*columns) return;
     unsigned row=i/columns,column=i%columns,source=(flags&2u)?column:i;
     __nv_bfloat16 value=input_bf16 ? ((const __nv_bfloat16*)input)[source] : __float2bfloat16_rn(((const float*)input)[source]);
+    if(flags & 12u) value=__float2bfloat16_rn(antfly_source_clamp_value(__bfloat162float(value),flags>>2,low,high));
     output[(flags&1u)?(size_t)column*rows+row:i]=value;
-}
-__device__ __forceinline__ void antfly_source_widen_bf16(float* output,const __nv_bfloat16* input,unsigned count) {
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<count) output[i]=__bfloat162float(input[i]);
 }
 __device__ __forceinline__ void antfly_source_softplus_bf16_values_f32(float* output,const float* input,unsigned count) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -205,9 +208,6 @@ __device__ __forceinline__ void antfly_source_clamp_bf16_values_f32(
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<count) {
         float value=antfly_source_bf16_value(input[i]);
-        float lo=antfly_source_bf16_value(low),hi=antfly_source_bf16_value(high);
-        if((flags&1u) && value<lo) value=lo;
-        if((flags&2u) && value>hi) value=hi;
-        output[i]=antfly_source_bf16_value(value);
+        output[i]=antfly_source_bf16_value(antfly_source_clamp_value(value,flags,low,high));
     }
 }

@@ -1760,7 +1760,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_document_producer_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const reader_discovery_tests = b.addTest(.{
         .root_module = index_document_producer_mod,
-        .filters = &.{ "asset producer runtime preserves remote reader", "asset producer runtime preserves framed remote reader" },
+        .filters = &.{ "asset producer runtime preserves remote reader", "asset producer runtime preserves framed remote reader", "reader split windows share" },
         .max_rss = 4 * 1024 * 1024 * 1024,
     });
     b.step("antfly-reader-discovery-test", "Verify reader discovery, transport, identity and native batching").dependOn(&b.addRunArtifact(reader_discovery_tests).step);
@@ -8582,7 +8582,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("artifact-repair-publication-test", "Verify producer publication retires prior consumer repair debt").dependOn(&run_repair_publication_tests.step);
     const source_vector_contract_tests = b.addTest(.{
         .root_module = db_test_mod,
-        .filters = &.{ "external vector compatibility declaration", "scalar text asset chunks", "generic scalar chunks reject stale upstream and fence publication", "generic contextual asset publication", "asset producer neighbor context samples", "source semantic media input", "transcript chunk public provenance", "transcript timing stamps", "diarized phrases carry", "transcript spans locate", "grouped artifact text filters use parent ordinals" },
+        .filters = &.{ "external vector compatibility declaration", "scalar text asset chunks", "generic scalar chunks reject stale upstream and fence seed replacements", "generic contextual asset publication", "asset producer neighbor context samples", "source semantic media input", "transcript chunk public provenance", "transcript timing stamps", "diarized phrases carry", "transcript spans locate", "grouped artifact text filters use parent ordinals" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("source-vector-contract-test", "Verify authored source vector compatibility and text-asset chunk lifecycle")

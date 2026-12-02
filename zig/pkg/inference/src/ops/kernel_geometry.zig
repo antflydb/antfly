@@ -15,6 +15,14 @@
 
 const std = @import("std");
 
+/// Semantic slots within a decoder's physical layer workspace. Providers
+/// and callers use the same roles when reserving and binding each plane.
+pub const DecoderWorkspace = struct {
+    pub const AttentionProjection = enum { query, key, value };
+    pub const RecurrentProjection = enum { mixed, gate, beta, decay };
+    pub const NormWeight = enum { hidden, query, key };
+};
+
 /// Row capacity of the CUDA paged decoder packet ABI. Task partitioning,
 /// packet scratch and descriptor arrays must agree on this limit.
 pub const cuda_paged_decode_packet_rows = 64;
@@ -1197,6 +1205,17 @@ test "grouped projection hints retain combined matrix geometry and reject invali
     try std.testing.expectError(error.InvalidTensorShape, validateProjectionGroups(&.{ 4294967295, 1 }, 2, 4294967295));
 }
 
+/// Validates exhaustive nonempty slices of a contiguous row bank.
+pub fn validateRowPartition(spans: []const usize, rows: usize) error{InvalidShape}!void {
+    if (spans.len == 0) return error.InvalidShape;
+    var remaining = rows;
+    for (spans) |span| {
+        if (span == 0 or span > remaining) return error.InvalidShape;
+        remaining -= span;
+    }
+    if (remaining != 0) return error.InvalidShape;
+}
+
 /// The source operator's actual GEMM M is independent of the valid row count.
 /// This descriptor never invents padding: its producer must materialize every
 /// physical input row, and the result keeps every physical row for later ops.
@@ -1258,4 +1277,12 @@ test "unmasked attention tiles bound score storage and preserve tail geometry" {
     try std.testing.expectError(error.InsufficientWorkspace, UnmaskedAttentionTile.init(1, 513, 12, 64, 128, 1));
     try std.testing.expectError(error.InvalidShape, UnmaskedAttentionTile.init(0, 513, 12, 64, 128, 1));
     try std.testing.expectError(error.Overflow, UnmaskedAttentionTile.init(2, std.math.maxInt(usize), 12, 64, 128, 64 * 1024 * 1024));
+}
+
+test "contiguous row partitions account for every row without summing unchecked lengths" {
+    try validateRowPartition(&.{ 3, 1, 5 }, 9);
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{}, 0));
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{ 3, 0, 6 }, 9));
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{ 3, 5 }, 9));
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{ std.math.maxInt(usize), 1 }, std.math.maxInt(usize)));
 }

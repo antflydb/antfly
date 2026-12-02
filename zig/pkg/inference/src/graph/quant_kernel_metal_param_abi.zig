@@ -330,9 +330,6 @@ const layouts = [_]Layout{
     .{ .name = "disentangled_relative_attention_f32", .groups = &.{
         .{ .uint32 = "batch seq_len num_heads head_dim has_mask reserved0 reserved1 reserved2" },
     } },
-    .{ .name = "deberta_relative_score_gemm_f32", .groups = &.{
-        .{ .uint32 = "batch seq_len rel_len num_heads head_dim mode reserved0 reserved1" },
-    } },
     .{ .name = "transpose_last2", .groups = &.{
         .{ .uint32 = "batch rows cols reserved0" },
     } },

@@ -19,11 +19,25 @@ const std = @import("std");
 const platform = @import("antfly_platform");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 
+pub const Refill = union(enum) {
+    none,
+    shared_unified: usize,
+    live_host: usize,
+
+    fn blockedEpoch(self: Refill, capacity: *@import("../runtime/tier/memory.zig").AdmissionController) ?u32 {
+        return switch (self) {
+            .none => null,
+            .shared_unified => |bytes| capacity.blockedUnifiedRefillEpoch(bytes),
+            .live_host => |bytes| capacity.blockedLiveRefillEpoch(bytes),
+        };
+    }
+};
+
 /// Only observed numerical cohort progress extends admission grace; retrying
 /// the same denied lease is not progress. Cold creators have no running cohort.
 pub const AdmissionWait = struct {
     last_progress_ns: u64,
-    observed_steps: u64 = 0,
+    observed_progress: u64 = 0,
     retry_delay_ns: u64 = std.time.ns_per_ms,
     retried_changed_epoch: bool = false,
 
@@ -36,8 +50,8 @@ pub const AdmissionWait = struct {
     /// External pressure and progress can change without a ledger refund.
     const watchdog_ns = 100 * std.time.ns_per_ms;
 
-    pub fn canRetry(self: *AdmissionWait, now: u64, steps: ?u64, deadline: ?u64) bool {
-        if (self.expired(now, steps)) return false;
+    pub fn canRetry(self: *AdmissionWait, now: u64, progress: ?u64, deadline: ?u64) bool {
+        if (self.expired(now, progress)) return false;
         return if (deadline) |end| end -| now > watchdog_ns else true;
     }
 
@@ -47,10 +61,31 @@ pub const AdmissionWait = struct {
         controller: ?*@import("../runtime/tier/memory.zig").AdmissionController,
         observed_capacity: u32,
         now: u64,
+        refill: Refill,
     ) !void {
         if (controller) |capacity| {
+            const remaining = if (control.deadline_ns) |end| end -| now else std.math.maxInt(u64);
+            if (refill.blockedEpoch(capacity)) |initial_epoch| {
+                // A rollback can change the epoch while this page still lacks
+                // capacity. The watchdog also covers external pressure and a
+                // change in the set of shared peaks this page needs to grow.
+                self.retried_changed_epoch = false;
+                const probe_at = now +| @min(watchdog_ns, remaining -| watchdog_ns);
+                var epoch = initial_epoch;
+                while (true) {
+                    try control.check();
+                    const delay = probe_at -| platform.time.monotonicNs();
+                    if (delay == 0) break;
+                    if (control.io) |io|
+                        try capacity.waitForCapacityChange(io, epoch, delay)
+                    else
+                        platform.time.sleepNs(@min(self.nextRetryDelayNs(), delay));
+                    epoch = refill.blockedEpoch(capacity) orelse break;
+                }
+                return control.check();
+            }
+            if (refill == .live_host) return control.check();
             if (control.io) |io| {
-                const remaining = if (control.deadline_ns) |end| end -| now else std.math.maxInt(u64);
                 const current = capacity.capacityEpoch();
                 if (current != observed_capacity and !self.retried_changed_epoch) {
                     self.retried_changed_epoch = true;
@@ -66,16 +101,94 @@ pub const AdmissionWait = struct {
         platform.time.sleepNs(self.nextRetryDelayNs());
     }
 
-    pub fn expired(self: *AdmissionWait, now: u64, steps: ?u64) bool {
-        if (steps) |current| {
-            if (current != self.observed_steps) {
-                self.observed_steps = current;
+    pub fn expired(self: *AdmissionWait, now: u64, progress: ?u64) bool {
+        if (progress) |current| {
+            if (current != self.observed_progress) {
+                self.observed_progress = current;
                 self.last_progress_ns = now;
             }
         }
         return now -| self.last_progress_ns >= 30 * std.time.ns_per_s;
     }
 };
+
+const TestRefunds = struct {
+    const memory = @import("../runtime/tier/memory.zig");
+    small: *memory.AdmissionLease,
+    large: *memory.AdmissionLease,
+    waits: usize = 0,
+
+    fn wait(raw: ?*anyopaque, _: *const u32, _: u32, _: std.Io.Timeout) std.Io.Cancelable!void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        self.waits += 1;
+        switch (self.waits) {
+            1 => self.small.release(),
+            2 => self.large.release(),
+            else => return error.Canceled,
+        }
+    }
+    fn wake(_: ?*anyopaque, _: *const u32, _: u32) void {}
+    fn waitForRefill(self: *@This(), controller: *memory.AdmissionController, observed: u32, refill: Refill) !void {
+        var table = std.testing.io.vtable.*;
+        table.futexWait = wait;
+        table.futexWake = wake;
+        const io: std.Io = .{ .vtable = &table, .userdata = self };
+        var waiting: AdmissionWait = .{ .last_progress_ns = 0 };
+        // The fake I/O delivers both real refunds synchronously.
+        try waiting.waitForRetry(.{ .io = io }, controller, observed, std.math.maxInt(u64), refill);
+        try std.testing.expectEqual(@as(usize, 2), self.waits);
+    }
+};
+
+test "reader live refill ignores policy-only rollback and wakes when pending bytes are released" {
+    const memory = @import("../runtime/tier/memory.zig");
+    var ctl = memory.AdmissionController{ .live_epoch = 1, .live_capacity_bytes = 100, .live_refresh_after_ns = std.math.maxInt(u64) };
+    defer ctl.deinit();
+    var held = try ctl.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 65 }, true);
+    defer held.release();
+    var unrelated = try ctl.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 1 }, false);
+    defer unrelated.release();
+    var peer = try ctl.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 25 }, true);
+    defer peer.release();
+    const observed = ctl.capacityEpoch();
+    var pressure: ?memory.AdmissionPressure = null;
+    const req: memory.AdmissionRequest = .{ .backend_class = .cpu, .device_start = .refill, .limits = .{}, .amounts = .{ .host_scratch_bytes = 35 } };
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryAcquireRequestsWithPressure(&.{req}, true, &pressure));
+    try std.testing.expect(pressure.? == .live_host);
+    var refunds = TestRefunds{ .small = &unrelated, .large = &peer };
+    try refunds.waitForRefill(&ctl, observed, .{ .live_host = 35 });
+    var admitted = try ctl.tryAcquireRequests(&.{req}, true);
+    defer admitted.release();
+    try std.testing.expectEqual(@as(usize, 35), admitted.live_reserved_bytes);
+}
+
+test "reader unified refill waits through small refunds and retries once its bytes fit" {
+    const memory = @import("../runtime/tier/memory.zig");
+    var controller: memory.AdmissionController = .{};
+    defer controller.deinit();
+    controller.configureSharedLimits(.{ .unified_limit_bytes = 100 });
+    var shared = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 65 }, false);
+    defer shared.release();
+    var small = try controller.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 1 }, false);
+    defer small.release();
+    var large = try controller.tryAcquire(.gpu, .{}, .{ .backend_kv_bytes = 25 }, false);
+    defer large.release();
+    const request: memory.AdmissionRequest = .{ .backend_class = .gpu, .device_start = .refill, .limits = .{}, .amounts = .{ .host_scratch_bytes = 10, .backend_kv_bytes = 25 } };
+    var pressure: ?memory.AdmissionPressure = null;
+    const observed = controller.capacityEpoch();
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequestsWithPressure(&.{request}, false, &pressure));
+    try std.testing.expect(pressure.? == .shared_unified);
+    var queued: memory.DeviceWaiter = .{};
+    try controller.enqueueDeviceStart(&queued);
+    try std.testing.expect(controller.blockedUnifiedRefillEpoch(35) == null);
+    controller.dequeueDeviceStart(&queued);
+    try std.testing.expect(controller.blockedUnifiedRefillEpoch(101) == null);
+    var refunds = TestRefunds{ .small = &small, .large = &large };
+    try refunds.waitForRefill(&controller, observed, .{ .shared_unified = 35 });
+    var admitted = try controller.tryAcquireRequests(&.{request}, false);
+    defer admitted.release();
+    try std.testing.expectEqual(@as(usize, 25), controller.snapshot().backend_kv_bytes);
+}
 
 pub const Pool = struct {
     pub const max_capacity: usize = 128;
@@ -216,6 +329,13 @@ pub const Pool = struct {
     /// Incompatible requests wait for a new epoch rather than growing a live
     /// bank. FIFO admission prevents compatible refills from starving them.
     pub fn joinBoundedMatching(self: *Pool, control: Control, capacity: usize, max_epoch_joins: usize, factory: *anyopaque, create: *const fn (*anyopaque) anyerror!*anyopaque, destroy: *const fn (*anyopaque) void, comptime compatible: fn (*const anyopaque, *const anyopaque) bool) !Lease {
+        return self.joinBoundedWithCapacity(control, capacity, max_epoch_joins, factory, create, destroy, compatible, null);
+    }
+
+    /// A funded device window may be smaller than the configured HTTP
+    /// concurrency. The callback reads immutable owner metadata under the
+    /// pool mutex; waiters occupy no device slots until an earlier PAGE leaves.
+    pub fn joinBoundedWithCapacity(self: *Pool, control: Control, capacity: usize, max_epoch_joins: usize, factory: *anyopaque, create: *const fn (*anyopaque) anyerror!*anyopaque, destroy: *const fn (*anyopaque) void, comptime compatible: fn (*const anyopaque, *const anyopaque) bool, comptime fundedCapacity: ?*const fn (*const anyopaque) usize) !Lease {
         if (capacity == 0 or capacity > max_capacity or max_epoch_joins < capacity or max_epoch_joins > 256) return error.InvalidReaderCapacity;
         var waiter = Waiter{ .io = control.io };
         var attached = false;
@@ -235,7 +355,8 @@ pub const Pool = struct {
             if (first and self.drain != .retiring and self.context != null and !compatible(self.context.?, factory)) self.drain = .{ .incompatible = &waiter };
             // Bound each epoch as well as its instantaneous occupancy so a
             // permanent stream cannot monopolize the model execution lane.
-            if (first and !self.creating and self.drain == .open and self.users + self.retiring < capacity and (self.context == null or self.joins < self.max_epoch_joins)) {
+            const live = if (fundedCapacity) |funded| if (self.context) |ctx| @min(capacity, funded(ctx)) else capacity else capacity;
+            if (first and !self.creating and self.drain == .open and self.users + self.retiring < live and (self.context == null or self.joins < self.max_epoch_joins)) {
                 const new_epoch = self.context == null;
                 if (new_epoch) {
                     self.creating = true;
@@ -510,6 +631,37 @@ test "LightOnOCR3 shared vision peak preserves caps and reservations across page
     try std.testing.expectEqual(@as(usize, 0), peak.count);
     for (1..65) |target| try peak.grow(target, &controller, Factory.acquire);
     try std.testing.expectError(error.ResourceLimitExceeded, peak.grow(65, &controller, Factory.acquire));
+}
+
+test "reader pool queues at actual funded KV capacity even if HTTP asks for a wider window" {
+    const Bank = struct {
+        pool: Pool = .{},
+        waits: usize = 0,
+        fn create(raw: *anyopaque) !*anyopaque {
+            return raw;
+        }
+        fn destroy(_: *anyopaque) void {}
+        fn available(_: *const anyopaque) usize {
+            return 1;
+        }
+        fn interruptWhenQueued(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.pool.waiters != null) {
+                self.waits += 1;
+                return error.Cancelled;
+            }
+        }
+    };
+    var bank = Bank{};
+    {
+        var active = try bank.pool.joinBoundedWithCapacity(.{}, 8, 64, &bank, Bank.create, Bank.destroy, Pool.alwaysCompatible, Bank.available);
+        defer active.release();
+        try std.testing.expectError(error.Cancelled, bank.pool.joinBoundedWithCapacity(.{ .ptr = &bank, .check_fn = Bank.interruptWhenQueued }, 8, 64, &bank, Bank.create, Bank.destroy, Pool.alwaysCompatible, Bank.available));
+        try std.testing.expectEqual(@as(usize, 1), bank.waits);
+        try std.testing.expectEqual(@as(usize, 1), bank.pool.users);
+    }
+    var next = try bank.pool.joinBoundedWithCapacity(.{}, 8, 64, &bank, Bank.create, Bank.destroy, Pool.alwaysCompatible, Bank.available);
+    next.release();
 }
 
 test "LightOnOCR3 logical window keeps thirty-two independent leases bounded" {

@@ -286,7 +286,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer stage.deinit();
     var losses: std.ArrayList(f64) = .empty;
     defer losses.deinit(a);
-    if (trace_timing) try cb.trainingSynchronize();
+    if (trace_timing) try cb.synchronize();
     const updates_start = if (trace_timing) platform.time.monotonicNs() else 0;
     for (0..cfg.epochs) |_| {
         var i: usize = 0;
@@ -298,7 +298,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         }
     }
     if (trace_timing) {
-        try cb.trainingSynchronize();
+        try cb.synchronize();
         std.debug.print("glide_training_timing feature_ns={d} update_ns={d} updates={d}\n", .{
             features_end - features_start, platform.time.monotonicNs() - updates_start, losses.items.len,
         });

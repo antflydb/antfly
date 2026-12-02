@@ -351,6 +351,37 @@ inline fn erfApproxVec(x: F32xN) F32xN {
     return sign * (one - poly * expVec(-(ax * ax)));
 }
 
+/// Preserve the non-finite and saturation boundaries of the graph gradient.
+pub fn geluBackwardInto(output: []f32, input_data: []const f32, upstream_data: []const f32, exact: bool) void {
+    for (input_data, upstream_data, output) |x, upstream, *dst| {
+        if (!std.math.isFinite(x)) {
+            dst.* = 0.0;
+            continue;
+        }
+        if (exact) {
+            const cdf = 0.5 * (1.0 + erfApproxF32(x * 0.7071067811865476));
+            const pdf = std.math.exp(-0.5 * x * x) * 0.3989422804014327;
+            const derivative = cdf + x * pdf;
+            dst.* = if (std.math.isFinite(derivative)) upstream * derivative else 0.0;
+            continue;
+        }
+        const x2 = x * x;
+        const inner = 0.7978845608028654 * (x + 0.044715 * x * x2);
+        if (inner > 10.0) {
+            dst.* = upstream;
+            continue;
+        }
+        if (inner < -10.0) {
+            dst.* = 0.0;
+            continue;
+        }
+        const t = std.math.tanh(inner);
+        const sech2 = 1.0 - t * t;
+        const derivative = (comptime @import("antfly_tile").native_math.geluDerivative(@import("antfly_tile").fexpr.operand("sech2"))).evaluate(struct {}, .{ .value = x, .t = t, .x2 = x2, .sech2 = sech2 });
+        dst.* = if (std.math.isFinite(derivative)) upstream * derivative else 0.0;
+    }
+}
+
 pub fn erfApproxF32(x: f32) f32 {
     const sign: f32 = if (x < 0) -1.0 else 1.0;
     const ax = @abs(x);

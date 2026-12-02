@@ -134,7 +134,7 @@ pub const Overlay = struct {
         var writer = try local.index.IndexWriter.init(a);
         defer writer.deinit();
         try self.appendPartitions(a, owner, &writer, previous, analysis, schema, field, context);
-        return .{ .snapshot = writer.acquireSnapshot(), .name = name, .text_analysis = analysis, .runtime_schema = schema, .selected_field = field, .provider_metadata = &owner.metadata, .owner = owner, .release_owner = RecentOwner.release };
+        return .{ .snapshot = writer.acquireSnapshot(), .name = name, .text_analysis = analysis, .runtime_schema = schema, .selected_field = field, .value_projection_scope = if (field) |path| .{ .only = path } else .all, .provider_metadata = &owner.metadata, .owner = owner, .release_owner = RecentOwner.release };
     }
     pub fn recentIncremental(self: *const Overlay, a: A, name: []const u8, analysis: local.introducer.TextAnalysisConfig, schema: ?local.storage_schema.TableSchema, field: ?[]const u8, context: local.serverless_query_lake_read_context.Context, previous: ?search.PinnedTextSource) !search.PinnedTextSource {
         const owner = try a.create(RecentOwner);
@@ -284,7 +284,7 @@ pub const Overlay = struct {
         else
             try writer.acquireSnapshotWithReadCapability(.{ .ptr = owner, .check = Owner.check, .io = context.io });
         snapshot.text_statistics = .{ .ptr = owner, .check = Owner.check, .frequencies = Owner.frequencies, .summary = Owner.summary };
-        return .{ .snapshot = snapshot, .logical_tie_rank = base.logical_tie_rank, .read_context = snapshot.read_context, .name = base.name, .text_analysis = base.text_analysis, .runtime_schema = base.runtime_schema, .selected_field = base.selected_field, .provider_metadata = base.provider_metadata, .owner = owner, .release_owner = Owner.release };
+        return .{ .snapshot = snapshot, .logical_tie_rank = base.logical_tie_rank, .read_context = snapshot.read_context, .name = base.name, .text_analysis = base.text_analysis, .runtime_schema = base.runtime_schema, .selected_field = base.selected_field, .value_projection_scope = base.valueProjectionScope(), .provider_metadata = base.provider_metadata, .owner = owner, .release_owner = Owner.release };
     }
     fn shareMasked(a: A, writer: *local.index.IndexWriter, base: search.PinnedTextSource, excluded: *const Bitmap, context: local.serverless_query_lake_read_context.Context) !void {
         const sources = try a.alloc(local.index.IndexWriter.ImmutableSegment, base.snapshot.segments.len);
@@ -371,7 +371,7 @@ pub const Overlay = struct {
             try writer.acquireSnapshotWithReadContext(read_context)
         else
             writer.acquireSnapshot();
-        return .{ .snapshot = snapshot, .logical_tie_rank = base.logical_tie_rank, .read_context = base.read_context, .name = base.name, .text_analysis = base.text_analysis, .runtime_schema = base.runtime_schema, .selected_field = base.selected_field, .owner = owner, .release_owner = Owner.release };
+        return .{ .snapshot = snapshot, .logical_tie_rank = base.logical_tie_rank, .read_context = base.read_context, .name = base.name, .text_analysis = base.text_analysis, .runtime_schema = base.runtime_schema, .selected_field = base.selected_field, .value_projection_scope = base.valueProjectionScope().intersect(recent_pin.valueProjectionScope()), .owner = owner, .release_owner = Owner.release };
     }
 };
 /// Coverage is an attribute of each snapshot, not the current table watermark.
@@ -522,6 +522,7 @@ test "external lake bounded WAL windows preserve composed BM25 and private masks
     try excluded.add(65);
     var reference = try changes.compose(try base.clone(), &excluded, .{});
     defer reference.deinit();
+    try std.testing.expect(!reference.valueProjectionScope().permits("body"));
     const Stats = struct {
         fn average(raw: *anyopaque, field: []const u8) f32 {
             const snapshot: *local.index.IndexSnapshot = @ptrCast(@alignCast(raw));
@@ -570,6 +571,8 @@ test "external lake bounded WAL windows preserve composed BM25 and private masks
             };
             var owned = window;
             defer owned.deinit();
+            try std.testing.expectEqual(window_index == 67, window.valueProjectionScope().permits("body"));
+            try std.testing.expect(!window.valueProjectionScope().permits("other"));
             try std.testing.expectEqual(collection.documents, window.snapshot.scoringDocCount());
             var result = try local.search_search.execute(a, window.snapshot, .{ .query = query, .k = 100, .include_stored = false, .text_navigation_plan = prepared });
             defer result.deinit();

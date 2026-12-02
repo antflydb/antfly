@@ -567,7 +567,10 @@ pub const SharedCache = struct {
         baseline: Budget,
     ) !void {
         std.debug.assert(self.host_bytes == 0);
-        std.debug.assert(self.backend_bytes == 0);
+        // Device weights imported by the constructor consume the same resident
+        // model lease before this cache is bound. Adopt that exact occupancy
+        // once; subsequent growth can use only the remainder of the baseline.
+        if (self.backend_bytes > baseline.backend_limit_bytes) return error.ResourceLimitExceeded;
         std.debug.assert(self.admission == null);
         const binding = try allocator.create(AdmissionBinding);
         binding.* = .{
@@ -576,6 +579,7 @@ pub const SharedCache = struct {
             .backend_class = backend_class,
             .limits = limits,
             .baseline = baseline,
+            .backend_bytes = self.backend_bytes,
         };
         self.admission = binding;
     }
@@ -616,6 +620,24 @@ pub const SharedCache = struct {
         // Ordinary cache destructors may call noteRelease before complete
         // WeightStore death. They must never bypass the actual final B node.
         binding.deferred_releases = true;
+    }
+
+    /// Portion of the ordinary retained source a workload must count in addition
+    /// to the model lease. A pure solo-fit check excludes live cache credits,
+    /// whether the same source is still cold or already fully materialized.
+    pub fn requiredHostSourceAboveBaseline(self: *const SharedCache, source_bytes: usize) usize {
+        const binding = self.admission orelse return 0;
+        return source_bytes -| binding.baseline.host_limit_bytes;
+    }
+
+    /// A constructor may reuse a portion of the managed model's existing
+    /// device reservation without growing its aggregate backend weight lease.
+    /// Requires the same exclusive store access as reserve().
+    pub fn reserveWithinBackendBaseline(self: *SharedCache, bytes: usize) bool {
+        const binding = self.admission orelse return false;
+        if (bytes > binding.baseline.backend_limit_bytes -| self.backend_bytes) return false;
+        self.reserve(.backend, bytes) catch return false;
+        return true;
     }
 
     /// Reserve aggregate and live capacity before allocating cache memory.
@@ -1524,6 +1546,66 @@ pub fn defaultBudgetForBackend(backend: planner.BackendClass) Budget {
         .host_limit_bytes = limits.host_limit_bytes,
         .backend_limit_bytes = limits.backend_limit_bytes,
     };
+}
+
+test "constructor-owned device matrices occupy the model baseline before cache growth" {
+    var controller = memory.AdmissionController{};
+    defer controller.deinit();
+    var model = try controller.tryAcquire(.gpu, .{}, .{ .backend_weight_bytes = 100 }, false);
+    defer model.release();
+    var cache = SharedCache.init(.{});
+    cache.noteResident(.backend, 80);
+    try std.testing.expectError(error.ResourceLimitExceeded, cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .backend_limit_bytes = 79 }));
+    try cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .backend_limit_bytes = 100 });
+    defer cache.deinitAdmission();
+    try cache.reserve(.backend, 20);
+    try std.testing.expectEqual(@as(usize, 100), controller.snapshot().backend_weight_bytes);
+    try cache.reserve(.backend, 12);
+    try std.testing.expectEqual(@as(usize, 112), controller.snapshot().backend_weight_bytes);
+    cache.noteRelease(.backend, 112);
+    try std.testing.expectEqual(@as(usize, 100), controller.snapshot().backend_weight_bytes);
+}
+
+test "reader solo-fit uses its source baseline once at cold, partial and full cache occupancy" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const source: usize = 9_078_531_072;
+    const shared_source: usize = 1_940_349_952;
+    const other_host: usize = 218_767_798; // independently retained tokenizer, outside this source's baseline
+    const backend: usize = 9_078_620_536;
+    const solo_without_host_source: usize = 14_251_794_852;
+    const page = memory.AdmissionAmounts{ .backend_scratch_bytes = solo_without_host_source - backend - other_host };
+    const capped = memory.Limits{ .combined_limit_bytes = 17_750 * 1024 * 1024 };
+    for ([_]usize{ 0, 1_073_741_824, source }) |prepaid| {
+        var controller = memory.AdmissionController{};
+        defer controller.deinit();
+        const owned = memory.AdmissionAmounts{ .backend_weight_bytes = backend, .host_weight_bytes = prepaid + other_host };
+        var model = try controller.tryAcquire(.gpu, .{}, owned, false);
+        defer model.release();
+        var cache = SharedCache.init(.{});
+        try cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .host_limit_bytes = prepaid });
+        defer cache.deinitAdmission();
+        var previous: usize = 0;
+        for ([_]usize{ 0, 4_299_542_966 - other_host, source }) |loaded| {
+            try cache.reserve(.host, loaded - previous);
+            previous = loaded;
+            const live = controller.snapshot();
+            const required = try memory.Residency.fromAmounts(.gpu, owned).merge(.fromAmounts(.gpu, .{ .host_weight_bytes = cache.requiredHostSourceAboveBaseline(source) }));
+            const request = memory.AdmissionRequest{ .backend_class = .gpu, .limits = capped, .amounts = page, .required_residency = required };
+            try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+            var exact = request;
+            exact.limits.combined_limit_bytes = solo_without_host_source + source;
+            try controller.validateRequests(&.{exact});
+            if (prepaid == 0) {
+                var promoted = request;
+                promoted.required_residency = try memory.Residency.fromAmounts(.gpu, owned).merge(.fromAmounts(.gpu, .{ .host_weight_bytes = cache.requiredHostSourceAboveBaseline(shared_source) }));
+                try controller.validateRequests(&.{promoted});
+                promoted.limits.combined_limit_bytes = 14_100 * 1024 * 1024;
+                try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{promoted}));
+            }
+            try std.testing.expectEqualDeep(live, controller.snapshot());
+        }
+        cache.noteRelease(.host, source);
+    }
 }
 
 test "shared cache tracks host and backend budgets" {

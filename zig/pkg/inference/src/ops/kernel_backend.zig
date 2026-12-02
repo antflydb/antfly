@@ -23,6 +23,7 @@ const physical_storage = @import("physical_storage.zig");
 /// Optional complete project-payload proof, with a full-table veto before any
 /// concrete context/tensor callback. Does not bound driver-private memory.
 pub const OwnedPayloadServices = struct {
+    frameDecline: ?*const fn (*const @import("../execution/physical_buffers.zig").Pool, ops.ComputeBackend, *const @import("ml").graph.Graph) ?@import("../execution/owned_coverage.zig").Reason = null,
     accepts: *const fn (*const anyopaque) bool,
     available: *const fn (*anyopaque) bool,
     input: *const fn (*anyopaque, @import("../execution/kernel_route.zig").Binding, @import("ml").graph.Shape) anyerror!bool,
@@ -42,6 +43,27 @@ pub const QkvCacheRow = struct {
     position: usize,
     capacity: usize,
 };
+/// Assigned decoder operations. The implementation proves the active layout,
+/// backing identity and stream lifetime before accepting an operand.
+pub const DecoderWorkspace = struct {
+    const geometry = @import("kernel_geometry.zig").DecoderWorkspace;
+    pub const AttentionProjection = geometry.AttentionProjection;
+    pub const RecurrentProjection = geometry.RecurrentProjection;
+    pub const NormWeight = geometry.NormWeight;
+    pub const InputProjection = union(enum) { attention: AttentionProjection, recurrent: RecurrentProjection };
+    pub const Residual = enum { attention, layer_output };
+
+    adjustNormWeight: *const fn (cb: *const ops.ComputeBackend, weight: CT, dim: usize, offset: f32, kind: NormWeight) anyerror!?CT,
+    finalNorm: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT,
+    splitQueryGate: *const fn (cb: *const ops.ComputeBackend, input: CT, rows: usize, heads: usize, dim: usize) anyerror!?[2]CT,
+    applyAttentionGate: *const fn (cb: *const ops.ComputeBackend, attention: CT, gate: CT, activated: bool) anyerror!bool,
+    inputProjection: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, kind: InputProjection) anyerror!?CT,
+    attentionProjection: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT,
+    residual: *const fn (cb: *const ops.ComputeBackend, a: CT, b: CT, kind: Residual) anyerror!?CT,
+    layerNorm: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT,
+    packedAttentionOutput: *const fn (cb: *const ops.ComputeBackend, rows: usize, width: usize) anyerror!?CT,
+    packedAttentionInto: *const fn (cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize, parent: CT, row_offset: usize) anyerror!bool,
+};
 pub const DenseDecoderServices = struct {
     available: *const fn (*anyopaque) bool,
     weight_access: enum { shared, acquired } = .shared,
@@ -53,6 +75,55 @@ pub const DenseDecoderServices = struct {
     /// K/V are written directly into the specified row of the cache banks.
     projectionQkvCacheRow: ?*const fn (*anyopaque, *const ops.DecoderRuntimeApplyLinearQkvRequest, QkvCacheRow, ?CT) anyerror!?CT = null,
 };
+/// A receiver advertises the memory it can publish and how to initialize
+/// it before the first view escapes. Peer compatibility is context-specific.
+pub const StageStorage = struct {
+    domain: enum { host, device },
+    /// Cross-context borrowing requires both complete tables to attest the
+    /// same tensor representation. Device peers normally require a copy.
+    shared_representation: ?*const fn (*const ops.ComputeBackend.VTable) bool = null,
+    upload_usage: physical_storage.Usage = .ordinary,
+    /// Initialize a fresh receiver allocation in logical order. Zero staging
+    /// bytes selects directly mapped storage. The provider retires all reads
+    /// and uploads using temporary host memory before returning.
+    gather: ?struct {
+        staging_limit_bytes: usize = 0,
+        fill: *const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT, usize, ?@import("../execution_control.zig").InferenceExecutionControl) anyerror!bool,
+    } = null,
+    peer: ?struct {
+        /// A null value checks the provider pair before encoder execution.
+        /// The published value permits a metadata-only layout check.
+        accepts: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend, ?CT) bool,
+        copy: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend, CT, CT) anyerror!bool,
+    } = null,
+
+    pub fn forBackend(backend: *const ops.ComputeBackend) ?*const StageStorage {
+        const kernels = backend.vtable.kernels orelse return null;
+        if ((kernels.implementation_table == null and kernels.acceptsImplementation == null) or !kernels.accepts(backend.vtable)) return null;
+        return kernels.stage_storage;
+    }
+
+    pub fn compatible(source: *const ops.ComputeBackend, receiver: *const ops.ComputeBackend) bool {
+        if (source.ptr == receiver.ptr and source.vtable == receiver.vtable) return true;
+        const producer = forBackend(source) orelse return false;
+        const target = forBackend(receiver) orelse return false;
+        const accepts = producer.shared_representation orelse return false;
+        return accepts == target.shared_representation and accepts(source.vtable) and accepts(receiver.vtable);
+    }
+};
+
+/// Model-owned auxiliary weights are borrowed only through the request's
+/// admitted mapping. Providers validate the concrete model and lease.
+pub const AuxiliaryWeights = struct {
+    pub const Store = @import("../models/tensor_store.zig").GgufStore;
+    pub const Admission = struct {
+        lease: *const @import("../runtime/tier/memory.zig").AdmissionLease,
+        mapped_bytes: usize,
+    };
+    acceptsMapping: *const fn (*const ops.ComputeBackend, *const Store, Admission) bool,
+    borrow: *const fn (*const ops.ComputeBackend, *const Store, []const u8) anyerror!?CT,
+};
+
 pub const VTable = struct {
     /// Canonical full compute-table identity. Copying ordinary math callbacks
     /// does not silently inherit an equivalent native physical program.
@@ -62,7 +133,10 @@ pub const VTable = struct {
         return self.implementation_table == null;
     }
     implementation_table: ?*const anyopaque = null,
+    stage_storage: ?*const StageStorage = null,
+    auxiliary_weights: ?*const AuxiliaryWeights = null,
     ownedPayloadServices: ?*const OwnedPayloadServices = null,
+    decoderWorkspace: ?*const DecoderWorkspace = null,
     denseDecoder: ?*const DenseDecoderServices = null,
     /// Known canonical ownership facades may change only lifetime callbacks.
     /// This allowlist never accepts arbitrary copies of a math table.

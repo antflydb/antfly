@@ -22,7 +22,6 @@ const Session = @import("../backends/session.zig").Session;
 const ops = @import("../ops/ops.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const boundary = @import("../ops/gliner_boundary_resident.zig");
-const MetalCompute = if (build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute else void;
 
 /// Synchronous borrowed construction service. The actual model owner outlives
 /// this call; preparation never retains the callback or a temporary backend.
@@ -74,6 +73,5 @@ pub fn prepareLaya(source: BackendSource, published: Session, allocator: std.mem
     var backend = try source.acquire(allocator, false);
     defer backend.deinit();
     backend.execution_control = control;
-    const compute: *MetalCompute = @ptrCast(@alignCast(backend.ptr));
-    _ = try @import("../ops/laya_metal.zig").Owner.prepare(compute, config, control);
+    _ = try @import("../ops/laya_metal.zig").Owner.prepare(&backend, config, control);
 }

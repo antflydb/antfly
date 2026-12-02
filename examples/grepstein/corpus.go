@@ -38,6 +38,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sources"
 )
 
 const corpusUnits = "document_units_v1"
@@ -62,9 +64,11 @@ type corpusProgress struct {
 
 func corpusCmd(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: grepstein corpus prepare|load|serve|graph|stats [flags]")
+		return fmt.Errorf("usage: grepstein corpus prepare|load|plan-search|serve|graph|stats [flags]")
 	}
 	switch args[0] {
+	case "plan-search":
+		return corpusSearchPlanCmd(args[1:])
 	case "prepare":
 		return corpusPrepareCmd(args[1:])
 	case "load":
@@ -727,6 +731,7 @@ func corpusLoadCmd(args []string) error {
 	var acceptedStates StringSliceFlag
 	flags.Var(&acceptedStates, "accepted-state", "Repeatable completed corpus state; reject aliases that would duplicate existing extraction")
 	batchSize := flags.Int("batch-size", 100, "Records per durable upsert (native workers manage OCR/transcription admission)")
+	substring := flags.Bool("substring-index", false, "Add substring postings for artifact text on table creation (units and chunks)")
 	semantic := flags.Bool("semantic", false, "Create semantic index (requires embedding inference)")
 	graph := flags.Bool("graph", false, "Create relation graph; run corpus graph after extraction (requires extractor inference)")
 	inference := flags.String("inference-url", "", "Server-reachable Antfly inference URL for OCR, embeddings and relation extraction")
@@ -741,6 +746,10 @@ func corpusLoadCmd(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
+	if *substring && !*create {
+		return fmt.Errorf("--substring-index requires --create-table; use grepstein plan-search to preview an existing table")
+	}
+
 	if *planOnly && (!*appendOnly || *create) {
 		return fmt.Errorf("--plan-only requires --append-only and an existing table")
 	}
@@ -784,7 +793,17 @@ func corpusLoadCmd(args []string) error {
 	}
 	description := corpusDescription(indexes, sourceConfig.PagesPerRecord)
 	if *create {
-		if _, err = corpusRequest(client, http.MethodPost, tableURL, map[string]any{"num_shards": *numShards, "indexes": indexes, "schema": corpusTableSchema(), "description": description}); err != nil {
+		schema := corpusTableSchema()
+		if *substring {
+			plan, err := sources.PlanSubstringSchema(schema, []string{"text"})
+			if err != nil {
+				return err
+			}
+			if plan.Schema != nil {
+				schema = plan.Schema
+			}
+		}
+		if _, err = corpusRequest(client, http.MethodPost, tableURL, map[string]any{"num_shards": *numShards, "indexes": indexes, "schema": schema, "description": description}); err != nil {
 			return err
 		}
 	}
@@ -1124,4 +1143,21 @@ func recordSkippedSource(path, id string, cause error) error {
 	defer f.Close()
 	_, err = f.Write(append(line, '\n'))
 	return err
+}
+
+func corpusSearchPlanCmd(args []string) error {
+	flags := flag.NewFlagSet("plan-search", flag.ContinueOnError)
+	endpoint := flags.String("url", DefaultAntflyURL, "Antfly API")
+	table := flags.String("table", "grepstein_corpus", "Existing corpus table")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	publisher := sources.Publisher{Endpoint: *endpoint, Token: os.Getenv("ANTFLY_API_KEY")}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	plan, err := publisher.PreviewSubstringSchema(ctx, *table, []string{"text"})
+	if err != nil {
+		return err
+	}
+	return printCorpusJSON(plan)
 }

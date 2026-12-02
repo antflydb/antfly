@@ -125,11 +125,38 @@ pub const Cache = struct {
         self.sequence = try metadata.Sequence.init(allocator, config.layout, &self.full.storage, &self.sliding.storage);
     }
 
+    /// Completion is scoped to the owning stream. The caller holds exclusive
+    /// access and submits no work consuming these ranges before retirement.
+    pub const Completion = struct {
+        ctx: *CudaContext,
+
+        pub fn wait(ctx: *CudaContext) !Completion {
+            try ctx.synchronize();
+            return .{ .ctx = ctx };
+        }
+
+        pub fn abort(done: Completion, cache: *Cache) void {
+            std.debug.assert(cache.ctx == done.ctx);
+            cache.discardPending();
+        }
+
+        /// Every member passed requireFullAppend before the stream fence.
+        /// Committing the full staged suffix neither allocates nor fails.
+        pub fn commitFull(done: Completion, cache: *Cache) void {
+            std.debug.assert(cache.ctx == done.ctx);
+            cache.pending.?.append.commit();
+            cache.discardPending();
+        }
+    };
+
     /// A failed drain retains ownership. The caller can retry cleanup without
     /// releasing either bank or making pending destination pages reusable.
     pub fn deinit(self: *Cache) !void {
-        try self.ctx.synchronize();
-        self.discardPending();
+        self.deinitCompleted(try Completion.wait(self.ctx));
+    }
+
+    pub fn deinitCompleted(self: *Cache, done: Completion) void {
+        done.abort(self);
         const allocator = self.sequence.allocator;
         self.sequence.deinit();
         self.sliding.deinit(allocator, self.ctx);
@@ -299,14 +326,32 @@ pub const Cache = struct {
         try self.commitPrefix(pending.append.next_tokens - self.committedTokens());
     }
 
-    pub fn commitPrefix(self: *Cache, rows: usize) !void {
+    fn completeWriteSet(self: *Cache) !*Pending {
         const pending = if (self.pending) |*value| value else return error.KvAppendMissing;
         if (pending.failed) return error.KvAppendFailed;
         if (pending.remaining_slots != 0) return error.IncompleteKvWriteSet;
+        return pending;
+    }
+
+    pub fn requireFullAppend(self: *Cache, rows: usize) !void {
+        const pending = try self.completeWriteSet();
+        if (!pending.append.active or rows == 0 or rows != pending.append.next_tokens - self.committedTokens())
+            return error.InvalidKvRange;
+    }
+
+    pub fn commitPrefix(self: *Cache, rows: usize) !void {
+        const pending = try self.completeWriteSet();
         errdefer pending.failed = true;
         try self.ctx.synchronize();
         try pending.append.commitPrefix(rows);
         self.discardPending();
+    }
+
+    /// Decoder work can reference the staged pages before the first K/V write.
+    pub fn abortSubmitted(self: *Cache) !void {
+        if (self.pending == null) return;
+        const done = try Completion.wait(self.ctx);
+        done.abort(self);
     }
 
     pub fn abort(self: *Cache) !void {

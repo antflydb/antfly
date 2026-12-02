@@ -807,12 +807,23 @@ pub fn estimateBaseModelLoadAdmission(
         // The mapped files supply the weights. Host-owned conversion buffers
         // retire within a layer or endpoint, with room for the parser, router
         // and controller banks that can be live alongside a converted weight.
-        plan.peak.host_weight_bytes = try std.math.add(usize, staging, 64 * 1024 * 1024);
+        plan.peak.host_weight_bytes = try std.math.add(usize, staging, @import("../architectures/inkling2_checkpoint.zig").metal_load_metadata_bytes);
         return plan;
     }
     if (man.isInkling2()) {
-        if (backend_runtime.backend == .metal)
-            return nativeModelLoadAdmission(weights, .metal, .{});
+        if (backend_runtime.backend == .metal) {
+            var plan = try nativeModelLoadAdmission(weights, .metal, .{});
+            const inkling = @import("../architectures/inkling2_checkpoint.zig");
+            const config = man.config_path orelse return plan;
+            const resolved = if (man.inkling2_shard_path == null)
+                try inkling.resolveShard(man.allocator, man.safetensors_index_path orelse return plan)
+            else
+                null;
+            defer if (resolved) |path| man.allocator.free(path);
+            if (try inkling.mappedMetalStagingBytes(man.allocator, config, man.inkling2_shard_path orelse resolved.?)) |staging|
+                plan.peak.host_weight_bytes = staging;
+            return plan;
+        }
         if (backend_runtime.backend != .cuda) return error.UnsupportedBackend;
         var total = weights;
         if (man.inkling2_draft_path) |path| try addArtifactBytes(&total, man.allocator, path);
@@ -926,6 +937,21 @@ test "strict F32 load plan uses parsed dense span upload policy and preserves un
     man.gliner_span_encoder_family = .modern_bert;
     man.gliner_span_encoder_digest.?.size_bytes += 1;
     try std.testing.expectError(error.ModelArtifactsChanging, strictDenseF32CudaLoadPlan(man, raw.len, false));
+}
+
+test "released Inkling Metal load admits mapped staging independently of resident weights" {
+    const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var man = try manifest_mod.loadFromDir(a, dir);
+    defer man.deinit();
+    const weights = try estimateModelArtifactBytes(man);
+    const ordinary = try nativeModelLoadAdmission(weights, .metal, .{});
+    const plan = try estimateBaseModelLoadAdmission(dir, man, .{ .backend = .metal }, null, false);
+    try std.testing.expectEqualDeep(ordinary.resident, plan.resident);
+    try std.testing.expectEqual(ordinary.peak.backend_weight_bytes, plan.peak.backend_weight_bytes);
+    try std.testing.expect(plan.peak.host_weight_bytes > @import("../architectures/inkling2_checkpoint.zig").metal_load_metadata_bytes);
+    try std.testing.expect(plan.peak.host_weight_bytes < ordinary.peak.host_weight_bytes);
+    std.debug.print("Inkling Metal checkpoint admission resident={d} staging={d} generic_staging={d}\n", .{ plan.resident.backend_weight_bytes, plan.peak.host_weight_bytes, ordinary.peak.host_weight_bytes });
 }
 
 fn cudaDecideQ8MirrorAdmission(man: manifest_mod.ModelManifest) runtime.tier.memory.AdmissionAmounts {

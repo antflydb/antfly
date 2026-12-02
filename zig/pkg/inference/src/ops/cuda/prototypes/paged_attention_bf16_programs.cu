@@ -43,10 +43,23 @@ struct LightOnAttentionParams {
   uint32_t blocks[4096];
   const uint32_t *graph_progress;
   uint32_t graph_step;
-  uint32_t reserved;
+  uint32_t page_table_offset;
 };
 static_assert(sizeof(LightOnAttentionPage) == 16, "page ABI");
 static_assert(sizeof(LightOnAttentionParams) == 17520, "packet ABI");
+
+struct LightOnAttentionPageTable {
+  LightOnAttentionPage pages[64];
+  uint32_t blocks[4096];
+};
+static_assert(sizeof(LightOnAttentionPageTable) == 17408, "page table ABI");
+
+__device__ __forceinline__ const LightOnAttentionPageTable *device_page_table(
+    const LightOnAttentionParams &p) {
+  return p.page_table_offset == 0 ? nullptr :
+      reinterpret_cast<const LightOnAttentionPageTable *>(
+          reinterpret_cast<const char *>(p.graph_progress) + p.page_table_offset);
+}
 
 __device__ __forceinline__ bool valid_page(const LightOnAttentionParams &p,
                                            const LightOnAttentionPage &page,
@@ -64,7 +77,7 @@ __device__ __forceinline__ bool valid_page(const LightOnAttentionParams &p,
 const uint32_t progress = p.graph_progress ? *p.graph_progress : 0; \
 if (p.graph_progress && progress < p.graph_step) \
 return; \
-const uint32_t delta = p.graph_progress ? progress - p.graph_step : 0; \
+const uint32_t delta = p.graph_progress ? progress - (table ? 0 : p.graph_step) : 0; \
 if (!valid_page(p, page, delta)) \
 return;
 
@@ -76,13 +89,14 @@ extern "C" __global__ void lighton_attention_write_suffix(
   const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
   if (item >= p.items || d >= p.row_values)
     return;
-  const LightOnAttentionPage &page = p.pages[item];
+  const auto *table = device_page_table(p);
+  const auto &page = table ? table->pages[item] : p.pages[item];
   ANTFLY_ATTENTION_PAGE_PROGRESS()
   const uint32_t token = page.tokens + delta - 1;
   if (token / p.page_size >= page.block_count)
     return;
   const uint32_t physical =
-      p.blocks[page.block_offset + token / p.page_size] * p.page_size + token % p.page_size;
+      (table ? table->blocks : p.blocks)[page.block_offset + token / p.page_size] * p.page_size + token % p.page_size;
   if (physical >= p.capacity)
     return;
   const uint32_t destination = physical * p.row_values + d;
@@ -114,7 +128,8 @@ attention_chunks(const LightOnAttentionParams &p) {
   const uint32_t warp = tid / 32;
   if (item >= p.items || head >= p.heads || blockDim.x != 128)
     return;
-  const LightOnAttentionPage &page = p.pages[item];
+  const auto *table = device_page_table(p);
+  const auto &page = table ? table->pages[item] : p.pages[item];
   ANTFLY_ATTENTION_PAGE_PROGRESS()
   const uint32_t tokens = page.tokens + delta;
   const uint32_t query_position = page.query_position + delta;
@@ -144,7 +159,7 @@ attention_chunks(const LightOnAttentionParams &p) {
     uint32_t physical = p.capacity;
     if (key < tokens && key <= query_position &&
         logical_page < page.block_count)
-      physical = p.blocks[page.block_offset + logical_page] * p.page_size + key % p.page_size;
+      physical = (table ? table->blocks : p.blocks)[page.block_offset + logical_page] * p.page_size + key % p.page_size;
     float score = 0;
     if (physical < p.capacity) {
       const uint32_t base = physical * p.row_values + kv_head * 256;
@@ -194,7 +209,7 @@ attention_chunks(const LightOnAttentionParams &p) {
     const uint32_t key = chunk * Chunk + local_key;
     if (key < tokens && key <= query_position && scores[local_key] != 0) {
       const uint32_t physical =
-          p.blocks[page.block_offset + key / p.page_size] * p.page_size + key % p.page_size;
+          (table ? table->blocks : p.blocks)[page.block_offset + key / p.page_size] * p.page_size + key % p.page_size;
       if (physical < p.capacity) {
         const uint32_t base = physical * p.row_values + kv_head * 256;
         first += scores[local_key] * __half2float(p.v[base + tid]);
@@ -211,6 +226,24 @@ attention_chunks(const LightOnAttentionParams &p) {
   }
 }
 
+// Adjacent lanes cover one contiguous 256-element head. Borrowed half arrays
+// retain the scalar path if their base does not satisfy a 128-bit load.
+__device__ __forceinline__ void load_half8(const __half *src, float (&out)[8]) {
+  if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+    const uint4 packed = *reinterpret_cast<const uint4 *>(src);
+    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+      out[2 * i] = __half2float(__ushort_as_half(uint16_t(words[i])));
+      out[2 * i + 1] = __half2float(__ushort_as_half(uint16_t(words[i] >> 16)));
+    }
+  } else {
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+      out[i] = __half2float(src[i]);
+  }
+}
+
 template <unsigned Chunk>
 __device__ __forceinline__ void
 attention_grouped_chunks(const LightOnAttentionParams &p) {
@@ -220,7 +253,8 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
   if (item >= p.items || head >= p.heads || p.heads != p.kv_heads * 4 ||
       blockDim.x != 128)
     return;
-  const auto &page = p.pages[item];
+  const auto *table = device_page_table(p);
+  const auto &page = table ? table->pages[item] : p.pages[item];
   ANTFLY_ATTENTION_PAGE_PROGRESS()
   const uint32_t tokens = page.tokens + delta;
   const uint32_t query_position = page.query_position + delta;
@@ -228,7 +262,7 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
     const unsigned row = (item * p.heads + head) * p.chunks + chunk;
 #pragma unroll
     for (unsigned d = 0; d < 8; ++d)
-      p.partials[row * 256 + lane + d * 32] = 0.f;
+      p.partials[row * 256 + lane * 8 + d] = 0.f;
     if (lane == 0) {
       p.statistics[row * 2] = -INFINITY;
       p.statistics[row * 2 + 1] = 0.f;
@@ -236,27 +270,39 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
     return;
   }
   __shared__ float scores[4][Chunk];
+  // All four query heads use the same physical K/V row. Resolve it once per token.
+  __shared__ uint32_t bases[Chunk];
+  for (unsigned local = threadIdx.x; local < Chunk; local += blockDim.x) {
+    const uint32_t key = chunk * Chunk + local;
+    uint32_t base = UINT32_MAX;
+    if (key < tokens && key <= query_position) {
+      const uint32_t block = key / p.page_size;
+      if (block < page.block_count) {
+        const uint64_t physical = uint64_t((table ? table->blocks : p.blocks)[page.block_offset + block]) * p.page_size + key % p.page_size;
+        if (physical < p.capacity) base = uint32_t(physical * p.row_values + kh * 256);
+      }
+    }
+    bases[local] = base;
+  }
+  __syncthreads();
   float query[8];
 #pragma unroll
   for (unsigned d = 0; d < 8; ++d)
-    query[d] = p.q[(item * p.heads + head) * 256 + lane + d * 32];
+    query[d] = p.q[(item * p.heads + head) * 256 + lane * 8 + d];
 #pragma unroll 1
   for (unsigned local = 0; local < Chunk; ++local) {
-    unsigned key = chunk * Chunk + local, physical = p.capacity;
-    if (key < tokens && key <= query_position &&
-        key / p.page_size < page.block_count)
-      physical =
-          p.blocks[page.block_offset + key / p.page_size] * p.page_size + key % p.page_size;
+    const unsigned base = bases[local];
     float score = 0.f;
-    if (physical < p.capacity) {
-      unsigned base = physical * p.row_values + kh * 256;
+    if (base != UINT32_MAX) {
+      float key[8];
+      load_half8(p.k + base + lane * 8, key);
 #pragma unroll
       for (unsigned d = 0; d < 8; ++d)
-        score += query[d] * __half2float(p.k[base + lane + d * 32]);
+        score += query[d] * key[d];
     }
     score = warp_sum(score) * 0.0625f;
     if (lane == 0)
-      scores[warp][local] = physical < p.capacity ? score : -INFINITY;
+      scores[warp][local] = base != UINT32_MAX ? score : -INFINITY;
   }
   __syncwarp();
   float maximum = -INFINITY;
@@ -278,23 +324,20 @@ attention_grouped_chunks(const LightOnAttentionParams &p) {
   float values[8] = {};
 #pragma unroll 1
   for (unsigned local = 0; local < Chunk; ++local) {
-    unsigned key = chunk * Chunk + local;
-    if (key < tokens && key <= query_position && scores[warp][local] != 0.f) {
-      unsigned physical =
-          p.blocks[page.block_offset + key / p.page_size] * p.page_size + key % p.page_size;
-      if (physical < p.capacity) {
-        unsigned base = physical * p.row_values + kh * 256;
+    const unsigned base = bases[local];
+    const float weight = scores[warp][local];
+    if (base != UINT32_MAX && weight != 0.f) {
+      float value[8];
+      load_half8(p.v + base + lane * 8, value);
 #pragma unroll
-        for (unsigned d = 0; d < 8; ++d)
-          values[d] +=
-              scores[warp][local] * __half2float(p.v[base + lane + d * 32]);
-      }
+      for (unsigned d = 0; d < 8; ++d)
+        values[d] += weight * value[d];
     }
   }
   unsigned row = (item * p.heads + head) * p.chunks + chunk;
 #pragma unroll
   for (unsigned d = 0; d < 8; ++d)
-    p.partials[row * 256 + lane + d * 32] = values[d];
+    p.partials[row * 256 + lane * 8 + d] = values[d];
   if (lane == 0) {
     p.statistics[row * 2] = maximum;
     p.statistics[row * 2 + 1] = denominator;
@@ -310,11 +353,22 @@ lighton_attention_chunks128(const __grid_constant__ LightOnAttentionParams p) {
   attention_chunks<128>(p);
 }
 
+// The producer already resolved the page table and wrote per-chunk partials.
+// Combine uses only their geometry and storage.
+struct AttentionCombineParams {
+  float *out;
+  const float *partials;
+  const float *statistics;
+  uint32_t rows;
+  uint32_t chunks;
+};
+static_assert(sizeof(AttentionCombineParams) == 32, "partial reduction ABI");
+
 extern "C" __global__ void
-lighton_attention_combine(const __grid_constant__ LightOnAttentionParams p) {
+antfly_paged_attention_combine_partials_d256(const __grid_constant__ AttentionCombineParams p) {
   const uint32_t row = blockIdx.x;
   const uint32_t tid = threadIdx.x;
-  if (row >= p.items * p.heads || blockDim.x != 128)
+  if (row >= p.rows || blockDim.x != 128)
     return;
   __shared__ float maximum;
   __shared__ float denominator;
@@ -328,26 +382,20 @@ lighton_attention_combine(const __grid_constant__ LightOnAttentionParams p) {
       maximum = m;
   }
   __syncthreads();
-  if (tid < 32) {
-    float sum = 0;
-    for (uint32_t chunk = tid; chunk < p.chunks; chunk += 32) {
-      const uint32_t index = (row * p.chunks + chunk) * 2;
-      const float scale = expf(p.statistics[index] - maximum);
-      sum += scale * p.statistics[index + 1];
-    }
-    sum = warp_sum(sum);
-    if (tid == 0)
-      denominator = sum;
-  }
-  __syncthreads();
+  float sum = 0;
   float first = 0, second = 0;
   // Tile the scale staging rather than indexing a 32-entry shared array
   // with the full document context. Shared memory stays constant as the
   // admitted partial workspace grows with the number of chunks.
   for (uint32_t tile = 0; tile < p.chunks; tile += 32) {
     const uint32_t count = min(32u, p.chunks - tile);
-    if (tid < count)
-      scales[tid] = expf(p.statistics[(row * p.chunks + tile + tid) * 2] - maximum);
+    if (tid < count) {
+      const uint32_t index = (row * p.chunks + tile + tid) * 2;
+      const float scale = expf(p.statistics[index] - maximum);
+      scales[tid] = scale;
+      // Lane tid visits chunks tid, tid+32, ... in the original sum order.
+      sum += scale * p.statistics[index + 1];
+    }
     __syncthreads();
     for (uint32_t local = 0; local < count; ++local) {
       const uint32_t base = (row * p.chunks + tile + local) * 256;
@@ -356,6 +404,12 @@ lighton_attention_combine(const __grid_constant__ LightOnAttentionParams p) {
     }
     __syncthreads();
   }
+  if (tid < 32) {
+    sum = warp_sum(sum);
+    if (tid == 0)
+      denominator = sum;
+  }
+  __syncthreads();
   p.out[row * 256 + tid] = first / denominator;
   p.out[row * 256 + tid + 128] = second / denominator;
 }

@@ -5716,6 +5716,7 @@ pub const DB = struct {
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
         errdefer source.deinit();
+        source.capacity_source = self.capacity_source;
         if (!external_read) source.enableBackgroundCollection();
         source.ann_reference_root = try std.fs.path.join(source.alloc, &.{ self.core.index_manager.base_path, "vector-blocks" });
         self.source_vector_storage = native;
@@ -79996,6 +79997,44 @@ test "db inherits the resource manager capacity source" {
     try std.testing.expectEqual(@as(?u64, 5678), observed.capacity_bytes);
 }
 
+test "source vector sync and maintenance honor the DB capacity source" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("source-capacity");
+    defer tmp.cleanup();
+    var available: ?u64 = null;
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{
+        .capacity_source = .{ .ptr = &available, .domain_id = 71, .observe = struct {
+            fn observe(ptr: *anyopaque) !resource_manager_mod.CapacityObservation {
+                const bytes: *?u64 = @ptrCast(@alignCast(ptr));
+                return .{ .available_bytes = bytes.* orelse return error.CapacityProbeFailed };
+            }
+        }.observe },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    const source = db.local_execution.source_vectors.load(.acquire).?;
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
+    defer alloc.free(artifact);
+    const reference = try @import("../artifact_payload.zig").Reference.forArtifact("model", artifact);
+    const store = source.interface();
+    try store.vtable.prepare(store.ptr, &.{.{ .reference = reference, .artifact = artifact }});
+    // Sync durably checkpoints the WAL while the optional base waits for space.
+    const base = source.opened.store.manifest.?.base_generation;
+    try db.sync(false);
+    try std.testing.expectEqual(base, source.opened.store.manifest.?.base_generation);
+    try std.testing.expect(!source.opened.store.wal_has_mutations);
+    try std.testing.expectEqual(true, source.consolidation_requested.load(.acquire));
+    try std.testing.expectError(error.CapacityProbeFailed, db.runSourceVectorConsolidation());
+    available = 0;
+    try std.testing.expectError(error.CapacityUnavailable, db.runSourceVectorConsolidation());
+    available = std.math.maxInt(u64);
+    try db.runSourceVectorConsolidation();
+    try std.testing.expect(source.opened.store.manifest.?.base_generation > base);
+    try std.testing.expectEqual(@as(u64, 0), db.core.index_manager.resource_manager.?.capacityStats().reserved_bytes);
+}
+
 test "db repair capacity treats unsupported observation as accounting only" {
     const Unsupported = struct {
         fn observe(_: *anyopaque) anyerror!resource_manager_mod.CapacityObservation {
@@ -100688,6 +100727,77 @@ test "db document extraction completes image OCR with reader producer" {
         const retained = try db.core.store.get(alloc, unit_key);
         defer alloc.free(retained);
         try std.testing.expectEqualStrings(unit_payload, retained);
+    }
+}
+
+test "db document extraction reads extensionless TIFF and BMP through a raster-only reader" {
+    const Reader = struct {
+        called: bool = false,
+
+        fn caps(_: *anyopaque, _: Allocator, _: []const asset_producer_mod.Request, _: asset_producer_mod.InvocationContext) !?inference_work.InferenceCapabilities {
+            return .{ .task = .read, .input_modalities = .{ .image = true }, .input_granularity = .page, .output = .read_result, .borrowed_attachments = true, .borrowed_rasters = true };
+        }
+        fn available(_: *anyopaque, _: Allocator, _: []const asset_producer_mod.Request, _: asset_producer_mod.InvocationContext) !bool {
+            return true;
+        }
+        fn unexpected(_: *anyopaque, _: Allocator, _: asset_producer_mod.Request) ![]u8 {
+            return error.TestUnexpectedResult;
+        }
+        fn read(ptr: *anyopaque, a: Allocator, requests: []const asset_producer_mod.Request, rasters: []const antfly_image.BorrowedRasterAttachment, _: asset_producer_mod.InvocationContext) !asset_producer_mod.ProducedBatch {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(usize, 1), rasters.len);
+            try rasters[0].validate();
+            try std.testing.expectEqualSlices(u8, &.{ 127, 127, 127, 255 }, rasters[0].bytes);
+            try std.testing.expectEqualStrings(requests[0].item_id, rasters[0].item_id);
+            try std.testing.expectEqual(@as(usize, 0), requests[0].media.len);
+            try std.testing.expectEqualStrings("", requests[0].source_text);
+            const items = try a.alloc(asset_producer_mod.ProducedItem, 1);
+            errdefer a.free(items);
+            items[0] = .{ .identity = .{ .item_id = requests[0].item_id, .source_fingerprint = requests[0].source_fingerprint }, .result = .{ .value = try a.dupe(u8, "[{\"text\":\"recognized image text\"}]") } };
+            self.called = true;
+            return .{ .items = items, .execution = inference_work.ExecutionReport.serial(1) };
+        }
+    };
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("db");
+    defer dir.cleanup();
+    var reader = Reader{};
+    var db = try DB.open(a, dir.path(), .{
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .owner_id = "worker-a", .asset_producer = .{ .ptr = &reader, .vtable = &.{
+            .produce = Reader.unexpected,
+            .capabilities_for_requests_with_context = Reader.caps,
+            .borrowed_raster_batch_available_with_context = Reader.available,
+            .produce_borrowed_raster_batch_reported_with_context = Reader.read,
+            .invocation_memory_for_requests = TestAssetProducer.invocationMemory,
+        } } },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json =
+        \\{"type":"document_extraction","config":{"ocr":{"reader":{"provider":"antfly","model":"test-reader"}}}}
+        ,
+    });
+    // Each fixture contains one opaque gray pixel.
+    for ([_]struct { key: []const u8, base64: []const u8 }{
+        .{ .key = "scan", .base64 = "SUkqAAoAAAB/AAcAAAEDAAEAAAABAAAAAQEDAAEAAAABAAAAAgEDAAEAAAAIAAAAAwEDAAEAAAABAAAABgEDAAEAAAABAAAAEQEEAAEAAAAIAAAAFwEEAAEAAAABAAAAAAAAAA==" },
+        .{ .key = "bitmap", .base64 = "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAf39/AA==" },
+    }) |fixture| {
+        const doc = try std.fmt.allocPrint(a, "{{\"url\":\"data:application/octet-stream;base64,{s}\"}}", .{fixture.base64});
+        defer a.free(doc);
+        reader.called = false;
+        try db.batch(.{ .writes = &.{.{ .key = fixture.key, .value = doc }}, .sync_level = .enrichments });
+        try std.testing.expect(reader.called);
+        const key = try internal_keys.documentUnitArtifactKeyAlloc(a, fixture.key, "units", "image:000001");
+        defer a.free(key);
+        const unit = try db.core.store.get(a, key);
+        defer a.free(unit);
+        try std.testing.expect(std.mem.indexOf(u8, unit, "\"text\":\"recognized image text\"") != null);
     }
 }
 

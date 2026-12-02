@@ -30,6 +30,7 @@ pub const Request = struct {
     backends: []const ops.ComputeBackend,
     node_facts: []const kernel.Binding,
     execution_profile: region.ExecutionProfile,
+    dispatch_requirements: []const @import("region_schedule.zig").DispatchRequirement = &.{},
 };
 pub const Selected = struct {
     allocator: std.mem.Allocator,
@@ -162,7 +163,7 @@ pub fn select(request: Request) !?Selected {
         const query = backend.vtable.kernels.?.regionPolicyKey orelse continue;
         const policy_key = (try query(backend.ptr)) orelse continue;
         if (policy_key == 0) return error.PreparedRegionPolicyChanged;
-        var produced = (try prepare(backend.ptr, .{ .allocator = a, .implementation = .{ .context = backend.ptr, .table = backend.vtable }, .policy_key = policy_key, .execution_profile = request.execution_profile, .graph = request.graph, .reachable = request.reachable, .node_order = order[0..used], .last_use = last_use, .partition_index = @intCast(partition), .partition_nodes = members, .deferral_analysis = &deferral_analysis, .node_facts = request.node_facts })) orelse continue;
+        var produced = (try prepare(backend.ptr, .{ .allocator = a, .implementation = .{ .context = backend.ptr, .table = backend.vtable }, .policy_key = policy_key, .execution_profile = request.execution_profile, .graph = request.graph, .reachable = request.reachable, .node_order = order[0..used], .last_use = last_use, .partition_index = @intCast(partition), .partition_nodes = members, .deferral_analysis = &deferral_analysis, .dispatch_requirements = request.dispatch_requirements, .node_facts = request.node_facts })) orelse continue;
         var transferred = false;
         defer if (!transferred) produced.deinit();
         if ((try query(backend.ptr)) != policy_key) return error.PreparedRegionPolicyChanged;

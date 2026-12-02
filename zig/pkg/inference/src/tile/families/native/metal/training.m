@@ -360,7 +360,7 @@
            "    threadgroup float *scores = scratch; threadgroup float *dP = scratch + S; threadgroup float *partials = scratch + 2u * S;\n"
            "    {\n"
            "        uint q_base = (b * S + qi) * hidden + head_off; uint rel_base = qi + S - 1u; float local_best = -3.402823466e+38f;\n"
-           "        for (uint ki = lid; ki < S; ki += width) { float s = -3.402823466e+38f; bool allowed = p.has_mask == 0u || mask[b * S + ki] != 0.0f;\n"
+           "        for (uint ki = lid; ki < S; ki += width) { float s = -3.402823466e+38f; bool allowed = antfly_relative_key_allowed(mask, p, b, ki);\n"
            "            if (allowed) { uint k_base = (b * S + ki) * hidden + head_off; uint r_base = (rel_base - ki) * hidden + head_off; float acc = 0.0f;\n"
            "                for (uint d = 0u; d < p.head_dim; ++d) { float qd = q[q_base + d]; float kd = k[k_base + d]; acc += qd * kd + qd * k_r[r_base + d] + q_r[r_base + d] * kd; }\n"
            "                s = acc * scale; local_best = max(local_best, s); } scores[ki] = s; }\n"

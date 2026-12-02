@@ -159,6 +159,18 @@ pub const Plan = struct {
 
 pub const Geometry = struct {
     donor_layers: usize,
+    projection_input_width: usize = 0,
+    attention_head_dim: usize = 0,
+
+    fn forModel(config: Config, boundary: usize) Geometry {
+        const dimension = @max(config.attention_head_dim, config.global_head_dim);
+        const query_width = std.math.mul(usize, config.num_attention_heads, dimension) catch return .{ .donor_layers = boundary };
+        return .{
+            .donor_layers = boundary,
+            .projection_input_width = @max(config.hidden_size, config.intermediate_size, config.shared_layer_intermediate_size, query_width),
+            .attention_head_dim = dimension,
+        };
+    }
 
     /// Bound standalone execution by the installed physical query schedule.
     /// Explicit chunks and scheduler admission remain authoritative.
@@ -175,13 +187,13 @@ pub const Geometry = struct {
     }
 
     pub fn resolve(config: Config) ?Geometry {
-        if (config.sharedKvPrefillDonorLayers()) |boundary| return .{ .donor_layers = boundary };
+        if (config.sharedKvPrefillDonorLayers()) |boundary| return forModel(config, boundary);
         // The explicit plan uses common paged query widths. Automatic rollout
         // separately verifies the tuned geometry and each donor projection.
         if (!config.hasPle() or config.attention_head_dim != 256 or config.global_head_dim != 512 or
             config.num_attention_heads != 8 or config.num_key_value_heads == 0 or config.num_key_value_heads > 2) return null;
         const boundary = config.sharedKvFunctionalDonorLayers() orelse return null;
-        return .{ .donor_layers = boundary };
+        return forModel(config, boundary);
     }
 
     /// Additional resident storage for the selected donor representations.

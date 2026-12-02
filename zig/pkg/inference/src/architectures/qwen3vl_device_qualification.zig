@@ -61,24 +61,31 @@ pub fn check(cb: *const ops.ComputeBackend, a: std.mem.Allocator, cfg: gpt_confi
         @memset(poison, -991);
         const unrelated = try cb.fromFloat32Shape(poison, &.{ @intCast(value.tokens_per_image[0]), @intCast(value.hidden_size) });
         defer cb.free(unrelated);
-        const placeholder_ids = [_]i32{ 0, cfg.image_token_index, 1 };
-        var mirror = reference;
-        mirror.embeddings = features;
-        var expected_prompt = try projector.prepareExpandedPromptEmbeddings(cb, a, cfg, &placeholder_ids, mirror, 4096);
-        defer expected_prompt.deinit(cb);
-        const download_before = compute.stats.d2h_bytes;
-        var actual_prompt = try projector.prepareExpandedPromptEmbeddings(cb, a, cfg, &placeholder_ids, value, 4096);
-        defer actual_prompt.deinit(cb);
-        try std.testing.expectEqual(download_before, compute.stats.d2h_bytes);
-        try std.testing.expectEqualSlices(i64, expected_prompt.token_ids, actual_prompt.token_ids);
-        try std.testing.expectEqualSlices(u32, expected_prompt.plan.mrope_positions, actual_prompt.plan.mrope_positions);
-        try std.testing.expectEqualSlices(bool, expected_prompt.plan.visual_token_mask, actual_prompt.plan.visual_token_mask);
-        const expected_values = try cb.toFloat32(expected_prompt.input_embeddings.?, a);
-        defer a.free(expected_values);
-        const actual_values = try cb.toFloat32(actual_prompt.input_embeddings.?, a);
-        defer a.free(actual_values);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_values), std.mem.sliceAsBytes(actual_values));
+        try checkPrompt(cb, a, cfg, value, features);
     }
     if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
         std.debug.print("LIGHTONOCR3 device_vision_qualification batch={d} feature_download_bytes=0 independent_page_storage=true prompt_bitwise=true max_abs={d}\n", .{ device.len, worst });
+}
+
+/// Compare device feature consumption to an independently materialized prompt.
+pub fn checkPrompt(cb: *const ops.ComputeBackend, a: std.mem.Allocator, cfg: gpt_config.Config, value: projector.ProjectedImages, features: []f32) !void {
+    const placeholder_ids = [_]i32{ 0, cfg.image_token_index, 1 };
+    var mirror = value;
+    mirror.embeddings = features;
+    mirror.device_embeddings = null;
+    mirror.device_backend = null;
+    var expected_prompt = try projector.prepareExpandedPromptEmbeddings(cb, a, cfg, &placeholder_ids, mirror, value.tokens_per_image[0] + 2);
+    defer expected_prompt.deinit(cb);
+    const before = @import("../ops/media_residency_test.zig").Transfers.snapshot(cb.*);
+    var actual_prompt = try projector.prepareExpandedPromptEmbeddings(cb, a, cfg, &placeholder_ids, value, value.tokens_per_image[0] + 2);
+    defer actual_prompt.deinit(cb);
+    try before.expectUnchanged(cb.*);
+    try std.testing.expectEqualSlices(i64, expected_prompt.token_ids, actual_prompt.token_ids);
+    try std.testing.expectEqualSlices(u32, expected_prompt.plan.mrope_positions, actual_prompt.plan.mrope_positions);
+    try std.testing.expectEqualSlices(bool, expected_prompt.plan.visual_token_mask, actual_prompt.plan.visual_token_mask);
+    const expected_values = try cb.toFloat32(expected_prompt.input_embeddings.?, a);
+    defer a.free(expected_values);
+    const actual_values = try cb.toFloat32(actual_prompt.input_embeddings.?, a);
+    defer a.free(actual_values);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_values), std.mem.sliceAsBytes(actual_values));
 }

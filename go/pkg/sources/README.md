@@ -839,6 +839,37 @@ Catalog bindings advertise media document version 2; text consumers skip media
 bindings and continue accepting version-1 text. Older pre-hash media descriptors
 are revoked; resync to issue verified descriptors after upgrading.
 
+### Opting a text stream into indexed substring search
+
+Use `substring_index: true` in a processing preset, or set
+`TextProcessingPreset.SubstringIndex` in Go. The preview returns the native
+index and stream binding alongside `processing.substring_fields` containing
+the physical source path (normally `text`). The choice belongs to table
+indexing policy: changing it preserves artifact names, producer recipes,
+timestamps and access predicates. Use a server containing Antfly #1942 or its
+v0.3.x backport before enabling field-selected substring search.
+
+Table creation combines the substring fields of all sources in the profile
+that share the destination. When promoting an undeclared string under open
+dynamic indexing, the proposed mapping retains cross-field search and the
+keyword representation. An explicit keyword representation also indexes long
+values that dynamic indexing would omit, so include it in storage estimates.
+
+For an existing shared table, preview the fields declared by a source with
+this read-only command:
+
+```sh
+antfly-source processing --config profile.json --source "$SOURCE_ID" --plan-schema
+```
+
+Review the proposed schema and existing full-text rebuild candidates before
+performing a table schema migration. Use the preview’s `if_match` value as the
+`If-Match` header when submitting its `schema`. A 409 means the schema has
+changed and needs a fresh preview. Reconciliation reports missing mappings
+before submitting any indexes. A single table field can feed several indexes.
+Budget for build time, temporary disk usage, and persistent postings on each
+consumer. Plain lexical indexing stays the default.
+
 ### Shared control protocol and SDKs
 
 All control requests use `Authorization: Bearer <source-admin-token>` and JSON.

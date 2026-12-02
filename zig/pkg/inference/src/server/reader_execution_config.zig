@@ -81,6 +81,20 @@ pub fn Features(comptime Hooks: type) type {
             return .conservative;
         }
 
+        fn preparedCapacity(rows: usize) u8 {
+            return if (rows > 64) 128 else if (rows > 32) 64 else if (rows > 16) 32 else 16;
+        }
+
+        // The coordinator accepts an exact row limit. The physical Metal
+        // carrier has three capacities and must retain even its minimum 16.
+        pub fn withMetalRows(self: @This(), rows: usize) !@This() {
+            if (!self.prepared or rows == 0 or rows > self.scheduling_rows or rows > 64) return error.InvalidBatchDecodeState;
+            var result = self;
+            result.scheduling_rows = @intCast(rows);
+            result.prepared_rows = preparedCapacity(rows);
+            return result;
+        }
+
         /// A profile is resolved once for the epoch. Operator row limits can
         /// shrink it; no profile changes byte limits or selects extra branches.
         pub fn forProfile(profile: Profile, cfg: gpt_model_mod.Config, requested_rows: usize) @This() {
@@ -90,7 +104,7 @@ pub fn Features(comptime Hooks: type) type {
             const rows = std.math.clamp(requested_rows, 1, if (cuda) @as(usize, 128) else 64);
             return .{
                 .prepared = true,
-                .prepared_rows = if (rows > 64) 128 else if (rows > 32) 64 else if (rows > 16) 32 else 16,
+                .prepared_rows = preparedCapacity(rows),
                 .scheduling_rows = @intCast(rows),
                 .cpu_preprocess = true,
                 .vision_batch_items = 1,
@@ -243,9 +257,6 @@ pub fn Features(comptime Hooks: type) type {
                 cfg.hasQwen35VisionArchitectureContract() and
                 features.prefill_stream_layers == 0 and features.stream_first_layers == 0 and
                 !features.prefill_activation_pool and !features.gpu_greedy_stream;
-        }
-        pub fn visionRetainedBlocks(features: @This()) usize {
-            return @as(usize, features.vision_frame_blocks) * (if (features.pipeline_vision) @as(usize, 2) else 1);
         }
         pub fn auxiliaryAmounts(features: @This()) runtime.tier.memory.AdmissionAmounts {
             var amounts = runtime.tier.memory.AdmissionAmounts{};

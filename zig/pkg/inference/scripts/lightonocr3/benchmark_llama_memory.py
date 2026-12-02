@@ -85,9 +85,11 @@ def profiles():
     ]
 
 
-def read_json(url, body=None, timeout=120, *, on_submit=None):
+def read_json(url, body=None, timeout=120, *, on_submit=None, headers=None):
     data = None if body is None else json.dumps(body).encode()
-    request = Request(url, data=data, headers={"Content-Type": "application/json"})
+    request = Request(
+        url, data=data, headers={"Content-Type": "application/json", **(headers or {})}
+    )
     if on_submit is not None:
         on_submit()
     try:

@@ -170,6 +170,9 @@ pub const MimeTypes = struct {
     image_png: bool = false,
     image_jpeg: bool = false,
     image_webp: bool = false,
+    image_bmp: bool = false,
+    image_gif: bool = false,
+    image_tiff: bool = false,
     audio_wav: bool = false,
     audio_mpeg: bool = false,
     audio_aac: bool = false,
@@ -226,6 +229,9 @@ pub const MimeTypes = struct {
         if (std.ascii.eqlIgnoreCase(essence, "image/png")) return self.image_png;
         if (std.ascii.eqlIgnoreCase(essence, "image/jpeg") or std.ascii.eqlIgnoreCase(essence, "image/jpg")) return self.image_jpeg;
         if (std.ascii.eqlIgnoreCase(essence, "image/webp")) return self.image_webp;
+        if (std.ascii.eqlIgnoreCase(essence, "image/bmp")) return self.image_bmp;
+        if (std.ascii.eqlIgnoreCase(essence, "image/gif")) return self.image_gif;
+        if (std.ascii.eqlIgnoreCase(essence, "image/tiff")) return self.image_tiff;
         if (std.ascii.eqlIgnoreCase(essence, "audio/wav") or std.ascii.eqlIgnoreCase(essence, "audio/x-wav")) return self.audio_wav;
         if (std.ascii.eqlIgnoreCase(essence, "audio/mpeg")) return self.audio_mpeg;
         if (std.ascii.eqlIgnoreCase(essence, "audio/aac")) return self.audio_aac;
@@ -271,6 +277,9 @@ const known_mime_fields = [_]KnownMimeField{
     .{ .field = "image_png", .value = "image/png" },
     .{ .field = "image_jpeg", .value = "image/jpeg" },
     .{ .field = "image_webp", .value = "image/webp" },
+    .{ .field = "image_bmp", .value = "image/bmp" },
+    .{ .field = "image_gif", .value = "image/gif" },
+    .{ .field = "image_tiff", .value = "image/tiff" },
     .{ .field = "audio_wav", .value = "audio/wav" },
     .{ .field = "audio_mpeg", .value = "audio/mpeg" },
     .{ .field = "audio_aac", .value = "audio/aac" },

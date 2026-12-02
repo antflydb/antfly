@@ -29,6 +29,10 @@ pub const Implementation = struct {
     /// Generic callers know provider identity but cannot mint backend policy
     /// epochs. A selected route owns/validates its actual concrete profile.
     policy_epoch: ?u64 = null,
+
+    pub fn matchesProvider(self: Implementation, context: *anyopaque, table: *const anyopaque) bool {
+        return self.context == context and self.table == table;
+    }
 };
 pub const Binding = union(enum) {
     /// Borrowed immutable model tensor. The prepared invocation pins its

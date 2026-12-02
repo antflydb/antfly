@@ -1451,70 +1451,38 @@ fn poolProjectNormalize(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Co
         const pool = cb.vtable.maskedMeanBatch orelse return error.EmbeddingGemma2OperationUnavailable;
         return (try pool(cb.ptr, projected, mask, batch, seq, cfg.embedding_dim, dimensions, true)) orelse error.EmbeddingGemma2OperationUnavailable;
     }
-    if (cb.kind() == .metal or cb.kind() == .graph) {
-        if (cb.vtable.maskedMeanBatch) |pool| {
-            if (try pool(cb.ptr, normalized, mask, batch, seq, cfg.hidden_size, cfg.hidden_size, false)) |pooled| {
-                defer cb.free(pooled);
-                const projected = try cb.linearNoBias(pooled, projection, batch, cfg.hidden_size, cfg.embedding_dim);
-                defer cb.free(projected);
-                return (try pool(cb.ptr, projected, null, batch, 1, cfg.embedding_dim, dimensions, true)) orelse error.EmbeddingGemma2OperationUnavailable;
-            }
+    if (cb.vtable.maskedMeanBatch) |pool| {
+        if (try pool(cb.ptr, normalized, mask, batch, seq, cfg.hidden_size, cfg.hidden_size, false)) |pooled| {
+            defer cb.free(pooled);
+            const projected = try cb.linearNoBias(pooled, projection, batch, cfg.hidden_size, cfg.embedding_dim);
+            defer cb.free(projected);
+            return (try pool(cb.ptr, projected, null, batch, 1, cfg.embedding_dim, dimensions, true)) orelse error.EmbeddingGemma2OperationUnavailable;
         }
-        const mean = cb.vtable.maskedMeanRows orelse return error.EmbeddingGemma2OperationUnavailable;
-        const normalize = cb.vtable.maskedMeanNormalizedRows orelse return error.EmbeddingGemma2OperationUnavailable;
-        const pooled = (try cb.allocUninitF32Shape(&.{ @intCast(batch), @intCast(cfg.hidden_size) })) orelse return error.EmbeddingGemma2OperationUnavailable;
-        defer cb.free(pooled);
-        for (0..batch) |item| {
-            try cb.checkExecutionControl();
-            const view = try cb.sliceRows2D(a, normalized, item * seq, seq, cfg.hidden_size);
-            defer cb.free(view);
-            const row = (try mean(cb.ptr, view, mask[item * seq ..][0..seq], cfg.hidden_size, cfg.hidden_size)) orelse return error.EmbeddingGemma2OperationUnavailable;
-            defer cb.free(row);
-            if (!try cb.copyRows2D(a, pooled, item, row, 0, 1, cfg.hidden_size)) return error.EmbeddingGemma2OperationUnavailable;
-        }
-        const projected = try cb.linearNoBias(pooled, projection, batch, cfg.hidden_size, cfg.embedding_dim);
-        defer cb.free(projected);
-        const output = (try cb.allocUninitF32Shape(&.{ @intCast(batch), @intCast(dimensions) })) orelse return error.EmbeddingGemma2OperationUnavailable;
-        errdefer cb.free(output);
-        for (0..batch) |item| {
-            const view = try cb.sliceRows2D(a, projected, item, 1, cfg.embedding_dim);
-            defer cb.free(view);
-            const row = (try normalize(cb.ptr, view, &.{1}, cfg.embedding_dim, dimensions)) orelse return error.EmbeddingGemma2OperationUnavailable;
-            defer cb.free(row);
-            if (!try cb.copyRows2D(a, output, item, row, 0, 1, dimensions)) return error.EmbeddingGemma2OperationUnavailable;
-        }
-        return output;
     }
-    const values = try cb.toFloat32(normalized, a);
-    defer a.free(values);
-    const pooled = try a.alloc(f32, batch * cfg.hidden_size);
-    defer a.free(pooled);
-    @memset(pooled, 0);
+    const mean = cb.vtable.maskedMeanRows orelse return error.EmbeddingGemma2OperationUnavailable;
+    const normalize = cb.vtable.maskedMeanNormalizedRows orelse return error.EmbeddingGemma2OperationUnavailable;
+    const pooled = (try cb.allocUninitF32Shape(&.{ @intCast(batch), @intCast(cfg.hidden_size) })) orelse return error.EmbeddingGemma2OperationUnavailable;
+    defer cb.free(pooled);
     for (0..batch) |item| {
-        var count: usize = 0;
-        const row = pooled[item * cfg.hidden_size ..][0..cfg.hidden_size];
-        for (mask[item * seq ..][0..seq], 0..) |active, token| {
-            if (active == 0) continue;
-            count += 1;
-            for (row, values[(item * seq + token) * cfg.hidden_size ..][0..cfg.hidden_size]) |*sum, value| sum.* += value;
-        }
-        if (count == 0) return error.EmptyEmbeddingInput;
-        for (row) |*value| value.* /= @as(f32, @floatFromInt(count));
+        try cb.checkExecutionControl();
+        const view = try cb.sliceRows2D(a, normalized, item * seq, seq, cfg.hidden_size);
+        defer cb.free(view);
+        const row = (try mean(cb.ptr, view, mask[item * seq ..][0..seq], cfg.hidden_size, cfg.hidden_size)) orelse return error.EmbeddingGemma2OperationUnavailable;
+        defer cb.free(row);
+        if (!try cb.copyRows2D(a, pooled, item, row, 0, 1, cfg.hidden_size)) return error.EmbeddingGemma2OperationUnavailable;
     }
-    const input = try cb.fromFloat32Shape(pooled, &.{ @intCast(batch), @intCast(cfg.hidden_size) });
-    defer cb.free(input);
-    const projected = try cb.linearNoBias(input, projection, batch, cfg.hidden_size, cfg.embedding_dim);
+    const projected = try cb.linearNoBias(pooled, projection, batch, cfg.hidden_size, cfg.embedding_dim);
     defer cb.free(projected);
-    const data = try cb.toFloat32(projected, a);
-    defer a.free(data);
-    const compact = try a.alloc(f32, batch * dimensions);
-    defer a.free(compact);
+    const output = (try cb.allocUninitF32Shape(&.{ @intCast(batch), @intCast(dimensions) })) orelse return error.EmbeddingGemma2OperationUnavailable;
+    errdefer cb.free(output);
     for (0..batch) |item| {
-        const vector = try @import("antfly_decisions").scoring.centroid(a, &.{data[item * cfg.embedding_dim ..][0..dimensions]}, dimensions);
-        defer a.free(vector);
-        @memcpy(compact[item * dimensions ..][0..dimensions], vector);
+        const view = try cb.sliceRows2D(a, projected, item, 1, cfg.embedding_dim);
+        defer cb.free(view);
+        const row = (try normalize(cb.ptr, view, &.{1}, cfg.embedding_dim, dimensions)) orelse return error.EmbeddingGemma2OperationUnavailable;
+        defer cb.free(row);
+        if (!try cb.copyRows2D(a, output, item, row, 0, 1, dimensions)) return error.EmbeddingGemma2OperationUnavailable;
     }
-    return cb.fromFloat32Shape(compact, &.{ @intCast(batch), @intCast(dimensions) });
+    return output;
 }
 
 fn expectBackendParity(a: std.mem.Allocator, cpu: *const ComputeBackend, gpu: *const ComputeBackend, x: CT, y: CT, stage: []const u8) !void {

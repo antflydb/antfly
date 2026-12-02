@@ -404,6 +404,8 @@ const run_usage_options =
     \\  --max-loaded-models <count>          Residency limit; 0 means unlimited
     \\  --max-concurrent-requests <count>    Request concurrency limit
     \\  --max-work-units <count>             Independent weighted work/media capacity
+    \\  --http-max-connections <count>       Concurrent HTTP connections (default: 64)
+    \\  --http-max-request-tasks <count>     Concurrent HTTP handlers (default: 64)
     \\  --http-max-body-mb <n>                Encoded HTTP body limit (MiB; default: 10)
     \\  --process-memory-budget-mb <n>       Whole-process/container memory envelope
     \\  --host-budget-mb <n>                 Host-memory admission override (MiB)
@@ -494,6 +496,8 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     var max_concurrent_requests_override: ?usize = null;
     var max_work_units_override: ?usize = null;
     var http_max_body_bytes_override: ?usize = null;
+    var http_max_connections: ?u32 = null;
+    var http_max_request_tasks: ?u32 = null;
     var process_memory_budget_mb_override: ?usize = null;
     var budget_overrides_mib = inference.runtime.tier.memory.BudgetOverridesMib{};
     var budget_cli_fields: MemoryBudgetFields = .{};
@@ -536,6 +540,12 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--max-work-units") and i + 1 < args.len) {
             max_work_units_override = try parseAdmissionLimit(args[i + 1]);
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--http-max-connections") and i + 1 < args.len) {
+            http_max_connections = try std.fmt.parseInt(u32, args[i + 1], 10);
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--http-max-request-tasks") and i + 1 < args.len) {
+            http_max_request_tasks = try std.fmt.parseInt(u32, args[i + 1], 10);
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--http-max-body-mb") and i + 1 < args.len) {
             http_max_body_bytes_override = try inference.server.httpBodyLimitBytesFromMib(try parseAdmissionLimit(args[i + 1]));
@@ -703,6 +713,8 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     if (max_concurrent_requests_override) |value| node_cfg.max_concurrent_requests = value;
     if (max_work_units_override) |value| node_cfg.max_work_units = value;
     if (http_max_body_bytes_override) |value| node_cfg.http_max_body_bytes = value;
+    if (http_max_connections) |value| node_cfg.http_max_connections = value;
+    if (http_max_request_tasks) |value| node_cfg.http_max_request_tasks = value;
 
     var node = try inference.server.Node.init(allocator, node_cfg);
     defer node.deinit();
@@ -880,6 +892,8 @@ fn printUsage(usage_name: []const u8) void {
         \\  --max-loaded-models <n> Bound resident model count with LRU eviction
         \\  --max-concurrent-requests <n> Bound executing requests before returning 503
         \\  --max-work-units <n> Independent weighted work/media capacity
+        \\  --http-max-connections <n> Concurrent HTTP connections (default: 64)
+        \\  --http-max-request-tasks <n> Concurrent HTTP handlers (default: 64)
         \\  --host-budget-mb <n> Process-wide inference host-memory admission override (MiB)
         \\  --backend-budget-mb <n> Process-wide inference device-memory admission override (MiB)
         \\  --combined-budget-mb <n> Process-wide inference combined-memory admission override (MiB)

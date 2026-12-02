@@ -89,6 +89,34 @@ pub fn cudaOnlineRow64() []const u8 {
     });
 }
 
+/// Full-page HD64 attention may pack Q, K and V into one half-precision
+/// bank per in-flight Metal command buffer. Admission and the producer share
+/// the maximum sequence and row alignment, independent of a tuning preset.
+pub const PackedVisionQkv = struct {
+    pub const max_rows: usize = 16_384;
+    pub const min_rows: usize = 257;
+    pub const row_tile: usize = 128;
+    pub const max_batch: usize = 4;
+    pub const head_dim: usize = 64;
+    pub const banks: usize = 2;
+    pub const planes: usize = 3;
+
+    pub fn paddedRows(rows: usize) usize {
+        return @import("std").mem.alignForward(usize, rows, row_tile);
+    }
+
+    pub fn bankBytes(batch: usize, rows: usize, heads: usize, dim: usize) ?usize {
+        if (batch == 0 or batch > max_batch or rows < min_rows or rows > max_rows or
+            (heads != 12 and heads != 16) or dim != head_dim) return null;
+        return batch * paddedRows(rows) * heads * dim * planes * @sizeOf(u16);
+    }
+
+    pub const header = @import("std").fmt.comptimePrint(
+        "#define ANTFLY_VISION_QKV_MAX_ROWS {d}u\n#define ANTFLY_VISION_QKV_MIN_ROWS {d}u\n#define ANTFLY_VISION_QKV_ROW_TILE {d}u\n#define ANTFLY_VISION_QKV_MAX_BATCH {d}u\n#define ANTFLY_VISION_QKV_HEAD_DIM {d}u\n#define ANTFLY_VISION_QKV_BANKS {d}u\n#define ANTFLY_VISION_QKV_PLANES {d}u\n",
+        .{ max_rows, min_rows, row_tile, max_batch, head_dim, banks, planes },
+    );
+};
+
 /// Qualified relative-attention schedule: each warp owns a query and retains
 /// two head coordinates. Launch admission and device guards share this owner.
 pub const RelativeRow64 = struct {

@@ -6637,6 +6637,26 @@ __device__ unsigned char termite_tq_turbo3_residual_byte(
     return out;
 }
 
+// One warp holds the 32 query projections, one per lane. Their signs and
+// scale are part of the stored Turbo3 representation.
+__device__ __forceinline__ float tq_query_projection(const float* query, unsigned int head,
+                                                     unsigned int projection, unsigned int dim) {
+    float sum = 0.0f;
+    for (unsigned int d = 0; d < dim; ++d)
+        sum += termite_tq_random_sign(head, projection, d) * query[d];
+    return sum;
+}
+
+__device__ __forceinline__ float tq_warp_residual(float projection, unsigned int signs) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned int bit = 0; bit < 32; ++bit) {
+        float term = __shfl_sync(0xffffffffu, projection, bit);
+        sum += ((signs >> bit) & 1u) ? term : -term;
+    }
+    return sum * (0.125f / 32.0f);
+}
+
 __device__ float termite_tq_turbo3_projected_residual_score(
     const float* projected_query,
     const unsigned char* residual_sketch,
@@ -6651,6 +6671,11 @@ __device__ float termite_tq_turbo3_projected_residual_score(
     }
     return acc / 32.0f;
 }
+
+__device__ constexpr size_t tq_row_offset(unsigned int physical_token, unsigned int row_bytes) {
+    return (size_t)physical_token * row_bytes;
+}
+static_assert(tq_row_offset(1u << 20, 4096u) == (1ull << 32), "KV row addresses span the full allocation");
 
 __device__ __forceinline__ unsigned int termite_tq_physical_token(
     unsigned int logical_token,
@@ -6805,7 +6830,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
         const float* src_row = k_src + token * row_width;
         unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
-        unsigned char* dst_row = k_dst + physical_token * key_row_bytes;
+        unsigned char* dst_row = k_dst + tq_row_offset(physical_token, key_row_bytes);
         if (format == 0u) {
             unsigned int value_index = byte * 2u;
             unsigned char lo = value_index < row_width ? termite_tq_encode_polar4_scalar(src_row[value_index]) : 0u;
@@ -6837,7 +6862,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
         unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
         const float* src_row = v_src + token * row_width;
-        unsigned char* dst_row = v_dst + physical_token * value_row_bytes;
+        unsigned char* dst_row = v_dst + tq_row_offset(physical_token, value_row_bytes);
         if (value_format == 0u) {
             reinterpret_cast<float*>(dst_row)[lane_or_byte] = src_row[lane_or_byte];
         } else if (value_format == 1u) {
@@ -7579,6 +7604,22 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_mma_m32_f32(
 }
 // tile-codegen:end attention.direct.15 family
 
+// tile-codegen:begin attention.direct.32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define TERMITE_TQ_MMA_RESIDUAL 1
+#define TERMITE_TQ_MMA_PREFILL_ROWS 16u
+#include "../kernels/tq_mma_prefill.cuh"
+}
+// tile-codegen:end attention.direct.32 family
+
+// tile-codegen:begin attention.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define TERMITE_TQ_MMA_RESIDUAL 1
+#define TERMITE_TQ_MMA_PREFILL_ROWS 32u
+#include "../kernels/tq_mma_prefill.cuh"
+}
+// tile-codegen:end attention.direct.33 family
+
 // Opt-in E4B F16 decode: independent warp softmax avoids per-key CTA barriers.
 // Each CTA emits the existing split-attention partial ABI. Window-relative
 // partitioning must be paired with the host's fixed visible-window capacity.
@@ -7730,7 +7771,7 @@ extern "C" __global__ void termite_gqa_attention_decode_f16_warp_stage1_f32(
 
 // The online update and split publication are one schedule; the identity
 // specialization keeps its direct mapping and fixed codecs at compile time.
-template<bool Identity>
+template<bool Identity, bool Residual = false>
 __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
     if (decode_scalars != 0) {
         kv_position_offset = decode_scalars[4];
@@ -7747,7 +7788,7 @@ __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLI
     unsigned int lane = threadIdx.x;
     unsigned int head = blockIdx.x;
     unsigned int chunk = blockIdx.y;
-    if ((!Identity && format != 0u && format != 2u) ||
+    if ((Residual ? format != 1u : (!Identity && format != 0u && format != 2u)) ||
         head >= num_heads ||
         chunk >= chunk_count ||
         head_dim > 512u ||
@@ -7805,6 +7846,12 @@ __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLI
         meta_out[1] = shared_denom;
     }
 }
+
+// tile-codegen:begin attention.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void termite_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    termite_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
+}
+// tile-codegen:end attention.direct.34 family
 
 // tile-codegen:begin attention.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gqa_attention_decode_turboquant_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
@@ -7925,7 +7972,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
         unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
-        const unsigned char* k_row = valid ? k + physical_token * key_row_bytes : k;
+        const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
         float partial = 0.0f;
         if (valid && lane < head_dim) {
             unsigned int value_index = kv_head * head_dim + lane;
@@ -7959,14 +8006,16 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         __syncthreads();
     }
 
-    if (lane == 0u) shared_denom = 0.0f;
+    // Lane zero owns the running denominator. Publish it only after every
+    // warp has finished reading the adjacent shared score fields.
+    float denom = 0.0f;
     __syncthreads();
     float acc = 0.0f;
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
         unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
-        const unsigned char* k_row = valid ? k + physical_token * key_row_bytes : k;
+        const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
         if (cache_scores) {
             if (lane == 0u) shared_score = shared_scores[ki];
             __syncthreads();
@@ -8004,15 +8053,17 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
             __syncthreads();
         }
         float e = (valid && shared_score > neg_inf * 0.5f) ? expf(shared_score - shared_max_score) : 0.0f;
-        if (lane == 0u) shared_denom += e;
+        if (lane == 0u) denom += e;
         if (valid && lane < head_dim) {
-            const unsigned char* v_row = v + physical_token * value_row_bytes;
+            const unsigned char* v_row = v + tq_row_offset(physical_token, value_row_bytes);
             float value = termite_tq_value_at(v_row, kv_head, lane, head_dim, value_format);
             acc += e * value;
         }
         __syncthreads();
     }
 
+    if (lane == 0u) shared_denom = denom;
+    __syncthreads();
     if (lane < head_dim) {
         unsigned int out_idx = (b * q_seq_len + qi) * q_hidden + head * head_dim + lane;
         dst[out_idx] = shared_denom > 0.0f ? acc / shared_denom : 0.0f;
@@ -14487,14 +14538,20 @@ extern "C" __global__ void termite_round_bf16_f32(
 #include "../kernels/source_scalar_programs.cuh"
 extern "C" __global__ void termite_source_pack_bf16(
     __nv_bfloat16* output,const void* input,unsigned rows,unsigned columns,
-    unsigned input_bf16,unsigned flags) {
-    antfly_source_pack_bf16(output,input,rows,columns,input_bf16,flags);
+    unsigned input_bf16,unsigned flags,float low,float high) {
+    antfly_source_pack_bf16(output,input,rows,columns,input_bf16,flags,low,high);
 }
 // tile-codegen:end tensor.layout.direct.36 family
 // tile-codegen:begin tensor.layout.direct.37 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_source_widen_bf16(float* output,const __nv_bfloat16* input,unsigned count) {
-    antfly_source_widen_bf16(output,input,count);
+extern "C" __global__ void termite_source_widen_bf16(
+    float* output, const __nv_bfloat16* input, unsigned count, unsigned flags, float low, float high) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float value = __bfloat162float(input[i]);
+    if (flags & 3u) value = antfly_source_bf16_value(antfly_source_clamp_value(value, flags, low, high));
+    if (flags & 4u) value = antfly_source_bf16_value(termite_decoder_activation_f32(value, 2u));
+    output[i] = value;
 }
 // tile-codegen:end tensor.layout.direct.37 family
 // tile-codegen:begin tensor.layout.direct.38 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -16555,3 +16612,24 @@ extern "C" __global__ void antfly_spatial_pool_gemm_f32_bf16_phases(
 #include "../kernels/gemma4_q4_prefill.cuh"
 #include "../kernels/gemma4_vision_norm_rope.cuh"
 #include "../kernels/gemma4_vision_attention.cuh"
+
+// tile-codegen:begin tensor.layout.direct.45 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include "../kernels/source_scalar_programs.cuh"
+struct AntflyBatchMatrixRows {
+    unsigned offsets[8];
+};
+extern "C" __global__ void termite_pack_batched_bf16_matrices(
+    __nv_bfloat16* input_packed, const void* input, unsigned rows, unsigned width,
+    unsigned input_bf16, unsigned long long* addresses, const __nv_bfloat16* weight,
+    __nv_bfloat16* output, unsigned columns, unsigned count, AntflyBatchMatrixRows matrices,
+    unsigned flags, float low, float high) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const size_t first = matrices.offsets[i];
+        addresses[i] = reinterpret_cast<unsigned long long>(weight);
+        addresses[count + i] = reinterpret_cast<unsigned long long>(input_packed + first * width);
+        addresses[2 * count + i] = reinterpret_cast<unsigned long long>(output + first * columns);
+    }
+    antfly_source_pack_bf16(input_packed, input, rows, width, input_bf16, flags, low, high);
+}
+// tile-codegen:end tensor.layout.direct.45 family

@@ -24,6 +24,28 @@ inline fn freeTensor(backend: *const ops.ComputeBackend, value: ops.CT, cleanup:
 }
 pub const Kind = enum { mean, cls, max, last };
 
+/// Pool host-accessible activations straight into the provider's compact
+/// result. Native and WASM retain their own tensor and conversion lifetimes.
+pub fn hostMaskedMeanBatch(allocator: std.mem.Allocator, values: []const f32, mask: ?[]const i64, batch: usize, sequence: usize, width: usize, dimensions: usize, normalize: bool) ![]f32 {
+    if (batch == 0 or sequence == 0 or dimensions == 0 or dimensions > width) return error.InvalidTensorShape;
+    const rows = try std.math.mul(usize, batch, sequence);
+    if (values.len != try std.math.mul(usize, rows, width)) return error.InvalidTensorShape;
+    if (mask) |active| {
+        if (active.len != rows) return error.InvalidTensorShape;
+        for (active) |bit| if (bit != 0 and bit != 1) return error.InvalidAttentionMask;
+    }
+    const output = try allocator.alloc(f32, try std.math.mul(usize, batch, dimensions));
+    errdefer allocator.free(output);
+    for (0..batch) |item| {
+        const row = output[item * dimensions ..][0..dimensions];
+        const flags = if (mask) |active| active[item * sequence ..][0..sequence] else null;
+        const start = item * sequence * width;
+        if (!@import("antfly_tile").norm.maskedMeanPrefix(@import("inference_linalg").primitives.vec_len, i64, values[start..], flags, row, sequence, width, dimensions)) return error.EmptyEmbeddingInput;
+        if (normalize) try @import("antfly_decisions").scoring.normalizeSingleExample(row);
+    }
+    return output;
+}
+
 pub const Value = struct {
     value: ops.CT,
     backend: *const ops.ComputeBackend,
@@ -151,7 +173,9 @@ pub fn maskedMeanWithCleanup(
     // Reuse the admitted batched program before decomposing into primitives.
     // Empty rows keep the general zero-result policy. The existing tuned
     // program has a nonempty-row contract and a bounded batch schedule.
-    if (batch <= 64) if (backend.vtable.maskedMeanBatch) |run| fast: {
+    // The WASM host hook is for the explicit host projection head. Keep
+    // ordinary WebGPU sequence pooling on its resident primitive route.
+    if (batch <= 64 and backend.kind() != .wasm) if (backend.vtable.maskedMeanBatch) |run| fast: {
         for (0..batch) |b| {
             var active = false;
             for (mask[b * seq_len ..][0..seq_len]) |flag| active = active or flag > 0;
