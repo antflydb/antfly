@@ -580,7 +580,32 @@ pub const Store = struct {
     /// Create a job the server may run in the background under `delegation`.
     /// A null delegation keeps the job request-driven.
     pub fn createDelegated(self: *Store, alloc: std.mem.Allocator, job_id: []const u8, owner: []const u8, query: []const u8, request: []const u8, attribution: ?Attribution, delegation: ?Delegation) ![]u8 {
+        const record = self.queuedRecord(job_id, owner, query, request, attribution, delegation);
+        const response = try std.json.Stringify.valueAlloc(alloc, record, .{});
+        errdefer alloc.free(response);
+        try self.admitQueued(record);
+        return response;
+    }
+
+    /// Construct the admission receipt from caller-owned request data.
+    pub fn queuedRecord(self: *const Store, job_id: []const u8, owner: []const u8, query: []const u8, request: []const u8, attribution: ?Attribution, delegation: ?Delegation) Record {
         const now = nowMillis();
+        return .{
+            .job_id = job_id,
+            .owner = owner,
+            .attribution = attribution,
+            .delegation = delegation,
+            .state = .queued,
+            .query = agent_tools.truncateUtf8(query, 4096),
+            .request = request,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+            .expires_at_ms = now +| self.retentionMillis(),
+        };
+    }
+
+    pub fn admitQueued(self: *Store, record: Record) !void {
+        std.debug.assert(record.state == .queued);
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -592,25 +617,16 @@ pub const Store = struct {
             var active: usize = 0;
             var it = self.meta.valueIterator();
             while (it.next()) |meta| {
-                if (meta.active and std.mem.eql(u8, meta.owner, owner)) active += 1;
+                if (meta.active and std.mem.eql(u8, meta.owner, record.owner)) active += 1;
             }
             if (active >= self.cfg.max_active_per_owner) return error.TooManyActiveJobs;
         }
-        if ((try self.readLocked(a, job_id, null)) != null) return error.JobExists;
-        const record = Record{
-            .job_id = job_id,
-            .owner = owner,
-            .attribution = attribution,
-            .delegation = delegation,
-            .state = .queued,
-            .query = agent_tools.truncateUtf8(query, 4096),
-            .request = request,
-            .created_at_ms = now,
-            .updated_at_ms = now,
-            .expires_at_ms = now + self.retentionMillis(),
-        };
-        if (!try self.publishLocked(a, record, null, try self.currentTerm())) return error.JobExists;
-        return std.json.Stringify.valueAlloc(alloc, record, .{});
+        var key_buf: [160]u8 = undefined;
+        const exists = if (self.agentSource()) |source|
+            (try source.get(a, try self.agentKey(&key_buf, record.job_id))) != null
+        else
+            self.jobs.contains(record.job_id);
+        if (exists or !try self.publishLocked(a, record, null, try self.currentTerm())) return error.JobExists;
     }
 
     /// Load a record visible to `owner`, parsed into `arena`.
@@ -1769,4 +1785,12 @@ test "research job retry budget counts consecutive background failures" {
     const sync = (try store.begin(arena, "rsj_sync", "alice", 60000)).?.started;
     const retryable = try store.finish(arena, sync, failure);
     try std.testing.expectEqual(@as(u64, 0), retryable.not_before_ms);
+}
+
+test "research job admission receipt allocation failure leaves no queued job" {
+    var store = Store.init(std.testing.allocator, .{});
+    defer store.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, store.create(failing.allocator(), "rsj_receipt", "alice", "q", "{}"));
+    try std.testing.expect(!store.jobs.contains("rsj_receipt"));
 }

@@ -11100,9 +11100,9 @@ pub const ApiHttpServer = struct {
         var delegation = try self.agentJobDelegation(arena, identity, tables.items);
         if (delegation) |*value| value.background = background;
         const store = self.agentJobStore(kind);
-        const created = try store.createDelegated(self.alloc, job_id, owner, query_text, request_json, attribution, delegation);
-        self.alloc.free(created);
-        return (try store.load(arena, job_id, owner)) orelse error.NotFound;
+        const record = store.queuedRecord(job_id, owner, query_text, request_json, attribution, delegation);
+        try store.admitQueued(record);
+        return record;
     }
 
     pub fn loadAgentJob(self: *ApiHttpServer, kind: AgentJobKind, arena: std.mem.Allocator, job_id: []const u8, identity: ?AuthenticatedIdentity) !?research_jobs.Record {
