@@ -34529,6 +34529,7 @@ fn gqaDenseAttention(
             .prefill_tiled => "termite_gqa_attention_prefill_tiled_f32",
             .prefill_mma => "termite_gqa_attention_prefill_mma_f32",
             .prefill_mma_m32 => "termite_gqa_attention_prefill_mma_m32_f32",
+            .prefill_paged_f16_d256 => "antfly_paged_causal_prefill_f16_d256",
             .prefill_tiled_f16_exact => if (self.kernels.attention_match_repeat) (if (head_dim == 256) "antfly_gqa_repeat_prefill_exact_hd256_f32" else "antfly_gqa_repeat_prefill_exact_hd512_f32") else "termite_gqa_attention_prefill_tiled_f16_exact_f32",
             .prefill_tiled_f16_warp => "termite_gqa_attention_prefill_tiled_f16_warp_f32",
             .prefill_flash_f16_sm89 => if (head_dim == 256)
