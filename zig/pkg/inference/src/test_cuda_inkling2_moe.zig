@@ -192,13 +192,13 @@ test "CUDA Inkling 2 loads and executes same-expert groups with identical BF16 o
             defer input.free(&ctx);
             var output = try buffer.DeviceBuffer.alloc(&ctx, bytes);
             defer output.free(&ctx);
-            const sizes = try moe.scratchBytes(layer.format, config, rows);
-            var logits = try buffer.DeviceBuffer.alloc(&ctx, sizes.logits);
-            defer logits.free(&ctx);
-            var routed = try buffer.DeviceBuffer.alloc(&ctx, sizes.routed);
-            defer routed.free(&ctx);
             for ([_]moe.ActivationPrecision{ .bf16, .block_scaled }) |precision| {
                 if (precision == .block_scaled and rows != 64 and rows != 512 and rows != 2048) continue;
+                const sizes = try moe.scratchBytes(layer.format, config, rows, precision);
+                var logits = try buffer.DeviceBuffer.alloc(&ctx, sizes.logits);
+                defer logits.free(&ctx);
+                var routed = try buffer.DeviceBuffer.alloc(&ctx, sizes.routed);
+                defer routed.free(&ctx);
                 const scratch: moe.Scratch = .{ .activation_precision = precision, .logits = logits, .blas = blas_space, .routed = routed };
                 for ([_]bool{ false, true }) |repeat_tokens| {
                     // Repeated rows exercise partial groups. The one-row case
