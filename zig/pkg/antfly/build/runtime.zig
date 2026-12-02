@@ -63,6 +63,7 @@ pub fn stripBuildGraph(b: *std.Build) void {
 const addMacosSdkPaths = @import("antfly_platform").addMacosSdkPaths;
 
 pub const AddRuntimeOptions = struct {
+    partition_llvm_bin: ?std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     strip: bool,
@@ -273,10 +274,11 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         // The AArch64 Debug API is also too large for one ELF text section.
         if (unit == .api_kernel and shared_library.isStrippedArm64LinuxDebug(target.result, optimize, strip))
             role_artifact.link_function_sections = true;
-        if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
-            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-api-bitcode", runtime_memory.api_bitcode_max_rss);
+        if (unit == .api_kernel and (options.partition_llvm_bin != null or runtime_memory.separateApiCodegen(memory_profile))) {
+            const rss = if (options.partition_llvm_bin != null) 12 * 1024 * 1024 * 1024 else runtime_memory.api_bitcode_max_rss;
+            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-api-bitcode", rss, options.partition_llvm_bin);
         } else if (unit == .storage_kernel and production_antfly_imports.linux_cpu_debug_archives and !strip) {
-            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-storage-kernel-bitcode", shared_library.linux_storage_bitcode_rss);
+            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-storage-kernel-bitcode", shared_library.linux_storage_bitcode_rss, null);
         }
         // Zig's build runner uses these claims to run as many LLVM codegen
         // steps concurrently as fit in available RAM. The server storage

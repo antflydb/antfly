@@ -28,6 +28,8 @@ contains:
   scripts/{apache_engine_files.txt,source_license_roots.json,embedded_asset_licenses.json}
   LICENSES/Apache-2.0.txt and third-party notices
 The embedded product is a library-only archive with no public executables.
+ANTFLY_PARTITION_LLVM_BIN opts stripped fast ARM64 GNU builds into two-part
+code generation with the matching LLVM tools from that directory.
 EOF
 }
 
@@ -239,6 +241,10 @@ zig_build_options=(
   -Dpjrt="$pjrt"
   -Dsystem-blas="$system_blas"
 )
+if [ -n "${ANTFLY_PARTITION_LLVM_BIN:-}" ]; then
+  partition_llvm_bin="$(cd "$ANTFLY_PARTITION_LLVM_BIN" && pwd)"
+  zig_build_options+=("-Dpartition-llvm-bin=$partition_llvm_bin")
+fi
 zig_build_options+=(-Dapple-providers="$apple_providers")
 if [ "$product" = server ]; then zig_build_options+=(-Dantfly-bin-name=antfly); fi
 if [ -n "$apple_bridge_dir" ]; then

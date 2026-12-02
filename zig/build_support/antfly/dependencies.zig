@@ -63,6 +63,7 @@ pub const Shared = struct {
     optimize: std.lang.Optimize,
     vopr_mod: *std.Build.Module,
     strip: bool,
+    partition_llvm_bin: ?std.Build.LazyPath,
     apple_bridge: ?*std.Build.Step.InstallFile,
     lmdb_backend: LmdbBackend,
     lmdb_evented_async_io: bool,
@@ -163,6 +164,12 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const with_tla = b.option(bool, "with_tla", "Enable TLA+ trace instrumentation (ndjson event logging)") orelse false;
     const link_libc = b.option(bool, "link-libc", "Link Antfly runtime modules against libc") orelse true;
     const sanitize_thread = b.option(bool, "sanitize-thread", "Enable ThreadSanitizer for the Antfly runtime") orelse false;
+    const partition_llvm_bin = b.option(std.Build.LazyPath, "partition-llvm-bin", "Partition storage and API code generation with the matching LLVM tools in this directory");
+    if (partition_llvm_bin != null and (target.result.os.tag != .linux or target.result.cpu.arch != .aarch64 or
+        target.result.abi != .gnu or optimize != .fast or !strip or sanitize_thread))
+    {
+        @panic("-Dpartition-llvm-bin requires a stripped fast ARM64 GNU/Linux build without ThreadSanitizer");
+    }
     const runtime_artifact_role = b.option(RuntimeArtifactRole, "runtime-artifact-role", "Build one focused runtime artifact: cli, data, inference, metadata, or standalone");
     const antfly_bin_name = b.option([]const u8, "antfly-bin-name", "Installed filename for the top-level Antfly CLI") orelse "antfly";
     if (antfly_bin_name.len == 0 or std.mem.indexOfAny(u8, antfly_bin_name, "/\\") != null) {
@@ -1684,6 +1691,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     production_antfly_imports.shared_pdf_templates = shared_pdf_templates and antfly_imports.storage_boundary.shared_core;
 
     return .{
+        .partition_llvm_bin = partition_llvm_bin,
         .api_bench_standalone = api_bench_standalone,
         .conformance_fetch = conformance_fetch,
         .conformance_fixtures = conformance_fixtures,

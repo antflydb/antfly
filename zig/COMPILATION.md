@@ -87,6 +87,25 @@ not a separate `-Dstrip=true` compilation qualification. No release or functiona
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
 
+On the default branch, select `partition_ab` in **Qualify Linux release archives**
+to package the ARM64 GNU/Linux server twice with the release runner and pinned
+Nix Zig. The control compiles storage and API directly. The candidate splits
+each owner's LLVM bitcode in two, compiles its halves serially, then links
+and checks its public symbols.
+Storage and API can run concurrently within their 11 GiB and 12 GiB scheduler
+reservations. Both jobs verify the archive and smoke-test the packaged server.
+To select the candidate locally, set `ANTFLY_PARTITION_LLVM_BIN` to the matching
+LLVM tools directory when invoking `scripts/packaging/build_zig_release_archive.sh`.
+
+At commit `5b7482dec1`, the DGX Spark packaged the direct ARM64 GNU server in
+94m 04s with cold Zig caches, 12 CPUs, a 32 GiB memory limit and zero swap.
+The build peaked at 21.85 GiB and passed archive and packaged-runtime checks.
+Direct storage and API compiler processes peaked at 17.43 and 19.59 GiB and
+ran separately. In the partitioned release graph the two native storage
+compilers peaked at 8.22 and 8.45 GiB. A second trace recorded 10m 27s of
+storage and API overlap before host memory pressure interrupted the build.
+An uninterrupted cold candidate is needed to compare packaging wall time.
+
 On baseline x86_64 GNU/Linux with CX16, the unstripped Debug API and the
 production physical storage engine and server adapter each emit LLVM bitcode
 and then package machine code and native C inputs in a second process. The

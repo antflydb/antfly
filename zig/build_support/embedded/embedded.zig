@@ -87,6 +87,7 @@ const addSnowballModule = @import("snowball.zig").addSnowballModule;
 const selectTestFilters = @import("../antfly/test_support.zig").selectTestFilters;
 
 pub const AddEmbeddedOptions = struct {
+    partition_llvm_bin: ?std.Build.LazyPath,
     version: []const u8,
     server_integration_tests: bool = false,
     vopr: *std.Build.Module,
@@ -330,8 +331,11 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         const owner = shared_library.addProviderArchive(b, capi_mod, "antfly-storage-engine", archive_rss);
         owner.link_function_sections = true;
         owner.link_data_sections = true;
-        if (stage_storage)
-            _ = shared_library.stageArchive(b, owner, "antfly-storage-engine-bitcode", shared_library.linux_storage_bitcode_rss);
+        if (options.partition_llvm_bin) |llvm_bin| {
+            _ = shared_library.stageArchive(b, owner, "antfly-storage-engine-bitcode", 11 * 1024 * 1024 * 1024, llvm_bin);
+        } else if (stage_storage) {
+            _ = shared_library.stageArchive(b, owner, "antfly-storage-engine-bitcode", shared_library.linux_storage_bitcode_rss, null);
+        }
         @import("source_owner.zig").registerStorageProvider(owner, b.allocator.dupe(*std.Build.Step.Compile, &.{ native_inference, native_enrichment }) catch @panic("OOM"));
         break :blk owner;
     } else null;

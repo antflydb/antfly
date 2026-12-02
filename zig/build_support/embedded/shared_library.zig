@@ -138,7 +138,7 @@ test "cross Darwin provider claims retain peak margins and admit storage with in
 
 /// Finish semantic analysis in one process and emit native code in another.
 /// Consumers still link the same archive, including its transitive C inputs.
-pub fn stageArchive(b: *std.Build, archive: *std.Build.Step.Compile, bitcode_name: []const u8, bitcode_max_rss: u64) *std.Build.Step.Compile {
+pub fn stageArchive(b: *std.Build, archive: *std.Build.Step.Compile, bitcode_name: []const u8, bitcode_max_rss: u64, partition_llvm_bin: ?std.Build.LazyPath) *std.Build.Step.Compile {
     const source = archive.root_module;
     const bitcode = b.addLibrary(.{
         .name = bitcode_name,
@@ -158,7 +158,28 @@ pub fn stageArchive(b: *std.Build, archive: *std.Build.Step.Compile, bitcode_nam
         .link_libc = source.link_libc,
     });
     archive.root_module.addImport("antfly_archive_source", source);
-    archive.root_module.addObjectFile(bitcode.getEmittedLlvmBc());
+    const ir = bitcode.getEmittedLlvmBc();
+    if (partition_llvm_bin) |llvm_bin| {
+        const run = b.addSystemCommand(&.{"python3"});
+        run.setName(b.fmt("partition {s}", .{archive.name}));
+        run.step.max_rss = bitcode_max_rss;
+        run.addFileArg(b.path("build_support/embedded/partition_release_bitcode.py"));
+        run.addFileArg(.zig_exe);
+        inline for (.{ "llvm-split", "opt", "llvm-nm", "llvm-objcopy" }) |tool| run.addFileArg(llvm_bin.path(b, tool));
+        run.addFileArg(ir);
+        const object = run.addOutputFileArg(b.fmt("{s}.o", .{bitcode_name}));
+        const query = source.resolved_target.?.query;
+        run.addArgs(&.{ "-target", query.zigTriple(b.allocator) catch @panic("OOM"), "-mcpu", query.serializeCpuAlloc(b.allocator) catch @panic("OOM") });
+        if (source.pic) |pic| run.addArg(if (pic) "-fPIC" else "-fno-PIC");
+        if (archive.link_function_sections) run.addArg("-ffunction-sections");
+        if (archive.link_data_sections) run.addArg("-fdata-sections");
+        source.strip = true;
+        archive.root_module.strip = true;
+        archive.step.max_rss = bitcode_max_rss;
+        archive.root_module.addObjectFile(object);
+    } else {
+        archive.root_module.addObjectFile(ir);
+    }
     // Read-session binding walks compiler steps before Zig materializes lazy
     // object-file edges. The frontend owns the real storage module graph.
     archive.step.dependOn(&bitcode.step);
