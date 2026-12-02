@@ -490,6 +490,10 @@ def test_pdf_region_recovery_after_reader_truncation(
     assert manifest is not None, server.stats()
     assert manifest["ocr_failed_page_numbers"] == ([1] if expected_failures else [])
     assert manifest["ocr_selected_count"] == 2 - expected_failures
+    if expected_failures:
+        [detail] = json.loads(manifest["manifest_json"])["ocr_failure_details"]
+        assert detail["page_number"] == 1
+        assert "ReadOutputTruncated" in detail["error_message"]
     images = [img for call in server.stats()["requests"] for img in call["images"]]
     assert sum(bool(img.get("crop")) for img in images) == int(limit is not None)
     # The ordinary reader may isolate a truncated batch into singleton reads.
