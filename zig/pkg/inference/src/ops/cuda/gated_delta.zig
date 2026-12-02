@@ -307,7 +307,7 @@ pub const Module = struct {
         _ = try buffer.validateRegion(records, record_bytes, @alignOf(f32));
         var rows: u32 = 0;
         for (params.lengths[0..items], params.offsets[0..items], params.base.pages[0..items]) |length, offset, page| {
-            if ((length != 1 and length != 2) or offset != rows or page.state == 0 or page.history == 0 or
+            if (length != 2 or offset != rows or page.state == 0 or page.history == 0 or
                 page.next_history == 0 or page.history == page.next_history) return error.InvalidExecutionPlan;
             rows += length;
         }
@@ -319,10 +319,15 @@ pub const Module = struct {
         var trusted = [_]?*anyopaque{@ptrCast(&first)};
         const heads = items * params.base.value_heads;
         try self.launchFusedDecode(ctx, &first, &trusted, items);
-        if (rows > items) {
-            var proposal = [_]?*anyopaque{ @ptrCast(params), &record_ptr };
-            try self.program.launch(ctx, .verify_proposal_p2, 1, heads, 256, &proposal);
+        // CUDA copies launch parameters on submission. Reuse the same
+        // one-position packet for the proposed input and its next history.
+        for (first.offsets[0..items], first.initialized[0..items], first.base.pages[0..items]) |*offset, *initialized, *page| {
+            offset.* += 1;
+            initialized.* = 1;
+            std.mem.swap(driver.CUdeviceptr, &page.history, &page.next_history);
         }
+        var proposal = [_]?*anyopaque{ @ptrCast(&first), &record_ptr };
+        try self.program.launch(ctx, .verify_proposal_p2, 1, heads, 256, &proposal);
     }
 
     /// Materialize accepted page/layer updates in stream order before release

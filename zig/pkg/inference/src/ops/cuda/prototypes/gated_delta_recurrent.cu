@@ -549,20 +549,6 @@ extern "C" __global__ void lighton_ragged_recurrent_prefix_only(const __grid_con
 
 
 // F32 only. One CTA owns a complete head: no inter-block reductions or state aliases.
-__device__ __forceinline__ float decode_conv_one(const RaggedParams& p, const BatchPage& binding,bool initialized,int row,int channel,int owns_history){
-    int channels=(2*p.base.key_heads+p.base.value_heads)*128;
-    const float* hist=binding.history+channel*4;
-    const float* weight=p.base.conv_weight+channel*4;
-    float sample=p.base.mixed[row*channels+channel],sum=0.f;
-    #pragma unroll
-    for(int k=0;k<4;++k){float v=k==3?sample:(initialized?hist[k+1]:0.f);sum+=v*weight[k];}
-    if(owns_history){
-        float* next=binding.next_history+channel*4;
-        #pragma unroll
-        for(int k=0;k<4;++k)next[k]=initialized?(k==3?sample:hist[k+1]):(k==3?sample:0.f);
-    }
-    return sum/(1.f+expf(-sum));
-}
 // The proposal publishes its output and convolution history. Its matrix update
 // is a scalar decay and a rank-one outer product, retained until acceptance.
 struct GdnDeferredUpdate {
@@ -576,32 +562,43 @@ __device__ __forceinline__ float replay_gdn_update(float old_value, const GdnDef
     return old_value * update.decay + update.key[key] * update.change[col];
 }
 
-enum class GdnPosition { ordinary, proposal };
-template<int P, bool Bound = false, GdnPosition Position = GdnPosition::ordinary>
-__device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const BatchPage* pages = nullptr,
-        int step = 0, GdnDeferredUpdate* updates = nullptr) {
-    const int page = blockIdx.y / p.base.value_heads, vh = blockIdx.y % p.base.value_heads;
-    if constexpr (Position == GdnPosition::ordinary) {
-        if (p.lengths[page] != 1) return;
-    } else if constexpr (Position == GdnPosition::proposal) {
-        if (p.lengths[page] != 2) return;
+__device__ __forceinline__ float decode_conv_one(const RaggedParams& p, const BatchPage& binding,int page,int row,int channel,int owns_history){
+    int channels=(2*p.base.key_heads+p.base.value_heads)*128;
+    const float* hist=binding.history+channel*4;
+    const float* weight=p.base.conv_weight+channel*4;
+    float sample=p.base.mixed[row*channels+channel],sum=0.f;
+    #pragma unroll
+    for(int k=0;k<4;++k){float v=k==3?sample:(p.initialized[page]?hist[k+1]:0.f);sum+=v*weight[k];}
+    if(owns_history){
+        float* next=binding.next_history+channel*4;
+        #pragma unroll
+        for(int k=0;k<4;++k)next[k]=p.initialized[page]?(k==3?sample:hist[k+1]):(k==3?sample:0.f);
     }
-    BatchPage binding = Bound ? pages[page] : p.base.pages[page];
-    if ((Bound && step != 0) || Position == GdnPosition::proposal) {
-        float* previous = binding.history;
-        binding.history = binding.next_history;
-        binding.next_history = previous;
+    return sum/(1.f+expf(-sum));
+}
+template<int P, bool Bound = false, bool Deferred = false> __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const BatchPage* pages = nullptr, int step = 0, GdnDeferredUpdate* updates = nullptr){
+    int page=blockIdx.y/p.base.value_heads,vh=blockIdx.y%p.base.value_heads;
+    if(p.lengths[page]!=1)return;
+    BatchPage binding;
+    if constexpr (Bound) {
+        binding = pages[page];
+        if (step != 0) {
+            float* previous = binding.history;
+            binding.history = binding.next_history;
+            binding.next_history = previous;
+        }
+    } else {
+        binding = p.base.pages[page];
     }
 
-    const bool initialized = Position == GdnPosition::proposal || p.initialized[page];
-    const int tid=threadIdx.x,row=p.offsets[page]+(Position == GdnPosition::proposal),kh=vh/(p.base.value_heads/p.base.key_heads);
+    const int tid=threadIdx.x,row=p.offsets[page],kh=vh/(p.base.value_heads/p.base.key_heads);
     const int width=p.base.value_heads*128;
     __shared__ float q[132],k[132],values[128],results[128],sq[4],sk[4],gates[2];
     if(tid<128){
         int owns_qk=vh%(p.base.value_heads/p.base.key_heads)==0;
-        float qv=decode_conv_one(p,binding,initialized,row,kh*128+tid,owns_qk);
-        float kv=decode_conv_one(p,binding,initialized,row,(kh+p.base.key_heads)*128+tid,owns_qk);
-        values[tid]=decode_conv_one(p,binding,initialized,row,2*p.base.key_heads*128+vh*128+tid,1);
+        float qv=decode_conv_one(p,binding,page,row,kh*128+tid,owns_qk);
+        float kv=decode_conv_one(p,binding,page,row,(kh+p.base.key_heads)*128+tid,owns_qk);
+        values[tid]=decode_conv_one(p,binding,page,row,2*p.base.key_heads*128+vh*128+tid,1);
         float qsum=warp_sum(qv*qv),ksum=warp_sum(kv*kv);
         if((tid&31)==0){sq[tid/32]=qsum;sk[tid/32]=ksum;}
         int slot=(tid/32)*33+tid%32;q[slot]=qv;k[slot]=kv;
@@ -622,7 +619,7 @@ __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const B
     float memory[128/P];
     float* state=binding.state+vh*128*128;
     #pragma unroll
-    for(int i=0;i<128/P;++i)memory[i]=initialized?state[(part*(128/P)+i)*128+col]:0.f;
+    for(int i=0;i<128/P;++i)memory[i]=p.initialized[page]?state[(part*(128/P)+i)*128+col]:0.f;
     float pred[4/P];
     #pragma unroll
     for(int group=0;group<4/P;++group){
@@ -646,7 +643,7 @@ __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const B
     if constexpr(P==4){result=dot[0];result+=__shfl_xor_sync(0xffffffffu,result,8);result+=__shfl_xor_sync(0xffffffffu,result,16);}
     if constexpr(P==2){result=dot[0]+dot[1];result+=__shfl_xor_sync(0xffffffffu,result,16);}
     if constexpr(P==1)result=(dot[0]+dot[1])+(dot[2]+dot[3]);
-    if constexpr (Position == GdnPosition::proposal) {
+    if constexpr (Deferred) {
         auto& update = updates[blockIdx.y];
         if (tid == 0) update.decay = gates[0];
         if (tid < 128) update.key[tid] = k[(tid/32)*33+tid%32];
@@ -670,7 +667,7 @@ extern "C" __global__ void antfly_gdn_decode_p2_device_pages(
 }
 extern "C" __global__ void antfly_gdn_verify_proposal_p2(
     const __grid_constant__ RaggedParams p, GdnDeferredUpdate* updates) {
-    fused_decode_head<2, false, GdnPosition::proposal>(p, nullptr, 0, updates);
+    fused_decode_head<2, false, true>(p, nullptr, 0, updates);
 }
 
 struct GdnCommitBinding { float* state; const GdnDeferredUpdate* updates; };
