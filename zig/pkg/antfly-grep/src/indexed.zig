@@ -217,6 +217,9 @@ fn quietArtifactParent(a: A, fetch: *Fetch, matcher: *const @import("matcher.zig
     if (o.max_requests -| fetch.limits.requests.load(.monotonic) < 8) return null;
 
     const term = matcher.lexicalHint() orelse return null;
+    var query = std.json.ObjectMap.empty;
+    try query.put(a, "match", .{ .string = term });
+    try query.put(a, "field", .{ .string = stream.field });
     var hint = Fetch{
         .table = fetch.table,
         .valid_until = fetch.valid_until,
@@ -231,7 +234,7 @@ fn quietArtifactParent(a: A, fetch: *Fetch, matcher: *const @import("matcher.zig
         .filter = null,
         .fields = &.{},
         .ordered = false,
-        .text_query = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .match = term, .field = stream.field }, .{}), .{}),
+        .text_query = .{ .object = query },
     };
     defer fetch.summary.index_requests += hint.summary.index_requests;
     const page = try hint.loadHint() orelse return null;
@@ -246,8 +249,12 @@ fn quietArtifactParent(a: A, fetch: *Fetch, matcher: *const @import("matcher.zig
 
 /// Only the retained parent query can establish the cut for member traversal.
 fn preferredParentPage(a: A, parents: *Fetch, id: []const u8) !?*Page {
+    var ids = std.json.Array.init(a);
+    try ids.append(.{ .string = id });
+    var filter = std.json.ObjectMap.empty;
+    try filter.put(a, "ids", .{ .array = ids });
     const original = parents.filter;
-    parents.filter = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .ids = .{id} }, .{}), .{});
+    parents.filter = .{ .object = filter };
     defer parents.filter = original;
     const page = try parents.loadHint() orelse return null;
     const cut = document.string(page.result, "remote_snapshot") catch "";
@@ -1297,6 +1304,9 @@ const Page = struct {
         self.memory.limit = maximum - bytes;
         return true;
     }
+    fn allocationError(self: *const Page, err: anyerror) anyerror {
+        return if (err == error.OutOfMemory and self.memory.denied) error.IndexPageMemoryExceeded else err;
+    }
     fn retain(self: *Page) void {
         _ = self.references.fetchAdd(1, .monotonic);
     }
@@ -1345,7 +1355,7 @@ const Fetch = struct {
     complete: bool = false,
     result: ?*Page = null,
     failure: ?anyerror = null,
-    const Request = struct { cursor: ?[]const std.json.Value, snapshot: ?[]const u8, page_size: usize };
+    const Request = struct { cursor: ?[]const std.json.Value, snapshot: ?[]const u8, page_size: usize, retries: ?usize = null };
     fn stopped(self: *Fetch) bool {
         return self.cancel.load(.acquire) or self.limits.cancel.load(.acquire);
     }
@@ -1420,17 +1430,80 @@ const Fetch = struct {
     // These one-shot lookups run synchronously before regular traversal. A
     // rejected optimization must not spend retries or decide the grep result.
     fn loadHint(self: *Fetch) !?*Page {
-        const original = self.options;
-        var options = original.*;
-        options.retries = 0;
-        self.options = &options;
-        defer self.options = original;
-        return self.load(.{ .page_size = 1, .cursor = null, .snapshot = null }) catch |err| switch (err) {
+        return self.load(.{ .page_size = 1, .cursor = null, .snapshot = null, .retries = 0 }) catch |err| switch (err) {
             error.IndexAuthorizationFailed, error.CloudSourceAccessChanged, error.SourceNotSearchable, error.SourcePublicationChanged, error.RequestBudgetExceeded, error.OutOfMemory, error.Canceled => return err,
             else => null,
         };
     }
+    fn requestBody(self: *Fetch, a: A, request: Request, limit: usize, selected: ?std.json.Value) ![]const u8 {
+        var source_fields: std.ArrayList([]const u8) = .empty;
+        for (self.fields) |field| {
+            const computed = if (selected != null) for (self.media_selection.?.fields) |image| {
+                if (std.mem.eql(u8, field, image.field)) break true;
+            } else false else false;
+            if (!computed) try source_fields.append(a, field);
+        }
+        const artifact = if (self.table.selected_stream) |stream| stream.artifact != null else false;
+        const full_text_index = if (self.table.selected_stream) |stream| stream.index else null;
+        const root_text = if (self.table.selected_stream) |stream| artifact and std.mem.eql(u8, stream.field, "$") else false;
+        const fields: ?[]const []const u8 = if (root_text) null else source_fields.items;
+        const Sort = struct { field: []const u8, desc: bool = false };
+        if (self.artifact_parents) |parents| {
+            return std.json.Stringify.valueAlloc(a, .{
+                .hierarchy = .{ .children = .{
+                    .parent = .{ .level = "source", .ids = parents },
+                    .level = "member",
+                    .artifact = self.table.selected_stream.?.artifact.?,
+                } },
+                .fields = fields,
+                .order_by = [_]Sort{.{ .field = "_hierarchy.position" }},
+                .limit = limit,
+                .search_after = request.cursor,
+                .remote_snapshot = request.snapshot,
+                .timeout_ms = self.options.timeout_ms,
+            }, .{ .emit_null_optional_fields = false });
+        }
+        const hierarchy: ?std.json.Value = if (!artifact)
+            null
+        else if (self.text_query != null)
+            // Direct member hits carry parent_doc_key without ancestor hydration.
+            .{ .object = .empty }
+        else
+            try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .ancestors = .{ .source = .{ .fields = try record_view.parentFields(a, self.table.fields.?) } } }, .{}), .{});
+        const query = self.text_query orelse try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{});
+        const order: ?[1]Sort = if (self.ordered) .{.{ .field = "_id" }} else null;
+        return std.json.Stringify.valueAlloc(a, .{
+            .full_text_index = full_text_index,
+            .hierarchy = hierarchy,
+            .full_text_search = if (artifact) query else null,
+            .select = selected,
+            .query = if (artifact) null else query,
+            .execution = if (self.ordered) @as(?Execution, self.config.execution) else null,
+            .filter_query = self.filter,
+            .fields = fields,
+            .order_by = order,
+            .limit = limit,
+            .search_after = request.cursor,
+            .remote_snapshot = request.snapshot,
+            .timeout_ms = self.options.timeout_ms,
+        }, .{ .emit_null_optional_fields = false });
+    }
+    fn requestHeaders(self: *Fetch, a: A, credential: ?[]const u8) ![]const [2][]const u8 {
+        var headers: std.ArrayList([2][]const u8) = .empty;
+        try headers.append(a, .{ "Content-Type", "application/json" });
+        if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
+        if (self.source_id) |id| {
+            try headers.append(a, .{ "X-Antfly-Source-ID", id });
+            const proof = if (self.options.cloud_session) |session| session.sourceProof(id) else self.access_id;
+            if (proof) |access| try headers.append(a, .{ "X-Antfly-Source-Access", access });
+            if (self.options.cloud_session) |session| if (session.sourcePublication(id)) |fence| {
+                try headers.append(a, .{ "X-Antfly-Source-Publication", fence });
+            };
+        }
+        return headers.items;
+    }
     fn load(self: *Fetch, request: Request) !*Page {
+        const retries = request.retries orelse self.options.retries;
         var size = request.page_size;
         const page_size = &size;
         resize: while (true) {
@@ -1442,52 +1515,24 @@ const Fetch = struct {
             const a = page.arena.allocator();
             const memory = &page.memory;
             const conditional = self.media_selection != null and !self.limits.select_unsupported.load(.acquire);
-            const selected = if (conditional) try mediaSelect(a, self.media_selection.?) else null;
-            var source_fields: std.ArrayList([]const u8) = .empty;
-            for (self.fields) |field| {
-                const computed = if (conditional) for (self.media_selection.?.fields) |image| {
-                    if (std.mem.eql(u8, field, image.field)) break true;
-                } else false else false;
-                if (!computed) try source_fields.append(a, field);
-            }
-            const artifact = if (self.table.selected_stream) |stream| stream.artifact != null else false;
-            const full_text_index = if (self.table.selected_stream) |stream| stream.index else null;
-            const root_text = if (self.table.selected_stream) |stream| artifact and std.mem.eql(u8, stream.field, "$") else false;
-            const hierarchy: ?std.json.Value = if (!artifact or self.artifact_parents != null)
-                null
-            else if (self.text_query != null)
-                // Direct member hits carry parent_doc_key without ancestor hydration.
-                .{ .object = .empty }
-            else
-                try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .ancestors = .{ .source = .{ .fields = try record_view.parentFields(a, self.table.fields.?) } } }, .{}), .{});
-            const body = if (self.artifact_parents) |parents| try std.json.Stringify.valueAlloc(a, .{ .hierarchy = .{ .children = .{ .parent = .{ .level = "source", .ids = parents }, .level = "member", .artifact = self.table.selected_stream.?.artifact.? } }, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = [_]struct { field: []const u8, desc: bool }{.{ .field = "_hierarchy.position", .desc = false }}, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false }) else try std.json.Stringify.valueAlloc(a, .{ .full_text_index = full_text_index, .hierarchy = hierarchy, .full_text_search = if (artifact) self.text_query orelse try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}) else null, .select = selected, .query = if (artifact) @as(?std.json.Value, null) else self.text_query orelse try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}), .execution = if (self.ordered) @as(?Execution, self.config.execution) else null, .filter_query = self.filter, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = if (self.ordered) @as(?[1]struct { field: []const u8, desc: bool }, .{.{ .field = "_id", .desc = false }}) else null, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false });
+            const selected = if (conditional) mediaSelect(a, self.media_selection.?) catch |err| return page.allocationError(err) else null;
+            const body = self.requestBody(a, request, size, selected) catch |err| return page.allocationError(err);
             var refreshed = false;
             var attempt: usize = 0;
             page.result = retry: while (true) {
                 if (self.stopped()) return error.Canceled;
                 if (self.valid_until) |until| if (std.Io.Clock.real.now(self.io).toSeconds() >= until) return error.SourceNotSearchable;
+                const credential = if (self.options.cloud_session) |session| session.token() else self.options.table_token;
+                const headers = self.requestHeaders(a, credential) catch |err| return page.allocationError(err);
                 if (!Limits.reserve(&self.limits.requests, 1, self.options.max_requests)) return error.RequestBudgetExceeded;
                 self.summary.index_requests += 1;
-                const credential = if (self.options.cloud_session) |session| session.token() else self.options.table_token;
-                const auth = if (credential) |token| try std.fmt.allocPrint(a, "Bearer {s}", .{token}) else null;
-                var headers: std.ArrayList([2][]const u8) = .empty;
-                try headers.append(a, .{ "Content-Type", "application/json" });
-                if (auth) |value| try headers.append(a, .{ "Authorization", value });
-                if (self.source_id != null) {
-                    if (self.source_id) |id| try headers.append(a, .{ "X-Antfly-Source-ID", id });
-                    const proof = if (self.options.cloud_session) |session| (if (self.source_id) |id| session.sourceProof(id) else null) else self.access_id;
-                    if (proof) |id| try headers.append(a, .{ "X-Antfly-Source-Access", id });
-                    if (self.options.cloud_session) |session| if (self.source_id) |id| {
-                        if (session.sourcePublication(id)) |fence| try headers.append(a, .{ "X-Antfly-Source-Publication", fence });
-                    };
-                }
-                var response = self.http.post(self.url, .{ .borrowed_body = body, .headers = headers.items, .timeout_ms = self.options.timeout_ms, .max_response_size = self.config.max_response_bytes, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .cancellation = httpx.CancellationToken.fromCallback(self, Fetch.cancelled) }) catch |err| {
+                var response = self.http.post(self.url, .{ .borrowed_body = body, .headers = headers, .timeout_ms = self.options.timeout_ms, .max_response_size = self.config.max_response_bytes, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .cancellation = httpx.CancellationToken.fromCallback(self, Fetch.cancelled) }) catch |err| {
                     if (self.options.trace) std.debug.print("antfly-grep: indexed query requests_total={d} parents={d} limit={d} continued={} transport={s}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.snapshot != null, @errorName(err) });
                     if (self.ordered and err == error.ResponseTooLarge and page_size.* > 1) {
                         page_size.* = @max(1, page_size.* / 2);
                         continue :resize;
                     }
-                    if (err == error.OutOfMemory or err == error.Canceled or err == error.ResponseTooLarge or attempt >= self.options.retries) return err;
+                    if (err == error.OutOfMemory or err == error.Canceled or err == error.ResponseTooLarge or attempt >= retries) return err;
                     try backoff(self, attempt, 0);
                     attempt += 1;
                     continue;
@@ -1527,7 +1572,7 @@ const Fetch = struct {
                 };
                 if (status == 401 or status == 403) return error.IndexAuthorizationFailed;
                 if (!response.ok()) {
-                    if (attempt >= self.options.retries) return if (status == 503) error.IndexTemporarilyUnavailable else error.IndexQueryFailed;
+                    if (attempt >= retries) return if (status == 503) error.IndexTemporarilyUnavailable else error.IndexQueryFailed;
                     if (status != 429 and status != 408 and status < 500) return error.IndexQueryFailed;
                     const delay = if (response.header("retry-after")) |raw| @import("http_date.zig").retryMilliseconds(raw, std.Io.Clock.real.now(self.io).toSeconds(), 30000) orelse 0 else 0;
                     try backoff(self, attempt, delay);
@@ -1584,7 +1629,7 @@ const Fetch = struct {
                     page_size.* = @max(1, page_size.* / 2);
                     continue :resize;
                 }
-                if ((result_status == 408 or result_status == 429 or result_status >= 500) and attempt < self.options.retries) {
+                if ((result_status == 408 or result_status == 429 or result_status >= 500) and attempt < retries) {
                     const delay = if (response.header("retry-after")) |raw| @import("http_date.zig").retryMilliseconds(raw, std.Io.Clock.real.now(self.io).toSeconds(), 30000) orelse 0 else 0;
                     try backoff(self, attempt, delay);
                     attempt += 1;

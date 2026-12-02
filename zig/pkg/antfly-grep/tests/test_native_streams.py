@@ -430,6 +430,21 @@ class NativeStreams(unittest.TestCase):
                 self.assertNotIn("search_after", posts[2])
                 self.assertEqual(posts[2].get("remote_snapshot"), snapshot)
 
+    def test_quiet_parent_request_exceeding_page_memory_falls_back(self):
+        config = json.loads(self.config.read_text())
+        config["max_page_memory"] = 64 * 1024
+        self.config.write_text(json.dumps(config))
+        # The borrowed key fits in a response. Encoding it into a filtered
+        # query can still exhaust the bounded request allocator.
+        self.hint_parent = "k" * (48 * 1024)
+        result = self.quiet("Tuesday")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        posts = [b for m, b in self.requests if m == "POST"]
+        self.assertIn("full_text_search", posts[0])
+        self.assertTrue(
+            any("hierarchy" not in b and "filter_query" not in b for b in posts)
+        )
+
     def test_quiet_explicit_request_budget_preserves_exhaustive_miss(self):
         # One readiness check at each end, three parent pages and five member pages.
         self.parent_ids = ["earlier", "recording"]
