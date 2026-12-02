@@ -30137,6 +30137,24 @@ _Static_assert(offsetof(termite_metal_lighton_batch_row, params) == 48,
 _Static_assert(offsetof(termite_metal_lighton_batch_row, schedule) == 132,
                "OCR batch schedule ABI drift");
 
+// Page maps are immutable through GPU completion. Reuse the most recent map
+// within this command buffer without growing the shared activation staging bank.
+static const char antfly_paged_attention_table_key;
+static id<MTLBuffer> antfly_metal_frame_page_table(
+    termite_metal_decode_runtime *runtime, const uint32_t *blocks, size_t bytes) {
+  id<MTLCommandBuffer> frame = runtime->active_frame_cb;
+  id<MTLBuffer> table = objc_getAssociatedObject(frame, &antfly_paged_attention_table_key);
+  if (table && table.length == bytes && memcmp(table.contents, blocks, bytes) == 0)
+    return table;
+  table = antfly_observe_metal_buffer(
+      [runtime->device newBufferWithBytes:blocks length:bytes options:MTLResourceStorageModeShared],
+      ANTFLY_BUFFER_INITIALIZED);
+  if (!table.gpuAddress || termite_metal_decode_runtime_retain_frame_resource(runtime, table) != 0)
+    return nil;
+  objc_setAssociatedObject(frame, &antfly_paged_attention_table_key, table, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return table;
+}
+
 // Return zero only before any GPU command is encoded. Fallback never replays
 // a stage, reduction, KV seed, or recurrent state update.
 static int termite_metal_lighton_attention_encode_batch_kernel(
@@ -30173,15 +30191,9 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
     if (r->launch.params.split_count > max_splits)
       max_splits = r->launch.params.split_count;
   }
-  id<MTLBuffer> table = nil;
-  if (batch->block_count != 0) {
-    table = antfly_observe_metal_buffer(
-        [runtime->device newBufferWithBytes:batch->blocks
-                                     length:batch->block_count * sizeof(batch->blocks[0])
-                                    options:MTLResourceStorageModeShared],
-        ANTFLY_BUFFER_INITIALIZED);
-    if (!table.gpuAddress) return 0;
-  }
+  const size_t table_bytes = batch->block_count * sizeof(batch->blocks[0]);
+  id<MTLBuffer> table = table_bytes ? antfly_metal_frame_page_table(runtime, batch->blocks, table_bytes) : nil;
+  if (table_bytes && !table) return 0;
   if (!batch->scratch.gpuAddress) return 0;
   termite_metal_lighton_batch_row rows[TERMITE_METAL_LIGHTON_BATCH_ROWS];
   id<MTLResource> resources[TERMITE_METAL_LIGHTON_BATCH_ROWS * 5 + 2];
@@ -30207,8 +30219,6 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
     resources[resource_count++] = r->output;
     if (r->separate_table) resources[resource_count++] = r->separate_table;
   }
-  if (table && termite_metal_decode_runtime_retain_frame_resource(runtime, table) != 0)
-    return -1;
   id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
   const bool borrowed = runtime->active_frame_cb.retainedReferences && encoder && encoder.dispatchType == MTLDispatchTypeSerial &&
       !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_PAGED_ATTENTION_ENCODER_REUSE);
@@ -30220,7 +30230,7 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
     size_t n = 0;
     if (termite_metal_planned_range_make(batch->scratch, 0, batch->scratch_bytes,
         TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[n++], -1)) return -1;
-    if (table && termite_metal_planned_range_make(table, 0, table.length,
+    if (table && termite_metal_planned_range_make(table, 0, table_bytes,
         TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1)) return -1;
     for (size_t i = 0; i < batch->count; ++i) {
       const termite_metal_lighton_attention_record *r = &batch->rows[i];

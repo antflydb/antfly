@@ -3127,6 +3127,44 @@ static bool check_paged_gqa_static_exports(termite_metal_decode_runtime *r, bool
       scattered.physical_tokens == 80 && !wrapped.contiguous && wrapped.physical_tokens == (uint64_t)UINT32_MAX + 16;
 }
 
+static bool check_frame_page_tables(termite_metal_decode_runtime *r) {
+  const uint32_t maps[][3] = {{0, 48, 16}, {0, 32, 16}};
+  const size_t bytes = sizeof(maps[0]);
+  id<MTLBuffer> readback = [r->device newBufferWithLength:2 * bytes options:MTLResourceStorageModeShared];
+  if (!readback) return false;
+  // The immutable snapshots must survive replacement even when the GPU
+  // borrows resource references. Cancellation starts another lookup scope.
+  const bool unretained = termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER"));
+  if (unretained) r->fast_prepared_frame_enabled = true;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (termite_metal_decode_runtime_begin_prepared_frame(r) ||
+        (bool)r->active_frame_cb.retainedReferences == unretained ||
+        objc_getAssociatedObject(r->active_frame_cb, &antfly_paged_attention_table_key)) return false;
+    const CFIndex prior = r->active_frame_retained_resources ? CFArrayGetCount(r->active_frame_retained_resources) : 0;
+    @autoreleasepool {
+      id<MTLBlitCommandEncoder> copy = [r->active_frame_cb blitCommandEncoder];
+      if (!copy) return false;
+      for (size_t i = 0; i < 2; ++i) {
+        uint32_t caller[3];
+        memcpy(caller, maps[i], bytes);
+        id<MTLBuffer> table = antfly_metal_frame_page_table(r, caller, bytes);
+        memset(caller, 0xee, bytes);
+        if (!table || memcmp(table.contents, maps[i], bytes) ||
+            antfly_metal_frame_page_table(r, maps[i], bytes) != table ||
+            !r->active_frame_retained_resources || CFArrayGetCount(r->active_frame_retained_resources) != prior + (CFIndex)i + 1)
+          return false;
+        [copy copyFromBuffer:table sourceOffset:0 toBuffer:readback destinationOffset:i * bytes size:bytes];
+      }
+      [copy endEncoding];
+    }
+    if (attempt == 0) {
+      if (termite_metal_decode_runtime_cancel_frame(r)) return false;
+    } else if (termite_metal_decode_runtime_submit_frame(r) ||
+               termite_metal_decode_runtime_wait_frame(r) || memcmp(readback.contents, maps, sizeof(maps))) return false;
+  }
+  return true;
+}
+
 typedef enum { shared_test_pages, contiguous_pages, shuffled_pages } attention_test_layout;
 
 static int compare_gpu_times(const void *left, const void *right) {
@@ -5022,6 +5060,11 @@ int main(int argc, const char **argv) {
           }
           termite_metal_decode_runtime_destroy(r);
           return 0;
+        }
+        if (argc == 2 && strcmp(argv[1], "--check-frame-page-tables") == 0) {
+            const bool ok = check_frame_page_tables(r);
+            termite_metal_decode_runtime_destroy(r);
+            return ok ? 0 : 125;
         }
         if (argc == 2 && (strcmp(argv[1], "--check-batch-attention") == 0 || strcmp(argv[1], "--benchmark-batch-attention") == 0)) {
             const bool registers = termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_GQA_REGISTER_PARTIALS"));
