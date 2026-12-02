@@ -538,18 +538,31 @@ pub fn visibleSkillsAlloc(arena: std.mem.Allocator, options: CatalogOptions, ext
             const body = if (skill.body.len > 0) try arena.dupe(u8, skill.body) else try extensionSkillMarkdownFromDescriptorAlloc(arena, installed, member, skill);
             const description = try arena.dupe(u8, if (skill.description.len > 0) skill.description else skill.display_name);
             skill.deinit();
-            const name = (try skillNameSegmentAlloc(arena, member.object_name)) orelse continue;
-            const extension_segment = (try skillNameSegmentAlloc(arena, installed.name)) orelse continue;
             if (description.len == 0) continue;
+            const location = try extensionSkillLocation(arena, installed.name, member.object_name);
             try out.append(arena, .{
-                .path = try std.fmt.allocPrint(arena, "antfly/extensions/{s}/{s}", .{ extension_segment, name }),
-                .name = name,
+                .path = location.path,
+                .name = location.name,
                 .description = description,
                 .body = body,
             });
         }
     }
     return out.toOwnedSlice(arena);
+}
+
+/// Preserve canonical paths while distinguishing valid extension identifiers
+/// whose case, punctuation or length maps to the same Agent Skills name.
+fn extensionSkillLocation(arena: std.mem.Allocator, extension: []const u8, member: []const u8) !struct { path: []const u8, name: []const u8 } {
+    const publisher = (try skillNameSegmentAlloc(arena, extension)) orelse "extension";
+    const name = (try skillNameSegmentAlloc(arena, member)) orelse "skill";
+    if (std.mem.eql(u8, publisher, extension) and std.mem.eql(u8, name, member))
+        return .{ .path = try std.fmt.allocPrint(arena, "antfly/extensions/{s}/{s}", .{ publisher, name }), .name = name };
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(extension);
+    hash.update("/"); // Extension identifiers cannot contain a slash.
+    hash.update(member);
+    return .{ .path = try std.fmt.allocPrint(arena, "antfly/extensions/{s}/{x}/{s}", .{ publisher, hash.finalResult(), name }), .name = name };
 }
 
 /// Normalize a name to lowercase letters, digits and single hyphens.
@@ -2587,7 +2600,10 @@ fn identityHasAnyPermission(permissions: []const usermgr.Permission, resource_ty
 }
 
 fn requiredCapabilitiesAlloc(alloc: std.mem.Allocator, metadata_json: []const u8) ![]extension_domain.Capability {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, metadata_json, .{}) catch return &.{};
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, metadata_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return &.{};
     const value = parsed.value.object.get("required_capabilities") orelse return &.{};
@@ -3781,4 +3797,10 @@ test "ARD visible skills follow catalog permissions for MCP skill listings" {
 
     try std.testing.expectEqualStrings("memoryaf-recall", (try skillNameSegmentAlloc(arena, "Memoryaf Recall!")).?);
     try std.testing.expect((try skillNameSegmentAlloc(arena, "***")) == null);
+    const canonical = try extensionSkillLocation(arena, "search", "deep-dive");
+    const alternate = try extensionSkillLocation(arena, "search", "Deep_Dive");
+    try std.testing.expectEqualStrings("antfly/extensions/search/deep-dive", canonical.path);
+    try std.testing.expectEqualStrings(canonical.name, alternate.name);
+    try std.testing.expect(!std.mem.eql(u8, canonical.path, alternate.path));
+    try std.testing.expectEqualStrings(alternate.path, (try extensionSkillLocation(arena, "search", "Deep_Dive")).path);
 }
