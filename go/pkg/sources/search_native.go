@@ -309,6 +309,21 @@ func ReconcileProcessing(ctx context.Context, client SearchIndexClient, table st
 	if err := ValidateProcessing(plan); err != nil {
 		return err
 	}
+	if len(plan.SubstringFields) > 0 {
+		checker, ok := client.(interface {
+			PreviewSubstringSchema(context.Context, string, []string) (SubstringSchemaPlan, error)
+		})
+		if !ok {
+			return fmt.Errorf("checking substring mappings requires a table-schema reader")
+		}
+		preview, err := checker.PreviewSubstringSchema(ctx, table, plan.SubstringFields)
+		if err != nil {
+			return err
+		}
+		if preview.Schema != nil {
+			return fmt.Errorf("table %s needs a substring schema migration for %v; full-text indexes to budget for: %v", table, preview.ChangedFields, preview.FullTextRebuildCandidates)
+		}
+	}
 	for _, declaration := range plan.Indexes {
 		raw, err := client.InspectSearchIndex(ctx, table, declaration.Name)
 		var httpErr interface{ HTTPStatus() int }

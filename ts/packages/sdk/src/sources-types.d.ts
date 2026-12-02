@@ -187,6 +187,7 @@ export interface NativeIndexDeclaration {
 
 export interface ProcessingDeclaration {
   indexes?: Array<NativeIndexDeclaration>;
+  substring_fields?: Array<string>;
 }
 
 export interface ProcessingPreset {
@@ -196,6 +197,7 @@ export interface ProcessingPreset {
   embedder?: Record<string, unknown>;
   dimension?: number;
   metric?: "cosine" | "inner_product" | "l2_squared";
+  substring_index?: boolean;
 }
 
 export interface ProcessingPreview {

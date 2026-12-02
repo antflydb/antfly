@@ -192,6 +192,7 @@ class NativeIndexDeclaration(TypedDict):
 
 class ProcessingDeclaration(TypedDict):
     indexes: NotRequired[list[NativeIndexDeclaration]]
+    substring_fields: NotRequired[list[str]]
 
 
 class ProcessingPreset(TypedDict):
@@ -201,6 +202,7 @@ class ProcessingPreset(TypedDict):
     embedder: NotRequired[dict[str, Any]]
     dimension: NotRequired[int]
     metric: NotRequired[Literal["cosine", "inner_product", "l2_squared"]]
+    substring_index: NotRequired[bool]
 
 
 class ProcessingPreview(TypedDict):
