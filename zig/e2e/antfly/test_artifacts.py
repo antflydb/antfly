@@ -492,7 +492,8 @@ def test_pdf_region_recovery_after_reader_truncation(
     assert manifest["ocr_selected_count"] == 2 - expected_failures
     images = [img for call in server.stats()["requests"] for img in call["images"]]
     assert sum(bool(img.get("crop")) for img in images) == int(limit is not None)
-    assert sum(not img.get("crop", False) for img in images) == 2
+    # The ordinary reader may isolate a truncated batch into singleton reads.
+    assert len({img["sha256"] for img in images if not img.get("crop")}) == 2
 
 
 def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
