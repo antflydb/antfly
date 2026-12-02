@@ -5153,12 +5153,13 @@ fn isImageContent(content_type: []const u8, filename: []const u8, source_url: []
     {
         return true;
     }
-    return @import("antfly_image").detectFormat(bytes) == .tiff or
-        std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or
-        std.mem.startsWith(u8, bytes, "\xff\xd8\xff") or
-        std.mem.startsWith(u8, bytes, "GIF87a") or
-        std.mem.startsWith(u8, bytes, "GIF89a") or
-        (std.mem.startsWith(u8, bytes, "RIFF") and bytes.len >= 12 and std.mem.eql(u8, bytes[8..12], "WEBP"));
+    const image = @import("antfly_image");
+    return switch (image.detectFormat(bytes)) {
+        .png, .jpeg, .gif, .webp, .tiff => true,
+        // BMP's two ASCII signature bytes also occur at the start of plain text.
+        .bmp => if (image.inspectEncoded(bytes)) |_| true else |_| false,
+        else => false,
+    };
 }
 
 /// Whether a source is something the transcription route can decode.

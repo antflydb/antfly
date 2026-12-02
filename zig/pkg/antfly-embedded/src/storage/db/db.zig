@@ -100730,7 +100730,7 @@ test "db document extraction completes image OCR with reader producer" {
     }
 }
 
-test "db document extraction reads an extensionless TIFF through a raster-only reader" {
+test "db document extraction reads extensionless TIFF and BMP through a raster-only reader" {
     const Reader = struct {
         called: bool = false,
 
@@ -100753,7 +100753,7 @@ test "db document extraction reads an extensionless TIFF through a raster-only r
             try std.testing.expectEqualStrings("", requests[0].source_text);
             const items = try a.alloc(asset_producer_mod.ProducedItem, 1);
             errdefer a.free(items);
-            items[0] = .{ .identity = .{ .item_id = requests[0].item_id, .source_fingerprint = requests[0].source_fingerprint }, .result = .{ .value = try a.dupe(u8, "[{\"text\":\"recognized TIFF text\"}]") } };
+            items[0] = .{ .identity = .{ .item_id = requests[0].item_id, .source_fingerprint = requests[0].source_fingerprint }, .result = .{ .value = try a.dupe(u8, "[{\"text\":\"recognized image text\"}]") } };
             self.called = true;
             return .{ .items = items, .execution = inference_work.ExecutionReport.serial(1) };
         }
@@ -100783,16 +100783,22 @@ test "db document extraction reads an extensionless TIFF through a raster-only r
         \\{"type":"document_extraction","config":{"ocr":{"reader":{"provider":"antfly","model":"test-reader"}}}}
         ,
     });
-    // One uncompressed grayscale pixel with an offset directory.
-    try db.batch(.{ .writes = &.{.{ .key = "scan", .value =
-        \\{"url":"data:application/octet-stream;base64,SUkqAAoAAAB/AAcAAAEDAAEAAAABAAAAAQEDAAEAAAABAAAAAgEDAAEAAAAIAAAAAwEDAAEAAAABAAAABgEDAAEAAAABAAAAEQEEAAEAAAAIAAAAFwEEAAEAAAABAAAAAAAAAA=="}
-    }}, .sync_level = .enrichments });
-    try std.testing.expect(reader.called);
-    const key = try internal_keys.documentUnitArtifactKeyAlloc(a, "scan", "units", "image:000001");
-    defer a.free(key);
-    const unit = try db.core.store.get(a, key);
-    defer a.free(unit);
-    try std.testing.expect(std.mem.indexOf(u8, unit, "\"text\":\"recognized TIFF text\"") != null);
+    // Each fixture contains one opaque gray pixel.
+    for ([_]struct { key: []const u8, base64: []const u8 }{
+        .{ .key = "scan", .base64 = "SUkqAAoAAAB/AAcAAAEDAAEAAAABAAAAAQEDAAEAAAABAAAAAgEDAAEAAAAIAAAAAwEDAAEAAAABAAAABgEDAAEAAAABAAAAEQEEAAEAAAAIAAAAFwEEAAEAAAABAAAAAAAAAA==" },
+        .{ .key = "bitmap", .base64 = "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAf39/AA==" },
+    }) |fixture| {
+        const doc = try std.fmt.allocPrint(a, "{{\"url\":\"data:application/octet-stream;base64,{s}\"}}", .{fixture.base64});
+        defer a.free(doc);
+        reader.called = false;
+        try db.batch(.{ .writes = &.{.{ .key = fixture.key, .value = doc }}, .sync_level = .enrichments });
+        try std.testing.expect(reader.called);
+        const key = try internal_keys.documentUnitArtifactKeyAlloc(a, fixture.key, "units", "image:000001");
+        defer a.free(key);
+        const unit = try db.core.store.get(a, key);
+        defer a.free(unit);
+        try std.testing.expect(std.mem.indexOf(u8, unit, "\"text\":\"recognized image text\"") != null);
+    }
 }
 
 test "db document extraction attempts forced OCR for a scanned PDF" {
