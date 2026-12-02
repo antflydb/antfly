@@ -6377,7 +6377,7 @@ pub const CudaCompute = struct {
             if (layer_records) |records| {
                 const page_index = page_offset / page_bytes;
                 const stride = verified.?.page_record_bytes;
-                try self.lighton_recurrent.runVerifiedPair(&self.ctx, params, try records.borrowRange(page_index * stride, @as(usize, params.base.items) * stride), null);
+                try self.lighton_recurrent.runVerifiedPair(&self.ctx, params, try records.borrowRange(page_index * stride, @as(usize, params.base.items) * stride));
                 page_offset += @as(usize, params.base.items) * page_bytes;
             } else if (pages) |table| {
                 const packet_bytes = @as(usize, params.base.items) * page_bytes;

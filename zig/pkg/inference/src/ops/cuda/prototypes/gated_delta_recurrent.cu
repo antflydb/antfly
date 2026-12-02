@@ -576,10 +576,10 @@ __device__ __forceinline__ float replay_gdn_update(float old_value, const GdnDef
     return old_value * update.decay + update.key[key] * update.change[col];
 }
 
-enum class GdnPosition { ordinary, trusted, proposal };
+enum class GdnPosition { ordinary, proposal };
 template<int P, bool Bound = false, GdnPosition Position = GdnPosition::ordinary>
 __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const BatchPage* pages = nullptr,
-        int step = 0, GdnDeferredUpdate* updates = nullptr, const unsigned* accepted = nullptr) {
+        int step = 0, GdnDeferredUpdate* updates = nullptr) {
     const int page = blockIdx.y / p.base.value_heads, vh = blockIdx.y % p.base.value_heads;
     if constexpr (Position == GdnPosition::ordinary) {
         if (p.lengths[page] != 1) return;
@@ -623,14 +623,6 @@ __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const B
     float* state=binding.state+vh*128*128;
     #pragma unroll
     for(int i=0;i<128/P;++i)memory[i]=initialized?state[(part*(128/P)+i)*128+col]:0.f;
-    if constexpr (Position == GdnPosition::trusted) {
-        if (accepted && accepted[page]) {
-            const auto& update = updates[blockIdx.y];
-            #pragma unroll
-            for (int i = 0; i < 128/P; ++i)
-                memory[i] = replay_gdn_update(memory[i], update, part*(128/P)+i, col);
-        }
-    }
     float pred[4/P];
     #pragma unroll
     for(int group=0;group<4/P;++group){
@@ -675,10 +667,6 @@ extern "C" __global__ void lighton_decode_fused_p2(const __grid_constant__ Ragge
 extern "C" __global__ void antfly_gdn_decode_p2_device_pages(
     const __grid_constant__ RaggedParams p, const BatchPage* pages, int step) {
     fused_decode_head<2, true>(p, pages, step);
-}
-extern "C" __global__ void antfly_gdn_verify_trusted_p2(
-    const __grid_constant__ RaggedParams p, GdnDeferredUpdate* updates, const unsigned* prior_accepted) {
-    fused_decode_head<2, false, GdnPosition::trusted>(p, nullptr, 0, updates, prior_accepted);
 }
 extern "C" __global__ void antfly_gdn_verify_proposal_p2(
     const __grid_constant__ RaggedParams p, GdnDeferredUpdate* updates) {

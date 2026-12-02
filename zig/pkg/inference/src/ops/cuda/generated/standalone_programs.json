@@ -319,7 +319,6 @@
       "lighton_ragged_prefix_gated_norm",
       "lighton_decode_fused_p2",
       "antfly_gdn_decode_p2_device_pages",
-      "antfly_gdn_verify_trusted_p2",
       "antfly_gdn_verify_proposal_p2",
       "antfly_gdn_commit_verified_f32"
     ],

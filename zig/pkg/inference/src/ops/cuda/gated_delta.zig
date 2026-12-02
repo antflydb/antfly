@@ -299,18 +299,12 @@ pub const Module = struct {
     /// next_history. A second projected input, when present, writes tentative
     /// history into the original history buffer and emits compact state factors.
     /// Separate launches order the shared convolution key-head histories across CTAs.
-    /// A prior mask requires the caller to have already selected each page's
-    /// corresponding history bank and retained its update at the same packet lane.
-    pub fn runVerifiedPair(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, records: buffer.DeviceBuffer, prior_acceptance: ?buffer.DeviceBuffer) !void {
+    pub fn runVerifiedPair(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, records: buffer.DeviceBuffer) !void {
         const items = params.base.items;
         if (items == 0 or items > max_packet_rows or !packetGeometrySupported(params.base.key_heads, params.base.value_heads, 128, 128, 4))
             return error.InvalidExecutionPlan;
         const record_bytes = try verifiedRecordBytes(items, params.base.value_heads);
-        var accepted_ptr: driver.CUdeviceptr = 0;
-        if (prior_acceptance) |mask| {
-            try buffer.validateRegions(2, .{ mask, records }, .{ @as(usize, items) * @sizeOf(u32), record_bytes }, @splat(4), 1);
-            accepted_ptr = mask.ptr;
-        } else _ = try buffer.validateRegion(records, record_bytes, @alignOf(f32));
+        _ = try buffer.validateRegion(records, record_bytes, @alignOf(f32));
         var rows: u32 = 0;
         for (params.lengths[0..items], params.offsets[0..items], params.base.pages[0..items]) |length, offset, page| {
             if ((length != 1 and length != 2) or offset != rows or page.state == 0 or page.history == 0 or
@@ -318,9 +312,13 @@ pub const Module = struct {
             rows += length;
         }
         var record_ptr = records.ptr;
-        var trusted = [_]?*anyopaque{ @ptrCast(params), &record_ptr, &accepted_ptr };
+        // The normal decode kernel uses each page's packed offset. Present
+        // only its first position without moving activations or kernel code.
+        var first = params.*;
+        @memset(first.lengths[0..items], 1);
+        var trusted = [_]?*anyopaque{@ptrCast(&first)};
         const heads = items * params.base.value_heads;
-        try self.program.launch(ctx, .verify_trusted_p2, 1, heads, 256, &trusted);
+        try self.launchFusedDecode(ctx, &first, &trusted, items);
         if (rows > items) {
             var proposal = [_]?*anyopaque{ @ptrCast(params), &record_ptr };
             try self.program.launch(ctx, .verify_proposal_p2, 1, heads, 256, &proposal);

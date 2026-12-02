@@ -124,7 +124,6 @@ pub const gated_delta_entries = .{
     .ragged_prefix_gated_norm = "lighton_ragged_prefix_gated_norm",
     .decode_fused_p2 = "lighton_decode_fused_p2",
     .decode_fused_p2_device_pages = "antfly_gdn_decode_p2_device_pages",
-    .verify_trusted_p2 = "antfly_gdn_verify_trusted_p2",
     .verify_proposal_p2 = "antfly_gdn_verify_proposal_p2",
     .commit_verified_p2 = "antfly_gdn_commit_verified_f32",
 };
