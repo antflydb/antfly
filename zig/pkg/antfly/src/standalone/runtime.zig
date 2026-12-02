@@ -864,6 +864,7 @@ const LocalStandaloneMetadata = struct {
         committed: bool = false,
 
         fn upsertTable(self: *CatalogMutation, metadata: *LocalStandaloneMetadata, table: antfly.metadata.TableRecord) !void {
+            if (try antfly.metadata.table_manager.indexSetDeclaresDag(metadata.alloc, table.indexes_json)) return error.UnsupportedCreateTableRequest;
             if (metadata.lifecycle_store) |store| {
                 if (!try store.resolverProjectionValid(metadata.alloc, group_ids.main_metadata_group_id, table)) return error.ResolverCurationConflict;
             }
@@ -4971,6 +4972,8 @@ const LocalStandaloneMetadata = struct {
         var resolved_req = req;
         resolved_req.storage = try antfly.common.table_storage.Settings.resolveStandaloneCreate(req.storage, req.num_shards orelse 1, replicated, self.storage_engine != .local);
         var table = try deriveStandaloneTableRecord(self.storage_engine, table_name, resolved_req);
+        // Raft-free metadata has no table-wide owner for DAG activation or votes.
+        if (try antfly.metadata.table_manager.indexSetDeclaresDag(self.alloc, table.indexes_json)) return error.InvalidCreateTableRequest;
         if (self.lifecycle_store) |store| {
             table.table_id = try store.resolveTableCreateIdentity(group_ids.main_metadata_group_id, table.table_id);
         }

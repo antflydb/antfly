@@ -1252,6 +1252,8 @@ pub const TranscriptSpan = struct {
 /// a transcript or any other unit with the layout data the caller has.
 /// Nothing absent is fabricated.
 pub const ExtractionUnit = struct {
+    reader_model: ?[]const u8 = null,
+    reader_revision: ?[]const u8 = null,
     text: []const u8,
     unit_type: []const u8,
     page_number: ?u32 = null,
@@ -1371,6 +1373,20 @@ pub fn extractionSeedPartial(value: std.json.Value) bool {
     return flag == .bool and flag.bool;
 }
 
+/// A repair compares against the published manifest, independently of the
+/// primary row version required by a seed-only transform.
+pub const ExtractionRepair = struct { generation: u64, source_fingerprint: []const u8 };
+
+pub fn extractionRepair(value: std.json.Value) !?ExtractionRepair {
+    if (value != .object) return null;
+    const repair = value.object.get("repair") orelse return null;
+    if (repair != .object or repair.object.count() != 2) return error.InvalidArtifactSeed;
+    const generation = try jsonU64(repair.object.get("generation") orelse return error.InvalidArtifactSeed);
+    const fingerprint = repair.object.get("source_fingerprint") orelse return error.InvalidArtifactSeed;
+    if (generation == 0 or fingerprint != .string or fingerprint.string.len == 0 or fingerprint.string.len > 512) return error.InvalidArtifactSeed;
+    return .{ .generation = generation, .source_fingerprint = fingerprint.string };
+}
+
 /// Units of a document extraction seed. `{"text": ...}` (or a string) is the
 /// plain-text form and returns no units; `{"units": [...]}` is the rich form.
 /// A partial seed's units must all be pages, each page at most once.
@@ -1383,7 +1399,8 @@ pub fn decodeExtractionUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]Ex
         return &.{};
     }
     const partial = extractionSeedPartial(value);
-    if (value.object.count() != @as(usize, if (value.object.get("partial") != null) 2 else 1)) return error.InvalidArtifactSeed;
+    const repair = try extractionRepair(value);
+    if (value.object.count() != @as(usize, if (value.object.get("partial") != null or repair != null) 2 else 1)) return error.InvalidArtifactSeed;
     if (value.object.get("partial")) |flag| if (flag != .bool) return error.InvalidArtifactSeed;
     const units_value = value.object.get("units") orelse return error.InvalidArtifactSeed;
     if (units_value != .array or units_value.array.items.len == 0 or units_value.array.items.len > max_extraction_units) return error.InvalidArtifactSeed;
@@ -1411,6 +1428,9 @@ pub fn decodeExtractionUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]Ex
             } else if (std.mem.eql(u8, key, "unit_type")) {
                 if (field != .string or !validUnitType(field.string)) return error.InvalidArtifactSeed;
                 unit_type = field.string;
+            } else if (std.mem.eql(u8, key, "reader_model") or std.mem.eql(u8, key, "reader_revision")) {
+                if (repair == null or field != .string or field.string.len == 0 or field.string.len > 512) return error.InvalidArtifactSeed;
+                if (std.mem.eql(u8, key, "reader_model")) parsed.reader_model = field.string else parsed.reader_revision = field.string;
             } else if (std.mem.eql(u8, key, "page_number")) {
                 const page = try jsonU32(field);
                 if (page == 0) return error.InvalidArtifactSeed;
@@ -1492,15 +1512,23 @@ pub fn decodeExtractionUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]Ex
         unit.* = parsed;
         initialized += 1;
     }
-    if (partial) {
+    if (partial or repair != null) {
         // Pages stand in for the producer's own pages by number.
-        for (out, 0..) |unit, i| {
+        var numbers: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer numbers.deinit(alloc);
+        for (out) |unit| {
             const page = unit.page_number orelse return error.InvalidArtifactSeed;
+            if (repair != null and (unit.reader_model == null or unit.reader_revision == null or std.mem.trim(u8, unit.text, " \r\n\t").len == 0 or unit.spans.len != 0)) return error.InvalidArtifactSeed;
             if (page == 0 or !std.mem.eql(u8, unit.unit_type, "page")) return error.InvalidArtifactSeed;
-            for (out[0..i]) |other| if (other.page_number.? == page) return error.InvalidArtifactSeed;
+            if ((try numbers.getOrPut(alloc, page)).found_existing) return error.InvalidArtifactSeed;
         }
     }
     return out;
+}
+
+pub fn pageNumber(page: std.json.Value) !u32 {
+    if (page != .object) return error.InvalidArtifactSeed;
+    return jsonU32(page.object.get("page_number") orelse return error.InvalidArtifactSeed);
 }
 
 fn jsonU64(value: std.json.Value) !u64 {
@@ -1832,4 +1860,26 @@ test "seeds packets are told from direct packets by their mode" {
     try std.testing.expect(!seedsPacket("{\"mode\":\"direct\"}"));
     try std.testing.expect(!seedsPacket("{\"writes\":[{\"mode\":\"seeds\"}]}"));
     try std.testing.expect(!seedsPacket("not json"));
+}
+
+test "page repair requires an observed generation and per-page reader identity" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"repair":{"generation":0,"source_fingerprint":"f"},"units":[{"page_number":1,"text":"one","reader_model":"m","reader_revision":"r"}]}
+        ,
+        \\{"repair":{"generation":1,"source_fingerprint":""},"units":[{"page_number":1,"text":"one","reader_model":"m","reader_revision":"r"}]}
+        ,
+        \\{"repair":{"generation":1,"source_fingerprint":"f"},"units":[{"page_number":1,"text":"one","reader_model":"m"}]}
+        ,
+        \\{"repair":{"generation":1,"source_fingerprint":"f"},"units":[{"page_number":1,"text":" ","reader_model":"m","reader_revision":"r"}]}
+        ,
+        \\{"repair":{"generation":1,"source_fingerprint":"f"},"partial":true,"units":[]}
+        ,
+        \\{"units":[{"page_number":1,"text":"one","reader_model":"m","reader_revision":"r"}]}
+        ,
+    }) |input| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, input, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidArtifactSeed, decodeExtractionUnitsAlloc(a, parsed.value));
+    }
 }

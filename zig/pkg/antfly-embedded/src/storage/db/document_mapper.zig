@@ -397,9 +397,7 @@ pub const PreparedDocumentBatch = struct {
             // producer must never turn an embeddings/edges-only command into
             // a destructive primary-row replacement. Preserved restore rows
             // still require complete, verified generated values.
-            if (!preserve and value == .object and
-                (value.object.contains("_edges") or value.object.contains("_embeddings")) and !hasNonSpecialFields(value))
-            {
+            if (!preserve and isArtifactOnlyUpdate(value)) {
                 if (write.json_null_fields.len != 0) return error.InvalidBatchRequest;
                 root.* = value;
                 continue;
@@ -4433,6 +4431,10 @@ fn jsonNumberToF64(value: std.json.Value) !f64 {
         .number_string => |s| try std.fmt.parseFloat(f64, s),
         else => error.InvalidVectorValue,
     };
+}
+
+pub fn isArtifactOnlyUpdate(root: std.json.Value) bool {
+    return root == .object and (root.object.contains("_edges") or root.object.contains("_embeddings")) and !hasNonSpecialFields(root);
 }
 
 fn hasNonSpecialFields(root: std.json.Value) bool {

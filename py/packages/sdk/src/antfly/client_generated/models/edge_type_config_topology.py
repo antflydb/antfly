@@ -2,6 +2,7 @@ from enum import StrEnum
 
 
 class EdgeTypeConfigTopology(StrEnum):
+    DAG = "dag"
     GRAPH = "graph"
     TREE = "tree"
 

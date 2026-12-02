@@ -714,7 +714,7 @@ fn graphMetricFirstComponentAfterPrefixAlloc(alloc: Allocator, key: []const u8, 
 // GraphIndex
 // ============================================================================
 
-pub const TopologyMode = enum { graph, tree };
+pub const TopologyMode = enum { graph, tree, dag };
 
 pub const EdgeTypeConfig = struct {
     name: []const u8,
@@ -7184,6 +7184,15 @@ pub const GraphIndex = struct {
     }
 
     pub fn openWithPrivateStores(alloc: Allocator, outgoing_path: [*:0]const u8, reverse_path: [*:0]const u8, index_name: []const u8, opts: GraphIndexOptions) !GraphIndex {
+        for (opts.edge_type_configs) |edge| {
+            if (edge.topology == .dag) return error.GraphConstraintNotReady;
+        }
+        return openCatalogProjection(alloc, outgoing_path, reverse_path, index_name, opts);
+    }
+
+    /// Managed DAG projections are opened after checking the durable binding
+    /// for this exact namespace, index incarnation and set of constrained types.
+    pub fn openCatalogProjection(alloc: Allocator, outgoing_path: [*:0]const u8, reverse_path: [*:0]const u8, index_name: []const u8, opts: GraphIndexOptions) !GraphIndex {
         try validateGraphMetricEdgeFilters(opts.edge_type_configs, opts.metric_configs);
 
         var outgoing_store = try openEdgeStore(alloc, outgoing_path, opts);

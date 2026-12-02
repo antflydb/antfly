@@ -6329,18 +6329,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: >
-            The atomic batch conflicted, the serving replica is fenced, or the
-
-            server could not determine whether a single-group Raft command
-
-            committed. An ambiguous outcome is not safe to replay blindly when
-
-            the request contains non-idempotent transforms.
-          content:
-            text/plain:
-              schema:
-                type: string
+          $ref: '#/components/responses/BatchWriteConflict'
         '429':
           $ref: '#/components/responses/DenseRepairBackpressure'
         '503':
@@ -8088,6 +8077,17 @@ paths:
         text field. The route is shard-aware; hosted deployments route the
 
         request to the data group that owns the source document key.
+
+
+        A graph index with a rejected generated contribution returns a
+
+        graph_publication_inspection manifest. Its last_error_code is graph_cycle
+
+        while the failure is outstanding. Raw detail includes the latest rejected
+
+        candidate digest, source and configuration versions, and output status
+
+        (missing, stale, or repaired) for this document and index incarnation.
 
 
         On a privacy-protected table, a dense index name without a same-named
@@ -10010,6 +10010,8 @@ paths:
           $ref: '#/components/responses/WriteForbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/BatchWriteConflict'
         '503':
           $ref: '#/components/responses/WriteTemporarilyUnavailable'
         '500':
@@ -32937,6 +32939,14 @@ components:
           write and uses these pages in place of its own, so only the other
           pages are extracted, OCRed or transcribed. Unit-scoped chunks and
           vectors cannot be seeded in that write.
+          For an already published PDF, use `{"repair": {"generation": N,
+          "source_fingerprint": "..."}, "units": [...]}` with the values from
+          its raw manifest. Each listed page requires nonempty text, its local
+          one-based page number, and the caller-asserted `reader_model` and
+          `reader_revision`. Optional text_regions identify the accepted region
+          outputs in source page points. Receipt of this write queues replay.
+          The native local and Lite engines retain the other published pages
+          and their coverage when publishing the repair.
         - Document embedding: an array of finite numbers.
 
         - Chunk-derived embedding: an array of `ChunkVectorSeed`.
@@ -33147,6 +33157,12 @@ components:
         is recorded; nothing absent (coordinates, timing) is fabricated. Unit
 
         ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+
+        A page repair retains the published unit id and original page geometry.
+
+        Its additional string fields `reader_model` and `reader_revision` name
+
+        the reader that produced the replacement text.
       properties:
         text:
           type: string
@@ -33190,6 +33206,16 @@ components:
             must equal the position). Requires `page_bbox`.
           items:
             $ref: '#/components/schemas/TextBoxSeed'
+        reader_model:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted reader model.
+        reader_revision:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted immutable reader revision.
     TextBoxSeed:
       type: object
       additionalProperties: false
@@ -34282,6 +34308,27 @@ components:
           description: Version observed while validating the transaction predicate.
         participant:
           $ref: '#/components/schemas/TransactionConflictParticipant'
+    GraphConstraintWriteError:
+      type: object
+      description: >
+        The graph authority rejected the proposed relationship changes.
+
+        A graph_cycle fails the atomic mutation. Capacity and readiness
+
+        failures allow the caller to retry. The response omits node identifiers.
+      required:
+        - code
+        - retryable
+      properties:
+        code:
+          type: string
+          enum:
+            - graph_cycle
+            - graph_constraint_capacity
+            - graph_constraint_not_ready
+        retryable:
+          type: boolean
+          description: False for a semantic cycle violation and true for a temporary validation failure.
     TransactionWriteError:
       type: object
       description: A classified write failure. An aborted status confirms that the transaction did not
@@ -47296,18 +47343,22 @@ components:
 
             Supports string (single target) or array of strings (multiple targets).
 
-            When omitted, edges must be provided explicitly via _edges.
+            Explicit writes and configured artifact sources can also contribute edges.
         topology:
           x-go-type-skip-optional-pointer: true
           type: string
           enum:
             - tree
+            - dag
             - graph
           default: graph
           description: >
             Topology constraint for this edge type:
 
             - tree: Single parent per node, no cycles
+
+            - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges
+            of this type must be acyclic across the index.
 
             - graph: No constraints (default)
       required:
@@ -77755,6 +77806,26 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/InferenceCapacityError'
+    BatchWriteConflict:
+      description: >
+        The atomic batch conflicted, the serving replica is fenced, or the
+
+        server could not determine whether a single-group Raft command
+
+        committed. An ambiguous outcome is not safe to replay blindly when
+
+        the request contains non-idempotent transforms. A graph_cycle response
+
+        confirms the authority rejected a cycle in the final batch state.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/GraphConstraintWriteError'
+              - $ref: '#/components/schemas/TransactionWriteError'
+        text/plain:
+          schema:
+            type: string
     WriteForbidden:
       description: Write permission was denied, or a row policy rejected the transaction.
       content:
@@ -77773,6 +77844,7 @@ components:
         application/json:
           schema:
             anyOf:
+              - $ref: '#/components/schemas/GraphConstraintWriteError'
               - $ref: '#/components/schemas/TransactionWriteError'
               - $ref: '#/components/schemas/Error'
         text/plain:

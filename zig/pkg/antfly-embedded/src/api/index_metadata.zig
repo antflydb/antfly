@@ -21,6 +21,51 @@ pub const isOpaqueEntry = shared.isOpaqueEntry;
 pub const isValidIndexName = shared.isValidIndexName;
 pub const aliases = @import("index_aliases.zig");
 
+/// Used by routing and by runtimes that cannot coordinate domain votes.
+pub fn declaresDag(index: std.json.Value) bool {
+    if (index != .object) return false;
+    const kind = index.object.get("type") orelse return false;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "graph")) return false;
+    const edges = index.object.get("edge_types") orelse return false;
+    return hasDagEdgeType(edges);
+}
+
+/// A pure graph-to-DAG promotion retains all relationship producers, physical
+/// edge keys and their incarnation. Compare the complete lowered definitions.
+pub fn isDagPromotion(alloc: std.mem.Allocator, current: []const u8, requested: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = try std.json.parseFromSliceLeaky(std.json.Value, a, current, .{});
+    const next = try std.json.parseFromSliceLeaky(std.json.Value, a, requested, .{});
+    if (old != .object or next != .object) return false;
+    const prior = old.object.get("edge_types") orelse return false;
+    const after = next.object.get("edge_types") orelse return false;
+    if (prior != .array or after != .array or prior.array.items.len != after.array.items.len or hasDagEdgeType(prior)) return false;
+    var promoted = false;
+    for (prior.array.items, after.array.items) |before, *edge| {
+        if (before != .object or edge.* != .object) return false;
+        const policy = edge.object.get("topology") orelse continue;
+        if (policy != .string or !std.mem.eql(u8, policy.string, "dag")) continue;
+        if (before.object.get("topology")) |previous| {
+            if (previous != .string or !std.mem.eql(u8, previous.string, "graph")) return false;
+            edge.object.getPtr("topology").?.* = previous;
+        } else _ = edge.object.swapRemove("topology");
+        promoted = true;
+    }
+    return promoted and @import("json_helpers.zig").jsonValuesEqual(old, next);
+}
+
+pub fn hasDagEdgeType(edges: std.json.Value) bool {
+    if (edges != .array) return false;
+    for (edges.array.items) |edge| {
+        if (edge != .object) continue;
+        const topology = edge.object.get("topology") orelse continue;
+        if (topology == .string and std.mem.eql(u8, topology.string, "dag")) return true;
+    }
+    return false;
+}
+
 test "privacy index API facade delegates opacity and naming to catalog owner" {
     const testing = @import("std").testing;
     inline for (.{ "_privacy", "_resolver_record_store", "_curation_proposals", "_index_aliases", "_index_alias_receipts", "_index_alias_epoch", "indexes", "status_fts" }) |name| {

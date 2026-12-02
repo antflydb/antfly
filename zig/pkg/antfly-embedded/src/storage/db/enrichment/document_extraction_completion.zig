@@ -235,6 +235,58 @@ const ArrayLength = struct {
     }
 };
 
+/// Retained replay needs one authenticated descriptor per published page.
+pub fn repairStateMatches(a: std.mem.Allocator, state: ?[]const u8, fingerprint: []const u8, pages: u32) !bool {
+    const Header = struct {
+        fingerprint: []const u8 = "",
+        children_pending: bool = false,
+        unit_keys: ArrayLength = .{},
+        unit_descriptors: []const struct { fingerprint: []const u8 = "" } = &.{},
+    };
+    const header = try std.json.parseFromSlice(Header, a, state orelse return false, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const h = header.value;
+    if (h.children_pending or pages == 0 or h.unit_keys.len != pages or h.unit_descriptors.len != pages or
+        !std.mem.eql(u8, h.fingerprint, fingerprint)) return false;
+    for (h.unit_descriptors) |unit| if (@import("document_unit_fingerprint.zig").persistedVersion(unit.fingerprint) == null) return false;
+    return true;
+}
+
+pub fn repairPageCount(a: std.mem.Allocator, manifest: ?[]const u8, url: []const u8, fingerprint: []const u8) !?u32 {
+    const Header = struct {
+        unit_count: u32 = 0,
+        source_url: []const u8 = "",
+        source_fingerprint: []const u8 = "",
+        route_type: ?[]const u8 = null,
+        merge_plan: ?ManifestHeader.Merge = null,
+        merge: ?ManifestHeader.Merge = null,
+        merge_status: ?[]const u8 = null,
+        last_error: ?std.json.Value = null,
+    };
+    const header = try std.json.parseFromSlice(Header, a, manifest orelse return null, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const h = header.value;
+    const merged = if (h.merge_plan orelse h.merge) |plan| plan.status else h.merge_status;
+    if (h.merge_status) |status| if (!std.mem.eql(u8, status, "converged")) return null;
+    if (!std.mem.eql(u8, h.route_type orelse "", "pdf") or
+        !std.mem.eql(u8, merged orelse "", "converged") or h.last_error != null or
+        !std.mem.eql(u8, h.source_url, url) or !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return null;
+    return h.unit_count;
+}
+
+test "page repair admits a converged PDF with failed OCR using the stored merge plan" {
+    const a = std.testing.allocator;
+    const manifest =
+        \\{"source_url":"gs://test/file","source_fingerprint":"rev","route_type":"pdf","unit_count":2,"ocr_failed_count":2,"merge_plan":{"status":"converged"}}
+    ;
+    try std.testing.expectEqual(@as(?u32, 2), try repairPageCount(a, manifest, "gs://test/file", "rev"));
+    try std.testing.expectEqual(@as(?u32, null), try repairPageCount(a, manifest, "gs://test/file", "old"));
+    try std.testing.expect(!try repairStateMatches(a, "{\"fingerprint\":\"rev\",\"unit_keys\":[\"p\"]}", "rev", 1));
+    const pending = try std.mem.replaceOwned(u8, a, manifest, "converged", "in_progress");
+    defer a.free(pending);
+    try std.testing.expectEqual(@as(?u32, null), try repairPageCount(a, pending, "gs://test/file", "rev"));
+}
+
 /// Replay a completed pre-table generation through ordinary, fenced publication.
 /// Source identity includes both the file and the extraction recipe.
 pub fn retainedOcrRoute(a: std.mem.Allocator, state: ?[]const u8, manifest: ?[]const u8, fingerprint: []const u8) !?[]const u8 {

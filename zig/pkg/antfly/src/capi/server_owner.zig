@@ -4998,6 +4998,7 @@ pub fn storageOwnerOpen(
             request.historical_raft_apply,
         ) catch |err| return storageOwnerStatusFromError(err);
         if (request.owner_catalog_deferred_out) |out| out.* = @intFromBool(deferred);
+        if (request.missing_graph_index_out) |out| out.* = @intFromBool(handle.storage_owner_managed_config.missing_graph_index);
     }
     handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
         error.NotLeader, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable => {},
