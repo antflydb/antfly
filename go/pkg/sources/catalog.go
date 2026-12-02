@@ -30,6 +30,10 @@ type Catalog struct {
 	Principals []string  `json:"principals"`
 }
 type Binding struct {
+	// A safe machine code reports synchronization trouble without withdrawing an
+	// otherwise valid retained publication or exposing provider error prose.
+	SyncErrorCode string `json:"sync_error_code,omitempty"`
+
 	AcquisitionID     string                `json:"acquisition_id,omitempty"`
 	Knowledge         *KnowledgeDeclaration `json:"knowledge,omitempty"`
 	SearchVersion     int                   `json:"search_version,omitempty"`

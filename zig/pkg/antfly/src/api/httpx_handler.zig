@@ -2734,6 +2734,9 @@ pub const AntflyApiHandler = struct {
             .trusted_principal = ctx.header(http_server_mod.trusted_principal_header),
             .session_id = ctx.header(mcp.session_id_header),
             .last_event_id = ctx.header(mcp.last_event_id_header),
+            .protocol_version = ctx.header(mcp.protocol_version_header),
+            .mcp_method = ctx.header(mcp.method_header),
+            .mcp_name = ctx.header(mcp.name_header),
             .body = body,
         };
         var response = if (is_memory)
@@ -10240,6 +10243,9 @@ pub const AntflyApiHandler = struct {
             error.Forbidden => jsonErrorResponse(ctx, 403, "forbidden"),
             error.TableNotFound => jsonErrorResponse(ctx, 404, "not found"),
             error.TooManyActiveJobs => jsonErrorResponse(ctx, 429, "too many active research jobs"),
+            error.NotLeader => metadataNotLeaderResponse(ctx),
+            error.TableTopologyProtocolUpgradeRequired => jsonErrorResponse(ctx, 503, "agent job storage requires a cluster upgrade"),
+            error.AgentJobStateTooLarge, error.AgentJobResultTooLarge => jsonErrorResponse(ctx, 422, "research job state exceeds the durable job size limit"),
             error.RateLimit => jsonErrorResponse(ctx, 429, "agent generation rate limited"),
             error.GenerateRequestFailed, error.EmptyResponse => jsonErrorResponse(ctx, 502, "agent generation failed"),
             error.GenerationCapacityUnavailable => blk: {
@@ -10365,9 +10371,9 @@ pub const AntflyApiHandler = struct {
         alloc.free(created);
         const phases: usize = @intCast(std.math.clamp(start.advance orelse 0, 0, 10));
         const record = if (phases > 0)
-            try self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases)
+            self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| return researchErrorResponse(ctx, err)
         else
-            (try self.api_server.research_job_store.load(arena, job_id, owner)).?;
+            (self.api_server.research_job_store.load(arena, job_id, owner) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
         return researchJobResponse(ctx, 202, record);
     }
 
@@ -10399,7 +10405,7 @@ pub const AntflyApiHandler = struct {
         if (!research_jobs.validJobId(job_id)) return jsonErrorResponse(ctx, 404, "not found");
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
-        const record = (try self.api_server.research_job_store.load(arena_impl.allocator(), job_id, researchOwner(authenticated_identity))) orelse
+        const record = (self.api_server.loadAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
         return researchJobResponse(ctx, 200, record);
     }
@@ -10423,15 +10429,22 @@ pub const AntflyApiHandler = struct {
             }
         };
         const owner = researchOwner(authenticated_identity);
-        const existing = (try self.api_server.research_job_store.load(arena, job_id, owner)) orelse return jsonErrorResponse(ctx, 404, "not found");
+        const existing = (self.api_server.loadAgentJob(.research, arena, job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
         if (existing.terminal()) return researchJobResponse(ctx, 200, existing);
-        if (existing.state == .running and research_jobs.nowMillis() < existing.lease_until_ms) return researchJobResponse(ctx, 409, existing);
+        if (existing.state == .running and existing.lease_term == self.api_server.research_job_store.replicated_term.load(.acquire) and research_jobs.nowMillis() < existing.lease_until_ms) return researchJobResponse(ctx, 409, existing);
+        if (existing.delegation != null) {
+            // MCP and REST address the same job. Every delegated advance must
+            // reconstitute its stored credential and admitted table scope.
+            self.api_server.runAgentJobPass(.research, job_id, authenticated_identity, phases) catch |err| return researchErrorResponse(ctx, err);
+            const current = (try self.api_server.research_job_store.load(arena, job_id, owner)) orelse return jsonErrorResponse(ctx, 404, "not found");
+            return researchJobResponse(ctx, if (current.terminal()) 200 else if (current.state == .running) 409 else 202, current);
+        }
         if (try self.acquirePublicOperation(ctx, "advanceResearchJob")) |response| return response;
         defer self.releasePublicOperation("advanceResearchJob");
         var runners = self.agentRunners(ctx, source, authenticated_identity, null);
         const record = self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| switch (err) {
             error.NotFound => return jsonErrorResponse(ctx, 404, "not found"),
-            error.InferenceAttributionDenied => return researchErrorResponse(ctx, err),
+            error.InferenceAttributionDenied, error.NotLeader => return researchErrorResponse(ctx, err),
             else => return err,
         };
         // Lost a race with another advance that holds the lease.
@@ -10446,7 +10459,7 @@ pub const AntflyApiHandler = struct {
         if (!research_jobs.validJobId(job_id)) return jsonErrorResponse(ctx, 404, "not found");
         var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_impl.deinit();
-        const record = (try self.api_server.research_job_store.requestCancel(arena_impl.allocator(), job_id, researchOwner(authenticated_identity))) orelse
+        const record = (self.api_server.cancelAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
         return researchJobResponse(ctx, 200, record);
     }

@@ -38,6 +38,9 @@ func (c *CollaborationConnector) ValidateAbsentSources(ctx context.Context, r Re
 	if err != nil {
 		return err
 	}
+	if c.ProviderName == ProviderMicrosoft365 {
+		return c.microsoftAbsent(ctx, r, config, ids)
+	}
 	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "drive" {
 		return c.drive().ValidateAbsentSources(ctx, r, ids)
 	}

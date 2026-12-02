@@ -22,6 +22,8 @@
 
 const std = @import("std");
 
+pub const recovery = @import("vector_block_recovery.zig");
+
 /// Test-only count at the corpus-work boundary, including failed builds.
 pub var test_native_base_build_attempts: std.atomic.Value(usize) = .init(0);
 const builtin = @import("builtin");
@@ -826,6 +828,9 @@ pub const Store = struct {
         {
             return error.InvalidVectorBlockGeneration;
         }
+        // The input is resident here. Check its payload before issuing a
+        // durable receipt; opening a published generation remains lazy.
+        for (0..reader.count) |i| _ = try reader.entryAt(i);
         const path = try self.blockPathAlloc(generation, shard_id);
         defer self.alloc.free(path);
         try generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
@@ -3858,6 +3863,14 @@ pub const Opened = struct {
         return manager.dense_exact_mapped and located == .block and located.block.location.encoding == .float32;
     }
 
+    // Mapped float32 batches can range from already resident to one fault per
+    // vector. Let the dispatcher measure the first reads before adding workers.
+    fn allMappedExactReads(self: *const Opened, requests: []const ExactReadRequest) bool {
+        if (requests.len < 2) return false;
+        for (requests) |request| if (!self.exactMappedEnabled(request.located)) return false;
+        return true;
+    }
+
     /// Sort complete requests, including their destinations, by retained file
     /// and offset. No payload copy or persistent physical address is introduced.
     pub fn orderExactReadsByLocation(self: *const Opened, requests: []ExactReadRequest) void {
@@ -4079,7 +4092,10 @@ fn runPositionalReadBatchProfiled(
     // generation can be evicted; its age is not a residency signal. Reprobe
     // every 32 entries so a warm prefix cannot serialize a large cold suffix.
     var completed: usize = 0;
-    const adaptive = if (resource_manager) |m| m.dense_read_adaptive else false;
+    const adaptive = if (resource_manager) |m|
+        m.dense_read_adaptive orelse (Request == ExactReadRequest and context.allMappedExactReads(requests))
+    else
+        false;
     if (adaptive) {
         while (completed < requests.len) {
             const end = @min(requests.len, completed + 2);
@@ -4193,6 +4209,9 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     opened.resource_manager = &manager;
     const located = (try opened.locateHashed("a", vector_block.keyHash("a"), 1, 1)).vector;
     var requests = [_]ExactReadRequest{.{ .located = located, .scratch = &.{} }};
+    const mapped_pair = [_]ExactReadRequest{ requests[0], requests[0] };
+    try std.testing.expect(!opened.allMappedExactReads(&requests));
+    try std.testing.expect(opened.allMappedExactReads(&mapped_pair));
     const stats = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(@as(u64, 0), stats.physical_reads);
     try std.testing.expectEqual(@as(u64, 1), stats.dispatch.mapped_requests);
@@ -4209,6 +4228,7 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     try std.testing.expect(requests[0].err == null);
     try std.testing.expect(requests[0].value != null);
     manager.dense_exact_mapped = false;
+    try std.testing.expect(!opened.allMappedExactReads(&mapped_pair));
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(error.BufferTooSmall, requests[0].err.?);
     try std.testing.expect(requests[0].value == null);
@@ -7296,4 +7316,66 @@ test "vector block mapped descriptors propagate positional IO errors without mma
     var out: [4]u8 = @splat('o');
     try std.testing.expectError(error.InputOutput, artifact.readAllAt(&out, 0));
     try std.testing.expectEqualStrings("oooo", &out);
+}
+
+test "storage.vector_block_store offline recovery requires the original artifact identity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const input = try std.fs.path.join(a, &.{ dir, "damaged.afvb" });
+    defer a.free(input);
+    const output = try std.fs.path.join(a, &.{ dir, "recovered.afvb" });
+    defer a.free(output);
+    const vector = [_]f32{ 1, 2, 3 };
+    const codec = @import("db/enrichment/artifact_codec.zig");
+    const envelope = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &vector);
+    defer a.free(envelope);
+    const reference = try @import("artifact_payload.zig").Reference.forArtifact("original", envelope);
+    var source = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, .float32);
+    defer source.deinit();
+    try source.appendVector(&reference.digest, 1, 1, &vector);
+    const good = try source.build();
+    defer a.free(good);
+    const broken = try a.dupe(u8, good);
+    defer a.free(broken);
+    const reader = try vector_block.Reader.init(broken);
+    broken[(try reader.locationAt(0)).vector.vector_offset] ^= 1;
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.open(a, memory.storage(), "/damaged-input");
+    defer store.deinit();
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, store.stageBlock(1, 1, 0, broken));
+    try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = broken });
+    try tmp.dir.writeFile(io, .{ .sub_path = "donor.afvb", .data = good });
+
+    for ([_][]const u8{ "wrong", "original" }, 0..) |key, i| {
+        var refs = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, .artifact_reference);
+        defer refs.deinit();
+        try refs.appendEncodedVector(key, 1, 1, vector.len, &reference.digest, 1);
+        const encoded = try refs.build();
+        defer a.free(encoded);
+        try tmp.dir.writeFile(io, .{ .sub_path = "refs.afvb", .data = encoded });
+        if (i == 0) {
+            try std.testing.expectError(error.NoAuthenticatedVectorDonor, recovery.recover(a, io, input, dir, dir, output));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "recovered.afvb", .{}));
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), try recovery.recover(a, io, input, dir, dir, output));
+            try std.testing.expectError(error.PathAlreadyExists, recovery.recover(a, io, input, dir, dir, output));
+        }
+    }
+    const repaired = try tmp.dir.readFileAlloc(io, "recovered.afvb", a, .unlimited);
+    defer a.free(repaired);
+    try std.testing.expectEqualSlices(u8, good, repaired);
+    const original = try tmp.dir.readFileAlloc(io, "damaged.afvb", a, .unlimited);
+    defer a.free(original);
+    try std.testing.expectEqualSlices(u8, broken, original);
+
+    // Inspecting an intact block needs no buffer proportional to file size.
+    var no_heap = std.heap.FixedBufferAllocator.init(&.{});
+    try std.testing.expectError(error.BlockAlreadyHealthy, recovery.recover(no_heap.allocator(), io, output, dir, dir, input));
+    try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = "" });
+    try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
 }

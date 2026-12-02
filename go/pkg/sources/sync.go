@@ -341,11 +341,30 @@ func (w *SyncWriter) PublicationProofs() map[string]string {
 // RestorePublicationProofs rechecks the supplied inventory subset in bounded
 // batches. A mismatch leaves the writer unmodified.
 func (w *SyncWriter) RestorePublicationProofs(ctx context.Context, proofs map[string]string) (bool, error) {
-	matched, err := w.matchPublicationProofs(ctx, proofs)
+	return w.restorePublicationProofs(ctx, proofs, false)
+}
+
+// RestoreAdditivePublicationProofs rechecks native receipts for an additive
+// writer's owned subset. It never grants inventory completeness or deletion
+// authority. Tracked receipts remain available for the next bounded checkpoint.
+func (w *SyncWriter) RestoreAdditivePublicationProofs(ctx context.Context, proofs map[string]string) (bool, error) {
+	if w.authoritative {
+		return false, ErrInvalidInput
+	}
+	return w.restorePublicationProofs(ctx, proofs, true)
+}
+
+func (w *SyncWriter) restorePublicationProofs(ctx context.Context, proofs map[string]string, additive bool) (bool, error) {
+	matched, err := w.matchPublicationProofsForMode(ctx, proofs, additive)
 	if err != nil || len(matched) == 0 || len(matched) != len(proofs) {
 		return false, err
 	}
 	w.markPublicationVerified(matched)
+	if additive && w.publicationProofs != nil {
+		for id, digest := range matched {
+			w.publicationProofs[id] = digest
+		}
+	}
 	return true, nil
 }
 
@@ -356,7 +375,11 @@ func (w *SyncWriter) markPublicationVerified(proofs map[string]string) {
 }
 
 func (w *SyncWriter) matchPublicationProofs(ctx context.Context, proofs map[string]string) (map[string]string, error) {
-	if !w.authoritative || w.failed || w.finished || len(proofs) == 0 || len(proofs) > len(w.inventory) {
+	return w.matchPublicationProofsForMode(ctx, proofs, false)
+}
+
+func (w *SyncWriter) matchPublicationProofsForMode(ctx context.Context, proofs map[string]string, additive bool) (map[string]string, error) {
+	if (!w.authoritative && !additive) || w.failed || w.finished || len(proofs) == 0 || len(proofs) > len(w.inventory) {
 		return nil, nil
 	}
 	ids := make([]string, 0, len(proofs))

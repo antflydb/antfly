@@ -36,6 +36,7 @@ const (
 	ProviderSlack              = "slack"
 	ProviderDiscord            = "discord"
 	ProviderGoogleWorkspace    = "google_workspace"
+	ProviderMicrosoft365       = "microsoft_365"
 	ImportModeSource           = "source"
 	maxImportSourceObjects     = 10000
 	maxImportSourceObjectBytes = 32 << 20
@@ -47,11 +48,12 @@ var ErrInventoryIncomplete = errors.New("source inventory incomplete; start a ne
 
 type SourceConfig = json.RawMessage
 type Request struct {
-	SourceNamespace string
-	Config          SourceConfig
-	Mode            string
-	Preview         bool
-	RetrySourceKeys []string
+	RetryQuarantined bool `json:",omitempty"`
+	SourceNamespace  string
+	Config           SourceConfig
+	Mode             string
+	Preview          bool
+	RetrySourceKeys  []string
 }
 type Item struct {
 	// ContentRef is a private acquisition checkpoint, never document metadata.
@@ -82,14 +84,26 @@ type Diagnostic struct {
 	Level, Code, Detail string
 	Source              *DiagnosticSource
 }
+
+// MicrosoftGraphReference identifies private staged topology, never a cursor or grant.
+type MicrosoftGraphReference struct {
+	Generation string
+	Prior      string
+}
+
 type Inventory struct {
-	ProviderState  map[string]string `json:",omitempty"`
+	MicrosoftGraph *MicrosoftGraphReference `json:",omitempty"`
+	Coverage       *CoverageReport          `json:",omitempty"`
+	ProviderState  map[string]string        `json:",omitempty"`
 	SourceRevision string
-	Authoritative  bool
-	Objects        []Item
-	Diagnostics    []Diagnostic
-	BatchObjects   int
-	BatchBytes     int64
+	// AdditiveOnly permits proven additions/updates while forbidding removals.
+	// Samples and retries must never set this acquisition-only flag.
+	AdditiveOnly  bool `json:",omitempty"`
+	Authoritative bool
+	Objects       []Item
+	Diagnostics   []Diagnostic
+	BatchObjects  int
+	BatchBytes    int64
 }
 type Input struct {
 	Item
@@ -134,7 +148,7 @@ func exactSourceKeySet(keys []string) map[string]struct{} {
 	return out
 }
 func sourceObjectRetryKey(o Item) string {
-	if o.SourceKind == ProviderGoogleDrive {
+	if o.SourceKind == ProviderGoogleDrive || o.SourceKind == ProviderGoogleWorkspace || o.SourceKind == ProviderMicrosoft365 {
 		return o.ID
 	}
 	return o.Path

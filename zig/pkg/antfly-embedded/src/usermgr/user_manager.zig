@@ -1606,29 +1606,40 @@ pub const UserManager = struct {
         if (record.key.expires_at_ns) |expires_at_ns| {
             if (nowNs(io) > expires_at_ns) return error.ApiKeyExpired;
         }
-        const user_instance = self.user_instances.get(record.key.username) orelse return error.UserNotFound;
-        const owner_row_filter = try self.getRowFilters(record.key.username);
-        defer {
-            for (owner_row_filter) |*entry| entry.deinit(self.alloc);
-            self.alloc.free(owner_row_filter);
-        }
-        const effective_permissions = try self.effectiveApiKeyPermissionsUnlocked(key_id);
-        var transferred = false;
-        errdefer if (!transferred) {
-            for (effective_permissions) |*permission| permission.deinit(self.alloc);
-            self.alloc.free(effective_permissions);
-        };
-        var result: ValidatedApiKey = .{
-            .username = try self.alloc.dupe(u8, record.key.username),
-            .user_instance_id = user_instance,
-            .permissions = effective_permissions,
+        return self.credentialSnapshotUnlocked(record.key.username, key_id);
+    }
+
+    /// Rebuild the authority of an admitted credential at a single policy revision.
+    pub fn delegatedCredentialSnapshot(self: *UserManager, username: []const u8, instance: [16]u8, principal: []const u8) !ValidatedApiKey {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (!self.sqlCredentialPermitsUnlocked(io, username, instance, principal, "", 0)) return error.StoredDestinationAuthorizationRevoked;
+        const key = if (std.mem.startsWith(u8, principal, "api-key:")) principal["api-key:".len..] else null;
+        return self.credentialSnapshotUnlocked(username, key);
+    }
+
+    fn credentialSnapshotUnlocked(self: *const UserManager, username: []const u8, key_id: ?[]const u8) !ValidatedApiKey {
+        const instance = self.user_instances.get(username) orelse return error.UserNotFound;
+        var result = ValidatedApiKey{
+            .username = try self.alloc.dupe(u8, username),
+            .user_instance_id = instance,
+            .permissions = &.{},
             .row_filter = &.{},
         };
-        transferred = true;
         errdefer result.deinit(self.alloc);
-        result.row_filter = try combineLayeredRowFilters(self.alloc, owner_row_filter, record.key.row_filter);
-        result.metadata_json = try self.alloc.dupe(u8, self.user_metadata.get(record.key.username) orelse "{}");
-        result.roles = try self.getRolesForUser(record.key.username);
+        result.row_filter = try self.getRowFilters(username);
+        if (key_id) |id| {
+            result.permissions = try self.effectiveApiKeyPermissionsUnlocked(id);
+            const key = self.api_keys.get(id) orelse return error.ApiKeyNotFound;
+            const combined = try combineLayeredRowFilters(self.alloc, result.row_filter, key.key.row_filter);
+            for (result.row_filter) |*entry| entry.deinit(self.alloc);
+            self.alloc.free(result.row_filter);
+            result.row_filter = combined;
+        } else result.permissions = try self.getPermissionsForUser(username);
+        result.metadata_json = try self.alloc.dupe(u8, self.user_metadata.get(username) orelse "{}");
+        result.roles = try self.getRolesForUser(username);
         return result;
     }
 

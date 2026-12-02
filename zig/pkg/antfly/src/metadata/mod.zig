@@ -19,6 +19,7 @@ pub const storage = @import("storage/mod.zig");
 pub const runtime = @import("runtime.zig");
 pub const api = @import("api.zig");
 pub const authority = @import("authority.zig");
+pub const job_state = @import("job_state.zig");
 pub const incarnation = @import("antfly_local_sources").metadata_incarnation;
 pub const admin = @import("admin.zig");
 pub const http_routes = @import("http_routes.zig");
