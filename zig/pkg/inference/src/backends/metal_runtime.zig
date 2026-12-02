@@ -3360,34 +3360,67 @@ pub fn decoderRuntimeVisionNormRope(self: anytype, input: MetalTensor, weight: M
 pub extern fn termite_metal_decode_runtime_vision_norm_rope(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, output: ?*anyopaque, output_offset: usize, rotary: ?*anyopaque, rotary_offset: usize, params: *const @import("../ops/ops.zig").VisionNormRopeParams) c_int;
 
 pub fn decoderRuntimeApplyVisionRope(self: anytype, request: anytype) !?MetalTensor {
+    return applyTwoAxisRotary(self, request, false);
+}
+
+pub const SplitRotaryQkvRequest = struct {
+    input: MetalTensor,
+    token_count: usize,
+    hidden: usize,
+    head_dim: usize,
+    theta: f32,
+    positions: []const u32,
+};
+
+/// Convert [token, Q|K|V] rows to independently owned [token, hidden] planes.
+/// Only the first two planes receive the two-axis rotary transformation.
+pub fn decoderRuntimeSplitRotaryQkv(self: anytype, request: SplitRotaryQkvRequest) !?RuntimeLinearTripleResult {
+    var planes = (try applyTwoAxisRotary(self, request, true)) orelse return null;
+    defer planes.deinit();
+    const shape = planes.shape()[1..];
+    const bytes = planes.deviceByteLen() / 3;
+    var q = try planes.retainedView(0, bytes, shape);
+    errdefer q.deinit();
+    var k = try planes.retainedView(bytes, bytes, shape);
+    errdefer k.deinit();
+    return .{ .first = q, .second = k, .third = try planes.retainedView(2 * bytes, bytes, shape) };
+}
+
+fn applyTwoAxisRotary(self: anytype, request: anytype, comptime packed_qkv: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.token_count == 0 or request.head_dim == 0 or request.head_dim % 4 != 0 or request.theta <= 0) return null;
     const position_count = std.math.mul(usize, request.token_count, 2) catch return null;
     if (request.positions.len != position_count) return null;
-    const total_values = request.input.elemCount();
-    if (total_values == 0 or total_values % request.head_dim != 0) return null;
-    const total_chunks = total_values / request.head_dim;
-    if (total_chunks % request.token_count != 0) return null;
-    if (!request.input.isDevice()) return null;
-
-    var output = try MetalTensor.deviceAllocate(runtime, total_values * @sizeOf(f32), .private, request.input.shape());
+    const input = &request.input;
+    if (!input.isDevice() or input.dtype != .f32 or input.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+    const values = input.elemCount();
+    const planes: usize = if (packed_qkv) 3 else 1;
+    if (values == 0 or values > std.math.maxInt(u32) or values % planes != 0) return null;
+    const plane_values = values / planes;
+    if (plane_values % request.head_dim != 0) return null;
+    const chunks = plane_values / request.head_dim;
+    if (chunks % request.token_count != 0) return null;
+    const bytes = std.math.mul(usize, values, @sizeOf(f32)) catch return null;
+    if (input.deviceByteLen() != bytes or input.deviceByteOffset() % @sizeOf(f32) != 0) return null;
+    const shape = input.shape();
+    var output_shape: [3]i32 = undefined;
+    if (packed_qkv) {
+        if (plane_values / request.token_count != request.hidden) return null;
+        const rows = std.math.cast(i32, request.token_count) orelse return null;
+        const row_width = std.math.cast(i32, values / request.token_count) orelse return null;
+        if (!std.mem.eql(i32, shape, &.{ rows, row_width })) return null;
+        output_shape = .{ 3, rows, @divExact(row_width, 3) };
+    }
+    var output = try MetalTensor.deviceAllocate(runtime, bytes, .private, if (packed_qkv) &output_shape else shape);
     errdefer output.deinit();
-    const device_rc = termite_metal_decode_runtime_apply_vision_rope_device(
-        runtime,
-        request.input.deviceHandle(),
-        request.input.deviceByteOffset(),
-        request.positions.ptr,
-        total_chunks,
-        request.token_count,
-        request.head_dim,
-        request.theta,
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    );
-    if (device_rc == 0) return output;
-    output.deinit();
-    return null;
+    const rc = antfly_metal_apply_two_axis_rotary_f32(runtime, input.deviceHandle(), input.deviceByteOffset(), request.positions.ptr, chunks, request.token_count, request.head_dim, request.theta, output.deviceHandle(), output.deviceByteOffset(), planes);
+    if (rc != 0) {
+        if (packed_qkv) return error.MetalRoPEExecutionFailed;
+        output.deinit();
+        return null;
+    }
+    return output;
 }
 
 /// Apply the same RoPE parameters to two owned destinations in one encoder.
@@ -21347,6 +21380,19 @@ pub extern fn termite_metal_decode_runtime_apply_vision_rope_device(
     theta: f32,
     output_buffer: ?*anyopaque,
     output_byte_offset: usize,
+) c_int;
+pub extern fn antfly_metal_apply_two_axis_rotary_f32(
+    runtime: ?*anyopaque,
+    input_buffer: ?*anyopaque,
+    input_byte_offset: usize,
+    positions: [*]const u32,
+    total_chunks: usize,
+    token_count: usize,
+    head_dim: usize,
+    theta: f32,
+    output_buffer: ?*anyopaque,
+    output_byte_offset: usize,
+    planes: u32,
 ) c_int;
 pub extern fn antfly_metal_encode_rotary_pair(
     runtime: ?*RawMetalDecodeRuntime,
@@ -44203,6 +44249,82 @@ test "metal native decoder runtime Qwen3-VL vision RoPE matches reference" {
     defer device_result_mut.deinit();
     const device_values = try tensorHostSlice(&device_result_mut);
     for (expected, device_values) |exp, got| try std.testing.expectApproxEqAbs(exp, got, 2e-5);
+}
+
+test "Metal packed two-axis rotary publishes exact QKV planes across cancellation and resubmission" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const rows = 3;
+    const head_dim = 8;
+    const hidden = 3 * head_dim;
+    const plane = rows * hidden;
+    var positions = [_]u32{ 0, 5, 17, 9, 0, 2 };
+    var packed_data: [3 * plane + 4]f32 = undefined;
+    var split: [3][plane]f32 = undefined;
+    for (0..rows) |row| for (0..3) |part| {
+        for (0..hidden) |col| {
+            const index = (3 * row + part) * hidden + col;
+            const value = @as(f32, @floatFromInt(@as(i32, @intCast(index % 71)) - 35)) * 0.03125;
+            split[part][row * hidden + col] = value;
+            packed_data[4 + index] = value;
+        }
+    };
+    @memset(packed_data[0..4], -12345);
+    const theta: f32 = 10_000;
+    for ([_]bool{ true, false }) |cancel| {
+        var active = false;
+        defer if (active) {
+            _ = termite_metal_decode_runtime_cancel_frame(runtime);
+        };
+        var planes = encode: {
+            var backing = try testDeviceTensorFromSlice(runtime, &packed_data, &.{packed_data.len});
+            defer backing.deinit();
+            var input = try backing.retainedView(4 * @sizeOf(f32), 3 * plane * @sizeOf(f32), &.{ rows, 3 * hidden });
+            defer input.deinit();
+            var request = SplitRotaryQkvRequest{ .input = input, .token_count = rows, .hidden = hidden + 1, .head_dim = head_dim, .theta = theta, .positions = &positions };
+            try std.testing.expect((try decoderRuntimeSplitRotaryQkv(&provider, request)) == null);
+            request.hidden = hidden;
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_frame(runtime));
+            active = true;
+            break :encode (try decoderRuntimeSplitRotaryQkv(&provider, request)) orelse return error.UnexpectedNull;
+        };
+        defer planes.first.deinit();
+        defer planes.second.deinit();
+        defer planes.third.deinit();
+        if (cancel) {
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_cancel_frame(runtime));
+            active = false;
+            positions[0] = 13;
+            continue;
+        }
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_submit_frame(runtime));
+        active = false;
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_wait_frame(runtime));
+        for ([_]*MetalTensor{ &planes.first, &planes.second, &planes.third }, 0..) |tensor, part| {
+            try std.testing.expectEqualSlices(i32, &.{ rows, hidden }, tensor.shape());
+            const actual = try tensorHostSlice(tensor);
+            if (part == 2) {
+                try std.testing.expectEqualSlices(f32, &split[part], actual);
+            } else {
+                var old_input = try testDeviceTensorFromSlice(runtime, &split[part], &.{ rows, hidden });
+                defer old_input.deinit();
+                var old = (try decoderRuntimeApplyVisionRope(&provider, .{
+                    .input = old_input,
+                    .token_count = rows,
+                    .head_dim = head_dim,
+                    .theta = theta,
+                    .positions = &positions,
+                })) orelse return error.UnexpectedNull;
+                defer old.deinit();
+                try std.testing.expectEqualSlices(f32, try tensorHostSlice(&old), actual);
+                var reference: [plane]f32 = undefined;
+                try @import("../ops/native_compute.zig").visionRopeCore(&reference, &split[part], rows, head_dim, theta, &positions);
+                for (actual, reference) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-5);
+            }
+        }
+    }
 }
 
 fn testDeviceTensorFromSlice(runtime: *RawMetalDecodeRuntime, data: []const f32, dims: []const i32) !MetalTensor {

@@ -164,10 +164,11 @@ kernel void termite_vision_norm_rope(device const float *input [[buffer(0)]], de
 // native-program:entry termite_apply_mrope
 // native-program:indent 11
 kernel void termite_apply_mrope(device const float *input [[buffer(0)]], device const uint *positions [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_mrope_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
-    uint total = p.total_chunks * p.head_dim;
-    if (gid >= total) return;
-    uint chunk = gid / p.head_dim;
-    uint d = gid - chunk * p.head_dim;
+    bool packed_qkv = p.mode == 3u;
+    uint components = packed_qkv ? p.head_dim / 2u : p.head_dim;
+    uint chunk = gid / components;
+    if (chunk >= p.total_chunks) return;
+    uint d = gid - chunk * components;
     uint rotary_dim = p.mode == 2u ? 2u * (p.section_t + p.section_h + p.section_w) : p.head_dim;
     if (d >= rotary_dim) { output[gid] = input[gid]; return; }
     uint half_dim = rotary_dim / 2u;
@@ -175,7 +176,7 @@ kernel void termite_apply_mrope(device const float *input [[buffer(0)]], device 
     uint axis = 0u;
     uint local_pair = pair;
     uint exponent_dim = rotary_dim;
-    if (p.mode == 1u) {
+    if (p.mode == 1u || packed_qkv) {
         uint pairs_per_axis = half_dim / 2u;
         uint4 rotary_pair=antfly_rotary_pair_indices<false,true>(pair,pairs_per_axis);
         axis=rotary_pair.x;local_pair=rotary_pair.y;
@@ -191,6 +192,21 @@ kernel void termite_apply_mrope(device const float *input [[buffer(0)]], device 
     float cos_val = cos(angle);
     float sin_val = sin(angle);
     uint base = chunk * p.head_dim;
+    if (packed_qkv) {
+        uint hidden = p.heads_per_token * p.head_dim;
+        uint plane = p.total_chunks * p.head_dim;
+        uint dst = base + pair;
+        uint src = dst + 2u * token * hidden;
+        float q0 = input[src], q1 = input[src + half_dim];
+        float k0 = input[src + hidden], k1 = input[src + hidden + half_dim];
+        output[dst] = antfly_rotary_component<false>(q0,q1,cos_val,sin_val);
+        output[dst + half_dim] = antfly_rotary_component<true>(q0,q1,cos_val,sin_val);
+        output[plane + dst] = antfly_rotary_component<false>(k0,k1,cos_val,sin_val);
+        output[plane + dst + half_dim] = antfly_rotary_component<true>(k0,k1,cos_val,sin_val);
+        output[2u * plane + dst] = input[src + 2u * hidden];
+        output[2u * plane + dst + half_dim] = input[src + 2u * hidden + half_dim];
+        return;
+    }
     float x0 = input[base + pair];
     float x1 = input[base + half_dim + pair];
     output[gid] = d < half_dim ? antfly_rotary_component<false>(x0,x1,cos_val,sin_val) : antfly_rotary_component<true>(x0,x1,cos_val,sin_val);
