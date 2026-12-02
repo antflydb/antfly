@@ -26,7 +26,7 @@ const MediaField = struct { field: []const u8, mode: ?enum { identity } = null, 
 const MediaSelection = struct { fields: []const MediaField };
 const Seen = std.AutoHashMap([32]u8, void);
 pub const CandidateIndex = struct { version: u32, field: []const u8, version_field: []const u8 = "grep_trigrams_version" };
-pub const Table = struct { acquisition_id: ?[]const u8 = null, knowledge: ?std.json.Value = null, search_version: u32 = 1, artifacts: []const std.json.Value = &.{}, fields: ?record_view.Fields = null, streams: []const record_view.Stream = &.{}, selected_stream: ?record_view.Stream = null, published_revision: ?[]const u8 = null, table: ?[]const u8 = null, source_id: ?[]const u8 = null, row_source_id: ?[]const u8 = null, source_filter: ?std.json.Value = null, valid_until: ?i64 = null, access_id: ?[]const u8 = null, status: ?[]const u8 = null, name: []const u8, alias: ?[]const u8 = null, document_field: []const u8 = "grep", candidate_index: ?CandidateIndex = null };
+pub const Table = struct { scan_only: bool = false, acquisition_id: ?[]const u8 = null, knowledge: ?std.json.Value = null, search_version: u32 = 1, artifacts: []const std.json.Value = &.{}, fields: ?record_view.Fields = null, streams: []const record_view.Stream = &.{}, selected_stream: ?record_view.Stream = null, published_revision: ?[]const u8 = null, table: ?[]const u8 = null, source_id: ?[]const u8 = null, row_source_id: ?[]const u8 = null, source_filter: ?std.json.Value = null, valid_until: ?i64 = null, access_id: ?[]const u8 = null, status: ?[]const u8 = null, name: []const u8, alias: ?[]const u8 = null, document_field: []const u8 = "grep", candidate_index: ?CandidateIndex = null };
 pub const ValueVerification = struct {
     allow_scan: bool = true,
     max_documents: u64 = 100_000,
@@ -207,7 +207,7 @@ fn scanStream(search: anytype, http: *httpx.Client, config: Config, table: Table
 fn quietArtifactParent(a: A, fetch: *Fetch, matcher: *const @import("matcher.zig").Matcher) !?[]const u8 {
     const o = fetch.options;
     const stream = fetch.table.selected_stream.?;
-    if (!o.quiet or !canPrune(o) or o.ask != null or
+    if (fetch.table.scan_only or !o.quiet or !canPrune(o) or o.ask != null or
         stream.index == null or std.mem.eql(u8, stream.field, "$") or
         fetch.table.source_filter != null or o.table_filter != null or
         fetch.source_id != null or fetch.access_id != null or o.sourced() or o.cloud_session != null) return null;
@@ -281,6 +281,15 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     var parents = Fetch{ .table = parent_table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = filter, .http = http, .fields = try record_view.parentFields(a, table.fields.?) };
     defer search.summary.index_requests += parents.summary.index_requests;
     var children = Fetch{ .table = table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = null, .http = http, .fields = try tableProjectionFields(a, search.options, table) };
+    const finite_requests = search.options.max_requests_explicit and search.options.max_requests != std.math.maxInt(usize);
+    if (!table.scan_only and !finite_requests and search.options.fixed and canPrune(search.options) and search.options.ask == null and stream.index != null and !std.mem.eql(u8, stream.field, "$")) {
+        if (try search.matcher.requiredLiterals(a)) |literals| {
+            if (literals.len == 1 and literals[0].len <= 4096 * 4) {
+                const chars = std.unicode.utf8CountCodepoints(literals[0]) catch 0;
+                if (chars >= 3 and chars <= 4096) children.member_literal = literals[0];
+            }
+        }
+    }
     defer search.summary.index_requests += children.summary.index_requests;
     var continuation = std.heap.ArenaAllocator.init(search.a);
     defer continuation.deinit();
@@ -635,8 +644,8 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
     // Candidate certificates describe indexed terms, while user filters may
     // contain storage-only predicates. Compose acceleration with the text
     // query so it uses the indexed-term executor without rewriting ACL filters.
-    const content_query = try contentQuery(filter_arena, search, table);
-    const candidates = try candidateQuery(filter_arena, search, table);
+    const content_query = if (table.scan_only) null else try contentQuery(filter_arena, search, table);
+    const candidates = if (table.scan_only) null else try candidateQuery(filter_arena, search, table);
     const text_query = if (content_query) |content| (if (candidates) |candidate| try std.json.parseFromSliceLeaky(std.json.Value, filter_arena, try std.json.Stringify.valueAlloc(filter_arena, .{ .conjuncts = .{ content, candidate } }, .{}), .{}) else content) else candidates;
     const filter = user_filter;
     var fetcher = Fetch{ .table = table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = filter, .text_query = text_query, .http = http, .fields = try tableProjectionFields(filter_arena, search.options, table) };
@@ -1344,6 +1353,7 @@ const Fetch = struct {
     fields: []const []const u8,
     ordered: bool = true,
     artifact_parents: ?[]const []const u8 = null,
+    member_literal: ?[]const u8 = null,
     media_selection: ?MediaSelection = null,
     http: *httpx.Client,
     summary: struct { index_requests: usize = 0 } = .{},
@@ -1454,6 +1464,7 @@ const Fetch = struct {
                     .parent = .{ .level = "source", .ids = parents },
                     .level = "member",
                     .artifact = self.table.selected_stream.?.artifact.?,
+                    .literal_hint = if (self.member_literal) |literal| .{ .index = full_text_index.?, .field = self.table.selected_stream.?.field, .contains = literal } else null,
                 } },
                 .fields = fields,
                 .order_by = [_]Sort{.{ .field = "_hierarchy.position" }},
@@ -1491,6 +1502,7 @@ const Fetch = struct {
     fn requestHeaders(self: *Fetch, a: A, credential: ?[]const u8) ![]const [2][]const u8 {
         var headers: std.ArrayList([2][]const u8) = .empty;
         try headers.append(a, .{ "Content-Type", "application/json" });
+        try headers.append(a, .{ "Prefer", "retained-snapshot" });
         if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
         if (self.source_id) |id| {
             try headers.append(a, .{ "X-Antfly-Source-ID", id });
@@ -1541,6 +1553,10 @@ const Fetch = struct {
                 defer if (!transferred) response.deinit();
                 const status = response.status.code;
                 if (self.options.trace) std.debug.print("antfly-grep: indexed query requests_total={d} parents={d} limit={d} continued={} http={d} bytes={d}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.snapshot != null, status, if (response.body) |bytes| bytes.len else 0 });
+                if ((status == 400 or status == 422) and self.member_literal != null) {
+                    self.member_literal = null;
+                    continue :resize;
+                }
                 if ((status == 400 or status == 422) and conditional) {
                     // Older servers may reject unsupported expressions. Retry
                     // ordinary source fields once without changing filters.
@@ -1624,6 +1640,10 @@ const Fetch = struct {
                         }
                     };
                 }
+                if ((result_status == 400 or result_status == 422) and self.member_literal != null) {
+                    self.member_literal = null;
+                    continue :resize;
+                }
                 if (result_status == 413 and !self.ordered) return error.IndexProjectionTooLarge;
                 if (result_status == 413 and page_size.* > 1) {
                     page_size.* = @max(1, page_size.* / 2);
@@ -1640,6 +1660,10 @@ const Fetch = struct {
                 if (result_status == 409) return queryConflict(request.snapshot, failure);
                 if (result_status == 503) return error.IndexTemporarilyUnavailable;
                 if (result_status < 200 or result_status >= 300 or (failure != null and failure.? != .null)) return error.IndexQueryFailed;
+                if (document.field(result, "live_read")) |live| {
+                    if (live == .bool and live.bool)
+                        return error.RetainedSnapshotUnavailable;
+                }
                 if (request.snapshot == null and self.options.sourced()) {
                     const pinned = try document.string(result, "remote_snapshot");
                     if (result_status != 200 or pinned.len == 0) return error.InvalidIndexResponse;
@@ -1686,6 +1710,11 @@ fn contentQuery(a: A, search: anytype, table: Table) !?std.json.Value {
     return try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
 }
 fn canPrune(o: *const @import("options.zig").Options) bool {
+    // These validations run for each eligible document, including misses.
+    if (!o.skip_oversize and o.max_file_bytes != std.math.maxInt(usize)) return false;
+    if (o.sort) |order| {
+        if (std.mem.eql(u8, order, "modified") or std.mem.eql(u8, order, "created") or std.mem.eql(u8, order, "accessed")) return false;
+    }
     return o.media == .text and !((o.ask != null and (o.patterns.items.len == 0 or o.jev_mode)) or o.files or o.invert or o.files_without_match or o.include_zero or o.passthru or o.json or o.stats or o.null_data or (!std.mem.eql(u8, o.encoding, "auto") and !std.mem.eql(u8, o.encoding, "none")));
 }
 fn candidateQuery(a: A, search: anytype, table: Table) !?std.json.Value {

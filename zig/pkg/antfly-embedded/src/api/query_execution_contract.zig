@@ -4055,6 +4055,12 @@ pub fn appendQueryHierarchyField(
         if (children.artifact_name) |name| {
             try out.appendSlice(alloc, "},\"level\":\"member\",\"artifact\":");
             try appendJsonString(alloc, out, name);
+            if (children.literal_hint) |hint| {
+                try out.appendSlice(alloc, ",\"literal_hint\":");
+                const encoded = try std.json.Stringify.valueAlloc(alloc, hint, .{});
+                defer alloc.free(encoded);
+                try out.appendSlice(alloc, encoded);
+            }
             try out.append(alloc, '}');
         } else try out.appendSlice(alloc, "},\"level\":\"unit\"}");
     } else {

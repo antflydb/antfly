@@ -121,7 +121,7 @@ class ReleaseLicenseTests(unittest.TestCase):
                 "    if built.returncode: raise RuntimeError(built.stdout + built.stderr)\n"
                 "inference = Path.cwd().name == 'inference'\n"
                 "library = 'lib/libantfly.dylib' if any(arg.startswith('-Dtarget=aarch64-macos') for arg in args) else 'lib/libantfly.so'\n"
-                "names = (() if '--build-file' in args else ('bin/antfly',)) + (library, 'include/antfly.h')\n"
+                "names = (() if '--build-file' in args else ('bin/antfly', 'bin/antfly-grep')) + (library, 'include/antfly.h')\n"
                 "if '-Dapple-providers=true' in args: names += ('lib/libantfly-apple.dylib',)\n"
                 "for name in names:\n"
                 "    path = prefix / name\n"
@@ -191,12 +191,24 @@ pub fn build(b: *std.Build) void {
                     "LICENSES/Apache-2.0.txt",
                     False,
                 ),
-                ("server", darwin_target, ["antfly", "libantfly"], "LICENSE", False),
-                ("server", darwin_target, ["antfly", "libantfly"], "LICENSE", False),
+                (
+                    "server",
+                    darwin_target,
+                    ["antfly", "libantfly", "grep"],
+                    "LICENSE",
+                    False,
+                ),
+                (
+                    "server",
+                    darwin_target,
+                    ["antfly", "libantfly", "grep"],
+                    "LICENSE",
+                    False,
+                ),
                 (
                     "server",
                     "aarch64-linux-musl",
-                    ["antfly", "libantfly"],
+                    ["antfly", "libantfly", "grep"],
                     "LICENSE",
                     False,
                 ),
@@ -207,7 +219,13 @@ pub fn build(b: *std.Build) void {
                     "LICENSES/Apache-2.0.txt",
                     True,
                 ),
-                ("server", darwin_target, ["antfly", "libantfly"], "LICENSE", True),
+                (
+                    "server",
+                    darwin_target,
+                    ["antfly", "libantfly", "grep"],
+                    "LICENSE",
+                    True,
+                ),
             ):
                 if compile_failed:
                     break  # Later cases require this first provider/cache to exist.
@@ -266,7 +284,6 @@ pub fn build(b: *std.Build) void {
                     if product != "embedded":
                         self.assertEqual(marker.read_text(), "keep compiled objects")
                     marker.write_text("keep compiled objects")
-                    self.assertNotIn("grep", args)
                     self.assertIn("--summary", args)
                     self.assertEqual(args[args.index("--summary") + 1], "all")
                     if probe_zig:
@@ -278,8 +295,8 @@ pub fn build(b: *std.Build) void {
                         )
                     compiled_targets.add(target)
                     with tarfile.open(root / "out" / (product + ".tar.gz")) as archive:
-                        self.assertFalse(
-                            any("antfly-grep" in name for name in archive.getnames())
+                        self.assertEqual(
+                            product == "server", "./antfly-grep" in archive.getnames()
                         )
                         self.assertFalse(
                             any("stale-product" in name for name in archive.getnames())

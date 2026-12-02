@@ -980,6 +980,7 @@ from .hierarchy_child_parent import HierarchyChildParent
 from .hierarchy_child_parent_level import HierarchyChildParentLevel
 from .hierarchy_children import HierarchyChildren
 from .hierarchy_children_level import HierarchyChildrenLevel
+from .hierarchy_children_literal_hint import HierarchyChildrenLiteralHint
 from .hierarchy_children_order_by_item import HierarchyChildrenOrderByItem
 from .hierarchy_children_order_by_item_field import HierarchyChildrenOrderByItemField
 from .hierarchy_cursor_stale_error import HierarchyCursorStaleError
@@ -3693,6 +3694,7 @@ __all__ = (
     "HierarchyChildParentLevel",
     "HierarchyChildren",
     "HierarchyChildrenLevel",
+    "HierarchyChildrenLiteralHint",
     "HierarchyChildrenOrderByItem",
     "HierarchyChildrenOrderByItemField",
     "HierarchyCursorStaleError",

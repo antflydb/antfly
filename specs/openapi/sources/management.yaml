@@ -1425,6 +1425,10 @@
           },
           "artifact": {
             "$ref": "#/components/schemas/ArtifactBinding"
+          },
+          "schema_plan": {
+            "$ref": "#/components/schemas/SubstringSchemaPlan",
+            "x-go-type-skip-optional-pointer": false
           }
         }
       },
@@ -1715,6 +1719,33 @@
               "failed",
               "ready"
             ]
+          }
+        }
+      },
+      "SubstringSchemaPlan": {
+        "type": "object",
+        "required": [
+          "changed_fields"
+        ],
+        "properties": {
+          "changed_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "full_text_rebuild_candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "if_match": {
+            "type": "string"
+          },
+          "schema": {
+            "type": "object",
+            "additionalProperties": true
           }
         }
       }

@@ -156,13 +156,27 @@ func (p *Publisher) EnsureProfileTable(ctx context.Context, table string, source
 	if status, ok := err.(*PublishHTTPError); !ok || status.Status != 404 {
 		return err
 	}
+	config, err := SourceTableConfigForSources(table, sources)
+	if err != nil {
+		return err
+	}
+	_, err = p.call(ctx, "POST", tablePath(table), config)
+	if status, ok := err.(*PublishHTTPError); ok && status.Status == http.StatusConflict {
+		// A concurrent creator may have won. Reconciliation checks its schema.
+		_, err = p.call(ctx, "GET", tablePath(table), nil)
+	}
+	return err
+}
+
+// SourceTableConfigForSources combines known field requirements for a shared destination.
+func SourceTableConfigForSources(table string, sources []Source) (map[string]any, error) {
 	var fields []string
 	for _, source := range sources {
 		if source.Table != table || source.Processing == nil {
 			continue
 		}
 		if err := ValidateProcessing(source.Processing); err != nil {
-			return err
+			return nil, err
 		}
 		fields = append(fields, source.Processing.SubstringFields...)
 	}
@@ -172,18 +186,13 @@ func (p *Publisher) EnsureProfileTable(ctx context.Context, table string, source
 		fields = slices.Compact(fields)
 		schema, err := planSubstringSchema(config["schema"].(map[string]any), fields)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if schema.Schema != nil {
 			config["schema"] = schema.Schema
 		}
 	}
-	_, err = p.call(ctx, "POST", tablePath(table), config)
-	if status, ok := err.(*PublishHTTPError); ok && status.Status == http.StatusConflict {
-		// A concurrent creator may have won. Reconciliation checks its schema.
-		_, err = p.call(ctx, "GET", tablePath(table), nil)
-	}
-	return err
+	return config, nil
 }
 func (p *Publisher) Batch(ctx context.Context, table string, inserts map[string]any, deletes []string) error {
 	// Catalog publication and retirement use live queries on Lite. An index

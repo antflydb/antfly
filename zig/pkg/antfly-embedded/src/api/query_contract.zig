@@ -11919,6 +11919,11 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
         if (children.parent_id.len != 0) alloc.free(@constCast(children.parent_id));
         freeOwnedStringSlice(alloc, children.parent_ids);
         if (children.artifact_name) |name| alloc.free(@constCast(name));
+        if (children.literal_hint) |hint| {
+            alloc.free(hint.index);
+            alloc.free(hint.field);
+            alloc.free(hint.contains);
+        }
     }
     if (req.resolved_doc_filter_owned) {
         if (req.resolved_doc_filter) |ptr| db_mod.doc_filter_wire.destroyResolvedDocFilter(alloc, ptr);
@@ -13087,7 +13092,7 @@ fn applyPublicHierarchyControls(
             if (!member and !std.mem.eql(u8, level.string, "unit")) return error.UnsupportedQueryRequest;
             const artifact = value.object.get("artifact");
             if (member) {
-                if (value.object.count() != 3 or artifact == null or artifact.? != .string or artifact.?.string.len == 0) return error.InvalidQueryRequest;
+                if (value.object.count() != @as(usize, 3) + @intFromBool(value.object.contains("literal_hint")) or artifact == null or artifact.? != .string or artifact.?.string.len == 0) return error.InvalidQueryRequest;
             } else if (value.object.count() != 2) return error.InvalidQueryRequest;
             const parent_level = parent.object.get("level") orelse return error.InvalidQueryRequest;
             const parent_id = parent.object.get("id");
@@ -13117,6 +13122,20 @@ fn applyPublicHierarchyControls(
                     .level = .unit,
                 };
             };
+            if (value.object.get("literal_hint")) |hint| {
+                if (hint != .object or hint.object.count() != 3) return error.InvalidQueryRequest;
+                const index = hint.object.get("index") orelse return error.InvalidQueryRequest;
+                const field = hint.object.get("field") orelse return error.InvalidQueryRequest;
+                const literal = hint.object.get("contains") orelse return error.InvalidQueryRequest;
+                if (index != .string or field != .string or literal != .string) return error.InvalidQueryRequest;
+                const parsed_hint: db_mod.types.MemberLiteralHint = .{ .index = index.string, .field = field.string, .contains = literal.string };
+                if (!parsed_hint.valid()) return error.InvalidQueryRequest;
+                const index_copy = try alloc.dupe(u8, index.string);
+                errdefer alloc.free(index_copy);
+                const field_copy = try alloc.dupe(u8, field.string);
+                errdefer alloc.free(field_copy);
+                req.hierarchy_children.?.literal_hint = .{ .index = index_copy, .field = field_copy, .contains = try alloc.dupe(u8, literal.string) };
+            }
         } else if (std.mem.eql(u8, key, "ancestors")) {
             if (value != .object or value.object.count() == 0) return error.InvalidQueryRequest;
             var ancestor_it = value.object.iterator();
@@ -21069,6 +21088,24 @@ test "hierarchy validation diagnostics name required fields and stay request sco
     inner_binding.deinit();
     try std.testing.expectEqualStrings("/hierarchy/group_by/matches/fields", takeValidationDiagnostic().?.pointer);
     try std.testing.expect(takeValidationDiagnostic() == null);
+}
+
+test "member literal hint survives a worker round trip without admitting the parent" {
+    const a = std.testing.allocator;
+    const body =
+        \\{"hierarchy":{"children":{"parent":{"level":"source","id":"doc"},"level":"member","artifact":"units","literal_hint":{"index":"unit_text","field":"text","contains":"Needle"}}},"fields":["text"],"order_by":[{"field":"_hierarchy.position"}]}
+    ;
+    var parsed = try parseQueryRequest(a, null, "docs", body);
+    defer parsed.deinit(a);
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, parsed.req);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    const hint = worker.req.hierarchy_children.?.literal_hint.?;
+    try std.testing.expectEqualStrings("unit_text", hint.index);
+    try std.testing.expectEqualStrings("text", hint.field);
+    try std.testing.expectEqualStrings("Needle", hint.contains);
+    try std.testing.expect(!worker.req.hierarchy_parent_admitted);
 }
 
 test "native member traversal requires producer and private parent admission" {

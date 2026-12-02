@@ -21,17 +21,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
 // SubstringSchemaPlan describes a table-level schema change. Schema is the
 // complete proposed schema and is absent when the existing mapping suffices.
-type SubstringSchemaPlan struct {
-	ChangedFields             []string       `json:"changed_fields"`
-	FullTextRebuildCandidates []string       `json:"full_text_rebuild_candidates,omitempty"`
-	IfMatch                   string         `json:"if_match,omitempty"`
-	Schema                    map[string]any `json:"schema,omitempty"`
-}
+type SubstringSchemaPlan = management.SubstringSchemaPlan
 
 // PlanSubstringSchema preserves existing lexical analyzers and unrelated
 // declarations. Work on a deep copy so preview and failed plans are read-only.
@@ -93,8 +91,16 @@ func applySubstringFields(next map[string]any, fields []string) (SubstringSchema
 	if len(plan.ChangedFields) > 0 {
 		slices.Sort(plan.ChangedFields)
 		// The public schema update endpoint assigns the next version.
-		if version, ok := next["version"].(json.Number); ok {
-			plan.IfMatch = fmt.Sprintf(`"schema-%s"`, version)
+		if raw, exists := next["version"]; exists {
+			version, ok := raw.(json.Number)
+			if !ok {
+				return SubstringSchemaPlan{}, fmt.Errorf("table schema version must be an unsigned 32-bit integer")
+			}
+			n, err := strconv.ParseUint(version.String(), 10, 32)
+			if err != nil {
+				return SubstringSchemaPlan{}, fmt.Errorf("invalid table schema version: %w", err)
+			}
+			plan.IfMatch = fmt.Sprintf(`"schema-%d"`, n)
 		}
 		delete(next, "version")
 		plan.Schema = next
@@ -275,6 +281,14 @@ func (p *Publisher) PreviewSubstringSchema(ctx context.Context, table string, fi
 	if err != nil {
 		return SubstringSchemaPlan{}, err
 	}
+	return PreviewTableSubstringSchema(raw, fields)
+}
+
+// PreviewTableSubstringSchema plans against one native table response, including its version and rebuild inventory.
+func PreviewTableSubstringSchema(raw []byte, fields []string) (SubstringSchemaPlan, error) {
+	if err := ValidateProcessing(&ProcessingDeclaration{SubstringFields: fields}); err != nil {
+		return SubstringSchemaPlan{}, err
+	}
 	var tableInfo struct {
 		Schema  map[string]any `json:"schema"`
 		Indexes map[string]struct {
@@ -283,8 +297,13 @@ func (p *Publisher) PreviewSubstringSchema(ctx context.Context, table string, fi
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if err = dec.Decode(&tableInfo); err != nil {
+	if err := dec.Decode(&tableInfo); err != nil {
 		return SubstringSchemaPlan{}, err
+	}
+	// The native schema endpoint treats an omitted generation as version zero.
+	// A change planned against an existing table always needs its strong ETag.
+	if _, exists := tableInfo.Schema["version"]; !exists && tableInfo.Schema != nil {
+		tableInfo.Schema["version"] = json.Number("0")
 	}
 	plan, err := applySubstringFields(tableInfo.Schema, fields)
 	if err != nil {

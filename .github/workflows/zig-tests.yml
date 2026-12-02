@@ -2130,6 +2130,12 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Verify source SDK ingestion and durable recipe restart
         run: python scripts/ci/check_source_native.py --no-build --binary zig/zig-out/bin/antfly
+      - name: Publish and grep Sources v3 rows on Lite
+        env:
+          ANTFLY_SOURCE_SMOKE_ENGINE: lite
+          ANTFLY_SOURCES_E2E_RECORDS: "8"
+          ANTFLY_SOURCE_SMOKE_TESTS: '^TestLocalAntflySourcePipeline$'
+        run: bash scripts/smoke_native_sources.sh
 
   better-auth:
     if: >-

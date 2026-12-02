@@ -422,8 +422,12 @@ table. The sources schema planner keeps the existing `simple` word analyzer
 and adds a substring representation for `text`. The OCR and transcription
 recipes, artifact IDs, and grep bindings stay the same.
 
-For an existing table, preview the full proposed schema and its current
-full-text indexes using the same instance credentials as `load`:
+For an existing populated table, use a database build containing
+[Antfly #1950](https://github.com/antflydb/antfly/pull/1950) for automatic
+rebuilds of named full-text indexes after the schema change. Earlier builds
+can report `load_failure` even when the indexed and target revisions match.
+Preview the proposed schema and affected indexes with the instance
+credentials used by `load`.
 
 ```sh
 ./grepstein plan-search --url "$ANTFLY_URL" --table "$PDF_TABLE"
@@ -439,8 +443,10 @@ can add postings for words already indexed in pages or segments. Allow disk
 space for the old and new generations during migration. Existing published
 units supply the text for rebuilding. Check index readiness separately before
 requiring indexed queries. The substring mapping accelerates eligible database
-predicates. The current grep CLI can still read every published member for an
-exhaustive match or count.
+predicates. For a single case-sensitive fixed string, grep can ask the server to skip
+members that cannot match at the retained snapshot. It checks the returned
+text locally. Older servers and unsupported search modes use ordinary member
+traversal. An incomplete OCR coverage report still applies to the result.
 
 On a local sample of 64 published pages and three transcript segments, the
 first rare-literal query verified one member with substring postings and all
