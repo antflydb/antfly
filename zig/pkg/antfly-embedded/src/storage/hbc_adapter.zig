@@ -28026,6 +28026,34 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
         try Fixture.checkpoint(&idx, .full);
         try std.testing.expect(idx.nativePostingBaseHasVectors());
+        {
+            // Simulate eight small physical updates at one applied sequence.
+            const original = idx.retainCurrentExperimentalPostingReadGeneration().?;
+            defer original.release();
+            const base_bytes = experimentalPostingRootState(original).?.retained_segments[0].bytes().ptr;
+            for (0..managedPostingMaxDeltaSegments) |i| {
+                try idx.beginExperimentalPostingMutationCapture();
+                var txn = try idx.beginWriteTxn();
+                defer txn.abort();
+                try idx.putMetadata(&txn, 1, if (i % 2 == 0) "changed" else "document");
+                try idx.finishWriteTxn(&txn);
+                try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+                try Fixture.checkpoint(&idx, .delta);
+            }
+            try std.testing.expectEqual(managedPostingMaxDeltaSegments, idx.experimental_posting_write_store.?.deltaSegmentCount());
+            const cut = idx.retainCurrentExperimentalPostingReadGeneration().?;
+            defer cut.release();
+            try std.testing.expect(!shouldFoldPostingSuffix(experimentalPostingRootState(cut), managedPostingMaxDeltaSegments, managedPostingCheckpointHardWalBytes));
+            try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, null));
+            const build = idx.experimental_posting_checkpoint_build.?;
+            try std.testing.expectEqual(ExperimentalPostingCheckpointKind.compact_deltas, build.kind);
+            build.awaitCompletion();
+            try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
+            const installed = idx.retainCurrentExperimentalPostingReadGeneration().?;
+            defer installed.release();
+            try std.testing.expectEqual(base_bytes, experimentalPostingRootState(installed).?.retained_segments[0].bytes().ptr);
+            try std.testing.expectEqual(@as(usize, 1), idx.experimental_posting_write_store.?.deltaSegmentCount());
+        }
 
         try idx.beginExperimentalPostingMutationCapture();
         try idx.delete(1);
@@ -28036,24 +28064,14 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try Fixture.insert(&idx, 4);
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
         try Fixture.checkpoint(&idx, .delta);
-        // Physical maintenance can publish repeatedly at one applied sequence.
-        for (2..managedPostingMaxDeltaSegments) |_| {
-            try idx.beginExperimentalPostingMutationCapture();
-            try idx.delete(4);
-            try Fixture.insert(&idx, 4);
-            try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
-            try Fixture.checkpoint(&idx, .delta);
-        }
-        try std.testing.expectEqual(managedPostingMaxDeltaSegments, idx.experimental_posting_write_store.?.deltaSegmentCount());
+        try std.testing.expectEqual(@as(usize, 3), idx.experimental_posting_write_store.?.deltaSegmentCount());
 
         var pinned = try idx.beginReadTxn();
         defer pinned.abort();
         const before = idx.retainCurrentExperimentalPostingReadGeneration().?;
         defer before.release();
         const retained_base = experimentalPostingRootState(before).?.retained_segments[0].bytes().ptr;
-        try std.testing.expect(!shouldFoldPostingSuffix(experimentalPostingRootState(before).?, managedPostingMaxDeltaSegments, managedPostingCheckpointHardWalBytes));
-        try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, null));
-        try std.testing.expectEqual(ExperimentalPostingCheckpointKind.compact_deltas, idx.experimental_posting_checkpoint_build.?.kind);
+        try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .compact_deltas));
         // Deterministic handoff gate: the source commit below must not race
         // publication and accidentally skip the staged-reader/rebase checks.
         idx.experimental_posting_checkpoint_build.?.awaitCompletion();
