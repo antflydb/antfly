@@ -8303,8 +8303,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
         },
-        // Native arm64 macOS Debug reached 11.89 GB with Zig 0.17.
-        .max_rss = @as(usize, if (target.result.os.tag == .macos and target.result.cpu.arch == .aarch64 and optimize == .debug) 14 else 10) * 1024 * 1024 * 1024,
+        .max_rss = @import("runtime_memory.zig").testCompileMaxRss("storage-engine-tests", b.graph.host.result, target.result, optimize, 10 * 1024 * 1024 * 1024),
     });
     unit_storage_engine_tests.step.dependOn(&unit_storage_shard_audit.step);
     const run_unit_storage_engine_tests = b.addRunArtifact(unit_storage_engine_tests);

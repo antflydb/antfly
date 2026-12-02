@@ -5132,6 +5132,7 @@ pub const DB = struct {
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
         errdefer source.deinit();
+        source.capacity_source = self.capacity_source;
         if (!external_read) source.enableBackgroundCollection();
         source.ann_reference_root = try std.fs.path.join(source.alloc, &.{ self.core.index_manager.base_path, "vector-blocks" });
         self.source_vector_storage = native;
@@ -70050,6 +70051,44 @@ test "db inherits the resource manager capacity source" {
     const observed = try source.current();
     try std.testing.expectEqual(@as(?u64, 1234), observed.available_bytes);
     try std.testing.expectEqual(@as(?u64, 5678), observed.capacity_bytes);
+}
+
+test "source vector sync and maintenance honor the DB capacity source" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("source-capacity");
+    defer tmp.cleanup();
+    var available: ?u64 = null;
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{
+        .capacity_source = .{ .ptr = &available, .domain_id = 71, .observe = struct {
+            fn observe(ptr: *anyopaque) !resource_manager_mod.CapacityObservation {
+                const bytes: *?u64 = @ptrCast(@alignCast(ptr));
+                return .{ .available_bytes = bytes.* orelse return error.CapacityProbeFailed };
+            }
+        }.observe },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    const source = db.local_execution.source_vectors.load(.acquire).?;
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
+    defer alloc.free(artifact);
+    const reference = try @import("../artifact_payload.zig").Reference.forArtifact("model", artifact);
+    const store = source.interface();
+    try store.vtable.prepare(store.ptr, &.{.{ .reference = reference, .artifact = artifact }});
+    // Sync durably checkpoints the WAL while the optional base waits for space.
+    const base = source.opened.store.manifest.?.base_generation;
+    try db.sync(false);
+    try std.testing.expectEqual(base, source.opened.store.manifest.?.base_generation);
+    try std.testing.expect(!source.opened.store.wal_has_mutations);
+    try std.testing.expectEqual(true, source.consolidation_requested.load(.acquire));
+    try std.testing.expectError(error.CapacityProbeFailed, db.runSourceVectorConsolidation());
+    available = 0;
+    try std.testing.expectError(error.CapacityUnavailable, db.runSourceVectorConsolidation());
+    available = std.math.maxInt(u64);
+    try db.runSourceVectorConsolidation();
+    try std.testing.expect(source.opened.store.manifest.?.base_generation > base);
+    try std.testing.expectEqual(@as(u64, 0), db.core.index_manager.resource_manager.?.capacityStats().reserved_bytes);
 }
 
 test "db repair capacity treats unsupported observation as accounting only" {
