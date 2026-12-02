@@ -8809,7 +8809,15 @@ export interface components {
             /** @enum {boolean} */
             retryable: false;
         };
-        QueryConflictError: components["schemas"]["HierarchyCursorStaleError"] | components["schemas"]["TopologyChangedError"] | components["schemas"]["DocumentArtifactPublicationFailedError"];
+        /** @description The retained snapshot can no longer serve this continuation. Restart the scan without its snapshot or cursor. */
+        RetainedQuerySnapshotUnavailableError: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            error: "retained_query_snapshot_unavailable";
+        };
+        QueryConflictError: components["schemas"]["HierarchyCursorStaleError"] | components["schemas"]["RetainedQuerySnapshotUnavailableError"] | components["schemas"]["TopologyChangedError"] | components["schemas"]["DocumentArtifactPublicationFailedError"];
         /** @description A requested hierarchy grouping level cannot represent every member because at least one selected source lacks durable document-unit identity. */
         UnsupportedHierarchyGroupingError: {
             /**
@@ -34532,7 +34540,7 @@ export interface components {
                 "application/json": components["schemas"]["HierarchyCursorStaleError"];
             };
         };
-        /** @description The query's pinned hierarchy or table topology changed, or a requested source artifact failed publication */
+        /** @description The retained query snapshot is unavailable, the pinned hierarchy or table topology changed, or a requested source artifact failed publication */
         QueryConflict: {
             headers: {
                 [name: string]: unknown;

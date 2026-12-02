@@ -416,6 +416,11 @@ pub const Runtime = struct {
         var operation_scope: operation.Scope = undefined;
         try operation.enterInto(self.default_backend, graph, borrowed_operation, if (options.region_execution_profile != null or (if (options.prepared_routes) |routes| routes.pool.requiresManagedExecution() else false)) .managed else .legacy_unknown_frame, &operation_scope);
         errdefer operation_scope.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        if (options.prepared_routes) |routes| if (routes.pool.requires_region_cleanup_epoch) {
+            var epoch = (try operation_scope.retainCleanupEpoch()) orelse return error.BackendOperationCleanupUnavailable;
+            defer epoch.release();
+            if (try epoch.isSealed()) return error.RetirementEpochSealed;
+        };
         const transfer_audit = @import("transfer_audit.zig");
         var audit = transfer_audit.Audit{ .forbid_activation_readbacks = options.activation_readbacks == .forbidden };
         const auditing = options.collect_partition_stats or audit.forbid_activation_readbacks;

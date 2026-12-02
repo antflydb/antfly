@@ -66,13 +66,15 @@ pub const Layout = struct {
         const h = try std.math.mul(usize, try std.math.mul(usize, rows, hidden), 2);
         const wide = try std.math.mul(usize, try std.math.mul(usize, rows, intermediate), 2);
         const lengths = [9]usize{ h, try std.math.mul(usize, h, 3), h, h, h, h, h, wide, workspace };
-        var result = Layout{ .offsets = undefined, .lengths = lengths, .bytes = 0 };
-        for (lengths, 0..) |length, index| {
-            result.bytes = (try std.math.add(usize, result.bytes, 255)) & ~@as(usize, 255);
-            result.offsets[index] = result.bytes;
-            result.bytes = try std.math.add(usize, result.bytes, length);
-        }
-        return result;
+        // RoPE needs packed QKV and its three outputs simultaneously (6H).
+        // Attention, the residual, and the 4H FFN reuse those same ranges
+        // after the last consumer has been enqueued on the execution stream.
+        const end = 6 * h;
+        return .{
+            .offsets = .{ 4 * h, 0, 3 * h, 4 * h, 5 * h, h, 5 * h, 0, end },
+            .lengths = lengths,
+            .bytes = try std.math.add(usize, end, workspace),
+        };
     }
 
     fn regions(self: Layout, arena: buffer.DeviceBuffer) ![9]buffer.DeviceBuffer {
@@ -241,11 +243,18 @@ pub const Module = struct {
 
 test "LightOnOCR3 BF16 vision layout keeps aligned disjoint scratch and bounded shapes" {
     const layout = try Layout.init(2592, 1024, 4096, 12345);
-    for (layout.offsets, 0..) |offset, i| {
-        try std.testing.expectEqual(@as(usize, 0), offset % 256);
-        if (i != 0) try std.testing.expect(offset >= layout.offsets[i - 1] + layout.lengths[i - 1]);
+    const h = layout.lengths[0];
+    try std.testing.expectEqual(6 * h + 12345, layout.bytes);
+    for (layout.offsets) |offset| try std.testing.expectEqual(@as(usize, 0), offset % 256);
+    const regions = try layout.regions(.{ .ptr = 4096, .len = layout.bytes });
+    try std.testing.expectError(error.InvalidShape, layout.regions(.{ .ptr = 4096, .len = layout.bytes - 1 }));
+    // These are all concurrently live inputs and outputs at each dispatch.
+    for ([_][]const usize{ &.{ 0, 1 }, &.{ 1, 2, 3, 4 }, &.{ 2, 3, 4, 5, 8 }, &.{ 0, 6, 7 } }) |live| {
+        for (live, 0..) |a, i| for (live[i + 1 ..]) |b|
+            try disjoint(regions[a], regions[a].len, regions[b], regions[b].len);
     }
-    try std.testing.expectEqual(layout.offsets[8] + 12345, layout.bytes);
+    // Output projection uses only the first H bytes of the retired QKV.
+    for ([_]usize{ 5, 6 }) |peer| try disjoint(regions[1], h, regions[peer], h);
     try std.testing.expectError(error.InvalidShape, Layout.init(65537, 1024, 4096, 0));
     try std.testing.expectError(error.InvalidShape, Layout.init(1, 1024, 3072, 0));
     try std.testing.expectError(error.Overflow, Layout.init(1, 1024, 4096, std.math.maxInt(usize)));

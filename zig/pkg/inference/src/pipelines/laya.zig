@@ -1738,7 +1738,7 @@ fn packedLayaRotationCapacityCase(session: Session, cfg: model.Config, row: tree
     const original_amounts = source.permit.?.lease.?.amounts;
     const before = session.run_admission.?.controller.snapshot();
     const actual_sink = source.cleanup.retained_sink.?;
-    var guards: [64]sink.Guard = undefined;
+    var guards: [sink.epoch_capacity]sink.Guard = undefined;
     var count: usize = 0;
     defer for (guards[0..count]) |*guard| guard.finish();
     var exhausted = false;

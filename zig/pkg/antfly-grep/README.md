@@ -903,6 +903,14 @@ uncertain without invalidating the retained scan. Status observations are not
 snapshot-bound coverage certificates. Authorization failures, unknown readiness,
 changed definitions and invalid snapshots remain errors.
 
+In a local table binding, optional `tables[].streams[].location_projection` lists paths
+relative to each artifact stream’s `location_field` (default `provenance`).
+For example, `["page_number", "page_label"]` requests just those nested fields
+and keeps them together in the match’s `source.location` object. Omitting the
+projection requests the full location. Choose the fields your consumer uses;
+full OCR layout geometry can be much larger than the matched text.
+`--trace` reports indexed page sizes, response sizes and status codes on stderr.
+
 After a quiet-mode match, grep stops fetching content but checks readiness for
 remaining selected artifact streams within the request budget. A gap or unknown
 readiness still exits 2; cancellation stops further checks.

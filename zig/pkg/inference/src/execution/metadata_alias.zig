@@ -148,14 +148,16 @@ pub fn logicalBytes(shape: Shape) ?usize {
     if ((shape.dtype != .f32 and shape.dtype != .i32 and shape.dtype != .i64) or shape.rank() > 8) return null;
     const count = shape.numElements() orelse return null;
     if (count <= 0) return null;
-    return std.math.mul(usize, @intCast(count), shape.dtype.byteSize()) catch null;
+    return std.math.mul(usize, std.math.cast(usize, count) orelse return null, shape.dtype.byteSize()) catch null;
 }
 pub fn readableBytes(shape: Shape, strides: Strides) ?usize {
     if (logicalBytes(shape) == null or strides.rank != shape.rank()) return null;
     var last: usize = 0;
     for (shape.dims[0..shape.rank()], strides.asSlice()) |dimension, stride| {
         if (dimension <= 0 or stride < 0) return null;
-        const extent = std.math.mul(usize, @intCast(dimension - 1), @intCast(stride)) catch return null;
+        if (dimension == 1) continue;
+        const step = std.math.cast(usize, stride) orelse return null;
+        const extent = std.math.mul(usize, @intCast(dimension - 1), step) catch return null;
         last = std.math.add(usize, last, extent) catch return null;
     }
     return std.math.mul(usize, std.math.add(usize, last, 1) catch return null, shape.dtype.byteSize()) catch null;
@@ -200,7 +202,9 @@ test "affine reshape declines strided input and malformed layouts" {
     try std.testing.expect(plan.apply(source) == null);
     try std.testing.expect(readableBytes(shape, Strides.init(&.{ -1, 1 })) == null);
     try std.testing.expect(readableBytes(shape, Strides.init(&.{ std.math.maxInt(i64), std.math.maxInt(i64) })) == null);
-    try std.testing.expect(readableBytes(Shape.init(.i64, &.{3}), Strides.init(&.{1})) == null);
+    try std.testing.expectEqual(@as(?usize, 24), readableBytes(Shape.init(.i64, &.{3}), Strides.init(&.{1})));
+    try std.testing.expectEqual(@as(?usize, 12), readableBytes(Shape.init(.i32, &.{ 1, 3 }), Strides.init(&.{ std.math.maxInt(i64), 1 })));
+    try std.testing.expect(readableBytes(Shape.init(.f16, &.{3}), Strides.init(&.{1})) == null);
 }
 
 test "affine lowering declines inconsistent static target attributes" {

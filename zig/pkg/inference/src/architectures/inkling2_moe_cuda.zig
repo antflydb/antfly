@@ -86,9 +86,10 @@ pub const ScratchBytes = struct {
     routed: usize,
 };
 
-fn request(format: cuda.Format, text: checkpoint.TextConfig, rows: u32) cuda.FfnRequest {
+fn request(format: cuda.Format, text: checkpoint.TextConfig, rows: u32, precision: ActivationPrecision) cuda.FfnRequest {
     return .{
         .format = format,
+        .activation_precision = precision,
         .input = .{},
         .logits = .{},
         .router_bias = .{},
@@ -107,8 +108,8 @@ fn request(format: cuda.Format, text: checkpoint.TextConfig, rows: u32) cuda.Ffn
     };
 }
 
-pub fn scratchBytes(format: cuda.Format, text: checkpoint.TextConfig, rows: u32) !ScratchBytes {
-    const routed = try cuda.ffnScratchBytes(request(format, text, rows));
+pub fn scratchBytes(format: cuda.Format, text: checkpoint.TextConfig, rows: u32, precision: ActivationPrecision) !ScratchBytes {
+    const routed = try cuda.ffnScratchBytes(request(format, text, rows, precision));
     return .{ .logits = @as(usize, rows) * text.n_routed_experts * @sizeOf(f32), .routed = routed };
 }
 
@@ -135,9 +136,9 @@ pub const Forward = struct {
         output: DeviceBuffer,
         scratch: Scratch,
     ) !void {
-        const amounts = try scratchBytes(layer.format, text, rows);
+        const amounts = try scratchBytes(layer.format, text, rows, scratch.activation_precision);
         if (scratch.logits.len < amounts.logits or scratch.routed.len < amounts.routed) return error.InvalidShape;
-        var ffn = request(layer.format, text, rows);
+        var ffn = request(layer.format, text, rows, scratch.activation_precision);
         ffn.input = input;
         ffn.logits = scratch.logits;
         ffn.router_bias = layer.router_bias;
@@ -145,7 +146,6 @@ pub const Forward = struct {
         ffn.down = layer.down;
         ffn.output = output;
         ffn.scratch = scratch.routed;
-        ffn.activation_precision = scratch.activation_precision;
         ffn.use_pipelined_projection = scratch.use_pipelined_projection;
         if (scratch.rowwise_router) {
             // The router's scores determine discrete expert selection. Keep

@@ -209,6 +209,40 @@
     "bf16": false
   },
   {
+    "family": "projection_top1_partial",
+    "file": "projection_top1_bf16_runtime_k_rows128.ptx",
+    "entry": "projection_top1_bf16_partial_runtime_k",
+    "producer": "projection_top1_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 256,
+    "shared": 32768,
+    "hidden": 0,
+    "wide": 248320,
+    "bf16": false
+  },
+  {
+    "family": "paged_causal_prefill_f16",
+    "file": "paged_causal_prefill_f16_d256.ptx",
+    "entry": "antfly_paged_causal_prefill_f16_d256",
+    "producer": "paged_causal_prefill_f16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 73728,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
     "family": "activation_bf16",
     "file": "lighton_activation.ptx",
     "entry": "lighton_silu_up_bf16",
@@ -235,7 +269,7 @@
     "producer": "paged_attention_bf16_programs.cu",
     "exports": [
       "lighton_attention_chunks",
-      "lighton_attention_combine",
+      "antfly_paged_attention_combine_partials_d256",
       "lighton_attention_write_suffix",
       "lighton_attention_chunks128",
       "lighton_graph_advance",
@@ -281,7 +315,8 @@
       "lighton_ragged_prefix_conv",
       "lighton_ragged_recurrent_prefix_only",
       "lighton_ragged_prefix_gated_norm",
-      "lighton_decode_fused_p2"
+      "lighton_decode_fused_p2",
+      "antfly_gdn_decode_p2_device_pages"
     ],
     "nvcc_flags": [
       "--fmad=false",

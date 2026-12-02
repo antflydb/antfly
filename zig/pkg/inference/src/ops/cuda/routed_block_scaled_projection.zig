@@ -163,19 +163,37 @@ fn supportsMatvec(ctx: *const Context, r: Request) bool {
     return (packed_addresses | scales) % @alignOf(u32) == 0;
 }
 
-const Span = struct {
-    offset: usize,
-    len: usize,
+const Span = buffer.ByteSpan;
 
-    fn allocate(cursor: *usize, len: usize) !Span {
-        const offset = (try std.math.add(usize, cursor.*, 15)) & ~@as(usize, 15);
-        cursor.* = try std.math.add(usize, offset, len);
-        return .{ .offset = offset, .len = len };
+/// Q8_1 packing runs before each routed Q4_0 projection. Gate/up and
+/// down write disjoint phases of the same dense scratch on the CUDA stream.
+pub const Q8FfnLayout = struct {
+    ids: Span,
+    weights: Span,
+    encoded: Span,
+    dense: Span,
+    bytes: usize,
+
+    pub const Views = struct { ids: DeviceBuffer, weights: DeviceBuffer, encoded: DeviceBuffer, dense: DeviceBuffer };
+    pub fn bind(self: Q8FfnLayout, bank: DeviceBuffer) !Views {
+        return .{ .ids = try self.ids.view(bank), .weights = try self.weights.view(bank), .encoded = try self.encoded.view(bank), .dense = try self.dense.view(bank) };
     }
 
-    fn view(self: Span, parent: DeviceBuffer) DeviceBuffer {
-        if (self.len == 0) return .{};
-        return .{ .ptr = parent.ptr + self.offset, .len = self.len, .borrowed = true };
+    pub fn plan(rows: usize, top_k: usize, hidden: usize, intermediate: usize) !Q8FfnLayout {
+        if (rows == 0 or top_k == 0 or hidden == 0 or intermediate == 0 or
+            hidden % 32 != 0 or intermediate % 32 != 0) return error.InvalidShape;
+        const routed = try std.math.mul(usize, rows, top_k);
+        const route_bytes = try std.math.mul(usize, routed, @sizeOf(u32));
+        const input_blocks = try std.math.mul(usize, rows, hidden / 32);
+        const activated_blocks = try std.math.mul(usize, routed, intermediate / 32);
+        const dense_elements = try std.math.mul(usize, routed, @max(hidden, intermediate));
+        var cursor: usize = 0;
+        const alignment = DeviceBuffer.allocation_alignment;
+        const ids = try Span.append(&cursor, route_bytes, alignment);
+        const weights = try Span.append(&cursor, route_bytes, alignment);
+        const encoded = try Span.append(&cursor, try std.math.mul(usize, @max(input_blocks, activated_blocks), 36), alignment);
+        const dense = try Span.append(&cursor, try std.math.mul(usize, dense_elements, @sizeOf(f32)), alignment);
+        return .{ .ids = ids, .weights = weights, .encoded = encoded, .dense = dense, .bytes = cursor };
     }
 };
 
@@ -190,9 +208,8 @@ const FfnLayout = struct {
     encoded: Span,
     block_scale: Span,
     outer_scale: Span,
-    gate_up: Span,
+    projected: Span,
     activated: Span,
-    down: Span,
     bytes: usize,
 
     fn plan(r: FfnRequest) !FfnLayout {
@@ -204,7 +221,7 @@ const FfnLayout = struct {
             return error.InvalidShape;
         const routed_rows = try std.math.mul(u32, r.rows, r.topk);
         if (routed_rows > 65535) return error.InvalidShape;
-        const largest = try std.math.mul(usize, routed_rows, @max(r.hidden, r.intermediate));
+        const packed_elements = if (r.activation_precision == .block_scaled) try std.math.mul(usize, routed_rows, @max(r.hidden, r.intermediate)) else 0;
         const expert_intermediate = try std.math.mul(usize, routed_rows, r.intermediate);
         const expert_hidden = try std.math.mul(usize, routed_rows, r.hidden);
         const group_rows = r.rows >= min_grouped_bf16_ffn_rows and routed_rows <= max_grouped_routes;
@@ -216,24 +233,55 @@ const FfnLayout = struct {
         var cursor: usize = 0;
         var result: FfnLayout = .{
             .routed_rows = routed_rows,
-            .ids = try Span.allocate(&cursor, @as(usize, routed_rows) * 4),
-            .route_weights = try Span.allocate(&cursor, @as(usize, routed_rows) * 4),
-            .group_count = try Span.allocate(&cursor, if (group_rows) @sizeOf(u32) else 0),
-            .groups = try Span.allocate(&cursor, if (group_rows) @as(usize, max_groups) * groupBytes(width) else 0),
+            .ids = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
+            .route_weights = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
+            .group_count = try Span.append(&cursor, if (group_rows) @sizeOf(u32) else 0, 16),
+            .groups = try Span.append(&cursor, if (group_rows) @as(usize, max_groups) * groupBytes(width) else 0, 16),
             .group_width = width,
-            .group_metadata = try Span.allocate(&cursor, if (group_rows and width == routes_per_large_group) 2 * @as(usize, r.experts + 1) * @sizeOf(u32) else 0),
-            .encoded = try Span.allocate(&cursor, if (fp4) largest / 2 else largest),
-            .block_scale = try Span.allocate(&cursor, largest / group),
-            .outer_scale = try Span.allocate(&cursor, if (fp4) @as(usize, routed_rows) * 4 else 0),
-            .gate_up = try Span.allocate(&cursor, try std.math.mul(usize, expert_intermediate, 4)),
-            .activated = try Span.allocate(&cursor, try std.math.mul(usize, expert_intermediate, 2)),
-            .down = try Span.allocate(&cursor, try std.math.mul(usize, expert_hidden, 2)),
+            .group_metadata = try Span.append(&cursor, if (group_rows and width == routes_per_large_group) 2 * @as(usize, r.experts + 1) * @sizeOf(u32) else 0, 16),
+            .encoded = try Span.append(&cursor, if (fp4) packed_elements / 2 else packed_elements, 16),
+            .block_scale = try Span.append(&cursor, packed_elements / group, 16),
+            .outer_scale = try Span.append(&cursor, if (fp4 and packed_elements != 0) @as(usize, routed_rows) * 4 else 0, 16),
+            // The activation consumes gate/up before down writes its result.
+            .projected = try Span.append(&cursor, @max(try std.math.mul(usize, expert_intermediate, 4), try std.math.mul(usize, expert_hidden, 2)), 16),
+            .activated = try Span.append(&cursor, try std.math.mul(usize, expert_intermediate, 2), 16),
             .bytes = undefined,
         };
         result.bytes = cursor;
         return result;
     }
 };
+
+test "CUDA routed expert workspace only reserves packed activations for block-scaled projections" {
+    var request: FfnRequest = .{
+        .format = .nvfp4,
+        .input = .{},
+        .logits = .{},
+        .router_bias = .{},
+        .gate_up = .{ .values = .{}, .scales = .{} },
+        .down = .{ .values = .{}, .scales = .{} },
+        .output = .{},
+        .scratch = .{},
+        .rows = 256,
+        .hidden = 2304,
+        .intermediate = 1152,
+        .experts = 128,
+        .topk = 8,
+        .route_scale = 1,
+        .gate_cap = 1,
+        .up_cap = 1,
+    };
+    for ([_]Format{ .nvfp4, .mxfp8 }) |format| {
+        request.format = format;
+        request.activation_precision = .block_scaled;
+        const quantized = try FfnLayout.plan(request);
+        request.activation_precision = .bf16;
+        const bf16 = try FfnLayout.plan(request);
+        try std.testing.expectEqual(14_196_992, bf16.bytes);
+        try std.testing.expectEqual(0, bf16.encoded.bytes + bf16.block_scale.bytes + bf16.outer_scale.bytes);
+        try std.testing.expectEqual(quantized.bytes, bf16.bytes + quantized.encoded.bytes + quantized.block_scale.bytes + quantized.outer_scale.bytes);
+    }
+}
 
 pub fn ffnScratchBytes(r: FfnRequest) !usize {
     return (try FfnLayout.plan(r)).bytes;
@@ -487,16 +535,16 @@ pub const Module = struct {
     }
 
     fn groupRoutes(self: *Module, ctx: *Context, r: FfnRequest, layout: FfnLayout, ids: DeviceBuffer) !GroupedRoutes {
-        if (self.use_single_route or !r.gate_up.interleaved or !r.down.interleaved or layout.groups.len == 0 or
+        if (self.use_single_route or !r.gate_up.interleaved or !r.down.interleaved or layout.groups.bytes == 0 or
             (r.activation_precision != .bf16 and r.rows < min_grouped_input_rows) or
             ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return .{};
-        const groups: GroupedRoutes = .{ .table = layout.groups.view(r.scratch), .count = layout.group_count.view(r.scratch), .width = layout.group_width };
+        const groups: GroupedRoutes = .{ .table = try layout.groups.view(r.scratch), .count = try layout.group_count.view(r.scratch), .width = layout.group_width };
         try self.matvec.init(ctx);
         var ptrs = [_]u64{ groups.table.ptr, groups.count.ptr, ids.ptr };
         var rows = layout.routed_rows;
         var experts = r.experts;
         if (groups.width == routes_per_large_group) {
-            const metadata = layout.group_metadata.view(r.scratch);
+            const metadata = try layout.group_metadata.view(r.scratch);
             var prefixes = metadata.ptr;
             var cursors = metadata.ptr + metadata.len / 2;
             var count_args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &prefixes, &cursors, &ptrs[2], &rows, &experts };
@@ -597,14 +645,13 @@ pub const Module = struct {
             layout.bytes,
         }, .{ 2, 4, 4, 1, 1, 4, 4, 1, 1, 4, 4, 2, 16 }, 11);
 
-        const ids = layout.ids.view(r.scratch);
-        const route_weights = layout.route_weights.view(r.scratch);
-        const encoded = layout.encoded.view(r.scratch);
-        const block_scale = layout.block_scale.view(r.scratch);
-        const outer_scale = layout.outer_scale.view(r.scratch);
-        const gate_up = layout.gate_up.view(r.scratch);
-        const activated = layout.activated.view(r.scratch);
-        const down = layout.down.view(r.scratch);
+        const ids = try layout.ids.view(r.scratch);
+        const route_weights = try layout.route_weights.view(r.scratch);
+        const encoded = try layout.encoded.view(r.scratch);
+        const block_scale = try layout.block_scale.view(r.scratch);
+        const outer_scale = try layout.outer_scale.view(r.scratch);
+        const projected = try layout.projected.view(r.scratch);
+        const activated = try layout.activated.view(r.scratch);
         try self.selectRoutes(ctx, .{
             .logits = r.logits,
             .bias = r.router_bias,
@@ -648,7 +695,7 @@ pub const Module = struct {
             .weight_block_scale = r.gate_up.scales,
             .expert_ids = ids,
             .row_outer_scale = outer_scale,
-            .output = if (swiglu != null) activated else gate_up,
+            .output = if (swiglu != null) activated else projected,
             .rows = layout.routed_rows,
             .in_dim = r.hidden,
             .out_dim = r.intermediate * 2,
@@ -675,7 +722,7 @@ pub const Module = struct {
         } else {
             try self.projectFfn(ctx, r.activation_precision, projection, quantize_request, r.gate_up, grouped, swiglu);
         }
-        var activation_ptrs = [3]u64{ activated.ptr, gate_up.ptr, route_weights.ptr };
+        var activation_ptrs = [3]u64{ activated.ptr, projected.ptr, route_weights.ptr };
         var intermediate = r.intermediate;
         var routed_rows = layout.routed_rows;
         var gate_cap = r.gate_cap;
@@ -684,7 +731,7 @@ pub const Module = struct {
             r.rows >= min_grouped_input_rows and r.intermediate == 1152;
         if (fuse and !fused_gate_up) {
             try self.matvec.init(ctx);
-            var ptrs = [_]u64{ encoded.ptr, block_scale.ptr, outer_scale.ptr, gate_up.ptr, route_weights.ptr, ids.ptr, r.down.amax.ptr, r.down.denominator.ptr };
+            var ptrs = [_]u64{ encoded.ptr, block_scale.ptr, outer_scale.ptr, projected.ptr, route_weights.ptr, ids.ptr, r.down.amax.ptr, r.down.denominator.ptr };
             var fused_args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &ptrs[6], &ptrs[7], &experts, &gate_cap, &up_cap };
             try self.matvec.launch(ctx, if (fp4) .activate_nvfp4_1152 else .activate_mxfp8_1152, layout.routed_rows, 1, if (fp4) 256 else threads, &fused_args);
         } else if (!fused_gate_up and swiglu == null) {
@@ -701,7 +748,7 @@ pub const Module = struct {
         projection.interleaved = r.down.interleaved;
         projection.weight = r.down.values;
         projection.weight_block_scale = r.down.scales;
-        projection.output = down;
+        projection.output = projected;
         projection.in_dim = r.intermediate;
         projection.out_dim = r.hidden;
         if (fused_gate_up) {
@@ -709,7 +756,7 @@ pub const Module = struct {
         }
         if (fuse) try self.projectBlockScaled(ctx, projection, grouped) else try self.projectFfn(ctx, r.activation_precision, projection, quantize_request, r.down, grouped, null);
         var output = r.output.ptr;
-        var routed_output = down.ptr;
+        var routed_output = projected.ptr;
         var hidden = r.hidden;
         var rows = r.rows;
         var combine_args = [_]?*anyopaque{ &output, &routed_output, &hidden, &rows, &topk };

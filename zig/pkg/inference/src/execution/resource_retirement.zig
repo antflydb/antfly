@@ -183,6 +183,20 @@ pub const BackendPreparation = struct {
     backing_capacity: usize,
     scope_storage: ?[]Scope = null,
     metal_arena: ?*anyopaque = null,
+    /// Exact requested storage beyond an existing Charge for one Metal
+    /// physical bank, matching prepareBackendMetadata(.metal, 1, 1).
+    pub fn metalBackingMetadataBytes() !usize {
+        if (comptime !@import("build_options").enable_metal) return error.UnsupportedAdditionalStorageBackend;
+        const Arena = struct {
+            extern fn antfly_metal_retirement_arena_requested_bytes(output_capacity: usize, origin_capacity: usize) usize;
+        };
+        // One output may own three MetalTensor handles. The native arena
+        // query also counts its frame witnesses and Objective-C instances.
+        const arena = Arena.antfly_metal_retirement_arena_requested_bytes(3, 1);
+        if (arena == 0) return error.InvalidResourceRetirement;
+        return std.math.add(usize, (try PreparedCharge.requestedMetadataBytes(1)) - @sizeOf(Charge), arena);
+    }
+
     pub fn prepare(allocator: std.mem.Allocator, kind: ?@import("../graph/backend_contracts.zig").BackendKind, output_capacity: usize, origin_capacity: usize) !BackendPreparation {
         if (origin_capacity == 0) return error.PreparedOriginCapacityExceeded;
         const backing_capacity = if (kind == .metal) try std.math.mul(usize, output_capacity, 3) else output_capacity;

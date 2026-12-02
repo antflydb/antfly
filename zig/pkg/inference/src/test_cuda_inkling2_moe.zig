@@ -123,7 +123,7 @@ test "CUDA Inkling 2 loads and executes both resident MoE formats" {
     for ([_]usize{ 0, 20 }) |number| {
         var layer = try moe.Layer.load(&ctx, &source, &staging, number);
         defer layer.deinit(&ctx);
-        const sizes = try moe.scratchBytes(layer.format, config, 2);
+        const sizes = try moe.scratchBytes(layer.format, config, 2, .block_scaled);
         var logits = try buffer.DeviceBuffer.alloc(&ctx, sizes.logits);
         defer logits.free(&ctx);
         var scratch = try buffer.DeviceBuffer.alloc(&ctx, sizes.routed);

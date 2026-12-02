@@ -96,6 +96,15 @@ pub const Prepared = struct {
         return std.math.add(usize, owned, options.consumer_metadata_bytes);
     }
 
+    fn metadataBytesFor(requirements: []const Requirement, options: AdditionalOptions) !usize {
+        const base_bytes = try additionalMetadataBytes(requirements.len, options);
+        var metal_entries: usize = 0;
+        for (requirements) |required| metal_entries += @intFromBool(required.backend == .metal);
+        if (metal_entries == 0) return base_bytes;
+        const metal_bytes = try std.math.mul(usize, metal_entries, try retirement.BackendPreparation.metalBackingMetadataBytes());
+        return std.math.add(usize, base_bytes, metal_bytes);
+    }
+
     /// Full new quota beside the actual original run/PAGE. PRECONDITION: all
     /// numerical/provider/Model/cohort lanes are released. Empty work allocates
     /// nothing. Only the pure Domain survives: no Model, primary-lease pointer,
@@ -119,19 +128,23 @@ pub const Prepared = struct {
         defer if (domain_owned) domain.release();
         var physical = memory.AdmissionAmounts{};
         for (requirements) |required| {
-            // Metal preparation additionally allocates opaque SDK retirement
-            // arena metadata. It keeps the original constructor until that
-            // backend supplies an exact separately funded metadata profile.
-            if (required.bytes == 0 or (required.backend != .native and required.backend != .cuda)) return error.UnsupportedAdditionalStorageBackend;
-            if (required.backend == .cuda and policy.backend_class != .gpu) return error.ForeignAdmissionDomain;
+            if (required.bytes == 0) return error.UnsupportedAdditionalStorageBackend;
+            switch (required.backend) {
+                .native => {},
+                .cuda, .metal => {
+                    if (required.backend == .metal and (!@import("build_options").enable_metal or session.backend() != .metal)) return error.UnsupportedAdditionalStorageBackend;
+                    if (policy.backend_class != .gpu) return error.ForeignAdmissionDomain;
+                },
+                else => return error.UnsupportedAdditionalStorageBackend,
+            }
             if (required.backend == .native or required.class == .host_workspace)
                 physical.host_scratch_bytes = try std.math.add(usize, physical.host_scratch_bytes, required.bytes)
             else
                 physical.backend_scratch_bytes = try std.math.add(usize, physical.backend_scratch_bytes, required.bytes);
         }
-        // These paths allocate exactly Set+Entry array+one Charge per entry.
-        // BackingOwner is embedded in Entry; Domain pins allocate no object.
-        const metadata_bytes = try additionalMetadataBytes(requirements.len, options);
+        // The additional lease covers the cold bank records and each
+        // backend's actual retirement metadata through its last witness.
+        const metadata_bytes = try metadataBytesFor(requirements, options);
         const extra = try physical.merge(.{ .host_scratch_bytes = metadata_bytes });
         const floor = try primary.amounts.merge(extra);
         // Intrinsic complete-request denial precedes partial acquisitions;
@@ -476,6 +489,7 @@ const AdditionalFixture = if (@import("builtin").is_test) struct {
     releases: usize = 0,
     violation: bool = false,
     model_closed: bool = false,
+    receiver: @import("../backends/backends.zig").BackendType = .cuda,
     fn outside(self: *@This()) void {
         const gate = self.gate orelse @panic("actual Model gate not installed");
         if (!gate.tryLock()) {
@@ -507,8 +521,9 @@ const AdditionalFixture = if (@import("builtin").is_test) struct {
     fn info(_: *anyopaque) []const TensorInfo {
         return &.{};
     }
-    fn backend(_: *anyopaque) @import("../backends/backends.zig").BackendType {
-        return .cuda;
+    fn backend(raw: *anyopaque) @import("../backends/backends.zig").BackendType {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return self.receiver;
     }
     fn close(raw: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
@@ -517,13 +532,13 @@ const AdditionalFixture = if (@import("builtin").is_test) struct {
     const table: sessions.Session.VTable = .{ .run = run, .inputInfo = info, .outputInfo = info, .backend = backend, .close = close };
 } else void;
 
-fn additionalStorageCase(a: std.mem.Allocator, finish_first: bool) !void {
+fn additionalStorageCase(a: std.mem.Allocator, finish_first: bool, backend: Backend) !void {
     const sessions = @import("../backends/session.zig");
     const memory = @import("../runtime/tier/memory.zig");
     const Domain = @import("../runtime/tier/admission_domain.zig").Domain;
     const domain = try Domain.create();
     defer domain.release();
-    var fixture = AdditionalFixture{};
+    var fixture = AdditionalFixture{ .receiver = if (backend == .metal) .metal else .cuda };
     try domain.controller.configureResourceBudget(.{ .context = &fixture, .try_reserve = AdditionalFixture.reserve, .retain = AdditionalFixture.retain, .release = AdditionalFixture.release });
     var model = sessions.Session.ModelLifetime{ .owner = &fixture, .destroy_fn = AdditionalFixture.close, .admission_domain = domain.pin() };
     fixture.gate = &model.execution_gate;
@@ -534,9 +549,14 @@ fn additionalStorageCase(a: std.mem.Allocator, finish_first: bool) !void {
     var primary_live = true;
     defer if (primary_live) primary.release();
     const original = primary;
-    const requirements = [_]Requirement{ .{ .backend = .cuda, .class = .activation, .bytes = 16 }, .{ .backend = .cuda, .class = .workspace, .bytes = 32 } };
+    const requirements = [_]Requirement{ .{ .backend = backend, .class = .activation, .bytes = 16 }, .{ .backend = backend, .class = .workspace, .bytes = 32 } };
     const options: Prepared.AdditionalOptions = .{ .consumer_metadata_bytes = 37 };
-    const bytes = try Prepared.additionalMetadataBytes(requirements.len, options);
+    const bytes = try Prepared.metadataBytesFor(&requirements, options);
+    if (backend == .metal) {
+        const common = try Prepared.additionalMetadataBytes(requirements.len, options);
+        try std.testing.expectEqual(common + 2 * try retirement.BackendPreparation.metalBackingMetadataBytes(), bytes);
+        try std.testing.expect(bytes > common);
+    }
     const before = domain.controller.snapshot();
     defer {
         // Model/primary may already have closed on the held-backing path.
@@ -560,7 +580,7 @@ fn additionalStorageCase(a: std.mem.Allocator, finish_first: bool) !void {
     defer foreign.release();
     wrong.run_admission.?.controller = &foreign.controller;
     try std.testing.expectError(error.ForeignAdmissionDomain, Prepared.prepareAdditionalWithAllocator(a, wrong, &primary, &requirements, options));
-    try std.testing.expectError(error.UnsupportedAdditionalStorageBackend, Prepared.prepareAdditionalWithAllocator(a, session, &primary, &.{.{ .backend = .metal, .class = .activation, .bytes = 4 }}, .{}));
+    if (backend != .metal) try std.testing.expectError(error.UnsupportedAdditionalStorageBackend, Prepared.prepareAdditionalWithAllocator(a, session, &primary, &.{.{ .backend = .metal, .class = .activation, .bytes = 4 }}, .{}));
     try std.testing.expectError(error.InvalidPhysicalStorageReservation, Prepared.prepareAdditionalWithAllocator(a, session, &primary, &.{}, options));
     try std.testing.expect((try Prepared.prepareAdditionalWithAllocator(a, session, &primary, &.{}, .{})) == null);
     const prepared = (try Prepared.prepareAdditionalWithAllocator(a, session, &primary, &requirements, options)) orelse return error.MissingAdditionalPreparedStorage;
@@ -579,13 +599,15 @@ fn additionalStorageCase(a: std.mem.Allocator, finish_first: bool) !void {
     defer epoch.release();
     try prepared.bindConstructionEpoch(&epoch);
     const capability = Prepared.forDispatch(prepared, .{ .controller = &domain.controller, .backend_class = .gpu });
-    const first = (try capability.reserveBacking(a, .cuda, .activation, 16)).?.owner;
+    const first_token = (try capability.reserveBacking(a, backend, .activation, 16)).?;
+    const first = first_token.owner;
+    try std.testing.expectEqual(backend == .metal, first_token.attachment != null);
     var first_live = true;
     defer if (first_live) first.release(&epoch);
-    const last = (try capability.reserveBacking(a, .cuda, .workspace, 32)).?.owner;
+    const last = (try capability.reserveBacking(a, backend, .workspace, 32)).?.owner;
     var last_live = true;
     defer if (last_live) last.release(&epoch);
-    try std.testing.expectError(error.UnpreparedPhysicalStorageReservation, capability.reserveBacking(a, .cuda, .activation, 16));
+    try std.testing.expectError(error.UnpreparedPhysicalStorageReservation, capability.reserveBacking(a, backend, .activation, 16));
     try std.testing.expect(fixture.gate.?.tryLock());
     if (finish_first) {
         prepared.finishInvocationWithBoundary(&epoch);
@@ -639,13 +661,19 @@ fn additionalStorageCase(a: std.mem.Allocator, finish_first: bool) !void {
 }
 
 test "additional prepared storage preserves actual primary and retains metadata until last current-B bank death" {
-    try additionalStorageCase(std.testing.allocator, true);
-    try additionalStorageCase(std.testing.allocator, false);
+    try additionalStorageCase(std.testing.allocator, true, .cuda);
+    try additionalStorageCase(std.testing.allocator, false, .cuda);
 }
 
 test "additional prepared storage allocator failures restore exact primary and fresh quota" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{true});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{false});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{ true, .cuda });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, additionalStorageCase, .{ false, .cuda });
+}
+
+test "Metal disjoint publication funds SDK witnesses and prepared attachment through the last bank" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    try additionalStorageCase(std.testing.allocator, true, .metal);
+    try additionalStorageCase(std.testing.allocator, false, .metal);
 }
 
 test "additional storage supplier denial after metadata and first bank restores every fresh owner" {

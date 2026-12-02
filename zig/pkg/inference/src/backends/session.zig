@@ -50,10 +50,36 @@ pub const ResidentInput = struct {
     /// Native CPU tensors share a host representation across providers.
     /// Device tensors require the exact provider context and table.
     pub fn backendCompatible(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
-        return (source.ptr == target.ptr and source.vtable == target.vtable) or
-            (source.kind() == .native and target.kind() == .native);
+        return @import("../ops/kernel_backend.zig").StageStorage.compatible(source, target);
     }
 };
+
+test "resident input accepts independent native tensors only with their canonical representation" {
+    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
+    const Context = @import("compute_context.zig").BackendContext;
+    const a = std.testing.allocator;
+    var left = try Context.init(a, .native, null);
+    defer left.deinit(a);
+    var right = try Context.init(a, .native, null);
+    defer right.deinit(a);
+    const source = left.computeBackend();
+    const target = right.computeBackend();
+    try std.testing.expect(source.ptr != target.ptr and ResidentInput.backendCompatible(&source, &target));
+    var foreign_table = source.vtable.*;
+    foreign_table.kernels = null;
+    const foreign = ops.ComputeBackend{ .ptr = source.ptr, .vtable = &foreign_table };
+    try std.testing.expectEqual(source.kind(), foreign.kind());
+    try std.testing.expect(ResidentInput.backendCompatible(&foreign, &foreign));
+    try std.testing.expect(!ResidentInput.backendCompatible(&foreign, &source));
+    try std.testing.expect(!ResidentInput.backendCompatible(&target, &foreign));
+    // Copying even the complete capability table cannot certify its tensor
+    // representation. Repoint the copied kernel identity at the impostor.
+    var copied = source.vtable.kernels.?.*;
+    copied.implementation_table = &foreign_table;
+    foreign_table.kernels = &copied;
+    try std.testing.expect(!ResidentInput.backendCompatible(&source, &foreign));
+    try std.testing.expect(!ResidentInput.backendCompatible(&foreign, &target));
+}
 
 /// Borrowed stage inputs ordered by the destination session signature.
 /// Host values are explicit uploads; resident values retain producer ownership.
@@ -289,11 +315,16 @@ pub const ResidentOutputs = struct {
         }
         for (self.outputs, 0..) |output, index| {
             const shape = try self.backend.tensorShape(output, allocator);
-            defer allocator.free(shape);
-            const values = try self.backend.toFloat32(output, allocator);
-            errdefer allocator.free(values);
+            errdefer allocator.free(shape);
+            // A known F32 activation can be gathered directly into its final
+            // contiguous host payload. Unknown outputs keep provider conversion.
+            const values = if (index < info.len and info[index].dtype == .f32) read: {
+                const count = try Tensor.denseShapeElements(shape);
+                _ = try info[index].dtype.byteCount(count);
+                break :read try self.backend.downloadFloat32(output, allocator, count);
+            } else try self.backend.toFloat32(output, allocator);
             const name = if (index < info.len) info[index].name else "";
-            result[index] = try Tensor.initFloat32Owned(allocator, name, shape, values);
+            result[index] = Tensor.adoptFloat32(allocator, name, shape, values);
             initialized += 1;
         }
         return result;
@@ -2728,13 +2759,18 @@ pub const Session = struct {
         };
     }
 
+    pub const ProjectionPacks = union(enum) {
+        head: @import("dense_projection_pack.zig").Request,
+        frame: []const @import("dense_projection_pack.zig").Request,
+    };
+
     /// Called only by the existing BeforeExecution contract: the FIFO ready
     /// owner holds no enclosing numerical/provider/model lane. A finite request
     /// deadline is required for retries; generic/lazy preparation never waits.
     /// Explicit cold prepared-invocation phase, before acquiring Model/lane,
     /// an operation/profile, or numerical admission. The actual imported model
     /// supplies its retained cache Domain; raw receivers keep compatibility.
-    pub fn prepareProjectionPackBeforeExecution(self: *const Session, receiver: *const ops.ComputeBackend, graph: *const @import("ml").graph.Graph, request: @import("dense_projection_pack.zig").Request, cleanup: @import("../execution/cleanup_context.zig").Context, control: ?InferenceExecutionControl) !?@import("../execution/region_execution_profile.zig").Claim {
+    pub fn prepareProjectionPacksBeforeExecution(self: *const Session, receiver: *const ops.ComputeBackend, graph: *const @import("ml").graph.Graph, requests: ProjectionPacks, allocator: std.mem.Allocator, cleanup: @import("../execution/cleanup_context.zig").Context, control: ?InferenceExecutionControl) !?@import("../execution/region_execution_profile.zig").Claim {
         if (cleanup.boundary == null and !cleanup.outside_execution) return null;
         if (!try @import("imported_onnx_session.zig").managedProjectionPackReceiver(self.*, receiver)) return null;
         if (control) |active| try active.check();
@@ -2745,9 +2781,16 @@ pub const Session = struct {
         if (cleanup.operation != null or receiver.operationToken() != null) return error.ProjectionPackPreparationUnderOperation;
         if (cleanup.boundary) |epoch| if (try epoch.isSealed()) return error.RetirementEpochSealed;
         if (comptime @import("build_options").enable_metal) {
-            try @import("../ops/metal_compute.zig").MetalCompute.prepareProjectionPackOutsideExecution(receiver, graph, request, &domain, cleanup);
+            const metal = @import("../ops/metal_compute.zig").MetalCompute;
+            switch (requests) {
+                .head => |request| try metal.prepareProjectionPackOutsideExecution(receiver, graph, request, &domain, cleanup),
+                .frame => |group| metal.prepareProjectionPacksOutsideExecution(receiver, graph, group, allocator, &domain, cleanup) catch |err| switch (err) {
+                    error.MemoryBudgetExceeded, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return null,
+                    else => return err,
+                },
+            }
             if (control) |active| try active.check();
-            return try @import("../ops/metal_compute.zig").MetalCompute.claimPreparedProjectionProfile(receiver, graph, request);
+            return if (requests == .head) try metal.claimPreparedProjectionProfile(receiver, graph, requests.head) else null;
         } else return null;
     }
 
@@ -3248,8 +3291,12 @@ pub const Session = struct {
         resource_pin: ?ModelLifetime.ResourcePin,
 
         pub fn deinit(self: *@This()) void {
+            self.deinitWithBoundary(null);
+        }
+
+        pub fn deinitWithBoundary(self: *@This(), boundary: ?*const @import("../execution/retirement_sink.zig").Epoch) void {
             self.lease.release();
-            if (self.resource_pin) |pin| pin.releaseWithBoundary(null);
+            if (self.resource_pin) |pin| pin.releaseWithBoundary(boundary);
         }
     };
 
@@ -3664,13 +3711,13 @@ pub const Session = struct {
     /// Same original resident producer, one Source admission and no numerical
     /// replay. The actual Model/FIFO/B and output retirement shell are ready
     /// before entry; outputs receive that SAME primary lease exactly once.
-    fn runBeforeExecutionResident(self: Session, inputs: invocation.Inputs, declared: RunRequest, allocator: std.mem.Allocator) !?ResidentOutputs {
+    pub fn runBeforeExecutionResident(self: Session, inputs: invocation.Inputs, declared: RunRequest, allocator: std.mem.Allocator, control: ?InferenceExecutionControl) !?ResidentOutputs {
         var source: PreparedSource = .{};
         defer source.deinitOutsideExecution();
         // Keep the original public resident IO envelope, including an admitted
         // input's old charged floor. Source resolves numerical geometry; it
         // does not newly subtract planRun's input-residency credit here.
-        try source.initBeforeExecutionInto(self, self, self.execution_gate, inputs, declared, null, .resident_consumer, allocator, null);
+        try source.initBeforeExecutionInto(self, self, self.execution_gate, inputs, declared, null, .resident_consumer, allocator, control);
         try source.enter();
         var outputs = (try source.runResident(inputs)) orelse return null;
         errdefer outputs.deinitWithBoundary(source.epoch());
@@ -3688,7 +3735,7 @@ pub const Session = struct {
         // A mutable public policy bit cannot restore raw cache production on
         // an actual Model/cache which still owns its admission Domain.
         try @import("../execution/architecture_session.zig").validateNativePanelPreparationReceiver(self);
-        if (self.nativePanelPreparationReceiver() or try invocation.needsBeforeExecution(self)) return self.runBeforeExecutionResident(.{ .host = inputs }, try RunRequest.fromTensors(inputs), allocator);
+        if (self.nativePanelPreparationReceiver() or try invocation.needsBeforeExecution(self)) return self.runBeforeExecutionResident(.{ .host = inputs }, try RunRequest.fromTensors(inputs), allocator, null);
         if (self.preparesInvocation()) {
             var permit: RunPermit = undefined;
             try self.admitInputsInto(inputs, allocator, null, &permit);
@@ -3734,7 +3781,7 @@ pub const Session = struct {
             var request = try self.planShapes(info, if (info.len > 0) positiveDimension(info[0].shape, 0) else 1);
             request.input_bytes = 0;
             for (inputs) |input| request.input_bytes = try addBytes(request.input_bytes, input.estimated_bytes);
-            if (before_execution) return self.runBeforeExecutionResident(.{ .resident = inputs }, request, allocator);
+            if (before_execution) return self.runBeforeExecutionResident(.{ .resident = inputs }, request, allocator, null);
             var permit = try self.admitShapeRequest(.{ .resident_inputs = .{ .info = info, .values = inputs } }, request, allocator, null);
             defer permit.deinit();
             try permit.prepareResidentOutputRetirement();

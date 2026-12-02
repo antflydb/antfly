@@ -141,10 +141,23 @@ pub const Arena = struct {
     }
     /// No allocation or supplier on a managed numerical upload.
     pub fn uploadPrepared(self: *Arena, ctx: *context.CudaContext, device: buffer.DeviceBuffer, bytes: []const u8) !bool {
-        if (!self.canUpload(ctx, bytes) or self.host.ptr == null or self.event == null) return false;
-        if (device.ptr == 0 or device.len < bytes.len) return error.InvalidShape;
+        const Copy = struct {
+            data: []const u8,
+            fn fill(input: @This(), slot: []u8) !bool {
+                @memcpy(slot, input.data);
+                return true;
+            }
+        };
+        return self.fillAndUpload(ctx, device, bytes.len, Copy{ .data = bytes });
+    }
+
+    /// Fill this slot only after its preceding DMA has retired. All source
+    /// writes, including a strided gather, go directly into pinned memory.
+    pub fn fillAndUpload(self: *Arena, ctx: *context.CudaContext, device: buffer.DeviceBuffer, len: usize, source: anytype) !bool {
+        if (self.failed or ctx.debug_graph_capture_active or self.host.ptr == null or self.event == null or len == 0 or len > self.host.len) return false;
+        if (device.ptr == 0 or device.len < len) return error.InvalidShape;
         var start = std.mem.alignForward(usize, self.offset, 256);
-        if (start > capacity - bytes.len) {
+        if (start > self.host.len - len) {
             // The event follows every copy in this arena, but precedes any
             // subsequent encoder/decoder work. Only those copies own bytes.
             if (self.pending) {
@@ -155,8 +168,8 @@ pub const Arena = struct {
             self.wraps += 1;
             start = 0;
         }
-        const slot = self.host.bytes()[start..][0..bytes.len];
-        @memcpy(slot, bytes);
+        const slot = self.host.bytes()[start..][0..len];
+        if (!try source.fill(slot)) return false;
         self.pending = true;
         errdefer {
             if (ctx.synchronize()) |_| {
@@ -165,7 +178,7 @@ pub const Arena = struct {
         }
         try device.copyFromHost(ctx, slot);
         try ctx.recordEvent(self.event);
-        self.offset = start + bytes.len;
+        self.offset = start + len;
         return true;
     }
 };

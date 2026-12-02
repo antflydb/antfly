@@ -13,9 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Physical workspace for fixed-address iteration replay. Each ordinal has
-//! an independent bank with its own backing lifetime. Providers bind the
-//! admitted lengths before capture and own fence and allocation retirement.
+//! Physical workspace for fixed-address iteration replay. A provider binds aligned
+//! views of one admitted allocation before capture and owns its retirement.
 const std = @import("std");
 const run_memory = @import("../runtime/tier/memory.zig");
 
@@ -68,12 +67,259 @@ pub fn admissionBudget(
     return admission_budget;
 }
 
-/// Admission result for the current one-buffer-per-allocation arena layout.
-/// Every learned allocation ordinal owns a distinct `cuMemAlloc` address, so
-/// the sum of its byte lengths is the arena's simultaneous physical high-water
-/// request. This is deliberately separate from allocation liveness: when the
-/// allocator gains liveness coloring, this accounting must move to the
-/// resulting physical slots rather than the logical trace.
+/// Color nonoverlapping decode lifetimes by physical byte width. An output
+/// still owned at the boundary has a dedicated region in the next iteration.
+pub const Banks = struct {
+    first: []const u16 = &.{},
+    interior: []const bool = &.{},
+    pub const live = std.math.maxInt(u16);
+
+    /// ends[i] is the number of allocations already issued at the point the
+    /// owning buffer was released. Borrowed views never close a lifetime.
+    pub fn fromLifetimes(a: std.mem.Allocator, lengths: []const usize, ends: []const u16) !Banks {
+        if (lengths.len == 0 or lengths.len != ends.len or lengths.len >= live) return .{};
+        for (ends, 0..) |end, i| if (end != live and (end <= i or end > lengths.len)) return error.InvalidExecutionPlan;
+        const first = try a.alloc(u16, lengths.len);
+        errdefer a.free(first);
+        const interior = try a.alloc(bool, lengths.len);
+        errdefer a.free(interior);
+        // Each operation enters a retirement list once. At its release it
+        // pushes its region onto the idle list for that width.
+        const Link = struct { retiring: u16 = live, next: u16 = live, next_idle: u16 = live };
+        const links = try a.alloc(Link, lengths.len + 1);
+        defer a.free(links);
+        @memset(links, .{});
+        var idle = std.AutoHashMapUnmanaged(usize, u16){};
+        defer idle.deinit(a);
+        for (lengths, ends, 0..) |bytes, end, i| {
+            var retired = links[i].retiring;
+            while (retired != live) {
+                const bank = first[retired];
+                const head = idle.getPtr(lengths[retired]).?;
+                links[bank].next_idle = head.*;
+                head.* = bank;
+                retired = links[retired].next;
+            }
+            first[i] = @intCast(i);
+            interior[i] = end != live;
+            if (!interior[i]) continue;
+            const entry = try idle.getOrPut(a, bytes);
+            if (!entry.found_existing) entry.value_ptr.* = live;
+            if (entry.value_ptr.* != live) {
+                first[i] = entry.value_ptr.*;
+                entry.value_ptr.* = links[first[i]].next_idle;
+            }
+            links[i].next = links[end].retiring;
+            links[end].retiring = @intCast(i);
+        }
+        return .{ .first = first, .interior = interior };
+    }
+
+    pub fn deinit(self: Banks, allocator: std.mem.Allocator) void {
+        if (self.first.len != 0) allocator.free(self.first);
+        if (self.interior.len != 0) allocator.free(self.interior);
+    }
+
+    pub fn index(self: Banks, ordinal: usize) u16 {
+        return if (self.first.len == 0) @intCast(ordinal) else self.first[ordinal];
+    }
+};
+
+pub const Slot = struct {
+    bytes: usize,
+    offset: usize,
+    ticket: u32 = 0,
+    // An idle bank may serve any interior value of this physical size. Banks
+    // carrying a value through an iteration boundary keep their own address.
+    size_class: ?u16 = null,
+    has_boundary_width: bool = false,
+    next_idle: ?u16 = null,
+    first_idle: ?u16 = null,
+};
+
+/// Physical bank offsets and lifetime classes for a single repeating program.
+/// All sizes and aliases are validated before the provider retires or replaces
+/// its current allocation. Only the provider owns the backing and stream.
+pub const PhysicalLayout = struct {
+    slots: []Slot = &.{},
+    classes: std.AutoHashMapUnmanaged(usize, u16) = .empty,
+    boundary: std.AutoHashMapUnmanaged(usize, u16) = .empty,
+    interior_operations: usize = 0,
+    compact: bool = false,
+    in_use: usize = 0,
+
+    pub fn init(a: std.mem.Allocator, lengths: []const usize, banks: Banks, expected_bytes: usize) !PhysicalLayout {
+        const compact = banks.interior.len != 0;
+        if (lengths.len == 0 or lengths.len >= Banks.live or
+            banks.first.len != banks.interior.len or (compact and banks.first.len != lengths.len)) return error.InvalidExecutionPlan;
+        var regions: usize = 0;
+        var external: usize = 0;
+        for (lengths, 0..) |width, i| {
+            const parent = banks.index(i);
+            if (width == 0 or parent > i or banks.index(parent) != parent or lengths[parent] != width) return error.InvalidExecutionPlan;
+            if (parent != i and (!banks.interior[i] or !banks.interior[parent])) return error.InvalidExecutionPlan;
+            if (parent == i) regions += 1;
+            if (compact and !banks.interior[i]) external += 1;
+        }
+        var result = PhysicalLayout{ .compact = compact, .interior_operations = if (compact) lengths.len - external else 0 };
+        errdefer result.deinit(a);
+        result.slots = try a.alloc(Slot, regions);
+        if (compact) {
+            try result.classes.ensureTotalCapacity(a, @intCast(regions - external));
+            try result.boundary.ensureTotalCapacity(a, @intCast(external));
+        }
+        var next: usize = 0;
+        var end: usize = 0;
+        for (lengths, 0..) |width, i| {
+            if (banks.index(i) != i) continue;
+            const offset = try slotOffset(end);
+            end = try std.math.add(usize, offset, width);
+            result.slots[next] = .{ .offset = offset, .bytes = width };
+            if (compact and !banks.interior[i]) result.boundary.putAssumeCapacity(i, @intCast(next));
+            next += 1;
+        }
+        if (end != expected_bytes) return error.InvalidExecutionPlan;
+        if (!compact) return result;
+        // The first idle bank and its followers retain physical order across
+        // installations. Boundary values never join an interchangeable class.
+        var i = lengths.len;
+        while (i != 0) {
+            i -= 1;
+            if (banks.index(i) != i) continue;
+            next -= 1;
+            if (!banks.interior[i]) continue;
+            const slot = &result.slots[next];
+            const entry = result.classes.getOrPutAssumeCapacity(slot.bytes);
+            if (!entry.found_existing) entry.value_ptr.* = @intCast(next);
+            const class = entry.value_ptr.*;
+            slot.size_class = class;
+            slot.next_idle = result.slots[class].first_idle;
+            result.slots[class].first_idle = @intCast(next);
+        }
+        var carried = result.boundary.valueIterator();
+        while (carried.next()) |bank| {
+            if (result.classes.get(result.slots[bank.*].bytes)) |class| result.slots[class].has_boundary_width = true;
+        }
+        return result;
+    }
+
+    /// Each claim is a logical span in the one provider-owned allocation.
+    /// The caller holds the submission lock and supplies a ticket sequence
+    /// that outlives individual layouts, including reuse of a parked backing.
+    pub const Claim = struct { bank: u16, ticket: u32, offset: usize };
+
+    pub fn ordinal(seq: usize, skip: usize, period: usize) ?usize {
+        if (period == 0 or seq < skip) return null;
+        return (seq - skip) % period;
+    }
+
+    pub fn bankFor(self: *const PhysicalLayout, bytes: usize, seq: usize, skip: usize, period: usize) ?u16 {
+        if (self.compact) {
+            const class = self.classes.get(bytes);
+            // Interior-only widths do not depend on the schedule phase.
+            if (class) |bank| if (!self.slots[bank].has_boundary_width) return bank;
+            const index = ordinal(seq, skip, period) orelse return null;
+            return self.boundary.get(index) orelse class;
+        }
+        const index = ordinal(seq, skip, period) orelse return null;
+        return if (index < self.slots.len) @intCast(index) else null;
+    }
+
+    pub fn claim(self: *PhysicalLayout, root: u16, bytes: usize, sequence: *u32) error{ WorkspaceBusy, InvalidExecutionPlan }!Claim {
+        if (root >= self.slots.len) return error.InvalidExecutionPlan;
+        const group = self.slots[root].size_class;
+        const bank = if (group) |class| self.slots[class].first_idle orelse return error.WorkspaceBusy else root;
+        const slot = &self.slots[bank];
+        if (slot.ticket != 0) return error.WorkspaceBusy;
+        if (slot.bytes != bytes) return error.InvalidExecutionPlan;
+        if (group) |class| self.slots[class].first_idle = slot.next_idle;
+        sequence.* +%= 1;
+        if (sequence.* == 0) sequence.* = 1;
+        slot.ticket = sequence.*;
+        self.in_use += 1;
+        return .{ .bank = bank, .ticket = slot.ticket, .offset = slot.offset };
+    }
+
+    pub fn release(self: *PhysicalLayout, span: Claim) bool {
+        if (span.ticket == 0 or span.bank >= self.slots.len) return false;
+        const slot = &self.slots[span.bank];
+        if (slot.ticket != span.ticket or slot.offset != span.offset) return false;
+        slot.ticket = 0;
+        if (slot.size_class) |class| {
+            slot.next_idle = self.slots[class].first_idle;
+            self.slots[class].first_idle = span.bank;
+        }
+        self.in_use -= 1;
+        return true;
+    }
+
+    pub fn matches(self: *const PhysicalLayout, lengths: []const usize, backing_bytes: usize) bool {
+        const slots = self.slots;
+        if (lengths.len == 0 or slots.len == 0) return false;
+        if (self.compact) {
+            if (lengths.len != self.interior_operations + self.boundary.count()) return false;
+            for (lengths, 0..) |width, index| {
+                const bank = self.boundary.get(index) orelse self.classes.get(width) orelse return false;
+                if (bank >= slots.len or slots[bank].bytes != width) return false;
+            }
+        } else if (lengths.len != slots.len) return false;
+        var end: usize = 0;
+        for (slots, 0..) |slot, index| {
+            if (slot.bytes == 0 or (!self.compact and slot.bytes != lengths[index])) return false;
+            const offset = slotOffset(end) catch return false;
+            if (slot.offset != offset or offset > backing_bytes or slot.bytes > backing_bytes - offset) return false;
+            end = offset + slot.bytes;
+        }
+        return end == backing_bytes;
+    }
+
+    pub fn deinit(self: *PhysicalLayout, a: std.mem.Allocator) void {
+        a.free(self.slots);
+        self.classes.deinit(a);
+        self.boundary.deinit(a);
+        self.* = .{};
+    }
+};
+
+test "periodic physical layout validates fixed compact and mixed-width boundary banks before storage publication" {
+    const a = std.testing.allocator;
+    const sizes = [_]usize{ 64, 128, 64, 64 };
+    const recipe: Banks = .{ .first = &.{ 0, 1, 0, 3 }, .interior = &.{ true, true, true, false } };
+    const bytes = tempArenaAdmission(&sizes, recipe, 4096).physical_high_water_bytes;
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, lengths: []const usize, banks: Banks, backing: usize) !void {
+            var layout = try PhysicalLayout.init(allocator, lengths, banks, backing);
+            defer layout.deinit(allocator);
+            try std.testing.expect(layout.matches(lengths, backing));
+            try std.testing.expect(!layout.matches(lengths, backing - 1));
+            try std.testing.expectEqual(@as(usize, 3), layout.slots.len);
+            const interior = layout.classes.get(64).?;
+            try std.testing.expect(layout.slots[interior].has_boundary_width);
+            try std.testing.expect(layout.boundary.get(3).? != interior);
+            var tick: u32 = std.math.maxInt(u32);
+            const held = try layout.claim(interior, 64, &tick);
+            try std.testing.expectEqual(@as(u32, 1), held.ticket);
+            try std.testing.expectError(error.WorkspaceBusy, layout.claim(interior, 64, &tick));
+            const carried = try layout.claim(layout.boundary.get(3).?, 64, &tick);
+            try std.testing.expect(!layout.release(.{ .bank = held.bank, .ticket = held.ticket, .offset = carried.offset }));
+            try std.testing.expect(layout.release(held));
+            const reused = try layout.claim(interior, 64, &tick);
+            try std.testing.expect(!layout.release(held));
+            try std.testing.expect(layout.release(carried));
+            try std.testing.expect(layout.release(reused));
+            try std.testing.expectEqual(@as(usize, 0), layout.in_use);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &sizes, recipe, bytes });
+    try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, recipe, bytes - 1));
+    try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, .{ .first = &.{ 0, 0, 2, 3 }, .interior = recipe.interior }, bytes));
+    try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, .{ .first = &.{ 0, 1, 0, 0 }, .interior = recipe.interior }, bytes));
+    var fixed = try PhysicalLayout.init(a, &sizes, .{}, tempArenaAdmission(&sizes, .{}, 4096).physical_high_water_bytes);
+    defer fixed.deinit(a);
+    try std.testing.expectEqual(sizes.len, fixed.slots.len);
+    try std.testing.expect(!fixed.compact);
+}
+
 pub const TempArenaAdmission = struct {
     physical_high_water_bytes: usize,
     largest_slot_bytes: usize,
@@ -82,13 +328,26 @@ pub const TempArenaAdmission = struct {
     admitted: bool,
 };
 
-pub fn tempArenaAdmission(lengths: []const usize, budget_bytes: usize) TempArenaAdmission {
+/// Match the CUDA allocation alignment for every captured kernel operand.
+pub fn slotOffset(previous_end: usize) !usize {
+    const alignment = @import("stream_workspace.zig").alignment;
+    const padding = (0 -% previous_end) & (alignment - 1);
+    return std.math.add(usize, previous_end, padding);
+}
+
+pub fn tempArenaAdmission(lengths: []const usize, banks: Banks, budget_bytes: usize) TempArenaAdmission {
     var physical_high_water_bytes: usize = 0;
     var largest_slot_bytes: usize = 0;
     var overflowed = false;
-    for (lengths) |byte_len| {
+    for (lengths, 0..) |byte_len, index| {
+        if (banks.first.len != 0 and banks.first[index] != index) continue;
         largest_slot_bytes = @max(largest_slot_bytes, byte_len);
-        physical_high_water_bytes = std.math.add(usize, physical_high_water_bytes, byte_len) catch blk: {
+        const offset = slotOffset(physical_high_water_bytes) catch {
+            overflowed = true;
+            physical_high_water_bytes = std.math.maxInt(usize);
+            break;
+        };
+        physical_high_water_bytes = std.math.add(usize, offset, byte_len) catch blk: {
             overflowed = true;
             break :blk std.math.maxInt(usize);
         };
@@ -171,8 +430,8 @@ pub const TempArenaPlanner = struct {
     /// observing the same oversized trace again cannot make it safe, and CUDA
     /// graph-required callers must continue through their existing fail-closed
     /// path instead of capturing unbudgeted addresses.
-    pub fn admitCandidate(self: *TempArenaPlanner, budget_bytes: usize) TempArenaAdmission {
-        const admission = tempArenaAdmission(self.candidate_lengths.items, budget_bytes);
+    pub fn admitCandidate(self: *TempArenaPlanner, banks: Banks, budget_bytes: usize) TempArenaAdmission {
+        const admission = tempArenaAdmission(self.candidate_lengths.items, banks, budget_bytes);
         self.planned_physical_high_water_bytes = admission.physical_high_water_bytes;
         self.peak_planned_physical_high_water_bytes = @max(
             self.peak_planned_physical_high_water_bytes,
@@ -231,8 +490,17 @@ pub const TempArenaPlanner = struct {
     /// capture readiness as warmup. A disabled planner is excluded: that state
     /// already fails closed through the required-mode capture path.
     pub fn captureWarmupExhausted(self: *const TempArenaPlanner) bool {
-        return !self.disabled and !self.ready_for_capture and
+        return !self.disabled and !self.ready_for_capture and !self.hasEmptyWorkspace() and
             self.capture_warmup_boundaries >= max_capture_warmup_boundaries;
+    }
+
+    /// Two complete iterations can establish that there are no legacy
+    /// addresses to pin. An allocation in the current iteration revokes
+    /// that evidence before capture begins.
+    pub fn hasEmptyWorkspace(self: *const TempArenaPlanner) bool {
+        return self.observing and !self.disabled and !self.active and
+            self.candidate_lengths.items.len == 0 and self.current_lengths.items.len == 0 and
+            self.matching_iterations >= required_matching_iterations;
     }
 
     /// Return whether a graph that skips `allocation_count` host allocations
@@ -298,7 +566,7 @@ pub const TempArenaPlanner = struct {
             self.replay_validation_failed = false;
             self.pinned_validation_failed = false;
             self.invalidations += 1;
-            self.matching_iterations = if (self.candidate_lengths.items.len == 0) 0 else 1;
+            self.matching_iterations = 1;
             self.clearTrace();
             return .invalidated;
         }
@@ -316,15 +584,12 @@ pub const TempArenaPlanner = struct {
             return .invalidated;
         }
 
-        if (self.candidate_lengths.items.len == 0) {
-            self.replaceCandidate();
-            self.matching_iterations = if (self.candidate_lengths.items.len == 0) 0 else 1;
-        } else if (matches) {
+        if (matches) {
             if (self.matching_iterations < std.math.maxInt(u8)) self.matching_iterations += 1;
         } else {
-            self.invalidations += 1;
+            self.invalidations += @intFromBool(self.candidate_lengths.items.len != 0);
             self.replaceCandidate();
-            self.matching_iterations = if (self.candidate_lengths.items.len == 0) 0 else 1;
+            self.matching_iterations = 1;
         }
 
         self.clearTrace();
@@ -344,6 +609,7 @@ pub const TempArenaPlanner = struct {
             self.activations += 1;
             return .activated;
         }
+        if (self.hasEmptyWorkspace()) self.capture_warmup_boundaries = 0;
         return .observing;
     }
 
@@ -648,26 +914,45 @@ test "CUDA temp arena planner reconstructs replay and detects a missing tail" {
     try std.testing.expect(!planner.active);
 }
 
+test "CUDA temp arena reuses disjoint equal-size lifetimes and charges only distinct aligned regions" {
+    const lengths = [_]usize{ 12, 516, 12, 4, 12 };
+    const banks = try Banks.fromLifetimes(std.testing.allocator, &lengths, &.{ 2, 3, 4, 5, Banks.live });
+    defer banks.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 3, 4 }, banks.first);
+    const shared = tempArenaAdmission(&lengths, banks, 1292);
+    try std.testing.expect(shared.admitted);
+    try std.testing.expectEqual(@as(usize, 1292), shared.physical_high_water_bytes);
+    try std.testing.expect(!tempArenaAdmission(&lengths, banks, 1291).admitted);
+    try std.testing.expect(!tempArenaAdmission(&lengths, .{}, 1292).admitted);
+    try std.testing.expectEqual(@as(usize, 0), (try Banks.fromLifetimes(std.testing.allocator, &lengths, &.{1})).first.len);
+}
+
+test "CUDA temp arena keeps the previous iteration's surviving tail independent of its first slot" {
+    const banks = try Banks.fromLifetimes(std.testing.allocator, &.{ 128, 64, 64, 128 }, &.{ 3, 2, 4, Banks.live });
+    defer banks.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 1, 3 }, banks.first);
+}
+
 test "CUDA temp arena admission accounts the simultaneous physical high water" {
-    const admitted = tempArenaAdmission(&.{ 64, 128, 256 }, 448);
-    try std.testing.expectEqual(@as(usize, 448), admitted.physical_high_water_bytes);
+    const admitted = tempArenaAdmission(&.{ 64, 128, 256 }, .{}, 768);
+    try std.testing.expectEqual(@as(usize, 768), admitted.physical_high_water_bytes);
     try std.testing.expectEqual(@as(usize, 256), admitted.largest_slot_bytes);
-    try std.testing.expectEqual(@as(usize, 448), admitted.budget_bytes);
+    try std.testing.expectEqual(@as(usize, 768), admitted.budget_bytes);
     try std.testing.expect(!admitted.overflowed);
     try std.testing.expect(admitted.admitted);
 
-    const denied = tempArenaAdmission(&.{ 64, 128, 256 }, 447);
-    try std.testing.expectEqual(@as(usize, 448), denied.physical_high_water_bytes);
+    const denied = tempArenaAdmission(&.{ 64, 128, 256 }, .{}, 767);
+    try std.testing.expectEqual(@as(usize, 768), denied.physical_high_water_bytes);
     try std.testing.expect(!denied.admitted);
 }
 
 test "CUDA temp arena admission fails closed on overflow and empty plans" {
-    const overflowed = tempArenaAdmission(&.{ std.math.maxInt(usize), 1 }, std.math.maxInt(usize));
+    const overflowed = tempArenaAdmission(&.{ std.math.maxInt(usize), 1 }, .{}, std.math.maxInt(usize));
     try std.testing.expectEqual(std.math.maxInt(usize), overflowed.physical_high_water_bytes);
     try std.testing.expect(overflowed.overflowed);
     try std.testing.expect(!overflowed.admitted);
 
-    const empty = tempArenaAdmission(&.{}, std.math.maxInt(usize));
+    const empty = tempArenaAdmission(&.{}, .{}, std.math.maxInt(usize));
     try std.testing.expectEqual(@as(usize, 0), empty.physical_high_water_bytes);
     try std.testing.expect(!empty.overflowed);
     try std.testing.expect(!empty.admitted);
@@ -680,14 +965,14 @@ test "CUDA temp arena planner admission denial disables unsafe relearning" {
     planner.active = true;
     planner.ready_for_capture = true;
 
-    const denied = planner.admitCandidate(447);
+    const denied = planner.admitCandidate(.{}, 767);
     try std.testing.expect(!denied.admitted);
     try std.testing.expect(planner.disabled);
     try std.testing.expect(!planner.active);
     try std.testing.expect(!planner.ready_for_capture);
-    try std.testing.expectEqual(@as(usize, 448), planner.planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 448), planner.peak_planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 447), planner.admission_budget_bytes);
+    try std.testing.expectEqual(@as(usize, 768), planner.planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 768), planner.peak_planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 767), planner.admission_budget_bytes);
     try std.testing.expectEqual(@as(usize, 1), planner.admission_denials);
 
     planner.resetForRequest();
@@ -704,19 +989,19 @@ test "CUDA temp arena planner records admitted footprint and lifetime peak" {
     try planner.candidate_lengths.appendSlice(std.testing.allocator, &.{ 64, 128 });
     planner.active = true;
 
-    const first = planner.admitCandidate(1024);
+    const first = planner.admitCandidate(.{}, 1024);
     try std.testing.expect(first.admitted);
     try std.testing.expect(!planner.disabled);
-    try std.testing.expectEqual(@as(usize, 192), planner.planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 192), planner.peak_planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 384), planner.planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 384), planner.peak_planned_physical_high_water_bytes);
 
     planner.candidate_lengths.clearRetainingCapacity();
     try planner.candidate_lengths.appendSlice(std.testing.allocator, &.{ 32, 64 });
     planner.active = true;
-    const second = planner.admitCandidate(1024);
+    const second = planner.admitCandidate(.{}, 1024);
     try std.testing.expect(second.admitted);
-    try std.testing.expectEqual(@as(usize, 96), planner.planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 192), planner.peak_planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 320), planner.planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 384), planner.peak_planned_physical_high_water_bytes);
 }
 
 test "CUDA temp arena planner exhausts the capture warmup budget on an unstable trace" {
@@ -743,6 +1028,29 @@ test "CUDA temp arena planner exhausts the capture warmup budget on an unstable 
     planner.resetForRequest();
     try std.testing.expect(!planner.captureWarmupExhausted());
     try std.testing.expectEqual(@as(usize, 0), planner.capture_warmup_boundaries);
+}
+
+test "CUDA temp arena planner verifies an empty workspace and revokes it on drift" {
+    var planner: TempArenaPlanner = .{};
+    defer planner.deinit(std.testing.allocator);
+
+    _ = planner.beginDecodeIteration(0);
+    _ = planner.beginDecodeIteration(0);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(0);
+    try std.testing.expect(planner.hasEmptyWorkspace());
+    try std.testing.expectEqual(@as(usize, 0), planner.period());
+
+    try planner.noteAllocation(std.testing.allocator, 64, 16);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(1);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(1);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(1);
+    try std.testing.expect(planner.hasEmptyWorkspace());
+    planner.resetForRequest();
+    try std.testing.expect(!planner.hasEmptyWorkspace());
 }
 
 test "CUDA temp arena planner keeps capture reachable within the warmup budget" {

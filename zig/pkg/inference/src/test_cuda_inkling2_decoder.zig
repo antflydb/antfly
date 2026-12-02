@@ -324,6 +324,13 @@ fn verifyDSparkTransactions(allocator: std.mem.Allocator, model: *decoder.Decode
     const prefill_rows: u32 = if (rowwise_verification) verification_prefill_rows else decoder.prefill_chunk_rows;
     var draft = try dspark.Draft.load(allocator, model.ctx, &model.blas, model_dir, config, model.sharedDraftWeights(), limit, prefill_rows);
     defer draft.deinit();
+    try std.testing.expectError(error.InvalidInkling2DraftContext, draft.beginRequest(limit, 1));
+    try std.testing.expectEqual(dspark.Draft.requestWorkspaceBytes(decoder.prefill_chunk_rows), draft.feature_bank.allocation_bytes);
+    for (draft.stage, 0..) |plane, i| {
+        try std.testing.expect(plane.borrowed);
+        try std.testing.expectEqual(draft.feature_bank.ptr + i * plane.len, plane.ptr);
+    }
+    try std.testing.expectEqual(draft.feature_bank.ptr + draft.feature_bank.len, draft.context_mix.ptr + draft.context_mix.len);
     var reference: decoder.Request = undefined;
     try reference.initWithPrefill(allocator, model, limit, if (rowwise_verification) prefill_rows else 1);
     defer reference.deinit() catch @panic("unable to drain the serial Inkling request");
@@ -655,10 +662,28 @@ fn verifyBatchedDecode(allocator: std.mem.Allocator, model: *decoder.Decoder) !v
     var tokens: [decoder.decode_batch_rows]u32 = .{ 42, model.text.unpadded_vocab_size, 42, 42 };
     var results: [decoder.decode_batch_rows]u32 = undefined;
     try std.testing.expectError(error.InvalidInkling2Token, decoder.Request.stepGreedyBatch(&requests, &tokens, &results));
+    const duplicate = [_]*decoder.Request{ requests[0], requests[0] };
+    const valid_tokens = [_]u32{ 42, 42 };
+    try std.testing.expectError(error.InvalidInkling2DecodeBatch, decoder.Request.stepGreedyBatch(&duplicate, &valid_tokens, results[0..2]));
+    model.ctx.enableRuntimeObservation();
+    const observation = model.ctx.observation.load(.acquire) orelse return error.MissingCudaObservation;
+    const prior = [_]usize{ requests[0].position(), requests[1].position() };
+    @memset(&results, std.math.maxInt(u32));
+    try requests[1].kv.prepareAppend(1);
+    const rollback_fences = observation.counterValue("host_stream_synchronizations");
+    try std.testing.expectError(error.KvAppendPending, decoder.Request.stepGreedyBatch(requests[0..2], &valid_tokens, results[0..2]));
+    try std.testing.expectEqual(rollback_fences + 1, observation.counterValue("host_stream_synchronizations"));
+    try requests[1].kv.abort();
+    for (requests[0..2], prior, results[0..2]) |member, position, output| {
+        try std.testing.expectEqual(position, member.position());
+        try std.testing.expectEqual(std.math.maxInt(u32), output);
+    }
     for (0..24) |index| {
         const lanes = 2 + index % (decoder.decode_batch_rows - 1);
         for (tokens[0..lanes], 0..) |*token, lane| token.* = head_tokens[(index + lane * 7) % head_tokens.len];
+        const before_fences = observation.counterValue("host_stream_synchronizations");
         try decoder.Request.stepGreedyBatch(requests[0..lanes], tokens[0..lanes], results[0..lanes]);
+        if (index >= decoder.decode_batch_rows) try std.testing.expectEqual(before_fences + 1, observation.counterValue("host_stream_synchronizations"));
         for (batched[0..lanes], scalars[0..lanes], tokens[0..lanes], results[0..lanes]) |*member, *scalar, token, actual| {
             try std.testing.expectEqual(try scalar.stepGreedy(token), actual);
             try std.testing.expectEqual(scalar.position(), member.position());
@@ -790,8 +815,15 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     const before = ctx.device_allocations.snapshot().physical_live;
     try request.initWithPlan(allocator, plan);
     defer request.deinit() catch @panic("unable to drain Inkling decode request");
+    try std.testing.expectEqual(plan.workspace.bytes, request.command_workspace.allocation_bytes);
+    try std.testing.expectEqual(plan.workspace.bytes + plan.shortlist_bytes, amounts.workspace);
+    for (request.temps) |view| {
+        if (view.len == 0) continue;
+        try std.testing.expect(view.borrowed and view.ptr >= request.command_workspace.ptr);
+        try std.testing.expect(view.ptr - request.command_workspace.ptr + view.len <= plan.workspace.bytes);
+    }
     const added = ctx.device_allocations.snapshot().physical_live - before;
-    try std.testing.expect(added != 0 and added <= amounts.kv + amounts.workspace);
+    try std.testing.expectEqual(amounts.kv + plan.workspace.bytes + request.shortlist_workspace.len, added);
     try std.testing.expectError(error.InvalidInkling2Token, request.step(model.text.unpadded_vocab_size));
     try std.testing.expectEqual(@as(usize, 0), request.position());
     var token: u32 = 42;

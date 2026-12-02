@@ -62,9 +62,6 @@ int antfly_metal_dense_f16kv_geometry(const antfly_metal_dense_attention_request
     uint32_t capabilities, size_t *out) {
     return antfly_workspace_geometry_dense_f16kv(request, capabilities, out);
 }
-bool antfly_metal_dense_f16kv_replace(size_t capacity, size_t required, bool key_present, bool value_present) {
-    return antfly_workspace_geometry_dense_f16kv_replace(capacity, required, key_present, value_present);
-}
 int antfly_metal_prefill_scratch_requirements(
     size_t rows, size_t heads, size_t kv_heads, size_t head_dim,
     size_t hidden, size_t intermediate, size_t tail_vocab,
@@ -382,6 +379,7 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_DECODE_GQA_SPLIT_REDUCE_THREADS 256u
 #define TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(head_dim) \
     (48u * (uint32_t)(head_dim) + 1984u)
+#define ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES (8u * 256u * sizeof(uint16_t) + 1984u)
 #define TERMITE_METAL_DECODE_GQA_SPLIT_SCRATCH_MAX_BYTES 2105344u
 #define TERMITE_METAL_DECODE_GQA_SPLIT_E2B_DEFAULT_MIN_KV_TOKENS 192u
 #define TERMITE_METAL_DECODE_GQA_SPLIT_E4B_A4B_DEFAULT_MIN_KV_TOKENS 32u
@@ -397,7 +395,7 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim) \
     ((8u + 32u) * (uint32_t)(head_dim) * 2u + \
      52u * 32u + 352u)
-#define TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY 32
+#define TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY 48
 #define TERMITE_METAL_GRAPH_PLAN_PROJECTION_SLOT_BASE 0
 #define TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE 6
 #define TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT 10
@@ -409,12 +407,22 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_VALUE_SLOT 16
 #define TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE 17
 #define TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE 21
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT 26
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT 27
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_P2C_SCORE_SLOT 28
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_Q_SLOT 29
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_K_SLOT 30
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_REL_SLOT 31
+#define ANTFLY_METAL_RELATIVE_ATTENTION_WORKSPACE_SLOT 26
+#define ANTFLY_METAL_RELATIVE_GRADIENT_WORKSPACE_SLOT 27
+#define ANTFLY_METAL_NORM_GRADIENT_WORKSPACE_SLOT 28
+#define TERMITE_METAL_GRAPH_PLAN_QUANTIZED_INPUT_SLOT 32
+#define TERMITE_METAL_GRAPH_PLAN_QUANTIZED_SCALE_SLOT 33
+#define TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE 36
+#define TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT 38
+#define TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT 39
+#define TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT 40
+#define TERMITE_METAL_GRAPH_PLAN_MOE_PREFETCH_SLOT 41
+#define TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT 42
+#define TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT 43
+#define TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_SLOTS_SLOT 44
+#define TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT 45
+#define TERMITE_METAL_GRAPH_PLAN_DENSE_F16_KEY_SLOT 46
+#define TERMITE_METAL_GRAPH_PLAN_DENSE_F16_VALUE_SLOT 47
 #define TERMITE_METAL_DENSE_QKV_PACK_CACHE_CAPACITY TERMITE_METAL_LINEAR_SLOT_CAPACITY
 #define TERMITE_METAL_DENSE_QKV_PACK_CACHE_DEFAULT_MAX_MB 256u
 #define TERMITE_METAL_DEBERTA_MPS_ATTENTION_DEFAULT_MAX_MB 64u
@@ -425,8 +433,6 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_GENERIC_EMBEDDING_CACHE_CAPACITY 8
 #define TERMITE_METAL_A4B_RESIDENCY_ALLOCATION_CAPACITY \
     (TERMITE_METAL_LINEAR_SLOT_CAPACITY + TERMITE_METAL_GENERIC_EMBEDDING_CACHE_CAPACITY + 1u)
-#define TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT 4
-#define TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT 3
 #define TERMITE_METAL_BLIT_COUNTER_COUNT 7
 #define TERMITE_METAL_COMPUTE_COUNTER_COUNT 13
 #define TERMITE_METAL_COMPUTE_REGION_COUNTER_COUNT 9
@@ -1319,6 +1325,8 @@ typedef enum termite_metal_frame_env_key {
     TERMITE_METAL_FRAME_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM,
     TERMITE_METAL_FRAME_ENABLE_LIGHTONOCR3_PREFILL_FFN,
     TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_PREFILL_FFN,
+    TERMITE_METAL_FRAME_DISABLE_SINGLETON_GATE_PAIR,
+    TERMITE_METAL_FRAME_DISABLE_PAGED_ATTENTION_ENCODER_REUSE,
     TERMITE_METAL_FRAME_ENV_COUNT
 } termite_metal_frame_env_key;
 
@@ -1373,6 +1381,8 @@ static const char *const termite_metal_frame_env_names[TERMITE_METAL_FRAME_ENV_C
     "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
     "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
     "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_FFN",
+    "TERMITE_METAL_DISABLE_SINGLETON_GATE_PAIR",
+    "ANTFLY_INFERENCE_METAL_DISABLE_PAGED_ATTENTION_ENCODER_REUSE",
 };
 _Static_assert(TERMITE_METAL_FRAME_ENV_COUNT <= 64, "Frame policy bitset capacity");
 
@@ -1773,12 +1783,21 @@ typedef struct antfly_metal_workspace_allocation_service {
     int (*retain_cached)(void *, void *, const void *);
 } antfly_metal_workspace_allocation_service;
 
+enum { ANTFLY_METAL_RETAINED_SLOTS = 128 };
+typedef struct {
+    id<MTLBuffer> buffers[ANTFLY_METAL_RETAINED_SLOTS];
+    id<MTLCommandBuffer> fences[ANTFLY_METAL_RETAINED_SLOTS];
+    size_t charges[ANTFLY_METAL_RETAINED_SLOTS];
+    size_t bytes;
+    uint64_t hits;
+} antfly_metal_retained_pool;
+
 typedef struct termite_metal_decode_runtime {
     uint16_t pipeline_quant_formats;
     bool prefer_dense_mps_linear;
-    id<MTLComputePipelineState> routed_block_scaled_pipelines[4];
-    id<MTLComputePipelineState> routed_group_build_pipeline, routed_group_projection_pipeline;
-    id<MTLComputePipelineState> routed_group_projection_wide_pipeline;
+    id<MTLComputePipelineState> routed_epilogue_pipelines[3];
+    id<MTLComputePipelineState> routed_group_build_pipeline;
+    id<MTLComputePipelineState> routed_projection_by_format[3][3];
     id<MTLComputePipelineState> routed_group_projection_nvfp4_repeat8_pipeline;
     id<MTLComputePipelineState> routed_group_build16_pipeline, routed_group_projection_mma16_pipeline;
     id<MTLComputePipelineState> routed_group_projection_mma16_nvfp4_vector_pipeline;
@@ -1901,6 +1920,9 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> attention_decode_gqa_split_stage_pipeline;
     id<MTLComputePipelineState> attention_decode_gqa_split_reduce_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_batch_stage_pipeline;
+    id<MTLComputePipelineState> paged_gqa_register_stage;
+    uint64_t paged_gqa_register_stage_calls;
+    uint32_t grouped_kv_append_traced_rows;
     id<MTLComputePipelineState> lightonocr3_gqa_batch_reduce_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_stage_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_reduce_pipeline;
@@ -1936,6 +1958,11 @@ typedef struct termite_metal_decode_runtime {
     // Model-scoped encoder policy, configured only under the provider lease.
     BOOL embeddinggemma2_rms_norm_enabled;
     BOOL qwen35_ocr_vector_loads_enabled;
+    uint64_t gated_delta_strict_columns4_calls;
+    bool sum_rms_rows_seen;
+    bool batched_long_paged_attention_seen;
+    uint64_t batched_paged_attention_serial_encoder_calls;
+    bool strided_mrope_seen;
     BOOL lightonocr3_projections_enabled;
     BOOL lightonocr3_local_initialization_attempted;
     bool lighton_vision_mpp_required;
@@ -1964,8 +1991,8 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_local_gate_tg16, lightonocr3_local_gate_tg32;
     id<MTLComputePipelineState> lightonocr3_prefill_gate8_16,lightonocr3_prefill_gate16_32;
     id<MTLComputePipelineState> lightonocr3_vision_pack_pipeline, lightonocr3_vision_mpp_pipeline;
-    id<MTLBuffer> lightonocr3_vision_pack_buffers[2];
-    __weak id<MTLCommandBuffer> lightonocr3_vision_pack_owners[2];
+    id<MTLBuffer> lightonocr3_vision_pack_buffers[ANTFLY_VISION_QKV_BANKS];
+    __weak id<MTLCommandBuffer> lightonocr3_vision_pack_owners[ANTFLY_VISION_QKV_BANKS];
     uint64_t lightonocr3_vision_mpp_dispatches;
     id<MTLComputePipelineState> lightonocr3_local_down_tg8, lightonocr3_local_down_tg16;
     id<MTLComputePipelineState> lightonocr3_gate_up_small16_pipeline;
@@ -2263,7 +2290,6 @@ typedef struct termite_metal_decode_runtime {
     uint32_t quant_linear_tl2_three_cols[TERMITE_METAL_LINEAR_SLOT_CAPACITY];
     uint32_t quant_linear_tl2_two_cols[TERMITE_METAL_LINEAR_SLOT_CAPACITY];
     id<MTLBuffer> optional_dummy_buffer;
-    id<MTLBuffer> scratch_buffer;
     id<MTLBuffer> host_staging_buffer;
     id<MTLBuffer> active_frame_host_staging_buffer;
     id<MTLBuffer> frame_host_staging_buffers[2];
@@ -2271,9 +2297,6 @@ typedef struct termite_metal_decode_runtime {
     unsigned frame_host_staging_index;
     id<MTLBuffer> active_frame_host_staging_retained_buffer;
     id<MTLBuffer> token_buffer;
-    id<MTLBuffer> sample_logits_buffer;
-    id<MTLBuffer> sample_topk_values_buffer;
-    id<MTLBuffer> sample_topk_ids_buffer;
     uint64_t full_vocab_nucleus_sample_calls;
     uint8_t sample_nucleus_parallel_radix_reported;
     id<MTLBuffer> whisper_stats_buffer;
@@ -2283,14 +2306,10 @@ typedef struct termite_metal_decode_runtime {
     // the one being encoded; lets begin_frame accept a submitted frame
     // without the executor's pipelined-decode gate.
     BOOL whisper_pipelined_frames;
-    id<MTLBuffer> moe_route_ids_buffer;
-    id<MTLBuffer> moe_route_weights_buffer;
     // One Shared expert-id -> resident-slot directory per qualified A4B
     // layer. The router maps its device-selected ids through this table before
     // any future arena dispatch; UINT32_MAX is a fail-closed miss sentinel.
     id<MTLBuffer> moe_expert_slot_map_buffers[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
-    id<MTLBuffer> moe_route_slots_buffer;
-    id<MTLBuffer> moe_route_miss_rows_buffer;
     // One miss counter per MoE layer. Optimistic routing writes this ledger
     // while the full decode frame is in flight; the host inspects it only
     // after the frame's existing terminal wait to decide whether to replay.
@@ -2305,24 +2324,6 @@ typedef struct termite_metal_decode_runtime {
     uint32_t moe_slot_layer_hidden_sizes[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
     uint32_t moe_slot_layer_inter_sizes[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
     uint8_t moe_slot_layer_prepared[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
-    id<MTLBuffer> moe_slot_gate_buffer;
-    id<MTLBuffer> moe_slot_up_buffer;
-    id<MTLBuffer> moe_slot_route_output_buffer;
-    id<MTLBuffer> moe_selected_expert_prefetch_scratch_buffer;
-    size_t moe_slot_intermediate_capacity;
-    size_t moe_slot_route_output_capacity;
-    size_t moe_selected_expert_prefetch_scratch_capacity;
-    id<MTLBuffer> hot_hidden_buffers[4];
-    id<MTLBuffer> hot_intermediate_buffers[5];
-    id<MTLBuffer> direct_block_hidden_buffers[TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT];
-    id<MTLBuffer> direct_block_shared_buffers[TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT];
-    id<MTLBuffer> direct_block_q_buffer;
-    id<MTLBuffer> active_layer_projection_buffers[6];
-    id<MTLBuffer> nomic_encoder_hidden_buffers[2];
-    id<MTLBuffer> i2s_qinput_buffer;
-    id<MTLBuffer> i2s_scale_buffer;
-    id<MTLBuffer> attention_span_encoded_key_buffer;
-    id<MTLBuffer> attention_span_v_buffer;
     id<MTLBuffer> attention_span_encoded_key_buffers[TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
     id<MTLBuffer> attention_span_v_buffers[TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
     size_t token_embedding_table_bytes;
@@ -2337,33 +2338,12 @@ typedef struct termite_metal_decode_runtime {
     uintptr_t generic_embedding_source_id;
     size_t generic_embedding_source_offset;
     size_t generic_embedding_cache_next;
-    size_t scratch_capacity;
     size_t host_staging_capacity;
     size_t active_frame_host_staging_capacity;
     size_t active_frame_host_staging_offset;
     size_t token_capacity;
-    size_t sample_logits_capacity;
-    size_t sample_topk_capacity;
     size_t whisper_stats_partials_capacity;
-    size_t moe_route_capacity;
-    size_t moe_route_slot_capacity;
-    size_t moe_route_miss_rows_capacity;
     uint32_t moe_expert_slot_map_counts[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
-    size_t hot_hidden_capacity;
-    size_t hot_intermediate_capacity;
-    size_t direct_block_hidden_capacity;
-    size_t direct_block_shared_capacities[TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT];
-    size_t direct_block_q_capacity;
-    size_t active_layer_projection_capacities[6];
-    size_t nomic_encoder_hidden_capacities[2];
-    size_t i2s_qinput_capacity;
-    size_t i2s_scale_capacity;
-    size_t attention_span_encoded_key_capacity;
-    size_t attention_span_v_capacity;
-    size_t attention_span_tokens;
-    size_t attention_span_key_row_bytes;
-    size_t attention_span_v_row_stride;
-    size_t attention_span_position_offset;
     size_t attention_span_encoded_key_capacities[TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
     size_t attention_span_v_capacities[TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
     size_t attention_span_slot_tokens[TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
@@ -2379,21 +2359,10 @@ typedef struct termite_metal_decode_runtime {
     size_t scratch_pool_capacities[TERMITE_METAL_SCRATCH_POOL_CAPACITY];
     uint8_t scratch_pool_in_use[TERMITE_METAL_SCRATCH_POOL_CAPACITY];
     uint8_t scratch_pool_pending_frame_release[TERMITE_METAL_SCRATCH_POOL_CAPACITY];
-    // f16 copies of the dense-attention K/V for the flash SG kernels. One pair
-    // reused across all layers of a frame: layer ordering already serializes
-    // write-after-read through Metal buffer hazard tracking, and a dedicated
-    // pair cannot exhaust the general scratch pool mid-frame.
-    id<MTLBuffer> dense_sg_f16_k_buffer;
-    id<MTLBuffer> dense_sg_f16_v_buffer;
-    size_t dense_sg_f16_kv_capacity;
     // Phase 2 — device-side hidden-state ping-pong buffers. Sized to hold
     // `max_prefill_rows * hidden_size * sizeof(f32)` so the same pair serves
     // both single-token decode (rows=1) and batched prefill (rows=chunk).
-    id<MTLBuffer> hidden_state_front;
-    id<MTLBuffer> hidden_state_back;
-    size_t hidden_state_capacity;
     size_t hidden_state_max_rows;
-    size_t hidden_state_hidden_size;
     // Phase 4 — active frame command buffer. When non-nil, device-op
     // entrypoints encode into this shared CB and skip commit/wait, so
     // multiple ops batch into a single submission. Set by
@@ -2477,9 +2446,7 @@ typedef struct termite_metal_decode_runtime {
     // Model-admitted execution storage. A fence owns each retired generation;
     // pending generations cannot be borrowed or evicted by another frame.
     ANTFLY_METAL_PIPELINE_GROUP_28(ANTFLY_METAL_DECLARE_PIPELINE)
-    id<MTLBuffer> audio_reuse_buffers[128];
-    id<MTLCommandBuffer> audio_reuse_fences[128];
-    size_t audio_reuse_bytes;
+    antfly_metal_retained_pool audio_storage;
     size_t audio_reuse_scope;
     void *audio_storage_context;
     int (*audio_storage_admit)(void *, size_t);
@@ -2492,7 +2459,6 @@ typedef struct termite_metal_decode_runtime {
     uint64_t audio_linear_stamps[32];
     bool audio_linear_choices[32];
     uint64_t audio_linear_clock;
-    uint64_t audio_reuse_hits;
     bool audio_replay_scope;
     uint64_t audio_fused_linear_launches;
     uint64_t audio_parallel_attention_launches;
@@ -2501,11 +2467,9 @@ typedef struct termite_metal_decode_runtime {
     void **frame_reuse_pool;
     // Read-epoch activation storage is separately admitted and bounded. A
     // retained command-buffer fence prevents reuse across an unfinished frame.
-    id<MTLBuffer> lighton_activation_buffers[128];
-    id<MTLCommandBuffer> lighton_activation_fences[128];
-    size_t lighton_activation_charges[128];
-    size_t lighton_activation_limit, lighton_activation_bytes, lighton_activation_peak;
-    uint64_t lighton_activation_hits, lighton_activation_duplicate_retirements;
+    antfly_metal_retained_pool activation_storage;
+    size_t lighton_activation_limit, lighton_activation_peak;
+    uint64_t lighton_activation_duplicate_retirements;
     uint64_t lighton_activation_prefill_hits, lighton_activation_prefill_hit_bytes;
     bool lighton_activation_prefill;
     bool lighton_activation_capture_decode;
@@ -2623,10 +2587,6 @@ typedef struct termite_metal_decode_runtime {
     uint64_t graph_plan_reuses;
     // Persistent score-sized scratch for the disentangled-attention backward
     // (recompute-softmax p + dscore). Pooled to avoid a ~1.5MB per-call alloc.
-    id<MTLBuffer> attn_bwd_p_scratch;
-    size_t attn_bwd_p_scratch_capacity;
-    id<MTLBuffer> attn_bwd_dscore_scratch;
-    size_t attn_bwd_dscore_scratch_capacity;
     uint64_t mps_dense_linear_standalone_calls;
     uint64_t mps_dense_linear_active_frame_calls;
     uint64_t mps_dense_linear_standalone_wait_nanos;
@@ -3872,9 +3832,15 @@ static bool termite_metal_a4b_simd4_rms_norm_rows_preferred(termite_metal_decode
 static int termite_metal_encode_rms_norm_generated(termite_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer, id<MTLBuffer> input_buffer, size_t input_offset, id<MTLBuffer> weight_buffer, size_t weight_offset, id<MTLBuffer> output_buffer, size_t output_offset, size_t rows, size_t hidden_size, float eps, int failure_code);
 static int termite_metal_encode_add_for(termite_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer, id<MTLBuffer> lhs_buffer, size_t lhs_offset, id<MTLBuffer> rhs_buffer, size_t rhs_offset, id<MTLBuffer> output_buffer, size_t output_offset, size_t elems, size_t source, int failure_code);
 static int termite_metal_encode_add(termite_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer, id<MTLBuffer> lhs_buffer, size_t lhs_offset, id<MTLBuffer> rhs_buffer, size_t rhs_offset, id<MTLBuffer> output_buffer, size_t output_offset, size_t elems, int failure_code);
-static int termite_metal_decode_runtime_ensure_active_layer_projection_buffer(termite_metal_decode_runtime *runtime, size_t index, size_t bytes);
+static int termite_metal_decode_runtime_ensure_exact_graph_slot(termite_metal_decode_runtime *runtime, size_t slot, size_t bytes);
 
 static int termite_metal_decode_runtime_retain_frame_resource(termite_metal_decode_runtime *runtime, id resource);
+static int antfly_metal_retain_retiring_resource_locked(termite_metal_decode_runtime *runtime, id resource);
+static int antfly_metal_keep_replaced_workspace(termite_metal_decode_runtime *runtime, id<MTLBuffer> buffer) {
+    if (buffer == nil || !antfly_metal_slot_mutation_needs_drain(runtime)) return 0;
+    ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+    return antfly_metal_retain_retiring_resource_locked(runtime, buffer);
+}
 static void termite_metal_decode_runtime_memory_add_buffer(
     termite_metal_decode_runtime_memory_stats *snapshot,
     id<MTLBuffer> buffer,
@@ -3885,25 +3851,31 @@ static void termite_metal_decode_runtime_memory_add_resources(
     CFMutableArrayRef resources,
     uint64_t *category
 );
-static int termite_metal_decode_runtime_ensure_hot_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t hidden_bytes,
-    size_t intermediate_bytes
-);
-static int termite_metal_decode_runtime_ensure_i2s_quantize_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t qinput_bytes,
-    size_t scale_bytes
-);
-static int termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t hidden_bytes
-);
-static int termite_metal_decode_runtime_ensure_direct_block_shared_buffer(
-    termite_metal_decode_runtime *runtime,
-    size_t index,
-    size_t bytes
-);
+// Physical roles in the prefill/decode graph plan. Leaf encoders reserve only
+// the roles they read or write. A composite reservation covers its descendants.
+#define ANTFLY_HOT_HIDDEN(i) (1u << (i))
+#define ANTFLY_HOT_INTERMEDIATE(i) (1u << (4 + (i)))
+enum {
+    ANTFLY_HOT_ATTENTION_RESIDUAL = ANTFLY_HOT_HIDDEN(1) | ANTFLY_HOT_HIDDEN(2) | ANTFLY_HOT_HIDDEN(3),
+    ANTFLY_HOT_DENSE_FFN = ANTFLY_HOT_HIDDEN(0) | ANTFLY_HOT_INTERMEDIATE(0) | ANTFLY_HOT_INTERMEDIATE(2),
+    ANTFLY_HOT_FFN_LAYER_NORM = ANTFLY_HOT_HIDDEN(0) | ANTFLY_HOT_INTERMEDIATE(0) | ANTFLY_HOT_INTERMEDIATE(1),
+    ANTFLY_HOT_INTERMEDIATE_PAIR = ANTFLY_HOT_INTERMEDIATE(0) | ANTFLY_HOT_INTERMEDIATE(1),
+    ANTFLY_HOT_LINEAR_LAYER_NORM = ANTFLY_HOT_HIDDEN(3),
+    ANTFLY_HOT_NORM_HEAD = ANTFLY_HOT_HIDDEN(0),
+    ANTFLY_HOT_PLE = ANTFLY_HOT_HIDDEN(2) | ANTFLY_HOT_HIDDEN(3) | ANTFLY_HOT_INTERMEDIATE(0) | ANTFLY_HOT_INTERMEDIATE(2),
+    ANTFLY_HOT_SPAN_ATTENTION = ANTFLY_HOT_HIDDEN(0) | ANTFLY_HOT_ATTENTION_RESIDUAL,
+    ANTFLY_HOT_GATED_FFN = ANTFLY_HOT_FFN_LAYER_NORM | ANTFLY_HOT_INTERMEDIATE(2) | ANTFLY_HOT_INTERMEDIATE(3) | ANTFLY_HOT_INTERMEDIATE(4),
+    ANTFLY_HOT_GATED_FFN_RESIDUAL = ANTFLY_HOT_GATED_FFN | ANTFLY_HOT_HIDDEN(1),
+    ANTFLY_HOT_FFN_PLE = ANTFLY_HOT_FFN_LAYER_NORM | ANTFLY_HOT_HIDDEN(1) | ANTFLY_HOT_HIDDEN(2) | ANTFLY_HOT_INTERMEDIATE(2) | ANTFLY_HOT_INTERMEDIATE(3),
+    ANTFLY_HOT_ATTENTION_FFN_PLE = ANTFLY_HOT_FFN_PLE | ANTFLY_HOT_HIDDEN(3),
+    ANTFLY_HOT_ALL = (1u << 9) - 1
+};
+
+static int termite_metal_ensure_hot_slots(termite_metal_decode_runtime *runtime, unsigned roles,
+    size_t hidden_bytes, size_t intermediate_bytes);
+
+static int termite_metal_reserve_direct_block(termite_metal_decode_runtime *runtime,
+    size_t rows, size_t heads, size_t head_dim, size_t projection_width, size_t hidden, bool block_output);
 static int termite_metal_decode_runtime_ensure_direct_block_q_buffer(
     termite_metal_decode_runtime *runtime,
     size_t q_bytes
@@ -3916,7 +3888,8 @@ static int termite_metal_decode_runtime_encode_replace_attention_span(
     size_t kv_tokens,
     size_t key_row_bytes,
     size_t v_row_stride,
-    size_t position_offset
+    size_t position_offset,
+    size_t staging_offset
 );
 static int termite_metal_decode_runtime_encode_replace_attention_span_slot(
     termite_metal_decode_runtime *runtime,
@@ -3927,7 +3900,8 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_slot(
     size_t kv_tokens,
     size_t key_row_bytes,
     size_t v_row_stride,
-    size_t position_offset
+    size_t position_offset,
+    size_t staging_offset
 );
 static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_key_slot(
     termite_metal_decode_runtime *runtime,
@@ -3942,7 +3916,8 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
     size_t key_row_bytes,
     size_t base_key_row_bytes,
     size_t v_row_stride,
-    size_t position_offset
+    size_t position_offset,
+    size_t staging_offset
 );
 
 static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_key_device_slot(
@@ -4074,7 +4049,7 @@ static int termite_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer
         : block_count * sizeof(float);
     if (termite_metal_decode_runtime_ensure_sample_probs_buffer(runtime, probs_bytes) != 0 ||
         termite_metal_decode_runtime_ensure_sample_topk_buffers(runtime, partial_values_bytes > partial_ids_bytes ? partial_values_bytes : partial_ids_bytes) != 0) return -4;
-    if (runtime->scratch_buffer == nil || runtime->sample_topk_values_buffer == nil || runtime->sample_topk_ids_buffer == nil) return -4;
+    if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] == nil) return -4;
     if (runtime->token_capacity < sizeof(uint32_t) || runtime->token_buffer == nil || runtime->token_buffer.storageMode != MTLStorageModeShared) {
         id<MTLBuffer> token = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
         if (token == nil) return -4;
@@ -4107,28 +4082,28 @@ static int termite_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer
     id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
     if (encoder == nil) return -7;
     antfly_metal_set_compute_pipeline(encoder, (runtime->sample_nucleus_max_partials_pipeline));
-    termite_metal_bind_two_buffers(encoder, logits_buffer, 0, runtime->sample_topk_values_buffer, 0, &params, sizeof(params));
+    termite_metal_bind_two_buffers(encoder, logits_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, &params, sizeof(params));
     [encoder setBytes:&empty_penalty length:sizeof(empty_penalty) atIndex:3];
     [encoder setThreadgroupMemoryLength:512u * sizeof(float) atIndex:0];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     antfly_metal_set_compute_pipeline(encoder, (runtime->sample_nucleus_max_reduce_pipeline));
-    termite_metal_bind_two_buffers(encoder, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0, &block_count_u32, sizeof(block_count_u32));
+    termite_metal_bind_two_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, &block_count_u32, sizeof(block_count_u32));
     [encoder setBytes:&params length:sizeof(params) atIndex:3];
     [encoder setThreadgroupMemoryLength:512u * sizeof(float) atIndex:0];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     antfly_metal_set_compute_pipeline(encoder, (runtime->sample_nucleus_probs_partials_pipeline));
-    termite_metal_bind_four_buffers(encoder, logits_buffer, 0, runtime->scratch_buffer, 0, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0, &params, sizeof(params));
+    termite_metal_bind_four_buffers(encoder, logits_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, &params, sizeof(params));
     [encoder setBytes:&empty_penalty length:sizeof(empty_penalty) atIndex:5];
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     antfly_metal_set_compute_pipeline(encoder, (runtime->sample_nucleus_sum_reduce_pipeline));
-    termite_metal_bind_two_buffers(encoder, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0, &top_p, sizeof(top_p));
+    termite_metal_bind_two_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, &top_p, sizeof(top_p));
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4140,7 +4115,7 @@ static int termite_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer
     }
     for (uint32_t pass = 0u; pass < 8u; ++pass) {
         antfly_metal_set_compute_pipeline(encoder, (radix_histogram_pipeline));
-        termite_metal_bind_four_buffers(encoder, logits_buffer, 0, runtime->scratch_buffer, 0, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0, &params, sizeof(params));
+        termite_metal_bind_four_buffers(encoder, logits_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, &params, sizeof(params));
         [encoder setBytes:&empty_penalty length:sizeof(empty_penalty) atIndex:5];
         if (parallel_radix) {
             [encoder setThreadgroupMemoryLength:8u * 16u * sizeof(float) atIndex:0];
@@ -4150,14 +4125,14 @@ static int termite_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer
         }
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         antfly_metal_set_compute_pipeline(encoder, (runtime->sample_nucleus_radix_select_pipeline));
-        termite_metal_bind_two_buffers_only(encoder, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0);
+        termite_metal_bind_two_buffers_only(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0);
         [encoder setThreadgroupMemoryLength:16u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(parallel_radix ? 16u : 1u, 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
     antfly_metal_set_compute_pipeline(encoder, (runtime->sample_nucleus_gumbel_partials_pipeline));
-    termite_metal_bind_four_buffers(encoder, runtime->scratch_buffer, 0, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, partial_ids_offset, runtime->sample_topk_ids_buffer, 0, &params, sizeof(params));
+    termite_metal_bind_four_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], partial_ids_offset, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, &params, sizeof(params));
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     [encoder setThreadgroupMemoryLength:256u * sizeof(uint32_t) atIndex:1];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256, 1, 1));
@@ -4165,9 +4140,9 @@ static int termite_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer
     const int reduce_rc = termite_metal_encode_argmax_reduce_on_encoder(
         runtime,
         encoder,
-        runtime->sample_topk_values_buffer,
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT],
         0,
-        runtime->sample_topk_ids_buffer,
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT],
         partial_ids_offset,
         runtime->token_buffer,
         0,
@@ -4262,21 +4237,6 @@ void termite_metal_decode_runtime_release_scratch(
     void *handle
 );
 
-int termite_metal_decode_runtime_apply_attention_block_prefix(
-    termite_metal_decode_runtime *runtime,
-    const float *attention_input,
-    size_t attention_pre_linear_rms_norm_slot,
-    size_t attention_linear_slot,
-    size_t attention_post_linear_rms_norm_slot,
-    const float *residual,
-    size_t attention_input_size,
-    size_t hidden_size,
-    float eps,
-    size_t ffn_layer_norm_slot,
-    size_t ffn_rms_norm_slot,
-    float *attn_added,
-    float *ffn_input
-);
 
 static NSUInteger termite_metal_thread_width(id<MTLComputePipelineState> pipeline, size_t dim);
 static NSUInteger termite_metal_threadgroup_memory_16(NSUInteger bytes);
@@ -4293,7 +4253,7 @@ static void antfly_metal_workspace_set_birth(id<MTLBuffer>, uint64_t);
 static bool antfly_metal_workspace_allow_reuse(termite_metal_decode_runtime *, void *, const void *);
 static id<MTLBuffer> antfly_metal_workspace_buffer_impl(
     termite_metal_decode_runtime *runtime, size_t bytes, MTLResourceOptions options,
-    const void *initialized_bytes, void **receipt
+    const void *initialized_bytes, void **receipt, uint8_t purpose
 ) {
     if (receipt) *receipt = NULL;
     if (runtime->embedding_workspace_owned && !pthread_equal(runtime->embedding_workspace_thread, pthread_self())) return nil;
@@ -4332,8 +4292,8 @@ static id<MTLBuffer> antfly_metal_workspace_buffer_impl(
         runtime->embedding_workspace_remaining -= charge;
     }
     id<MTLBuffer> buffer __attribute__((objc_precise_lifetime)) = initialized_bytes
-        ? antfly_observe_metal_buffer([runtime->device newBufferWithBytes:initialized_bytes length:bytes options:options], ANTFLY_BUFFER_INITIALIZED)
-        : antfly_observe_metal_buffer([runtime->device newBufferWithLength:bytes options:options], ANTFLY_BUFFER_OWNED);
+        ? antfly_observe_metal_buffer_purpose([runtime->device newBufferWithBytes:initialized_bytes length:bytes options:options], ANTFLY_BUFFER_INITIALIZED, purpose)
+        : antfly_observe_metal_buffer_purpose([runtime->device newBufferWithLength:bytes options:options], ANTFLY_BUFFER_OWNED, purpose);
     if (prepared_root) {
         if (buffer == nil) { owner.cancel(owner.context, prepared_root); return nil; }
         const size_t actual = MAX((size_t)buffer.length, (size_t)buffer.allocatedSize);
@@ -4357,7 +4317,7 @@ static id<MTLBuffer> antfly_metal_workspace_buffer_impl(
 static id<MTLBuffer> termite_metal_workspace_buffer(
     termite_metal_decode_runtime *runtime, size_t bytes, MTLResourceOptions options
 ) {
-    return antfly_metal_workspace_buffer_impl(runtime, bytes, options, NULL, NULL);
+    return antfly_metal_workspace_buffer_impl(runtime, bytes, options, NULL, NULL, ANTFLY_PURPOSE_UNCLASSIFIED);
 }
 
 // Stack-local custody for a staging creator, not a persistent SDK capture.
@@ -4376,7 +4336,7 @@ static void antfly_metal_retire_transient_workspace(antfly_metal_transient_works
 }
 
 // Immutable pipeline capability snapshot; no compilation or SDK allocation.
-static uint32_t antfly_metal_dense_f16kv_capabilities(termite_metal_decode_runtime *runtime) {
+uint32_t antfly_metal_dense_f16kv_capabilities(termite_metal_decode_runtime *runtime) {
     if (!runtime) return 0;
     return (runtime->attention_f32_dense_sg_pipeline != nil ? 1u : 0u) |
         (runtime->attention_f32_dense_sg_q16_pipeline != nil ? 2u : 0u) |
@@ -7285,7 +7245,6 @@ TERMITE_METAL_ABI_DECLARE_TAGGED(sdpa_f32)
 
 TERMITE_METAL_ABI_DECLARE_TAGGED(disentangled_relative_attention_f32)
 
-TERMITE_METAL_ABI_DECLARE_TAGGED(deberta_relative_score_gemm_f32)
 
 typedef struct termite_metal_transpose_f32_params {
     uint32_t rank;
@@ -7752,7 +7711,7 @@ static NSString *termite_metal_gated_delta_source(void) {
         "\n"
         "    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];\n"
         "    const uint TM = 8, SG = 128 / TM;\n"
-        "    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales);\n"
+        "    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales,core!=nullptr);\n"
         "    uint col = simd * TM;\n"
         "    float4 memories[TM / 4], previous[4][TM / 4], outputs[TM / 4];\n"
         "#pragma unroll\n"
@@ -7795,7 +7754,7 @@ static NSString *termite_metal_gated_delta_source(void) {
         "        for (uint t = 0; t < TM / 4; t++) {\n"
         "            float4 v = outputs[t];\n"
         "            sum += dot(v, v);\n"
-        "            *((device float4 *)(core + h * 128 + col + t * 4)) = v;\n"
+        "            if (core != nullptr) *((device float4 *)(core + h * 128 + col + t * 4)) = v;\n"
         "        }\n"
         "        reduction[simd] = sum;\n"
         "    }\n"
@@ -8313,20 +8272,37 @@ static NSString *termite_metal_tensor_program_source(void) {
     "    const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint q_stride = p.num_heads * hd; const uint kv_head_base = kv_h * hd; const uint k_row_halfs = p.key_row_bytes / 2u; const uint query_pos = p.query_position_offset + qi; const float scale = rsqrt(float(hd));\n" \
     "    threadgroup half *sq = (threadgroup half *)shmem; threadgroup char *fb = shmem + 8u * hd * 2u;\n" \
     "    threadgroup float *ss = (threadgroup float *)fb; threadgroup half *sp = (threadgroup half *)(fb + 1024u); threadgroup uint *sphys = (threadgroup uint *)(fb + 1536u);\n" \
-    "    threadgroup float *sM = (threadgroup float *)(fb + 1664u); threadgroup float *sS = (threadgroup float *)(fb + 1696u); threadgroup float *sdiag = (threadgroup float *)(fb + 1728u); threadgroup float *so = (threadgroup float *)(fb + 1984u);\n" \
+    "    threadgroup float *sM = (threadgroup float *)(fb + 1664u); threadgroup float *sS = (threadgroup float *)(fb + 1696u); threadgroup float *sdiag = (threadgroup float *)(fb + 1728u); threadgroup float *so = RegisterPartials ? nullptr : (threadgroup float *)(fb + 1984u);\n" \
     "    const device half *k_half = reinterpret_cast<const device half *>(encoded_key); const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n" \
     "    for (uint i = uint(tid); i < 8u * hd; i += 256u) { uint j = i / hd; uint d = i - j * hd; uint h = kv_h * heads_per_group + j; sq[i] = j < heads_per_group ? half(q[qi * q_stride + h * hd + d] * scale) : half(0.0f); }\n" \
     "    if (tid < 8u) { sM[tid] = -3.402823466e+38f; sS[tid] = 0.0f; } if (tid < 64u) sdiag[tid] = 0.0f;\n" \
     "    const uint dslice = hd / 8u; const uint d_tiles = dslice / 8u; simdgroup_float8x8 mo[8]; for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n" \
+    "    if constexpr (RegisterPartials) threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
     "    for (uint kc = split * schedule.key_chunk; kc < p.kv_tokens; kc += split_count * schedule.key_chunk) {\n" \
-    "        threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? termite_attention_page_token(block_table, p, ki) : 0xffffffffu; } threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
-    "        if (sgitg < 4u) { uint ktile = uint(sgitg); uint phys = sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < hd; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, hd); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 32u, 0, false); }\n" \
+    "        uint bases[4];\n" \
+    "        if constexpr (RegisterPartials) { for (uint tile = 0u; tile < 4u; ++tile) { uint first = kc + tile * 8u; bases[tile] = first < p.kv_tokens ? termite_attention_page_token(block_table, p, first) : 0xffffffffu; } }\n" \
+    "        else { threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? termite_attention_page_token(block_table, p, ki) : 0xffffffffu; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n" \
+    "        if (sgitg < 4u) { uint ktile = uint(sgitg); uint phys = RegisterPartials ? bases[ktile] : sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < hd; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, hd); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 32u, 0, false); }\n" \
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
-    "        if (sgitg < 4u) { for (uint jj = 0u; jj < 2u; ++jj) { uint j = uint(sgitg) + jj * 4u; uint kk = uint(lane); uint ki = kc + kk; bool allowed = j < heads_per_group && ki < p.kv_tokens && sphys[kk] != 0xffffffffu; if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } float sc = allowed ? ss[j * 32u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f; float row_max = simd_max(sc); float m_old = sM[j]; float m_new = max(m_old, row_max); float e = 0.0f; float corr = 1.0f; if (m_new > -3.0e+38f) { corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f; e = sc > -3.0e+38f ? exp(sc - m_new) : 0.0f; } sp[j * 32u + kk] = half(e); float row_sum = simd_sum(e); if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; } } }\n" \
+    "        if (sgitg < 4u) { for (uint jj = 0u; jj < 2u; ++jj) { uint j = uint(sgitg) + jj * 4u; uint kk = uint(lane); uint ki = kc + kk; bool allowed = j < heads_per_group && ki < p.kv_tokens && (RegisterPartials ? bases[kk / 8u] : sphys[kk]) != 0xffffffffu; if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } float sc = allowed ? ss[j * 32u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f; float row_max = simd_max(sc); float m_old = sM[j]; float m_new = max(m_old, row_max); float e = 0.0f; float corr = 1.0f; if (m_new > -3.0e+38f) { corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f; e = sc > -3.0e+38f ? exp(sc - m_new) : 0.0f; } sp[j * 32u + kk] = half(e); float row_sum = simd_sum(e); if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; } } }\n" \
     "        threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u); for (uint dt = 0u; dt < d_tiles; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[dt]); mo[dt] = scaled; }\n" \
-    "        for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = uint(sgitg) * dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); if (kc + kk8 * 8u + 8u <= p.kv_tokens) { uint phys = sphys[kk8 * 8u]; const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; }\n" \
+    "        for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = uint(sgitg) * dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); if (kc + kk8 * 8u + 8u <= p.kv_tokens) { uint phys = RegisterPartials ? bases[kk8] : sphys[kk8 * 8u]; const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = RegisterPartials ? ((kc + kk8 * 8u + vr < p.kv_tokens) ? bases[kk8] + vr : 0xffffffffu) : sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; }\n" \
     "    }\n" \
     "    device float *partial_stats = reinterpret_cast<device float *>(partial_o + p.q_len * p.num_heads * (hd / 4u) * split_count); if (tid < heads_per_group) { uint h = kv_h * heads_per_group + uint(tid); uint qh = qi * p.num_heads + h; partial_stats[qh * (2u * split_count) + split] = sS[tid]; partial_stats[qh * (2u * split_count) + split_count + split] = sM[tid]; }\n" \
+    "    if constexpr (RegisterPartials) {\n" \
+    "        // Apple SIMD matrix fragments own two consecutive columns per lane, as in segmented HD64 attention.\n" \
+    "        const uint qid = uint(lane) / 4u; const uint fm = (qid & 4u) + ((uint(lane) / 2u) % 4u);\n" \
+    "        const uint fn = (qid & 2u) * 2u + (uint(lane) % 2u) * 2u;\n" \
+    "        if (fm < heads_per_group) {\n" \
+    "            const uint qh = qi * p.num_heads + kv_h * heads_per_group + fm;\n" \
+    "            for (uint dt = 0u; dt < d_tiles; ++dt) {\n" \
+    "                const uint d = uint(sgitg) * dslice + dt * 8u + fn;\n" \
+    "                device float *v = reinterpret_cast<device float *>(partial_o + (qh * (hd / 4u) + d / 4u) * split_count + split);\n" \
+    "                *reinterpret_cast<device float2 *>(v + (d & 3u)) = reinterpret_cast<thread float2 &>(mo[dt].thread_elements());\n" \
+    "            }\n" \
+    "        }\n" \
+    "        return;\n" \
+    "    }\n" \
     "    threadgroup float *so_sg = so + uint(sgitg) * 8u * dslice; for (uint dt = 0u; dt < d_tiles; ++dt) simdgroup_store(mo[dt], so_sg + dt * 8u, dslice);\n" \
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
     "    const uint hd4 = hd / 4u; const uint dslice4 = dslice / 4u; for (uint i = uint(tid); i < heads_per_group * hd4; i += 256u) { uint j = i / hd4; uint d4 = i - j * hd4; uint owner = d4 / dslice4; uint dv = d4 - owner * dslice4; uint h = kv_h * heads_per_group + j; uint qh = qi * p.num_heads + h; uint so_base = owner * 8u * dslice + j * dslice + dv * 4u; partial_o[(qh * hd4 + d4) * split_count + split] = float4(so[so_base], so[so_base + 1u], so[so_base + 2u], so[so_base + 3u]); }\n" \
@@ -8585,7 +8561,10 @@ static NSString *termite_metal_shader_source(void) {
            TERMITE_METAL_SDPA_SEGMENTS_F32_FIELDS(TERMITE_METAL_PARAM_MSL_ASSERT, termite_metal_sdpa_segments_f32_params)
            "struct antfly_segment_training_attention_params { uint tokens; uint seq_len; uint num_heads; uint head_dim; uint window; uint backward; float scale; float dropout_probability; ulong dropout_seed; };\n"
            TERMITE_METAL_ABI_MSL(disentangled_relative_attention_f32)
-           TERMITE_METAL_ABI_MSL(deberta_relative_score_gemm_f32)
+           "inline bool antfly_relative_key_allowed(device const float *mask, constant termite_metal_disentangled_relative_attention_f32_params &p, uint b, uint key) {\n"
+           "    if (p.has_mask == 2u) return !(mask[((b * p.num_heads) * p.seq_len) * p.seq_len + key] < -1.0e8f);\n"
+           "    return p.has_mask == 0u || mask[b * p.seq_len + key] != 0.0f;\n"
+           "}\n"
            "struct termite_metal_transpose_f32_params { uint rank; uint total; uint reserved0; uint reserved1; uint dims[8]; uint in_strides[8]; uint out_strides[8]; uint perm[8]; };\n"
            TERMITE_METAL_ABI_MSL(transpose_last2)
            TERMITE_METAL_ABI_MSL(dot_general_2d_f32)
@@ -11374,6 +11353,30 @@ static NSString *termite_metal_shader_source(void) {
            "    }\n"
            "}\n"
            // tile-codegen:end rms_norm.4 family
+           // tile-codegen:begin rms_norm.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_sum_rms_rows_f32(device const float *left [[buffer(0)]], device const float *right [[buffer(1)]],\n"
+           "    device const float *weight [[buffer(2)]], device float *sum [[buffer(3)]], device float *normalized [[buffer(4)]],\n"
+           "    constant termite_metal_apply_row_norm_params &p [[buffer(5)]], threadgroup float *partial [[threadgroup(0)]],\n"
+           "    uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],\n"
+           "    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "    if (row >= p.rows) return;\n"
+           "    uint base = row * p.hidden_size;\n"
+           "    // Publish exactly the original F32 add before either norm schedule uses its result.\n"
+           "    device volatile float *rounded = sum;\n"
+           "    for (uint i = tid; i < p.hidden_size; i += threads) rounded[base+i] = left[base+i] + right[base+i];\n"
+           "    threadgroup_barrier(mem_flags::mem_device);\n"
+           "    if (threads == 128u) {\n"
+           "        device const float4 *x = (device const float4 *)sum;\n"
+           "        device const float4 *w = (device const float4 *)weight;\n"
+           "        device float4 *y = (device float4 *)normalized;\n"
+           "        if (p.hidden_size == 1024u) termite_lightonocr3_norm_cached_body<1024u>(x, w, y, p, partial, tid, sg, lane, row);\n"
+           "        else termite_lightonocr3_norm_cached_body<2560u>(x, w, y, p, partial, tid, sg, lane, row);\n"
+           "    } else {\n"
+           "        termite_rms_norm_simd4_impl<false>(sum, weight, normalized, p.rows, p.hidden_size, p.eps,\n"
+           "                                           0u, 0.0f, 0.0f, partial, tid, threads, sg, lane, row);\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end rms_norm.5 family
 
            // tile-codegen:begin projection.scalar_helpers family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "static inline float termite_bf16_to_f32(ushort bits) { return as_type<float>((uint(bits) << 16u)); }\n"
@@ -11447,10 +11450,10 @@ static NSString *termite_metal_shader_source(void) {
            "    if (group >= p.out_dim) return; threadgroup float partials[32]; termite_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, 0u, group, lane);\n"
            "}\n"
            // tile-codegen:end quant_metal.dense_bf16_1x family
-           "template<uint Columns,uint Planes> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
+           "template<uint Columns,uint Planes,bool Separate=false> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
            "    device const float *x,device const ushort *w0,device const ushort *w1,\n"
            "    device const float *b0,device const float *b1,device float *y,\n"
-           "    uint in_dim,uint out_dim,uint group,uint lane) {\n"
+           "    uint in_dim,uint out_dim,uint group,uint lane,device float *second=nullptr) {\n"
            "    float4 accum[Columns][Planes];\n"
            "    for(uint r=0;r<Columns;r++)for(uint p=0;p<Planes;p++)accum[r][p]=0;\n"
            "    for(uint i=lane*4;i<in_dim;i+=128){\n"
@@ -11468,7 +11471,9 @@ static NSString *termite_metal_shader_source(void) {
            "        if constexpr(Planes==1){if(lane==0 && row<out_dim)y[row]=gs+b0[row];}\n"
            "        else {\n"
            "            float us=simd_sum(dot(accum[r][1],float4(1)));\n"
-           "            if(lane==0){gs+=b0[row];us+=b1[row];y[row]=(gs/(1.0f+exp(-gs)))*us;}\n"
+           "            if(lane==0){gs+=b0[row];us+=b1[row];\n"
+           "                if constexpr(Separate){y[row]=gs;second[row]=us;}\n"
+           "                else y[row]=(gs/(1.0f+exp(-gs)))*us;}\n"
            "        }\n"
            "    }\n"
            "}\n"
@@ -11477,6 +11482,14 @@ static NSString *termite_metal_shader_source(void) {
            " antfly_bf16_gemv_vec4<1,1>(x,w,w,b,b,y,p.in_dim,p.out_dim,group,lane);\n"
            "}\n"
            // tile-codegen:end projection.direct.11 family
+           // tile-codegen:begin projection.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_bf16_gemv_pair_asymmetric_vec4(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant uint *dims [[buffer(7)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    if(group<dims[2])\n"
+           "        antfly_bf16_gemv_vec4<1,2,true>(x,wa,wb,ba,bb,ya,dims[0],dims[2],group,lane,yb);\n"
+           "    else\n"
+           "        antfly_bf16_gemv_vec4<1,1>(x,wa,wa,ba,ba,ya,dims[0],dims[1],group,lane);\n"
+           "}\n"
+           // tile-codegen:end projection.direct.26 family
            "struct termite_lightonocr3_local_params{uint rows,in_dim,out_dim,pad;};\n"
            "template<uint B,uint S,uint SN,uint TM> inline void termite_lightonocr3_recurrent_gate_body(device const float*x,device const ushort*w,device const float*b,device float*y,constant termite_lightonocr3_local_params&p,uint group,uint sg,uint lane,uint tid,threadgroup float*scratch){\n"
            " const uint N=(32/SN)*TM,localcol=(lane/SN)*TM,col=group*N+localcol,chunk=p.in_dim/S;\n"
@@ -11516,6 +11529,31 @@ static NSString *termite_metal_shader_source(void) {
            "DB(1) DB(2) DB(3) DB(4) DB(5) DB(6) DB(7) DB(8)\n"
            "#undef DB\n"
            "#undef DS\n"
+           // tile-codegen:begin projection.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "template<uint Splits> inline void antfly_project_bf16_pair_split_k(\n"
+           "    device const float *x, device const ushort *w, device const float *b, device float *y,\n"
+           "    constant termite_lightonocr3_local_params &p, uint group, uint sg, uint lane, uint tid,\n"
+           "    threadgroup float *scratch) {\n"
+           "    switch(p.rows) {\n"
+           "    case 1: termite_lightonocr3_recurrent_gate_body<1,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 2: termite_lightonocr3_recurrent_gate_body<2,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 3: termite_lightonocr3_recurrent_gate_body<3,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 4: termite_lightonocr3_recurrent_gate_body<4,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 5: termite_lightonocr3_recurrent_gate_body<5,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 6: termite_lightonocr3_recurrent_gate_body<6,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 7: termite_lightonocr3_recurrent_gate_body<7,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 8: termite_lightonocr3_recurrent_gate_body<8,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    }\n"
+           "}\n"
+           "kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {\n"
+           "    antfly_project_bf16_pair_split_k<8>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);\n"
+           "}\n"
+           // tile-codegen:end projection.direct.27 family
+           // tile-codegen:begin projection.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {\n"
+           "    antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);\n"
+           "}\n"
+           // tile-codegen:end projection.direct.28 family
            "template<uint B,uint SN,uint TM> inline void termite_lightonocr3_decode_body(device const float*x,device const ushort*w,device const float*b,device float*y,constant termite_lightonocr3_local_params&p,uint2 group,uint sg,uint lane){\n"
            " const uint start=group.y*B,col=((group.x*4+sg)*(32/SN)+lane/SN)*TM;\n"
            " float acc[B][TM];\n"
@@ -12121,19 +12159,22 @@ static NSString *termite_metal_shader_source(void) {
            "    termite_argmax_partial_tree(sh_vals, sh_ids, tid, tg_size);\n"
            "    if (tid == 0u) { partial_values[block] = sh_vals[0]; partial_ids[block] = sh_ids[0]; }\n"
            "}\n"
-           "kernel void termite_lighton_batch_argmax_reduce(device const float *partial_values [[buffer(0)]], device const uint *partial_ids [[buffer(1)]], device uint *output [[buffer(2)]], constant uint &partial_count [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    output += gid;\n"
-           "    partial_values += size_t(gid) * partial_count;\n"
-           "    partial_ids += size_t(gid) * partial_count;\n"
-           "    if (partial_count == 0u) { output[0] = 0u; return; }\n"
-           "    float best = partial_values[0];\n"
-           "    uint best_idx = partial_ids[0];\n"
-           "    for (uint i = 1u; i < partial_count; ++i) {\n"
+           "kernel void termite_lighton_batch_argmax_reduce(device const float *partial_values [[buffer(0)]], device const uint *partial_ids [[buffer(1)]], device uint *output [[buffer(2)]], constant uint &partial_count [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "    partial_values += size_t(row) * partial_count;\n"
+           "    partial_ids += size_t(row) * partial_count;\n"
+           "    float best = -INFINITY;\n"
+           "    uint best_idx = 0xffffffffu;\n"
+           "    for (uint i = lane; i < partial_count; i += 32u) {\n"
            "        float value = partial_values[i];\n"
            "        uint idx = partial_ids[i];\n"
            "        if (value > best || (value == best && idx < best_idx)) { best = value; best_idx = idx; }\n"
            "    }\n"
-           "    output[0] = best_idx;\n"
+           "    for (ushort distance = 16u; distance != 0u; distance >>= 1u) {\n"
+           "        float other = simd_shuffle_down(best, distance);\n"
+           "        uint idx = simd_shuffle_down(best_idx, distance);\n"
+           "        if (lane < distance && (other > best || (other == best && idx < best_idx))) { best = other; best_idx = idx; }\n"
+           "    }\n"
+           "    if (lane == 0u) output[row] = best_idx == 0xffffffffu ? 0u : best_idx;\n"
            "}\n"
            // tile-codegen:end argmax.2 family
            "inline void termite_whisper_lse_push(thread float &m, thread float &s, float v) {\n"
@@ -14050,6 +14091,12 @@ static NSString *termite_metal_shader_source(void) {
            "    uint format;\n"
            "};\n"
            "\n"
+           "constant ushort antfly_routed_weight_format [[function_constant(1)]];\n"
+           "\n"
+           "inline uint antfly_routed_format(constant RoutedBlockScaledParams &p) {\n"
+           "    return is_function_constant_defined(antfly_routed_weight_format) ? uint(antfly_routed_weight_format) : p.format;\n"
+           "}\n"
+           "\n"
            "inline float antfly_routed_decode_e2m1(uint nibble) {\n"
            "    constexpr float magnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};\n"
            "    const float value = magnitude[nibble & 7u];\n"
@@ -14110,18 +14157,18 @@ static NSString *termite_metal_shader_source(void) {
            "        if (lane == 0) output[output_index] = bfloat(0.0f);\n"
            "        return;\n"
            "    }\n"
-           "    const bool fp4 = p.format == 0;\n"
+           "    const bool fp4 = antfly_routed_format(p) == 0;\n"
            "    const uint block = fp4 ? 16u : 32u;\n"
            "    const uint blocks = p.input_width / block;\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const ulong weight_row = ulong(expert) * p.output_width + column;\n"
            "    const device uchar *weight = values + weight_row * packed_width;\n"
-           "    const device uchar *weight_scales = scales + weight_row * blocks * (p.format == 2u ? 2u : 1u);\n"
+           "    const device uchar *weight_scales = scales + weight_row * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u);\n"
            "    const device bfloat *activation = input + ulong(row / p.input_repeat) * p.input_width;\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
            "    float accumulator = 0.0f;\n"
            "    for (uint index = lane; index < p.input_width; index += simd_width) {\n"
-           "        accumulator = fma(float(activation[index]), float(antfly_routed_weight(weight, weight_scales, index, p.format, outer)), accumulator);\n"
+           "        accumulator = fma(float(activation[index]), float(antfly_routed_weight(weight, weight_scales, index, antfly_routed_format(p), outer)), accumulator);\n"
            "    }\n"
            "    const float total = simd_sum(accumulator);\n"
            "    if (lane == 0) output[output_index] = bfloat(total);\n"
@@ -14301,7 +14348,7 @@ static NSString *termite_metal_shader_source(void) {
            "            #pragma unroll\n"
            "            for (uint step = 0u; step < 2u; ++step) {\n"
            "                const uint index = k + step * 32u;\n"
-           "                const float w = float(antfly_routed_weight(weight, weight_scales, index, p.format, outer));\n"
+           "                const float w = float(antfly_routed_weight(weight, weight_scales, index, antfly_routed_format(p), outer));\n"
            "                #pragma unroll\n"
            "                for (uint i = 0u; i < 8u; ++i)\n"
            "                    accum[i] = fma(float(input[offsets[i] + index]), w, accum[i]);\n"
@@ -14309,7 +14356,7 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "    }\n"
            "    for (; k < p.input_width; k += 32u) {\n"
-           "        const float w = float(antfly_routed_weight(weight, weight_scales, k, p.format, outer));\n"
+           "        const float w = float(antfly_routed_weight(weight, weight_scales, k, antfly_routed_format(p), outer));\n"
            "        // Keep the per-lane accumulation and reduction order of the one-row\n"
            "        // kernel. Only the decoded weight is shared across grouped rows.\n"
            "        #pragma unroll\n"
@@ -14357,18 +14404,18 @@ static NSString *termite_metal_shader_source(void) {
            "        return;\n"
            "    }\n"
            "\n"
-           "    const bool fp4 = nvfp4_repeat8 || p.format == 0u;\n"
+           "    const bool fp4 = nvfp4_repeat8 || antfly_routed_format(p) == 0u;\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const uint blocks = p.input_width / (fp4 ? 16u : 32u);\n"
            "    const ulong weight_row = ulong(expert) * p.output_width + column;\n"
            "    const device uchar *weight = values + weight_row * packed_width;\n"
-           "    const device uchar *weight_scales = scales + weight_row * blocks * (p.format == 2u ? 2u : 1u);\n"
+           "    const device uchar *weight_scales = scales + weight_row * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u);\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
            "    if (count == 1u) {\n"
            "        const device bfloat *activation = input + ulong(route / (nvfp4_repeat8 ? 8u : p.input_repeat)) * p.input_width;\n"
            "        float accumulator = 0.0f;\n"
            "        for (uint k = lane; k < p.input_width; k += 32u) {\n"
-           "            const float w = float(antfly_routed_weight(weight, weight_scales, k, p.format, outer));\n"
+           "            const float w = float(antfly_routed_weight(weight, weight_scales, k, antfly_routed_format(p), outer));\n"
            "            accumulator = fma(float(activation[k]), w, accumulator);\n"
            "        }\n"
            "        const float dot = simd_sum(accumulator);\n"
@@ -14484,7 +14531,7 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "        return;\n"
            "    }\n"
-           "    const bool fp4 = vector_nvfp4 || p.format == 0u;\n"
+           "    const bool fp4 = vector_nvfp4 || antfly_routed_format(p) == 0u;\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const uint blocks = p.input_width / (fp4 ? 16u : 32u);\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
@@ -14531,7 +14578,7 @@ static NSString *termite_metal_shader_source(void) {
            "            #pragma unroll\n"
            "            for (uint i = tid; i < 32u * 64u; i += 128u) {\n"
            "                const ulong wr = ulong(expert) * p.output_width + column + i / 64u;\n"
-           "                weight_tile[i] = antfly_routed_weight(values + wr * packed_width, scales + wr * blocks * (p.format == 2u ? 2u : 1u), start + i % 64u, p.format, outer);\n"
+           "                weight_tile[i] = antfly_routed_weight(values + wr * packed_width, scales + wr * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u), start + i % 64u, antfly_routed_format(p), outer);\n"
            "            }\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -17536,7 +17583,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint d = gid % p.head_dim; uint tmp = gid / p.head_dim; uint h = tmp % p.num_heads; uint token = tmp / p.num_heads; uint qi = token % p.seq_len; uint b = token / p.seq_len; uint head_off = h * p.head_dim;\n"
            "    uint q_base = (b * p.seq_len + qi) * hidden + head_off; float scale = rsqrt(float(p.head_dim) * 3.0f); float best = -3.402823466e+38f;\n"
            "    for (uint ki = 0u; ki < p.seq_len; ++ki) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; if (!allowed) continue;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); if (!allowed) continue;\n"
            "        uint k_base = (b * p.seq_len + ki) * hidden + head_off; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint rel_base = rel_row * hidden + head_off; float score = 0.0f;        for (uint x = 0u; x < p.head_dim; ++x) {\n"
            "            score += q[q_base + x] * k[k_base + x] + q[q_base + x] * k_r[rel_base + x] + q_r[rel_base + x] * k[k_base + x];\n"
            "\n"
@@ -17546,7 +17593,7 @@ static NSString *termite_metal_shader_source(void) {
            "    }\n"
            "    float sum = 0.0f; float accum = 0.0f;\n"
            "    for (uint ki = 0u; ki < p.seq_len; ++ki) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; if (!allowed) continue;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); if (!allowed) continue;\n"
            "        uint k_base = (b * p.seq_len + ki) * hidden + head_off; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint rel_base = rel_row * hidden + head_off; float score = 0.0f;        for (uint x = 0u; x < p.head_dim; ++x) {\n"
            "            score += q[q_base + x] * k[k_base + x] + q[q_base + x] * k_r[rel_base + x] + q_r[rel_base + x] * k[k_base + x];\n"
            "\n"
@@ -17565,7 +17612,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint lid = uint(tid); uint width = uint(tpg.x); threadgroup float *scores = scratch; threadgroup float *partials = scratch + p.seq_len;\n"
            "    float local_best = -3.402823466e+38f;\n"
            "    for (uint ki = lid; ki < p.seq_len; ki += width) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; float score = -3.402823466e+38f;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); float score = -3.402823466e+38f;\n"
            "        if (allowed) { uint k_base = (b * p.seq_len + ki) * hidden + head_off; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint rel_base = rel_row * hidden + head_off; float acc = 0.0f;\n"
            "            if (p.head_dim == 64u) { const device float4 *q4 = reinterpret_cast<const device float4 *>(q + q_base); const device float4 *k4 = reinterpret_cast<const device float4 *>(k + k_base); const device float4 *kr4 = reinterpret_cast<const device float4 *>(k_r + rel_base); const device float4 *qr4 = reinterpret_cast<const device float4 *>(q_r + rel_base); for (uint x4 = 0u; x4 < 16u; ++x4) { float4 qx = q4[x4]; float4 kx = k4[x4]; acc += dot(qx, kx) + dot(qx, kr4[x4]) + dot(qr4[x4], kx); } } else { for (uint x = 0u; x < p.head_dim; ++x) { float qx = q[q_base + x]; acc += qx * k[k_base + x] + qx * k_r[rel_base + x] + q_r[rel_base + x] * k[k_base + x]; } }\n"
            "            score = acc * scale; local_best = max(local_best, score); }\n"
@@ -17604,7 +17651,7 @@ static NSString *termite_metal_shader_source(void) {
            "    threadgroup float *scores = scratch; threadgroup float *bests = scratch + 4u * p.seq_len; threadgroup float *partials = bests + 4u;\n"
            "    float local_best0 = -3.402823466e+38f; float local_best1 = -3.402823466e+38f; float local_best2 = -3.402823466e+38f; float local_best3 = -3.402823466e+38f;\n"
            "    for (uint ki = lid; ki < p.seq_len; ki += width) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; float s0 = -3.402823466e+38f; float s1 = -3.402823466e+38f; float s2 = -3.402823466e+38f; float s3 = -3.402823466e+38f;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); float s0 = -3.402823466e+38f; float s1 = -3.402823466e+38f; float s2 = -3.402823466e+38f; float s3 = -3.402823466e+38f;\n"
            "        if (allowed) { uint k_base = (b * p.seq_len + ki) * hidden + head_off;\n"
            "            if (p.head_dim == 64u) { const device float4 *k4 = reinterpret_cast<const device float4 *>(k + k_base); float acc0 = 0.0f; float acc1 = 0.0f; float acc2 = 0.0f; float acc3 = 0.0f;\n"
            "                for (uint x4 = 0u; x4 < 16u; ++x4) { float4 kx = k4[x4];\n"
@@ -17663,7 +17710,7 @@ static NSString *termite_metal_shader_source(void) {
            "    threadgroup float *scores = scratch; threadgroup float *dP = scratch + S; threadgroup float *partials = scratch + 2u * S;\n"
            "    {\n"
            "        uint q_base = (b * S + qi) * hidden + head_off; uint rel_base = qi + S - 1u; float local_best = -3.402823466e+38f;\n"
-           "        for (uint ki = lid; ki < S; ki += width) { float s = -3.402823466e+38f; bool allowed = p.has_mask == 0u || mask[b * S + ki] != 0.0f;\n"
+           "        for (uint ki = lid; ki < S; ki += width) { float s = -3.402823466e+38f; bool allowed = antfly_relative_key_allowed(mask, p, b, ki);\n"
            "            if (allowed) { uint k_base = (b * S + ki) * hidden + head_off; uint r_base = (rel_base - ki) * hidden + head_off; float acc = 0.0f;\n"
            "                for (uint d = 0u; d < p.head_dim; ++d) { float qd = q[q_base + d]; float kd = k[k_base + d]; acc += qd * kd + qd * k_r[r_base + d] + q_r[r_base + d] * kd; }\n"
            "                s = acc * scale; local_best = max(local_best, s); } scores[ki] = s; }\n"
@@ -17721,18 +17768,10 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end training.direct.16 family
            // tile-codegen:begin attention.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void termite_deberta_relative_score_gemm_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *q_r [[buffer(2)]], device const float *k_r [[buffer(3)]], device float *out [[buffer(4)]], constant termite_metal_deberta_relative_score_gemm_f32_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    uint width = p.mode == 0u ? p.seq_len : p.rel_len; uint rows_per_bh = p.seq_len * width; uint bh_count = p.batch * p.num_heads; uint total = bh_count * rows_per_bh; if (gid >= total || p.head_dim == 0u || width == 0u) return;\n"
-           "    uint r = gid % width; uint tmp = gid / width; uint token = tmp % p.seq_len; uint bh = tmp / p.seq_len; uint h = bh % p.num_heads; uint b = bh / p.num_heads; uint hidden = p.num_heads * p.head_dim; uint head_off = h * p.head_dim; uint left_base = (b * p.seq_len + token) * hidden + head_off; uint right_base = 0u;\n"
-           "    const device float *left = q; const device float *right = k; if (p.mode == 0u) { right_base = (b * p.seq_len + r) * hidden + head_off; } else if (p.mode == 1u) { right = k_r; right_base = r * hidden + head_off; } else { left = k; right = q_r; right_base = r * hidden + head_off; }\n"
-           "    float acc = 0.0f; if (p.head_dim == 64u) { const device float4 *l4 = reinterpret_cast<const device float4 *>(left + left_base); const device float4 *r4 = reinterpret_cast<const device float4 *>(right + right_base); for (uint x4 = 0u; x4 < 16u; ++x4) acc += dot(l4[x4], r4[x4]); } else { for (uint d = 0u; d < p.head_dim; ++d) acc += left[left_base + d] * right[right_base + d]; } out[gid] = acc;\n"
-           "}\n"
-           // tile-codegen:end attention.direct.19 family
-           // tile-codegen:begin attention.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_deberta_relative_score_softmax_pv_f32(device const float *cc [[buffer(0)]], device const float *c2p [[buffer(1)]], device const float *p2c [[buffer(2)]], device const float *v [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_disentangled_relative_attention_f32_params &p [[buffer(6)]], device const float *relative_index [[buffer(7)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    uint qi = tg.x; uint h = tg.y; uint b = tg.z; if (p.seq_len == 0u || p.head_dim == 0u || p.num_heads == 0u || qi >= p.seq_len || h >= p.num_heads || b >= p.batch) return;\n"
            "    uint lid = uint(tid); uint width = uint(tpg.x); uint hidden = p.num_heads * p.head_dim; uint relative_count = p.reserved0; uint bh = b * p.num_heads + h; uint cc_base = (bh * p.seq_len + qi) * p.seq_len; uint c2p_base = (bh * p.seq_len + qi) * relative_count; float scale = rsqrt(float(p.head_dim) * 3.0f); threadgroup float *scores = scratch; threadgroup float *partials = scratch + p.seq_len;\n"
-           "    float local_best = -3.402823466e+38f; for (uint ki = lid; ki < p.seq_len; ki += width) { bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint p2c_idx = (bh * p.seq_len + ki) * relative_count + rel_row; float c2p_score = p.reserved2 != 0u ? 0.0f : c2p[c2p_base + rel_row]; float score = allowed ? (cc[cc_base + ki] + c2p_score + p2c[p2c_idx]) * scale : -3.402823466e+38f; scores[ki] = score; local_best = max(local_best, score); } partials[lid] = local_best; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float local_best = -3.402823466e+38f; for (uint ki = lid; ki < p.seq_len; ki += width) { bool allowed = antfly_relative_key_allowed(mask, p, b, ki); uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint p2c_idx = (bh * p.seq_len + ki) * relative_count + rel_row; float c2p_score = p.reserved2 != 0u ? 0.0f : c2p[c2p_base + rel_row]; float score = allowed ? (cc[cc_base + ki] + c2p_score + p2c[p2c_idx]) * scale : -3.402823466e+38f; scores[ki] = score; local_best = max(local_best, score); } partials[lid] = local_best; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    for (uint stride = width >> 1; stride > 0u; stride >>= 1) {\n"
            "        if (lid < stride) {\n"
            "            partials[lid] = max(partials[lid], partials[lid + stride]);\n"
@@ -17751,7 +17790,7 @@ static NSString *termite_metal_shader_source(void) {
            " float denom = partials[0]; float inv_sum = denom > 0.0f ? 1.0f / denom : 0.0f; for (uint ki = lid; ki < p.seq_len; ki += width) { float s = scores[ki]; scores[ki] = s > -3.0e38f ? exp(s - best) * inv_sum : 0.0f; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    uint head_off = h * p.head_dim; for (uint d = lid; d < p.head_dim; d += width) { float accum = 0.0f; for (uint ki = 0u; ki < p.seq_len; ++ki) { uint v_base = (b * p.seq_len + ki) * hidden + head_off; accum += scores[ki] * v[v_base + d]; } output[(b * p.seq_len + qi) * hidden + head_off + d] = accum; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.20 family
+           // tile-codegen:end attention.direct.19 family
            // tile-codegen:begin tensor.layout.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_transpose_f32(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_transpose_f32_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.total || p.rank == 0u || p.rank > 8u) return;\n"
@@ -18117,6 +18156,26 @@ static NSString *termite_metal_shader_source(void) {
            "    output[gid]=input[gid]+(positions[x*768u+h]+positions[(p.w+y)*768u+h]);\n"
            "}\n"
            // tile-codegen:end elementwise.direct.13 family
+           // tile-codegen:begin elementwise.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_add_interpolated_grid_f32(device const float *input [[buffer(0)]], device const uchar *table [[buffer(1)]], device float *output [[buffer(2)]], constant uint *p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    const uint count = p[0], dim = p[1], width = p[2], merge = p[3], side = p[4];\n"
+           "    if (gid >= count) return;\n"
+           "    const uint row = gid / dim, channel = gid % dim, group = row / (merge * merge), inner = row % (merge * merge);\n"
+           "    const uint x = group % (width / merge) * merge + inner % merge;\n"
+           "    const uint y = group / (width / merge) * merge + inner / merge;\n"
+           "    const float fx = as_type<float>(p[6 + x]), fy = as_type<float>(p[6 + width + y]);\n"
+           "    const uint x0 = uint(fx), y0 = uint(fy), x1 = min(x0 + 1, side - 1), y1 = min(y0 + 1, side - 1);\n"
+           "    const float wx = fx - float(x0), wy = fy - float(y0);\n"
+           "    const uint4 ids = (uint4(y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1) * dim) + channel;\n"
+           "    float4 values;\n"
+           "    for (uint i = 0; i < 4; ++i)\n"
+           "        values[i] = p[5] ? as_type<float>(uint(((device const ushort *)table)[ids[i]]) << 16) : ((device const float *)table)[ids[i]];\n"
+           "    const float top = values.x * (1.0f - wx) + values.y * wx;\n"
+           "    const float bottom = values.z * (1.0f - wx) + values.w * wx;\n"
+           "    output[gid] = input[gid] + (0.0f + (top * (1.0f - wy) + bottom * wy));\n"
+           "}\n"
+           // tile-codegen:end elementwise.direct.14 family
            // tile-codegen:begin sequence.transforms.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_embed_absolute_position(device const float *token_embedding [[buffer(0)]], device const float *position_embedding [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_embed_absolute_position_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.hidden_size) return;\n"
@@ -18316,6 +18375,55 @@ static NSString *termite_metal_shader_source(void) {
            "    state[base]=values.x;state[base+32*128]=values.y;state[base+64*128]=values.z;state[base+96*128]=values.w;\n"
            "}\n"
            // tile-codegen:end recurrence.direct.6 family
+           // tile-codegen:begin recurrence.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_gated_delta_f32_strict_columns4(\n"
+           "    device float *state [[buffer(8)]], device const float *conv [[buffer(9)]],\n"
+           "    device const float *gates [[buffer(10)]], device float *output [[buffer(11)]],\n"
+           "    constant termite_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]],\n"
+           "    ushort lane [[thread_index_in_simdgroup]]) {\n"
+           "    const uint group = gid / 32u;\n"
+           "    const uint head = group / 32u;\n"
+           "    if (head >= p.value_heads) return;\n"
+           "    const uint column = (group % 32u) * 4u;\n"
+           "    const uint key_head = head / (p.value_heads / p.key_heads);\n"
+           "    const uint channels = (2u * p.key_heads + p.value_heads) * 128u;\n"
+           "    const uint base = head * 128u * 128u + uint(lane) * 128u + column;\n"
+           "    float4 values[4];\n"
+           "#pragma unroll\n"
+           "    for (uint c = 0; c < 4; ++c) {\n"
+           "        values[c] = p.initialized ? float4(state[base+c], state[base+32u*128u+c],\n"
+           "                                          state[base+64u*128u+c], state[base+96u*128u+c]) : float4(0);\n"
+           "    }\n"
+           "    for (uint t = 0; t < p.seq; ++t) {\n"
+           "        const uint qb = t * channels + key_head * 128u + uint(lane);\n"
+           "        const uint kb = qb + p.key_heads * 128u;\n"
+           "        const float4 q = float4(conv[qb], conv[qb+32u], conv[qb+64u], conv[qb+96u]);\n"
+           "        const float4 k = float4(conv[kb], conv[kb+32u], conv[kb+64u], conv[kb+96u]);\n"
+           "        const uint gate = (t * p.value_heads + head) * 2u;\n"
+           "        const float decay = gates[gate], beta = gates[gate+1u];\n"
+           "        const uint vb = t * channels + (2u * p.key_heads + head) * 128u + column;\n"
+           "        const uint ob = (t * p.value_heads + head) * 128u + column;\n"
+           "        // Keep the four key coordinates and SIMD reduction of the one-column schedule.\n"
+           "        // Each independent value column consumes the same lane's Q, K and gate loads.\n"
+           "#pragma unroll\n"
+           "        for (uint c = 0; c < 4; ++c) {\n"
+           "            values[c] *= decay;\n"
+           "            const float memory = simd_sum(dot(values[c], k));\n"
+           "            const float delta = (conv[vb+c] - memory) * beta;\n"
+           "            values[c] += k * delta;\n"
+           "            const float out = simd_sum(dot(values[c], q));\n"
+           "            if (lane == 0) output[ob+c] = out;\n"
+           "        }\n"
+           "    }\n"
+           "#pragma unroll\n"
+           "    for (uint c = 0; c < 4; ++c) {\n"
+           "        state[base+c] = values[c].x;\n"
+           "        state[base+32u*128u+c] = values[c].y;\n"
+           "        state[base+64u*128u+c] = values[c].z;\n"
+           "        state[base+96u*128u+c] = values[c].w;\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end recurrence.direct.7 family
            // tile-codegen:begin reduce.gated_delta_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         ANTFLY_MSL_GDN_NORM(termite_qwen35_norm, termite_qwen35_params, 1, p.seq*p.value_heads, "", "0")
            // tile-codegen:end reduce.gated_delta_norm.0 family
@@ -18454,11 +18562,13 @@ static NSString *termite_metal_shader_source(void) {
            "    if (gid >= total) return;\n"
            "    uint chunk = gid / p.head_dim;\n"
            "    uint d = gid - chunk * p.head_dim;\n"
-           "    uint half_dim = p.head_dim / 2u;\n"
+           "    uint rotary_dim = p.mode == 2u ? 2u * (p.section_t + p.section_h + p.section_w) : p.head_dim;\n"
+           "    if (d >= rotary_dim) { output[gid] = input[gid]; return; }\n"
+           "    uint half_dim = rotary_dim / 2u;\n"
            "    uint pair = d < half_dim ? d : d - half_dim;\n"
            "    uint axis = 0u;\n"
            "    uint local_pair = pair;\n"
-           "    uint exponent_dim = p.head_dim;\n"
+           "    uint exponent_dim = rotary_dim;\n"
            "    if (p.mode == 1u) {\n"
            "        uint pairs_per_axis = half_dim / 2u;\n"
            "        uint4 rotary_pair=antfly_rotary_pair_indices<false,true>(pair,pairs_per_axis);\n"
@@ -18492,7 +18602,7 @@ static NSString *termite_metal_shader_source(void) {
            "    if (d == idx0) { first_output[gid] = first_x0 * cos_val - first_x1 * sin_val; second_output[gid] = second_x0 * cos_val - second_x1 * sin_val; } else if (d == idx1) { first_output[gid] = first_x0 * sin_val + first_x1 * cos_val; second_output[gid] = second_x0 * sin_val + second_x1 * cos_val; } else { first_output[gid] = first_input[gid]; second_output[gid] = second_input[gid]; }\n"
            "}\n"
            // tile-codegen:end reduce.rope.1 family
-           // tile-codegen:begin attention.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin attention.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.q_len * p.num_heads;\n"
            "    if (gid >= total) return;\n"
@@ -18547,8 +18657,8 @@ static NSString *termite_metal_shader_source(void) {
            "    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] *= inv_sum;\n"
            "}\n"
-           // tile-codegen:end attention.direct.21 family
-           // tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.20 family
+           // tile-codegen:begin attention.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_decode_1x_hd64(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint NSG = 2u;\n"
            "    const uint h = tg.x; const uint b = tg.y;\n"
@@ -18578,8 +18688,8 @@ static NSString *termite_metal_shader_source(void) {
            "    for (uint ki = 0u; ki < p.kv_len; ++ki) { if (p.reserved0 != 0u && scores[ki] == 0.0f) continue; const uint v_base = kv_batch_base + ki * kv_stride + kv_head_off; value += scores[ki] * v[v_base + d]; }\n"
            "    output[out_base + d] = value;\n"
            "}\n"
-           // tile-codegen:end attention.direct.22 family
-           // tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.21 family
+           // tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_decode_1x_hd64_split_stage(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *partials [[buffer(3)]], constant termite_metal_attention_f32_params &p [[buffer(4)]], constant uint &chunk [[buffer(5)]], device const uchar *mask [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint NSG = 4u;\n"
            "    const uint h = tg.x; const uint s = tg.y; const uint b = tg.z;\n"
@@ -18620,8 +18730,8 @@ static NSString *termite_metal_shader_source(void) {
            "    if (parity == 0u) partials[part_base + 2u + d] = value + acc[d];\n"
            "    if (sgitg == 0u && lane == 0u) { partials[part_base] = shared_best; partials[part_base + 1u] = denom; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.23 family
-           // tile-codegen:begin attention.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.22 family
+           // tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_decode_1x_hd64_split_reduce(device const float *partials [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_attention_f32_params &p [[buffer(2)]], constant uint &splits [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
            "    const uint h = tg.x; const uint b = tg.y;\n"
            "    if (h >= p.num_heads || b >= p.batch || tid >= 64u || p.head_dim != 64u) return;\n"
@@ -18635,8 +18745,8 @@ static NSString *termite_metal_shader_source(void) {
            "    const uint out_base = b * p.num_heads * p.head_dim + h * p.head_dim;\n"
            "    output[out_base + tid] = denom > 0.0f ? acc / denom : 0.0f;\n"
            "}\n"
-           // tile-codegen:end attention.direct.24 family
-           // tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.23 family
+           // tile-codegen:begin attention.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_store_local(device const float *input [[buffer(0)]], device float *local [[buffer(1)]], constant termite_metal_compressed_attention_store_local_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.query_rows * p.head_dim;\n"
            "    if (gid >= total) return;\n"
@@ -18644,16 +18754,16 @@ static NSString *termite_metal_shader_source(void) {
            "    uint d = gid - row * p.head_dim;\n"
            "    local[(p.query_abs_start + row) * p.head_dim + d] = input[gid];\n"
            "}\n"
-           // tile-codegen:end attention.direct.25 family
-           // tile-codegen:begin attention.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.24 family
+           // tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_store_component(device const float *projected_in [[buffer(0)]], device const float *gate_in [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], constant termite_metal_compressed_attention_component_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint projected_total = p.query_rows * p.row_dim;\n"
            "    uint gate_total = p.query_rows * p.gate_width;\n"
            "    if (gid < projected_total) { uint r = gid / p.row_dim; uint d = gid - r * p.row_dim; projected_cache[(p.query_abs_start + r) * p.row_dim + d] = projected_in[gid]; }\n"
            "    if (gid < gate_total) { uint r = gid / p.gate_width; uint g = gid - r * p.gate_width; gate_cache[(p.query_abs_start + r) * p.gate_width + g] = gate_in[gid]; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.26 family
-           // tile-codegen:begin attention.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.25 family
+           // tile-codegen:begin attention.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_update_component(device const float *bias [[buffer(0)]], device const float *norm [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], device float *compressed [[buffer(4)]], device uint *positions [[buffer(5)]], constant termite_metal_compressed_attention_component_params &p [[buffer(6)]], uint block [[thread_position_in_grid]]) {\n"
            "    if (block >= p.row_count) return;\n"
            "    uint first_block = p.query_abs_start / p.compress_rate;\n"
@@ -18701,8 +18811,8 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end attention.direct.27 family
-           // tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.26 family
+           // tile-codegen:begin attention.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_select_compressed(device const float *index_kv [[buffer(0)]], device const uint *index_positions [[buffer(1)]], device const float *index_query [[buffer(2)]], device const float *index_head_weights [[buffer(3)]], device uint *selected_idx [[buffer(4)]], device float *selected_score [[buffer(5)]], constant termite_metal_compressed_attention_params &p [[buffer(6)]], uint qr [[thread_position_in_grid]]) {\n"
            "    if (qr >= p.query_rows) return;\n"
            "    uint limit = min(p.top_k, 512u);\n"
@@ -18726,8 +18836,8 @@ static NSString *termite_metal_shader_source(void) {
            "        selected_score[qr * p.top_k + dst] = score;\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end attention.direct.28 family
-           // tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.27 family
+           // tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_hybrid_attention(device const float *q [[buffer(0)]], device const float *local_kv [[buffer(1)]], device const float *compressed [[buffer(2)]], device const uint *positions [[buffer(3)]], device const uint *selected_idx [[buffer(4)]], device const float *sinks [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_compressed_attention_params &p [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.query_rows * p.num_heads;\n"
            "    if (gid >= total) return;\n"
@@ -18750,8 +18860,8 @@ static NSString *termite_metal_shader_source(void) {
            "    float inv = denom > 0.0f ? 1.0f / denom : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) { float sum = 0.0f; for (uint kr = local_start; kr < local_end; ++kr) { float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * local_kv[kr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * local_kv[kr * p.head_dim + d]; } if (p.has_indexer != 0u) { for (uint si = 0u; si < limit; ++si) { uint cr = selected_idx[qr * p.top_k + si]; if (cr == 0xffffffffu) continue; float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * compressed[cr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * compressed[cr * p.head_dim + d]; } } else { for (uint cr = 0u; cr < p.compressed_rows; ++cr) { if (positions[cr] > query_abs) continue; float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * compressed[cr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * compressed[cr * p.head_dim + d]; } } output[qr * q_width + h * p.head_dim + d] = sum; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.29 family
-           // tile-codegen:begin attention.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.28 family
+           // tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_prefill_tiled(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint qi = tg.x; const uint h = tg.y; if (qi >= p.q_len || h >= p.num_heads) return;\n"
            "    const uint NT = 256u; const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_h = h / heads_per_group; const uint q_stride = p.num_heads * p.head_dim; const uint kv_stride = p.num_kv_heads * p.head_dim; const uint q_base = qi * q_stride + h * p.head_dim; const uint kv_head_off = kv_h * p.head_dim; const uint out_base = qi * q_stride + h * p.head_dim; const float scale = rsqrt(float(p.head_dim)); const uint query_pos = p.query_position_offset + qi; threadgroup float *scores = shmem; threadgroup float *partials = shmem + p.kv_len;\n"
@@ -18768,7 +18878,7 @@ static NSString *termite_metal_shader_source(void) {
            "    if (tid == 0u) { float sum = 0.0f; for (uint ki = 0u; ki < p.kv_len; ++ki) sum += exp(scores[ki] - local_best); partials[0] = sum > 0.0f ? 1.0f / sum : 0.0f; } threadgroup_barrier(mem_flags::mem_threadgroup); const float inv_sum = partials[0];\n"
            "    for (uint d = tid; d < p.head_dim; d += NT) { float value = 0.0f; for (uint ki = 0u; ki < p.kv_len; ++ki) { float e = exp(scores[ki] - local_best) * inv_sum; uint v_base = ki * kv_stride + kv_head_off; value += e * v[v_base + d]; } output[out_base + d] = value; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.30 family
+           // tile-codegen:end attention.direct.29 family
            // Dense contiguous-K/V port of termite_paged_attention_kv_prefill_sg:
            // 8-query tiles x 32-key chunks with online softmax and simdgroup
            // matmuls, staging f32 K/V to f16 in threadgroup memory. Constant
@@ -18957,7 +19067,7 @@ static NSString *termite_metal_shader_source(void) {
            "    if (p.format == 1u) { uint k_base = physical_token * p.key_row_bytes; uint residual_base = k_base + p.base_key_row_bytes; float residual_acc = 0.0f; for (uint projection = 0u; projection < 32u; ++projection) { uint residual_bit = kv_h * 32u + projection; uchar residual_byte = encoded_key[residual_base + (residual_bit >> 3)]; float residual_sign = ((residual_byte >> (residual_bit & 7u)) & 1u) != 0u ? 1.0f : -1.0f; residual_acc += residual_sign * residual_projection[projection]; } acc += 0.125f * (residual_acc / 32.0f); }\n"
            "    return acc * rsqrt(float(p.head_dim));\n"
            "}\n"
-           // tile-codegen:begin attention.direct.31 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin attention.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_paged_attention_kv(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_paged_attention_params &p [[buffer(6)]], device const uint *key_positions [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.q_len * p.num_heads; if (gid >= total || p.page_size == 0u || p.num_kv_heads == 0u) return;\n"
            "    uint qi = gid / p.num_heads; uint h = gid - qi * p.num_heads; uint heads_per_group = p.num_heads / p.num_kv_heads; uint kv_h = h / heads_per_group; uint q_stride = p.num_heads * p.head_dim; uint q_base = qi * q_stride + h * p.head_dim; uint out_base = qi * q_stride + h * p.head_dim; uint query_pos = p.query_position_offset + qi;\n"
@@ -18971,7 +19081,7 @@ static NSString *termite_metal_shader_source(void) {
            "    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] *= inv_sum;\n"
            "}\n"
-           // tile-codegen:end attention.direct.31 family
+           // tile-codegen:end attention.direct.30 family
            "struct termite_selection_score_params { termite_metal_paged_attention_params p; float score_scale; };\n"
            // tile-codegen:begin selection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_selection_score_norm(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uint *query_positions [[buffer(2)]], device const uint *key_positions [[buffer(3)]], device float2 *norm [[buffer(4)]], constant termite_selection_score_params &s [[buffer(5)]], uint gid [[thread_position_in_grid]]) { uint total=s.p.q_len*s.p.num_heads; if(gid>=total)return; uint qi=gid/s.p.num_heads; uint h=gid-qi*s.p.num_heads; uint kvh=h/(s.p.num_heads/s.p.num_kv_heads); uint qb=gid*s.p.head_dim; thread float rp[32]; for(uint x=0;x<32;x++){float a=0.0f;if(s.p.format==1u)for(uint d=0;d<s.p.head_dim;d++){ulong z=(ulong(kvh+1u)*0x9e3779b97f4a7c15UL)^(ulong(x+1u)*0xbf58476d1ce4e5b9UL)^(ulong(d+1u)*0x94d049bb133111ebUL);z^=z>>30;z*=0xbf58476d1ce4e5b9UL;z^=z>>27;z*=0x94d049bb133111ebUL;z^=z>>31;a+=((z&1UL)==0UL?1.0f:-1.0f)*q[qb+d];}rp[x]=a;} bool invalid=false; float best=-3.402823466e+38f; for(uint k=0;k<s.p.kv_tokens;k++){if(key_positions[k]>query_positions[qi])continue;float v=termite_paged_attention_score(q,encoded_key,s.p,qb,k,kvh,rp)*(s.score_scale*sqrt(float(s.p.head_dim)));if(s.p.softcap>0.0f)v=tanh(v/s.p.softcap)*s.p.softcap;if(!isfinite(v))invalid=true;else if(v>best)best=v;} float sum=0.0f;for(uint k=0;k<s.p.kv_tokens;k++){if(key_positions[k]>query_positions[qi])continue;float v=termite_paged_attention_score(q,encoded_key,s.p,qb,k,kvh,rp)*(s.score_scale*sqrt(float(s.p.head_dim)));if(s.p.softcap>0.0f)v=tanh(v/s.p.softcap)*s.p.softcap;if(!isfinite(v))invalid=true;else sum+=exp(v-best);}norm[gid]=float2(best,invalid ? -1.0f : sum);}\n"
@@ -19068,7 +19178,7 @@ static NSString *termite_metal_shader_source(void) {
            // quant-kernel-codegen:end compatibility Metal attention
            "// Stage 1 of small-row split-K GQA attention. The z grid partitions\n"
            "// context while each TG reuses one KV head across four or eight query heads.\n"
-           "__attribute__((always_inline)) inline void termite_paged_gqa_split_stage_body(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float4 *partial_o, constant termite_metal_paged_attention_params &p, constant termite_metal_decode_gqa_split_params &schedule, threadgroup char *shmem, ushort tid, ushort lane, ushort sgitg, uint qi, uint kv_h, uint split, uint hd, uint split_count) {\n"
+           "template<bool RegisterPartials = false> __attribute__((always_inline)) inline void termite_paged_gqa_split_stage_body(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float4 *partial_o, constant termite_metal_paged_attention_params &p, constant termite_metal_decode_gqa_split_params &schedule, threadgroup char *shmem, ushort tid, ushort lane, ushort sgitg, uint qi, uint kv_h, uint split, uint hd, uint split_count) {\n"
            TERMITE_MSL_PAGED_GQA_SPLIT_STAGE_TILE
            "__attribute__((always_inline)) inline void termite_paged_gqa_split_reduce_body(device const float4 *partial_o, device float4 *output, constant termite_metal_paged_attention_params &p, constant termite_metal_decode_gqa_split_params &schedule, ushort lane, ushort sgitg, uint qi, uint h, uint hd, uint split_count) {\n"
            TERMITE_MSL_PAGED_GQA_SPLIT_REDUCE_TILE
@@ -19119,6 +19229,19 @@ static NSString *termite_metal_shader_source(void) {
            "    const bool lightonocr3_geometry = p.q_len == 1u && hd == 256u && p.sliding_window == 0u && ((p.num_heads == 8u && p.num_kv_heads == 2u) || (p.num_heads == 16u && p.num_kv_heads == 4u));\n"
            "    if (p.kv_tokens == 0u || p.kv_tokens > 16384u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || kv_h >= p.num_kv_heads || split >= split_count || p.q_len == 0u || p.q_len != 1u || p.format != 3u || p.v_element_bytes != 2u || p.page_size == 0u || (p.page_size & 7u) != 0u || !lightonocr3_geometry || p.key_row_bytes != 2u * p.num_kv_heads * hd || p.v_row_stride != p.num_kv_heads * hd || p.has_sinks != 0u || p.softcap != 0.0f) return;\n"
            "    termite_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_f16_hd256_register_partials(constant termite_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant termite_lighton_batch_row &row=rows[tg.x];\n"
+           "    constant termite_metal_paged_attention_params &p=row.params;\n"
+           "    constant termite_metal_decode_gqa_split_params &schedule=row.schedule;\n"
+           "    device const float *q=row.q; device const uchar *encoded_key=row.k; device const uchar *v_bytes=row.v;\n"
+           "    device const uint *block_table=row.blocks; device float4 *partial_o=row.partial_o;\n"
+           "\n"
+           "    const uint qi = 0u; const uint kv_h = tg.y; const uint split = tg.z; const uint hd = p.head_dim; const uint split_count = schedule.split_count;\n"
+           "    const bool lightonocr3_geometry = p.q_len == 1u && hd == 256u && p.sliding_window == 0u && ((p.num_heads == 8u && p.num_kv_heads == 2u) || (p.num_heads == 16u && p.num_kv_heads == 4u));\n"
+           "    if (p.kv_tokens == 0u || p.kv_tokens > 16384u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || kv_h >= p.num_kv_heads || split >= split_count || p.q_len == 0u || p.q_len != 1u || p.format != 3u || p.v_element_bytes != 2u || p.page_size == 0u || (p.page_size & 7u) != 0u || !lightonocr3_geometry || p.key_row_bytes != 2u * p.num_kv_heads * hd || p.v_row_stride != p.num_kv_heads * hd || p.has_sinks != 0u || p.softcap != 0.0f) return;\n"
+           "    if (p.num_heads != 16u || p.num_kv_heads != 4u || p.page_size != 16u) return;\n"
+           "    termite_paged_gqa_split_stage_body<true>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, 256u, split_count);\n"
            "}\n"
            "kernel void termite_lightonocr3_gqa_batch_reduce(constant termite_lighton_batch_row *rows [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    constant termite_lighton_batch_row &row=rows[tg.x];\n"
@@ -19333,6 +19456,45 @@ static int termite_metal_decode_runtime_ensure_host_staging_buffer(
     return 0;
 }
 
+static int termite_metal_decode_runtime_reserve_host_staging_at(
+    termite_metal_decode_runtime *runtime,
+    size_t length,
+    bool frame_owned,
+    size_t standalone_offset,
+    termite_metal_host_staging_slice *slice
+) {
+    if (runtime == NULL || length == 0 || slice == NULL) return -1;
+    const uint32_t buffer_present = frame_owned ? runtime->host_staging_buffer != nil : runtime->active_frame_host_staging_buffer != nil;
+    const size_t current_capacity = frame_owned ? runtime->host_staging_capacity : runtime->active_frame_host_staging_capacity;
+    antfly_metal_host_staging_sizes geometry;
+    if (antfly_workspace_geometry_host_staging(current_capacity,
+            frame_owned ? standalone_offset : runtime->active_frame_host_staging_offset,
+            length, buffer_present, frame_owned && standalone_offset == 0, &geometry) != 0) return -2;
+    const size_t offset = geometry.offset_bytes;
+    if (termite_metal_decode_runtime_ensure_host_staging_buffer(runtime, frame_owned, &geometry) != 0) return -3;
+
+    id<MTLBuffer> buffer = frame_owned ? runtime->host_staging_buffer : runtime->active_frame_host_staging_buffer;
+    if (buffer == nil || buffer.contents == NULL || offset > buffer.length || length > buffer.length - offset) return -4;
+
+    if (!frame_owned) {
+        if (runtime->active_frame_host_staging_retained_buffer != buffer) {
+            if (termite_metal_decode_runtime_retain_frame_resource(runtime, buffer) != 0) return -6;
+            runtime->active_frame_host_staging_retained_buffer = buffer;
+        }
+        runtime->active_frame_host_staging_offset = geometry.next_offset_bytes;
+    }
+
+    slice->buffer = buffer;
+    slice->offset = offset;
+    return 0;
+}
+
+static int termite_metal_decode_runtime_reserve_host_staging(
+    termite_metal_decode_runtime *runtime, size_t length, bool frame_owned, termite_metal_host_staging_slice *slice
+) {
+    return termite_metal_decode_runtime_reserve_host_staging_at(runtime, length, frame_owned, 0, slice);
+}
+
 static int termite_metal_decode_runtime_stage_host_bytes(
     termite_metal_decode_runtime *runtime,
     const void *bytes,
@@ -19340,31 +19502,29 @@ static int termite_metal_decode_runtime_stage_host_bytes(
     bool frame_owned,
     termite_metal_host_staging_slice *slice
 ) {
-    if (runtime == NULL || bytes == NULL || length == 0 || slice == NULL) return -1;
-    const uint32_t buffer_present = frame_owned ? runtime->host_staging_buffer != nil : runtime->active_frame_host_staging_buffer != nil;
-    const size_t current_capacity = frame_owned ? runtime->host_staging_capacity : runtime->active_frame_host_staging_capacity;
-    antfly_metal_host_staging_sizes geometry;
-    if (antfly_workspace_geometry_host_staging(current_capacity,
-            frame_owned ? 0 : runtime->active_frame_host_staging_offset,
-            length, buffer_present, frame_owned, &geometry) != 0) return -2;
-    const size_t offset = geometry.offset_bytes;
-    if (termite_metal_decode_runtime_ensure_host_staging_buffer(runtime, frame_owned, &geometry) != 0) return -3;
+    if (bytes == NULL) return -1;
+    const int rc = termite_metal_decode_runtime_reserve_host_staging(runtime, length, frame_owned, slice);
+    if (rc != 0) return rc;
+    memcpy((uint8_t *)slice->buffer.contents + slice->offset, bytes, length);
+    termite_metal_notify_managed_write(slice->buffer, NSMakeRange(slice->offset, length));
+    return 0;
+}
 
-    id<MTLBuffer> buffer = frame_owned ? runtime->host_staging_buffer : runtime->active_frame_host_staging_buffer;
-    if (buffer == nil || buffer.contents == NULL || offset + length > buffer.length) return -4;
-    memcpy((uint8_t *)buffer.contents + offset, bytes, length);
-    termite_metal_notify_managed_write(buffer, NSMakeRange(offset, length));
-
-    if (!frame_owned) {
-        runtime->active_frame_host_staging_offset = geometry.next_offset_bytes;
-        if (runtime->active_frame_host_staging_retained_buffer != buffer) {
-            if (termite_metal_decode_runtime_retain_frame_resource(runtime, buffer) != 0) return -6;
-            runtime->active_frame_host_staging_retained_buffer = buffer;
-        }
-    }
-
-    slice->buffer = buffer;
-    slice->offset = offset;
+static int termite_metal_stage_attention_span_upload(
+    termite_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer, size_t standalone_offset,
+    const void *key, size_t key_bytes, const void *value, size_t value_bytes,
+    termite_metal_host_staging_slice *staging, size_t *value_offset
+) {
+    const size_t value_start = termite_metal_align_forward_size(key_bytes, 256);
+    size_t bytes;
+    if (value_start == SIZE_MAX || !antfly_workspace_geometry_add(value_start, value_bytes, &bytes)) return -1;
+    const bool standalone = command_buffer != runtime->active_frame_cb;
+    if (termite_metal_decode_runtime_reserve_host_staging_at(runtime, bytes, standalone, standalone_offset, staging) != 0) return -2;
+    uint8_t *base = (uint8_t *)staging->buffer.contents + staging->offset;
+    if (key_bytes != 0) memcpy(base, key, key_bytes);
+    memcpy(base + value_start, value, value_bytes);
+    *value_offset = staging->offset + value_start;
+    termite_metal_notify_managed_write(staging->buffer, NSMakeRange(staging->offset, bytes));
     return 0;
 }
 
@@ -19581,7 +19741,7 @@ static void termite_metal_stage_timing_fail_frame(
     uint64_t *counter
 ) {
     if (runtime == NULL || frame == NULL) return;
-    const char *reason = "cancelled";
+    const char *reason = "unattributable";
     if (counter == &runtime->stage_timing.allocation_failures) reason = "allocation";
     if (counter == &runtime->stage_timing.resolve_failures) reason = "resolve";
     if (counter == &runtime->stage_timing.overflow_failures) reason = "overflow";
@@ -19599,6 +19759,17 @@ static void termite_metal_stage_timing_fail_frame(
     frame->complete = 0;
 }
 
+static void termite_metal_stage_timing_refund_selection(termite_metal_decode_runtime *runtime) {
+    if (!runtime->active_stage_sample.selected) return;
+    if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_PREFILL) {
+        if (runtime->stage_timing_prefill_seen) runtime->stage_timing_prefill_seen--;
+        if (runtime->stage_timing_prefill_selected) runtime->stage_timing_prefill_selected--;
+    } else if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_DECODE) {
+        if (runtime->stage_timing_decode_seen) runtime->stage_timing_decode_seen--;
+        if (runtime->stage_timing_decode_selected) runtime->stage_timing_decode_selected--;
+    }
+}
+
 static void termite_metal_stage_timing_prepare_active_frame(
     termite_metal_decode_runtime *runtime,
     termite_metal_frame_regime regime,
@@ -19608,6 +19779,7 @@ static void termite_metal_stage_timing_prepare_active_frame(
     runtime->active_frame_regime = (uint8_t)regime;
     termite_metal_stage_sample_frame_reset(&runtime->active_stage_sample);
     if (runtime->stage_timing.enabled == 0 || runtime->stage_timing.supported == 0) return;
+    runtime->active_stage_sample.regime = (uint8_t)regime;
 
     bool selected = false;
     uint64_t frame_id = 0;
@@ -19646,7 +19818,6 @@ static void termite_metal_stage_timing_prepare_active_frame(
         return;
     }
     runtime->active_stage_sample.buffer = buffer;
-    runtime->active_stage_sample.regime = (uint8_t)regime;
     runtime->active_stage_sample.selected = 1;
     runtime->active_stage_sample.complete = 1;
     runtime->active_stage_sample.reserved = runtime->stage_timing_uses_stage_boundary;
@@ -22179,22 +22350,28 @@ static id<MTLComputePipelineState> termite_metal_make_pipeline(id<MTLDevice> dev
     return pipeline;
 }
 
-// Cold specialization of the same rotary export. Catalog slots keep the
-// explicit-vector, regular-sequence and broadcast policies independently cached.
-static id<MTLComputePipelineState> antfly_metal_make_rope_pipeline(
-    id<MTLDevice> device, id<MTLLibrary> library, uint16_t policy) {
+// A function constant specializes a single exported kernel at pipeline creation.
+static id<MTLComputePipelineState> antfly_metal_make_u16_pipeline(
+    id<MTLDevice> device, id<MTLLibrary> library, NSString *name, NSUInteger index, uint16_t policy, NSString *profile) {
     NSError *error = nil;
     MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-    [values setConstantValue:&policy type:MTLDataTypeUShort atIndex:0];
-    id<MTLFunction> function = [library newFunctionWithName:@"termite_apply_rope" constantValues:values error:&error];
+    [values setConstantValue:&policy type:MTLDataTypeUShort atIndex:index];
+    id<MTLFunction> function = [library newFunctionWithName:name constantValues:values error:&error];
     if (function == nil) {
-        if (error != nil) fprintf(stderr, "metal-make-rope-pipeline policy=%u error=%s\n", policy, error.localizedDescription.UTF8String);
+        if (error != nil) fprintf(stderr, "metal-make-pipeline name=%s policy=%u error=%s\n", name.UTF8String, policy, error.localizedDescription.UTF8String);
         return nil;
     }
     id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
-    if (pipeline == nil && error != nil) fprintf(stderr, "metal-make-rope-pipeline policy=%u error=%s\n", policy, error.localizedDescription.UTF8String);
-    termite_metal_debug_dispatch_profile_register_pipeline(pipeline, policy == 0 ? @"termite_apply_rope" : policy == 2 ? @"termite_apply_rope_broadcast" : @"termite_apply_rope_regular");
+    if (pipeline == nil && error != nil) fprintf(stderr, "metal-make-pipeline name=%s policy=%u error=%s\n", name.UTF8String, policy, error.localizedDescription.UTF8String);
+    termite_metal_debug_dispatch_profile_register_pipeline(pipeline, profile);
     return pipeline;
+}
+
+
+static id<MTLComputePipelineState> antfly_metal_make_rope_pipeline(
+    id<MTLDevice> device, id<MTLLibrary> library, uint16_t policy) {
+    NSString *profile = policy == 0 ? @"termite_apply_rope" : policy == 2 ? @"termite_apply_rope_broadcast" : @"termite_apply_rope_regular";
+    return antfly_metal_make_u16_pipeline(device, library, @"termite_apply_rope", 0, policy, profile);
 }
 
 // These tables are used only during construction/destruction. Hot encoders keep
@@ -26433,9 +26610,9 @@ static int termite_metal_encode_quant_matmul_pair_activation_mul_on_encoder(
         const size_t intermediate_bytes = total * sizeof(float);
         if (descriptor->output_offset > descriptor->output_buffer.length ||
             intermediate_bytes > descriptor->output_buffer.length - descriptor->output_offset) return failure_code;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, 0, intermediate_bytes) != 0) return failure_code;
-        id<MTLBuffer> gate_output_buffer = runtime->hot_intermediate_buffers[0];
-        id<MTLBuffer> up_output_buffer = runtime->hot_intermediate_buffers[1];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_INTERMEDIATE_PAIR, 0, intermediate_bytes) != 0) return failure_code;
+        id<MTLBuffer> gate_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> up_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
         if (gate_output_buffer == nil || up_output_buffer == nil) return failure_code;
         if (intermediate_bytes > gate_output_buffer.length || intermediate_bytes > up_output_buffer.length) return failure_code;
 
@@ -29567,22 +29744,27 @@ static int termite_metal_encode_attention_f32_on_encoder(
     return 0;
 }
 
-static bool termite_metal_block_table_contiguous(
-    const uint32_t *block_table,
-    size_t needed_blocks,
-    size_t page_size,
-    size_t kv_tokens,
-    uint32_t *base_out
-) {
-    if (block_table == NULL || needed_blocks == 0 || page_size == 0 || kv_tokens == 0 || base_out == NULL) return false;
-    const uint32_t base = block_table[0];
-    if ((uint64_t)base + (uint64_t)(kv_tokens - 1u) > UINT32_MAX) return false;
-    for (size_t block = 1; block < needed_blocks; ++block) {
-        const uint64_t expected = (uint64_t)base + (uint64_t)block * (uint64_t)page_size;
-        if (expected > UINT32_MAX || block_table[block] != (uint32_t)expected) return false;
+typedef struct {
+    size_t physical_tokens;
+    bool contiguous;
+} antfly_metal_page_extent;
+
+// A raw ABI caller can change any page between calls. Derive the inclusive
+// physical bound and affine-layout proof together from this invocation's map.
+static antfly_metal_page_extent antfly_metal_page_extent_for_offsets(
+    const uint32_t *offsets, size_t blocks, size_t page, size_t tokens) {
+    if (!offsets || !blocks || !page || !tokens) return (antfly_metal_page_extent){0};
+    uint32_t largest = offsets[0];
+    uint64_t expected = offsets[0];
+    bool contiguous = tokens - 1u <= UINT32_MAX - offsets[0];
+    for (size_t i = 1; i < blocks; ++i) {
+        expected += page;
+        const uint32_t start = offsets[i];
+        contiguous &= start == expected;
+        if (start > largest) largest = start;
     }
-    *base_out = base;
-    return true;
+    if (largest > SIZE_MAX - page) return (antfly_metal_page_extent){0};
+    return (antfly_metal_page_extent){ .physical_tokens = (size_t)largest + page, .contiguous = contiguous };
 }
 
 // Direct contiguous K/V remains a qualification candidate: the long-prompt
@@ -29799,7 +29981,8 @@ static bool termite_metal_lightonocr3_prefill_attention_mpp_eligible(
         !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_MPP")) &&
         p->format == 3 && p->v_element_bytes == 2 && p->head_dim == 256 && p->has_sinks == 0 &&
         p->has_explicit_positions == 0 &&
-        p->softcap == 0 && p->sliding_window == 0 && (p->q_len >= 128 || short_direct) && p->q_len <= 2048 &&
+        p->softcap == 0 && p->sliding_window == 0 && (p->q_len >= 128 || short_direct) &&
+        (p->q_len <= 2048 || pipeline == runtime->lightonocr3_prefill_attention_direct_pipeline) &&
         p->kv_tokens >= p->q_len && p->kv_tokens <= 4096 && p->page_size > 0 &&
         p->query_position_offset >= p->kv_position_offset &&
         p->q_len <= UINT32_MAX - p->query_position_offset &&
@@ -29880,12 +30063,16 @@ typedef struct termite_metal_lighton_attention_record {
   termite_metal_decode_runtime *owner;
   id<MTLBuffer> q, k, v, output;
   size_t q_offset, output_offset, scratch_offset;
-  uint32_t blocks[256];
+  size_t block_offset;
+  id<MTLBuffer> separate_table;
   termite_metal_paged_attention_params params;
   termite_metal_decode_gqa_split_launch launch;
 } termite_metal_lighton_attention_record;
 typedef struct termite_metal_lighton_attention_batch {
-  size_t count, scratch_bytes;
+  size_t count, scratch_bytes, block_count;
+  // Keep the original packet's total inline-page budget. Long rows can use
+  // space that a short or contiguous peer does not need.
+  uint32_t blocks[TERMITE_METAL_LIGHTON_BATCH_ROWS * 256u];
   id<MTLBuffer> scratch;
   termite_metal_lighton_attention_record rows[TERMITE_METAL_LIGHTON_BATCH_ROWS];
 } termite_metal_lighton_attention_batch;
@@ -29902,6 +30089,7 @@ static void termite_metal_lighton_attention_batch_abort(
     batch->rows[i].k = nil;
     batch->rows[i].v = nil;
     batch->rows[i].output = nil;
+    batch->rows[i].separate_table = nil;
   }
   batch->scratch = nil;
   free(batch);
@@ -29949,6 +30137,24 @@ _Static_assert(offsetof(termite_metal_lighton_batch_row, params) == 48,
 _Static_assert(offsetof(termite_metal_lighton_batch_row, schedule) == 132,
                "OCR batch schedule ABI drift");
 
+// Page maps are immutable through GPU completion. Reuse the most recent map
+// within this command buffer without growing the shared activation staging bank.
+static const char antfly_paged_attention_table_key;
+static id<MTLBuffer> antfly_metal_frame_page_table(
+    termite_metal_decode_runtime *runtime, const uint32_t *blocks, size_t bytes) {
+  id<MTLCommandBuffer> frame = runtime->active_frame_cb;
+  id<MTLBuffer> table = objc_getAssociatedObject(frame, &antfly_paged_attention_table_key);
+  if (table && table.length == bytes && memcmp(table.contents, blocks, bytes) == 0)
+    return table;
+  table = antfly_observe_metal_buffer(
+      [runtime->device newBufferWithBytes:blocks length:bytes options:MTLResourceStorageModeShared],
+      ANTFLY_BUFFER_INITIALIZED);
+  if (!table.gpuAddress || termite_metal_decode_runtime_retain_frame_resource(runtime, table) != 0)
+    return nil;
+  objc_setAssociatedObject(frame, &antfly_paged_attention_table_key, table, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return table;
+}
+
 // Return zero only before any GPU command is encoded. Fallback never replays
 // a stage, reduction, KV seed, or recurrent state update.
 static int termite_metal_lighton_attention_encode_batch_kernel(
@@ -29971,29 +30177,28 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
   const uint32_t heads = batch->rows[0].params.num_heads,
                  kv_heads = batch->rows[0].params.num_kv_heads;
   uint32_t max_splits = 0;
-  uint32_t blocks[TERMITE_METAL_LIGHTON_BATCH_ROWS][256];
-  memset(blocks, 0, sizeof(blocks));
+  size_t longest = 0;
+  bool use_registers = runtime->paged_gqa_register_stage && batch->count == 8 && heads == 16 && kv_heads == 4;
   for (size_t i = 0; i < batch->count; i++) {
     termite_metal_lighton_attention_record *r = &batch->rows[i];
     if (r->params.num_heads != heads || r->params.num_kv_heads != kv_heads ||
         r->q.gpuAddress == 0 || r->k.gpuAddress == 0 || r->v.gpuAddress == 0 ||
-        r->output.gpuAddress == 0)
+        r->output.gpuAddress == 0 || (r->separate_table && !r->separate_table.gpuAddress))
       return 0;
-    memcpy(blocks[i], r->blocks, r->params.block_count * sizeof(uint32_t));
+    use_registers = use_registers && r->params.page_size == 16 && r->params.head_dim == 256 && r->params.kv_tokens >= 2048;
+    if (r->params.block_count > batch->rows[longest].params.block_count)
+      longest = i;
     if (r->launch.params.split_count > max_splits)
       max_splits = r->launch.params.split_count;
   }
-  id<MTLBuffer> table = antfly_observe_metal_buffer(
-      [runtime->device newBufferWithBytes:blocks
-                                   length:batch->count * sizeof(blocks[0])
-                                  options:MTLResourceStorageModeShared],
-      ANTFLY_BUFFER_INITIALIZED);
-  if (table == nil || table.gpuAddress == 0 || batch->scratch.gpuAddress == 0)
-    return 0;
+  const size_t table_bytes = batch->block_count * sizeof(batch->blocks[0]);
+  id<MTLBuffer> table = table_bytes ? antfly_metal_frame_page_table(runtime, batch->blocks, table_bytes) : nil;
+  if (table_bytes && !table) return 0;
+  if (!batch->scratch.gpuAddress) return 0;
   termite_metal_lighton_batch_row rows[TERMITE_METAL_LIGHTON_BATCH_ROWS];
-  id<MTLResource> resources[TERMITE_METAL_LIGHTON_BATCH_ROWS * 4 + 2];
+  id<MTLResource> resources[TERMITE_METAL_LIGHTON_BATCH_ROWS * 5 + 2];
   size_t resource_count = 0;
-  resources[resource_count++] = table;
+  if (table) resources[resource_count++] = table;
   resources[resource_count++] = batch->scratch;
   for (size_t i = 0; i < batch->count; i++) {
     termite_metal_lighton_attention_record *r = &batch->rows[i];
@@ -30001,7 +30206,9 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
         .q = r->q.gpuAddress + r->q_offset,
         .k = r->k.gpuAddress,
         .v = r->v.gpuAddress,
-        .blocks = table.gpuAddress + i * sizeof(blocks[0]),
+        // The generated page mapper never dereferences blocks for a contiguous row.
+        .blocks = r->params.contiguous_blocks ? r->k.gpuAddress : r->separate_table ?
+            r->separate_table.gpuAddress : table.gpuAddress + r->block_offset * sizeof(uint32_t),
         .partial_o = batch->scratch.gpuAddress + r->scratch_offset,
         .output = r->output.gpuAddress + r->output_offset,
         .params = r->params,
@@ -30010,30 +30217,65 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
     resources[resource_count++] = r->k;
     resources[resource_count++] = r->v;
     resources[resource_count++] = r->output;
+    if (r->separate_table) resources[resource_count++] = r->separate_table;
   }
-  if (termite_metal_decode_runtime_retain_frame_resource(runtime, table) != 0)
-    return -1;
-  // Ending the producer encoder orders all KV seeds and Q writes before the
-  // two dispatches. Their indirect buffers are explicitly declared resident.
-  termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(
-      runtime);
-  id<MTLComputeCommandEncoder> encoder = [runtime->active_frame_cb
-      computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-  if (encoder == nil)
-    return -1;
+  id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+  const bool borrowed = runtime->active_frame_cb.retainedReferences && encoder && encoder.dispatchType == MTLDispatchTypeSerial &&
+      !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_PAGED_ATTENTION_ENCODER_REUSE);
+  if (borrowed) {
+    // The serial encoder orders the K/V seed and Q producers, both dispatches
+    // and the downstream reader. Publish the indirect accesses to the same
+    // hazard tracker used by their direct consumers. K/V may span shuffled pages.
+    termite_metal_planned_encoder_range accesses[TERMITE_METAL_LIGHTON_BATCH_ROWS * 5 + 2];
+    size_t n = 0;
+    if (termite_metal_planned_range_make(batch->scratch, 0, batch->scratch_bytes,
+        TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[n++], -1)) return -1;
+    if (table && termite_metal_planned_range_make(table, 0, table_bytes,
+        TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1)) return -1;
+    for (size_t i = 0; i < batch->count; ++i) {
+      const termite_metal_lighton_attention_record *r = &batch->rows[i];
+      const size_t row_bytes = (size_t)r->params.num_heads * r->params.head_dim * sizeof(float);
+      if (termite_metal_planned_range_make(r->q, r->q_offset, row_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          termite_metal_planned_range_make(r->k, 0, r->k.length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          termite_metal_planned_range_make(r->v, 0, r->v.length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          termite_metal_planned_range_make(r->output, r->output_offset, row_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[n++], -1) ||
+          (r->separate_table && termite_metal_planned_range_make(r->separate_table, 0, r->separate_table.length,
+              TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1))) return -1;
+    }
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, n, -1)) return -1;
+  } else {
+    // Concurrent callers retain the producer boundary before the indirect
+    // reads. Without an active scope this packet owns its encoder.
+    termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
+    encoder = [runtime->active_frame_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (!encoder) return -1;
+  }
   [encoder useResources:resources
                   count:resource_count
                   usage:MTLResourceUsageRead | MTLResourceUsageWrite];
   [encoder setBytes:rows length:batch->count * sizeof(rows[0]) atIndex:0];
-  antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_gqa_batch_stage_pipeline));
-  [encoder setThreadgroupMemoryLength:
-               TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(256)
+  // Both encoders bind the same split records and order the reduction with
+  // the buffer barrier below. Encoder ownership only controls its lifetime.
+  antfly_metal_set_compute_pipeline(encoder, (use_registers ? runtime->paged_gqa_register_stage : runtime->lightonocr3_gqa_batch_stage_pipeline));
+  [encoder setThreadgroupMemoryLength:use_registers ? ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES : TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(256)
                               atIndex:0];
   antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, kv_heads, max_splits), MTLSizeMake(256, 1, 1));
   [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
   antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_gqa_batch_reduce_pipeline));
   antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, heads, 1), MTLSizeMake(256, 1, 1));
-  [encoder endEncoding];
+  if (use_registers && ++runtime->paged_gqa_register_stage_calls == 1 &&
+      termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+    fprintf(stderr, "LIGHTONOCR3 gqa_register_partials=1 rows=%zu kv_tokens=%u stage_shared_bytes=%zu serial_encoder=%d\n",
+            batch->count, rows[longest].params.kv_tokens, (size_t)ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES, (int)borrowed);
+  if (borrowed) runtime->batched_paged_attention_serial_encoder_calls += 1;
+  else [encoder endEncoding];
+  const termite_metal_paged_attention_params *p = &batch->rows[longest].params;
+  if (!runtime->batched_long_paged_attention_seen && p->block_count > 256u && batch->count >= 2) {
+    runtime->batched_long_paged_attention_seen = true;
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+      fprintf(stderr, "LIGHTONOCR3 long_paged_attention_batch=1 rows=%zu kv_tokens=%u pages=%u page_size=%u contiguous=%u serial_encoder=%d\n",
+              batch->count, p->kv_tokens, p->block_count, p->page_size, p->contiguous_blocks, (int)borrowed);
+  }
   for (size_t i = 0; i < batch->count; i++)
     batch->rows[i].owner->lightonocr3_gqa_split_calls += 1;
   return 1;
@@ -30075,9 +30317,14 @@ int termite_metal_decode_runtime_lighton_attention_batch_end(
     [encoder setBuffer:r->q offset:r->q_offset atIndex:0];
     [encoder setBuffer:r->k offset:0 atIndex:1];
     [encoder setBuffer:r->v offset:0 atIndex:2];
-    [encoder setBytes:r->blocks
-               length:r->params.block_count * sizeof(uint32_t)
-              atIndex:3];
+    if (r->params.contiguous_blocks)
+      [encoder setBytes:&r->params.contiguous_base_token length:sizeof(uint32_t) atIndex:3];
+    else if (r->separate_table)
+      [encoder setBuffer:r->separate_table offset:0 atIndex:3];
+    else
+      [encoder setBytes:batch->blocks + r->block_offset
+                 length:r->params.block_count * sizeof(uint32_t)
+                atIndex:3];
     [encoder setBytes:&zero_sink length:sizeof(zero_sink) atIndex:4];
     [encoder setBuffer:batch->scratch offset:r->scratch_offset atIndex:5];
     [encoder setBytes:&r->params length:sizeof(r->params) atIndex:6];
@@ -30705,14 +30952,9 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
     }
     const size_t needed_blocks = 1u + (kv_tokens - 1u) / page_size;
     if (needed_blocks > block_count) return failure_code;
-    size_t referenced_tokens = 0;
-    for (size_t block = 0; block < needed_blocks; ++block) {
-        const size_t block_start = (size_t)block_table[block];
-        if (block_start > SIZE_MAX - page_size) return failure_code;
-        const size_t block_end = block_start + page_size;
-        if (block_end > referenced_tokens) referenced_tokens = block_end;
-    }
-    if (referenced_tokens == 0 || referenced_tokens > SIZE_MAX / key_row_bytes) return failure_code;
+    const antfly_metal_page_extent extent = antfly_metal_page_extent_for_offsets(block_table, needed_blocks, page_size, kv_tokens);
+    const size_t referenced_tokens = extent.physical_tokens;
+    if (!referenced_tokens || !key_row_bytes || referenced_tokens > SIZE_MAX / key_row_bytes) return failure_code;
     const size_t referenced_key_bytes = referenced_tokens * key_row_bytes;
     const size_t v_row_stride = runtime->attention_span_slot_v_row_stride[slot];
     if (v_row_stride == 0 || v_row_stride > SIZE_MAX / v_element_bytes) return failure_code;
@@ -30837,17 +31079,10 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         prefill_hd512_pipeline.threadExecutionWidth == 32u &&
         runtime->device.maxThreadgroupMemoryLength >= TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES;
     const bool use_prefill_sg = generated_prefill_sg || handwritten_prefill_sg;
-    uint32_t contiguous_base_token = 0;
     const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg) &&
-        runtime->prefill_direct_kv_enabled &&
-        termite_metal_block_table_contiguous(
-            block_table,
-            needed_blocks,
-            page_size,
-            kv_tokens,
-            &contiguous_base_token);
+        runtime->prefill_direct_kv_enabled && extent.contiguous;
     if (use_prefill_direct_kv) {
-        params.contiguous_base_token = contiguous_base_token;
+        params.contiguous_base_token = block_table[0];
         params.contiguous_blocks = 1u;
     }
     const bool use_decode_1x = !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&
@@ -31014,7 +31249,7 @@ static int termite_metal_encode_q4_0_linear_rms_add_rows(
     if (projected == nil || projected.length < hidden_bytes) return 1;
     id<MTLBuffer> sumsq = nil;
     for (int i = 3; i >= 0; --i) {
-        id<MTLBuffer> candidate = runtime->hot_hidden_buffers[i];
+        id<MTLBuffer> candidate = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + i];
         if (candidate != nil && candidate.length >= sumsq_bytes &&
             candidate != projected && candidate != input && candidate != residual && candidate != output) {
             sumsq = candidate; break;
@@ -31102,7 +31337,7 @@ static int termite_metal_encode_quant_linear_rms_add_planned_1x(
             (input_dtype == TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F16 && runtime->q4_0_reduce_f16_input_sumsq_pipeline != nil));
     if (can_use_sumsq) {
         for (int i = 3; i >= 0; --i) {
-            id<MTLBuffer> candidate = runtime->hot_hidden_buffers[i];
+            id<MTLBuffer> candidate = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + i];
             if (candidate != nil &&
                 candidate != projected_buffer &&
                 candidate != linear_input_buffer &&
@@ -31635,10 +31870,10 @@ static int termite_metal_encode_q8_0_ple_gate_proj_rms_add_scale_planned_1x(
     size_t ple_offset,
     id<MTLBuffer> gate_weight_buffer,
     size_t gate_weight_offset,
-    id<MTLBuffer> gated_buffer,
+    id<MTLBuffer> gated_buffer, size_t gated_offset,
     id<MTLBuffer> proj_weight_buffer,
     size_t proj_weight_offset,
-    id<MTLBuffer> projected_buffer,
+    id<MTLBuffer> projected_buffer, size_t projected_offset,
     size_t hidden_size,
     size_t ple_hidden_size,
     uint32_t activation_kind,
@@ -31664,7 +31899,7 @@ static int termite_metal_encode_q8_0_ple_gate_proj_rms_add_scale_planned_1x(
         ple_buffer,
         ple_offset,
         gated_buffer,
-        0,
+        gated_offset,
         1,
         hidden_size,
         ple_hidden_size,
@@ -31676,11 +31911,11 @@ static int termite_metal_encode_q8_0_ple_gate_proj_rms_add_scale_planned_1x(
             runtime,
             encoder,
             gated_buffer,
-            0,
+            gated_offset,
             proj_weight_buffer,
             proj_weight_offset,
             projected_buffer,
-            0,
+            projected_offset,
             1,
             ple_hidden_size,
             hidden_size,
@@ -31693,7 +31928,7 @@ static int termite_metal_encode_q8_0_ple_gate_proj_rms_add_scale_planned_1x(
                 runtime,
                 encoder,
                 projected_buffer,
-                0,
+                projected_offset,
                 post_norm_slot,
                 hidden_buffer,
                 hidden_offset,
@@ -31707,7 +31942,7 @@ static int termite_metal_encode_q8_0_ple_gate_proj_rms_add_scale_planned_1x(
                 runtime,
                 encoder,
                 projected_buffer,
-                0,
+                projected_offset,
                 post_norm_slot,
                 hidden_buffer,
                 hidden_offset,
@@ -31777,13 +32012,13 @@ static int termite_metal_encode_q8_0_ffn_pregate_ple_planned_1x(
     const size_t intermediate_bytes = intermediate_size * sizeof(float);
     const size_t ple_bytes = ple_hidden_size * sizeof(float);
     if (input_offset + hidden_bytes > input_buffer.length || residual_offset + hidden_bytes > residual_buffer.length || ffn_output_offset + hidden_bytes > ffn_output_buffer.length || ple_offset + ple_bytes > ple_buffer.length || output_offset + hidden_bytes > output_buffer.length) return failure_code;
-    if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, intermediate_bytes > ple_bytes ? intermediate_bytes : ple_bytes) != 0) return failure_code;
+    if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_FFN_PLE, hidden_bytes, intermediate_bytes > ple_bytes ? intermediate_bytes : ple_bytes) != 0) return failure_code;
 
-    id<MTLBuffer> inv_scale_buffer = runtime->hot_hidden_buffers[1];
-    id<MTLBuffer> ffn_gated_buffer = runtime->hot_intermediate_buffers[2];
-    id<MTLBuffer> ffn_projected_buffer = runtime->hot_hidden_buffers[0];
-    id<MTLBuffer> ple_gated_buffer = runtime->hot_intermediate_buffers[3];
-    id<MTLBuffer> ple_projected_buffer = runtime->hot_hidden_buffers[2];
+    id<MTLBuffer> inv_scale_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
+    id<MTLBuffer> ffn_gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+    id<MTLBuffer> ffn_projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
+    id<MTLBuffer> ple_gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+    id<MTLBuffer> ple_projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
     if (inv_scale_buffer == nil || ffn_gated_buffer == nil || ffn_projected_buffer == nil || ple_gated_buffer == nil || ple_projected_buffer == nil) return failure_code;
 
     if (termite_metal_decode_runtime_begin_planned_compute_scope(runtime, TERMITE_METAL_COMPUTE_SOURCE_FFN, TERMITE_METAL_COMPUTE_REGION_FFN) != 0) return failure_code;
@@ -32021,14 +32256,14 @@ static int termite_metal_encode_attention_ffn_ple_q8_0_planned_1x(
     const size_t ple_bytes = ple_hidden_size * sizeof(float);
     const size_t hot_intermediate_bytes = intermediate_bytes > ple_bytes ? intermediate_bytes : ple_bytes;
     if (q_offset + attention_bytes > q_buffer.length || residual_offset + hidden_bytes > residual_buffer.length || ffn_output_offset + hidden_bytes > ffn_output_buffer.length || ple_offset + ple_bytes > ple_buffer.length || output_offset + hidden_bytes > output_buffer.length) TERMITE_Q80_PLANNED_FAIL("bounds");
-    if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, hot_intermediate_bytes) != 0) TERMITE_Q80_PLANNED_FAIL("hot-buffers");
+    if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_ATTENTION_FFN_PLE, hidden_bytes, hot_intermediate_bytes) != 0) TERMITE_Q80_PLANNED_FAIL("hot-buffers");
 
-    id<MTLBuffer> attention_projected_buffer = runtime->hot_hidden_buffers[3];
-    id<MTLBuffer> inv_scale_buffer = runtime->hot_hidden_buffers[1];
-    id<MTLBuffer> ffn_gated_buffer = runtime->hot_intermediate_buffers[2];
-    id<MTLBuffer> ffn_projected_buffer = runtime->hot_hidden_buffers[0];
-    id<MTLBuffer> ple_gated_buffer = runtime->hot_intermediate_buffers[3];
-    id<MTLBuffer> ple_projected_buffer = runtime->hot_hidden_buffers[2];
+    id<MTLBuffer> attention_projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
+    id<MTLBuffer> inv_scale_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
+    id<MTLBuffer> ffn_gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+    id<MTLBuffer> ffn_projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
+    id<MTLBuffer> ple_gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+    id<MTLBuffer> ple_projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
     if (attention_projected_buffer == nil || inv_scale_buffer == nil || ffn_gated_buffer == nil || ffn_projected_buffer == nil || ple_gated_buffer == nil || ple_projected_buffer == nil) TERMITE_Q80_PLANNED_FAIL("hot-buffer-nil");
 
     const BOOL reusing_planned_encoder = (runtime->active_planned_compute_encoder != nil);
@@ -32909,12 +33144,13 @@ static int termite_metal_encode_attention_ffn_ple_q8_0_planned_1x(
     return end_rc == 0 ? 0 : failure_code;
 }
 
-static int termite_metal_encode_rms_norm_add_scale_for(
+static int termite_metal_encode_rms_norm_add_scale_weights(
     termite_metal_decode_runtime *runtime,
     id<MTLCommandBuffer> command_buffer,
     id<MTLBuffer> input_buffer,
     size_t input_offset,
-    size_t norm_slot,
+    id<MTLBuffer> weight_buffer,
+    size_t weight_offset,
     id<MTLBuffer> residual_buffer,
     size_t residual_offset,
     id<MTLBuffer> output_buffer,
@@ -32927,14 +33163,13 @@ static int termite_metal_encode_rms_norm_add_scale_for(
 ) {
     if (runtime == NULL || command_buffer == nil || input_buffer == nil || residual_buffer == nil || output_buffer == nil) return failure_code;
     if (runtime->rms_norm_add_scale_pipeline == nil) return failure_code;
-    if (norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return failure_code;
-    if (antfly_metal_rms_norm_slot_prepared(runtime, norm_slot) == 0 || runtime->rms_norm_hidden_sizes[norm_slot] != hidden_size) return failure_code;
+    if (weight_buffer == nil) return failure_code;
     if (hidden_size == 0 || hidden_size > UINT32_MAX) return failure_code;
     size_t hidden_bytes = 0;
     if (!termite_metal_size_mul(hidden_size, sizeof(float), &hidden_bytes)) return failure_code;
     termite_metal_planned_encoder_range accesses[4];
     if (termite_metal_planned_range_make(input_buffer, input_offset, hidden_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->rms_norm_weight_buffers[norm_slot], 0, runtime->rms_norm_weight_buffers[norm_slot].length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], failure_code) != 0 ||
+        termite_metal_planned_range_make(weight_buffer, weight_offset, hidden_size * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], failure_code) != 0 ||
         termite_metal_planned_range_make(residual_buffer, residual_offset, hidden_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], failure_code) != 0 ||
         termite_metal_planned_range_make(output_buffer, output_offset, hidden_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, failure_code) != 0)
@@ -32964,29 +33199,49 @@ static int termite_metal_encode_rms_norm_add_scale_for(
             .scale = scale,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_add_scale_simd4_pipeline));
-        termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->rms_norm_weight_buffers[norm_slot], 0, residual_buffer, residual_offset, output_buffer, output_offset, &row_params, sizeof(row_params));
+        termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, weight_buffer, weight_offset, residual_buffer, residual_offset, output_buffer, output_offset, &row_params, sizeof(row_params));
         [encoder setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(threads, 1, 1));
         if (!planned_encoder) [encoder endEncoding];
         return 0;
     }
-    id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-    if (params_buffer == nil) return failure_code;
-    if (runtime->active_frame_cb == command_buffer && termite_metal_decode_runtime_retain_frame_resource(runtime, params_buffer) != 0) return failure_code;
     antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_add_scale_pipeline));
-    termite_metal_bind_five_buffers_only(encoder, input_buffer, input_offset, runtime->rms_norm_weight_buffers[norm_slot], 0, residual_buffer, residual_offset, output_buffer, output_offset, params_buffer, 0);
+    termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, weight_buffer, weight_offset, residual_buffer, residual_offset, output_buffer, output_offset, &params, sizeof(params));
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     if (!planned_encoder) [encoder endEncoding];
     return 0;
 }
 
-static int termite_metal_encode_rms_norm_add_scale_rows_for(
+static int termite_metal_encode_rms_norm_add_scale_for(
     termite_metal_decode_runtime *runtime,
     id<MTLCommandBuffer> command_buffer,
     id<MTLBuffer> input_buffer,
     size_t input_offset,
     size_t norm_slot,
+    id<MTLBuffer> residual_buffer,
+    size_t residual_offset,
+    id<MTLBuffer> output_buffer,
+    size_t output_offset,
+    size_t hidden_size,
+    float eps,
+    float scale,
+    size_t source,
+    int failure_code
+) {
+    if (runtime == NULL) return failure_code;
+    if (norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return failure_code;
+    if (antfly_metal_rms_norm_slot_prepared(runtime, norm_slot) == 0 || runtime->rms_norm_hidden_sizes[norm_slot] != hidden_size) return failure_code;
+    return termite_metal_encode_rms_norm_add_scale_weights(runtime, command_buffer, input_buffer, input_offset, runtime->rms_norm_weight_buffers[norm_slot], 0, residual_buffer, residual_offset, output_buffer, output_offset, hidden_size, eps, scale, source, failure_code);
+}
+
+static int termite_metal_encode_rms_norm_add_scale_rows_weights(
+    termite_metal_decode_runtime *runtime,
+    id<MTLCommandBuffer> command_buffer,
+    id<MTLBuffer> input_buffer,
+    size_t input_offset,
+    id<MTLBuffer> weight_buffer,
+    size_t weight_offset,
     id<MTLBuffer> residual_buffer,
     size_t residual_offset,
     id<MTLBuffer> output_buffer,
@@ -33000,8 +33255,7 @@ static int termite_metal_encode_rms_norm_add_scale_rows_for(
 ) {
     if (runtime == NULL || command_buffer == nil || input_buffer == nil || residual_buffer == nil || output_buffer == nil) return failure_code;
     if (runtime->rms_norm_add_scale_rows_pipeline == nil) return failure_code;
-    if (norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return failure_code;
-    if (antfly_metal_rms_norm_slot_prepared(runtime, norm_slot) == 0 || runtime->rms_norm_hidden_sizes[norm_slot] != hidden_size) return failure_code;
+    if (weight_buffer == nil) return failure_code;
     if (rows == 0 || hidden_size == 0 || rows > UINT32_MAX || hidden_size > UINT32_MAX) return failure_code;
     size_t elems = 0;
     size_t bytes = 0;
@@ -33012,7 +33266,7 @@ static int termite_metal_encode_rms_norm_add_scale_rows_for(
     }
     termite_metal_planned_encoder_range accesses[4];
     if (termite_metal_planned_range_make(input_buffer, input_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->rms_norm_weight_buffers[norm_slot], 0, runtime->rms_norm_weight_buffers[norm_slot].length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], failure_code) != 0 ||
+        termite_metal_planned_range_make(weight_buffer, weight_offset, hidden_size * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], failure_code) != 0 ||
         termite_metal_planned_range_make(residual_buffer, residual_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], failure_code) != 0 ||
         termite_metal_planned_range_make(output_buffer, output_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, failure_code) != 0)
@@ -33036,21 +33290,41 @@ static int termite_metal_encode_rms_norm_add_scale_rows_for(
     {
         const NSUInteger threads = hidden_size <= 512u ? 128u : 256u;
         antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_add_scale_simd4_pipeline));
-        termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->rms_norm_weight_buffers[norm_slot], 0, residual_buffer, residual_offset, output_buffer, output_offset, &params, sizeof(params));
+        termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, weight_buffer, weight_offset, residual_buffer, residual_offset, output_buffer, output_offset, &params, sizeof(params));
         [encoder setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
         if (!planned_encoder) [encoder endEncoding];
         return 0;
     }
-    id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-    if (params_buffer == nil) return failure_code;
-    if (runtime->active_frame_cb == command_buffer && termite_metal_decode_runtime_retain_frame_resource(runtime, params_buffer) != 0) return failure_code;
     antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_add_scale_rows_pipeline));
-    termite_metal_bind_five_buffers_only(encoder, input_buffer, input_offset, runtime->rms_norm_weight_buffers[norm_slot], 0, residual_buffer, residual_offset, output_buffer, output_offset, params_buffer, 0);
+    termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, weight_buffer, weight_offset, residual_buffer, residual_offset, output_buffer, output_offset, &params, sizeof(params));
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
     if (!planned_encoder) [encoder endEncoding];
     return 0;
+}
+
+static int termite_metal_encode_rms_norm_add_scale_rows_for(
+    termite_metal_decode_runtime *runtime,
+    id<MTLCommandBuffer> command_buffer,
+    id<MTLBuffer> input_buffer,
+    size_t input_offset,
+    size_t norm_slot,
+    id<MTLBuffer> residual_buffer,
+    size_t residual_offset,
+    id<MTLBuffer> output_buffer,
+    size_t output_offset,
+    size_t rows,
+    size_t hidden_size,
+    float eps,
+    float scale,
+    size_t source,
+    int failure_code
+) {
+    if (runtime == NULL) return failure_code;
+    if (norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return failure_code;
+    if (antfly_metal_rms_norm_slot_prepared(runtime, norm_slot) == 0 || runtime->rms_norm_hidden_sizes[norm_slot] != hidden_size) return failure_code;
+    return termite_metal_encode_rms_norm_add_scale_rows_weights(runtime, command_buffer, input_buffer, input_offset, runtime->rms_norm_weight_buffers[norm_slot], 0, residual_buffer, residual_offset, output_buffer, output_offset, rows, hidden_size, eps, scale, source, failure_code);
 }
 
 static int termite_metal_encode_rms_norm_add_rows_for(
@@ -34235,6 +34509,12 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             runtime->attention_decode_gqa_split_stage_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_paged_attention_kv_decode_gqa_split_stage");
             runtime->attention_decode_gqa_split_reduce_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_paged_attention_kv_decode_gqa_split_reduce");
             runtime->lightonocr3_gqa_batch_stage_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_batch_stage");
+            if (runtime->precise_library_safe && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_GQA_REGISTER_PARTIALS"))) {
+                id<MTLComputePipelineState> stage = termite_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_hd256_register_partials");
+                if (stage.threadExecutionWidth == 32 && stage.maxTotalThreadsPerThreadgroup >= TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_THREADS &&
+                    stage.staticThreadgroupMemoryLength + ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES <= device.maxThreadgroupMemoryLength)
+                    runtime->paged_gqa_register_stage = stage;
+            }
             runtime->lightonocr3_gqa_batch_reduce_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_batch_reduce");
             runtime->lightonocr3_gqa_split_stage_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_split_stage");
             runtime->lightonocr3_gqa_split_reduce_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_split_reduce");
@@ -34396,7 +34676,11 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->q8_0_pair_activation_mm_f16_output_pipeline = (disable_runtime_q8_mm || disable_runtime_q8_pair_activation_mm) ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_multiply_mm_out_f16");
         runtime->q8_0_pair_activation_mm_sg_v2_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2");
         runtime->q8_0_pair_activation_mm_sg_v2_f16_output_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2_out_f16");
-        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q8_0_activation_multiply_reduce_pipeline, antfly_metal_index_add_mul_scalar_pipeline - antfly_metal_index_q8_0_activation_multiply_reduce_pipeline + 1u);
+        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q8_0_activation_multiply_reduce_pipeline, antfly_metal_index_bf16_projection_pair_split_k16_pipeline - antfly_metal_index_q8_0_activation_multiply_reduce_pipeline + 1u);
+        if (runtime->precise_library_safe && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RECURRENT_STRICT_COLUMNS4")))
+            termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_gated_delta_strict_columns4_pipeline, 1);
+        if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RETAINED_SUM_RMS")))
+            termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sum_rms_rows_pipeline, 1);
         const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime);
         BOOL missing_requested_generated_pipeline =
             (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
@@ -34651,7 +34935,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     for(size_t tile=0;tile<4;tile++)for(size_t row=0;row<4;row++)runtime->lightonocr3_decode_chunks[tile][row]=nil;
     for(size_t tile=0;tile<6;tile++)for(size_t row=0;row<3;row++)runtime->lightonocr3_decode_tails[tile][row]=nil;
     runtime->lightonocr3_vision_pack_pipeline=nil;runtime->lightonocr3_vision_mpp_pipeline=nil;
-    for(size_t i=0;i<2;i++){runtime->lightonocr3_vision_pack_buffers[i]=nil;runtime->lightonocr3_vision_pack_owners[i]=nil;}
+    for(size_t i=0;i<ANTFLY_VISION_QKV_BANKS;i++){runtime->lightonocr3_vision_pack_buffers[i]=nil;runtime->lightonocr3_vision_pack_owners[i]=nil;}
     runtime->lightonocr3_prefill_gate8_16=nil;runtime->lightonocr3_prefill_gate16_32=nil;
     runtime->lightonocr3_local_gate_tg16=nil;runtime->lightonocr3_local_gate_tg32=nil;
     runtime->lightonocr3_local_down_tg8=nil;runtime->lightonocr3_local_down_tg16=nil;
@@ -34685,9 +34969,6 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->attention_f32_dense_sg_q16_f16kv_pipeline = nil;
     runtime->attention_f32_dense_sg_q16_f16kv_hd128_pipeline = nil;
     runtime->attention_f32_dense_sg_q16_f16kv_gqa2_pipeline = nil;
-    runtime->dense_sg_f16_k_buffer = nil;
-    runtime->dense_sg_f16_v_buffer = nil;
-    runtime->dense_sg_f16_kv_capacity = 0;
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_pipeline, antfly_metal_clear_index_attention_paged_pipeline - antfly_metal_clear_index_attention_paged_pipeline + 1u);
     runtime->attention_paged_prefill_sg_pipeline = nil;
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
@@ -34697,6 +34978,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->attention_decode_gqa_split_stage_pipeline = nil;
     runtime->attention_decode_gqa_split_reduce_pipeline = nil;
     runtime->lightonocr3_gqa_batch_stage_pipeline = nil;
+    runtime->paged_gqa_register_stage = nil;
     runtime->lightonocr3_gqa_batch_reduce_pipeline = nil;
     runtime->lightonocr3_gqa_split_stage_pipeline = nil;
     runtime->lightonocr3_gqa_split_reduce_pipeline = nil;
@@ -34880,7 +35162,6 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->deberta_mps_seq_len = 0;
     runtime->deberta_mps_relative_count = 0;
     runtime->deberta_mps_head_dim = 0;
-    runtime->scratch_buffer = nil;
     runtime->host_staging_buffer = nil;
     runtime->active_frame_host_staging_buffer = nil;
     runtime->active_frame_host_staging_retained_buffer = nil;
@@ -34890,29 +35171,12 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     }
     runtime->frame_host_staging_index = 0;
     runtime->token_buffer = nil;
-    runtime->sample_logits_buffer = nil;
-    runtime->sample_topk_values_buffer = nil;
-    runtime->sample_topk_ids_buffer = nil;
     runtime->whisper_stats_buffer = nil;
     runtime->whisper_stats_partials_buffer = nil;
     runtime->whisper_grammar_buffer = nil;
     runtime->whisper_pipelined_frames = NO;
-    runtime->moe_route_ids_buffer = nil;
-    runtime->moe_route_weights_buffer = nil;
-    runtime->moe_route_slots_buffer = nil;
-    runtime->moe_route_miss_rows_buffer = nil;
     runtime->moe_checkpoint_layer_miss_buffer = nil;
     runtime->moe_checkpoint_layer_count = 0;
-    runtime->moe_slot_gate_buffer = nil;
-    runtime->moe_slot_up_buffer = nil;
-    runtime->moe_slot_route_output_buffer = nil;
-    runtime->moe_selected_expert_prefetch_scratch_buffer = nil;
-    runtime->moe_route_capacity = 0;
-    runtime->moe_route_slot_capacity = 0;
-    runtime->moe_route_miss_rows_capacity = 0;
-    runtime->moe_slot_intermediate_capacity = 0;
-    runtime->moe_slot_route_output_capacity = 0;
-    runtime->moe_selected_expert_prefetch_scratch_capacity = 0;
     for (size_t layer = 0; layer < TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY; ++layer) {
         runtime->moe_expert_slot_map_buffers[layer] = nil;
         runtime->moe_expert_slot_map_counts[layer] = 0;
@@ -34926,32 +35190,6 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
         runtime->moe_slot_layer_inter_sizes[layer] = 0;
         runtime->moe_slot_layer_prepared[layer] = 0;
     }
-    for (size_t i = 0; i < 4; ++i) {
-        runtime->hot_hidden_buffers[i] = nil;
-    }
-    for (size_t i = 0; i < 5; ++i) {
-        runtime->hot_intermediate_buffers[i] = nil;
-    }
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) {
-        runtime->direct_block_hidden_buffers[i] = nil;
-    }
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT; ++i) {
-        runtime->direct_block_shared_buffers[i] = nil;
-        runtime->direct_block_shared_capacities[i] = 0;
-    }
-    runtime->direct_block_q_buffer = nil;
-    for (size_t i = 0; i < 6; ++i) {
-        runtime->active_layer_projection_buffers[i] = nil;
-        runtime->active_layer_projection_capacities[i] = 0;
-    }
-    for (size_t i = 0; i < 2; ++i) {
-        runtime->nomic_encoder_hidden_buffers[i] = nil;
-        runtime->nomic_encoder_hidden_capacities[i] = 0;
-    }
-    runtime->i2s_qinput_buffer = nil;
-    runtime->i2s_scale_buffer = nil;
-    runtime->attention_span_encoded_key_buffer = nil;
-    runtime->attention_span_v_buffer = nil;
     for (size_t slot = 0; slot < TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY; ++slot) {
         runtime->attention_span_encoded_key_buffers[slot] = nil;
         runtime->attention_span_v_buffers[slot] = nil;
@@ -34973,10 +35211,6 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
         runtime->graph_plan_capacities[slot] = 0;
         runtime->graph_plan_requested_bytes[slot] = 0;
     }
-    runtime->attn_bwd_p_scratch = nil;
-    runtime->attn_bwd_p_scratch_capacity = 0;
-    runtime->attn_bwd_dscore_scratch = nil;
-    runtime->attn_bwd_dscore_scratch_capacity = 0;
     runtime->graph_plan_active = 0;
     runtime->graph_plan_count = 0;
     runtime->graph_plan_allocations = 0;
@@ -34985,11 +35219,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->mps_dense_linear_active_frame_calls = 0;
     runtime->mps_dense_linear_standalone_wait_nanos = 0;
     runtime->mps_dense_linear_standalone_gpu_nanos = 0;
-    runtime->hidden_state_front = nil;
-    runtime->hidden_state_back = nil;
-    runtime->hidden_state_capacity = 0;
     runtime->hidden_state_max_rows = 0;
-    runtime->hidden_state_hidden_size = 0;
     antfly_metal_publish_active_frame(runtime, nil);
     antfly_metal_clear_submitted_frame_cb(runtime);
     runtime->frame_cb_count = 0;
@@ -35032,7 +35262,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     memset(runtime->last_frame_blit_source_counts, 0, sizeof(runtime->last_frame_blit_source_counts));
     // The runtime is calloc/free storage: ARC does not destroy its strong
     // fields automatically. Retire these optional and shared-library PSOs too.
-    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_add_mul_scalar_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
+    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sum_rms_rows_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
     runtime->precise_library = nil;
     runtime->library = nil;
     runtime->queue = nil;
@@ -35049,35 +35279,16 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->generic_embedding_source_id = 0;
     runtime->generic_embedding_source_offset = 0;
     runtime->generic_embedding_cache_next = 0;
-    runtime->scratch_capacity = 0;
     runtime->host_staging_capacity = 0;
     runtime->active_frame_host_staging_capacity = 0;
     runtime->active_frame_host_staging_offset = 0;
     runtime->token_capacity = 0;
-    runtime->sample_logits_capacity = 0;
-    runtime->sample_topk_capacity = 0;
     runtime->whisper_stats_partials_capacity = 0;
-    runtime->moe_route_capacity = 0;
-    runtime->moe_selected_expert_prefetch_scratch_capacity = 0;
-    runtime->hot_hidden_capacity = 0;
-    runtime->hot_intermediate_capacity = 0;
-    runtime->direct_block_hidden_capacity = 0;
-    runtime->direct_block_q_capacity = 0;
-    for (size_t i = 0; i < 6; ++i) runtime->active_layer_projection_capacities[i] = 0;
-    for (size_t i = 0; i < 2; ++i) runtime->nomic_encoder_hidden_capacities[i] = 0;
-    runtime->i2s_qinput_capacity = 0;
-    runtime->i2s_scale_capacity = 0;
-    runtime->attention_span_encoded_key_capacity = 0;
-    runtime->attention_span_v_capacity = 0;
-    runtime->attention_span_tokens = 0;
-    runtime->attention_span_key_row_bytes = 0;
-    runtime->attention_span_v_row_stride = 0;
-    runtime->attention_span_position_offset = 0;
     runtime->mtp_head_workspace = nil;
-    for (size_t index = 0; index < 4; ++index) runtime->routed_block_scaled_pipelines[index] = nil;
+    for (size_t index = 0; index < 3; ++index) runtime->routed_epilogue_pipelines[index] = nil;
     runtime->routed_group_build_pipeline = nil;
-    runtime->routed_group_projection_pipeline = nil;
-    runtime->routed_group_projection_wide_pipeline = nil;
+    for (size_t layout = 0; layout < 3; ++layout)
+        for (size_t format = 0; format < 3; ++format) runtime->routed_projection_by_format[layout][format] = nil;
     runtime->routed_group_projection_nvfp4_repeat8_pipeline = nil;
     runtime->routed_group_build16_pipeline = nil;
     runtime->routed_group_projection_mma16_pipeline = nil;
@@ -35131,76 +35342,10 @@ int termite_metal_decode_runtime_prepare_absolute_embeddings(
     }
 }
 
-static int termite_metal_decode_runtime_ensure_active_layer_projection_buffer(
-    termite_metal_decode_runtime *runtime,
-    size_t index,
-    size_t bytes
-) {
-    if (runtime == NULL || index >= 6) return -1;
-    if (bytes == 0) return 0;
-    if (runtime->graph_plan_active != 0 && index < TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY) {
-        if (runtime->graph_plan_buffers[index] != nil &&
-            runtime->graph_plan_capacities[index] >= bytes)
-        {
-            runtime->active_layer_projection_buffers[index] = runtime->graph_plan_buffers[index];
-            runtime->active_layer_projection_capacities[index] = runtime->graph_plan_capacities[index];
-            return 0;
-        }
-    }
-    @autoreleasepool {
-        if (bytes > runtime->active_layer_projection_capacities[index] ||
-            runtime->active_layer_projection_buffers[index] == nil)
-        {
-            id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, bytes, MTLResourceStorageModePrivate);
-            if (buffer == nil) return -2;
-            runtime->active_layer_projection_buffers[index] = buffer;
-            runtime->active_layer_projection_capacities[index] = bytes;
-        }
-        return 0;
-    }
-}
-
-// The Nomic encoder keeps its intermediate tensors inside one active frame.
-// Expose the already-reused private projection buffers to the narrow Zig
-// executor so it can direct MPS/custom outputs into them rather than allocate
-// a fresh MTLBuffer for every layer-local result.
-int termite_metal_decode_runtime_borrow_active_layer_projection_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    size_t index,
-    size_t bytes,
-    void **output_handle
-) {
-    if (runtime == NULL || output_handle == NULL) return -1;
-    *output_handle = NULL;
-    if (runtime->active_frame_cb == nil || index >= 6 || bytes == 0) return -2;
-    if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, index, bytes) != 0) return -3;
-    id<MTLBuffer> output_buffer = runtime->active_layer_projection_buffers[index];
-    if (output_buffer == nil || output_buffer.length < bytes) return -4;
-    *output_handle = (__bridge void *)output_buffer;
-    return 0;
-}
-
-int termite_metal_decode_runtime_borrow_nomic_encoder_hidden_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    size_t index,
-    size_t bytes,
-    void **output_handle
-) {
-    if (runtime == NULL || output_handle == NULL) return -1;
-    *output_handle = NULL;
-    if (runtime->active_frame_cb == nil || index >= 2 || bytes == 0) return -2;
-    @autoreleasepool {
-        if (runtime->nomic_encoder_hidden_buffers[index] == nil ||
-            runtime->nomic_encoder_hidden_capacities[index] < bytes)
-        {
-            id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (buffer == nil) return -3;
-            runtime->nomic_encoder_hidden_buffers[index] = buffer;
-            runtime->nomic_encoder_hidden_capacities[index] = bytes;
-        }
-        *output_handle = (__bridge void *)runtime->nomic_encoder_hidden_buffers[index];
-        return 0;
-    }
+static MTLResourceOptions termite_metal_graph_slot_storage_mode(size_t slot) {
+    return slot >= TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT &&
+        slot <= TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT
+        ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
 }
 
 int termite_metal_decode_runtime_begin_graph_plan(termite_metal_decode_runtime *runtime) {
@@ -35262,9 +35407,17 @@ static bool termite_metal_graph_plan_publish_capacities(
             continue;
         }
         if (capacities[i] > runtime->device.maxBufferLength) return false;
-        replacements[i] = termite_metal_workspace_buffer(runtime, capacities[i], MTLResourceStorageModePrivate);
+        const bool command_workspace = slot >= TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE &&
+            slot <= ANTFLY_METAL_NORM_GRADIENT_WORKSPACE_SLOT;
+        replacements[i] = antfly_metal_workspace_buffer_impl(runtime, capacities[i], termite_metal_graph_slot_storage_mode(slot),
+            NULL, NULL, command_workspace ? ANTFLY_PURPOSE_COMMAND_WORKSPACE : ANTFLY_PURPOSE_UNCLASSIFIED);
         if (replacements[i] == nil) return false;
         ++allocated;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (replacements[i] == nil) continue;
+        const size_t slot = slots == NULL ? i : slots[i];
+        if (antfly_metal_keep_replaced_workspace(runtime, runtime->graph_plan_buffers[slot]) != 0) return false;
     }
     for (size_t i = 0; i < count; ++i) {
         if (replacements[i] == nil) continue;
@@ -35275,6 +35428,48 @@ static bool termite_metal_graph_plan_publish_capacities(
     *allocations = allocated;
     *reuses = reused;
     return true;
+}
+
+// Warm exact reservations need only the slot table. Grow an entire
+// operation before publishing any of its new addresses or allocation counts.
+static bool termite_metal_reserve_exact_slots(
+    termite_metal_decode_runtime *runtime, const size_t *slots, const size_t *bytes, size_t count
+) {
+    for (size_t i = 0; i < count; ++i) {
+        const size_t slot = slots == NULL ? i : slots[i];
+        if (runtime->graph_plan_capacities[slot] >= bytes[i]) continue;
+        @autoreleasepool {
+            size_t allocations, reuses;
+            if (!termite_metal_graph_plan_publish_capacities(runtime, slots, bytes, count, &allocations, &reuses)) return false;
+            runtime->graph_plan_allocations += allocations;
+        }
+        break;
+    }
+    return true;
+}
+
+static int termite_metal_decode_runtime_ensure_exact_graph_slot(
+    termite_metal_decode_runtime *runtime, size_t slot, size_t bytes
+) {
+    if (runtime == NULL || slot >= TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY) return -1;
+    return termite_metal_reserve_exact_slots(runtime, &slot, &bytes, 1) ? 0 : -2;
+}
+
+static bool termite_metal_reserve_route_workspace(
+    termite_metal_decode_runtime *runtime, size_t route_bytes, size_t slot_bytes, size_t miss_bytes
+) {
+    const size_t slots[] = { TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT, TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT,
+        TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_SLOTS_SLOT, TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT };
+    const size_t bytes[] = { route_bytes, route_bytes, slot_bytes, miss_bytes };
+    return termite_metal_reserve_exact_slots(runtime, slots, bytes, 4);
+}
+
+static bool termite_metal_reserve_routed_workspace(
+    termite_metal_decode_runtime *runtime, size_t gate_bytes, size_t up_bytes, size_t output_bytes
+) {
+    const size_t slots[] = { TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT, TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT, TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT };
+    const size_t bytes[] = { gate_bytes, up_bytes, output_bytes };
+    return termite_metal_reserve_exact_slots(runtime, slots, bytes, 3);
 }
 
 int termite_metal_decode_runtime_commit_graph_plan(termite_metal_decode_runtime *runtime) {
@@ -35450,46 +35645,39 @@ static int termite_metal_decode_runtime_reserve_graph_plan_slots(
         }
     }
     if (all_ready) return 0;
+    size_t previous_requests[TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY];
+    memcpy(previous_requests, runtime->graph_plan_requested_bytes, sizeof(previous_requests));
     if (runtime->graph_plan_active == 0) {
         if (termite_metal_decode_runtime_begin_graph_plan(runtime) != 0) return -3;
     }
     for (size_t i = 0; i < count; ++i) {
         if (bytes[i] == 0) continue;
-        if (termite_metal_decode_runtime_reserve_graph_plan_slot(runtime, slots[i], bytes[i]) != 0) return -4;
+        if (termite_metal_decode_runtime_reserve_graph_plan_slot(runtime, slots[i], bytes[i]) != 0) {
+            memcpy(runtime->graph_plan_requested_bytes, previous_requests, sizeof(previous_requests));
+            return -4;
+        }
     }
-    if (termite_metal_decode_runtime_commit_graph_plan(runtime) != 0) return -5;
+    if (termite_metal_decode_runtime_commit_graph_plan(runtime) != 0) {
+        memcpy(runtime->graph_plan_requested_bytes, previous_requests, sizeof(previous_requests));
+        return -5;
+    }
     for (size_t i = 0; i < count; ++i) {
         if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], bytes[i])) return -6;
     }
     return 0;
 }
 
-static void termite_metal_bind_planned_hot_buffers(
-    termite_metal_decode_runtime *runtime, size_t hidden_bytes, size_t intermediate_bytes
-) {
-    if (hidden_bytes > 0) {
-        for (size_t i = 0; i < 4; ++i) {
-            runtime->hot_hidden_buffers[i] = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + i];
-        }
-        runtime->hot_hidden_capacity = hidden_bytes;
-    }
-    if (intermediate_bytes > 0) {
-        for (size_t i = 0; i < 5; ++i) {
-            runtime->hot_intermediate_buffers[i] = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + i];
-        }
-        runtime->hot_intermediate_capacity = intermediate_bytes;
-    }
-}
+typedef struct {
+    size_t slots[4];
+    size_t bytes[4];
+} termite_metal_sample_tail_scratch;
 
-static void termite_metal_bind_planned_direct_hidden(termite_metal_decode_runtime *runtime, size_t hidden_bytes) {
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) {
-        runtime->direct_block_hidden_buffers[i] = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + i];
-    }
-    runtime->direct_block_hidden_capacity = hidden_bytes;
-}
+static int termite_metal_plan_sample_tail_scratch(
+    size_t out_dim, size_t top_k, termite_metal_sample_tail_scratch *plan);
 
 static int termite_metal_reserve_decoder_scratch(
-    termite_metal_decode_runtime *runtime, antfly_metal_prefill_scratch_sizes sizes
+    termite_metal_decode_runtime *runtime, antfly_metal_prefill_scratch_sizes sizes,
+    const termite_metal_sample_tail_scratch *sample
 ) {
     _Static_assert(TERMITE_METAL_GRAPH_PLAN_PROJECTION_SLOT_BASE == 0 &&
         TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE == ANTFLY_PREFILL_DIRECT_HIDDEN_BASE &&
@@ -35498,24 +35686,24 @@ static int termite_metal_reserve_decoder_scratch(
         TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE == ANTFLY_PREFILL_HOT_HIDDEN_BASE &&
         TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE == ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE,
         "prefill scratch slot ABI changed");
-    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, sizes.slots, sizes.bytes, ANTFLY_PREFILL_SCRATCH_COUNT) != 0) return -3;
-    // This reservation proves all nonempty roles. Publish bindings directly
-    // so a prepared frame cannot enter the independent eager allocators.
-    for (size_t i = 0; i < 6; ++i) {
-        runtime->active_layer_projection_buffers[i] = runtime->graph_plan_buffers[i];
-        runtime->active_layer_projection_capacities[i] = runtime->graph_plan_capacities[i];
+    if (sample == NULL) {
+        return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, sizes.slots, sizes.bytes, ANTFLY_PREFILL_SCRATCH_COUNT) == 0 ? 0 : -3;
     }
-    termite_metal_bind_planned_direct_hidden(runtime, sizes.direct_hidden_bytes);
-    const size_t q_slot = TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT;
-    runtime->direct_block_q_buffer = runtime->graph_plan_buffers[q_slot];
-    runtime->direct_block_q_capacity = runtime->graph_plan_capacities[q_slot];
-    termite_metal_bind_planned_hot_buffers(runtime, sizes.direct_hidden_bytes, sizes.intermediate_bytes);
-    if (sizes.tail_logits_bytes != 0) {
-        const size_t slot = TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT;
-        runtime->sample_logits_buffer = runtime->graph_plan_buffers[slot];
-        runtime->sample_logits_capacity = runtime->graph_plan_capacities[slot];
+    size_t slots[ANTFLY_PREFILL_SCRATCH_COUNT + 3];
+    size_t bytes[ANTFLY_PREFILL_SCRATCH_COUNT + 3];
+    memcpy(slots, sizes.slots, sizeof(sizes.slots));
+    memcpy(bytes, sizes.bytes, sizeof(sizes.bytes));
+    // The decoder plan already includes the sampling plan's logits slot.
+    memcpy(slots + ANTFLY_PREFILL_SCRATCH_COUNT, sample->slots + 1, 3 * sizeof(size_t));
+    memcpy(bytes + ANTFLY_PREFILL_SCRATCH_COUNT, sample->bytes + 1, 3 * sizeof(size_t));
+    const size_t count = sizeof(slots) / sizeof(slots[0]);
+    if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) {
+        for (size_t i = 0; i < count; ++i) {
+            if (bytes[i] != 0 && !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], bytes[i])) return -3;
+        }
+        return 0;
     }
-    return 0;
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, count) == 0 ? 0 : -3;
 }
 
 int termite_metal_decode_runtime_reserve_prefill_layer_scratch(
@@ -35532,18 +35720,21 @@ int termite_metal_decode_runtime_reserve_prefill_layer_scratch(
     antfly_metal_prefill_scratch_sizes sizes;
     if (antfly_workspace_geometry_prefill_scratch(rows, num_heads, num_kv_heads,
         head_dim, hidden_size, intermediate_size, tail_vocab_size, &sizes) != 0) return -2;
-    return termite_metal_reserve_decoder_scratch(runtime, sizes);
+    return termite_metal_reserve_decoder_scratch(runtime, sizes, NULL);
 }
 
 int antfly_metal_reserve_decode_scratch(
     termite_metal_decode_runtime *runtime, size_t q_width, size_t kv_width,
-    size_t hidden_size, size_t intermediate_size
+    size_t hidden_size, size_t intermediate_size, size_t tail_vocab_size, bool sample_nucleus
 ) {
     if (runtime == NULL) return -1;
     antfly_metal_prefill_scratch_sizes sizes;
     if (antfly_workspace_geometry_prefill_scratch_widths(1, q_width, kv_width,
-        hidden_size, intermediate_size, 0, &sizes) != 0) return -2;
-    return termite_metal_reserve_decoder_scratch(runtime, sizes);
+        hidden_size, intermediate_size, tail_vocab_size, &sizes) != 0) return -2;
+    if (!sample_nucleus) return termite_metal_reserve_decoder_scratch(runtime, sizes, NULL);
+    termite_metal_sample_tail_scratch sample;
+    if (termite_metal_plan_sample_tail_scratch(tail_vocab_size, 0, &sample) != 0) return -2;
+    return termite_metal_reserve_decoder_scratch(runtime, sizes, &sample);
 }
 
 // Borrow only the already-reserved direct-Q bank. Dense causal attention
@@ -35553,7 +35744,7 @@ void *antfly_metal_dense_prefill_attention_output(termite_metal_decode_runtime *
     if (bytes == 0 || !termite_metal_decode_runtime_graph_slot_ready(runtime,
             TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT, bytes)) return NULL;
     id<MTLBuffer> buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT];
-    if (runtime->direct_block_q_buffer != buffer || buffer.length < bytes) return NULL;
+    if (buffer.length < bytes) return NULL;
     return (__bridge void *)buffer;
 }
 
@@ -35583,31 +35774,7 @@ int termite_metal_decode_runtime_reserve_gated_ffn_scratch(
     size_t hidden_bytes, intermediate_bytes;
     if (!termite_metal_size_mul3(rows, hidden_size, sizeof(float), &hidden_bytes) ||
         !termite_metal_size_mul3(rows, intermediate_size, sizeof(float), &intermediate_bytes)) return -2;
-    size_t slots[9] = {
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0,
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1,
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2,
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4,
-    };
-    size_t bytes[9] = {
-        hidden_bytes,
-        hidden_bytes,
-        hidden_bytes,
-        hidden_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-    };
-    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 9) != 0) return -3;
-    termite_metal_bind_planned_hot_buffers(runtime, hidden_bytes, intermediate_bytes);
-    return 0;
+    return termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_ALL, hidden_bytes, intermediate_bytes) == 0 ? 0 : -3;
 }
 
 int termite_metal_decode_runtime_embed_absolute_position(
@@ -35811,6 +35978,17 @@ static const termite_metal_embedding_table_cache_entry *antfly_metal_find_embedd
     return NULL;
 }
 
+static void antfly_metal_activate_embedding_cache_entry(termite_metal_decode_runtime *runtime,
+    const termite_metal_embedding_table_cache_entry *entry) {
+    runtime->generic_embedding_table_buffer = entry->buffer;
+    runtime->generic_embedding_buffer_offset = entry->buffer_offset;
+    runtime->generic_embedding_table_bytes = entry->bytes;
+    runtime->generic_embedding_rows = entry->rows;
+    runtime->generic_embedding_dim = entry->dim;
+    runtime->generic_embedding_source_id = entry->source_id;
+    runtime->generic_embedding_source_offset = entry->source_offset;
+}
+
 static bool antfly_metal_select_embedding_cache_source(
     termite_metal_decode_runtime *runtime,
     uintptr_t source_id,
@@ -35824,13 +36002,7 @@ static bool antfly_metal_select_embedding_cache_source(
         runtime, source_id, source_offset, rows, dim, bytes, value_identity, value_revision, source_format
     );
     if (entry == NULL) return false;
-    runtime->generic_embedding_table_buffer = entry->buffer;
-    runtime->generic_embedding_buffer_offset = entry->buffer_offset;
-    runtime->generic_embedding_table_bytes = entry->bytes;
-    runtime->generic_embedding_rows = entry->rows;
-    runtime->generic_embedding_dim = entry->dim;
-    runtime->generic_embedding_source_id = entry->source_id;
-    runtime->generic_embedding_source_offset = entry->source_offset;
+    antfly_metal_activate_embedding_cache_entry(runtime, entry);
     return true;
 }
 
@@ -35920,13 +36092,7 @@ static void antfly_metal_store_embedding_cache_source(
     entry->value_identity = value_identity;
     entry->value_revision = value_revision;
     entry->source_format = source_format;
-    runtime->generic_embedding_table_buffer = buffer;
-    runtime->generic_embedding_buffer_offset = buffer_offset;
-    runtime->generic_embedding_table_bytes = bytes;
-    runtime->generic_embedding_rows = rows;
-    runtime->generic_embedding_dim = dim;
-    runtime->generic_embedding_source_id = source_id;
-    runtime->generic_embedding_source_offset = source_offset;
+    antfly_metal_activate_embedding_cache_entry(runtime, entry);
     if (runtime->mapped_moe_residency_set != nil &&
         termite_metal_decode_runtime_allocation_overlaps_model_mmap(runtime, buffer))
     {
@@ -35980,6 +36146,33 @@ int termite_metal_decode_runtime_prepare_embedding_table_value(
 ) {
     if (value_identity == 0) return -3;
     return antfly_metal_prepare_embedding_table_source(runtime, weight, rows, dim, value_identity, value_revision, 1);
+}
+
+static bool antfly_metal_shared_weight_matches(termite_metal_decode_runtime *runtime, id<MTLBuffer> buffer,
+    const uint8_t *weight, size_t bytes) {
+    return buffer != nil && buffer.device == runtime->device && buffer.storageMode == MTLStorageModeShared &&
+        buffer.contents == weight && buffer.length == bytes;
+}
+
+// A tied readout and embedding lookup retain the same checkpoint allocation.
+// Return one for a physical cache hit, zero for the initial binding.
+int antfly_metal_bind_shared_bf16_embedding(termite_metal_decode_runtime *runtime, void *handle,
+    const uint8_t *weight, size_t bytes, size_t rows, size_t dim, uint64_t identity, uint64_t revision) {
+    size_t expected;
+    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;
+    if (!runtime || !identity || !weight || !rows || !dim ||
+        !termite_metal_size_mul3(rows, dim, sizeof(uint16_t), &expected) || expected != bytes ||
+        !antfly_metal_shared_weight_matches(runtime, buffer, weight, bytes)) return -1;
+    const uintptr_t source = (uintptr_t)weight;
+    const termite_metal_embedding_table_cache_entry *entry = antfly_metal_find_embedding_cache_source(
+        runtime, source, 0, rows, dim, bytes, identity, revision, 3);
+    if (entry != NULL) {
+        if (entry->buffer != buffer || entry->buffer_offset != 0) return -2;
+        antfly_metal_activate_embedding_cache_entry(runtime, entry);
+        return 1;
+    }
+    antfly_metal_store_embedding_cache_source(runtime, buffer, 0, source, 0, rows, dim, bytes, identity, revision, 3);
+    return 0;
 }
 
 static int antfly_metal_prepare_embedding_raw16_source(
@@ -36253,10 +36446,7 @@ int termite_metal_decode_runtime_embedding_lookup_prepared_device(
 }
 
 
-// A standalone staging call starts at offset zero. IDs and mask therefore
-// cannot be staged separately through the reusable single-slice buffer before
-// one dispatch. Keep both ranges in a request-owned buffer until its synchronous
-// command completes; active frames retain their existing advancing arena.
+// Reserve both operands together so they survive until the synchronous dispatch.
 static bool termite_metal_stage_standalone_deberta_embedding_metadata(
     termite_metal_decode_runtime *runtime,
     const uint32_t *ids,
@@ -36270,14 +36460,14 @@ static bool termite_metal_stage_standalone_deberta_embedding_metadata(
     const size_t mask_offset = termite_metal_align_forward_size(ids_bytes, 256);
     size_t metadata_bytes = 0;
     if (mask_offset == SIZE_MAX || !termite_metal_size_add(mask_offset, ids_bytes, &metadata_bytes)) return false;
-    id<MTLBuffer> metadata = antfly_observe_metal_buffer([runtime->device newBufferWithLength:metadata_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-    if (metadata == nil || metadata.contents == NULL) return false;
-    memcpy(metadata.contents, ids, ids_bytes);
-    memcpy((uint8_t *)metadata.contents + mask_offset, mask, ids_bytes);
-    ids_slice->buffer = metadata;
-    ids_slice->offset = 0;
+    if (termite_metal_decode_runtime_reserve_host_staging(runtime, metadata_bytes, true, ids_slice) != 0) return false;
+    id<MTLBuffer> metadata = ids_slice->buffer;
+    uint8_t *base = (uint8_t *)metadata.contents + ids_slice->offset;
+    memcpy(base, ids, ids_bytes);
+    memcpy(base + mask_offset, mask, ids_bytes);
+    termite_metal_notify_managed_write(metadata, NSMakeRange(ids_slice->offset, metadata_bytes));
     mask_slice->buffer = metadata;
-    mask_slice->offset = mask_offset;
+    mask_slice->offset = ids_slice->offset + mask_offset;
     return true;
 }
 
@@ -36602,35 +36792,30 @@ int termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
     if (total > SIZE_MAX / row_bytes) return -7;
     const size_t staged_bytes = total * row_bytes;
     if (staged_bytes == 0) return -8;
+    if (total > UINT32_MAX || dim > UINT32_MAX || staged_bytes > SIZE_MAX / 2) return -8;
+    for (size_t i = 0; i < total; ++i) {
+        if ((size_t)ids[i] >= rows) return -10;
+    }
 
     @autoreleasepool {
-        id<MTLBuffer> row_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:staged_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-        if (row_buffer == nil || row_buffer.contents == NULL) return -9;
-        uint8_t *dst = (uint8_t *)row_buffer.contents;
-        for (size_t i = 0; i < total; ++i) {
-            const uint32_t id = ids[i];
-            if ((size_t)id >= rows) return -10;
-            memcpy(dst + i * row_bytes, weight + (size_t)id * row_bytes, row_bytes);
-        }
-        termite_metal_notify_managed_write(row_buffer, NSMakeRange(0, staged_bytes));
-
-        uint32_t *staged_ids = (uint32_t *)malloc(total * sizeof(uint32_t));
-        if (staged_ids == NULL) return -11;
-        for (size_t i = 0; i < total; ++i) staged_ids[i] = (uint32_t)i;
-
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        const size_t output_bytes = total * dim * sizeof(float);
-        if (output_offset + output_bytes > output_buffer.length) {
-            free(staged_ids);
-            return -12;
-        }
+        const size_t output_bytes = staged_bytes * 2;
+        if (output_offset > output_buffer.length || output_bytes > output_buffer.length - output_offset) return -12;
 
         const bool frame_owned = (runtime->active_frame_cb == nil);
         const size_t ids_bytes = total * sizeof(uint32_t);
-        termite_metal_host_staging_slice ids_slice = { nil, 0 };
-        const int stage_ids_rc = termite_metal_decode_runtime_stage_host_bytes(runtime, staged_ids, ids_bytes, frame_owned, &ids_slice);
-        free(staged_ids);
-        if (stage_ids_rc != 0) return -13;
+        const size_t ids_offset = termite_metal_align_forward_size(staged_bytes, 256);
+        size_t staging_bytes = 0;
+        if (ids_offset == SIZE_MAX || !termite_metal_size_add(ids_offset, ids_bytes, &staging_bytes)) return -8;
+        termite_metal_host_staging_slice staging = { nil, 0 };
+        if (termite_metal_decode_runtime_reserve_host_staging(runtime, staging_bytes, frame_owned, &staging) != 0) return -13;
+        uint8_t *dst = (uint8_t *)staging.buffer.contents + staging.offset;
+        uint32_t *staged_ids = (uint32_t *)(dst + ids_offset);
+        for (size_t i = 0; i < total; ++i) {
+            memcpy(dst + i * row_bytes, weight + (size_t)ids[i] * row_bytes, row_bytes);
+            staged_ids[i] = (uint32_t)i;
+        }
+        termite_metal_notify_managed_write(staging.buffer, NSMakeRange(staging.offset, staging_bytes));
 
         termite_metal_embedding_lookup_params params = {
             .total = (uint32_t)total,
@@ -36647,16 +36832,15 @@ int termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
             if (encoder == nil) return -15;
         }
         termite_metal_planned_encoder_range accesses[3];
-        if (termite_metal_planned_range_make(row_buffer, 0, staged_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -16) != 0 ||
-            termite_metal_planned_range_make(ids_slice.buffer, ids_slice.offset, ids_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -16) != 0 ||
+        if (termite_metal_planned_range_make(staging.buffer, staging.offset, staged_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -16) != 0 ||
+            termite_metal_planned_range_make(staging.buffer, staging.offset + ids_offset, ids_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -16) != 0 ||
             termite_metal_planned_range_make(output_buffer, output_offset, output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], -16) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -16) != 0)
         {
             return -16;
         }
-        if (!frame_owned && termite_metal_decode_runtime_retain_frame_resource(runtime, row_buffer) != 0) return -17;
         antfly_metal_set_compute_pipeline(encoder, (runtime->embedding_lookup_bf16_pipeline));
-        termite_metal_bind_three_buffers(encoder, row_buffer, 0, ids_slice.buffer, ids_slice.offset, output_buffer, output_offset, &params, sizeof(params));
+        termite_metal_bind_three_buffers(encoder, staging.buffer, staging.offset, staging.buffer, staging.offset + ids_offset, output_buffer, output_offset, &params, sizeof(params));
         const size_t total_values = total * dim;
         MTLSize grid_size = MTLSizeMake(total_values, 1, 1);
         NSUInteger thread_width = runtime->embedding_lookup_bf16_pipeline.maxTotalThreadsPerThreadgroup;
@@ -37463,7 +37647,7 @@ int termite_metal_decode_runtime_qwen35_core_batch_begin(termite_metal_decode_ru
     runtime->qwen35_core_batch_active = true;
     runtime->qwen35_core_batch_expected = rows;
     runtime->qwen35_core_batch_count = 0;
-    if (rows > 16) {
+    if (rows >= 8) {
         memset(runtime->qwen35_core_batch_interval_heads,0,sizeof(runtime->qwen35_core_batch_interval_heads));
         runtime->qwen35_core_batch_interval_count=0;
     }
@@ -37519,7 +37703,7 @@ _Static_assert(offsetof(termite_metal_lightonocr3_recurrent_row, params) == 120,
 static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_metal_decode_runtime *runtime,
                                                                id<MTLCommandBuffer> cb, void *const *handles,
                                                                const size_t *offsets, const size_t *bytes,
-                                                               const uint32_t *params, size_t rows) {
+                                                               const uint32_t *params, size_t rows, bool store_intermediates) {
     id<MTLComputePipelineState> pipeline = runtime->lightonocr3_recurrent_parallel_pipeline;
     if (!runtime->lightonocr3_projections_enabled || !runtime->qwen35_ocr_vector_loads_enabled ||
         !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL) ||
@@ -37533,7 +37717,7 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
     termite_metal_planned_encoder_range accesses[16 * 15];
     __unsafe_unretained id<MTLResource> resources[16 * 15];
     __unsafe_unretained id<MTLResource> writes[16 * 6];
-    size_t write_count = 0;
+    size_t resource_count = 0, write_count = 0;
     const size_t write_indices[6] = {7, 8, 9, 10, 11, 14};
     for (size_t row = 0; row < rows; row++) {
         const uint32_t *p = params + row * 6;
@@ -37542,20 +37726,27 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
             return 0;
         memcpy(table[row].params, p, sizeof(table[row].params));
         for (size_t j = 0; j < 15; j++) {
+            // Prepared decode only consumes next history, recurrent state and
+            // the normalized output. Zeros in these three fields elide their
+            // stores and indirect resource accesses for this packet.
+            if (!store_intermediates && j >= 9 && j <= 11) {
+                table[row].buffers[j] = 0;
+                continue;
+            }
             const size_t index = row * 15 + j;
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handles[index];
             const uint64_t address = buffer.gpuAddress;
             if (address == 0 || offsets[index] % 16 != 0 || offsets[index] > UINT64_MAX - address)
                 return 0;
             table[row].buffers[j] = address + offsets[index];
-            resources[index] = buffer;
+            resources[resource_count] = buffer;
             const bool write = j == 7 || j == 8 || j == 9 || j == 10 || j == 11 || j == 14;
             if (write)
                 writes[write_count++] = buffer;
             if (termite_metal_planned_range_make(buffer, offsets[index], bytes[index],
                                                  write ? TERMITE_METAL_PLANNED_RANGE_WRITE
                                                        : TERMITE_METAL_PLANNED_RANGE_READ,
-                                                 &accesses[index], -12) != 0)
+                                                 &accesses[resource_count++], -12) != 0)
                 return -12;
         }
         // The generic implementation supports more aliasing than this kernel.
@@ -37585,14 +37776,14 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
         termite_metal_scoped_compute_encoder_for(runtime, cb, TERMITE_METAL_COMPUTE_SOURCE_OTHER, &owned);
     if (encoder == nil)
         return -12;
-    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, rows * 15, -12) !=
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, resource_count, -12) !=
         0) {
         termite_metal_end_scoped_compute_encoder(encoder, owned);
         return -12;
     }
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     [encoder setBytes:table length:rows * sizeof(table[0]) atIndex:0];
-    [encoder useResources:resources count:rows * 15 usage:MTLResourceUsageRead];
+    [encoder useResources:resources count:resource_count usage:MTLResourceUsageRead];
     [encoder useResources:writes count:write_count usage:MTLResourceUsageWrite];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params[2], rows, 1), MTLSizeMake(512, 1, 1));
     termite_metal_end_scoped_compute_encoder(encoder, owned);
@@ -37607,8 +37798,8 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
 static int termite_metal_lightonocr3_encode_recurrent_parallel(termite_metal_decode_runtime *runtime,
                                                                id<MTLCommandBuffer> cb, void *const *handles,
                                                                const size_t *offsets, const size_t *bytes,
-                                                               const uint32_t *params, size_t rows) {
-    if (rows <= 16) return termite_metal_lightonocr3_encode_recurrent_parallel_narrow(runtime, cb, handles, offsets, bytes, params, rows);
+                                                               const uint32_t *params, size_t rows, bool store_intermediates) {
+    if (rows <= 16) return termite_metal_lightonocr3_encode_recurrent_parallel_narrow(runtime, cb, handles, offsets, bytes, params, rows, store_intermediates);
     if (!termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_ENABLE_LIGHTONOCR3_WIDE_RECURRENT)) return 0;
     id<MTLComputePipelineState> pipeline = runtime->lightonocr3_recurrent_parallel_pipeline;
     if (!runtime->lightonocr3_projections_enabled || !runtime->qwen35_ocr_vector_loads_enabled ||
@@ -37738,14 +37929,14 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel(termite_metal_dec
     }
     return 1;
 }
-int termite_metal_decode_runtime_qwen35_core_batch_end(termite_metal_decode_runtime *runtime) {
+static int antfly_metal_finish_recurrent_batch(termite_metal_decode_runtime *runtime, bool store_intermediates) {
     if (runtime == NULL || !runtime->qwen35_core_batch_active || runtime->active_frame_cb == nil ||
         runtime->qwen35_core_batch_count != runtime->qwen35_core_batch_expected) return -1;
     @autoreleasepool {
         const int parallel_rc = termite_metal_lightonocr3_encode_recurrent_parallel(runtime,
             runtime->active_frame_cb, &runtime->qwen35_core_batch_handles[0][0],
             &runtime->qwen35_core_batch_offsets[0][0], &runtime->qwen35_core_batch_bytes[0][0],
-            &runtime->qwen35_core_batch_params[0][0], runtime->qwen35_core_batch_count);
+            &runtime->qwen35_core_batch_params[0][0], runtime->qwen35_core_batch_count, store_intermediates);
         if (parallel_rc != 0) {
             termite_metal_decode_runtime_qwen35_core_batch_abort(runtime);
             return parallel_rc < 0 ? parallel_rc : 0;
@@ -37797,8 +37988,12 @@ int termite_metal_decode_runtime_qwen35_core_batch_end(termite_metal_decode_runt
 }
 
 // An exact interval index avoids the quadratic cross-page alias scan in
-// wide batches. Each row is checked entirely before any of its ranges are
+// batches of eight or more. Each row is checked entirely before any of its ranges are
 // inserted, preserving the generic core's supported within-row aliases.
+int termite_metal_decode_runtime_qwen35_core_batch_end(termite_metal_decode_runtime *runtime) {
+    return antfly_metal_finish_recurrent_batch(runtime, true);
+}
+
 static size_t termite_metal_qwen35_core_interval_bucket(void *buffer) {
     const uint64_t key=(uint64_t)(uintptr_t)buffer;
     return (size_t)(((key >> 4) * UINT64_C(11400714819323198485)) >> 53);
@@ -37837,9 +38032,9 @@ static int termite_metal_qwen35_core_collect_intervals(termite_metal_decode_runt
     }
     return 0;
 }
-int termite_metal_decode_runtime_qwen35_core_device(
+static int antfly_metal_encode_recurrent_core(
     termite_metal_decode_runtime *runtime, void *const *handles, const size_t *offsets,
-    size_t seq, size_t key_heads, size_t value_heads, size_t dim, size_t kernel, int initialized
+    size_t seq, size_t key_heads, size_t value_heads, size_t dim, size_t kernel, int initialized, bool frame_resources_held
 ) {
     if(runtime==NULL||handles==NULL||offsets==NULL)return -1;
     if(seq==0||seq>UINT32_MAX||key_heads==0||key_heads>64||value_heads==0||value_heads>64||value_heads%key_heads!=0||dim!=128||kernel!=4)return -2;
@@ -37857,12 +38052,12 @@ int termite_metal_decode_runtime_qwen35_core_device(
         bool frame_owned=true;
         id<MTLCommandBuffer> cb=termite_metal_decode_runtime_command_buffer(runtime,__func__,&frame_owned);
         if(cb==nil)return -6;
-        if(!frame_owned)for(size_t i=0;i<15;i++)if(termite_metal_decode_runtime_retain_frame_resource(runtime,buffers[i])!=0)return -7;
+        if(!frame_owned && !frame_resources_held)for(size_t i=0;i<15;i++)if(termite_metal_decode_runtime_retain_frame_resource(runtime,buffers[i])!=0)return -7;
         struct { uint32_t seq,key_heads,value_heads,dim,kernel,initialized; } params={(uint32_t)seq,(uint32_t)key_heads,(uint32_t)value_heads,(uint32_t)dim,(uint32_t)kernel,initialized!=0};
         if (runtime->qwen35_core_batch_active) {
             const size_t row = runtime->qwen35_core_batch_count;
             if (seq != 1 || frame_owned || row >= runtime->qwen35_core_batch_expected) return -10;
-            if(runtime->qwen35_core_batch_expected>16) {
+            if(runtime->qwen35_core_batch_expected>=8) {
                 const int aliases=termite_metal_qwen35_core_collect_intervals(runtime,handles,offsets,counts);
                 if(aliases)return aliases;
             } else {
@@ -37888,7 +38083,7 @@ int termite_metal_decode_runtime_qwen35_core_device(
             size_t bytes[15];
             for (size_t i = 0; i < 15; i++) bytes[i] = counts[i] * sizeof(float);
             const int parallel_rc = termite_metal_lightonocr3_encode_recurrent_parallel(
-                runtime, cb, handles, offsets, bytes, (const uint32_t *)&params, 1);
+                runtime, cb, handles, offsets, bytes, (const uint32_t *)&params, 1, true);
             if (parallel_rc < 0) return parallel_rc;
             if (parallel_rc > 0) return termite_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -9);
         }
@@ -37916,6 +38111,18 @@ int termite_metal_decode_runtime_qwen35_core_device(
             runtime->qwen35_recurrent_columns4_pipeline.maxTotalThreadsPerThreadgroup >= 32) {
             pipelines[3] = runtime->qwen35_recurrent_columns4_pipeline;
             grids[3] /= 4;
+        } else if (seq > 2048 && seq <= 4096 && dim == 128 && key_heads == 16 &&
+                   (value_heads == 16 || value_heads == 32) && kernel == 4 &&
+                   runtime->qwen35_ocr_vector_loads_enabled &&
+                   !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_QWEN35_PREFILL_COLUMNS) &&
+                   runtime->gated_delta_strict_columns4_pipeline != nil &&
+                   runtime->gated_delta_strict_columns4_pipeline.threadExecutionWidth == 32 &&
+                   runtime->gated_delta_strict_columns4_pipeline.maxTotalThreadsPerThreadgroup >= 32) {
+            pipelines[3] = runtime->gated_delta_strict_columns4_pipeline;
+            grids[3] /= 4;
+            if (++runtime->gated_delta_strict_columns4_calls == 1 &&
+                termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+                fprintf(stderr, "LIGHTONOCR3 recurrent_strict_columns4=1 seq=%zu value_heads=%zu\n", seq, value_heads);
         }
         const bool prefill_norm = seq >= 2 && seq <= 2048 && key_heads == 16 &&
             (value_heads == 16 || value_heads == 32) && runtime->lightonocr3_projections_enabled &&
@@ -37954,7 +38161,8 @@ int termite_metal_decode_runtime_qwen35_core_device(
                 [encoder setBytes:&params length:sizeof(params) atIndex:15];
             }
             size_t width=stage==3?(seq==1?64:128):(parallel_norm && (stage==2 || stage==4) ? 32 : termite_metal_thread_width(pipelines[stage],grids[stage]));
-            if (stage == 3 && pipelines[stage] == runtime->qwen35_recurrent_columns4_pipeline) width = 32;
+            if (stage == 3 && (pipelines[stage] == runtime->qwen35_recurrent_columns4_pipeline ||
+                               pipelines[stage] == runtime->gated_delta_strict_columns4_pipeline)) width = 32;
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(grids[stage],1,1), MTLSizeMake(width,1,1));
             if (shared_encoder && stage < 4) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if (!shared_encoder) [encoder endEncoding];
@@ -37962,6 +38170,14 @@ int termite_metal_decode_runtime_qwen35_core_device(
         if (shared_encoder) [shared endEncoding];
         return termite_metal_decode_runtime_finish_command_buffer(cb,frame_owned,-9);
     }
+}
+
+int termite_metal_decode_runtime_qwen35_core_device(
+    termite_metal_decode_runtime *runtime, void *const *handles, const size_t *offsets,
+    size_t seq, size_t key_heads, size_t value_heads, size_t dim, size_t kernel, int initialized
+) {
+    return antfly_metal_encode_recurrent_core(runtime, handles, offsets, seq, key_heads,
+        value_heads, dim, kernel, initialized, false);
 }
 
 int termite_metal_decode_runtime_apply_mrope_device(
@@ -37982,12 +38198,11 @@ int termite_metal_decode_runtime_apply_mrope_device(
 ) {
     if (runtime == NULL || input_handle == NULL || positions == NULL || output_handle == NULL) return -1;
     if (runtime->mrope_pipeline == nil) return -2;
-    if (total_chunks == 0 || token_count == 0 || head_dim == 0 || (head_dim & 1u) != 0u) return -3;
-    if (total_chunks % token_count != 0 ||
-        section_t + section_h + section_w != head_dim / 2u) return -4;
-    if (total_chunks > UINT32_MAX || token_count > UINT32_MAX || head_dim > UINT32_MAX ||
-        section_t > UINT32_MAX || section_h > UINT32_MAX || section_w > UINT32_MAX ||
-        total_chunks / token_count > UINT32_MAX) return -5;
+    if (!total_chunks || !token_count || !head_dim || total_chunks % token_count != 0) return -3;
+    if (head_dim > UINT32_MAX || total_chunks > UINT32_MAX / head_dim ||
+        section_t > UINT32_MAX || section_h > UINT32_MAX || section_w > UINT32_MAX) return -5;
+    const uint64_t rotary_dim = 2 * ((uint64_t)section_t + section_h + section_w);
+    if (!rotary_dim || rotary_dim > head_dim) return -4;
     if (token_count > SIZE_MAX / 3u || 3u * token_count > SIZE_MAX / sizeof(uint32_t) ||
         total_chunks > SIZE_MAX / head_dim || total_chunks * head_dim > SIZE_MAX / sizeof(float)) return -6;
     @autoreleasepool {
@@ -38008,7 +38223,7 @@ int termite_metal_decode_runtime_apply_mrope_device(
             .section_t = (uint32_t)section_t,
             .section_h = (uint32_t)section_h,
             .section_w = (uint32_t)section_w,
-            .mode = 0,
+            .mode = rotary_dim == head_dim ? 0u : 2u,
             .theta = theta,
             .freq_scale = freq_scale,
         };
@@ -38036,7 +38251,14 @@ int termite_metal_decode_runtime_apply_mrope_device(
         const size_t total_values = total_chunks * head_dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total_values, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->mrope_pipeline, total_values), 1, 1));
         termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
-        return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
+        const int status = termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
+        if (status == 0 && params.mode == 2u && !runtime->strided_mrope_seen) {
+            runtime->strided_mrope_seen = true;
+            if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+                fprintf(stderr, "LIGHTONOCR3 strided_mrope=1 tokens=%zu heads=%zu head_dim=%zu rotary_dim=%u\n",
+                        token_count, total_chunks / token_count, head_dim, (uint32_t)rotary_dim);
+        }
+        return status;
     }
 }
 
@@ -38163,6 +38385,24 @@ static int antfly_metal_encode_typed_stage(
     }
 }
 
+typedef enum { ANTFLY_ROUTED_SINGLE, ANTFLY_ROUTED_GROUPED, ANTFLY_ROUTED_GROUPED_WIDE } antfly_routed_layout;
+
+static int antfly_metal_encode_routed_projection(
+    termite_metal_decode_runtime *runtime, antfly_routed_layout layout, const antfly_metal_routed_buffer *views,
+    const size_t *required, const size_t *alignments, const antfly_metal_routed_block_scaled_params *p,
+    MTLSize grid, MTLSize threads
+) {
+    static NSString *const names[] = {
+        @"antfly_routed_block_scaled_bf16", @"antfly_routed_block_scaled_bf16_grouped", @"antfly_routed_block_scaled_bf16_grouped_wide",
+    };
+    NSString *name = names[layout];
+    id<MTLComputePipelineState> __strong *slot = &runtime->routed_projection_by_format[layout][p->format];
+    if (!*slot) *slot = antfly_metal_make_u16_pipeline(runtime->device, runtime->library, name, 1, (uint16_t)p->format, name);
+    // The ordinary pipeline remains usable when specialization is unavailable.
+    return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignments,
+        layout == ANTFLY_ROUTED_SINGLE ? 7 : 8, 1u << 6, p, sizeof(*p), grid, threads);
+}
+
 static int antfly_metal_encode_routed_stage(
     termite_metal_decode_runtime *runtime,
     size_t stage,
@@ -38176,13 +38416,12 @@ static int antfly_metal_encode_routed_stage(
     MTLSize grid,
     MTLSize threads
 ) {
-    static NSString *const names[4] = {
-        @"antfly_routed_block_scaled_bf16",
+    static NSString *const names[3] = {
         @"antfly_routed_biased_sigmoid_topk",
         @"antfly_routed_capped_gate_bf16",
         @"antfly_routed_reduce_bf16",
     };
-    return antfly_metal_encode_typed_stage(runtime, names[stage], &runtime->routed_block_scaled_pipelines[stage],
+    return antfly_metal_encode_typed_stage(runtime, names[stage - 1], &runtime->routed_epilogue_pipelines[stage - 1],
         views, required, alignments, view_count, write_mask, parameters, parameter_size, grid, threads);
 }
 
@@ -38265,8 +38504,7 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
                     p, sizeof(*p), matrix_grid, threads);
                 if (status != -3) return status;
             }
-            return antfly_metal_encode_routed_stage(runtime, 0, views, required, alignments,
-                7, 1u << 6, p, sizeof(*p), grid, threads);
+            return antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_SINGLE, views, required, alignments, p, grid, threads);
         }
         if (p->rows >= 2016u && p->input_repeat == 8u && p->format == 0u &&
             p->input_width == 2304u && p->output_width == 2304u && p->expert_count == 128u &&
@@ -38277,14 +38515,10 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
             if (specialized != -3) return specialized;
         }
         if (p->rows >= 1024) {
-            const int wide = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_grouped_wide",
-                &runtime->routed_group_projection_wide_pipeline, views, required, alignments, 8, 1u << 6,
-                p, sizeof(*p), grid, threads);
+            const int wide = antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_GROUPED_WIDE, views, required, alignments, p, grid, threads);
             if (wide != -3) return wide;
         }
-        const int grouped = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_grouped",
-            &runtime->routed_group_projection_pipeline, views, required, alignments, 8, 1u << 6,
-            p, sizeof(*p), grid, threads);
+        const int grouped = antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_GROUPED, views, required, alignments, p, grid, threads);
         if (grouped != -3) return grouped;
     }
     const MTLSize grid = MTLSizeMake(((size_t)p->output_width + 3u) / 4u, p->rows, 1);
@@ -38301,8 +38535,7 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
             if (status != -3) return status;
         }
     }
-    return antfly_metal_encode_routed_stage(runtime, 0, views, required, alignments,
-        7, 1u << 6, p, sizeof(*p), grid, threads);
+    return antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_SINGLE, views, required, alignments, p, grid, threads);
 }
 
 typedef struct {
@@ -38861,7 +39094,7 @@ int termite_metal_decode_runtime_apply_vision_rope_device(
 // Encode both tensors in one dispatch and return runtime scratch buffers. This
 // shares position/trigonometric work, removes one dispatch per layer, and
 // avoids allocating two short-lived private buffers for every encoder block.
-int termite_metal_decode_runtime_apply_rope_pair_scratch_device(
+int antfly_metal_encode_rotary_pair(
     termite_metal_decode_runtime *runtime,
     void *first_input_handle,
     size_t first_input_offset,
@@ -38874,12 +39107,10 @@ int termite_metal_decode_runtime_apply_rope_pair_scratch_device(
     float theta,
     float freq_scale,
     uint32_t consecutive_pairs,
-    void **first_output_handle,
-    void **second_output_handle
+    void *first_output_handle, size_t first_offset,
+    void *second_output_handle, size_t second_offset
 ) {
     if (runtime == NULL || first_input_handle == NULL || second_input_handle == NULL || positions == NULL || first_output_handle == NULL || second_output_handle == NULL) return -1;
-    *first_output_handle = NULL;
-    *second_output_handle = NULL;
     if (runtime->active_frame_cb == nil || runtime->rope_pair_pipeline == nil) return -2;
     if (total_chunks == 0 || head_dim == 0 || rope_dim == 0 || total_chunks > UINT32_MAX || head_dim > UINT32_MAX || rope_dim > UINT32_MAX) return -3;
 
@@ -38895,10 +39126,10 @@ int termite_metal_decode_runtime_apply_rope_pair_scratch_device(
         id<MTLBuffer> second_input_buffer = (__bridge id<MTLBuffer>)second_input_handle;
         if (!termite_metal_buffer_range_valid(first_input_buffer, first_input_offset, tensor_bytes) ||
             !termite_metal_buffer_range_valid(second_input_buffer, second_input_offset, tensor_bytes)) return -5;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 4, tensor_bytes) != 0 ||
-            termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 5, tensor_bytes) != 0) return -6;
-        id<MTLBuffer> first_output_buffer = runtime->active_layer_projection_buffers[4];
-        id<MTLBuffer> second_output_buffer = runtime->active_layer_projection_buffers[5];
+        id<MTLBuffer> first_output_buffer = (__bridge id<MTLBuffer>)first_output_handle;
+        id<MTLBuffer> second_output_buffer = (__bridge id<MTLBuffer>)second_output_handle;
+        if (!termite_metal_buffer_range_valid(first_output_buffer, first_offset, tensor_bytes) ||
+            !termite_metal_buffer_range_valid(second_output_buffer, second_offset, tensor_bytes)) return -6;
         id<MTLBuffer> positions_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:positions length:positions_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (first_output_buffer == nil || second_output_buffer == nil || positions_buffer == nil) return -7;
         if (termite_metal_decode_runtime_retain_frame_resource(runtime, positions_buffer) != 0) return -7;
@@ -38919,21 +39150,21 @@ int termite_metal_decode_runtime_apply_rope_pair_scratch_device(
 
         const int first_access_rc = termite_metal_decode_runtime_prepare_planned_compute_unary_accesses(
             runtime, first_input_buffer, first_input_offset, tensor_bytes,
-            first_output_buffer, 0, tensor_bytes, -9);
+            first_output_buffer, first_offset, tensor_bytes, -9);
         if (first_access_rc != 0) {
             termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
             return first_access_rc;
         }
         const int second_access_rc = termite_metal_decode_runtime_prepare_planned_compute_unary_accesses(
             runtime, second_input_buffer, second_input_offset, tensor_bytes,
-            second_output_buffer, 0, tensor_bytes, -10);
+            second_output_buffer, second_offset, tensor_bytes, -10);
         if (second_access_rc != 0) {
             termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
             return second_access_rc;
         }
 
         antfly_metal_set_compute_pipeline(encoder, (runtime->rope_pair_pipeline));
-        termite_metal_bind_five_buffers(encoder, first_input_buffer, first_input_offset, second_input_buffer, second_input_offset, positions_buffer, 0, first_output_buffer, 0, second_output_buffer, 0, &params, sizeof(params));
+        termite_metal_bind_five_buffers(encoder, first_input_buffer, first_input_offset, second_input_buffer, second_input_offset, positions_buffer, 0, first_output_buffer, first_offset, second_output_buffer, second_offset, &params, sizeof(params));
         NSUInteger thread_width = runtime->rope_pair_pipeline.maxTotalThreadsPerThreadgroup;
         if (thread_width == 0) thread_width = 64;
         if (thread_width > total_values) thread_width = total_values;
@@ -38943,8 +39174,6 @@ int termite_metal_decode_runtime_apply_rope_pair_scratch_device(
 
         termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
 
-        *first_output_handle = (__bridge void *)first_output_buffer;
-        *second_output_handle = (__bridge void *)second_output_buffer;
         return 0;
     }
 }
@@ -39031,50 +39260,6 @@ int termite_metal_decode_runtime_apply_head_rms_rope_batched_device(
     }
 }
 
-int termite_metal_decode_runtime_apply_head_rms_rope_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    void *input_handle,
-    size_t input_offset,
-    size_t norm_slot,
-    size_t total_heads,
-    size_t head_dim,
-    size_t rope_dim,
-    size_t position,
-    float theta,
-    float freq_scale,
-    float eps,
-    float value_scale,
-    uint32_t consecutive_pairs,
-    size_t heads_per_row,
-    size_t output_index,
-    void **output_handle
-) {
-    if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    *output_handle = NULL;
-    if (norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY || total_heads == 0 || head_dim == 0 || rope_dim == 0 || heads_per_row == 0) return -3;
-    if (total_heads > UINT32_MAX || head_dim > UINT32_MAX || rope_dim > UINT32_MAX || position > UINT32_MAX || heads_per_row > UINT32_MAX) return -5;
-    @autoreleasepool {
-        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
-        const size_t bytes = total_heads * head_dim * sizeof(float);
-        if (input_offset + bytes > input_buffer.length) return -6;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, output_index, bytes) != 0) return -7;
-        id<MTLBuffer> output_buffer = runtime->active_layer_projection_buffers[output_index];
-        bool frame_owned = (runtime->active_frame_cb == nil);
-        id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
-        if (command_buffer == nil) return -8;
-        BOOL encoder_owned = YES;
-        id<MTLComputeCommandEncoder> encoder = termite_metal_scoped_compute_encoder_for(
-            runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_HEAD_ROPE, &encoder_owned);
-        if (encoder == nil) return -9;
-        const int encode_rc = termite_metal_encode_head_rms_rope_on_encoder(runtime, encoder, input_buffer, input_offset, norm_slot, total_heads, head_dim, rope_dim, position, theta, freq_scale, eps, value_scale, consecutive_pairs, heads_per_row, 0, output_buffer, 0, -9);
-        termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
-        if (encode_rc != 0) return encode_rc;
-        const int rc = termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -10);
-        if (rc != 0) return rc;
-        *output_handle = (__bridge void *)output_buffer;
-        return 0;
-    }
-}
 
 int termite_metal_decode_runtime_apply_attention_f32(
     termite_metal_decode_runtime *runtime,
@@ -39368,29 +39553,18 @@ static int antfly_metal_apply_attention_f32_device(
         if (use_dense_sg) {
             BOOL use_f16kv = (use_q16 && kv_half_bytes != 0);
             if (use_f16kv && !planned) {
-                // Growth only happens on the first layer of a new (larger)
-                // shape; earlier frames have drained, so dropping the old
-                // buffers is safe.
-                if (antfly_workspace_geometry_dense_f16kv_replace(runtime->dense_sg_f16_kv_capacity,
-                    kv_half_bytes, runtime->dense_sg_f16_k_buffer != nil, runtime->dense_sg_f16_v_buffer != nil)) {
-                    id<MTLBuffer> kb = termite_metal_workspace_buffer(runtime, kv_half_bytes, MTLResourceStorageModePrivate);
-                    id<MTLBuffer> vb = termite_metal_workspace_buffer(runtime, kv_half_bytes, MTLResourceStorageModePrivate);
-                    if (kb != nil && vb != nil) {
-                        runtime->dense_sg_f16_k_buffer = kb;
-                        runtime->dense_sg_f16_v_buffer = vb;
-                        runtime->dense_sg_f16_kv_capacity = kv_half_bytes;
-                    } else if (runtime->embedding_workspace_denied) {
-                        return -30;
-                    } else {
-                        use_f16kv = NO;
-                    }
+                const size_t slots[] = { TERMITE_METAL_GRAPH_PLAN_DENSE_F16_KEY_SLOT, TERMITE_METAL_GRAPH_PLAN_DENSE_F16_VALUE_SLOT };
+                const size_t bytes[] = { kv_half_bytes, kv_half_bytes };
+                if (termite_metal_reserve_exact_slots(runtime, slots, bytes, 2)) {
+                    stage_k = runtime->graph_plan_buffers[slots[0]];
+                    stage_v = runtime->graph_plan_buffers[slots[1]];
+                } else if (runtime->embedding_workspace_denied) {
+                    return -30;
+                } else {
+                    use_f16kv = NO;
                 }
             }
             if (use_f16kv) {
-                if (!planned) {
-                    stage_k = runtime->dense_sg_f16_k_buffer;
-                    stage_v = runtime->dense_sg_f16_v_buffer;
-                }
                 termite_metal_encode_key_params convert_params = {
                     .rows = (uint32_t)kv_len,
                     .num_kv_heads = (uint32_t)num_kv_heads,
@@ -40578,150 +40752,53 @@ int termite_metal_decode_runtime_prepare_rms_norm_from_buffer(
     }
 }
 
-static int termite_metal_decode_runtime_ensure_hot_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t hidden_bytes,
-    size_t intermediate_bytes
+static int termite_metal_ensure_hot_slots(
+    termite_metal_decode_runtime *runtime, unsigned roles, size_t hidden_bytes, size_t intermediate_bytes
 ) {
+    _Static_assert(TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 4 == TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE,
+        "hidden and intermediate graph plan slots must be adjacent");
     if (runtime == NULL) return -1;
-    bool hidden_planned_ready = true;
-    if (hidden_bytes > 0) {
-        for (size_t i = 0; i < 4; ++i) {
-            const size_t slot = TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + i;
-            const size_t planned_bytes = runtime->graph_plan_requested_bytes[slot] > hidden_bytes
-                ? runtime->graph_plan_requested_bytes[slot]
-                : hidden_bytes;
-            if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slot, planned_bytes)) {
-                hidden_planned_ready = false;
-                break;
-            }
-        }
+    size_t slots[9], bytes[9];
+    size_t count = 0;
+    bool ready = true;
+    while (roles != 0) {
+        const unsigned role = (unsigned)__builtin_ctz(roles);
+        roles &= roles - 1;
+        const size_t required = role < 4 ? hidden_bytes : intermediate_bytes;
+        if (required == 0) continue;
+        const size_t slot = TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + role;
+        slots[count] = slot;
+        bytes[count] = MAX(runtime->graph_plan_requested_bytes[slot], required);
+        ready = ready && termite_metal_decode_runtime_graph_slot_ready(runtime, slot, bytes[count]);
+        ++count;
     }
-    bool intermediate_planned_ready = true;
-    if (intermediate_bytes > 0) {
-        for (size_t i = 0; i < 5; ++i) {
-            const size_t slot = TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + i;
-            const size_t planned_bytes = runtime->graph_plan_requested_bytes[slot] > intermediate_bytes
-                ? runtime->graph_plan_requested_bytes[slot]
-                : intermediate_bytes;
-            if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slot, planned_bytes)) {
-                intermediate_planned_ready = false;
-                break;
-            }
-        }
+    if (!ready) {
+        if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return -6;
+        if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, count) != 0) return -2;
     }
-    if (hidden_planned_ready && intermediate_planned_ready) {
-        termite_metal_bind_planned_hot_buffers(runtime, hidden_bytes, intermediate_bytes);
-        return 0;
-    }
-    if (runtime->active_frame_cb != nil) return -6;
-    @autoreleasepool {
-        if (hidden_bytes > 0) {
-            if (hidden_bytes > runtime->hot_hidden_capacity) {
-                for (size_t i = 0; i < 4; ++i) {
-                    id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, hidden_bytes, MTLResourceStorageModePrivate);
-                    if (buffer == nil) return -2;
-                    runtime->hot_hidden_buffers[i] = buffer;
-                }
-                runtime->hot_hidden_capacity = hidden_bytes;
-            } else {
-                for (size_t i = 0; i < 4; ++i) {
-                    if (runtime->hot_hidden_buffers[i] == nil) {
-                        id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, hidden_bytes, MTLResourceStorageModePrivate);
-                        if (buffer == nil) return -3;
-                        runtime->hot_hidden_buffers[i] = buffer;
-                    }
-                }
-            }
-        }
-        if (intermediate_bytes > 0) {
-            if (intermediate_bytes > runtime->hot_intermediate_capacity) {
-                for (size_t i = 0; i < 5; ++i) {
-                    id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, intermediate_bytes, MTLResourceStorageModePrivate);
-                    if (buffer == nil) return -4;
-                    runtime->hot_intermediate_buffers[i] = buffer;
-                }
-                runtime->hot_intermediate_capacity = intermediate_bytes;
-            } else {
-                for (size_t i = 0; i < 5; ++i) {
-                    if (runtime->hot_intermediate_buffers[i] == nil) {
-                        id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, intermediate_bytes, MTLResourceStorageModePrivate);
-                        if (buffer == nil) return -5;
-                        runtime->hot_intermediate_buffers[i] = buffer;
-                    }
-                }
-            }
-        }
-        return 0;
-    }
-}
-
-static int termite_metal_decode_runtime_ensure_i2s_quantize_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t qinput_bytes,
-    size_t scale_bytes
-) {
-    if (runtime == NULL) return -1;
-    @autoreleasepool {
-        if (qinput_bytes > 0) {
-            if (qinput_bytes > runtime->i2s_qinput_capacity || runtime->i2s_qinput_buffer == nil) {
-                id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:qinput_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-                if (buffer == nil) return -2;
-                runtime->i2s_qinput_buffer = buffer;
-                runtime->i2s_qinput_capacity = qinput_bytes;
-            }
-        }
-        if (scale_bytes > 0) {
-            if (scale_bytes > runtime->i2s_scale_capacity || runtime->i2s_scale_buffer == nil) {
-                id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:scale_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-                if (buffer == nil) return -3;
-                runtime->i2s_scale_buffer = buffer;
-                runtime->i2s_scale_capacity = scale_bytes;
-            }
-        }
-        return 0;
-    }
-}
-
-static int termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t hidden_bytes
-) {
-    if (runtime == NULL) return -1;
-    if (hidden_bytes == 0) return 0;
-    size_t slots[TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT];
-    size_t bytes[TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT];
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) {
-        slots[i] = TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + i;
-        bytes[i] = hidden_bytes;
-        if (runtime->active_frame_cb != nil &&
-            !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], hidden_bytes)) return -5;
-    }
-    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT) != 0) return -4;
-    termite_metal_bind_planned_direct_hidden(runtime, hidden_bytes);
     return 0;
 }
 
-static int termite_metal_decode_runtime_ensure_direct_block_shared_buffer(
-    termite_metal_decode_runtime *runtime,
-    size_t index,
-    size_t bytes
-) {
-    if (runtime == NULL || index >= TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT) return -1;
-    if (bytes == 0) return 0;
-    @autoreleasepool {
-        if (bytes > runtime->direct_block_shared_capacities[index] ||
-            runtime->direct_block_shared_buffers[index] == nil ||
-            runtime->direct_block_shared_buffers[index].storageMode != MTLStorageModeShared)
-        {
-            id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, bytes, MTLResourceStorageModeShared);
-            if (buffer == nil) return -2;
-            runtime->direct_block_shared_buffers[index] = buffer;
-            runtime->direct_block_shared_capacities[index] = bytes;
+static int termite_metal_reserve_direct_block(termite_metal_decode_runtime *runtime,
+    size_t rows, size_t heads, size_t head_dim, size_t projection_width, size_t hidden, bool block_output) {
+    size_t width, attention_bytes, hidden_bytes;
+    if (runtime == NULL || rows == 0 || hidden == 0 || projection_width == 0 ||
+        !termite_metal_size_mul(heads, head_dim, &width) || width != projection_width ||
+        !termite_metal_size_mul3(rows, width, sizeof(float), &attention_bytes) ||
+        !termite_metal_size_mul3(rows, hidden, sizeof(float), &hidden_bytes)) return -1;
+    const size_t base = TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE;
+    const size_t slots[] = { base, base + 1, base + 2, base + 3 };
+    size_t bytes[4];
+    antfly_workspace_direct_block_sizes(attention_bytes, hidden_bytes, block_output, bytes);
+    if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) {
+        for (size_t i = 0; i < 4; ++i) {
+            if (bytes[i] && !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], bytes[i])) return -5;
         }
         return 0;
     }
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 4);
 }
+
 
 static int termite_metal_decode_runtime_ensure_direct_block_q_buffer(
     termite_metal_decode_runtime *runtime,
@@ -40730,9 +40807,9 @@ static int termite_metal_decode_runtime_ensure_direct_block_q_buffer(
     if (runtime == NULL) return -1;
     if (q_bytes == 0) return 0;
     const size_t slot = TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT;
+    if ((runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) &&
+        !termite_metal_decode_runtime_graph_slot_ready(runtime, slot, q_bytes)) return -2;
     if (termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, slot, q_bytes) != 0) return -2;
-    runtime->direct_block_q_buffer = runtime->graph_plan_buffers[slot];
-    runtime->direct_block_q_capacity = runtime->graph_plan_capacities[slot];
     return 0;
 }
 
@@ -40770,60 +40847,46 @@ static int termite_metal_decode_runtime_sample_tail_scratch_sizes(
     return 0;
 }
 
+static int termite_metal_plan_sample_tail_scratch(
+    size_t out_dim, size_t top_k, termite_metal_sample_tail_scratch *plan
+) {
+    size_t logits_bytes = 0;
+    size_t topk_bytes = 0;
+    size_t probs_bytes = 0;
+    if (termite_metal_decode_runtime_sample_tail_scratch_sizes(out_dim, top_k, &logits_bytes, &topk_bytes, &probs_bytes) != 0) return -2;
+    *plan = (termite_metal_sample_tail_scratch){
+        .slots = {
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT,
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT,
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT,
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT,
+        },
+        .bytes = { logits_bytes, probs_bytes, topk_bytes, topk_bytes },
+    };
+    return 0;
+}
+
 int termite_metal_decode_runtime_reserve_sample_tail_scratch(
     termite_metal_decode_runtime *runtime,
     size_t out_dim,
     size_t top_k
 ) {
     if (runtime == NULL) return -1;
-    size_t logits_bytes = 0;
-    size_t topk_bytes = 0;
-    size_t probs_bytes = 0;
-    if (termite_metal_decode_runtime_sample_tail_scratch_sizes(out_dim, top_k, &logits_bytes, &topk_bytes, &probs_bytes) != 0) return -2;
-    size_t slots[4] = {
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT,
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT,
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT,
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT,
-    };
-    size_t bytes[4] = {
-        logits_bytes,
-        probs_bytes,
-        topk_bytes,
-        topk_bytes,
-    };
-    // Pipelined decode may validate the sampled tail while frame A is
-    // submitted and frame B is being encoded. Never commit or rebind graph
-    // slots in that state: only confirm that the idle preflight reserved the
-    // exact aliases and sufficient capacities.
+    termite_metal_sample_tail_scratch plan;
+    if (termite_metal_plan_sample_tail_scratch(out_dim, top_k, &plan) != 0) return -2;
+    // In-flight frames can reuse admitted bindings. Only idle preflight
+    // can grow the sampled-tail slots.
     if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) {
-        if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slots[0], bytes[0]) ||
-            !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[1], bytes[1]) ||
-            runtime->sample_logits_buffer != runtime->graph_plan_buffers[slots[0]] ||
-            runtime->scratch_buffer != runtime->graph_plan_buffers[slots[1]] ||
-            runtime->sample_logits_capacity < bytes[0] ||
-            runtime->scratch_capacity < bytes[1]) return -4;
-        if (topk_bytes > 0 &&
-            (!termite_metal_decode_runtime_graph_slot_ready(runtime, slots[2], bytes[2]) ||
-             !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[3], bytes[3]) ||
-             runtime->sample_topk_values_buffer != runtime->graph_plan_buffers[slots[2]] ||
-             runtime->sample_topk_ids_buffer != runtime->graph_plan_buffers[slots[3]] ||
-             runtime->sample_topk_capacity < bytes[2] ||
-             runtime->graph_plan_capacities[slots[3]] < bytes[3])) return -4;
+        for (size_t i = 0; i < 4; ++i) {
+            if (!termite_metal_decode_runtime_graph_slot_ready(runtime, plan.slots[i], plan.bytes[i])) return -4;
+        }
         return 0;
     }
-    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 4) != 0) return -3;
-    runtime->sample_logits_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT];
-    runtime->sample_logits_capacity = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT];
-    runtime->scratch_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT];
-    runtime->scratch_capacity = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT];
-    if (topk_bytes > 0) {
-        runtime->sample_topk_values_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT];
-        runtime->sample_topk_ids_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT];
-        runtime->sample_topk_capacity = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT];
-    }
-    return 0;
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, plan.slots, plan.bytes, 4) == 0 ? 0 : -3;
 }
+
+static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
+    termite_metal_decode_runtime *runtime, size_t slot, size_t encoded_bytes, size_t v_bytes);
 
 int termite_metal_decode_runtime_reserve_attention_span_scratch(
     termite_metal_decode_runtime *runtime,
@@ -40839,6 +40902,10 @@ int termite_metal_decode_runtime_reserve_attention_span_scratch(
     const size_t v_elements = kv_tokens * v_row_stride;
     if (v_elements > SIZE_MAX / sizeof(float)) return -5;
     const size_t v_bytes = v_elements * sizeof(float);
+    // Slot zero may already hold a usable prefix. Grow through the
+    // stateful owner so the old rows are copied before the new bank is used.
+    if (runtime->attention_span_slot_tokens[0] != 0)
+        return termite_metal_decode_runtime_ensure_attention_span_slot_buffers(runtime, 0, encoded_bytes, v_bytes);
     size_t slots[2] = {
         TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_KEY_SLOT,
         TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_VALUE_SLOT,
@@ -40852,10 +40919,6 @@ int termite_metal_decode_runtime_reserve_attention_span_scratch(
     runtime->attention_span_v_buffers[0] = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_VALUE_SLOT];
     runtime->attention_span_encoded_key_capacities[0] = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_KEY_SLOT];
     runtime->attention_span_v_capacities[0] = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_VALUE_SLOT];
-    runtime->attention_span_encoded_key_buffer = runtime->attention_span_encoded_key_buffers[0];
-    runtime->attention_span_v_buffer = runtime->attention_span_v_buffers[0];
-    runtime->attention_span_encoded_key_capacity = runtime->attention_span_encoded_key_capacities[0];
-    runtime->attention_span_v_capacity = runtime->attention_span_v_capacities[0];
     return 0;
 }
 
@@ -40865,21 +40928,9 @@ static int termite_metal_decode_runtime_ensure_sample_logits_buffer(
 ) {
     if (runtime == NULL) return -1;
     if (logits_bytes == 0) return 0;
-    if (termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT, logits_bytes) == 0) {
-        runtime->sample_logits_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT];
-        runtime->sample_logits_capacity = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT];
-        return 0;
-    }
-    if (runtime->active_frame_cb != nil) return -2;
-    @autoreleasepool {
-        if (logits_bytes > runtime->sample_logits_capacity || runtime->sample_logits_buffer == nil) {
-            id<MTLBuffer> logits_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:logits_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (logits_buffer == nil) return -2;
-            runtime->sample_logits_buffer = logits_buffer;
-            runtime->sample_logits_capacity = logits_bytes;
-        }
-        return 0;
-    }
+    const size_t slot = TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT;
+    if (termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, slot, logits_bytes) != 0) return -2;
+    return 0;
 }
 
 static int termite_metal_decode_runtime_ensure_sample_probs_buffer(
@@ -40888,21 +40939,9 @@ static int termite_metal_decode_runtime_ensure_sample_probs_buffer(
 ) {
     if (runtime == NULL) return -1;
     if (probs_bytes == 0) return 0;
-    if (termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT, probs_bytes) == 0) {
-        runtime->scratch_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT];
-        runtime->scratch_capacity = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT];
-        return 0;
-    }
-    if (runtime->active_frame_cb != nil) return -2;
-    @autoreleasepool {
-        if (probs_bytes > runtime->scratch_capacity || runtime->scratch_buffer == nil) {
-            id<MTLBuffer> scratch = antfly_observe_metal_buffer([runtime->device newBufferWithLength:probs_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (scratch == nil) return -3;
-            runtime->scratch_buffer = scratch;
-            runtime->scratch_capacity = probs_bytes;
-        }
-        return 0;
-    }
+    const size_t slot = TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT;
+    if (termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, slot, probs_bytes) != 0) return -3;
+    return 0;
 }
 
 static int termite_metal_decode_runtime_ensure_sample_topk_buffers(
@@ -40911,26 +40950,13 @@ static int termite_metal_decode_runtime_ensure_sample_topk_buffers(
 ) {
     if (runtime == NULL) return -1;
     if (partial_bytes == 0) return 0;
-    const bool values_ready = termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT, partial_bytes) == 0;
-    const bool ids_ready = termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT, partial_bytes) == 0;
-    if (values_ready && ids_ready) {
-        runtime->sample_topk_values_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT];
-        runtime->sample_topk_ids_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT];
-        runtime->sample_topk_capacity = partial_bytes;
-        return 0;
-    }
-    if (runtime->active_frame_cb != nil) return -2;
-    @autoreleasepool {
-        if (partial_bytes > runtime->sample_topk_capacity || runtime->sample_topk_values_buffer == nil || runtime->sample_topk_ids_buffer == nil) {
-            id<MTLBuffer> values = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> ids = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (values == nil || ids == nil) return -2;
-            runtime->sample_topk_values_buffer = values;
-            runtime->sample_topk_ids_buffer = ids;
-            runtime->sample_topk_capacity = partial_bytes;
-        }
-        return 0;
-    }
+    const size_t slots[2] = {
+        TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT,
+        TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT,
+    };
+    const size_t bytes[2] = { partial_bytes, partial_bytes };
+    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 2) != 0) return -2;
+    return 0;
 }
 
 static int termite_metal_encode_argmax_reduce_on_encoder(
@@ -41032,26 +41058,26 @@ static int termite_metal_encode_argmax_logits_on_encoder_at(
     if (block_count == 0 || block_count > UINT32_MAX) return failure_code;
     const size_t partial_bytes = block_count * sizeof(float);
     if (termite_metal_decode_runtime_ensure_sample_topk_buffers(runtime, partials_offset + partial_bytes) != 0) return failure_code;
-    if (runtime->sample_topk_values_buffer == nil || runtime->sample_topk_ids_buffer == nil) return failure_code;
+    if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] == nil) return failure_code;
     termite_metal_planned_encoder_range partial_accesses[3];
     if (termite_metal_planned_range_make(logits_buffer, logits_offset, logits_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &partial_accesses[0], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_values_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[1], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[2], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[1], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[2], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, partial_accesses, 3, failure_code) != 0)
     {
         return failure_code;
     }
 
     antfly_metal_set_compute_pipeline(encoder, (runtime->argmax_logits_partials_pipeline));
-    termite_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, runtime->sample_topk_values_buffer, partials_offset, runtime->sample_topk_ids_buffer, partials_offset, &out_dim_u32, sizeof(out_dim_u32));
+    termite_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], partials_offset, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], partials_offset, &out_dim_u32, sizeof(out_dim_u32));
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     [encoder setThreadgroupMemoryLength:256u * sizeof(uint32_t) atIndex:1];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256, 1, 1));
 
     if (runtime->active_planned_compute_encoder == encoder) {
         termite_metal_planned_encoder_range reduce_accesses[3];
-        if (termite_metal_planned_range_make(runtime->sample_topk_values_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
-            termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
+        if (termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
+            termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
             termite_metal_planned_range_make(runtime->token_buffer, token_offset, sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_WRITE, &reduce_accesses[2], failure_code) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, reduce_accesses, 3, failure_code) != 0)
         {
@@ -41065,9 +41091,9 @@ static int termite_metal_encode_argmax_logits_on_encoder_at(
     return termite_metal_encode_argmax_reduce_on_encoder(
         runtime,
         encoder,
-        runtime->sample_topk_values_buffer,
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT],
         partials_offset,
-        runtime->sample_topk_ids_buffer,
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT],
         partials_offset,
         runtime->token_buffer,
         token_offset,
@@ -41122,13 +41148,13 @@ static int termite_metal_encode_argmax_logits_suppress_on_encoder_at(
     if (block_count == 0 || block_count > UINT32_MAX) return failure_code;
     const size_t partial_bytes = block_count * sizeof(float);
     if (termite_metal_decode_runtime_ensure_sample_topk_buffers(runtime, partials_offset + partial_bytes) != 0) return failure_code;
-    if (runtime->sample_topk_values_buffer == nil || runtime->sample_topk_ids_buffer == nil) return failure_code;
+    if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] == nil) return failure_code;
 
     termite_metal_planned_encoder_range partial_accesses[4];
     if (termite_metal_planned_range_make(logits_buffer, logits_offset, logits_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &partial_accesses[0], failure_code) != 0 ||
         termite_metal_planned_range_make(suppress_buffer, 0, suppress_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &partial_accesses[1], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_values_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[2], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[3], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[2], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[3], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, partial_accesses, 4, failure_code) != 0)
     {
         return failure_code;
@@ -41148,15 +41174,15 @@ static int termite_metal_encode_argmax_logits_suppress_on_encoder_at(
     };
 
     antfly_metal_set_compute_pipeline(encoder, (runtime->argmax_logits_suppress_partials_pipeline));
-    termite_metal_bind_four_buffers(encoder, logits_buffer, logits_offset, suppress_buffer, 0, runtime->sample_topk_values_buffer, partials_offset, runtime->sample_topk_ids_buffer, partials_offset, &params, sizeof(params));
+    termite_metal_bind_four_buffers(encoder, logits_buffer, logits_offset, suppress_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], partials_offset, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], partials_offset, &params, sizeof(params));
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     [encoder setThreadgroupMemoryLength:256u * sizeof(uint32_t) atIndex:1];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256, 1, 1));
 
     if (runtime->active_planned_compute_encoder == encoder) {
         termite_metal_planned_encoder_range reduce_accesses[3];
-        if (termite_metal_planned_range_make(runtime->sample_topk_values_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
-            termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
+        if (termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
+            termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], partials_offset, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
             termite_metal_planned_range_make(runtime->token_buffer, token_offset, sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_WRITE, &reduce_accesses[2], failure_code) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, reduce_accesses, 3, failure_code) != 0)
         {
@@ -41170,9 +41196,9 @@ static int termite_metal_encode_argmax_logits_suppress_on_encoder_at(
     return termite_metal_encode_argmax_reduce_on_encoder(
         runtime,
         encoder,
-        runtime->sample_topk_values_buffer,
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT],
         partials_offset,
-        runtime->sample_topk_ids_buffer,
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT],
         partials_offset,
         runtime->token_buffer,
         token_offset,
@@ -41226,7 +41252,7 @@ static int termite_metal_encode_lm_head_q4_q6_refined_argmax_on_encoder(
     if (candidate_count > SIZE_MAX / sizeof(float)) return failure_code;
     const size_t partial_bytes = candidate_count * sizeof(float);
     if (termite_metal_decode_runtime_ensure_sample_topk_buffers(runtime, partial_bytes) != 0 ||
-        runtime->sample_topk_values_buffer == nil || runtime->sample_topk_ids_buffer == nil) return failure_code;
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] == nil) return failure_code;
     const size_t token_bytes = sizeof(uint32_t);
     if (runtime->token_capacity < token_bytes || runtime->token_buffer == nil || runtime->token_buffer.storageMode != MTLStorageModeShared) {
         id<MTLBuffer> token = antfly_observe_metal_buffer([runtime->device newBufferWithLength:token_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
@@ -41254,8 +41280,8 @@ static int termite_metal_encode_lm_head_q4_q6_refined_argmax_on_encoder(
     termite_metal_planned_encoder_range partial_accesses[4];
     size_t partial_access_count = 0;
     if (termite_metal_planned_range_make(logits_buffer, logits_offset, out_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &partial_accesses[partial_access_count++], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_values_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[partial_access_count++], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[partial_access_count++], failure_code) != 0) return failure_code;
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[partial_access_count++], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[partial_access_count++], failure_code) != 0) return failure_code;
     if (suppress_buffer != nil && suppress_count != 0) {
         if (termite_metal_planned_range_make(suppress_buffer, 0, suppress_count * sizeof(int32_t), TERMITE_METAL_PLANNED_RANGE_READ, &partial_accesses[partial_access_count++], failure_code) != 0) return failure_code;
     }
@@ -41269,21 +41295,21 @@ static int termite_metal_encode_lm_head_q4_q6_refined_argmax_on_encoder(
         const int32_t dummy_suppress = -1;
         [encoder setBytes:&dummy_suppress length:sizeof(dummy_suppress) atIndex:1];
     }
-    [encoder setBuffer:runtime->sample_topk_values_buffer offset:0 atIndex:2];
-    [encoder setBuffer:runtime->sample_topk_ids_buffer offset:0 atIndex:3];
+    [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] offset:0 atIndex:2];
+    [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] offset:0 atIndex:3];
     [encoder setBytes:&suppress_params length:sizeof(suppress_params) atIndex:4];
     [encoder setThreadgroupMemoryLength:top_k * threads * sizeof(float) atIndex:0];
     [encoder setThreadgroupMemoryLength:top_k * threads * sizeof(uint32_t) atIndex:1];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(threads, 1, 1));
 
     termite_metal_planned_encoder_range reduce_accesses[3];
-    if (termite_metal_planned_range_make(runtime->sample_topk_values_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, 0, top_k * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_WRITE, &reduce_accesses[2], failure_code) != 0 ||
+    if (termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, top_k * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_WRITE, &reduce_accesses[2], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, reduce_accesses, 3, failure_code) != 0) return failure_code;
     const uint32_t candidate_count_u32 = (uint32_t)candidate_count;
     antfly_metal_set_compute_pipeline(encoder, (runtime->lm_head_top8_reduce_pipeline));
-    termite_metal_bind_two_buffers(encoder, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0, &candidate_count_u32, sizeof(candidate_count_u32));
+    termite_metal_bind_two_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, &candidate_count_u32, sizeof(candidate_count_u32));
     antfly_metal_dispatch_threads(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
 
     const size_t refine_row_blocks = refine_view->in_dim / refine_view->values_per_block;
@@ -41294,7 +41320,7 @@ static int termite_metal_encode_lm_head_q4_q6_refined_argmax_on_encoder(
     termite_metal_planned_encoder_range rescore_accesses[4];
     if (termite_metal_planned_range_make(hidden_buffer, hidden_offset, refine_view->in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &rescore_accesses[0], failure_code) != 0 ||
         termite_metal_planned_range_make(refine_view->weight_buffer, refine_view->weight_offset, refine_weight_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &rescore_accesses[1], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, 0, top_k * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &rescore_accesses[2], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, top_k * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &rescore_accesses[2], failure_code) != 0 ||
         termite_metal_planned_range_make(runtime->token_buffer, 0, sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_WRITE, &rescore_accesses[3], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, rescore_accesses, 4, failure_code) != 0) return failure_code;
     termite_metal_linear_params linear_params = {
@@ -41306,7 +41332,7 @@ static int termite_metal_encode_lm_head_q4_q6_refined_argmax_on_encoder(
         .second_weight_offset = 0u,
     };
     antfly_metal_set_compute_pipeline(encoder, (runtime->lm_head_q6_k_rescore_top8_pipeline));
-    termite_metal_bind_four_buffers(encoder, hidden_buffer, hidden_offset, refine_view->weight_buffer, 0, runtime->sample_topk_ids_buffer, 0, runtime->token_buffer, 0, &linear_params, sizeof(linear_params));
+    termite_metal_bind_four_buffers(encoder, hidden_buffer, hidden_offset, refine_view->weight_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, runtime->token_buffer, 0, &linear_params, sizeof(linear_params));
     [encoder setThreadgroupMemoryLength:top_k * sizeof(float) atIndex:0];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(top_k * 32u, 1, 1));
     runtime->lm_head_q4_q6_refine_dispatches += 1;
@@ -41341,7 +41367,8 @@ int termite_metal_decode_runtime_reserve_argmax_rows(
 }
 
 // All row outputs and partials are reserved before the frame starts. The
-// two dispatches have the same per-row reduction order as the scalar path.
+// partial producer filters NaNs and the final SIMD merge uses the same
+// maximum and lowest-ID tie break as the scalar per-row path.
 static int termite_metal_encode_lighton_batch_argmax(
     termite_metal_decode_runtime *runtime,
     id<MTLComputeCommandEncoder> encoder,
@@ -41366,23 +41393,23 @@ static int termite_metal_encode_lighton_batch_argmax(
     size_t n = 0;
     if (termite_metal_planned_range_make(logits_buffer, logits_offset, logits_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &partial_accesses[n++], failure_code) != 0 ||
         (suppress_count != 0 && termite_metal_planned_range_make(suppress_buffer, 0, suppress_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &partial_accesses[n++], failure_code) != 0) ||
-        termite_metal_planned_range_make(runtime->sample_topk_values_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[n++], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[n++], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[n++], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &partial_accesses[n++], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, partial_accesses, n, failure_code) != 0) return failure_code;
     const uint32_t params[4] = {(uint32_t)out_dim, (uint32_t)suppress_count, 0, 0};
     antfly_metal_set_compute_pipeline(encoder, (runtime->lighton_batch_argmax_partials_pipeline));
     [encoder setBuffer:logits_buffer offset:logits_offset atIndex:0];
     [encoder setBuffer:suppress_buffer offset:0 atIndex:1];
-    [encoder setBuffer:runtime->sample_topk_values_buffer offset:0 atIndex:2];
-    [encoder setBuffer:runtime->sample_topk_ids_buffer offset:0 atIndex:3];
+    [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] offset:0 atIndex:2];
+    [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] offset:0 atIndex:3];
     [encoder setBytes:params length:sizeof(params) atIndex:4];
     [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
     [encoder setThreadgroupMemoryLength:256u * sizeof(uint32_t) atIndex:1];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(blocks, rows, 1), MTLSizeMake(256, 1, 1));
     if (runtime->active_planned_compute_encoder == encoder) {
         termite_metal_planned_encoder_range reduce_accesses[3];
-        if (termite_metal_planned_range_make(runtime->sample_topk_values_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
-            termite_metal_planned_range_make(runtime->sample_topk_ids_buffer, 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
+        if (termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[0], failure_code) != 0 ||
+            termite_metal_planned_range_make(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, partial_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &reduce_accesses[1], failure_code) != 0 ||
             termite_metal_planned_range_make(runtime->token_buffer, 0, token_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &reduce_accesses[2], failure_code) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, reduce_accesses, 3, failure_code) != 0) return failure_code;
     } else {
@@ -41390,11 +41417,11 @@ static int termite_metal_encode_lighton_batch_argmax(
     }
     const uint32_t block_count = (uint32_t)blocks;
     antfly_metal_set_compute_pipeline(encoder, (runtime->lighton_batch_argmax_reduce_pipeline));
-    [encoder setBuffer:runtime->sample_topk_values_buffer offset:0 atIndex:0];
-    [encoder setBuffer:runtime->sample_topk_ids_buffer offset:0 atIndex:1];
+    [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] offset:0 atIndex:0];
+    [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] offset:0 atIndex:1];
     [encoder setBuffer:runtime->token_buffer offset:0 atIndex:2];
     [encoder setBytes:&block_count length:sizeof(block_count) atIndex:3];
-    antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(MIN(rows, (size_t)32), 1, 1));
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(32, 1, 1));
     runtime->lighton_batch_argmax_calls = termite_metal_u64_saturating_add(runtime->lighton_batch_argmax_calls, 1);
     runtime->lighton_batch_argmax_rows = termite_metal_u64_saturating_add(runtime->lighton_batch_argmax_rows, rows);
     return 0;
@@ -41461,11 +41488,15 @@ int termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
             encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
             if (encoder == nil) return -12;
         }
-        const bool batch_argmax = rows >= 2 && rows <= 64 && out_dim == 248320u &&
+        const char *batch_setting = getenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX");
+        const bool batch_requested = batch_setting != NULL ? termite_metal_env_flag_enabled(batch_setting) :
+            encode_on_active_frame && runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_DECODE &&
+            !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_PROJECTIONS);
+        const bool batch_argmax = batch_requested && rows >= 2 && rows <= 64 && out_dim == 248320u &&
             runtime->lightonocr3_projections_enabled &&
-            termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX")) &&
             runtime->lighton_batch_argmax_partials_pipeline != nil &&
-            runtime->lighton_batch_argmax_reduce_pipeline != nil &&
+            runtime->lighton_batch_argmax_reduce_pipeline.threadExecutionWidth == 32u &&
+            runtime->lighton_batch_argmax_reduce_pipeline.maxTotalThreadsPerThreadgroup >= 32u &&
             runtime->lighton_batch_argmax_partials_pipeline.maxTotalThreadsPerThreadgroup >= 256u;
         int encode_rc = 0;
         if (batch_argmax) {
@@ -41528,11 +41559,12 @@ int termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
     }
 }
 
-static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
+static int termite_metal_decode_runtime_prepare_attention_span_buffers(
     termite_metal_decode_runtime *runtime,
     size_t slot,
     size_t encoded_bytes,
-    size_t v_bytes
+    size_t v_bytes,
+    bool preserve_rows
 ) {
     if (runtime == NULL || slot >= TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY) return -1;
     if (encoded_bytes == 0 || v_bytes == 0) return -2;
@@ -41552,7 +41584,11 @@ static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
                 new_buffers[plane] = antfly_observe_metal_buffer([runtime->device newBufferWithLength:requested[plane] options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
                 if (new_buffers[plane] == nil) return plane == 0 ? -5 : -6;
                 new_sizes[plane] = requested[plane];
-                if (old_buffers[plane] != nil) copy_bytes[plane] = old_sizes[plane];
+                if (preserve_rows && old_buffers[plane] != nil) copy_bytes[plane] = old_sizes[plane];
+            }
+            for (size_t plane = 0; plane < 2; ++plane) {
+                if (old_buffers[plane] != new_buffers[plane] &&
+                    antfly_metal_keep_replaced_workspace(runtime, old_buffers[plane]) != 0) return -10;
             }
             if (copy_bytes[0] != 0 || copy_bytes[1] != 0) {
                 // An open planned compute encoder cannot share its command buffer
@@ -41605,15 +41641,26 @@ static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
             runtime->attention_span_v_buffers[slot] = new_buffers[1];
             runtime->attention_span_encoded_key_capacities[slot] = new_sizes[0];
             runtime->attention_span_v_capacities[slot] = new_sizes[1];
-        }
-        if (slot == 0) {
-            runtime->attention_span_encoded_key_buffer = runtime->attention_span_encoded_key_buffers[0];
-            runtime->attention_span_v_buffer = runtime->attention_span_v_buffers[0];
-            runtime->attention_span_encoded_key_capacity = runtime->attention_span_encoded_key_capacities[0];
-            runtime->attention_span_v_capacity = runtime->attention_span_v_capacities[0];
+            if (slot == 0) {
+                const size_t plan_slots[2] = { TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_KEY_SLOT, TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_VALUE_SLOT };
+                for (size_t plane = 0; plane < 2; ++plane) {
+                    const size_t plan_slot = plan_slots[plane];
+                    if (old_buffers[plane] == nil || old_buffers[plane] == new_buffers[plane] ||
+                        runtime->graph_plan_buffers[plan_slot] != old_buffers[plane]) continue;
+                    runtime->graph_plan_buffers[plan_slot] = nil;
+                    runtime->graph_plan_capacities[plan_slot] = 0;
+                    runtime->graph_plan_requested_bytes[plan_slot] = 0;
+                }
+            }
         }
         return 0;
     }
+}
+
+static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
+    termite_metal_decode_runtime *runtime, size_t slot, size_t encoded_bytes, size_t v_bytes
+) {
+    return termite_metal_decode_runtime_prepare_attention_span_buffers(runtime, slot, encoded_bytes, v_bytes, true);
 }
 
 int termite_metal_decode_runtime_reserve_greedy_tail_scratch(
@@ -41624,8 +41671,6 @@ int termite_metal_decode_runtime_reserve_greedy_tail_scratch(
     if (out_dim == 0) return -2;
     const size_t logits_bytes = out_dim * sizeof(float);
     if (termite_metal_decode_runtime_ensure_graph_plan_slot(runtime, TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT, logits_bytes) != 0) return -3;
-    runtime->sample_logits_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT];
-    runtime->sample_logits_capacity = runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT];
     return 0;
 }
 
@@ -41718,54 +41763,6 @@ int termite_metal_decode_runtime_apply_rms_norm_device(
     }
 }
 
-int termite_metal_decode_runtime_apply_rms_norm_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    size_t slot,
-    void *input_handle,
-    size_t input_offset,
-    size_t hidden_size,
-    float eps,
-    size_t output_index,
-    void **output_handle
-) {
-    if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    *output_handle = NULL;
-    if (runtime->rms_norm_reduce_pipeline == nil) return -2;
-    if (slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY || hidden_size == 0) return -3;
-    if (antfly_metal_rms_norm_slot_prepared(runtime, slot) == 0) return -4;
-    if (runtime->rms_norm_hidden_sizes[slot] != hidden_size) return -5;
-    if (hidden_size > UINT32_MAX) return -6;
-    @autoreleasepool {
-        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
-        const size_t bytes = hidden_size * sizeof(float);
-        if (input_offset + bytes > input_buffer.length) return -7;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, output_index, bytes) != 0) return -8;
-        id<MTLBuffer> output_buffer = runtime->active_layer_projection_buffers[output_index];
-        const bool frame_owned = (runtime->active_frame_cb == nil);
-        id<MTLCommandBuffer> command_buffer = frame_owned
-            ? termite_metal_new_command_buffer(runtime->queue, __func__)
-            : runtime->active_frame_cb;
-        if (command_buffer == nil) return -9;
-        if (termite_metal_encode_rms_norm_reduce(
-                runtime,
-                command_buffer,
-                input_buffer,
-                input_offset,
-                slot,
-                output_buffer,
-                0,
-                hidden_size,
-                eps,
-                -10) != 0) return -10;
-        if (frame_owned) {
-            antfly_metal_commit(command_buffer);
-            antfly_metal_wait(command_buffer);
-            if (command_buffer.status != MTLCommandBufferStatusCompleted) return -11;
-        }
-        *output_handle = (__bridge void *)output_buffer;
-        return 0;
-    }
-}
 
 // Cached input vectors avoid rereading the entire row after its reduction.
 // Scalar-aligned views and missing optional PSOs retain the existing path.
@@ -42083,67 +42080,6 @@ int termite_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
     }
 }
 
-int termite_metal_decode_runtime_apply_rms_norm_weight_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    void *input_handle,
-    size_t input_offset,
-    void *weight_handle,
-    size_t weight_offset,
-    size_t rows,
-    size_t hidden_size,
-    float eps,
-    size_t output_index,
-    void **output_handle
-) {
-    if (runtime == NULL || input_handle == NULL || weight_handle == NULL || output_handle == NULL) return -1;
-    *output_handle = NULL;
-    if (runtime->rms_norm_rows_pipeline == nil) return -2;
-    if (rows == 0 || hidden_size == 0 || rows > UINT32_MAX || hidden_size > UINT32_MAX) return -3;
-    @autoreleasepool {
-        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
-        id<MTLBuffer> weight_buffer = (__bridge id<MTLBuffer>)weight_handle;
-        const size_t input_bytes = rows * hidden_size * sizeof(float);
-        const size_t weight_bytes = hidden_size * sizeof(float);
-        if (input_offset + input_bytes > input_buffer.length) return -4;
-        if (weight_offset + weight_bytes > weight_buffer.length) return -5;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, output_index, input_bytes) != 0) return -6;
-        id<MTLBuffer> output_buffer = runtime->active_layer_projection_buffers[output_index];
-        termite_metal_planned_encoder_range accesses[3];
-        if (termite_metal_planned_range_make(input_buffer, input_offset, input_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -8) != 0 ||
-            termite_metal_planned_range_make(weight_buffer, weight_offset, weight_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -8) != 0 ||
-            termite_metal_planned_range_make(output_buffer, 0, input_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], -8) != 0 ||
-            termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -8) != 0)
-        {
-            return -8;
-        }
-        termite_metal_apply_row_norm_params params = {
-            .rows = (uint32_t)rows,
-            .hidden_size = (uint32_t)hidden_size,
-            .eps = eps,
-        };
-        const bool frame_owned = (runtime->active_frame_cb == nil);
-        id<MTLCommandBuffer> command_buffer = frame_owned
-            ? termite_metal_new_command_buffer(runtime->queue, __func__)
-            : runtime->active_frame_cb;
-        if (command_buffer == nil) return -7;
-        id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
-        const BOOL planned_encoder = (encoder != nil);
-        if (!planned_encoder) {
-            encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_RMS_NORM);
-            if (encoder == nil) return -8;
-        }
-        termite_metal_bind_three_buffers(encoder, input_buffer, input_offset, weight_buffer, weight_offset, output_buffer, 0, &params, sizeof(params));
-        termite_metal_dispatch_rms_norm_rows(runtime, encoder, rows, hidden_size);
-        if (!planned_encoder) [encoder endEncoding];
-        if (frame_owned) {
-            antfly_metal_commit(command_buffer);
-            antfly_metal_wait(command_buffer);
-            if (command_buffer.status != MTLCommandBufferStatusCompleted) return -9;
-        }
-        *output_handle = (__bridge void *)output_buffer;
-        return 0;
-    }
-}
 
 static int termite_metal_encode_head_rms_rope_on_encoder(
     termite_metal_decode_runtime *runtime,
@@ -42322,7 +42258,7 @@ int termite_metal_decode_runtime_apply_layer_norm_device(
         rows, hidden_size, eps, output_handle, output_offset);
 }
 
-int antfly_metal_add_layer_norm_sum_buffers(
+int antfly_metal_residual_layer_norm_buffers(
     termite_metal_decode_runtime *runtime,
     void *a_handle,
     size_t a_offset,
@@ -42340,8 +42276,9 @@ int antfly_metal_add_layer_norm_sum_buffers(
     void *output_handle,
     size_t output_offset
 ) {
-    if (runtime == NULL || weight_handle == NULL || bias_handle == NULL || a_handle == NULL || b_handle == NULL || sum_handle == NULL || output_handle == NULL) return -1;
-    if (runtime->layer_norm_add_sum_pipeline == nil) return -2;
+    if (runtime == NULL || weight_handle == NULL || bias_handle == NULL || a_handle == NULL || b_handle == NULL || output_handle == NULL) return -1;
+    id<MTLComputePipelineState> scalar_pipeline = sum_handle ? runtime->layer_norm_add_sum_pipeline : runtime->layer_norm_add_pipeline;
+    if (scalar_pipeline == nil) return -2;
     if (rows == 0 || hidden_size == 0) return -3;
     if (rows > UINT32_MAX || hidden_size > UINT32_MAX) return -6;
     @autoreleasepool {
@@ -42358,7 +42295,7 @@ int antfly_metal_add_layer_norm_sum_buffers(
             bias_offset > bias_buffer.length || vector_bytes > bias_buffer.length - bias_offset) return -7;
         if (a_offset > a_buffer.length || bytes > a_buffer.length - a_offset) return -7;
         if (b_offset > b_buffer.length || bytes > b_buffer.length - b_offset) return -8;
-        if (sum_offset > sum_buffer.length || bytes > sum_buffer.length - sum_offset) return -9;
+        if (sum_buffer && (sum_offset > sum_buffer.length || bytes > sum_buffer.length - sum_offset)) return -9;
         if (output_offset > output_buffer.length || bytes > output_buffer.length - output_offset) return -9;
         termite_metal_apply_layer_norm_params params = {
             .hidden_size = (uint32_t)hidden_size,
@@ -42374,7 +42311,7 @@ int antfly_metal_add_layer_norm_sum_buffers(
                 termite_metal_decode_runtime_retain_frame_resource(runtime, b_buffer) != 0 ||
                 termite_metal_decode_runtime_retain_frame_resource(runtime, weight_buffer) != 0 ||
                 termite_metal_decode_runtime_retain_frame_resource(runtime, bias_buffer) != 0 ||
-                termite_metal_decode_runtime_retain_frame_resource(runtime, sum_buffer) != 0 ||
+                (sum_buffer && termite_metal_decode_runtime_retain_frame_resource(runtime, sum_buffer) != 0) ||
                 termite_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0) {
                 return -10;
             }
@@ -42384,19 +42321,24 @@ int antfly_metal_add_layer_norm_sum_buffers(
             termite_metal_planned_range_make(b_buffer, b_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -11) != 0 ||
             termite_metal_planned_range_make(weight_buffer, weight_offset, vector_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -11) != 0 ||
             termite_metal_planned_range_make(bias_buffer, bias_offset, vector_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -11) != 0 ||
-            termite_metal_planned_range_make(sum_buffer, sum_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[4], -11) != 0 ||
-            termite_metal_planned_range_make(output_buffer, output_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[5], -11) != 0 ||
-            termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 6, -11) != 0)
+            termite_metal_planned_range_make(output_buffer, output_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[4], -11) != 0 ||
+            (sum_buffer && termite_metal_planned_range_make(sum_buffer, sum_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[5], -11) != 0) ||
+            termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, sum_buffer ? 6 : 5, -11) != 0)
         {
             return -11;
         }
         BOOL encoder_owned = YES;
         id<MTLComputeCommandEncoder> encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_RMS_NORM, &encoder_owned);
         if (encoder == nil) return -11;
-        const BOOL use_rows_pipeline = rows > 1 && hidden_size >= 128 && runtime->layer_norm_add_sum_rows_pipeline != nil;
-        antfly_metal_set_compute_pipeline(encoder, (use_rows_pipeline ? runtime->layer_norm_add_sum_rows_pipeline : runtime->layer_norm_add_sum_pipeline));
-        termite_metal_bind_six_buffers_only(encoder, a_buffer, a_offset, b_buffer, b_offset, weight_buffer, weight_offset, bias_buffer, bias_offset, sum_buffer, sum_offset, output_buffer, output_offset);
-        [encoder setBytes:&params length:sizeof(params) atIndex:6];
+        id<MTLComputePipelineState> rows_pipeline = sum_buffer ? runtime->layer_norm_add_sum_rows_pipeline : runtime->layer_norm_add_rows_pipeline;
+        const BOOL use_rows_pipeline = rows > 1 && hidden_size >= 128 && rows_pipeline != nil;
+        antfly_metal_set_compute_pipeline(encoder, use_rows_pipeline ? rows_pipeline : scalar_pipeline);
+        if (sum_buffer) {
+            termite_metal_bind_six_buffers_only(encoder, a_buffer, a_offset, b_buffer, b_offset, weight_buffer, weight_offset, bias_buffer, bias_offset, sum_buffer, sum_offset, output_buffer, output_offset);
+            [encoder setBytes:&params length:sizeof(params) atIndex:6];
+        } else {
+            termite_metal_bind_five_buffers(encoder, a_buffer, a_offset, b_buffer, b_offset, weight_buffer, weight_offset, bias_buffer, bias_offset, output_buffer, output_offset, &params, sizeof(params));
+        }
         if (use_rows_pipeline) {
             [encoder setThreadgroupMemoryLength:512u * sizeof(float) atIndex:0];
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(256u, 1, 1));
@@ -42427,7 +42369,8 @@ int termite_metal_decode_runtime_apply_add_layer_norm_sum_device(
     if (slot >= TERMITE_METAL_LAYER_NORM_SLOT_CAPACITY || rows == 0 || hidden_size == 0) return -3;
     if (antfly_metal_layer_norm_slot_prepared(runtime, slot) == 0) return -4;
     if (runtime->layer_norm_hidden_sizes[slot] != hidden_size) return -5;
-    return antfly_metal_add_layer_norm_sum_buffers(runtime, a_handle, a_offset, b_handle, b_offset,
+    if (sum_handle == NULL) return -1;
+    return antfly_metal_residual_layer_norm_buffers(runtime, a_handle, a_offset, b_handle, b_offset,
         (__bridge void *)runtime->layer_norm_weight_buffers[slot], 0,
         (__bridge void *)runtime->layer_norm_bias_buffers[slot], 0,
         rows, hidden_size, eps, sum_handle, sum_offset, output_handle, output_offset);
@@ -42446,64 +42389,15 @@ int termite_metal_decode_runtime_apply_add_layer_norm_device(
     void *output_handle,
     size_t output_offset
 ) {
-    if (runtime == NULL || a_handle == NULL || b_handle == NULL || output_handle == NULL) return -1;
-    if (runtime->layer_norm_add_pipeline == nil) return -2;
-    if (slot >= TERMITE_METAL_LAYER_NORM_SLOT_CAPACITY || rows == 0 || hidden_size == 0) return -3;
-    if (antfly_metal_layer_norm_slot_prepared(runtime, slot) == 0) return -4;
-    if (runtime->layer_norm_hidden_sizes[slot] != hidden_size) return -5;
-    if (rows > UINT32_MAX || hidden_size > UINT32_MAX) return -6;
-    @autoreleasepool {
-        id<MTLBuffer> a_buffer = (__bridge id<MTLBuffer>)a_handle;
-        id<MTLBuffer> b_buffer = (__bridge id<MTLBuffer>)b_handle;
-        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        const size_t bytes = rows * hidden_size * sizeof(float);
-        if (a_offset + bytes > a_buffer.length) return -7;
-        if (b_offset + bytes > b_buffer.length) return -8;
-        if (output_offset + bytes > output_buffer.length) return -9;
-        termite_metal_apply_layer_norm_params params = {
-            .hidden_size = (uint32_t)hidden_size,
-            .eps = eps,
-        };
-        const bool frame_owned = (runtime->active_frame_cb == nil);
-        id<MTLCommandBuffer> command_buffer = frame_owned
-            ? termite_metal_new_command_buffer(runtime->queue, __func__)
-            : runtime->active_frame_cb;
-        if (command_buffer == nil) return -10;
-        if (!frame_owned) {
-            if (termite_metal_decode_runtime_retain_frame_resource(runtime, a_buffer) != 0 ||
-                termite_metal_decode_runtime_retain_frame_resource(runtime, b_buffer) != 0 ||
-                termite_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0) {
-                return -10;
-            }
-        }
-        termite_metal_planned_encoder_range accesses[5];
-        if (termite_metal_planned_range_make(a_buffer, a_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -11) != 0 ||
-            termite_metal_planned_range_make(b_buffer, b_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -11) != 0 ||
-            termite_metal_planned_range_make(runtime->layer_norm_weight_buffers[slot], 0, runtime->layer_norm_weight_buffers[slot].length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -11) != 0 ||
-            termite_metal_planned_range_make(runtime->layer_norm_bias_buffers[slot], 0, runtime->layer_norm_bias_buffers[slot].length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -11) != 0 ||
-            termite_metal_planned_range_make(output_buffer, output_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[4], -11) != 0 ||
-            termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 5, -11) != 0)
-        {
-            return -11;
-        }
-        BOOL encoder_owned = YES;
-        id<MTLComputeCommandEncoder> encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_RMS_NORM, &encoder_owned);
-        if (encoder == nil) return -11;
-        const BOOL use_rows_pipeline = rows > 1 && hidden_size >= 128 && runtime->layer_norm_add_rows_pipeline != nil;
-        antfly_metal_set_compute_pipeline(encoder, (use_rows_pipeline ? runtime->layer_norm_add_rows_pipeline : runtime->layer_norm_add_pipeline));
-        termite_metal_bind_five_buffers(encoder, a_buffer, a_offset, b_buffer, b_offset, runtime->layer_norm_weight_buffers[slot], 0, runtime->layer_norm_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
-        if (use_rows_pipeline) {
-            [encoder setThreadgroupMemoryLength:512u * sizeof(float) atIndex:0];
-            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(256u, 1, 1));
-        } else {
-            antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(1, 1, 1));
-        }
-        termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
-        if (!frame_owned) return 0;
-        antfly_metal_commit(command_buffer);
-        antfly_metal_wait(command_buffer);
-        return command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -12;
-    }
+    if (runtime == NULL || slot >= TERMITE_METAL_LAYER_NORM_SLOT_CAPACITY || !antfly_metal_layer_norm_slot_prepared(runtime, slot) ||
+        runtime->layer_norm_hidden_sizes[slot] != hidden_size) return -4;
+    return antfly_metal_residual_layer_norm_buffers(runtime, a_handle, a_offset, b_handle, b_offset,
+        (__bridge void *)runtime->layer_norm_weight_buffers[slot], 0, (__bridge void *)runtime->layer_norm_bias_buffers[slot], 0,
+        rows, hidden_size, eps, NULL, 0, output_handle, output_offset);
+}
+
+bool antfly_metal_residual_layer_norm_available(termite_metal_decode_runtime *runtime, bool publish_sum) {
+    return runtime != NULL && (publish_sum ? runtime->layer_norm_add_sum_pipeline : runtime->layer_norm_add_pipeline) != nil;
 }
 
 static id<MTLBuffer> termite_metal_decode_runtime_zero_bias_buffer(termite_metal_decode_runtime *runtime, size_t out_dim);
@@ -42812,9 +42706,10 @@ int termite_metal_decode_runtime_prepare_linear_bf16(
     }
 }
 
-int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+static int antfly_metal_prepare_borrowed_bf16_linear(
     termite_metal_decode_runtime *runtime,
     size_t slot,
+    id<MTLBuffer> existing,
     const uint8_t *weight,
     size_t weight_bytes,
     const float *bias,
@@ -42824,11 +42719,13 @@ int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
     if (runtime == NULL || weight == NULL || bias == NULL) return -1;
     if (runtime->device == nil || runtime->queue == nil || runtime->library == nil) return -2;
     if (slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || in_dim == 0 || out_dim == 0) return -3;
-    const size_t expected_weight_bytes = in_dim * out_dim * sizeof(uint16_t);
-    if (weight_bytes < expected_weight_bytes) return -4;
+    size_t expected_weight_bytes, bias_bytes;
+    if (!termite_metal_size_mul3(in_dim, out_dim, sizeof(uint16_t), &expected_weight_bytes) ||
+        !termite_metal_size_mul(out_dim, sizeof(float), &bias_bytes) || weight_bytes < expected_weight_bytes) return -4;
+    if (existing != nil && (weight_bytes != expected_weight_bytes ||
+        !antfly_metal_shared_weight_matches(runtime, existing, weight, weight_bytes))) return -4;
     @autoreleasepool {
-        const size_t bias_bytes = out_dim * sizeof(float);
-        id<MTLBuffer> weight_buffer = antfly_observe_metal_buffer([runtime->device
+        id<MTLBuffer> weight_buffer = existing ?: antfly_observe_metal_buffer([runtime->device
             newBufferWithBytesNoCopy:(void *)weight
                               length:expected_weight_bytes
                              options:MTLResourceStorageModeShared
@@ -42867,6 +42764,28 @@ int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
         termite_metal_decode_runtime_clear_quant_linear_descriptor(runtime, slot);
         return 0;
     }
+}
+
+int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+    termite_metal_decode_runtime *runtime, size_t slot, const uint8_t *weight,
+    size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
+) {
+    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, nil, weight, weight_bytes, bias, in_dim, out_dim);
+}
+
+bool antfly_metal_shared_bf16_linear_matches(termite_metal_decode_runtime *runtime, size_t slot, void *handle) {
+    return runtime && slot < TERMITE_METAL_LINEAR_SLOT_CAPACITY && handle &&
+        runtime->linear_slot_prepared[slot] && runtime->linear_weight_dtypes[slot] == TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 &&
+        runtime->linear_weight_buffers[slot] == (__bridge id<MTLBuffer>)handle;
+}
+
+int antfly_metal_prepare_shared_bf16_linear(
+    termite_metal_decode_runtime *runtime, size_t slot, void *weight_handle, const uint8_t *weight,
+    size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
+) {
+    if (weight_handle == NULL) return -1;
+    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, (__bridge id<MTLBuffer>)weight_handle,
+        weight, weight_bytes, bias, in_dim, out_dim);
 }
 
 int termite_metal_decode_runtime_prepare_linear_bias(
@@ -43929,18 +43848,21 @@ int termite_metal_decode_runtime_apply_linear_multi_row_device(
     size_t output_offset
 );
 
+static bool antfly_metal_small_bf16_projection_enabled(termite_metal_decode_runtime *r) {
+    return termite_metal_lightonocr3_fast_projections(r) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_LOCAL_KERNELS) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_TILED_PROJECTIONS) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_MPP) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_LIGHTONOCR3_BF16_ACTIVATIONS);
+}
 static int termite_metal_try_lightonocr3_local_projection(termite_metal_decode_runtime *r, size_t slot,
                                                           id<MTLBuffer> input, size_t input_offset,
                                                           size_t rows, size_t in, size_t out,
                                                           id<MTLBuffer> output, size_t output_offset) {
-    if (rows < 1 || rows > 8 || !termite_metal_lightonocr3_fast_projections(r) || input_offset % 16 ||
-        output_offset % 4 || r->linear_weight_dtypes[slot] != TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_LOCAL_KERNELS) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_TILED_PROJECTIONS) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_MPP) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_LIGHTONOCR3_BF16_ACTIVATIONS))
-        return 0;
+    if (rows < 1 || rows > 8 || input_offset % 16 || output_offset % 4 ||
+        r->linear_weight_dtypes[slot] != TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 ||
+        !antfly_metal_small_bf16_projection_enabled(r)) return 0;
     const bool recurrent_gate = (in == 1024 && out == 16) || (in == 2560 && out == 32);
     if (rows == 1 && !recurrent_gate)
         return 0;
@@ -44388,7 +44310,7 @@ static int termite_metal_try_lightonocr3_mpp(termite_metal_decode_runtime *runti
     id<MTLBuffer> packed = nil;
     if (bf16) {
         const uint64_t reuse_before = runtime->reuse_hit_count;
-        const uint64_t activation_before = runtime->lighton_activation_hits;
+        const uint64_t activation_before = runtime->activation_storage.hits;
         packed = reuse_packed
             ? (__bridge_transfer id<MTLBuffer>)termite_metal_buffer_alloc(runtime, rows * in_dim * 2u, 1)
             : antfly_observe_metal_buffer([runtime->device newBufferWithLength:rows * in_dim * 2u options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
@@ -44399,7 +44321,7 @@ static int termite_metal_try_lightonocr3_mpp(termite_metal_decode_runtime *runti
         } else if (reuse_packed && decode_pack_scope) {
             runtime->lighton_decode_pack_calls += 1;
             runtime->lighton_decode_pack_reuse_hits += runtime->reuse_hit_count > reuse_before ||
-                runtime->lighton_activation_hits > activation_before;
+                runtime->activation_storage.hits > activation_before;
         } else if (reuse_packed && vision_pack_scope) {
             runtime->lighton_vision_pack_calls += 1;
             runtime->lighton_vision_pack_reuse_hits += runtime->reuse_hit_count > reuse_before;
@@ -45585,9 +45507,9 @@ int termite_metal_decode_runtime_apply_dense_mlp2_device(
         if (output_offset + output_bytes > output_buffer.length) return -11;
         id<MTLBuffer> first_output_buffer = nil;
         id<MTLBuffer> activated_buffer = nil;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, output_bytes, hidden_bytes) == 0) {
-            first_output_buffer = runtime->hot_intermediate_buffers[0];
-            activated_buffer = runtime->hot_intermediate_buffers[1];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_INTERMEDIATE_PAIR, output_bytes, hidden_bytes) == 0) {
+            first_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+            activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
         } else {
             first_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
             activated_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
@@ -45746,6 +45668,16 @@ int termite_metal_decode_runtime_apply_dense_mlp2_device(
     }
 }
 
+// The first projection dies when the activation is produced. The second
+// projection reuses its range; the activated intermediate stays disjoint.
+static bool antfly_metal_reserve_ffn_norm_workspace(termite_metal_decode_runtime *runtime,
+    size_t intermediate_bytes, size_t projection_bytes) {
+    const size_t slots[] = { TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE,
+                            TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1 };
+    const size_t sizes[] = { MAX(intermediate_bytes, projection_bytes), intermediate_bytes };
+    return termite_metal_reserve_exact_slots(runtime, slots, sizes, 2);
+}
+
 int termite_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
     termite_metal_decode_runtime *runtime,
     size_t first_linear_slot,
@@ -45824,22 +45756,14 @@ int termite_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
             runtime->deberta_ffn_fused_fallbacks += 1;
             return -8;
         }
-        id<MTLBuffer> first_output_buffer = nil;
-        id<MTLBuffer> activated_buffer = nil;
-        id<MTLBuffer> projected_buffer = nil;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, output_bytes, intermediate_bytes) == 0) {
-            first_output_buffer = runtime->hot_intermediate_buffers[0];
-            activated_buffer = runtime->hot_intermediate_buffers[1];
-            projected_buffer = runtime->hot_hidden_buffers[0];
-        } else {
-            first_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            activated_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            projected_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        }
-        if (first_output_buffer == nil || activated_buffer == nil || projected_buffer == nil) {
+        if (!antfly_metal_reserve_ffn_norm_workspace(runtime, intermediate_bytes, output_bytes)) {
             runtime->deberta_ffn_fused_fallbacks += 1;
             return -9;
         }
+
+        id<MTLBuffer> first_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> projected_buffer = first_output_buffer;
 
         const bool frame_owned = (runtime->active_frame_cb == nil);
         id<MTLCommandBuffer> command_buffer = frame_owned
@@ -45854,8 +45778,7 @@ int termite_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
                 termite_metal_decode_runtime_retain_frame_resource(runtime, residual_buffer) != 0 ||
                 termite_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0 ||
                 termite_metal_decode_runtime_retain_frame_resource(runtime, first_output_buffer) != 0 ||
-                termite_metal_decode_runtime_retain_frame_resource(runtime, activated_buffer) != 0 ||
-                termite_metal_decode_runtime_retain_frame_resource(runtime, projected_buffer) != 0) {
+                termite_metal_decode_runtime_retain_frame_resource(runtime, activated_buffer) != 0) {
                 runtime->deberta_ffn_fused_fallbacks += 1;
                 return -11;
             }
@@ -46228,8 +46151,8 @@ int termite_metal_decode_runtime_apply_dense_linear_layer_norm_device(
             !termite_metal_buffer_range_valid(output_buffer, output_offset, output_bytes)) return -8;
 
         id<MTLBuffer> projected_buffer = nil;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, output_bytes, 0) == 0) {
-            projected_buffer = runtime->hot_hidden_buffers[3];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_LINEAR_LAYER_NORM, output_bytes, 0) == 0) {
+            projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
         } else {
             projected_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
         }
@@ -46514,8 +46437,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_layer_norm_device(
             output_offset + output_bytes > output_buffer.length) return -6;
 
         id<MTLBuffer> projected_buffer = nil;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, output_bytes, 0) == 0) {
-            projected_buffer = runtime->hot_hidden_buffers[3];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_LINEAR_LAYER_NORM, output_bytes, 0) == 0) {
+            projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
         } else {
             projected_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
         }
@@ -46634,22 +46557,14 @@ int termite_metal_decode_runtime_apply_quantized_ffn_layer_norm_device(
             return -6;
         }
 
-        id<MTLBuffer> first_output_buffer = nil;
-        id<MTLBuffer> activated_buffer = nil;
-        id<MTLBuffer> projected_buffer = nil;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, output_bytes, intermediate_bytes) == 0) {
-            first_output_buffer = runtime->hot_intermediate_buffers[0];
-            activated_buffer = runtime->hot_intermediate_buffers[1];
-            projected_buffer = runtime->hot_hidden_buffers[0];
-        } else {
-            first_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            activated_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            projected_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        }
-        if (first_output_buffer == nil || activated_buffer == nil || projected_buffer == nil) {
+        if (!antfly_metal_reserve_ffn_norm_workspace(runtime, intermediate_bytes, output_bytes)) {
             runtime->deberta_ffn_fused_fallbacks += 1;
             return -7;
         }
+
+        id<MTLBuffer> first_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> projected_buffer = first_output_buffer;
 
         const bool frame_owned = (runtime->active_frame_cb == nil);
         id<MTLCommandBuffer> command_buffer = frame_owned
@@ -46664,8 +46579,7 @@ int termite_metal_decode_runtime_apply_quantized_ffn_layer_norm_device(
              termite_metal_decode_runtime_retain_frame_resource(runtime, residual_buffer) != 0 ||
              termite_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0 ||
              termite_metal_decode_runtime_retain_frame_resource(runtime, first_output_buffer) != 0 ||
-             termite_metal_decode_runtime_retain_frame_resource(runtime, activated_buffer) != 0 ||
-             termite_metal_decode_runtime_retain_frame_resource(runtime, projected_buffer) != 0)) {
+             termite_metal_decode_runtime_retain_frame_resource(runtime, activated_buffer) != 0)) {
             runtime->deberta_ffn_fused_fallbacks += 1;
             return -9;
         }
@@ -46778,6 +46692,7 @@ int termite_metal_decode_runtime_apply_i2_s_linear_slot(
     termite_metal_quant_linear_slot_view view;
     if (termite_metal_decode_runtime_require_quant_linear_slot(runtime, TERMITE_METAL_QUANT_FORMAT_I2_S, slot, in_dim, out_dim, &view) != 0) return -4;
     if (rows > UINT32_MAX || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return -6;
+    if (rows > SIZE_MAX / sizeof(float) / in_dim || rows > SIZE_MAX / sizeof(float) / out_dim) return -6;
     @autoreleasepool {
         const size_t input_bytes = rows * in_dim * sizeof(float);
         const size_t output_bytes = rows * out_dim * sizeof(float);
@@ -46785,9 +46700,11 @@ int termite_metal_decode_runtime_apply_i2_s_linear_slot(
         const size_t scale_bytes = rows * sizeof(float);
         id<MTLBuffer> input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)input length:input_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:input_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (termite_metal_decode_runtime_ensure_i2s_quantize_buffers(runtime, qinput_bytes, scale_bytes) != 0) return -7;
-        id<MTLBuffer> qinput_buffer = runtime->i2s_qinput_buffer;
-        id<MTLBuffer> scale_buffer = runtime->i2s_scale_buffer;
+        const size_t slots[] = { TERMITE_METAL_GRAPH_PLAN_QUANTIZED_INPUT_SLOT, TERMITE_METAL_GRAPH_PLAN_QUANTIZED_SCALE_SLOT };
+        const size_t bytes[] = { qinput_bytes, scale_bytes };
+        if (!termite_metal_reserve_exact_slots(runtime, slots, bytes, 2)) return -7;
+        id<MTLBuffer> qinput_buffer = runtime->graph_plan_buffers[slots[0]];
+        id<MTLBuffer> scale_buffer = runtime->graph_plan_buffers[slots[1]];
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:output_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:output_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (input_buffer == nil || qinput_buffer == nil || scale_buffer == nil || output_buffer == nil) return -7;
@@ -48756,74 +48673,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
     }
 }
 
-int termite_metal_decode_runtime_apply_quantized_linear_slot_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    uint32_t format,
-    size_t slot,
-    void *input_handle,
-    size_t input_offset,
-    size_t rows,
-    size_t in_dim,
-    size_t out_dim,
-    void **output_handle
-) {
-    if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    *output_handle = NULL;
-    if (slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY) return -3;
-    termite_metal_quant_linear_slot_view view;
-    if (termite_metal_decode_runtime_require_quant_linear_slot(runtime, format, slot, in_dim, out_dim, &view) != 0) return -4;
-    if (rows == 0 || rows > UINT32_MAX || in_dim == 0 || out_dim == 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return -6;
-    @autoreleasepool {
-        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
-        const size_t input_bytes = rows * in_dim * sizeof(float);
-        const size_t output_bytes = rows * out_dim * sizeof(float);
-        if (input_offset + input_bytes > input_buffer.length) return -7;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 0, output_bytes) != 0) return -8;
-        id<MTLBuffer> output_buffer = runtime->active_layer_projection_buffers[0];
-        bool frame_owned = (runtime->active_frame_cb == nil);
-        id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
-        if (command_buffer == nil) return -9;
-        if (format == TERMITE_METAL_QUANT_FORMAT_TL1 || format == TERMITE_METAL_QUANT_FORMAT_TL2) {
-            const int linear_rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(
-                runtime,
-                format,
-                slot,
-                input_handle,
-                input_offset,
-                rows,
-                in_dim,
-                out_dim,
-                (__bridge void *)output_buffer,
-                0);
-            if (linear_rc != 0) return -10;
-        } else {
-            termite_metal_quant_matmul_descriptor descriptor = {
-                .slot = slot,
-                .format = format,
-                .activation_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
-                .epilogue = TERMITE_METAL_QUANT_MATMUL_EPILOGUE_NONE,
-                .fallback_pipeline = view.pipeline,
-                .input_buffer = input_buffer,
-                .input_offset = input_offset,
-                .weight_buffer = view.weight_buffer,
-                .weight_offset = view.weight_offset,
-                .output_buffer = output_buffer,
-                .output_offset = 0,
-                .rows = rows,
-                .in_dim = in_dim,
-                .out_dim = out_dim,
-                .values_per_block = view.values_per_block,
-                .bytes_per_block = view.bytes_per_block,
-                .failure_code = -10,
-            };
-            if (termite_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &descriptor) != 0) return -10;
-        }
-        const int rc = termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -11);
-        if (rc != 0) return rc;
-        *output_handle = (__bridge void *)output_buffer;
-        return 0;
-    }
-}
+
+typedef struct { void *handle; size_t offset; } antfly_metal_projection_range;
 
 int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
     termite_metal_decode_runtime *runtime,
@@ -48857,14 +48708,9 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
     uint32_t consecutive_pairs,
     termite_metal_planned_layer_contract planned_contract,
     int keep_scope_open_after,
-    void **q_ready_handle,
-    void **k_ready_handle,
-    void **v_ready_handle
+    const antfly_metal_projection_range *planes
 ) {
-    if (runtime == NULL || input_handle == NULL || q_ready_handle == NULL || k_ready_handle == NULL || v_ready_handle == NULL) return -1;
-    *q_ready_handle = NULL;
-    *k_ready_handle = NULL;
-    *v_ready_handle = NULL;
+    if (!runtime || !input_handle || !planes) return -1;
     if (rows == 0 || hidden_size == 0 || attention_input_size == 0 || num_heads == 0 || head_dim == 0 || rope_dim == 0) return -2;
     if (attention_input_size != num_heads * head_dim) return -3;
     if (!shares_kv && (kv_dim == 0 || num_kv_heads == 0 || kv_dim != num_kv_heads * head_dim)) return -4;
@@ -48889,23 +48735,18 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
         const size_t kv_bytes = rows * kv_dim * sizeof(float);
         if (input_offset + input_bytes > input_buffer.length) return -12;
         if (value_norm_present != 0 && value_norm_weight_offset + head_dim * sizeof(float) > value_norm_weight_buffer.length) return -13;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 0, q_bytes) != 0) return -14;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 3, q_bytes) != 0) return -15;
-        if (!shares_kv) {
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 1, kv_bytes) != 0) return -16;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 2, kv_bytes) != 0) return -17;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 4, kv_bytes) != 0) return -18;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 5, kv_bytes) != 0) return -19;
-        }
         id<MTLCommandBuffer> command_buffer = runtime->active_frame_cb;
-        id<MTLBuffer> q_projected_buffer = runtime->active_layer_projection_buffers[0];
-        id<MTLBuffer> k_projected_buffer = shares_kv ? nil : runtime->active_layer_projection_buffers[1];
-        id<MTLBuffer> v_projected_buffer = shares_kv ? nil : runtime->active_layer_projection_buffers[2];
-        id<MTLBuffer> q_ready_buffer = runtime->active_layer_projection_buffers[3];
-        id<MTLBuffer> k_ready_buffer = shares_kv ? nil : runtime->active_layer_projection_buffers[4];
-        id<MTLBuffer> v_ready_buffer = shares_kv ? nil : (value_norm_present != 0 ? runtime->active_layer_projection_buffers[5] : v_projected_buffer);
-        if (command_buffer == nil || q_projected_buffer == nil || q_ready_buffer == nil) return -20;
-        if (!shares_kv && (k_projected_buffer == nil || v_projected_buffer == nil || k_ready_buffer == nil || v_ready_buffer == nil)) return -21;
+        id<MTLBuffer> q_projected_buffer = (__bridge id<MTLBuffer>)planes[0].handle;
+        id<MTLBuffer> k_projected_buffer = (__bridge id<MTLBuffer>)planes[1].handle;
+        id<MTLBuffer> v_projected_buffer = (__bridge id<MTLBuffer>)planes[2].handle;
+        id<MTLBuffer> q_ready_buffer = (__bridge id<MTLBuffer>)planes[3].handle;
+        id<MTLBuffer> k_ready_buffer = (__bridge id<MTLBuffer>)planes[4].handle;
+        id<MTLBuffer> v_ready_buffer = (__bridge id<MTLBuffer>)planes[5].handle;
+        for (size_t i = 0; i < 6; i++) {
+            if (shares_kv && i % 3 != 0) continue;
+            if (!termite_metal_buffer_range_valid((__bridge id<MTLBuffer>)planes[i].handle,
+                    planes[i].offset, i % 3 == 0 ? q_bytes : kv_bytes)) return -14;
+        }
         const BOOL reusing_planned_encoder = (runtime->active_planned_compute_encoder != nil);
         if (!reusing_planned_encoder && termite_metal_decode_runtime_begin_planned_compute_scope(runtime, TERMITE_METAL_COMPUTE_SOURCE_LAYER, TERMITE_METAL_COMPUTE_REGION_LAYER) != 0) return -22;
         id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
@@ -48917,7 +48758,7 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
         const uint8_t qkv_planned_dispatch = termite_metal_planned_layer_cursor_quant_dispatch(&planned_cursor);
         if (rc == 0) {
             if (q_format == TERMITE_METAL_QUANT_FORMAT_TL1 || q_format == TERMITE_METAL_QUANT_FORMAT_TL2) {
-                rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, q_format, q_slot, input_handle, input_offset, rows, hidden_size, attention_input_size, (__bridge void *)q_projected_buffer, 0);
+                rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, q_format, q_slot, input_handle, input_offset, rows, hidden_size, attention_input_size, (__bridge void *)q_projected_buffer, planes[0].offset);
                 if (rc != 0) rc = -24;
             } else {
                 termite_metal_quant_matmul_descriptor descriptor = {
@@ -48931,6 +48772,7 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
                     .weight_buffer = q_view.weight_buffer,
                     .weight_offset = q_view.weight_offset,
                     .output_buffer = q_projected_buffer,
+                    .output_offset = planes[0].offset,
                     .rows = rows,
                     .in_dim = hidden_size,
                     .out_dim = attention_input_size,
@@ -48947,7 +48789,7 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
         }
         if (rc == 0 && !shares_kv) {
             if (k_format == TERMITE_METAL_QUANT_FORMAT_TL1 || k_format == TERMITE_METAL_QUANT_FORMAT_TL2) {
-                rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, k_format, k_slot, input_handle, input_offset, rows, hidden_size, kv_dim, (__bridge void *)k_projected_buffer, 0);
+                rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, k_format, k_slot, input_handle, input_offset, rows, hidden_size, kv_dim, (__bridge void *)k_projected_buffer, planes[1].offset);
                 if (rc != 0) rc = -25;
             } else {
                 termite_metal_quant_matmul_descriptor descriptor = {
@@ -48961,6 +48803,7 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
                     .weight_buffer = k_view.weight_buffer,
                     .weight_offset = k_view.weight_offset,
                     .output_buffer = k_projected_buffer,
+                    .output_offset = planes[1].offset,
                     .rows = rows,
                     .in_dim = hidden_size,
                     .out_dim = kv_dim,
@@ -48976,7 +48819,7 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
         }
         if (rc == 0 && !shares_kv) {
             if (v_format == TERMITE_METAL_QUANT_FORMAT_TL1 || v_format == TERMITE_METAL_QUANT_FORMAT_TL2) {
-                rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, v_format, v_slot, input_handle, input_offset, rows, hidden_size, kv_dim, (__bridge void *)v_projected_buffer, 0);
+                rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, v_format, v_slot, input_handle, input_offset, rows, hidden_size, kv_dim, (__bridge void *)v_projected_buffer, planes[2].offset);
                 if (rc != 0) rc = -26;
             } else {
                 termite_metal_quant_matmul_descriptor descriptor = {
@@ -48990,6 +48833,7 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
                     .weight_buffer = v_view.weight_buffer,
                     .weight_offset = v_view.weight_offset,
                     .output_buffer = v_projected_buffer,
+                    .output_offset = planes[2].offset,
                     .rows = rows,
                     .in_dim = hidden_size,
                     .out_dim = kv_dim,
@@ -49007,13 +48851,13 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
 
         if (rc == 0) rc = termite_metal_planned_layer_cursor_before_op(&planned_cursor, TERMITE_METAL_PLAN_OP_DECODE_Q_HEAD_NORM_ROPE);
         if (rc == 0) {
-            rc = termite_metal_encode_head_rms_rope_on_encoder(runtime, encoder, q_projected_buffer, 0, q_norm_slot, rows * num_heads, head_dim, rope_dim, position, theta, freq_scale, 0.0f, query_value_scale, consecutive_pairs, num_heads, 0, q_ready_buffer, 0, -27);
+            rc = termite_metal_encode_head_rms_rope_on_encoder(runtime, encoder, q_projected_buffer, planes[0].offset, q_norm_slot, rows * num_heads, head_dim, rope_dim, position, theta, freq_scale, 0.0f, query_value_scale, consecutive_pairs, num_heads, 0, q_ready_buffer, planes[3].offset, -27);
         }
         if (rc == 0) rc = termite_metal_planned_layer_cursor_fallback_barrier_after_op(&planned_cursor);
 
         if (rc == 0 && !shares_kv) rc = termite_metal_planned_layer_cursor_before_op(&planned_cursor, TERMITE_METAL_PLAN_OP_DECODE_K_HEAD_NORM_ROPE);
         if (rc == 0 && !shares_kv) {
-            rc = termite_metal_encode_head_rms_rope_on_encoder(runtime, encoder, k_projected_buffer, 0, k_norm_slot, rows * num_kv_heads, head_dim, rope_dim, position, theta, freq_scale, 0.0f, 1.0f, consecutive_pairs, num_kv_heads, 0, k_ready_buffer, 0, -28);
+            rc = termite_metal_encode_head_rms_rope_on_encoder(runtime, encoder, k_projected_buffer, planes[1].offset, k_norm_slot, rows * num_kv_heads, head_dim, rope_dim, position, theta, freq_scale, 0.0f, 1.0f, consecutive_pairs, num_kv_heads, 0, k_ready_buffer, planes[4].offset, -28);
         }
         if (rc == 0 && !shares_kv) rc = termite_metal_planned_layer_cursor_fallback_barrier_after_op(&planned_cursor);
 
@@ -49023,13 +48867,13 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
             if (termite_metal_decode_runtime_prepare_planned_compute_weight_norm_accesses(
                     runtime,
                     v_projected_buffer,
-                    0,
+                    planes[2].offset,
                     kv_bytes,
                     value_norm_weight_buffer,
                     value_norm_weight_offset,
                     value_norm_weight_bytes,
                     v_ready_buffer,
-                    0,
+                    planes[5].offset,
                     kv_bytes,
                     -28) != 0)
             {
@@ -49041,7 +48885,7 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
                 .eps = eps,
             };
             if (rc == 0) {
-                termite_metal_bind_three_buffers(encoder, v_projected_buffer, 0, value_norm_weight_buffer, value_norm_weight_offset, v_ready_buffer, 0, &params, sizeof(params));
+                termite_metal_bind_three_buffers(encoder, v_projected_buffer, planes[2].offset, value_norm_weight_buffer, value_norm_weight_offset, v_ready_buffer, planes[5].offset, &params, sizeof(params));
                 termite_metal_dispatch_rms_norm_rows(runtime, encoder, rows * num_kv_heads, head_dim);
             }
         }
@@ -49050,16 +48894,11 @@ int termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
             : 0;
         if (rc != 0) return rc;
         if (end_rc != 0) return -29;
-        *q_ready_handle = (__bridge void *)q_ready_buffer;
-        if (!shares_kv) {
-            *k_ready_handle = (__bridge void *)k_ready_buffer;
-            *v_ready_handle = (__bridge void *)v_ready_buffer;
-        }
         return 0;
     }
 }
 
-int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device(
+int antfly_metal_encode_quantized_qkv(
     termite_metal_decode_runtime *runtime,
     uint32_t q_format,
     uint32_t k_format,
@@ -49073,14 +48912,12 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
     size_t in_dim,
     size_t q_out_dim,
     size_t kv_out_dim,
-    void **q_output_handle,
-    void **k_output_handle,
-    void **v_output_handle
+    void *q_output_handle, size_t q_offset,
+    void *k_output_handle, size_t k_offset,
+    void *v_output_handle, size_t v_offset,
+    void *scratch
 ) {
-    if (runtime == NULL || input_handle == NULL || q_output_handle == NULL || k_output_handle == NULL || v_output_handle == NULL) return -1;
-    *q_output_handle = NULL;
-    *k_output_handle = NULL;
-    *v_output_handle = NULL;
+    if (!runtime || !input_handle || !q_output_handle || !k_output_handle || !v_output_handle) return -1;
     if (q_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || k_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || v_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY) return -3;
     if (q_slot == k_slot || q_slot == v_slot || k_slot == v_slot) return -4;
     termite_metal_quant_linear_slot_view q_view;
@@ -49096,18 +48933,21 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
     if (all_q8_0 && rows == 1 && runtime->q8_0_qkv_mmv_pipeline == nil) return -2;
     @autoreleasepool {
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
-        const size_t input_bytes = rows * in_dim * sizeof(float);
-        const size_t q_output_bytes = rows * q_out_dim * sizeof(float);
-        const size_t kv_output_bytes = rows * kv_out_dim * sizeof(float);
-        if (input_offset + input_bytes > input_buffer.length) return -10;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 0, q_output_bytes) != 0) return -11;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 1, kv_output_bytes) != 0) return -12;
-        if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 2, kv_output_bytes) != 0) return -13;
-        id<MTLBuffer> q_output_buffer = runtime->active_layer_projection_buffers[0];
-        id<MTLBuffer> k_output_buffer = runtime->active_layer_projection_buffers[1];
-        id<MTLBuffer> v_output_buffer = runtime->active_layer_projection_buffers[2];
-        const size_t total_out_dim = q_out_dim + kv_out_dim + kv_out_dim;
-        const size_t packed_output_bytes = rows * total_out_dim * sizeof(float);
+        id<MTLBuffer> q_output_buffer = (__bridge id<MTLBuffer>)q_output_handle;
+        id<MTLBuffer> k_output_buffer = (__bridge id<MTLBuffer>)k_output_handle;
+        id<MTLBuffer> v_output_buffer = (__bridge id<MTLBuffer>)v_output_handle;
+        id<MTLBuffer> packed_output_buffer = (__bridge id<MTLBuffer>)scratch;
+        size_t input_bytes, q_output_bytes, kv_output_bytes, total_out_dim, packed_output_bytes;
+        if (!termite_metal_size_mul3(rows, in_dim, sizeof(float), &input_bytes) ||
+            !termite_metal_size_mul3(rows, q_out_dim, sizeof(float), &q_output_bytes) ||
+            !termite_metal_size_mul3(rows, kv_out_dim, sizeof(float), &kv_output_bytes) ||
+            !termite_metal_size_mul(kv_out_dim, 2, &total_out_dim) ||
+            !termite_metal_size_add(q_out_dim, total_out_dim, &total_out_dim) ||
+            !termite_metal_size_mul3(rows, total_out_dim, sizeof(float), &packed_output_bytes) ||
+            !termite_metal_buffer_range_valid(input_buffer, input_offset, input_bytes) ||
+            !termite_metal_buffer_range_valid(q_output_buffer, q_offset, q_output_bytes) ||
+            !termite_metal_buffer_range_valid(k_output_buffer, k_offset, kv_output_bytes) ||
+            !termite_metal_buffer_range_valid(v_output_buffer, v_offset, kv_output_bytes)) return -10;
         bool frame_owned = (runtime->active_frame_cb == nil);
         id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -14;
@@ -49124,11 +48964,11 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                     v_view.weight_buffer,
                     v_view.weight_offset,
                     q_output_buffer,
-                    0,
+                    q_offset,
                     k_output_buffer,
-                    0,
+                    k_offset,
                     v_output_buffer,
-                    0,
+                    v_offset,
                     rows,
                     in_dim,
                     q_out_dim,
@@ -49140,7 +48980,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                 runtime->q8_0_mm_pipeline != nil &&
                 runtime->dense_qkv_split_pipeline != nil &&
                 total_out_dim <= UINT32_MAX &&
-                termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 3, packed_output_bytes) == 0 &&
+                packed_output_buffer != nil && packed_output_buffer.length >= packed_output_bytes &&
                 termite_metal_decode_runtime_ensure_q8_qkv_packed_weight(
                     runtime,
                     command_buffer,
@@ -49154,8 +48994,6 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                     &k_view,
                     &v_view) == 0;
             if (can_pack_large_qkv) {
-                id<MTLBuffer> packed_output_buffer = runtime->active_layer_projection_buffers[3];
-                if (packed_output_buffer == nil) return -15;
                 if (termite_metal_encode_q8_0_linear_family(
                         runtime,
                         command_buffer,
@@ -49178,9 +49016,9 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                 };
                 termite_metal_planned_encoder_range split_accesses[4];
                 if (termite_metal_planned_range_make(packed_output_buffer, 0, packed_output_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &split_accesses[0], -16) != 0 ||
-                    termite_metal_planned_range_make(q_output_buffer, 0, q_output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &split_accesses[1], -16) != 0 ||
-                    termite_metal_planned_range_make(k_output_buffer, 0, kv_output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &split_accesses[2], -16) != 0 ||
-                    termite_metal_planned_range_make(v_output_buffer, 0, kv_output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &split_accesses[3], -16) != 0 ||
+                    termite_metal_planned_range_make(q_output_buffer, q_offset, q_output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &split_accesses[1], -16) != 0 ||
+                    termite_metal_planned_range_make(k_output_buffer, k_offset, kv_output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &split_accesses[2], -16) != 0 ||
+                    termite_metal_planned_range_make(v_output_buffer, v_offset, kv_output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &split_accesses[3], -16) != 0 ||
                     termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, split_accesses, 4, -16) != 0)
                 {
                     return -16;
@@ -49189,7 +49027,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                 id<MTLComputeCommandEncoder> split_encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_QKV, &split_encoder_owned);
                 if (split_encoder == nil) return -16;
                 antfly_metal_set_compute_pipeline(split_encoder, (runtime->dense_qkv_split_pipeline));
-                termite_metal_bind_four_buffers(split_encoder, packed_output_buffer, 0, q_output_buffer, 0, k_output_buffer, 0, v_output_buffer, 0, &split_params, sizeof(split_params));
+                termite_metal_bind_four_buffers(split_encoder, packed_output_buffer, 0, q_output_buffer, q_offset, k_output_buffer, k_offset, v_output_buffer, v_offset, &split_params, sizeof(split_params));
                 antfly_metal_dispatch_threads(split_encoder, MTLSizeMake(rows * total_out_dim, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->dense_qkv_split_pipeline, rows * total_out_dim), 1, 1));
                 termite_metal_end_scoped_compute_encoder(split_encoder, split_encoder_owned);
             } else {
@@ -49201,7 +49039,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                         q_view.weight_buffer,
                         q_view.weight_offset,
                         q_output_buffer,
-                        0,
+                        q_offset,
                         rows,
                         in_dim,
                         q_out_dim,
@@ -49216,7 +49054,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                             k_view.weight_buffer,
                             k_view.weight_offset,
                             k_output_buffer,
-                            0,
+                            k_offset,
                             rows,
                             in_dim,
                             kv_out_dim,
@@ -49230,7 +49068,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                             v_view.weight_buffer,
                             v_view.weight_offset,
                             v_output_buffer,
-                            0,
+                            v_offset,
                             rows,
                             in_dim,
                             kv_out_dim,
@@ -49247,9 +49085,9 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                             v_view.weight_buffer,
                             v_view.weight_offset,
                             k_output_buffer,
-                            0,
+                            k_offset,
                             v_output_buffer,
-                            0,
+                            v_offset,
                             rows,
                             in_dim,
                             kv_out_dim,
@@ -49266,9 +49104,9 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
             const BOOL can_pair_kv = !any_tl && k_format == v_format &&
                 termite_metal_quant_pair_pipeline_for_format(runtime, k_format) != nil;
             if (any_tl) {
-                if (termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, q_format, q_slot, input_handle, input_offset, rows, in_dim, q_out_dim, (__bridge void *)q_output_buffer, 0) != 0) return -15;
-                if (termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, k_format, k_slot, input_handle, input_offset, rows, in_dim, kv_out_dim, (__bridge void *)k_output_buffer, 0) != 0) return -16;
-                if (termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, v_format, v_slot, input_handle, input_offset, rows, in_dim, kv_out_dim, (__bridge void *)v_output_buffer, 0) != 0) return -16;
+                if (termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, q_format, q_slot, input_handle, input_offset, rows, in_dim, q_out_dim, (__bridge void *)q_output_buffer, q_offset) != 0) return -15;
+                if (termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, k_format, k_slot, input_handle, input_offset, rows, in_dim, kv_out_dim, (__bridge void *)k_output_buffer, k_offset) != 0) return -16;
+                if (termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, v_format, v_slot, input_handle, input_offset, rows, in_dim, kv_out_dim, (__bridge void *)v_output_buffer, v_offset) != 0) return -16;
             } else if (can_pair_kv) {
                 const int encode_rc = termite_metal_encode_quant_q_plus_kv_pair_descriptors(
                     runtime,
@@ -49288,11 +49126,11 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                     &v_view,
                     termite_metal_quant_pair_pipeline_for_format(runtime, k_format),
                     q_output_buffer,
-                    0,
+                    q_offset,
                     k_output_buffer,
-                    0,
+                    k_offset,
                     v_output_buffer,
-                    0,
+                    v_offset,
                     -15,
                     -16);
                 if (encode_rc != 0) return encode_rc;
@@ -49308,7 +49146,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                     .weight_buffer = q_view.weight_buffer,
                     .weight_offset = q_view.weight_offset,
                     .output_buffer = q_output_buffer,
-                    .output_offset = 0,
+                    .output_offset = q_offset,
                     .rows = rows,
                     .in_dim = in_dim,
                     .out_dim = q_out_dim,
@@ -49329,7 +49167,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                     .weight_buffer = k_view.weight_buffer,
                     .weight_offset = k_view.weight_offset,
                     .output_buffer = k_output_buffer,
-                    .output_offset = 0,
+                    .output_offset = k_offset,
                     .rows = rows,
                     .in_dim = in_dim,
                     .out_dim = kv_out_dim,
@@ -49349,7 +49187,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
                     .weight_buffer = v_view.weight_buffer,
                     .weight_offset = v_view.weight_offset,
                     .output_buffer = v_output_buffer,
-                    .output_offset = 0,
+                    .output_offset = v_offset,
                     .rows = rows,
                     .in_dim = in_dim,
                     .out_dim = kv_out_dim,
@@ -49362,9 +49200,6 @@ int termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device
         }
         const int rc = termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -17);
         if (rc != 0) return rc;
-        *q_output_handle = (__bridge void *)q_output_buffer;
-        *k_output_handle = (__bridge void *)k_output_buffer;
-        *v_output_handle = (__bridge void *)v_output_buffer;
         return 0;
     }
 }
@@ -49687,7 +49522,7 @@ int termite_metal_decode_runtime_apply_linear_pair_slots_device(
         const int rc = termite_metal_decode_runtime_encode_linear_pair_slots(
             runtime, slots, input_buffer, input_offset, rows, in_dim, out_dim, outputs, offsets,
             command_buffer, frame_owned, &used_mps);
-        if (rc != 0) return rc;
+        if (rc != 0) return -21; // The first projection may already be encoded.
         return termite_metal_decode_runtime_finish_linear_command_buffer(runtime, command_buffer, frame_owned, used_mps, -15);
     }
 }
@@ -49947,7 +49782,7 @@ static bool antfly_metal_retain_disjoint_projection_ranges(
     return true;
 }
 
-static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_device_with_destinations(
+static int antfly_metal_encode_packed_qkv(
     termite_metal_decode_runtime *runtime,
     size_t q_slot,
     size_t k_slot,
@@ -49958,9 +49793,6 @@ static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_dev
     size_t in_dim,
     size_t q_out_dim,
     size_t kv_out_dim,
-    void **q_output_handle,
-    void **k_output_handle,
-    void **v_output_handle,
     void *assigned_q_handle,
     size_t assigned_q_offset,
     void *assigned_k_handle,
@@ -49971,13 +49803,9 @@ static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_dev
     size_t assigned_packed_offset,
     void *immutable_pack
 ) {
-    const bool assigned = assigned_q_handle != NULL || assigned_k_handle != NULL || assigned_v_handle != NULL || assigned_packed_handle != NULL;
-    if (assigned && (assigned_q_handle == NULL || assigned_k_handle == NULL || assigned_v_handle == NULL || assigned_packed_handle == NULL)) return -1;
-    if (assigned && (assigned_q_offset % sizeof(float) != 0 || assigned_k_offset % sizeof(float) != 0 || assigned_v_offset % sizeof(float) != 0 || assigned_packed_offset % sizeof(float) != 0)) return -1;
-    if (runtime == NULL || input_handle == NULL || q_output_handle == NULL || k_output_handle == NULL || v_output_handle == NULL) return -1;
-    *q_output_handle = NULL;
-    *k_output_handle = NULL;
-    *v_output_handle = NULL;
+    if (assigned_q_handle == NULL || assigned_k_handle == NULL || assigned_v_handle == NULL || assigned_packed_handle == NULL) return -1;
+    if (assigned_q_offset % sizeof(float) != 0 || assigned_k_offset % sizeof(float) != 0 || assigned_v_offset % sizeof(float) != 0 || assigned_packed_offset % sizeof(float) != 0) return -1;
+    if (runtime == NULL || input_handle == NULL) return -1;
     if (runtime->active_frame_cb == nil) return -2;
     if (runtime->dense_qkv_split_bias_pipeline == nil) return -2;
     const bool direct_packed_dense_requested = termite_metal_direct_packed_dense_enabled();
@@ -49995,7 +49823,7 @@ static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_dev
     }
     const bool direct_packed_dense = direct_packed_dense_requested && weight_dtype == TERMITE_METAL_DENSE_LINEAR_DTYPE_F32;
     AntflyMetalPackedProjection *entry = immutable_pack;
-    if (entry != NULL && (!assigned || !direct_packed_dense || !antfly_metal_packed_projection_matches(runtime, immutable_pack) ||
+    if (entry != NULL && (!direct_packed_dense || !antfly_metal_packed_projection_matches(runtime, immutable_pack) ||
         entry->count != 3 || entry->width != in_dim || entry->slots[0] != q_slot || entry->slots[1] != k_slot || entry->slots[2] != v_slot || entry->widths[0] != q_out_dim || entry->widths[1] != kv_out_dim || entry->widths[2] != kv_out_dim)) return -19;
     // A planned encoder can be closed before the MPS transition below. Rejecting
     // it here makes GLiNER abandon the whole fused DeBERTa layer instead of using
@@ -50022,22 +49850,16 @@ static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_dev
         id<MTLCommandBuffer> command_buffer = runtime->active_frame_cb;
         if (command_buffer == nil) return -10;
         if (!termite_metal_buffer_range_valid(input_buffer, input_offset, input_bytes)) return -10;
-        if (!assigned) {
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 0, q_output_bytes) != 0) return -11;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 1, kv_output_bytes) != 0) return -12;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 2, kv_output_bytes) != 0) return -13;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 3, packed_output_bytes) != 0) return -14;
-        }
-        const size_t q_output_offset = assigned ? assigned_q_offset : 0;
-        id<MTLBuffer> q_output_buffer = assigned ? (__bridge id<MTLBuffer>)assigned_q_handle : runtime->active_layer_projection_buffers[0];
-        const size_t k_output_offset = assigned ? assigned_k_offset : 0;
-        id<MTLBuffer> k_output_buffer = assigned ? (__bridge id<MTLBuffer>)assigned_k_handle : runtime->active_layer_projection_buffers[1];
-        const size_t v_output_offset = assigned ? assigned_v_offset : 0;
-        id<MTLBuffer> v_output_buffer = assigned ? (__bridge id<MTLBuffer>)assigned_v_handle : runtime->active_layer_projection_buffers[2];
-        const size_t packed_output_offset = assigned ? assigned_packed_offset : 0;
-        id<MTLBuffer> packed_output_buffer = assigned ? (__bridge id<MTLBuffer>)assigned_packed_handle : runtime->active_layer_projection_buffers[3];
+        const size_t q_output_offset = assigned_q_offset;
+        id<MTLBuffer> q_output_buffer = (__bridge id<MTLBuffer>)assigned_q_handle;
+        const size_t k_output_offset = assigned_k_offset;
+        id<MTLBuffer> k_output_buffer = (__bridge id<MTLBuffer>)assigned_k_handle;
+        const size_t v_output_offset = assigned_v_offset;
+        id<MTLBuffer> v_output_buffer = (__bridge id<MTLBuffer>)assigned_v_handle;
+        const size_t packed_output_offset = assigned_packed_offset;
+        id<MTLBuffer> packed_output_buffer = (__bridge id<MTLBuffer>)assigned_packed_handle;
         if (q_output_buffer == nil || k_output_buffer == nil || v_output_buffer == nil || packed_output_buffer == nil) return -14;
-        if (assigned) {
+        {
             termite_metal_planned_encoder_range ranges[5];
             if (termite_metal_planned_range_make(input_buffer, input_offset, input_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &ranges[0], -18) != 0) return -18;
             if (termite_metal_planned_range_make(q_output_buffer, q_output_offset, q_output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &ranges[1], -18) != 0) return -18;
@@ -50050,7 +49872,6 @@ static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_dev
             (__bridge id<MTLBuffer>)entry->weight == k_output_buffer || (__bridge id<MTLBuffer>)entry->bias == k_output_buffer ||
             (__bridge id<MTLBuffer>)entry->weight == v_output_buffer || (__bridge id<MTLBuffer>)entry->bias == v_output_buffer ||
             (__bridge id<MTLBuffer>)entry->weight == packed_output_buffer || (__bridge id<MTLBuffer>)entry->bias == packed_output_buffer)) return -19;
-        if (!assigned && termite_metal_decode_runtime_retain_frame_resource(runtime, input_buffer) != 0) return -14;
         if (direct_packed_dense) {
             if (runtime->linear_multi_row_pipeline == nil ||
                 runtime->linear_multi_row_reduce_pipeline == nil ||
@@ -50136,9 +49957,6 @@ static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_dev
             antfly_metal_dispatch_threads(split_encoder, MTLSizeMake(rows * total_out_dim, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->dense_qkv_split_pipeline, rows * total_out_dim), 1, 1));
             termite_metal_end_scoped_compute_encoder(split_encoder, split_encoder_owned);
 
-            *q_output_handle = (__bridge void *)q_output_buffer;
-            *k_output_handle = (__bridge void *)k_output_buffer;
-            *v_output_handle = (__bridge void *)v_output_buffer;
             runtime->dense_qkv_packed_fallbacks -= 1;
             runtime->dense_qkv_packed_calls += 1;
             return 0;
@@ -50207,32 +50025,10 @@ static int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_dev
         runtime->mps_dense_linear_active_frame_calls += 1;
         runtime->active_frame_mps_dense_linear_count += 1;
 
-        *q_output_handle = (__bridge void *)q_output_buffer;
-        *k_output_handle = (__bridge void *)k_output_buffer;
-        *v_output_handle = (__bridge void *)v_output_buffer;
         runtime->dense_qkv_packed_fallbacks -= 1;
         runtime->dense_qkv_packed_calls += 1;
         return 0;
     }
-}
-
-
-int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    size_t q_slot,
-    size_t k_slot,
-    size_t v_slot,
-    void *input_handle,
-    size_t input_offset,
-    size_t rows,
-    size_t in_dim,
-    size_t q_out_dim,
-    size_t kv_out_dim,
-    void **q_output_handle,
-    void **k_output_handle,
-    void **v_output_handle
-) {
-    return termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_device_with_destinations(runtime, q_slot, k_slot, v_slot, input_handle, input_offset, rows, in_dim, q_out_dim, kv_out_dim, q_output_handle, k_output_handle, v_output_handle, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL);
 }
 
 int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(
@@ -50255,13 +50051,10 @@ int termite_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(
     void *assigned_packed_handle,
     size_t assigned_packed_offset
 ) {
-    void *q_output_handle = NULL;
-    void *k_output_handle = NULL;
-    void *v_output_handle = NULL;
-    return termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_device_with_destinations(runtime, q_slot, k_slot, v_slot, input_handle, input_offset, rows, in_dim, q_out_dim, kv_out_dim, &q_output_handle, &k_output_handle, &v_output_handle, assigned_q_handle, assigned_q_offset, assigned_k_handle, assigned_k_offset, assigned_v_handle, assigned_v_offset, assigned_packed_handle, assigned_packed_offset, NULL);
+    return antfly_metal_encode_packed_qkv(runtime, q_slot, k_slot, v_slot, input_handle, input_offset, rows, in_dim, q_out_dim, kv_out_dim, assigned_q_handle, assigned_q_offset, assigned_k_handle, assigned_k_offset, assigned_v_handle, assigned_v_offset, assigned_packed_handle, assigned_packed_offset, NULL);
 }
 
-static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_device_with_destinations(
+static int antfly_metal_encode_packed_pair(
     termite_metal_decode_runtime *runtime,
     size_t a_slot,
     size_t b_slot,
@@ -50270,8 +50063,6 @@ static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_de
     size_t rows,
     size_t in_dim,
     size_t out_dim,
-    void **a_output_handle,
-    void **b_output_handle,
     void *assigned_a_handle,
     size_t assigned_a_offset,
     void *assigned_b_handle,
@@ -50280,12 +50071,9 @@ static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_de
     size_t assigned_packed_offset,
     void *immutable_pack
 ) {
-    const bool assigned = assigned_a_handle != NULL || assigned_b_handle != NULL || assigned_packed_handle != NULL;
-    if (assigned && (assigned_a_handle == NULL || assigned_b_handle == NULL || assigned_packed_handle == NULL)) return -1;
-    if (assigned && (assigned_a_offset % sizeof(float) != 0 || assigned_b_offset % sizeof(float) != 0 || assigned_packed_offset % sizeof(float) != 0)) return -1;
-    if (runtime == NULL || input_handle == NULL || a_output_handle == NULL || b_output_handle == NULL) return -1;
-    *a_output_handle = NULL;
-    *b_output_handle = NULL;
+    if (assigned_a_handle == NULL || assigned_b_handle == NULL || assigned_packed_handle == NULL) return -1;
+    if (assigned_a_offset % sizeof(float) != 0 || assigned_b_offset % sizeof(float) != 0 || assigned_packed_offset % sizeof(float) != 0) return -1;
+    if (runtime == NULL || input_handle == NULL) return -1;
     if (runtime->active_frame_cb == nil) return -2;
     if (runtime->dense_pair_split_bias_pipeline == nil) return -2;
     if (a_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || b_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY) return -3;
@@ -50301,7 +50089,7 @@ static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_de
     }
     const bool direct_packed_dense = termite_metal_direct_packed_dense_enabled() && weight_dtype == TERMITE_METAL_DENSE_LINEAR_DTYPE_F32;
     AntflyMetalPackedProjection *entry = immutable_pack;
-    if (entry != NULL && (!assigned || !direct_packed_dense || !antfly_metal_packed_projection_matches(runtime, immutable_pack) ||
+    if (entry != NULL && (!direct_packed_dense || !antfly_metal_packed_projection_matches(runtime, immutable_pack) ||
         entry->count != 2 || entry->width != in_dim || entry->slots[0] != a_slot || entry->slots[1] != b_slot || entry->widths[0] != out_dim || entry->widths[1] != out_dim)) return -19;
     if (runtime->active_planned_compute_encoder != nil &&
         !direct_packed_dense &&
@@ -50319,19 +50107,14 @@ static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_de
             !termite_metal_size_mul3(rows, out_dim, sizeof(float), &output_bytes) ||
             !termite_metal_size_mul3(rows, total_out_dim, sizeof(float), &packed_output_bytes) ||
             !termite_metal_buffer_range_valid(input_buffer, input_offset, input_bytes)) return -10;
-        if (!assigned) {
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 4, output_bytes) != 0) return -11;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 5, output_bytes) != 0) return -12;
-            if (termite_metal_decode_runtime_ensure_active_layer_projection_buffer(runtime, 3, packed_output_bytes) != 0) return -13;
-        }
-        const size_t a_output_offset = assigned ? assigned_a_offset : 0;
-        id<MTLBuffer> a_output_buffer = assigned ? (__bridge id<MTLBuffer>)assigned_a_handle : runtime->active_layer_projection_buffers[4];
-        const size_t b_output_offset = assigned ? assigned_b_offset : 0;
-        id<MTLBuffer> b_output_buffer = assigned ? (__bridge id<MTLBuffer>)assigned_b_handle : runtime->active_layer_projection_buffers[5];
-        const size_t packed_output_offset = assigned ? assigned_packed_offset : 0;
-        id<MTLBuffer> packed_output_buffer = assigned ? (__bridge id<MTLBuffer>)assigned_packed_handle : runtime->active_layer_projection_buffers[3];
+        const size_t a_output_offset = assigned_a_offset;
+        id<MTLBuffer> a_output_buffer = (__bridge id<MTLBuffer>)assigned_a_handle;
+        const size_t b_output_offset = assigned_b_offset;
+        id<MTLBuffer> b_output_buffer = (__bridge id<MTLBuffer>)assigned_b_handle;
+        const size_t packed_output_offset = assigned_packed_offset;
+        id<MTLBuffer> packed_output_buffer = (__bridge id<MTLBuffer>)assigned_packed_handle;
         if (a_output_buffer == nil || b_output_buffer == nil || packed_output_buffer == nil) return -13;
-        if (assigned) {
+        {
             termite_metal_planned_encoder_range ranges[4];
             if (termite_metal_planned_range_make(input_buffer, input_offset, input_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &ranges[0], -18) != 0) return -18;
             if (termite_metal_planned_range_make(a_output_buffer, a_output_offset, output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &ranges[1], -18) != 0) return -18;
@@ -50342,7 +50125,6 @@ static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_de
 	        if (entry && ((__bridge id<MTLBuffer>)entry->weight == a_output_buffer || (__bridge id<MTLBuffer>)entry->bias == a_output_buffer ||
             (__bridge id<MTLBuffer>)entry->weight == b_output_buffer || (__bridge id<MTLBuffer>)entry->bias == b_output_buffer ||
             (__bridge id<MTLBuffer>)entry->weight == packed_output_buffer || (__bridge id<MTLBuffer>)entry->bias == packed_output_buffer)) return -19;
-        if (!assigned && termite_metal_decode_runtime_retain_frame_resource(runtime, input_buffer) != 0) return -13;
 	        if (direct_packed_dense) {
 	            if (runtime->linear_multi_row_pipeline == nil ||
 	                runtime->linear_multi_row_reduce_pipeline == nil ||
@@ -50430,8 +50212,6 @@ static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_de
             antfly_metal_dispatch_threads(split_encoder, MTLSizeMake(rows * total_out_dim, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->dense_pair_split_pipeline, rows * total_out_dim), 1, 1));
             termite_metal_end_scoped_compute_encoder(split_encoder, split_encoder_owned);
 
-            *a_output_handle = (__bridge void *)a_output_buffer;
-            *b_output_handle = (__bridge void *)b_output_buffer;
             runtime->dense_pair_packed_calls += 1;
             return 0;
         }
@@ -50479,27 +50259,9 @@ static int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_de
         runtime->mps_dense_linear_active_frame_calls += 1;
         runtime->active_frame_mps_dense_linear_count += 1;
 
-        *a_output_handle = (__bridge void *)a_output_buffer;
-        *b_output_handle = (__bridge void *)b_output_buffer;
         runtime->dense_pair_packed_calls += 1;
         return 0;
     }
-}
-
-
-int termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_device(
-    termite_metal_decode_runtime *runtime,
-    size_t a_slot,
-    size_t b_slot,
-    void *input_handle,
-    size_t input_offset,
-    size_t rows,
-    size_t in_dim,
-    size_t out_dim,
-    void **a_output_handle,
-    void **b_output_handle
-) {
-    return termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_device_with_destinations(runtime, a_slot, b_slot, input_handle, input_offset, rows, in_dim, out_dim, a_output_handle, b_output_handle, NULL, 0, NULL, 0, NULL, 0, NULL);
 }
 
 int termite_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(
@@ -50518,9 +50280,7 @@ int termite_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(
     void *assigned_packed_handle,
     size_t assigned_packed_offset
 ) {
-    void *a_output_handle = NULL;
-    void *b_output_handle = NULL;
-    return termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_device_with_destinations(runtime, a_slot, b_slot, input_handle, input_offset, rows, in_dim, out_dim, &a_output_handle, &b_output_handle, assigned_a_handle, assigned_a_offset, assigned_b_handle, assigned_b_offset, assigned_packed_handle, assigned_packed_offset, NULL);
+    return antfly_metal_encode_packed_pair(runtime, a_slot, b_slot, input_handle, input_offset, rows, in_dim, out_dim, assigned_a_handle, assigned_a_offset, assigned_b_handle, assigned_b_offset, assigned_packed_handle, assigned_packed_offset, NULL);
 }
 
 // Metadata only: preserve the original direct-F32 eligibility and QKV
@@ -50565,14 +50325,13 @@ int antfly_metal_apply_packed_projection_assigned(
         !termite_metal_direct_packed_dense_enabled() || !antfly_metal_packed_projection_matches(runtime, handle)) return -1;
     AntflyMetalPackedProjection *entry = handle;
     if (antfly_metal_prepare_packed_entry_use(runtime, entry, 1) <= 0) return -20;
-    void *a = NULL, *b = NULL, *c = NULL;
     if (entry->count == 2)
-        return termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_device_with_destinations(runtime,
+        return antfly_metal_encode_packed_pair(runtime,
             entry->slots[0], entry->slots[1], input_handle, input_offset, rows, entry->width, entry->widths[0],
-            &a, &b, outputs[0], offsets[0], outputs[1], offsets[1], scratch, scratch_offset, handle);
-    return termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_device_with_destinations(runtime,
+            outputs[0], offsets[0], outputs[1], offsets[1], scratch, scratch_offset, handle);
+    return antfly_metal_encode_packed_qkv(runtime,
         entry->slots[0], entry->slots[1], entry->slots[2], input_handle, input_offset, rows, entry->width, entry->widths[0], entry->widths[1],
-        &a, &b, &c, outputs[0], offsets[0], outputs[1], offsets[1], outputs[2], offsets[2], scratch, scratch_offset, handle);
+        outputs[0], offsets[0], outputs[1], offsets[1], outputs[2], offsets[2], scratch, scratch_offset, handle);
 }
 
 static int termite_metal_encode_quant_q_plus_kv_pair_descriptors(
@@ -50946,10 +50705,10 @@ int termite_metal_decode_runtime_apply_linear_argmax(
         if (command_buffer == nil) return -9;
         id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_TAIL);
         if (encoder == nil) return -10;
-        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, encoder, slot, input_buffer, 0, in_dim, out_dim, runtime->sample_logits_buffer, 0, -10);
+        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, encoder, slot, input_buffer, 0, in_dim, out_dim, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, -10);
         if (linear_rc != 0) return linear_rc;
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, runtime->sample_logits_buffer, 0, out_dim, -10);
+        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, out_dim, -10);
         [encoder endEncoding];
         if (argmax_rc != 0) return argmax_rc;
         antfly_metal_commit(command_buffer);
@@ -50987,10 +50746,10 @@ int termite_metal_decode_runtime_apply_linear_argmax_device(
         if (command_buffer == nil) return -10;
         id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_TAIL);
         if (encoder == nil) return -11;
-        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, encoder, slot, input_buffer, input_offset, in_dim, out_dim, runtime->sample_logits_buffer, 0, -11);
+        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, encoder, slot, input_buffer, input_offset, in_dim, out_dim, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, -11);
         if (linear_rc != 0) return linear_rc;
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, runtime->sample_logits_buffer, 0, out_dim, -11);
+        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, out_dim, -11);
         [encoder endEncoding];
         if (argmax_rc != 0) return argmax_rc;
         antfly_metal_commit(command_buffer);
@@ -51045,25 +50804,26 @@ int termite_metal_decode_runtime_apply_linear_argmax_device_frame_encode(
         id<MTLCommandBuffer> command_buffer = runtime->active_frame_cb;
         id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_TAIL);
         if (encoder == nil) return -11;
-        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, encoder, slot, input_buffer, input_offset, in_dim, out_dim, runtime->sample_logits_buffer, 0, -11);
+        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, encoder, slot, input_buffer, input_offset, in_dim, out_dim, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, -11);
         if (linear_rc != 0) {
             [encoder endEncoding];
             return linear_rc;
         }
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, runtime->sample_logits_buffer, 0, out_dim, -11);
+        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, out_dim, -11);
         [encoder endEncoding];
         if (argmax_rc != 0) return argmax_rc;
         return 0;
     }
 }
 
-int termite_metal_decode_runtime_argmax_from_logits_device(
+int antfly_metal_argmax_row_f32_with_seed_readback(
     termite_metal_decode_runtime *runtime,
     void *logits_handle,
     size_t logits_offset,
     size_t out_dim,
-    uint32_t *output_token_id
+    uint32_t *output_token_id,
+    uint32_t *first_value_bits
 ) {
     if (runtime == NULL || logits_handle == NULL || output_token_id == NULL) return -1;
     if (runtime->argmax_logits_pipeline == nil) return -2;
@@ -51071,14 +50831,25 @@ int termite_metal_decode_runtime_argmax_from_logits_device(
     @autoreleasepool {
         id<MTLBuffer> logits_buffer = (__bridge id<MTLBuffer>)logits_handle;
         const size_t logits_bytes = out_dim * sizeof(float);
-        if (logits_offset + logits_bytes > logits_buffer.length) return -4;
-        if (runtime->token_capacity < sizeof(uint32_t) || runtime->token_buffer == nil || runtime->token_buffer.storageMode != MTLStorageModeShared) {
-            id<MTLBuffer> token = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+        if (logits_offset > logits_buffer.length || logits_bytes > logits_buffer.length - logits_offset) return -4;
+        // Append to a producing frame only when it retains any scratch
+        // replaced during the reduction. Other frame owners drain first.
+        const bool append_to_frame = first_value_bits != NULL &&
+            termite_metal_active_encoder_runtime == runtime &&
+            runtime->active_frame_cb != nil && runtime->active_frame_cb.retainedReferences &&
+            runtime->submitted_frame_cb == nil;
+        if (first_value_bits != NULL && !append_to_frame &&
+            (runtime->submitted_frame_cb != nil || runtime->active_frame_cb != nil)) {
+            if (termite_metal_decode_runtime_flush_active_frame(runtime) != 0) return -10;
+        }
+        const size_t receipt_bytes = (first_value_bits == NULL ? 1u : 2u) * sizeof(uint32_t);
+        if (runtime->token_capacity < receipt_bytes || runtime->token_buffer == nil || runtime->token_buffer.storageMode != MTLStorageModeShared) {
+            id<MTLBuffer> token = antfly_observe_metal_buffer([runtime->device newBufferWithLength:receipt_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
             if (token == nil) return -5;
             runtime->token_buffer = token;
-            runtime->token_capacity = sizeof(uint32_t);
+            runtime->token_capacity = receipt_bytes;
         }
-        const bool restore_active_frame = (runtime->active_frame_cb != nil);
+        const bool restore_active_frame = runtime->active_frame_cb != nil && !append_to_frame;
         if (restore_active_frame) {
             if (!termite_metal_decode_runtime_active_frame_empty(runtime)) {
                 int flush_rc = termite_metal_decode_runtime_flush_active_frame(runtime);
@@ -51098,6 +50869,14 @@ int termite_metal_decode_runtime_argmax_from_logits_device(
         const int encode_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, encoder, logits_buffer, logits_offset, out_dim, -7);
         [encoder endEncoding];
         if (encode_rc != 0) return encode_rc;
+        // Read the seed and winner after the same command-buffer completion.
+        if (first_value_bits != NULL) {
+            termite_metal_record_active_frame_blit_source(command_buffer, TERMITE_METAL_BLIT_SOURCE_BUFFER_COPY);
+            id<MTLBlitCommandEncoder> blit = termite_metal_tracked_blit_command_encoder(command_buffer);
+            if (blit == nil) return -7;
+            [blit copyFromBuffer:logits_buffer sourceOffset:logits_offset toBuffer:runtime->token_buffer destinationOffset:sizeof(uint32_t) size:sizeof(float)];
+            [blit endEncoding];
+        }
         if (!frame_owned) {
             int flush_rc = termite_metal_decode_runtime_flush_active_frame(runtime);
             if (flush_rc != 0) return -10;
@@ -51109,12 +50888,23 @@ int termite_metal_decode_runtime_argmax_from_logits_device(
         uint32_t *result = (uint32_t *)runtime->token_buffer.contents;
         if (result == NULL) return -9;
         output_token_id[0] = result[0];
+        if (first_value_bits != NULL) *first_value_bits = result[1];
         if (restore_active_frame) {
             int begin_rc = termite_metal_decode_runtime_begin_frame(runtime);
             if (begin_rc != 0) return -11;
         }
         return 0;
     }
+}
+
+int termite_metal_decode_runtime_argmax_from_logits_device(
+    termite_metal_decode_runtime *runtime,
+    void *logits_handle,
+    size_t logits_offset,
+    size_t out_dim,
+    uint32_t *output_token_id
+) {
+    return antfly_metal_argmax_row_f32_with_seed_readback(runtime, logits_handle, logits_offset, out_dim, output_token_id, NULL);
 }
 
 int termite_metal_decode_runtime_argmax_from_logits_suppress_device(
@@ -51279,10 +51069,10 @@ int termite_metal_decode_runtime_apply_layer_norm_linear_argmax(
 
         id<MTLComputeCommandEncoder> linear_encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_TAIL);
         if (linear_encoder == nil) return -13;
-        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, linear_encoder, linear_slot, hidden_buffer, 0, hidden_size, out_dim, runtime->sample_logits_buffer, 0, -13);
+        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, linear_encoder, linear_slot, hidden_buffer, 0, hidden_size, out_dim, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, -13);
         if (linear_rc != 0) return linear_rc;
         [linear_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, linear_encoder, runtime->sample_logits_buffer, 0, out_dim, -13);
+        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, linear_encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, out_dim, -13);
         [linear_encoder endEncoding];
         if (argmax_rc != 0) return argmax_rc;
 
@@ -51421,10 +51211,10 @@ int termite_metal_decode_runtime_apply_rms_norm_linear_argmax(
 
         id<MTLComputeCommandEncoder> linear_encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_TAIL);
         if (linear_encoder == nil) return -13;
-        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, linear_encoder, linear_slot, hidden_buffer, 0, hidden_size, out_dim, runtime->sample_logits_buffer, 0, -13);
+        const int linear_rc = termite_metal_encode_dense_linear_on_encoder(runtime, linear_encoder, linear_slot, hidden_buffer, 0, hidden_size, out_dim, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, -13);
         if (linear_rc != 0) return linear_rc;
         [linear_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, linear_encoder, runtime->sample_logits_buffer, 0, out_dim, -13);
+        const int argmax_rc = termite_metal_encode_argmax_logits_on_encoder(runtime, linear_encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, out_dim, -13);
         [linear_encoder endEncoding];
         if (argmax_rc != 0) return argmax_rc;
 
@@ -51471,8 +51261,8 @@ int termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
             runtime->token_buffer = token;
             runtime->token_capacity = sizeof(uint32_t);
         }
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_size * sizeof(float), 0) != 0) return -11;
-        id<MTLBuffer> hidden_buffer = runtime->hot_hidden_buffers[0];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_NORM_HEAD, hidden_size * sizeof(float), 0) != 0) return -11;
+        id<MTLBuffer> hidden_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         if (hidden_buffer == nil) return -11;
         if (termite_metal_decode_runtime_ensure_sample_logits_buffer(runtime, logits_bytes) != 0) return -12;
         const bool frame_owned = (runtime->active_frame_cb == nil);
@@ -51533,7 +51323,7 @@ int termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
                                 0,
                                 hidden_size,
                                 out_dim,
-                                runtime->sample_logits_buffer,
+                                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
                                 0,
                                 -15);
 	                            break;
@@ -51541,7 +51331,7 @@ int termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
 	                            rc = termite_metal_encode_argmax_logits_suppress_on_encoder(
 	                                runtime,
 	                                tail_encoder,
-	                                runtime->sample_logits_buffer,
+	                                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
 	                                0,
 	                                out_dim,
 	                                suppress_buffer,
@@ -51573,13 +51363,13 @@ int termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
                     0,
                     hidden_size,
                     out_dim,
-	                    runtime->sample_logits_buffer,
+	                    runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
 	                    0,
 	                    -15);
 		                if (rc == 0) rc = termite_metal_encode_argmax_logits_suppress_on_encoder(
 	                    runtime,
 	                    tail_encoder,
-	                    runtime->sample_logits_buffer,
+	                    runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
 	                    0,
 	                    out_dim,
 	                    suppress_buffer,
@@ -51613,7 +51403,7 @@ int termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
             0,
             hidden_size,
             out_dim,
-            runtime->sample_logits_buffer,
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
             0,
             -15);
         if (linear_rc != 0) return linear_rc;
@@ -51621,7 +51411,7 @@ int termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
 	        const int argmax_rc = termite_metal_encode_argmax_logits_suppress_on_encoder(
 	            runtime,
 	            tail_encoder,
-	            runtime->sample_logits_buffer,
+	            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
 	            0,
 	            out_dim,
 	            suppress_buffer,
@@ -51685,8 +51475,8 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
             runtime->token_buffer = token;
             runtime->token_capacity = sizeof(uint32_t);
         }
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_size * sizeof(float), 0) != 0) return -11;
-        id<MTLBuffer> hidden_buffer = runtime->hot_hidden_buffers[0];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_NORM_HEAD, hidden_size * sizeof(float), 0) != 0) return -11;
+        id<MTLBuffer> hidden_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         if (hidden_buffer == nil) return -11;
         if (termite_metal_decode_runtime_ensure_sample_logits_buffer(runtime, logits_bytes) != 0) return -12;
         const bool frame_owned = (runtime->active_frame_cb == nil);
@@ -51796,7 +51586,7 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
                             .input_buffer = hidden_buffer,
                             .weight_buffer = linear_view.weight_buffer,
                             .weight_offset = linear_view.weight_offset,
-                            .output_buffer = runtime->sample_logits_buffer,
+                            .output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
                             .rows = 1,
                             .in_dim = hidden_size,
                             .out_dim = out_dim,
@@ -51815,10 +51605,10 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
 	                        rc = refine_requested
 	                            ? termite_metal_encode_lm_head_q4_q6_refined_argmax_on_encoder(
 	                                runtime, tail_encoder, hidden_buffer, 0,
-	                                runtime->sample_logits_buffer, 0, out_dim,
+	                                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, out_dim,
 	                                suppress_buffer, suppress_count, &refine_view, -16)
 	                            : termite_metal_encode_argmax_logits_suppress_on_encoder(
-	                                runtime, tail_encoder, runtime->sample_logits_buffer, 0,
+	                                runtime, tail_encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0,
 	                                out_dim, suppress_buffer, suppress_count, -16);
 	                        break;
 	                    default:
@@ -51854,7 +51644,7 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
             .input_buffer = hidden_buffer,
             .weight_buffer = linear_view.weight_buffer,
             .weight_offset = linear_view.weight_offset,
-            .output_buffer = runtime->sample_logits_buffer,
+            .output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
             .rows = 1,
             .in_dim = hidden_size,
             .out_dim = out_dim,
@@ -51873,10 +51663,10 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
         const int argmax_rc = refine_requested
             ? termite_metal_encode_lm_head_q4_q6_refined_argmax_on_encoder(
                 runtime, argmax_encoder, hidden_buffer, 0,
-                runtime->sample_logits_buffer, 0, out_dim,
+                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0, out_dim,
                 suppress_buffer, suppress_count, &refine_view, -16)
             : termite_metal_encode_argmax_logits_suppress_on_encoder(
-                runtime, argmax_encoder, runtime->sample_logits_buffer, 0,
+                runtime, argmax_encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT], 0,
                 out_dim, suppress_buffer, suppress_count, -16);
         [argmax_encoder endEncoding];
         if (argmax_rc != 0) return argmax_rc;
@@ -51899,10 +51689,10 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
     float eps,
     size_t out_dim,
     termite_metal_planned_layer_contract planned_contract,
-    void **logits_handle
+    void *hidden_handle,
+    void *logits_handle
 ) {
-    if (runtime == NULL || input_handle == NULL || logits_handle == NULL) return -1;
-    *logits_handle = NULL;
+    if (runtime == NULL || input_handle == NULL || hidden_handle == NULL || logits_handle == NULL) return -1;
     if (runtime->rms_norm_reduce_pipeline == nil) return -2;
     if (norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY || linear_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY) return -3;
     if (hidden_size == 0 || out_dim == 0) return -4;
@@ -51916,10 +51706,9 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
         const size_t input_bytes = hidden_size * sizeof(float);
         const size_t logits_bytes = out_dim * sizeof(float);
         if (input_offset + input_bytes > input_buffer.length) return -9;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_size * sizeof(float), 0) != 0) return -11;
-        id<MTLBuffer> hidden_buffer = runtime->hot_hidden_buffers[0];
-        if (hidden_buffer == nil) return -11;
-        if (termite_metal_decode_runtime_ensure_sample_logits_buffer(runtime, logits_bytes) != 0) return -12;
+        id<MTLBuffer> hidden_buffer = (__bridge id<MTLBuffer>)hidden_handle;
+        id<MTLBuffer> logits_buffer = (__bridge id<MTLBuffer>)logits_handle;
+        if (hidden_buffer.length < input_bytes || logits_buffer.length < logits_bytes) return -11;
         const bool frame_owned = (runtime->active_frame_cb == nil);
         id<MTLCommandBuffer> command_buffer = frame_owned
             ? termite_metal_new_command_buffer(runtime->queue, __func__)
@@ -51969,7 +51758,7 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
                             .input_buffer = hidden_buffer,
                             .weight_buffer = linear_view.weight_buffer,
                             .weight_offset = linear_view.weight_offset,
-                            .output_buffer = runtime->sample_logits_buffer,
+                            .output_buffer = logits_buffer,
                             .rows = 1,
                             .in_dim = hidden_size,
                             .out_dim = out_dim,
@@ -51992,7 +51781,7 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
             const int end_rc = reusing_planned_encoder ? 0 : termite_metal_decode_runtime_end_planned_compute_scope(runtime);
             if (rc != 0) return rc;
             if (end_rc != 0) return -17;
-            *logits_handle = (__bridge void *)runtime->sample_logits_buffer;
+
             return 0;
         }
 
@@ -52019,7 +51808,7 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
             .input_buffer = hidden_buffer,
             .weight_buffer = linear_view.weight_buffer,
             .weight_offset = linear_view.weight_offset,
-            .output_buffer = runtime->sample_logits_buffer,
+            .output_buffer = logits_buffer,
             .rows = 1,
             .in_dim = hidden_size,
             .out_dim = out_dim,
@@ -52038,12 +51827,47 @@ int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
             antfly_metal_wait(command_buffer);
             if (command_buffer.status != MTLCommandBufferStatusCompleted) return -17;
         }
-        *logits_handle = (__bridge void *)runtime->sample_logits_buffer;
+
         return 0;
     }
 }
 
-static int termite_metal_encode_ple_residual_q8_0_device(
+static int antfly_metal_ple_quantized_slots(termite_metal_decode_runtime *runtime, uint32_t ple_quant_format,
+    size_t gate_linear_slot, size_t proj_linear_slot, size_t post_norm_slot, size_t rows, size_t hidden_size, size_t ple_hidden_size,
+    int output_scale_present, termite_metal_quant_linear_slot_view *gate_view, termite_metal_quant_linear_slot_view *proj_view) {
+    if (runtime == NULL) return -1;
+    const bool block_q8_0 = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q8_0;
+    const bool block_q4_0 = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q4_0;
+    const bool block_q4_k = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q4_K;
+    const bool block_q5_k = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q5_K;
+    const bool block_q6_k = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q6_K;
+    if (!block_q8_0 && !block_q4_0 && !block_q4_k && !block_q5_k && !block_q6_k) return -2;
+    if (runtime->activation_multiply_pipeline == nil || runtime->rms_norm_add_pipeline == nil || runtime->rms_norm_rows_pipeline == nil || runtime->add_pipeline == nil) return -2;
+    if (block_q8_0 && runtime->q8_0_pipeline == nil) return -2;
+    if (block_q4_0 && runtime->q4_0_pipeline == nil) return -2;
+    if (block_q4_k && runtime->q4_k_pipeline == nil) return -2;
+    if (block_q5_k && runtime->q5_k_pipeline == nil) return -2;
+    if (block_q6_k && runtime->q6_k_pipeline == nil) return -2;
+    if (output_scale_present != 0 && (runtime->rms_norm_add_scale_pipeline == nil || runtime->rms_norm_add_scale_rows_pipeline == nil)) return -2;
+    if (gate_linear_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || proj_linear_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || post_norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -3;
+    if (rows == 0 || hidden_size == 0 || ple_hidden_size == 0 || rows > UINT32_MAX || hidden_size > UINT32_MAX || ple_hidden_size > UINT32_MAX) return -4;
+    const size_t block_values_per_block = (block_q4_k || block_q5_k || block_q6_k) ? 256u : 32u;
+    if (hidden_size % block_values_per_block != 0 || ple_hidden_size % block_values_per_block != 0) return -5;
+    if (termite_metal_decode_runtime_require_quant_linear_slot(runtime, ple_quant_format, gate_linear_slot, hidden_size, ple_hidden_size, gate_view) != 0) return -6;
+    if (termite_metal_decode_runtime_require_quant_linear_slot(runtime, ple_quant_format, proj_linear_slot, ple_hidden_size, hidden_size, proj_view) != 0) return -7;
+    if (antfly_metal_rms_norm_slot_prepared(runtime, post_norm_slot) == 0) return -8;
+    if (runtime->rms_norm_hidden_sizes[post_norm_slot] != hidden_size) return -9;
+    if (rows > SIZE_MAX / sizeof(float) / hidden_size || rows > SIZE_MAX / sizeof(float) / ple_hidden_size) return -10;
+    return 0;
+}
+
+bool antfly_metal_quantized_ple_ready(termite_metal_decode_runtime *runtime, uint32_t format,
+    size_t gate, size_t projection, size_t norm, size_t rows, size_t hidden, size_t wide) {
+    termite_metal_quant_linear_slot_view a, b;
+    return antfly_metal_ple_quantized_slots(runtime, format, gate, projection, norm, rows, hidden, wide, 0, &a, &b) == 0;
+}
+
+static int termite_metal_encode_ple_residual_quantized_device(
     termite_metal_decode_runtime *runtime,
     uint32_t ple_quant_format,
     id<MTLCommandBuffer> command_buffer,
@@ -52062,33 +51886,17 @@ static int termite_metal_encode_ple_residual_q8_0_device(
     int output_scale_present,
     float output_scale,
     void *output_handle,
-    size_t output_offset
+    size_t output_offset,
+    void *scratch_handle, size_t scratch_offset, size_t scratch_bytes
 ) {
     if (runtime == NULL || command_buffer == nil || hidden_handle == NULL || ple_handle == NULL || output_handle == NULL) return -1;
+    termite_metal_quant_linear_slot_view gate_view, proj_view;
+    const int readiness = antfly_metal_ple_quantized_slots(runtime, ple_quant_format, gate_linear_slot, proj_linear_slot, post_norm_slot,
+        rows, hidden_size, ple_hidden_size, output_scale_present, &gate_view, &proj_view);
+    if (readiness != 0) return readiness;
     const bool block_q8_0 = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q8_0;
     const bool block_q4_0 = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q4_0;
     const bool block_q4_k = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q4_K;
-    const bool block_q5_k = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q5_K;
-    const bool block_q6_k = ple_quant_format == TERMITE_METAL_QUANT_FORMAT_Q6_K;
-    if (!block_q8_0 && !block_q4_0 && !block_q4_k && !block_q5_k && !block_q6_k) return -2;
-    if (runtime->activation_multiply_pipeline == nil || runtime->rms_norm_add_pipeline == nil || runtime->rms_norm_rows_pipeline == nil || runtime->add_pipeline == nil) return -2;
-    if (block_q8_0 && runtime->q8_0_pipeline == nil) return -2;
-    if (block_q4_0 && runtime->q4_0_pipeline == nil) return -2;
-    if (block_q4_k && runtime->q4_k_pipeline == nil) return -2;
-    if (block_q5_k && runtime->q5_k_pipeline == nil) return -2;
-    if (block_q6_k && runtime->q6_k_pipeline == nil) return -2;
-    if (output_scale_present != 0 && (runtime->rms_norm_add_scale_pipeline == nil || runtime->rms_norm_add_scale_rows_pipeline == nil)) return -2;
-    if (gate_linear_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || proj_linear_slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || post_norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -3;
-    if (rows == 0 || hidden_size == 0 || ple_hidden_size == 0 || rows > UINT32_MAX || hidden_size > UINT32_MAX || ple_hidden_size > UINT32_MAX) return -4;
-    const size_t block_values_per_block = (block_q4_k || block_q5_k || block_q6_k) ? 256u : 32u;
-    if (hidden_size % block_values_per_block != 0 || ple_hidden_size % block_values_per_block != 0) return -5;
-    termite_metal_quant_linear_slot_view gate_view;
-    termite_metal_quant_linear_slot_view proj_view;
-    if (termite_metal_decode_runtime_require_quant_linear_slot(runtime, ple_quant_format, gate_linear_slot, hidden_size, ple_hidden_size, &gate_view) != 0) return -6;
-    if (termite_metal_decode_runtime_require_quant_linear_slot(runtime, ple_quant_format, proj_linear_slot, ple_hidden_size, hidden_size, &proj_view) != 0) return -7;
-    if (antfly_metal_rms_norm_slot_prepared(runtime, post_norm_slot) == 0) return -8;
-    if (runtime->rms_norm_hidden_sizes[post_norm_slot] != hidden_size) return -9;
-    if (rows > SIZE_MAX / hidden_size || rows > SIZE_MAX / ple_hidden_size) return -10;
     @autoreleasepool {
         id<MTLBuffer> hidden_buffer = (__bridge id<MTLBuffer>)hidden_handle;
         id<MTLBuffer> ple_buffer = (__bridge id<MTLBuffer>)ple_handle;
@@ -52097,14 +51905,28 @@ static int termite_metal_encode_ple_residual_q8_0_device(
         const size_t ple_elems = rows * ple_hidden_size;
         const size_t hidden_bytes = hidden_elems * sizeof(float);
         const size_t ple_bytes = ple_elems * sizeof(float);
-        if (hidden_offset + hidden_bytes > hidden_buffer.length) return -10;
-        if (ple_offset + ple_bytes > ple_buffer.length) return -11;
-        if (output_offset + hidden_bytes > output_buffer.length) return -12;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, ple_bytes) != 0) return -13;
-        id<MTLBuffer> gate_buffer = runtime->hot_intermediate_buffers[0];
-        id<MTLBuffer> gated_buffer = runtime->hot_intermediate_buffers[2];
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[2];
-        id<MTLBuffer> normed_buffer = runtime->hot_hidden_buffers[3];
+        if (!termite_metal_buffer_range_valid(hidden_buffer, hidden_offset, hidden_bytes)) return -10;
+        if (!termite_metal_buffer_range_valid(ple_buffer, ple_offset, ple_bytes)) return -11;
+        if (!termite_metal_buffer_range_valid(output_buffer, output_offset, hidden_bytes)) return -12;
+        id<MTLBuffer> gate_buffer, gated_buffer, projected_buffer, normed_buffer;
+        size_t gate_offset = 0, gated_offset = 0, projected_offset = 0, normed_offset = 0;
+        if (scratch_handle != NULL) {
+            id<MTLBuffer> arena = (__bridge id<MTLBuffer>)scratch_handle;
+            const size_t left = MAX(ple_bytes, hidden_bytes);
+            const size_t right = rows == 1 ? ple_bytes : left;
+            if (left > SIZE_MAX - right || left + right > scratch_bytes ||
+                !termite_metal_buffer_range_valid(arena, scratch_offset, scratch_bytes)) return -13;
+            // Gate dies before projection; gated activation dies before normalization.
+            gate_buffer = gated_buffer = projected_buffer = normed_buffer = arena;
+            gate_offset = projected_offset = scratch_offset;
+            gated_offset = normed_offset = scratch_offset + left;
+        } else {
+            if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_PLE, hidden_bytes, ple_bytes) != 0) return -13;
+            gate_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+            gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+            projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
+            normed_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
+        }
         if (gate_buffer == nil || gated_buffer == nil || projected_buffer == nil || normed_buffer == nil) return -13;
 
         termite_metal_apply_activation_params activation_params = {
@@ -52122,10 +51944,10 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                 ple_offset,
                 gate_view.weight_buffer,
                 gate_view.weight_offset,
-                gated_buffer,
+                gated_buffer, gated_offset,
                 proj_view.weight_buffer,
                 proj_view.weight_offset,
-                projected_buffer,
+                projected_buffer, projected_offset,
                 hidden_size,
                 ple_hidden_size,
                 activation_kind,
@@ -52136,7 +51958,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                 output_scale_present,
                 output_scale,
                 -15);
-            if (planned_status != 0) return planned_status;
+            if (planned_status != 0) return -15;
             return 0;
         }
         BOOL fused_gate = NO;
@@ -52151,7 +51973,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                     ple_buffer,
                     ple_offset,
                     gated_buffer,
-                    0,
+                    gated_offset,
                     rows,
                     hidden_size,
                     ple_hidden_size,
@@ -52198,6 +52020,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                 .rhs_buffer = ple_buffer,
                 .rhs_offset = ple_offset,
                 .output_buffer = gated_buffer,
+                .output_offset = gated_offset,
                 .rows = rows,
                 .in_dim = hidden_size,
                 .out_dim = ple_hidden_size,
@@ -52228,7 +52051,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                         gate_view.weight_buffer,
                         gate_view.weight_offset,
                         gate_buffer,
-                        0,
+                        gate_offset,
                         rows,
                         hidden_size,
                         ple_hidden_size,
@@ -52246,6 +52069,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                     .weight_buffer = gate_view.weight_buffer,
                     .weight_offset = gate_view.weight_offset,
                     .output_buffer = gate_buffer,
+                    .output_offset = gate_offset,
                     .rows = rows,
                     .in_dim = hidden_size,
                     .out_dim = ple_hidden_size,
@@ -52263,19 +52087,19 @@ static int termite_metal_encode_ple_residual_q8_0_device(
             if (termite_metal_decode_runtime_prepare_planned_compute_binary_accesses(
                     runtime,
                     gate_buffer,
-                    0,
+                    gate_offset,
                     ple_bytes,
                     ple_buffer,
                     ple_offset,
                     ple_bytes,
                     gated_buffer,
-                    0,
+                    gated_offset,
                     ple_bytes,
                     -16) != 0) return -16;
             antfly_metal_set_compute_pipeline(gated_encoder, (runtime->activation_multiply_pipeline));
-            [gated_encoder setBuffer:gate_buffer offset:0 atIndex:0];
+            [gated_encoder setBuffer:gate_buffer offset:gate_offset atIndex:0];
             [gated_encoder setBuffer:ple_buffer offset:ple_offset atIndex:1];
-            [gated_encoder setBuffer:gated_buffer offset:0 atIndex:2];
+            [gated_encoder setBuffer:gated_buffer offset:gated_offset atIndex:2];
             [gated_encoder setBytes:&activation_params length:sizeof(activation_params) atIndex:3];
             antfly_metal_dispatch_threads(gated_encoder, MTLSizeMake(ple_elems, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->activation_multiply_pipeline, ple_elems), 1, 1));
             termite_metal_end_scoped_compute_encoder(gated_encoder, gated_encoder_owned);
@@ -52287,11 +52111,11 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                     runtime,
                     command_buffer,
                     gated_buffer,
-                    0,
+                    gated_offset,
                     proj_view.weight_buffer,
                     proj_view.weight_offset,
                     projected_buffer,
-                    0,
+                    projected_offset,
                     ple_hidden_size,
                     hidden_size,
                     post_norm_slot,
@@ -52308,11 +52132,11 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                     runtime,
                     command_buffer,
                     gated_buffer,
-                    0,
+                    gated_offset,
                     proj_view.weight_buffer,
                     proj_view.weight_offset,
                     projected_buffer,
-                    0,
+                    projected_offset,
                     ple_hidden_size,
                     hidden_size,
                     post_norm_slot,
@@ -52324,7 +52148,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                     TERMITE_METAL_COMPUTE_SOURCE_PLE,
                     TERMITE_METAL_COMPUTE_REGION_PLE,
                     -18);
-            if (planned_status != 0) return planned_status;
+            if (planned_status != 0) return -15;
             return 0;
         }
         if (block_q4_0 && rows == 1 && runtime->active_frame_cb == command_buffer) {
@@ -52335,10 +52159,10 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                 ple_gated_buffer_f16 ? TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F16 : TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
                 TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
                 gated_buffer,
-                0,
+                gated_offset,
                 &proj_view,
                 projected_buffer,
-                0,
+                projected_offset,
                 ple_hidden_size,
                 hidden_size,
                 post_norm_slot,
@@ -52369,11 +52193,11 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                     runtime,
                     command_buffer,
                     gated_buffer,
-                    0,
+                    gated_offset,
                     proj_view.weight_buffer,
                     proj_view.weight_offset,
                     projected_buffer,
-                    0,
+                    projected_offset,
                     rows,
                     ple_hidden_size,
                     hidden_size,
@@ -52389,9 +52213,11 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                 .epilogue = TERMITE_METAL_QUANT_MATMUL_EPILOGUE_NONE,
                 .fallback_pipeline = ple_gated_buffer_f16 ? runtime->q4_0_reduce_f16_input_pipeline : proj_view.pipeline,
                 .input_buffer = gated_buffer,
+                .input_offset = gated_offset,
                 .weight_buffer = proj_view.weight_buffer,
                 .weight_offset = proj_view.weight_offset,
                 .output_buffer = projected_buffer,
+                .output_offset = projected_offset,
                 .rows = rows,
                 .in_dim = ple_hidden_size,
                 .out_dim = hidden_size,
@@ -52417,7 +52243,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                         runtime,
                         command_buffer,
                         projected_buffer,
-                        0,
+                        projected_offset,
                         post_norm_slot,
                         hidden_buffer,
                         hidden_offset,
@@ -52432,7 +52258,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                     runtime,
                     command_buffer,
                     projected_buffer,
-                    0,
+                    projected_offset,
                     post_norm_slot,
                     hidden_buffer,
                     hidden_offset,
@@ -52454,7 +52280,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                         runtime,
                         command_buffer,
                         projected_buffer,
-                        0,
+                        projected_offset,
                         post_norm_slot,
                         hidden_buffer,
                         hidden_offset,
@@ -52471,10 +52297,10 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                         runtime,
                         command_buffer,
                         projected_buffer,
-                        0,
+                        projected_offset,
                         post_norm_slot,
                         normed_buffer,
-                        0,
+                        normed_offset,
                         rows,
                         hidden_size,
                         eps,
@@ -52485,7 +52311,7 @@ static int termite_metal_encode_ple_residual_q8_0_device(
                         hidden_buffer,
                         hidden_offset,
                         normed_buffer,
-                        0,
+                        normed_offset,
                         output_buffer,
                         output_offset,
                         hidden_elems,
@@ -52498,8 +52324,9 @@ static int termite_metal_encode_ple_residual_q8_0_device(
     }
 }
 
-int termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
+int antfly_metal_apply_quantized_ple_into(
     termite_metal_decode_runtime *runtime,
+    uint32_t ple_quant_format,
     void *hidden_handle,
     size_t hidden_offset,
     void *ple_handle,
@@ -52513,7 +52340,8 @@ int termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
     float eps,
     uint32_t activation_kind,
     void *output_handle,
-    size_t output_offset
+    size_t output_offset,
+    void *scratch_handle, size_t scratch_offset, size_t scratch_bytes
 ) {
     @autoreleasepool {
         if (runtime == NULL) return -1;
@@ -52522,9 +52350,9 @@ int termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
             ? termite_metal_new_command_buffer(runtime->queue, __func__)
             : runtime->active_frame_cb;
         if (command_buffer == nil) return -14;
-        const int rc = termite_metal_encode_ple_residual_q8_0_device(
+        const int rc = termite_metal_encode_ple_residual_quantized_device(
             runtime,
-            TERMITE_METAL_QUANT_FORMAT_Q8_0,
+            ple_quant_format,
             command_buffer,
             hidden_handle,
             hidden_offset,
@@ -52541,7 +52369,7 @@ int termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
             0,
             1.0f,
             output_handle,
-            output_offset
+            output_offset, scratch_handle, scratch_offset, scratch_bytes
         );
         if (rc != 0) return rc;
         return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -21);
@@ -52566,37 +52394,32 @@ int termite_metal_decode_runtime_apply_ple_residual_quantized_device(
     void *output_handle,
     size_t output_offset
 ) {
-    @autoreleasepool {
-        if (runtime == NULL) return -1;
-        const bool frame_owned = (runtime->active_frame_cb == nil);
-        id<MTLCommandBuffer> command_buffer = frame_owned
-            ? termite_metal_new_command_buffer(runtime->queue, __func__)
-            : runtime->active_frame_cb;
-        if (command_buffer == nil) return -14;
-        const int rc = termite_metal_encode_ple_residual_q8_0_device(
-            runtime,
-            ple_quant_format,
-            command_buffer,
-            hidden_handle,
-            hidden_offset,
-            ple_handle,
-            ple_offset,
-            gate_linear_slot,
-            proj_linear_slot,
-            post_norm_slot,
-            rows,
-            hidden_size,
-            ple_hidden_size,
-            eps,
-            activation_kind,
-            0,
-            1.0f,
-            output_handle,
-            output_offset
-        );
-        if (rc != 0) return rc;
-        return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -21);
-    }
+    return antfly_metal_apply_quantized_ple_into(runtime, ple_quant_format, hidden_handle, hidden_offset, ple_handle, ple_offset,
+        gate_linear_slot, proj_linear_slot, post_norm_slot, rows, hidden_size, ple_hidden_size, eps, activation_kind,
+        output_handle, output_offset, NULL, 0, 0);
+}
+
+int termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
+    termite_metal_decode_runtime *runtime,
+    void *hidden_handle,
+    size_t hidden_offset,
+    void *ple_handle,
+    size_t ple_offset,
+    size_t gate_linear_slot,
+    size_t proj_linear_slot,
+    size_t post_norm_slot,
+    size_t rows,
+    size_t hidden_size,
+    size_t ple_hidden_size,
+    float eps,
+    uint32_t activation_kind,
+    void *output_handle,
+    size_t output_offset
+) {
+    return termite_metal_decode_runtime_apply_ple_residual_quantized_device(
+        runtime, TERMITE_METAL_QUANT_FORMAT_Q8_0, hidden_handle, hidden_offset,
+        ple_handle, ple_offset, gate_linear_slot, proj_linear_slot, post_norm_slot,
+        rows, hidden_size, ple_hidden_size, eps, activation_kind, output_handle, output_offset);
 }
 
 typedef struct termite_metal_whisper_logits_params_host {
@@ -52973,7 +52796,7 @@ static int termite_metal_decode_runtime_sample_from_logits(
     }
 }
 
-// Sample from the logits already resident in runtime->sample_logits_buffer
+// Sample from the logits already resident in runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT]
 // (written by the fused norm+lm-head+argmax decode tail). Avoids re-running
 // the LM head for temperature sampling after a planned decode frame.
 int termite_metal_decode_runtime_sample_from_resident_logits(
@@ -52997,7 +52820,7 @@ int termite_metal_decode_runtime_sample_from_resident_logits(
     if (out_dim == 0 || out_dim > UINT32_MAX) return -3;
     @autoreleasepool {
         const size_t logits_bytes = out_dim * sizeof(float);
-        if (runtime->sample_logits_buffer == nil || runtime->sample_logits_capacity < logits_bytes) return -2;
+        if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] == nil || runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] < logits_bytes) return -2;
         if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) {
             if (termite_metal_decode_runtime_flush_active_frame(runtime) != 0) return -5;
         }
@@ -53006,7 +52829,7 @@ int termite_metal_decode_runtime_sample_from_resident_logits(
         int rc = termite_metal_decode_runtime_encode_sample_from_logits_buffer(
             runtime,
             command_buffer,
-            runtime->sample_logits_buffer,
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
             out_dim,
             temperature,
             top_k,
@@ -53052,7 +52875,7 @@ int termite_metal_decode_runtime_encode_sample_from_resident_logits(
     float final_logit_softcap
 ) {
     if (runtime == NULL || runtime->active_frame_cb == nil) return -1;
-    if (runtime->sample_logits_buffer == nil || runtime->sample_logits_capacity < out_dim * sizeof(float)) return -2;
+    if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] == nil || runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] < out_dim * sizeof(float)) return -2;
     // The planned norm+LM-head path may leave its coalesced encoder open.
     // Dependent sampling dispatches use their own encoder, so end the planned
     // encoder before appending the nucleus stages to the same command buffer.
@@ -53060,7 +52883,7 @@ int termite_metal_decode_runtime_encode_sample_from_resident_logits(
     return termite_metal_decode_runtime_encode_sample_from_logits_buffer(
         runtime,
         runtime->active_frame_cb,
-        runtime->sample_logits_buffer,
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
         out_dim,
         temperature,
         top_k,
@@ -53174,8 +52997,8 @@ static int termite_metal_decode_runtime_encode_sample_topk_from_logits_buffer(
     }
     antfly_metal_set_compute_pipeline(partial_encoder, (runtime->sample_topk_partials_pipeline));
     [partial_encoder setBuffer:logits_buffer offset:0 atIndex:0];
-    [partial_encoder setBuffer:runtime->sample_topk_values_buffer offset:0 atIndex:1];
-    [partial_encoder setBuffer:runtime->sample_topk_ids_buffer offset:0 atIndex:2];
+    [partial_encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] offset:0 atIndex:1];
+    [partial_encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] offset:0 atIndex:2];
     [partial_encoder setBytes:&params length:sizeof(params) atIndex:3];
     if (termite_metal_bind_sampling_penalties(runtime, partial_encoder, entries, penalty_count, 4) != 0) {
         [partial_encoder endEncoding];
@@ -53191,7 +53014,7 @@ static int termite_metal_decode_runtime_encode_sample_topk_from_logits_buffer(
         return -7;
     }
     antfly_metal_set_compute_pipeline(reduce_encoder, (runtime->sample_topk_reduce_pipeline));
-    termite_metal_bind_four_buffers(reduce_encoder, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0, runtime->scratch_buffer, 0, runtime->token_buffer, 0, &reduce_params, sizeof(reduce_params));
+    termite_metal_bind_four_buffers(reduce_encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT], 0, runtime->token_buffer, 0, &reduce_params, sizeof(reduce_params));
     antfly_metal_dispatch_threads(reduce_encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     [reduce_encoder endEncoding];
     if (entries != NULL) free(entries);
@@ -53274,7 +53097,7 @@ static int termite_metal_decode_runtime_encode_sample_from_logits_buffer(
         const size_t partial_bytes = block_count * sizeof(float);
         if (block_count == 0 || block_count > UINT32_MAX) return -4;
         if (termite_metal_decode_runtime_ensure_sample_topk_buffers(runtime, partial_bytes) != 0) return -4;
-        if (runtime->sample_topk_values_buffer == nil || runtime->sample_topk_ids_buffer == nil) return -4;
+        if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] == nil) return -4;
         if (runtime->token_capacity < sizeof(uint32_t) || runtime->token_buffer == nil || runtime->token_buffer.storageMode != MTLStorageModeShared) {
             id<MTLBuffer> token = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
             if (token == nil) return -4;
@@ -53309,7 +53132,7 @@ static int termite_metal_decode_runtime_encode_sample_from_logits_buffer(
             return -7;
         }
         antfly_metal_set_compute_pipeline(encoder, (runtime->sample_gumbel_partials_pipeline));
-        termite_metal_bind_three_buffers(encoder, logits_buffer, 0, runtime->sample_topk_values_buffer, 0, runtime->sample_topk_ids_buffer, 0, &gumbel_params, sizeof(gumbel_params));
+        termite_metal_bind_three_buffers(encoder, logits_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT], 0, &gumbel_params, sizeof(gumbel_params));
         if (termite_metal_bind_sampling_penalties(runtime, encoder, gumbel_entries, penalty_count, 4) != 0) {
             [encoder endEncoding];
             if (gumbel_entries != NULL) free(gumbel_entries);
@@ -53323,9 +53146,9 @@ static int termite_metal_decode_runtime_encode_sample_from_logits_buffer(
         const int reduce_rc = termite_metal_encode_argmax_reduce_on_encoder(
             runtime,
             encoder,
-            runtime->sample_topk_values_buffer,
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT],
             0,
-            runtime->sample_topk_ids_buffer,
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT],
             0,
             runtime->token_buffer,
             0,
@@ -53372,7 +53195,7 @@ static int termite_metal_decode_runtime_encode_sample_from_logits_buffer(
         return -7;
     }
     antfly_metal_set_compute_pipeline(encoder, (runtime->sample_logits_pipeline));
-    termite_metal_bind_three_buffers(encoder, logits_buffer, 0, runtime->scratch_buffer, 0, runtime->token_buffer, 0, &params, sizeof(params));
+    termite_metal_bind_three_buffers(encoder, logits_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT], 0, runtime->token_buffer, 0, &params, sizeof(params));
     if (termite_metal_bind_sampling_penalties(runtime, encoder, entries, penalty_count, 4) != 0) {
         [encoder endEncoding];
         if (entries != NULL) free(entries);
@@ -53516,7 +53339,7 @@ int termite_metal_decode_runtime_apply_layer_norm_linear_sample_device(
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:input_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         id<MTLBuffer> hidden_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
         if (termite_metal_decode_runtime_ensure_sample_logits_buffer(runtime, logits_bytes) != 0) return -9;
-        if (input_buffer == nil || hidden_buffer == nil || runtime->sample_logits_buffer == nil) return -9;
+        if (input_buffer == nil || hidden_buffer == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] == nil) return -9;
         termite_metal_apply_layer_norm_params norm_params = {
             .hidden_size = (uint32_t)hidden_size,
             .eps = eps,
@@ -53549,7 +53372,7 @@ int termite_metal_decode_runtime_apply_layer_norm_linear_sample_device(
         [linear_encoder setBuffer:hidden_buffer offset:0 atIndex:0];
         [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:0 atIndex:1];
         [linear_encoder setBuffer:runtime->linear_bias_buffers[linear_slot] offset:0 atIndex:2];
-        [linear_encoder setBuffer:runtime->sample_logits_buffer offset:0 atIndex:3];
+        [linear_encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] offset:0 atIndex:3];
         [linear_encoder setBuffer:linear_params_buffer offset:0 atIndex:4];
         if (use_reduce) {
             antfly_metal_dispatch_threads(linear_encoder, MTLSizeMake(out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
@@ -53564,7 +53387,7 @@ int termite_metal_decode_runtime_apply_layer_norm_linear_sample_device(
         int rc = termite_metal_decode_runtime_encode_sample_from_logits_buffer(
             runtime,
             command_buffer,
-            runtime->sample_logits_buffer,
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
             out_dim,
             temperature,
             top_k,
@@ -53627,7 +53450,7 @@ int termite_metal_decode_runtime_apply_rms_norm_linear_sample_device(
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:input_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         id<MTLBuffer> hidden_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
         if (termite_metal_decode_runtime_ensure_sample_logits_buffer(runtime, logits_bytes) != 0) return -9;
-        if (input_buffer == nil || hidden_buffer == nil || runtime->sample_logits_buffer == nil) return -9;
+        if (input_buffer == nil || hidden_buffer == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] == nil) return -9;
         termite_metal_apply_layer_norm_params norm_params = {
             .hidden_size = (uint32_t)hidden_size,
             .eps = eps,
@@ -53659,7 +53482,7 @@ int termite_metal_decode_runtime_apply_rms_norm_linear_sample_device(
         [linear_encoder setBuffer:hidden_buffer offset:0 atIndex:0];
         [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:0 atIndex:1];
         [linear_encoder setBuffer:runtime->linear_bias_buffers[linear_slot] offset:0 atIndex:2];
-        [linear_encoder setBuffer:runtime->sample_logits_buffer offset:0 atIndex:3];
+        [linear_encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] offset:0 atIndex:3];
         [linear_encoder setBuffer:linear_params_buffer offset:0 atIndex:4];
         if (use_reduce) {
             antfly_metal_dispatch_threads(linear_encoder, MTLSizeMake(out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
@@ -53674,7 +53497,7 @@ int termite_metal_decode_runtime_apply_rms_norm_linear_sample_device(
         int rc = termite_metal_decode_runtime_encode_sample_from_logits_buffer(
             runtime,
             command_buffer,
-            runtime->sample_logits_buffer,
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
             out_dim,
             temperature,
             top_k,
@@ -54047,42 +53870,16 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
         !termite_metal_size_mul3(route_rows, hidden_size, sizeof(float), &route_output_bytes) ||
         !termite_metal_size_mul3(rows, hidden_size, sizeof(float), &input_bytes) ||
         !termite_metal_size_mul3(rows, hidden_size, sizeof(float), &output_bytes)) return -5;
-    if (runtime->moe_route_ids_buffer == nil || runtime->moe_route_weights_buffer == nil ||
-        runtime->moe_route_capacity < route_bytes) return -6;
+    if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT] == nil ||
+        runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT] < route_bytes) return -6;
     @autoreleasepool {
-        if (runtime->moe_route_slot_capacity < route_bytes || runtime->moe_route_slots_buffer == nil) {
-            id<MTLBuffer> slots = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (slots == nil) return -7;
-            runtime->moe_route_slots_buffer = slots;
-            runtime->moe_route_slot_capacity = route_bytes;
-        }
         const size_t miss_rows_bytes = rows * sizeof(uint32_t);
-        if (runtime->moe_route_miss_rows_capacity < miss_rows_bytes || runtime->moe_route_miss_rows_buffer == nil) {
-            id<MTLBuffer> misses = antfly_observe_metal_buffer([runtime->device newBufferWithLength:miss_rows_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (misses == nil) return -7;
-            runtime->moe_route_miss_rows_buffer = misses;
-            runtime->moe_route_miss_rows_capacity = miss_rows_bytes;
-        }
-        if (runtime->moe_slot_intermediate_capacity < intermediate_bytes ||
-            runtime->moe_slot_gate_buffer == nil || runtime->moe_slot_up_buffer == nil)
-        {
-            id<MTLBuffer> gate = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> up = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (gate == nil || up == nil) return -7;
-            runtime->moe_slot_gate_buffer = gate;
-            runtime->moe_slot_up_buffer = up;
-            runtime->moe_slot_intermediate_capacity = intermediate_bytes;
-        }
-        if (runtime->moe_slot_route_output_capacity < route_output_bytes || runtime->moe_slot_route_output_buffer == nil) {
-            id<MTLBuffer> route_output = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (route_output == nil) return -7;
-            runtime->moe_slot_route_output_buffer = route_output;
-            runtime->moe_slot_route_output_capacity = route_output_bytes;
-        }
+        if (!termite_metal_reserve_route_workspace(runtime, 0, route_bytes, miss_rows_bytes)) return -7;
+        if (!termite_metal_reserve_routed_workspace(runtime, intermediate_bytes, intermediate_bytes, route_output_bytes)) return -7;
         id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> output = (__bridge id<MTLBuffer>)output_handle;
         id<MTLBuffer> arena = runtime->moe_slot_layer_arena_buffers[layer_index];
-        id<MTLBuffer> scale = expert_scale_handle == NULL ? runtime->moe_route_weights_buffer : (__bridge id<MTLBuffer>)expert_scale_handle;
+        id<MTLBuffer> scale = expert_scale_handle == NULL ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT] : (__bridge id<MTLBuffer>)expert_scale_handle;
         if (input == nil || output == nil || arena == nil || scale == nil ||
             input_offset > input.length || input_bytes > input.length - input_offset ||
             output_offset > output.length || output_bytes > output.length - output_offset ||
@@ -54101,7 +53898,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
                 .top_k = (uint32_t)top_k, .reserved = 0,
             };
             antfly_metal_set_compute_pipeline(encoder, (runtime->moe_route_map_slots_pipeline));
-            termite_metal_bind_four_buffers(encoder, runtime->moe_route_ids_buffer, 0, runtime->moe_expert_slot_map_buffers[layer_index], 0, runtime->moe_route_slots_buffer, 0, runtime->moe_route_miss_rows_buffer, 0, &map_params, sizeof(map_params));
+            termite_metal_bind_four_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, runtime->moe_expert_slot_map_buffers[layer_index], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_SLOTS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT], 0, &map_params, sizeof(map_params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(1, 1, 1));
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
@@ -54116,8 +53913,8 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .slot_count = runtime->moe_slot_layer_slot_counts[layer_index], .top_k = (uint32_t)top_k,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_q4_0_gate_up_pipeline));
-        termite_metal_bind_four_buffers(encoder, input, input_offset, arena, 0, runtime->moe_route_slots_buffer, 0, runtime->moe_slot_gate_buffer, 0, &gate_up, sizeof(gate_up));
-        [encoder setBuffer:runtime->moe_slot_up_buffer offset:0 atIndex:5];
+        termite_metal_bind_four_buffers(encoder, input, input_offset, arena, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_SLOTS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &gate_up, sizeof(gate_up));
+        [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] offset:0 atIndex:5];
         [encoder setThreadgroupMemoryLength:128u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((inter_size + 1u) / 2u, route_rows, 1), MTLSizeMake(128, 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -54126,7 +53923,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .activation_kind = activation_kind, .rows = (uint32_t)route_rows, .dim = (uint32_t)inter_size,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->activation_multiply_pipeline));
-        termite_metal_bind_three_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, runtime->moe_slot_gate_buffer, 0, &activation, sizeof(activation));
+        termite_metal_bind_three_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &activation, sizeof(activation));
         const size_t activation_total = route_rows * inter_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->activation_multiply_pipeline, activation_total), 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -54139,7 +53936,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .slot_count = runtime->moe_slot_layer_slot_counts[layer_index], .reserved = 0,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_q4_0_down_pipeline));
-        termite_metal_bind_four_buffers(encoder, runtime->moe_slot_gate_buffer, 0, arena, 0, runtime->moe_route_slots_buffer, 0, runtime->moe_slot_route_output_buffer, 0, &down, sizeof(down));
+        termite_metal_bind_four_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, arena, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_SLOTS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, &down, sizeof(down));
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((hidden_size + 15u) / 16u, route_rows, 1), MTLSizeMake(64, 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -54148,7 +53945,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .dim = (uint32_t)hidden_size, .has_expert_scale = expert_scale_handle == NULL ? 0u : 1u,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_reduce_pipeline));
-        termite_metal_bind_five_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
+        termite_metal_bind_five_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT], 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
         const size_t reduce_total = rows * hidden_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(reduce_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_slot_reduce_pipeline, reduce_total), 1, 1));
         termite_metal_concurrent_planned_dependency_barrier(runtime, encoder, encoder_owned);
@@ -54299,10 +54096,10 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         if ((size_t)expert_ids[route] >= num_experts) return -7;
     }
     const size_t route_rows = rows * top_k;
-    if (runtime->moe_route_ids_buffer == nil || runtime->moe_route_weights_buffer == nil ||
-        runtime->moe_route_capacity < route_rows * sizeof(uint32_t) ||
-        runtime->moe_route_ids_buffer.contents == NULL ||
-        memcmp(runtime->moe_route_ids_buffer.contents, expert_ids, route_rows * sizeof(uint32_t)) != 0) return -8;
+    if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT] == nil ||
+        runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT] < route_rows * sizeof(uint32_t) ||
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT].contents == NULL ||
+        memcmp(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT].contents, expert_ids, route_rows * sizeof(uint32_t)) != 0) return -8;
 
     size_t input_bytes = 0, output_bytes = 0, intermediate_bytes = 0, route_output_bytes = 0;
     if (!termite_metal_size_mul3(rows, hidden_size, sizeof(float), &input_bytes) ||
@@ -54314,7 +54111,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> output = (__bridge id<MTLBuffer>)output_handle;
         id<MTLBuffer> scale = expert_scale_handle == NULL
-            ? runtime->moe_route_weights_buffer
+            ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT]
             : (__bridge id<MTLBuffer>)expert_scale_handle;
         if (input == nil || output == nil || scale == nil ||
             input_offset > input.length || input_bytes > input.length - input_offset ||
@@ -54324,24 +54121,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
 
         size_t gate_intermediate_bytes = intermediate_bytes;
         if (merged_gate_up && !termite_metal_size_mul(intermediate_bytes, 2u, &gate_intermediate_bytes)) return -11;
-        if (runtime->moe_slot_intermediate_capacity < gate_intermediate_bytes ||
-            runtime->moe_slot_gate_buffer == nil || runtime->moe_slot_up_buffer == nil)
-        {
-            id<MTLBuffer> gate_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:gate_intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> up_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (gate_buffer == nil || up_buffer == nil) return -11;
-            runtime->moe_slot_gate_buffer = gate_buffer;
-            runtime->moe_slot_up_buffer = up_buffer;
-            runtime->moe_slot_intermediate_capacity = gate_intermediate_bytes;
-        }
-        if (runtime->moe_slot_route_output_capacity < route_output_bytes ||
-            runtime->moe_slot_route_output_buffer == nil)
-        {
-            id<MTLBuffer> route_output = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (route_output == nil) return -11;
-            runtime->moe_slot_route_output_buffer = route_output;
-            runtime->moe_slot_route_output_capacity = route_output_bytes;
-        }
+        if (!termite_metal_reserve_routed_workspace(runtime, gate_intermediate_bytes, intermediate_bytes, route_output_bytes)) return -11;
 
         id<MTLBuffer> gate_views[8] = { nil, nil, nil, nil, nil, nil, nil, nil };
         id<MTLBuffer> up_views[8] = { nil, nil, nil, nil, nil, nil, nil, nil };
@@ -54414,8 +54194,8 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
             if (external_accesses[external_access_count].buffer != nil) external_access_count += 1; \
         } while (0)
         TERMITE_PLAN_SELECTED_PAGE_MOE_ACCESS(input, input_offset, input_bytes, TERMITE_METAL_PLANNED_RANGE_READ);
-        TERMITE_PLAN_SELECTED_PAGE_MOE_ACCESS(runtime->moe_route_ids_buffer, 0, route_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ);
-        TERMITE_PLAN_SELECTED_PAGE_MOE_ACCESS(runtime->moe_route_weights_buffer, 0, route_rows * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ);
+        TERMITE_PLAN_SELECTED_PAGE_MOE_ACCESS(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, route_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ);
+        TERMITE_PLAN_SELECTED_PAGE_MOE_ACCESS(runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT], 0, route_rows * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ);
         if (expert_scale_handle != NULL) {
             TERMITE_PLAN_SELECTED_PAGE_MOE_ACCESS(scale, expert_scale_offset, num_experts * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ);
         }
@@ -54446,7 +54226,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
         for (size_t route = 0; route < route_rows; ++route) {
             termite_metal_bind_two_buffers_only(encoder, input, input_offset, gate_views[route], gate_offsets[route]);
-            [encoder setBuffer:runtime->moe_slot_gate_buffer
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]
                          offset:route * (merged_gate_up ? inter_size * 2u : inter_size) * sizeof(float)
                         atIndex:2];
             [encoder setBuffer:zero_id_buffer offset:0 atIndex:3];
@@ -54457,7 +54237,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
             termite_metal_linear_id_params up_params = gate_params;
             for (size_t route = 0; route < route_rows; ++route) {
                 [encoder setBuffer:up_views[route] offset:up_offsets[route] atIndex:1];
-                [encoder setBuffer:runtime->moe_slot_up_buffer offset:route * inter_size * sizeof(float) atIndex:2];
+                [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] offset:route * inter_size * sizeof(float) atIndex:2];
                 [encoder setBytes:&up_params length:sizeof(up_params) atIndex:4];
                 antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((inter_size + 7u) / 8u, 1u, 1u), MTLSizeMake(64u, 1u, 1u));
             }
@@ -54471,10 +54251,10 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         };
         if (merged_gate_up) {
             antfly_metal_set_compute_pipeline(encoder, (runtime->moe_merged_gate_up_activation_pipeline));
-            termite_metal_bind_two_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_two_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, &activation, sizeof(activation));
         } else {
             antfly_metal_set_compute_pipeline(encoder, (runtime->activation_multiply_pipeline));
-            termite_metal_bind_three_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, runtime->moe_slot_gate_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_three_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &activation, sizeof(activation));
         }
         const size_t activation_total = route_rows * inter_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1u, 1u), MTLSizeMake(
@@ -54495,11 +54275,11 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
         for (size_t route = 0; route < route_rows; ++route) {
-            [encoder setBuffer:(merged_gate_up ? runtime->moe_slot_up_buffer : runtime->moe_slot_gate_buffer)
+            [encoder setBuffer:(merged_gate_up ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] : runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT])
                          offset:route * inter_size * sizeof(float)
                         atIndex:0];
             [encoder setBuffer:down_views[route] offset:down_offsets[route] atIndex:1];
-            [encoder setBuffer:runtime->moe_slot_route_output_buffer offset:route * hidden_size * sizeof(float) atIndex:2];
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT] offset:route * hidden_size * sizeof(float) atIndex:2];
             [encoder setBuffer:zero_id_buffer offset:0 atIndex:3];
             [encoder setBytes:&down_params length:sizeof(down_params) atIndex:4];
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((hidden_size + 7u) / 8u, 1u, 1u), MTLSizeMake(64u, 1u, 1u));
@@ -54513,7 +54293,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
             .has_expert_scale = expert_scale_handle == NULL ? 0u : 1u,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_reduce_pipeline));
-        termite_metal_bind_five_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
+        termite_metal_bind_five_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT], 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows * hidden_size, 1u, 1u), MTLSizeMake(
                 termite_metal_thread_width(runtime->moe_slot_reduce_pipeline, rows * hidden_size), 1u, 1u));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -54722,31 +54502,13 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         !termite_metal_size_mul3(rows, hidden_size, sizeof(float), &input_bytes) ||
         !termite_metal_size_mul3(rows, hidden_size, sizeof(float), &output_bytes)) return -9;
     if (route_rows > UINT32_MAX / hidden_size || route_rows > UINT32_MAX / inter_size) return -9;
-    if (runtime->moe_route_ids_buffer == nil || runtime->moe_route_weights_buffer == nil ||
-        runtime->moe_route_capacity < route_bytes) return -10;
+    if (runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT] == nil || runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT] == nil ||
+        runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT] < route_bytes) return -10;
 
     @autoreleasepool {
         size_t gate_intermediate_bytes = intermediate_bytes;
         if (merged_gate_up && !termite_metal_size_mul(intermediate_bytes, 2u, &gate_intermediate_bytes)) return -11;
-        if (runtime->moe_slot_intermediate_capacity < gate_intermediate_bytes ||
-            runtime->moe_slot_gate_buffer == nil ||
-            runtime->moe_slot_up_buffer == nil)
-        {
-            id<MTLBuffer> gate = antfly_observe_metal_buffer([runtime->device newBufferWithLength:gate_intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> up = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (gate == nil || up == nil) return -11;
-            runtime->moe_slot_gate_buffer = gate;
-            runtime->moe_slot_up_buffer = up;
-            runtime->moe_slot_intermediate_capacity = gate_intermediate_bytes;
-        }
-        if (runtime->moe_slot_route_output_capacity < route_output_bytes ||
-            runtime->moe_slot_route_output_buffer == nil)
-        {
-            id<MTLBuffer> route_output = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (route_output == nil) return -11;
-            runtime->moe_slot_route_output_buffer = route_output;
-            runtime->moe_slot_route_output_capacity = route_output_bytes;
-        }
+        if (!termite_metal_reserve_routed_workspace(runtime, gate_intermediate_bytes, intermediate_bytes, route_output_bytes)) return -11;
 
         id<MTLBuffer> weight_views[3] = { nil, nil, nil };
         size_t weight_view_offsets[3] = { 0, 0, 0 };
@@ -54802,14 +54564,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 prefetch_scratch_bytes += candidates * sizeof(uint32_t);
                 max_pages_per_route[index] = (uint32_t)max_pages;
             }
-            if (runtime->moe_selected_expert_prefetch_scratch_buffer == nil ||
-                runtime->moe_selected_expert_prefetch_scratch_capacity < prefetch_scratch_bytes)
-            {
-                id<MTLBuffer> scratch = antfly_observe_metal_buffer([runtime->device newBufferWithLength:prefetch_scratch_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-                if (scratch == nil) return -11;
-                runtime->moe_selected_expert_prefetch_scratch_buffer = scratch;
-                runtime->moe_selected_expert_prefetch_scratch_capacity = prefetch_scratch_bytes;
-            }
+            if (termite_metal_decode_runtime_ensure_exact_graph_slot(runtime, TERMITE_METAL_GRAPH_PLAN_MOE_PREFETCH_SLOT, prefetch_scratch_bytes) != 0) return -11;
         }
 
         id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
@@ -54817,7 +54572,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         id<MTLBuffer> gate_weight = weight_views[0];
         id<MTLBuffer> up_weight = weight_views[1];
         id<MTLBuffer> down_weight = weight_views[2];
-        id<MTLBuffer> scale = expert_scale_handle == NULL ? runtime->moe_route_weights_buffer : (__bridge id<MTLBuffer>)expert_scale_handle;
+        id<MTLBuffer> scale = expert_scale_handle == NULL ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT] : (__bridge id<MTLBuffer>)expert_scale_handle;
         if (input == nil || output == nil || scale == nil ||
             input_offset > input.length || input_bytes > input.length - input_offset ||
             output_offset > output.length || output_bytes > output.length - output_offset ||
@@ -54861,8 +54616,8 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             if (encoder == nil) return -18;
         }
         id<MTLResource> route_resources[2] = {
-            runtime->moe_route_ids_buffer,
-            runtime->moe_route_weights_buffer,
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT],
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT],
         };
         termite_metal_concurrent_planned_dependency_barrier_resources(
             runtime, encoder, encoder_owned, route_resources, 2u);
@@ -54884,8 +54639,8 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                     .weight_view_offset = (uint32_t)weight_view_offsets[index],
                 };
                 const size_t candidates = route_rows * (size_t)max_pages_per_route[index];
-                termite_metal_bind_two_buffers_only(encoder, weight_views[index], 0, runtime->moe_route_ids_buffer, 0);
-                [encoder setBuffer:runtime->moe_selected_expert_prefetch_scratch_buffer
+                termite_metal_bind_two_buffers_only(encoder, weight_views[index], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0);
+                [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_PREFETCH_SLOT]
                     offset:prefetch_scratch_offsets[index] atIndex:2];
                 [encoder setBytes:&params length:sizeof(params) atIndex:3];
                 antfly_metal_dispatch_threads(encoder, MTLSizeMake(candidates, 1, 1), MTLSizeMake(
@@ -54923,9 +54678,9 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         TERMITE_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
             input, input_offset, input_bytes, TERMITE_METAL_PLANNED_RANGE_READ);
         TERMITE_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
-            runtime->moe_route_ids_buffer, 0, route_bytes, TERMITE_METAL_PLANNED_RANGE_READ);
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, route_bytes, TERMITE_METAL_PLANNED_RANGE_READ);
         TERMITE_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
-            runtime->moe_route_weights_buffer, 0, route_bytes, TERMITE_METAL_PLANNED_RANGE_READ);
+            runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT], 0, route_bytes, TERMITE_METAL_PLANNED_RANGE_READ);
         if (expert_scale_handle != NULL) {
             TERMITE_PLAN_MAPPED_MOE_EXTERNAL_ACCESS(
                 scale, expert_scale_offset, num_experts * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ);
@@ -54956,13 +54711,13 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             antfly_metal_set_compute_pipeline(encoder, (use_a4b_specialized_id
                 ? runtime->q4_0_id_a4b_gate_up_pipeline
                 : runtime->q4_0_id_pipeline));
-            termite_metal_bind_four_buffers(encoder, input, input_offset, gate_weight, weight_view_offsets[0], runtime->moe_slot_gate_buffer, 0, runtime->moe_route_ids_buffer, 0, &gate_up, sizeof(gate_up));
+            termite_metal_bind_four_buffers(encoder, input, input_offset, gate_weight, weight_view_offsets[0], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, &gate_up, sizeof(gate_up));
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                     (inter_size * 2u + 7u) / 8u,
                     route_rows,
                     1), MTLSizeMake(64, 1, 1));
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_gate_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]);
 
             if (runtime->active_stage_sample.roofline_enabled != 0) {
                 const uint32_t shape[3] = {
@@ -54997,13 +54752,13 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .activation_kind = activation_kind, .rows = (uint32_t)route_rows, .dim = (uint32_t)inter_size,
             };
             antfly_metal_set_compute_pipeline(encoder, (runtime->moe_merged_gate_up_activation_pipeline));
-            termite_metal_bind_two_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_two_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, &activation, sizeof(activation));
             const size_t activation_total = route_rows * inter_size;
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_merged_gate_up_activation_pipeline, activation_total), 1, 1));
             runtime->mapped_moe_fused_gate_up_dispatches = termite_metal_u64_saturating_add(
                 runtime->mapped_moe_fused_gate_up_dispatches, 2);
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_up_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT]);
         } else {
             termite_metal_broadcast_f32_params broadcast = {0};
             broadcast.rank = 2u;
@@ -55013,12 +54768,12 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             broadcast.input_strides_for_out[0] = 0u;
             broadcast.input_strides_for_out[1] = 1u;
             antfly_metal_set_compute_pipeline(encoder, (runtime->broadcast_f32_pipeline));
-            termite_metal_bind_two_buffers(encoder, input, input_offset, runtime->moe_slot_route_output_buffer, 0, &broadcast, sizeof(broadcast));
+            termite_metal_bind_two_buffers(encoder, input, input_offset, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, &broadcast, sizeof(broadcast));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(route_rows * hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->broadcast_f32_pipeline, route_rows * hidden_size), 1, 1));
             runtime->mapped_moe_broadcast_dispatches = termite_metal_u64_saturating_add(
                 runtime->mapped_moe_broadcast_dispatches, 1);
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_route_output_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT]);
 
             termite_metal_linear_id_params gate = {
                 .rows = (uint32_t)route_rows, .in_dim = (uint32_t)hidden_size,
@@ -55027,7 +54782,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .expert_count = (uint32_t)num_experts, .reserved = 0,
             };
             antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
-            termite_metal_bind_four_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, gate_weight, weight_view_offsets[0], runtime->moe_slot_gate_buffer, 0, runtime->moe_route_ids_buffer, 0, &gate, sizeof(gate));
+            termite_metal_bind_four_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, gate_weight, weight_view_offsets[0], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, &gate, sizeof(gate));
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                     (inter_size + 7u) / 8u,
                     route_rows,
@@ -55040,15 +54795,15 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .expert_count = (uint32_t)num_experts, .reserved = 0,
             };
             [encoder setBuffer:up_weight offset:weight_view_offsets[1] atIndex:1];
-            [encoder setBuffer:runtime->moe_slot_up_buffer offset:0 atIndex:2];
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] offset:0 atIndex:2];
             [encoder setBytes:&up length:sizeof(up) atIndex:4];
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                     (inter_size + 7u) / 8u,
                     route_rows,
                     1), MTLSizeMake(64, 1, 1));
             id<MTLResource> gate_up_resources[2] = {
-                runtime->moe_slot_gate_buffer,
-                runtime->moe_slot_up_buffer,
+                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT],
+                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT],
             };
             termite_metal_concurrent_planned_dependency_barrier_resources(
                 runtime, encoder, encoder_owned, gate_up_resources, 2u);
@@ -55086,13 +54841,13 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .activation_kind = activation_kind, .rows = (uint32_t)route_rows, .dim = (uint32_t)inter_size,
             };
             antfly_metal_set_compute_pipeline(encoder, (runtime->activation_multiply_pipeline));
-            termite_metal_bind_three_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, runtime->moe_slot_gate_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_three_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &activation, sizeof(activation));
             const size_t activation_total = route_rows * inter_size;
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->activation_multiply_pipeline, activation_total), 1, 1));
             runtime->mapped_moe_split_gate_up_dispatches = termite_metal_u64_saturating_add(
                 runtime->mapped_moe_split_gate_up_dispatches, 3);
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_gate_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]);
         }
 
         if (runtime->active_stage_sample.roofline_enabled != 0) {
@@ -55140,7 +54895,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         antfly_metal_set_compute_pipeline(encoder, (use_a4b_specialized_id
             ? runtime->q4_0_id_a4b_down_pipeline
             : runtime->q4_0_id_pipeline));
-        termite_metal_bind_four_buffers(encoder, (merged_gate_up ? runtime->moe_slot_up_buffer : runtime->moe_slot_gate_buffer), 0, down_weight, weight_view_offsets[2], runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, &down, sizeof(down));
+        termite_metal_bind_four_buffers(encoder, (merged_gate_up ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] : runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]), 0, down_weight, weight_view_offsets[2], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, &down, sizeof(down));
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                 (hidden_size + 7u) / 8u,
                 route_rows,
@@ -55148,7 +54903,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         runtime->mapped_moe_down_dispatches = termite_metal_u64_saturating_add(
             runtime->mapped_moe_down_dispatches, 1);
         termite_metal_concurrent_planned_dependency_barrier_resource(
-            runtime, encoder, encoder_owned, runtime->moe_slot_route_output_buffer);
+            runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT]);
 
         if (runtime->active_stage_sample.roofline_enabled != 0) {
             const uint32_t shape[3] = {
@@ -55189,7 +54944,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             .dim = (uint32_t)hidden_size, .has_expert_scale = expert_scale_handle == NULL ? 0u : 1u,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_reduce_pipeline));
-        termite_metal_bind_five_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
+        termite_metal_bind_five_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT], 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
         const size_t reduce_total = rows * hidden_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(reduce_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_slot_reduce_pipeline, reduce_total), 1, 1));
         runtime->mapped_moe_reduce_dispatches = termite_metal_u64_saturating_add(
@@ -55349,17 +55104,6 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
     @autoreleasepool {
         id<MTLBuffer> logits_buffer = (__bridge id<MTLBuffer>)logits_handle;
         if (logits_offset > logits_buffer.length || logits_bytes > logits_buffer.length - logits_offset) return -6;
-        if (runtime->moe_route_capacity < route_bytes ||
-            runtime->moe_route_ids_buffer == nil ||
-            runtime->moe_route_weights_buffer == nil)
-        {
-            id<MTLBuffer> ids = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> weights = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (ids == nil || weights == nil) return -7;
-            runtime->moe_route_ids_buffer = ids;
-            runtime->moe_route_weights_buffer = weights;
-            runtime->moe_route_capacity = route_bytes;
-        }
         const bool slot_map_available = !device_only &&
             runtime->moe_route_map_slots_pipeline != nil &&
             runtime->moe_expert_slot_map_buffers[layer_index] != nil &&
@@ -55371,22 +55115,9 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
             runtime->moe_expert_slot_map_buffers[layer_index] != nil &&
             runtime->moe_expert_slot_map_counts[layer_index] == num_experts;
         if (optimistic && !slot_map_available) return -7;
-        if ((slot_map_available || fold_route_map) &&
-            (runtime->moe_route_slot_capacity < route_bytes || runtime->moe_route_slots_buffer == nil))
-        {
-            id<MTLBuffer> slots = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (slots == nil) return -7;
-            runtime->moe_route_slots_buffer = slots;
-            runtime->moe_route_slot_capacity = route_bytes;
-        }
-        if ((slot_map_available || fold_route_map) &&
-            (runtime->moe_route_miss_rows_capacity < miss_rows_bytes || runtime->moe_route_miss_rows_buffer == nil))
-        {
-            id<MTLBuffer> misses = antfly_observe_metal_buffer([runtime->device newBufferWithLength:miss_rows_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (misses == nil) return -7;
-            runtime->moe_route_miss_rows_buffer = misses;
-            runtime->moe_route_miss_rows_capacity = miss_rows_bytes;
-        }
+        const bool map_routes = slot_map_available || fold_route_map;
+        if (!termite_metal_reserve_route_workspace(runtime, route_bytes,
+                map_routes ? route_bytes : 0, map_routes ? miss_rows_bytes : 0)) return -7;
 
         termite_metal_moe_route_select_params params = {
             .rows = (uint32_t)rows,
@@ -55429,11 +55160,11 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
                 )
             : runtime->moe_route_select_pipeline;
         antfly_metal_set_compute_pipeline(encoder, (route_select_pipeline));
-        termite_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, &params, sizeof(params));
+        termite_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT], 0, &params, sizeof(params));
         if (fold_route_map) {
             [encoder setBuffer:runtime->moe_expert_slot_map_buffers[layer_index] offset:0 atIndex:4];
-            [encoder setBuffer:runtime->moe_route_slots_buffer offset:0 atIndex:5];
-            [encoder setBuffer:runtime->moe_route_miss_rows_buffer offset:0 atIndex:6];
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_SLOTS_SLOT] offset:0 atIndex:5];
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT] offset:0 atIndex:6];
         }
         if (use_a4b_route_select_tg) {
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1u, 1u), MTLSizeMake(32u, 1u, 1u));
@@ -55461,10 +55192,10 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
             };
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             antfly_metal_set_compute_pipeline(encoder, (runtime->moe_route_map_slots_pipeline));
-            termite_metal_bind_three_buffers_only(encoder, runtime->moe_route_ids_buffer, 0, runtime->moe_expert_slot_map_buffers[layer_index], 0, runtime->moe_route_slots_buffer, 0);
+            termite_metal_bind_three_buffers_only(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, runtime->moe_expert_slot_map_buffers[layer_index], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_SLOTS_SLOT], 0);
             [encoder setBuffer:(optimistic
                     ? runtime->moe_checkpoint_layer_miss_buffer
-                    : runtime->moe_route_miss_rows_buffer)
+                    : runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT])
                          offset:(optimistic ? layer_index * sizeof(uint32_t) : 0)
                         atIndex:3];
             [encoder setBytes:&map_params length:sizeof(map_params) atIndex:4];
@@ -55485,14 +55216,14 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
             return -10;
         }
 
-        const uint32_t *ids = (const uint32_t *)runtime->moe_route_ids_buffer.contents;
-        const float *weights = (const float *)runtime->moe_route_weights_buffer.contents;
+        const uint32_t *ids = (const uint32_t *)runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT].contents;
+        const float *weights = (const float *)runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT].contents;
         if (ids == NULL || weights == NULL) return -11;
         memcpy(output_route_ids, ids, route_count * sizeof(uint32_t));
         memcpy(output_route_weights, weights, route_count * sizeof(float));
         uint64_t misses = route_count;
         if (slot_map_available) {
-            const uint32_t *miss_rows = (const uint32_t *)runtime->moe_route_miss_rows_buffer.contents;
+            const uint32_t *miss_rows = (const uint32_t *)runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT].contents;
             if (miss_rows == NULL) return -11;
             misses = 0;
             for (size_t row = 0; row < rows; ++row) {
@@ -56513,6 +56244,10 @@ static int termite_metal_decode_runtime_typed_binary_dispatch(termite_metal_deco
     }
 }
 
+int antfly_metal_gelu_backward_ready(termite_metal_decode_runtime *runtime) {
+    return runtime != NULL && runtime->gelu_backward_pipeline != nil;
+}
+
 int antfly_metal_typed_gather_ready(termite_metal_decode_runtime *runtime) {
     return runtime != NULL && runtime->gather_typed_pipeline != nil;
 }
@@ -56561,19 +56296,29 @@ int termite_metal_decode_runtime_cast_typed_device(termite_metal_decode_runtime 
     }
 }
 
+// Cold admission and the actual producer call this same bound before allocation.
+size_t antfly_metal_vision_qkv_bank_bytes(size_t batch, size_t rows, size_t heads, size_t dim, size_t *padded_rows) {
+    if (batch == 0 || batch > ANTFLY_VISION_QKV_MAX_BATCH ||
+        rows < ANTFLY_VISION_QKV_MIN_ROWS || rows > ANTFLY_VISION_QKV_MAX_ROWS ||
+        (heads != 12 && heads != 16) || dim != ANTFLY_VISION_QKV_HEAD_DIM) return 0;
+    const size_t padded = (rows + ANTFLY_VISION_QKV_ROW_TILE - 1) / ANTFLY_VISION_QKV_ROW_TILE * ANTFLY_VISION_QKV_ROW_TILE;
+    if (padded_rows != NULL) *padded_rows = padded;
+    return batch * padded * heads * dim * ANTFLY_VISION_QKV_PLANES * sizeof(uint16_t);
+}
+
 // At most two command buffers may own packed vision storage. Reusing within
 // one buffer is ordered by the compute encoder; a submitted peer gets a
 // separate slot. Growth in an encoded buffer declines to the original SDPA.
 static id<MTLBuffer> termite_metal_lightonocr3_vision_workspace(termite_metal_decode_runtime *r,
                                                                 id<MTLCommandBuffer> cb, size_t bytes) {
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         if (r->lightonocr3_vision_pack_owners[i] == cb) {
             return r->lightonocr3_vision_pack_buffers[i].length >= bytes
                        ? r->lightonocr3_vision_pack_buffers[i]
                        : nil;
         }
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         id<MTLCommandBuffer> owner = r->lightonocr3_vision_pack_owners[i];
         if (owner != nil && (owner == r->active_frame_cb || owner == r->submitted_frame_cb ||
                              owner.status < MTLCommandBufferStatusCompleted))
@@ -56605,7 +56350,7 @@ static void termite_metal_release_lightonocr3_vision_frame(termite_metal_decode_
                                                            id<MTLCommandBuffer> cb) {
     if (r == NULL || cb == nil)
         return;
-    for (size_t i = 0; i < 2; i++)
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; i++)
         if (r->lightonocr3_vision_pack_owners[i] == cb) {
             if (!r->lighton_vision_workspace_keep) r->lightonocr3_vision_pack_buffers[i] = nil;
             r->lightonocr3_vision_pack_owners[i] = nil;
@@ -56614,13 +56359,13 @@ static void termite_metal_release_lightonocr3_vision_frame(termite_metal_decode_
 int termite_metal_decode_runtime_clear_lightonocr3_vision_workspace(termite_metal_decode_runtime *r) {
     if (r == NULL || r->active_frame_cb != nil || r->submitted_frame_cb != nil)
         return -1;
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         id<MTLCommandBuffer> owner = r->lightonocr3_vision_pack_owners[i];
         if (owner != nil && owner.status >= MTLCommandBufferStatusEnqueued &&
             owner.status < MTLCommandBufferStatusCompleted)
             return -2;
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         r->lightonocr3_vision_pack_buffers[i] = nil;
         r->lightonocr3_vision_pack_owners[i] = nil;
     }
@@ -56731,8 +56476,8 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             : runtime->sdpa_f32_vision_hd64_flash_q32_pipeline;
         // Qwen full-page vision can exceed 4096 patches before spatial merging.
         const BOOL use_vision_hd64_flash_q32 = bias_mode == 0u && has_mask == 0u && layout == 1u &&
-            head_dim == 64u && seq_len > 256u &&
-            (seq_len <= 4096u || (qwen3vl_vision_flash == 1u && seq_len <= 16384u)) &&
+            head_dim == ANTFLY_VISION_QKV_HEAD_DIM && seq_len >= ANTFLY_VISION_QKV_MIN_ROWS &&
+            (seq_len <= 4096u || (qwen3vl_vision_flash == 1u && seq_len <= ANTFLY_VISION_QKV_MAX_ROWS)) &&
             vision_flash_q32 != nil &&
             vision_flash_q32.threadExecutionWidth == 32u &&
             vision_flash_q32.maxTotalThreadsPerThreadgroup >= 256u &&
@@ -56779,9 +56524,10 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         // Optional packed TensorOps retains the same half Q/K/V/probability
         // tiles and F32 accumulation/output as the original Qwen vision flash.
         id<MTLBuffer> vision_packed = nil;
-        const size_t vision_padded = (seq_len + 127u) / 128u * 128u;
+        size_t vision_padded = 0;
+        const size_t vision_bank_bytes = antfly_metal_vision_qkv_bank_bytes(batch, seq_len, num_heads, head_dim, &vision_padded);
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 1u &&
-            batch <= 4 && (num_heads == 12 || num_heads == 16) && termite_metal_lightonocr3_fast_projections(runtime) &&
+            vision_bank_bytes != 0 && termite_metal_lightonocr3_fast_projections(runtime) &&
             !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_MPP")) &&
             !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_MPP")) &&
             runtime->lightonocr3_vision_pack_pipeline != nil && runtime->lightonocr3_vision_mpp_pipeline != nil &&
@@ -56794,8 +56540,7 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             q_buffer != output_buffer &&
             k_buffer != output_buffer &&
             v_buffer != output_buffer) {
-            vision_packed = termite_metal_lightonocr3_vision_workspace(runtime,command_buffer,
-                3u * batch * num_heads * vision_padded * 64u * sizeof(uint16_t));
+            vision_packed = termite_metal_lightonocr3_vision_workspace(runtime, command_buffer, vision_bank_bytes);
         }
         if (vision_packed != nil) { pipeline=runtime->lightonocr3_vision_mpp_pipeline;params.reserved1=(uint32_t)vision_padded; }
         const size_t bias_bytes = bias_mode != 0u
@@ -56817,7 +56562,7 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         id<MTLComputeCommandEncoder> encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &encoder_owned);
         if (encoder == nil) return -15;
         if (vision_packed != nil) {
-            const size_t count=batch*num_heads*vision_padded*64u;
+            const size_t count=batch*num_heads*vision_padded*ANTFLY_VISION_QKV_HEAD_DIM;
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_vision_pack_pipeline));
             [encoder setBuffer:q_buffer offset:q_offset atIndex:0];[encoder setBuffer:k_buffer offset:k_offset atIndex:1];
@@ -57725,54 +57470,42 @@ int termite_metal_decode_runtime_segment_training_attention_flash_v1(
     }
 }
 
-// Pick capacities for these five visible planes before creating any
-// buffers. The MPS implementation's internal storage is not part of this plan.
-enum { TERMITE_DEBERTA_MPS_SCRATCH_PLANES = 5 };
+// All five F32 ranges are live at the first two MPS products. The relative
+// score and packed relative-key ranges are reused for the reverse product.
+enum { relative_cc, relative_scores, relative_q, relative_k, relative_keys, relative_plane_count };
 
-static bool termite_metal_deberta_attention_scratch_plan(
-    const termite_metal_decode_runtime *runtime, const size_t *slots, const size_t *bytes,
-    size_t budget, size_t *capacities
+static bool antfly_metal_relative_attention_workspace(
+    termite_metal_decode_runtime *runtime, const size_t sizes[relative_plane_count],
+    size_t budget, size_t offsets[relative_plane_count]
 ) {
-    size_t exact_peak = 0;
-    size_t growth_peak = 0;
-    bool growth_fits = true;
-    for (size_t i = 0; i < TERMITE_DEBERTA_MPS_SCRATCH_PLANES; ++i) {
-        const size_t slot = slots[i];
-        const size_t current = runtime->graph_plan_buffers[slot] == nil ? 0 : runtime->graph_plan_capacities[slot];
-        const bool reuse = current >= bytes[i];
-        const size_t exact = reuse ? current : bytes[i];
-        const size_t growth = termite_metal_graph_plan_slot_capacity(runtime, slot, bytes[i]);
-        const size_t overlap = reuse ? 0 : current;
-        if (!termite_metal_size_add(exact_peak, overlap, &exact_peak) ||
-            !termite_metal_size_add(exact_peak, exact, &exact_peak) || exact_peak > budget) return false;
-        growth_fits = growth_fits &&
-            termite_metal_size_add(growth_peak, overlap, &growth_peak) &&
-            termite_metal_size_add(growth_peak, growth, &growth_peak) && growth_peak <= budget;
-        capacities[i] = growth;
+    size_t bytes = 0;
+    for (size_t i = 0; i < relative_plane_count; ++i) {
+        offsets[i] = termite_metal_align_forward_size(bytes, 256);
+        if (!termite_metal_size_add(offsets[i], sizes[i], &bytes)) return false;
     }
-    if (!growth_fits) {
-        for (size_t i = 0; i < TERMITE_DEBERTA_MPS_SCRATCH_PLANES; ++i) {
-            const size_t slot = slots[i];
-            const size_t current = runtime->graph_plan_buffers[slot] == nil ? 0 : runtime->graph_plan_capacities[slot];
-            capacities[i] = MAX(current, bytes[i]);
-        }
-    }
+    const size_t slot = ANTFLY_METAL_RELATIVE_ATTENTION_WORKSPACE_SLOT;
+    const size_t current = runtime->graph_plan_capacities[slot];
+    if (current > budget) return false;
+    if (current >= bytes) return true;
+    // Growth retains the old bank until its last command completes.
+    const size_t available = MIN(budget - current, runtime->device.maxBufferLength);
+    if (bytes > available) return false;
+    size_t capacity = termite_metal_graph_plan_slot_capacity(runtime, slot, bytes);
+    if (capacity > available) capacity = bytes;
+    size_t grown = 0, reused = 0;
+    if (!termite_metal_graph_plan_publish_capacities(runtime, &slot, &capacity, 1, &grown, &reused)) return false;
+    runtime->graph_plan_allocations += grown;
+    runtime->graph_plan_count += grown;
     return true;
 }
 
-static bool termite_metal_deberta_attention_reserve_scratch(
-    termite_metal_decode_runtime *runtime, const size_t *slots, const size_t *capacities
-) {
-    size_t grown = 0;
-    size_t reused = 0;
-    if (!termite_metal_graph_plan_publish_capacities(runtime, slots, capacities, TERMITE_DEBERTA_MPS_SCRATCH_PLANES, &grown, &reused))
-        return false;
-    if (grown != 0) {
-        runtime->graph_plan_allocations += grown;
-        runtime->graph_plan_reuses += reused;
-        runtime->graph_plan_count += 1;
-    }
-    return true;
+// Validate exactly the layout indexed by the uint-based relative attention shaders.
+static bool antfly_relative_mask_bytes(uint32_t layout, size_t batch, size_t heads, size_t seq, size_t *bytes) {
+    size_t count = 1;
+    if (layout > 2u) return false;
+    if (layout != 0u && __builtin_mul_overflow(batch, seq, &count)) return false;
+    if (layout == 2u && (__builtin_mul_overflow(count, heads, &count) || __builtin_mul_overflow(count, seq, &count))) return false;
+    return count <= UINT32_MAX && !__builtin_mul_overflow(count, sizeof(float), bytes);
 }
 
 int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
@@ -57802,8 +57535,10 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
 ) {
     if (runtime == NULL || q_handle == NULL || k_handle == NULL || v_handle == NULL || q_r_handle == NULL || k_r_handle == NULL || output_handle == NULL) return -1;
     if (runtime->disentangled_relative_attention_f32_pipeline == nil) return -2;
-    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || relative_count == 0 || has_mask > 1u) return -3;
+    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || relative_count == 0) return -3;
     if (has_mask != 0u && mask_handle == NULL) return -4;
+    size_t mask_bytes;
+    if (!antfly_relative_mask_bytes(has_mask, batch, num_heads, seq_len, &mask_bytes)) return -3;
     if (batch > UINT32_MAX || seq_len > UINT32_MAX || num_heads > UINT32_MAX || head_dim > UINT32_MAX) return -5;
     if (batch > SIZE_MAX / seq_len || num_heads > SIZE_MAX / head_dim) return -6;
     if (seq_len > SIZE_MAX / 2u) return -8;
@@ -57841,7 +57576,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
         if (q_r_offset + rel_bytes > q_r_buffer.length || k_r_offset + rel_bytes > k_r_buffer.length) return -12;
         if (has_relative_index && relative_index_offset + rel_len * sizeof(float) > relative_index_buffer.length) return -12;
         if (output_offset + bytes > output_buffer.length) return -13;
-        if (has_mask != 0u && mask_offset + batch * seq_len * sizeof(float) > mask_buffer.length) return -14;
+        if (mask_offset > mask_buffer.length || mask_bytes > mask_buffer.length - mask_offset) return -14;
         termite_metal_disentangled_relative_attention_f32_params params = {
             .batch = (uint32_t)batch,
             .seq_len = (uint32_t)seq_len,
@@ -57874,7 +57609,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
             termite_metal_planned_range_make(q_r_buffer, q_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -16) != 0 ||
             termite_metal_planned_range_make(k_r_buffer, k_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[4], -16) != 0 ||
             termite_metal_planned_range_make(relative_index_buffer, relative_index_offset, has_relative_index ? rel_len * sizeof(float) : sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[5], -16) != 0 ||
-            termite_metal_planned_range_make(mask_buffer, mask_offset, has_mask != 0u ? batch * seq_len * sizeof(float) : sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[6], -16) != 0 ||
+            termite_metal_planned_range_make(mask_buffer, mask_offset, mask_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[6], -16) != 0 ||
             termite_metal_planned_range_make(output_buffer, output_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[7], -16) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 8, -16) != 0)
         {
@@ -57916,31 +57651,16 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                 termite_metal_size_mul(relative_score_count, sizeof(float), &relative_score_bytes);
             if (mps_shape_bytes_valid)
             {
-                const size_t mps_slots[TERMITE_DEBERTA_MPS_SCRATCH_PLANES] = {
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_Q_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_K_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_REL_SLOT,
+                const size_t sizes[relative_plane_count] = {
+                    [relative_cc] = cc_score_bytes, [relative_scores] = relative_score_bytes,
+                    [relative_q] = packed_token_bytes, [relative_k] = packed_token_bytes,
+                    [relative_keys] = packed_relative_bytes,
                 };
-                const size_t mps_bytes[TERMITE_DEBERTA_MPS_SCRATCH_PLANES] = {
-                    cc_score_bytes,
-                    relative_score_bytes,
-                    packed_token_bytes,
-                    packed_token_bytes,
-                    packed_relative_bytes,
-                };
-                size_t capacities[TERMITE_DEBERTA_MPS_SCRATCH_PLANES];
-                if (termite_metal_deberta_attention_scratch_plan(runtime, mps_slots, mps_bytes, mps_attention_scratch_max_bytes, capacities) &&
-                    termite_metal_decode_runtime_cached_deberta_mps_mm(runtime, seq_len, relative_count, head_dim) &&
-                    termite_metal_deberta_attention_reserve_scratch(runtime, mps_slots, capacities))
+                size_t offsets[relative_plane_count];
+                if (termite_metal_decode_runtime_cached_deberta_mps_mm(runtime, seq_len, relative_count, head_dim) &&
+                    antfly_metal_relative_attention_workspace(runtime, sizes, mps_attention_scratch_max_bytes, offsets))
                 {
-                    id<MTLBuffer> cc_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT];
-                    id<MTLBuffer> c2p_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT];
-                    id<MTLBuffer> p2c_buffer = c2p_buffer;
-                    id<MTLBuffer> packed_q_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_Q_SLOT];
-                    id<MTLBuffer> packed_k_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_K_SLOT];
-                    id<MTLBuffer> packed_relative_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_REL_SLOT];
+                    id<MTLBuffer> workspace = runtime->graph_plan_buffers[ANTFLY_METAL_RELATIVE_ATTENTION_WORKSPACE_SLOT];
 
                     termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
                     BOOL pack_encoder_owned = YES;
@@ -57950,9 +57670,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     [pack_encoder setBuffer:q_buffer offset:q_offset atIndex:0];
                     [pack_encoder setBuffer:k_buffer offset:k_offset atIndex:1];
                     [pack_encoder setBuffer:k_r_buffer offset:k_r_offset atIndex:2];
-                    [pack_encoder setBuffer:packed_q_buffer offset:0 atIndex:3];
-                    [pack_encoder setBuffer:packed_k_buffer offset:0 atIndex:4];
-                    [pack_encoder setBuffer:packed_relative_buffer offset:0 atIndex:5];
+                    [pack_encoder setBuffer:workspace offset:offsets[relative_q] atIndex:3];
+                    [pack_encoder setBuffer:workspace offset:offsets[relative_k] atIndex:4];
+                    [pack_encoder setBuffer:workspace offset:offsets[relative_keys] atIndex:5];
                     [pack_encoder setBytes:&params length:sizeof(params) atIndex:6];
                     const size_t pack_count = total > packed_relative_count ? total : packed_relative_count;
                     antfly_metal_dispatch_threads(pack_encoder, MTLSizeMake(pack_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_attention_pack_f32_pipeline, pack_count), 1, 1));
@@ -57982,12 +57702,12 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                                                                                                     rowBytes:relative_count * sizeof(float)
                                                                                                  matrixBytes:seq_len * relative_count * sizeof(float)
                                                                                                     dataType:MPSDataTypeFloat32];
-                    MPSMatrix *packed_q = [[MPSMatrix alloc] initWithBuffer:packed_q_buffer offset:0 descriptor:token_desc];
-                    MPSMatrix *packed_k = [[MPSMatrix alloc] initWithBuffer:packed_k_buffer offset:0 descriptor:token_desc];
-                    MPSMatrix *packed_relative = [[MPSMatrix alloc] initWithBuffer:packed_relative_buffer offset:0 descriptor:relative_desc];
-                    MPSMatrix *cc = [[MPSMatrix alloc] initWithBuffer:cc_buffer offset:0 descriptor:cc_desc];
-                    MPSMatrix *c2p = [[MPSMatrix alloc] initWithBuffer:c2p_buffer offset:0 descriptor:relative_score_desc];
-                    MPSMatrix *p2c = [[MPSMatrix alloc] initWithBuffer:p2c_buffer offset:0 descriptor:relative_score_desc];
+                    MPSMatrix *packed_q = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_q] descriptor:token_desc];
+                    MPSMatrix *packed_k = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_k] descriptor:token_desc];
+                    MPSMatrix *packed_relative = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_keys] descriptor:relative_desc];
+                    MPSMatrix *cc = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_cc] descriptor:cc_desc];
+                    MPSMatrix *c2p = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_scores] descriptor:relative_score_desc];
+                    MPSMatrix *p2c = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_scores] descriptor:relative_score_desc];
                     if (packed_q == nil || packed_k == nil || packed_relative == nil || cc == nil || c2p == nil || p2c == nil) return -16;
                     runtime->deberta_cc_mps_mm.batchStart = 0;
                     runtime->deberta_cc_mps_mm.batchSize = batch_heads;
@@ -58000,8 +57720,8 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     id<MTLComputeCommandEncoder> accumulate_encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &accumulate_encoder_owned);
                     if (accumulate_encoder == nil) return -16;
                     antfly_metal_set_compute_pipeline(accumulate_encoder, (runtime->deberta_relative_score_accumulate_f32_pipeline));
-                    [accumulate_encoder setBuffer:cc_buffer offset:0 atIndex:0];
-                    [accumulate_encoder setBuffer:c2p_buffer offset:0 atIndex:1];
+                    [accumulate_encoder setBuffer:workspace offset:offsets[relative_cc] atIndex:0];
+                    [accumulate_encoder setBuffer:workspace offset:offsets[relative_scores] atIndex:1];
                     [accumulate_encoder setBuffer:relative_index_buffer offset:relative_index_offset atIndex:2];
                     [accumulate_encoder setBytes:&params length:sizeof(params) atIndex:3];
                     antfly_metal_dispatch_threads(accumulate_encoder, MTLSizeMake(cc_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_accumulate_f32_pipeline, cc_score_count), 1, 1));
@@ -58015,9 +57735,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     [relative_pack_encoder setBuffer:q_buffer offset:q_offset atIndex:0];
                     [relative_pack_encoder setBuffer:k_buffer offset:k_offset atIndex:1];
                     [relative_pack_encoder setBuffer:q_r_buffer offset:q_r_offset atIndex:2];
-                    [relative_pack_encoder setBuffer:packed_q_buffer offset:0 atIndex:3];
-                    [relative_pack_encoder setBuffer:packed_k_buffer offset:0 atIndex:4];
-                    [relative_pack_encoder setBuffer:packed_relative_buffer offset:0 atIndex:5];
+                    [relative_pack_encoder setBuffer:workspace offset:offsets[relative_q] atIndex:3];
+                    [relative_pack_encoder setBuffer:workspace offset:offsets[relative_k] atIndex:4];
+                    [relative_pack_encoder setBuffer:workspace offset:offsets[relative_keys] atIndex:5];
                     [relative_pack_encoder setBytes:&params length:sizeof(params) atIndex:6];
                     antfly_metal_dispatch_threads(relative_pack_encoder, MTLSizeMake(packed_relative_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_attention_pack_f32_pipeline, packed_relative_count), 1, 1));
                     termite_metal_end_scoped_compute_encoder(relative_pack_encoder, relative_pack_encoder_owned);
@@ -58027,9 +57747,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     id<MTLComputeCommandEncoder> softmax_encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &softmax_encoder_owned);
                     if (softmax_encoder == nil) return -16;
                     antfly_metal_set_compute_pipeline(softmax_encoder, (runtime->deberta_relative_score_softmax_pv_f32_pipeline));
-                    [softmax_encoder setBuffer:cc_buffer offset:0 atIndex:0];
-                    [softmax_encoder setBuffer:c2p_buffer offset:0 atIndex:1];
-                    [softmax_encoder setBuffer:p2c_buffer offset:0 atIndex:2];
+                    [softmax_encoder setBuffer:workspace offset:offsets[relative_cc] atIndex:0];
+                    [softmax_encoder setBuffer:workspace offset:offsets[relative_scores] atIndex:1];
+                    [softmax_encoder setBuffer:workspace offset:offsets[relative_scores] atIndex:2];
                     [softmax_encoder setBuffer:v_buffer offset:v_offset atIndex:3];
                     [softmax_encoder setBuffer:mask_buffer offset:mask_offset atIndex:4];
                     [softmax_encoder setBuffer:output_buffer offset:output_offset atIndex:5];
@@ -58045,7 +57765,6 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
             }
         }
         if (mps_attention_requested) runtime->deberta_attention_gemm_fallbacks += 1;
-        const BOOL gemm_attention_requested = false;
         const BOOL flash4_attention_requested = !force_scalar && !force_tg &&
             getenv("TERMITE_METAL_DISABLE_DEBERTA_FLASH_ATTENTION") == NULL &&
             seq_len <= 512 && head_dim <= 256;
@@ -58073,70 +57792,6 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
             runtime->deberta_attention_flash_calls += 1;
             termite_metal_end_scoped_compute_encoder(flash_encoder, flash_encoder_owned);
             return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -17);
-        }
-        if (gemm_attention_requested &&
-            runtime->deberta_relative_score_gemm_f32_pipeline != nil &&
-            runtime->deberta_relative_score_softmax_pv_f32_pipeline != nil &&
-            seq_len <= 1024 &&
-            head_dim <= 1024)
-        {
-            const size_t rel_score_count = batch * num_heads * seq_len * rel_len;
-            const size_t cc_score_count = batch * num_heads * seq_len * seq_len;
-            if (rel_score_count <= SIZE_MAX / sizeof(float) && cc_score_count <= SIZE_MAX / sizeof(float) &&
-                cc_score_count <= UINT32_MAX && rel_score_count <= UINT32_MAX) {
-                const size_t cc_score_bytes = cc_score_count * sizeof(float);
-                const size_t rel_score_bytes = rel_score_count * sizeof(float);
-                const size_t gemm_slots[3] = {
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_P2C_SCORE_SLOT,
-                };
-                const size_t gemm_bytes[3] = { cc_score_bytes, rel_score_bytes, rel_score_bytes };
-                if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, gemm_slots, gemm_bytes, 3) == 0) {
-                    id<MTLBuffer> cc_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT];
-                    id<MTLBuffer> c2p_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT];
-                    id<MTLBuffer> p2c_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_P2C_SCORE_SLOT];
-                    BOOL gemm_encoder_owned = YES;
-                    id<MTLComputeCommandEncoder> gemm_encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &gemm_encoder_owned);
-                    if (gemm_encoder == nil) return -16;
-                    termite_metal_deberta_relative_score_gemm_f32_params score_params = {
-                        .batch = (uint32_t)batch,
-                        .seq_len = (uint32_t)seq_len,
-                        .rel_len = (uint32_t)rel_len,
-                        .num_heads = (uint32_t)num_heads,
-                        .head_dim = (uint32_t)head_dim,
-                        .mode = 0,
-                        .reserved0 = 0,
-                        .reserved1 = 0,
-                    };
-                    antfly_metal_set_compute_pipeline(gemm_encoder, (runtime->deberta_relative_score_gemm_f32_pipeline));
-                    termite_metal_bind_five_buffers(gemm_encoder, q_buffer, q_offset, k_buffer, k_offset, q_r_buffer, q_r_offset, k_r_buffer, k_r_offset, cc_buffer, 0, &score_params, sizeof(score_params));
-                    antfly_metal_dispatch_threads(gemm_encoder, MTLSizeMake(cc_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_gemm_f32_pipeline, cc_score_count), 1, 1));
-                    score_params.mode = 1;
-                    [gemm_encoder setBuffer:c2p_buffer offset:0 atIndex:4];
-                    [gemm_encoder setBytes:&score_params length:sizeof(score_params) atIndex:5];
-                    antfly_metal_dispatch_threads(gemm_encoder, MTLSizeMake(rel_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_gemm_f32_pipeline, rel_score_count), 1, 1));
-                    score_params.mode = 2;
-                    [gemm_encoder setBuffer:p2c_buffer offset:0 atIndex:4];
-                    [gemm_encoder setBytes:&score_params length:sizeof(score_params) atIndex:5];
-                    antfly_metal_dispatch_threads(gemm_encoder, MTLSizeMake(rel_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_gemm_f32_pipeline, rel_score_count), 1, 1));
-                    antfly_metal_set_compute_pipeline(gemm_encoder, (runtime->deberta_relative_score_softmax_pv_f32_pipeline));
-                    [gemm_encoder setBuffer:cc_buffer offset:0 atIndex:0];
-                    [gemm_encoder setBuffer:c2p_buffer offset:0 atIndex:1];
-                    [gemm_encoder setBuffer:p2c_buffer offset:0 atIndex:2];
-                    [gemm_encoder setBuffer:v_buffer offset:v_offset atIndex:3];
-                    [gemm_encoder setBuffer:mask_buffer offset:mask_offset atIndex:4];
-                    [gemm_encoder setBuffer:output_buffer offset:output_offset atIndex:5];
-                    [gemm_encoder setBytes:&params length:sizeof(params) atIndex:6];
-                    const NSUInteger softmax_width = 64u;
-                    [gemm_encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16((seq_len + softmax_width) * sizeof(float)) atIndex:0];
-                    antfly_metal_dispatch_threadgroups(gemm_encoder, MTLSizeMake(seq_len, num_heads, batch), MTLSizeMake(softmax_width, 1, 1));
-                    runtime->deberta_attention_gemm_calls += 1;
-                    termite_metal_end_scoped_compute_encoder(gemm_encoder, gemm_encoder_owned);
-                    return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -17);
-                }
-            }
-            runtime->deberta_attention_gemm_fallbacks += 1;
         }
         if (force_tg &&
             runtime->disentangled_relative_attention_f32_tg_pipeline != nil &&
@@ -58751,7 +58406,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         dq_handle == NULL || dk_handle == NULL || dv_handle == NULL || dq_r_handle == NULL || dk_r_handle == NULL) return -1;
     if (runtime->disentangled_relative_attention_bwd_scores_f32_pipeline == nil || runtime->disentangled_relative_attention_bwd_dv_f32_pipeline == nil ||
         runtime->disentangled_relative_attention_bwd_dq_dk_f32_pipeline == nil || runtime->disentangled_relative_attention_bwd_dqr_dkr_f32_pipeline == nil) return -2;
-    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || has_mask > 1u) return -3;
+    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0) return -3;
+    size_t mask_bytes;
+    if (!antfly_relative_mask_bytes(has_mask, batch, num_heads, seq_len, &mask_bytes)) return -3;
     if (batch > UINT32_MAX || seq_len > UINT32_MAX || num_heads > UINT32_MAX || head_dim > UINT32_MAX) return -5;
     if (seq_len > SIZE_MAX / 2u) return -8;
     const size_t hidden = num_heads * head_dim;
@@ -58778,21 +58435,18 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         id<MTLBuffer> dk_r_buffer = (__bridge id<MTLBuffer>)dk_r_handle;
         id<MTLBuffer> mask_buffer = mask_handle == NULL ? nil : (__bridge id<MTLBuffer>)mask_handle;
         if (mask_buffer == nil) {
-            mask_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (mask_buffer == nil) return -18;
+            if (has_mask || runtime->optional_dummy_buffer == nil) return -18;
+            mask_buffer = runtime->optional_dummy_buffer;
+            mask_offset = 0;
         }
-        const size_t scratch_bytes_needed = score_count * sizeof(float);
-        if (runtime->attn_bwd_p_scratch == nil || runtime->attn_bwd_p_scratch_capacity < scratch_bytes_needed) {
-            runtime->attn_bwd_p_scratch = antfly_observe_metal_buffer([runtime->device newBufferWithLength:scratch_bytes_needed options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            runtime->attn_bwd_p_scratch_capacity = runtime->attn_bwd_p_scratch == nil ? 0 : scratch_bytes_needed;
-        }
-        if (runtime->attn_bwd_dscore_scratch == nil || runtime->attn_bwd_dscore_scratch_capacity < scratch_bytes_needed) {
-            runtime->attn_bwd_dscore_scratch = antfly_observe_metal_buffer([runtime->device newBufferWithLength:scratch_bytes_needed options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            runtime->attn_bwd_dscore_scratch_capacity = runtime->attn_bwd_dscore_scratch == nil ? 0 : scratch_bytes_needed;
-        }
-        id<MTLBuffer> p_scratch = runtime->attn_bwd_p_scratch;
-        id<MTLBuffer> dscore_scratch = runtime->attn_bwd_dscore_scratch;
-        if (p_scratch == nil || dscore_scratch == nil) return -18;
+        if (mask_offset > mask_buffer.length || mask_bytes > mask_buffer.length - mask_offset) return -14;
+        const size_t score_bytes = score_count * sizeof(float);
+        const size_t gradient_offset = termite_metal_align_forward_size(score_bytes, 256);
+        size_t workspace_bytes;
+        const size_t slot = ANTFLY_METAL_RELATIVE_GRADIENT_WORKSPACE_SLOT;
+        if (!termite_metal_size_add(gradient_offset, score_bytes, &workspace_bytes) ||
+            !termite_metal_reserve_exact_slots(runtime, &slot, &workspace_bytes, 1)) return -18;
+        id<MTLBuffer> workspace = runtime->graph_plan_buffers[slot];
 
         termite_metal_disentangled_relative_attention_f32_params params = {
             .batch = (uint32_t)batch, .seq_len = (uint32_t)seq_len, .num_heads = (uint32_t)num_heads,
@@ -58800,9 +58454,6 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         };
         const size_t bytes = total * sizeof(float);
         const size_t rel_bytes = rel_total * sizeof(float);
-        const size_t mask_bytes = has_mask != 0u ? batch * seq_len * sizeof(float) : sizeof(float);
-        const size_t score_bytes = score_count * sizeof(float);
-
         bool frame_owned = true;
         id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -15;
@@ -58817,8 +58468,8 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
                 termite_metal_planned_range_make(k_r_buffer, k_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[4], -16) != 0 ||
                 termite_metal_planned_range_make(mask_buffer, mask_offset, mask_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[5], -16) != 0 ||
                 termite_metal_planned_range_make(d_out_buffer, d_out_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[6], -16) != 0 ||
-                termite_metal_planned_range_make(p_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[7], -16) != 0 ||
-                termite_metal_planned_range_make(dscore_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[8], -16) != 0 ||
+                termite_metal_planned_range_make(workspace, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[7], -16) != 0 ||
+                termite_metal_planned_range_make(workspace, gradient_offset, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[8], -16) != 0 ||
                 termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, a, 9, -16) != 0) return -16;
             BOOL owned = YES;
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
@@ -58826,7 +58477,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_scores_f32_pipeline));
             [enc setBuffer:q_buffer offset:q_offset atIndex:0]; [enc setBuffer:k_buffer offset:k_offset atIndex:1]; [enc setBuffer:v_buffer offset:v_offset atIndex:2];
             [enc setBuffer:q_r_buffer offset:q_r_offset atIndex:3]; [enc setBuffer:k_r_buffer offset:k_r_offset atIndex:4]; [enc setBuffer:mask_buffer offset:mask_offset atIndex:5];
-            [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:6]; [enc setBuffer:p_scratch offset:0 atIndex:7]; [enc setBuffer:dscore_scratch offset:0 atIndex:8];
+            [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:6]; [enc setBuffer:workspace offset:0 atIndex:7]; [enc setBuffer:workspace offset:gradient_offset atIndex:8];
             [enc setBytes:&params length:sizeof(params) atIndex:9];
             const NSUInteger width = 64u;
             [enc setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16((2u * seq_len + width) * sizeof(float)) atIndex:0];
@@ -58838,7 +58489,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         // K2: dV[b,j,h,d] = sum_i p[b,h,i,j] dO[b,i,h,d].
         {
             termite_metal_planned_encoder_range a[3];
-            if (termite_metal_planned_range_make(p_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
+            if (termite_metal_planned_range_make(workspace, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
                 termite_metal_planned_range_make(d_out_buffer, d_out_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[1], -16) != 0 ||
                 termite_metal_planned_range_make(dv_buffer, dv_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[2], -16) != 0 ||
                 termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, a, 3, -16) != 0) return -16;
@@ -58846,7 +58497,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
             if (enc == nil) return -16;
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_dv_f32_pipeline));
-            [enc setBuffer:p_scratch offset:0 atIndex:0]; [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:1]; [enc setBuffer:dv_buffer offset:dv_offset atIndex:2];
+            [enc setBuffer:workspace offset:0 atIndex:0]; [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:1]; [enc setBuffer:dv_buffer offset:dv_offset atIndex:2];
             [enc setBytes:&params length:sizeof(params) atIndex:3];
             antfly_metal_dispatch_threads(enc, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->disentangled_relative_attention_bwd_dv_f32_pipeline, total), 1, 1));
             termite_metal_end_scoped_compute_encoder(enc, owned);
@@ -58857,7 +58508,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             size_t out_offset = mode == 0u ? dq_offset : dk_offset;
             termite_metal_disentangled_relative_attention_f32_params mp = params; mp.reserved0 = mode;
             termite_metal_planned_encoder_range a[6];
-            if (termite_metal_planned_range_make(dscore_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
+            if (termite_metal_planned_range_make(workspace, gradient_offset, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
                 termite_metal_planned_range_make(q_buffer, q_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[1], -16) != 0 ||
                 termite_metal_planned_range_make(k_buffer, k_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[2], -16) != 0 ||
                 termite_metal_planned_range_make(q_r_buffer, q_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[3], -16) != 0 ||
@@ -58868,7 +58519,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
             if (enc == nil) return -16;
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_dq_dk_f32_pipeline));
-            [enc setBuffer:dscore_scratch offset:0 atIndex:0]; [enc setBuffer:q_buffer offset:q_offset atIndex:1]; [enc setBuffer:k_buffer offset:k_offset atIndex:2];
+            [enc setBuffer:workspace offset:gradient_offset atIndex:0]; [enc setBuffer:q_buffer offset:q_offset atIndex:1]; [enc setBuffer:k_buffer offset:k_offset atIndex:2];
             [enc setBuffer:q_r_buffer offset:q_r_offset atIndex:3]; [enc setBuffer:k_r_buffer offset:k_r_offset atIndex:4]; [enc setBuffer:out_buffer offset:out_offset atIndex:5];
             [enc setBytes:&mp length:sizeof(mp) atIndex:6];
             antfly_metal_dispatch_threads(enc, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->disentangled_relative_attention_bwd_dq_dk_f32_pipeline, total), 1, 1));
@@ -58877,7 +58528,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         // K4: dQ_r / dK_r (gather over batch + Toeplitz diagonal).
         {
             termite_metal_planned_encoder_range a[5];
-            if (termite_metal_planned_range_make(dscore_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
+            if (termite_metal_planned_range_make(workspace, gradient_offset, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
                 termite_metal_planned_range_make(q_buffer, q_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[1], -16) != 0 ||
                 termite_metal_planned_range_make(k_buffer, k_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[2], -16) != 0 ||
                 termite_metal_planned_range_make(dq_r_buffer, dq_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[3], -16) != 0 ||
@@ -58887,7 +58538,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
             if (enc == nil) return -16;
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_dqr_dkr_f32_pipeline));
-            termite_metal_bind_five_buffers(enc, dscore_scratch, 0, q_buffer, q_offset, k_buffer, k_offset, dq_r_buffer, dq_r_offset, dk_r_buffer, dk_r_offset, &params, sizeof(params));
+            termite_metal_bind_five_buffers(enc, workspace, gradient_offset, q_buffer, q_offset, k_buffer, k_offset, dq_r_buffer, dq_r_offset, dk_r_buffer, dk_r_offset, &params, sizeof(params));
             antfly_metal_dispatch_threads(enc, MTLSizeMake(rel_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->disentangled_relative_attention_bwd_dqr_dkr_f32_pipeline, rel_total), 1, 1));
             termite_metal_end_scoped_compute_encoder(enc, owned);
         }
@@ -59638,6 +59289,11 @@ int termite_metal_decode_runtime_dot_general_rank1_f32_device(
     }
 }
 
+bool antfly_metal_lora_branch_available(termite_metal_decode_runtime *runtime, bool mask, bool scale) {
+    return runtime != NULL && runtime->lora_after_a_f32_pipeline != nil && runtime->lora_finish_f32_pipeline != nil &&
+           (!mask || runtime->multiply_pipeline != nil) && (!scale || runtime->scale_pipeline != nil);
+}
+
 int termite_metal_decode_runtime_lora_linear_f32_device(
     termite_metal_decode_runtime *runtime,
     void *input_handle,
@@ -59743,6 +59399,14 @@ int termite_metal_decode_runtime_lora_linear_f32_device(
         termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
         return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -9);
     }
+}
+
+bool antfly_metal_lora_gradient_ready(termite_metal_decode_runtime *runtime, bool rank1, bool b_only, bool transpose) {
+    if (runtime == NULL || (transpose && runtime->transpose_f32_pipeline == nil)) return false;
+    if (b_only) return runtime->lora_grad_b_transposed_f32_pipeline != nil && runtime->lora_grad_after_a_f32_pipeline != nil;
+    if (runtime->lora_grad_a_f32_pipeline == nil) return false;
+    return rank1 ? runtime->lora_rank1_grad_b_after_a_f32_pipeline != nil :
+        runtime->lora_grad_b_f32_pipeline != nil && runtime->lora_grad_after_a_f32_pipeline != nil;
 }
 
 int termite_metal_decode_runtime_lora_backward_f32_device(
@@ -60907,24 +60571,62 @@ int termite_metal_decode_runtime_training_sumsq_many_f32(
 // into a private `stats` scratch; kernel 2 (one thread per column) reduces
 // dgamma/dbeta over all rows using `stats`. A buffer barrier orders the RAW on
 // stats. Properly occupied (no 1-thread-per-item serialization).
+size_t antfly_metal_norm_gradient_workspace_bytes(termite_metal_decode_runtime *runtime, size_t rows, size_t hidden_size) {
+    if (runtime == NULL || runtime->layer_norm_bwd_dx_pipeline == nil || runtime->layer_norm_bwd_dgdb_pipeline == nil ||
+        rows == 0 || hidden_size == 0 || rows > UINT32_MAX - 2u || hidden_size > UINT32_MAX / (rows + 2u)) return 0;
+    const size_t chunks = (rows + 63u) / 64u;
+    const size_t stats_bytes = rows * 2u * sizeof(float);
+    if (chunks <= 4u || runtime->layer_norm_bwd_dgdb_partial_pipeline == nil ||
+        runtime->layer_norm_bwd_dgdb_reduce_pipeline == nil) return stats_bytes;
+    size_t partial_bytes, total;
+    return termite_metal_size_mul3(chunks, hidden_size, 2u * sizeof(float), &partial_bytes) &&
+        termite_metal_size_add(termite_metal_align_forward_size(stats_bytes, 256u), partial_bytes, &total) ? total : 0;
+}
+
 int termite_metal_decode_runtime_layer_norm_backward_f32(
     termite_metal_decode_runtime *runtime,
     void *input_handle, size_t input_offset,
     void *gamma_handle, size_t gamma_offset,
     void *dy_handle, size_t dy_offset,
     void *output_handle, size_t output_offset,
+    void *workspace_handle, size_t workspace_offset, size_t assigned_bytes,
     size_t rows, size_t hidden_size, float eps
 ) {
     if (runtime == NULL || input_handle == NULL || gamma_handle == NULL || dy_handle == NULL || output_handle == NULL) return -1;
     if (runtime->layer_norm_bwd_dx_pipeline == nil || runtime->layer_norm_bwd_dgdb_pipeline == nil) return -2;
-    if (rows == 0 || hidden_size == 0 || rows > UINT32_MAX || hidden_size > UINT32_MAX) return -3;
+    if (rows == 0 || hidden_size == 0 || rows > UINT32_MAX - 2u || hidden_size > UINT32_MAX / (rows + 2u)) return -3;
     @autoreleasepool {
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> gamma_buffer = (__bridge id<MTLBuffer>)gamma_handle;
         id<MTLBuffer> dy_buffer = (__bridge id<MTLBuffer>)dy_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        id<MTLBuffer> stats = antfly_observe_metal_buffer_purpose([runtime->device newBufferWithLength:rows * 2u * sizeof(float) options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED, ANTFLY_PURPOSE_COMMAND_WORKSPACE);
-        if (stats == nil) return -4;
+        const size_t input_bytes = rows * hidden_size * sizeof(float);
+        const size_t gamma_bytes = hidden_size * sizeof(float);
+        const size_t output_bytes = input_bytes + 2u * gamma_bytes;
+        if (input_offset > input_buffer.length || input_bytes > input_buffer.length - input_offset ||
+            dy_offset > dy_buffer.length || input_bytes > dy_buffer.length - dy_offset ||
+            gamma_offset > gamma_buffer.length || gamma_bytes > gamma_buffer.length - gamma_offset ||
+            output_offset > output_buffer.length || output_bytes > output_buffer.length - output_offset) return -3;
+        const uint32_t chunks = (uint32_t)((rows + 63u) / 64u);
+        const size_t stats_bytes = rows * 2u * sizeof(float);
+        const size_t partial_offset = termite_metal_align_forward_size(stats_bytes, 256u);
+        const size_t slot = ANTFLY_METAL_NORM_GRADIENT_WORKSPACE_SLOT;
+        size_t workspace_bytes = antfly_metal_norm_gradient_workspace_bytes(runtime, rows, hidden_size);
+        if (workspace_bytes == 0) return -4;
+        bool partial = workspace_bytes != stats_bytes;
+        id<MTLBuffer> workspace;
+        if (workspace_handle != NULL) {
+            workspace = (__bridge id<MTLBuffer>)workspace_handle;
+            if (workspace_offset % sizeof(float) != 0 || assigned_bytes < workspace_bytes ||
+                workspace_offset > workspace.length || assigned_bytes > workspace.length - workspace_offset) return -4;
+        } else {
+            if (!termite_metal_reserve_exact_slots(runtime, &slot, &workspace_bytes, 1)) {
+                if (!partial || !termite_metal_reserve_exact_slots(runtime, &slot, &stats_bytes, 1)) return -4;
+                partial = false;
+                workspace_bytes = stats_bytes;
+            }
+            workspace = runtime->graph_plan_buffers[slot];
+        }
 
         termite_metal_layer_norm_bwd_params params = {
             .hidden_size = (uint32_t)hidden_size,
@@ -60947,37 +60649,41 @@ int termite_metal_decode_runtime_layer_norm_backward_f32(
         bool frame_owned = true;
         id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -5;
-        id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
+        if (!frame_owned && workspace_handle == NULL && termite_metal_decode_runtime_retain_frame_resource(runtime, workspace) != 0) return -5;
+        termite_metal_planned_encoder_range accesses[5];
+        if (termite_metal_planned_range_make(input_buffer, input_offset, input_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -6) != 0 ||
+            termite_metal_planned_range_make(gamma_buffer, gamma_offset, gamma_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -6) != 0 ||
+            termite_metal_planned_range_make(dy_buffer, dy_offset, input_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -6) != 0 ||
+            termite_metal_planned_range_make(output_buffer, output_offset, output_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], -6) != 0 ||
+            termite_metal_planned_range_make(workspace, workspace_offset, workspace_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[4], -6) != 0 ||
+            termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 5, -6) != 0) return -6;
+        BOOL encoder_owned = YES;
+        id<MTLComputeCommandEncoder> encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_TAIL, &encoder_owned);
         if (encoder == nil) return -6;
 
         antfly_metal_set_compute_pipeline(encoder, (runtime->layer_norm_bwd_dx_pipeline));
-        termite_metal_bind_five_buffers(encoder, input_buffer, input_offset, gamma_buffer, gamma_offset, dy_buffer, dy_offset, output_buffer, output_offset, stats, 0, &params, sizeof(params));
+        termite_metal_bind_five_buffers(encoder, input_buffer, input_offset, gamma_buffer, gamma_offset, dy_buffer, dy_offset, output_buffer, output_offset, workspace, workspace_offset, &params, sizeof(params));
         [encoder setThreadgroupMemoryLength:256u * 2u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(width, 1, 1));
 
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        const uint32_t chunks = (uint32_t)((rows + 63u) / 64u);
-        id<MTLBuffer> partial = chunks > 4u && runtime->layer_norm_bwd_dgdb_partial_pipeline != nil &&
-                runtime->layer_norm_bwd_dgdb_reduce_pipeline != nil
-            ? antfly_observe_metal_buffer_purpose([runtime->device newBufferWithLength:(size_t)chunks * 2u * hidden_size * sizeof(float) options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED, ANTFLY_PURPOSE_COMMAND_WORKSPACE)
-            : nil;
-        if (partial != nil) {
+        if (partial) {
             antfly_metal_set_compute_pipeline(encoder, (runtime->layer_norm_bwd_dgdb_partial_pipeline));
-            termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, dy_buffer, dy_offset, stats, 0, partial, 0, &params, sizeof(params));
+            termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, dy_buffer, dy_offset, workspace, workspace_offset, workspace, workspace_offset + partial_offset, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size, chunks, 1), MTLSizeMake(width, 1, 1));
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             antfly_metal_set_compute_pipeline(encoder, (runtime->layer_norm_bwd_dgdb_reduce_pipeline));
-            termite_metal_bind_two_buffers(encoder, partial, 0, output_buffer, output_offset, &params, sizeof(params));
+            termite_metal_bind_two_buffers(encoder, workspace, workspace_offset + partial_offset, output_buffer, output_offset, &params, sizeof(params));
             [encoder setBytes:&chunks length:sizeof(chunks) atIndex:3];
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(width, 1, 1));
         } else {
             antfly_metal_set_compute_pipeline(encoder, (runtime->layer_norm_bwd_dgdb_pipeline));
-            termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, dy_buffer, dy_offset, stats, 0, output_buffer, output_offset, &params, sizeof(params));
+            termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, dy_buffer, dy_offset, workspace, workspace_offset, output_buffer, output_offset, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(width, 1, 1));
         }
 
-        [encoder endEncoding];
+        termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
         return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -10);
     }
 }
@@ -61298,12 +61004,8 @@ int termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
         if (output_offset + output_bytes > output_buffer.length) return -13;
         if (intermediate_elems > UINT32_MAX) return -14;
 
-        id<MTLBuffer> second_output_buffer = nil;
-        if (second_k != 1) {
-            second_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (second_output_buffer == nil) return -15;
-        }
-
+        // Each thread consumes the saved F32 dot at gid before replacing it
+        // with its GELU gradient at that same gid. No cross-thread reads.
         if (second_k != 1) {
             const int second_dot_rc = termite_metal_decode_runtime_dot_general_2d_f32_device(
                 runtime,
@@ -61315,8 +61017,8 @@ int termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
                 intermediate_size,
                 second_k,
                 second_rhs_contract_axis,
-                (__bridge void *)second_output_buffer,
-                0);
+                gelu_output_handle,
+                gelu_output_offset);
             if (second_dot_rc != 0) return -100 + second_dot_rc;
         }
 
@@ -61327,7 +61029,7 @@ int termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
         termite_metal_planned_encoder_range accesses[8];
         if (termite_metal_planned_range_make(first_lhs_buffer, first_lhs_offset, first_lhs_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -17) != 0 ||
             termite_metal_planned_range_make(first_rhs_buffer, first_rhs_offset, first_rhs_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -17) != 0 ||
-            termite_metal_planned_range_make(second_k == 1 ? second_lhs_buffer : second_output_buffer, second_k == 1 ? second_lhs_offset : 0, second_k == 1 ? first_lhs_bytes : intermediate_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -17) != 0 ||
+            termite_metal_planned_range_make(second_k == 1 ? second_lhs_buffer : gelu_output_buffer, second_k == 1 ? second_lhs_offset : gelu_output_offset, second_k == 1 ? first_lhs_bytes : intermediate_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -17) != 0 ||
             termite_metal_planned_range_make(second_k == 1 ? second_rhs_buffer : nil, second_k == 1 ? second_rhs_offset : 0, second_k == 1 ? first_rhs_bytes : 0, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -17) != 0 ||
             termite_metal_planned_range_make(gelu_input_buffer, gelu_input_offset, intermediate_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[4], -17) != 0 ||
             termite_metal_planned_range_make(first_output_buffer, first_output_offset, intermediate_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[5], -17) != 0 ||
@@ -61355,7 +61057,7 @@ int termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
             [encoder setBuffer:gelu_output_buffer offset:gelu_output_offset atIndex:6];
             [encoder setBytes:&params length:sizeof(params) atIndex:7];
         } else {
-            [encoder setBuffer:second_output_buffer offset:0 atIndex:2];
+            [encoder setBuffer:gelu_output_buffer offset:gelu_output_offset atIndex:2];
             [encoder setBuffer:gelu_input_buffer offset:gelu_input_offset atIndex:3];
             [encoder setBuffer:first_output_buffer offset:first_output_offset atIndex:4];
             [encoder setBuffer:gelu_output_buffer offset:gelu_output_offset atIndex:5];
@@ -61381,6 +61083,17 @@ int termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
         if (dot_rc != 0) return -200 + dot_rc;
         return 0;
     }
+}
+
+bool antfly_metal_training_ffn_ready(termite_metal_decode_runtime *runtime, bool forward,
+                                     size_t first_k, size_t second_k, bool compact) {
+    if (runtime == NULL) return false;
+    if (forward) return runtime->activation_pipeline != nil;
+    if (runtime->dot_general_2d_f32_pipeline == nil) return false;
+    if (first_k != 1) return runtime->add_pipeline != nil && runtime->gelu_backward_pipeline != nil;
+    if (compact) return runtime->ffn_gelu_backward_rank1_output_pipeline != nil && runtime->ffn_gelu_backward_rank1_first_output_pipeline != nil;
+    return second_k == 1 ? runtime->ffn_gelu_backward_rank1_branches_pipeline != nil
+                         : runtime->ffn_gelu_backward_rank1_first_branch_pipeline != nil;
 }
 
 int termite_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
@@ -61642,11 +61355,11 @@ int termite_metal_decode_runtime_apply_rms_norm_add_device(
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        if (rows > SIZE_MAX / hidden_size) return -6;
+        if (rows > SIZE_MAX / sizeof(float) / hidden_size) return -6;
         const size_t bytes = rows * hidden_size * sizeof(float);
-        if (input_offset + bytes > input_buffer.length) return -7;
-        if (residual_offset + bytes > residual_buffer.length) return -8;
-        if (output_offset + bytes > output_buffer.length) return -9;
+        if (!termite_metal_buffer_range_valid(input_buffer, input_offset, bytes)) return -7;
+        if (!termite_metal_buffer_range_valid(residual_buffer, residual_offset, bytes)) return -8;
+        if (!termite_metal_buffer_range_valid(output_buffer, output_offset, bytes)) return -9;
         bool frame_owned = true;
         id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -10;
@@ -61684,6 +61397,27 @@ int termite_metal_decode_runtime_apply_rms_norm_add_device(
                 -12);
         if (rc != 0) return rc;
         return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -13);
+    }
+}
+
+// Direct graph buffers use the same singleton and multi-row kernels as
+// prepared decoder RMS slots. The command owns the inline parameter bytes.
+bool antfly_metal_rms_residual_available(termite_metal_decode_runtime *runtime, size_t rows) {
+    return runtime != NULL && rows != 0 && (rows == 1 ? runtime->rms_norm_add_scale_pipeline : runtime->rms_norm_add_scale_rows_pipeline) != nil;
+}
+
+int antfly_metal_rms_residual_buffers(termite_metal_decode_runtime *runtime, void *input, size_t input_offset,
+    void *weight, size_t weight_offset, void *residual, size_t residual_offset, size_t rows, size_t dim,
+    float eps, void *output, size_t output_offset) {
+    if (!antfly_metal_rms_residual_available(runtime, rows) || runtime->active_frame_cb == nil) return -1;
+    @autoreleasepool {
+        id<MTLBuffer> x = (__bridge id<MTLBuffer>)input;
+        id<MTLBuffer> w = (__bridge id<MTLBuffer>)weight;
+        id<MTLBuffer> r = (__bridge id<MTLBuffer>)residual;
+        id<MTLBuffer> y = (__bridge id<MTLBuffer>)output;
+        return rows == 1
+            ? termite_metal_encode_rms_norm_add_scale_weights(runtime, runtime->active_frame_cb, x, input_offset, w, weight_offset, r, residual_offset, y, output_offset, dim, eps, 1.0f, TERMITE_METAL_COMPUTE_SOURCE_RMS_NORM, -2)
+            : termite_metal_encode_rms_norm_add_scale_rows_weights(runtime, runtime->active_frame_cb, x, input_offset, w, weight_offset, r, residual_offset, y, output_offset, rows, dim, eps, 1.0f, TERMITE_METAL_COMPUTE_SOURCE_RMS_NORM, -3);
     }
 }
 
@@ -62826,6 +62560,28 @@ static inline size_t termite_metal_ternary_slot_params_init(termite_metal_decode
     return sizeof(params->tl2);
 }
 
+static int termite_metal_prepare_host_ternary_attention(termite_metal_decode_runtime *runtime, bool span,
+    size_t input_size, size_t hidden_size, size_t pre_norm, size_t post_norm) {
+    if (input_size == 0 || hidden_size == 0 || input_size > UINT32_MAX || hidden_size > UINT32_MAX) return -3;
+    if (pre_norm != SIZE_MAX) {
+        if (pre_norm >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -4;
+        if (!antfly_metal_rms_norm_slot_prepared(runtime, pre_norm) || runtime->rms_norm_hidden_sizes[pre_norm] != input_size) return -5;
+    }
+    if (post_norm != SIZE_MAX) {
+        if (post_norm >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -6;
+        if (!antfly_metal_rms_norm_slot_prepared(runtime, post_norm) || runtime->rms_norm_hidden_sizes[post_norm] != hidden_size) return -7;
+    }
+    // Host aliases and graph scratch can both have pending producers. After
+    // the drain, even a reopened caller frame has no commands using the slots.
+    if (termite_metal_decode_runtime_host_io_sync(runtime) != 0) return -3;
+    const size_t base = TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE;
+    const size_t slots[] = { base, base + 1, base + 2, base + 3 };
+    const size_t bytes[] = { span ? input_size * sizeof(float) : 0,
+        pre_norm == SIZE_MAX ? 0 : input_size * sizeof(float), hidden_size * sizeof(float),
+        post_norm == SIZE_MAX ? 0 : hidden_size * sizeof(float) };
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 4) == 0 ? 0 : -8;
+}
+
 static int termite_metal_decode_runtime_encode_attention_quantized_residual_ternary_slot(
     termite_metal_decode_runtime *runtime,
     id<MTLCommandBuffer> command_buffer,
@@ -62845,33 +62601,20 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_tern
     const char *label = is_tl2 ? "termite_metal_decode_runtime_encode_attention_quantized_residual_tl2" : "termite_metal_decode_runtime_encode_attention_quantized_residual_tl1";
 #define TERMITE_METAL_TERNARY_ATTENTION_PIPELINE(Runtime) (is_tl2 ? (Runtime)->tl2_pipeline : (Runtime)->tl1_pipeline)
     if (runtime->rms_norm_pipeline == nil || TERMITE_METAL_TERNARY_ATTENTION_PIPELINE(runtime) == nil || runtime->add_pipeline == nil) return -2;
-    if (attention_input_size == 0 || attention_input_size > UINT32_MAX || hidden_size == 0 || hidden_size > UINT32_MAX) return -3;
-    if (attention_pre_linear_rms_norm_slot != SIZE_MAX) {
-        if (attention_pre_linear_rms_norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -4;
-        if (antfly_metal_rms_norm_slot_prepared(runtime, attention_pre_linear_rms_norm_slot) == 0 || runtime->rms_norm_hidden_sizes[attention_pre_linear_rms_norm_slot] != attention_input_size) return -5;
-    }
-    if (attention_post_linear_rms_norm_slot != SIZE_MAX) {
-        if (attention_post_linear_rms_norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -6;
-        if (antfly_metal_rms_norm_slot_prepared(runtime, attention_post_linear_rms_norm_slot) == 0 || runtime->rms_norm_hidden_sizes[attention_post_linear_rms_norm_slot] != hidden_size) return -7;
-    }
     @autoreleasepool {
-        const size_t attention_input_bytes = attention_input_size * sizeof(float);
-        const size_t hidden_bytes = hidden_size * sizeof(float);
         id<MTLBuffer> weight_buffer = runtime->quant_linear_weight_buffers[attention_linear_slot];
-        id<MTLBuffer> tmp_a = antfly_observe_metal_buffer([runtime->device newBufferWithLength:attention_input_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> tmp_b = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> projected_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        if (weight_buffer == nil || tmp_a == nil || tmp_b == nil || projected_buffer == nil) return -8;
+        id<MTLBuffer> tmp_a = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> tmp_b = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
+        if (weight_buffer == nil) return -8;
 
         id<MTLBuffer> current_buffer = input_buffer;
         if (attention_pre_linear_rms_norm_slot != SIZE_MAX) {
             termite_metal_apply_layer_norm_params params = { .hidden_size = (uint32_t)attention_input_size, .eps = eps };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -9;
             id<MTLComputeCommandEncoder> encoder = (is_tl2 ? termite_metal_tracked_compute_command_encoder_at(command_buffer, label, __LINE__) : termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_TAIL));
             if (encoder == nil) return -10;
             antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_pipeline));
-            termite_metal_bind_four_buffers_only(encoder, current_buffer, 0, runtime->rms_norm_weight_buffers[attention_pre_linear_rms_norm_slot], 0, tmp_a, 0, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, current_buffer, 0, runtime->rms_norm_weight_buffers[attention_pre_linear_rms_norm_slot], 0, tmp_a, 0, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(attention_input_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_pipeline, attention_input_size), 1, 1));
             [encoder endEncoding];
             current_buffer = tmp_a;
@@ -62880,12 +62623,10 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_tern
         {
             termite_metal_ternary_slot_params params;
             const size_t params_bytes = termite_metal_ternary_slot_params_init(runtime, attention_linear_slot, attention_input_size, hidden_size, &params);
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:params_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -11;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_at(command_buffer, label, __LINE__);
             if (encoder == nil) return -12;
             antfly_metal_set_compute_pipeline(encoder, (TERMITE_METAL_TERNARY_ATTENTION_PIPELINE(runtime)));
-            termite_metal_bind_four_buffers_only(encoder, current_buffer, 0, weight_buffer, runtime->quant_linear_weight_offsets[attention_linear_slot], projected_buffer, 0, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, current_buffer, 0, weight_buffer, runtime->quant_linear_weight_offsets[attention_linear_slot], projected_buffer, 0, &params, params_bytes);
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(TERMITE_METAL_TERNARY_ATTENTION_PIPELINE(runtime), hidden_size), 1, 1));
             [encoder endEncoding];
             current_buffer = projected_buffer;
@@ -62893,12 +62634,10 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_tern
 
         if (attention_post_linear_rms_norm_slot != SIZE_MAX) {
             termite_metal_apply_layer_norm_params params = { .hidden_size = (uint32_t)hidden_size, .eps = eps };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -13;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_at(command_buffer, label, __LINE__);
             if (encoder == nil) return -14;
             antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_pipeline));
-            termite_metal_bind_four_buffers_only(encoder, current_buffer, 0, runtime->rms_norm_weight_buffers[attention_post_linear_rms_norm_slot], 0, tmp_b, 0, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, current_buffer, 0, runtime->rms_norm_weight_buffers[attention_post_linear_rms_norm_slot], 0, tmp_b, 0, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_pipeline, hidden_size), 1, 1));
             [encoder endEncoding];
             current_buffer = tmp_b;
@@ -62906,12 +62645,10 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_tern
 
         {
             termite_metal_apply_add_params params = { .rows = 1, .dim = (uint32_t)hidden_size };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -15;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_at(command_buffer, label, __LINE__);
             if (encoder == nil) return -16;
             antfly_metal_set_compute_pipeline(encoder, (runtime->add_pipeline));
-            termite_metal_bind_four_buffers_only(encoder, current_buffer, 0, residual_buffer, 0, output_buffer, 0, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, current_buffer, 0, residual_buffer, 0, output_buffer, 0, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->add_pipeline, hidden_size), 1, 1));
             [encoder endEncoding];
         }
@@ -62953,10 +62690,10 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_i2_s
         const size_t attention_input_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
         const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, max_hidden_bytes, 0) != 0) return -10;
-        id<MTLBuffer> tmp_a = runtime->hot_hidden_buffers[1];
-        id<MTLBuffer> tmp_b = runtime->hot_hidden_buffers[2];
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[3];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_ATTENTION_RESIDUAL, max_hidden_bytes, 0) != 0) return -10;
+        id<MTLBuffer> tmp_a = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> tmp_b = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
         if (tmp_a == nil || tmp_b == nil || projected_buffer == nil) return -10;
 
         id<MTLBuffer> current_buffer = input_buffer;
@@ -63037,7 +62774,7 @@ int termite_metal_decode_runtime_apply_q4_0_linear_rms_add_rows_device(
     if (input_offset > input.length || rows * in_dim * sizeof(float) > input.length - input_offset ||
         residual_offset > residual.length || rows * hidden_size * sizeof(float) > residual.length - residual_offset ||
         output_offset > output.length || rows * hidden_size * sizeof(float) > output.length - output_offset) return -5;
-    id<MTLBuffer> projected = runtime->hot_hidden_buffers[3];
+    id<MTLBuffer> projected = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
     if (projected == nil || projected.length < hidden_size * sizeof(float) ||
         projected == input || projected == residual || projected == output) return -5;
     const int cohort_status = termite_metal_encode_q4_0_linear_rms_add_rows(
@@ -63105,10 +62842,10 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_k_sl
         const size_t attention_input_bytes = rows * attention_input_size * sizeof(float);
         const size_t hidden_bytes = rows * hidden_size * sizeof(float);
         const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, max_hidden_bytes, 0) != 0) return -11;
-        id<MTLBuffer> tmp_a = runtime->hot_hidden_buffers[1];
-        id<MTLBuffer> tmp_b = runtime->hot_hidden_buffers[2];
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[3];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_ATTENTION_RESIDUAL, max_hidden_bytes, 0) != 0) return -11;
+        id<MTLBuffer> tmp_a = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> tmp_b = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
         if (tmp_a == nil || tmp_b == nil || projected_buffer == nil) return -11;
 
         id<MTLBuffer> current_buffer = input_buffer;
@@ -63354,10 +63091,10 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_q5_k
         const size_t attention_input_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
         const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, max_hidden_bytes, 0) != 0) return -11;
-        id<MTLBuffer> tmp_a = runtime->hot_hidden_buffers[1];
-        id<MTLBuffer> tmp_b = runtime->hot_hidden_buffers[2];
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[3];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_ATTENTION_RESIDUAL, max_hidden_bytes, 0) != 0) return -11;
+        id<MTLBuffer> tmp_a = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> tmp_b = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
         if (tmp_a == nil || tmp_b == nil || projected_buffer == nil) return -11;
 
         id<MTLBuffer> current_buffer = input_buffer;
@@ -63447,10 +63184,10 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_q8_0
         const size_t attention_input_bytes = rows * attention_input_size * sizeof(float);
         const size_t hidden_bytes = rows * hidden_size * sizeof(float);
         const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, max_hidden_bytes, 0) != 0) return -11;
-        id<MTLBuffer> tmp_a = runtime->hot_hidden_buffers[1];
-        id<MTLBuffer> tmp_b = runtime->hot_hidden_buffers[2];
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[3];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_ATTENTION_RESIDUAL, max_hidden_bytes, 0) != 0) return -11;
+        id<MTLBuffer> tmp_a = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> tmp_b = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
         if (tmp_a == nil || tmp_b == nil || projected_buffer == nil) return -11;
 
         id<MTLBuffer> current_buffer = input_buffer;
@@ -63596,6 +63333,9 @@ int termite_metal_decode_runtime_apply_attention_residual_ternary_slot(
     if (termite_metal_require_ternary_slot(runtime, attention_linear_slot, attention_input_size, hidden_size) != 0) return -5;
     const bool is_tl2 = runtime->quant_linear_formats[attention_linear_slot] == TERMITE_METAL_QUANT_FORMAT_TL2;
     const char *label = is_tl2 ? "termite_metal_decode_runtime_apply_attention_residual_tl2" : "termite_metal_decode_runtime_apply_attention_residual_tl1";
+    const int prepare = termite_metal_prepare_host_ternary_attention(runtime, false, attention_input_size, hidden_size,
+        attention_pre_linear_rms_norm_slot, attention_post_linear_rms_norm_slot);
+    if (prepare != 0) return prepare;
     @autoreleasepool {
         const size_t attention_input_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
@@ -63971,28 +63711,24 @@ int termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
     const bool is_tl2 = runtime->quant_linear_formats[attention_linear_slot] == TERMITE_METAL_QUANT_FORMAT_TL2;
     const char *label = is_tl2 ? "termite_metal_decode_runtime_apply_attention_span_residual_tl2" : "termite_metal_decode_runtime_apply_attention_span_residual_tl1";
     if (num_heads == 0 || head_dim == 0 || num_heads > SIZE_MAX / head_dim || num_heads * head_dim != attention_input_size) return -5;
+    const int prepare = termite_metal_prepare_host_ternary_attention(runtime, true, attention_input_size, hidden_size,
+        attention_pre_linear_rms_norm_slot, attention_post_linear_rms_norm_slot);
+    if (prepare != 0) return prepare;
     @autoreleasepool {
         const size_t q_bytes = num_heads * head_dim * sizeof(float);
-        const size_t attention_input_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
         id<MTLBuffer> q_buffer = termite_metal_host_const_input(runtime->device, q, q_bytes);
         id<MTLBuffer> residual_buffer = termite_metal_host_const_input(runtime->device, residual, hidden_bytes);
-        id<MTLBuffer> attention_output_buffer;
-        if (is_tl2) {
-            attention_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:attention_input_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        } else {
-            const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-            if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, max_hidden_bytes, 0) != 0) return -2;
-            attention_output_buffer = runtime->hot_hidden_buffers[0];
-        }
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE];
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (q_buffer == nil || residual_buffer == nil || attention_output_buffer == nil || output_buffer == nil) return -2;
         id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, label);
         if (command_buffer == nil) return -3;
         int rc = termite_metal_decode_runtime_encode_replace_attention_span(
-            runtime, command_buffer, encoded_key, v, kv_tokens, key_row_bytes, v_row_stride, kv_position_offset
+            runtime, command_buffer, encoded_key, v, kv_tokens, key_row_bytes, v_row_stride, kv_position_offset, 0
         );
+        const bool span_encoded = rc == 0;
         if (rc == 0) {
             rc = termite_metal_decode_runtime_encode_attention_span(
                 runtime, command_buffer, format, q_buffer, 0, kv_tokens, num_heads, num_kv_heads, head_dim, key_row_bytes, base_key_row_bytes, query_position, kv_position_offset, sliding_window, attention_output_buffer, 0
@@ -64011,6 +63747,7 @@ int termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
         // newBufferWithBytes (the non-page-aligned fallback) snapshots the caller's
         // buffer instead of aliasing it, so results must be copied back after the wait.
         if (rc == 0 && output_buffer.contents != (void *)output) memcpy(output, output_buffer.contents, hidden_bytes);
+        if (span_encoded && rc != 0) runtime->attention_span_slot_tokens[0] = 0;
         return rc;
     }
 }
@@ -64051,16 +63788,17 @@ int termite_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
         id<MTLBuffer> residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)residual length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (residual_buffer == nil) residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:residual length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, max_hidden_bytes, 0) != 0) return -2;
-        id<MTLBuffer> attention_output_buffer = runtime->hot_hidden_buffers[0];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_SPAN_ATTENTION, max_hidden_bytes, 0) != 0) return -2;
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (q_buffer == nil || residual_buffer == nil || attention_output_buffer == nil || output_buffer == nil) return -2;
         id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
         if (command_buffer == nil) return -3;
         int rc = termite_metal_decode_runtime_encode_replace_attention_span(
-            runtime, command_buffer, encoded_key, v, kv_tokens, key_row_bytes, v_row_stride, kv_position_offset
+            runtime, command_buffer, encoded_key, v, kv_tokens, key_row_bytes, v_row_stride, kv_position_offset, 0
         );
+        const bool span_encoded = rc == 0;
         if (rc == 0) {
             rc = termite_metal_decode_runtime_encode_attention_span(
                 runtime, command_buffer, format, q_buffer, 0, kv_tokens, num_heads, num_kv_heads, head_dim, key_row_bytes, base_key_row_bytes, query_position, kv_position_offset, sliding_window, attention_output_buffer, 0
@@ -64079,6 +63817,7 @@ int termite_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
         // newBufferWithBytes (the non-page-aligned fallback) snapshots the caller's
         // buffer instead of aliasing it, so results must be copied back after the wait.
         if (rc == 0 && output_buffer.contents != (void *)output) memcpy(output, output_buffer.contents, hidden_bytes);
+        if (span_encoded && rc != 0) runtime->attention_span_slot_tokens[0] = 0;
         return rc;
     }
 }
@@ -64120,8 +63859,8 @@ int termite_metal_decode_runtime_apply_attention_f32_span_residual_q8_0_slot(
         id<MTLBuffer> residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)residual length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (residual_buffer == nil) residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:residual length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, max_hidden_bytes, 0) != 0) return -3;
-        id<MTLBuffer> attention_output_buffer = runtime->hot_hidden_buffers[0];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_SPAN_ATTENTION, max_hidden_bytes, 0) != 0) return -3;
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (q_buffer == nil || residual_buffer == nil || attention_output_buffer == nil || output_buffer == nil) return -3;
@@ -64140,7 +63879,7 @@ int termite_metal_decode_runtime_apply_attention_f32_span_residual_q8_0_slot(
             key_row_bytes,
             base_key_row_bytes,
             v_row_stride,
-            kv_position_offset
+            kv_position_offset, 0
         );
         if (rc == 0) {
             rc = termite_metal_decode_runtime_encode_attention_span_slot(
@@ -64375,13 +64114,13 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         id<MTLBuffer> residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)residual length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (residual_buffer == nil) residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:residual length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, intermediate_bytes) != 0) return -11;
-        id<MTLBuffer> gate_output_buffer = runtime->hot_intermediate_buffers[0];
-        id<MTLBuffer> up_output_buffer = runtime->hot_intermediate_buffers[1];
-        id<MTLBuffer> activated_buffer = runtime->hot_intermediate_buffers[2];
-        id<MTLBuffer> gated_buffer = runtime->hot_intermediate_buffers[3];
-        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->hot_intermediate_buffers[4] : nil;
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[0];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_GATED_FFN, hidden_bytes, intermediate_bytes) != 0) return -11;
+        id<MTLBuffer> gate_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> up_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+        id<MTLBuffer> gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4] : nil;
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (input_buffer == nil || residual_buffer == nil || gate_output_buffer == nil || up_output_buffer == nil || activated_buffer == nil || gated_buffer == nil || projected_buffer == nil || output_buffer == nil || (post_gate_rms_norm_slot != SIZE_MAX && normed_gated_buffer == nil)) return -11;
@@ -64522,14 +64261,14 @@ static __attribute__((always_inline)) inline int termite_metal_apply_host_gated_
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         id<MTLBuffer> residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)residual length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (residual_buffer == nil) residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:residual length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, intermediate_bytes) != 0) return -13;
-        id<MTLBuffer> gate_output_buffer = runtime->hot_intermediate_buffers[0];
-        id<MTLBuffer> up_output_buffer = runtime->hot_intermediate_buffers[1];
-        id<MTLBuffer> activated_buffer = runtime->hot_intermediate_buffers[2];
-        id<MTLBuffer> gated_buffer = runtime->hot_intermediate_buffers[3];
-        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->hot_intermediate_buffers[4] : nil;
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[0];
-        id<MTLBuffer> post_down_buffer = post_down_rms_norm_slot != SIZE_MAX ? runtime->hot_hidden_buffers[1] : nil;
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_GATED_FFN_RESIDUAL, hidden_bytes, intermediate_bytes) != 0) return -13;
+        id<MTLBuffer> gate_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> up_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+        id<MTLBuffer> gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4] : nil;
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> post_down_buffer = post_down_rms_norm_slot != SIZE_MAX ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1] : nil;
         BOOL output_borrowed = YES;
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) {
@@ -65044,14 +64783,14 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_sl
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         id<MTLBuffer> residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)residual length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (residual_buffer == nil) residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:residual length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, intermediate_bytes) != 0) return -13;
-        id<MTLBuffer> gate_output_buffer = runtime->hot_intermediate_buffers[0];
-        id<MTLBuffer> up_output_buffer = runtime->hot_intermediate_buffers[1];
-        id<MTLBuffer> activated_buffer = runtime->hot_intermediate_buffers[2];
-        id<MTLBuffer> gated_buffer = runtime->hot_intermediate_buffers[3];
-        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->hot_intermediate_buffers[4] : nil;
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[0];
-        id<MTLBuffer> ffn_scalar_or_post_down_buffer = runtime->hot_hidden_buffers[1];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_GATED_FFN_RESIDUAL, hidden_bytes, intermediate_bytes) != 0) return -13;
+        id<MTLBuffer> gate_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> up_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+        id<MTLBuffer> gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4] : nil;
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> ffn_scalar_or_post_down_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
         id<MTLBuffer> post_down_buffer = post_down_rms_norm_slot != SIZE_MAX ? ffn_scalar_or_post_down_buffer : nil;
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
@@ -65243,14 +64982,14 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         id<MTLBuffer> residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)residual length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (residual_buffer == nil) residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:residual length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, intermediate_bytes) != 0) return -13;
-        id<MTLBuffer> gate_output_buffer = runtime->hot_intermediate_buffers[0];
-        id<MTLBuffer> up_output_buffer = runtime->hot_intermediate_buffers[1];
-        id<MTLBuffer> activated_buffer = runtime->hot_intermediate_buffers[2];
-        id<MTLBuffer> gated_buffer = runtime->hot_intermediate_buffers[3];
-        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->hot_intermediate_buffers[4] : nil;
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[0];
-        id<MTLBuffer> ffn_scalar_or_post_down_buffer = runtime->hot_hidden_buffers[1];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_GATED_FFN_RESIDUAL, hidden_bytes, intermediate_bytes) != 0) return -13;
+        id<MTLBuffer> gate_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> up_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+        id<MTLBuffer> gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4] : nil;
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> ffn_scalar_or_post_down_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
         id<MTLBuffer> post_down_buffer = post_down_rms_norm_slot != SIZE_MAX ? ffn_scalar_or_post_down_buffer : nil;
         BOOL output_borrowed = YES;
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
@@ -65545,14 +65284,14 @@ static int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_devi
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, intermediate_bytes) != 0) return -13;
-        id<MTLBuffer> gate_output_buffer = runtime->hot_intermediate_buffers[0];
-        id<MTLBuffer> up_output_buffer = runtime->hot_intermediate_buffers[1];
-        id<MTLBuffer> activated_buffer = runtime->hot_intermediate_buffers[2];
-        id<MTLBuffer> gated_buffer = runtime->hot_intermediate_buffers[3];
-        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->hot_intermediate_buffers[4] : nil;
-        id<MTLBuffer> projected_buffer = runtime->hot_hidden_buffers[0];
-        id<MTLBuffer> ffn_scalar_or_hidden_buffer = runtime->hot_hidden_buffers[1];
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_GATED_FFN_RESIDUAL, hidden_bytes, intermediate_bytes) != 0) return -13;
+        id<MTLBuffer> gate_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> up_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+        id<MTLBuffer> gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4] : nil;
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> ffn_scalar_or_hidden_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
         id<MTLBuffer> pre_norm_input_buffer = pre_gate_rms_norm_slot != SIZE_MAX ? ffn_scalar_or_hidden_buffer : nil;
         if (input_buffer == nil || residual_buffer == nil || output_buffer == nil || gate_output_buffer == nil || up_output_buffer == nil || activated_buffer == nil || gated_buffer == nil || projected_buffer == nil || (post_gate_rms_norm_slot != SIZE_MAX && normed_gated_buffer == nil)) return -14;
 
@@ -66750,23 +66489,15 @@ int termite_metal_decode_runtime_update_attention_span(
     if (runtime == NULL || encoded_key == NULL || v == NULL) return -1;
     if (kv_tokens == 0 || key_row_bytes == 0 || v_row_stride == 0) return -2;
     @autoreleasepool {
-        const size_t encoded_bytes = kv_tokens * key_row_bytes;
-        const size_t v_bytes = kv_tokens * v_row_stride * sizeof(float);
-        if (termite_metal_decode_runtime_ensure_attention_span_slot_buffers(runtime, 0, encoded_bytes, v_bytes) != 0) return -3;
-        if (termite_metal_upload_private_buffer(runtime->device, runtime->queue, runtime->attention_span_encoded_key_buffer, encoded_key, encoded_bytes) != 0) return -5;
-        if (termite_metal_upload_private_buffer(runtime->device, runtime->queue, runtime->attention_span_v_buffer, v, v_bytes) != 0) return -6;
-        runtime->attention_span_tokens = kv_tokens;
-        runtime->attention_span_key_row_bytes = key_row_bytes;
-        runtime->attention_span_v_row_stride = v_row_stride;
-        runtime->attention_span_position_offset = position_offset;
-        runtime->attention_span_encoded_key_buffers[0] = runtime->attention_span_encoded_key_buffer;
-        runtime->attention_span_v_buffers[0] = runtime->attention_span_v_buffer;
-        runtime->attention_span_encoded_key_capacities[0] = runtime->attention_span_encoded_key_capacity;
-        runtime->attention_span_v_capacities[0] = runtime->attention_span_v_capacity;
-        runtime->attention_span_slot_tokens[0] = kv_tokens;
-        runtime->attention_span_slot_key_row_bytes[0] = key_row_bytes;
-        runtime->attention_span_slot_v_row_stride[0] = v_row_stride;
-        runtime->attention_span_slot_position_offset[0] = position_offset;
+        id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
+        if (command_buffer == nil) return -3;
+        const int rc = termite_metal_decode_runtime_encode_replace_attention_span(
+            runtime, command_buffer, encoded_key, v, kv_tokens, key_row_bytes, v_row_stride, position_offset, 0);
+        if (rc != 0) return rc;
+        if (termite_metal_commit_and_wait(command_buffer, __func__, -5) != 0) {
+            runtime->attention_span_slot_tokens[0] = 0;
+            return -5;
+        }
         return 0;
     }
 }
@@ -66985,8 +66716,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
     const size_t raw_source_row_bytes = values_per_row * sizeof(float);
     const size_t raw_v_source_row_bytes = v_row_stride * sizeof(float);
     if (k_offset > k_buffer.length || suffix_tokens > (k_buffer.length - k_offset) / raw_source_row_bytes ||
-        v_offset > v_buffer.length || suffix_tokens > (v_buffer.length - v_offset) / raw_v_source_row_bytes ||
-        block_count > SIZE_MAX / sizeof(uint32_t)) return failure_code;
+        v_offset > v_buffer.length || suffix_tokens > (v_buffer.length - v_offset) / raw_v_source_row_bytes) return failure_code;
 
     const size_t value_row_bytes = v_row_stride * value_element_bytes;
     const size_t key_row_elements = key_row_bytes / value_element_bytes;
@@ -67005,10 +66735,22 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
 
     const size_t encoded_bytes = capacity_tokens * key_row_bytes;
     const size_t v_bytes = capacity_tokens * value_row_bytes;
-    const size_t block_table_bytes = block_count * sizeof(uint32_t);
+    // The shader consumes only the suffix. Its local token coordinates index
+    // a slice of the original physical map, including partial boundary pages.
+    const size_t first_logical_block = suffix_start / page_size;
+    const size_t local_start = suffix_start % page_size;
+    const size_t local_total = local_start + suffix_tokens;
+    const uint32_t *suffix_blocks = block_table + first_logical_block;
+    const size_t block_table_bytes = (last_logical_block - first_logical_block + 1u) * sizeof(uint32_t);
+    // Independent pages often append into different rows of the same planes
+    // on one concurrent encoder. A single-block suffix writes one contiguous
+    // physical interval, even if the rest of the map is shuffled.
+    const bool single_block = first_logical_block == last_logical_block;
+    const size_t write_start = single_block ? (size_t)suffix_blocks[0] + local_start : 0u;
+    const size_t write_tokens = single_block ? suffix_tokens : capacity_tokens;
     id<MTLBuffer> block_table_buffer = nil;
     if (block_table_bytes > 4096u) {
-        block_table_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+        block_table_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:suffix_blocks length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (block_table_buffer == nil) return failure_code;
         if (runtime->active_frame_cb != nil && termite_metal_decode_runtime_retain_frame_resource(runtime, block_table_buffer) != 0) return failure_code;
     }
@@ -67016,8 +66758,8 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
     termite_metal_planned_encoder_range accesses[4];
     if (termite_metal_planned_range_make(k_buffer, k_offset, suffix_tokens * raw_source_row_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], failure_code) != 0 ||
         termite_metal_planned_range_make(v_buffer, v_offset, suffix_tokens * raw_v_source_row_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_encoded_key_buffers[slot].length, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->attention_span_v_buffers[slot], 0, runtime->attention_span_v_buffers[slot].length, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->attention_span_encoded_key_buffers[slot], write_start * key_row_bytes, write_tokens * key_row_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->attention_span_v_buffers[slot], write_start * value_row_bytes, write_tokens * value_row_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, failure_code) != 0)
     {
         return failure_code;
@@ -67025,7 +66767,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
 
     if (dense_kv) {
         termite_metal_paged_f32_kv_seed_params params = {
-            .total_tokens = (uint32_t)total_tokens,
+            .total_tokens = (uint32_t)local_total,
             .suffix_tokens = (uint32_t)suffix_tokens,
             .values_per_row = (uint32_t)values_per_row,
             .page_size = (uint32_t)page_size,
@@ -67035,7 +66777,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
         antfly_metal_set_compute_pipeline(encoder, key_pipeline);
         termite_metal_bind_four_buffers_only(encoder, k_buffer, k_offset, v_buffer, v_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0);
         if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:4];
-        else [encoder setBytes:block_table length:block_table_bytes atIndex:4];
+        else [encoder setBytes:suffix_blocks length:block_table_bytes atIndex:4];
         [encoder setBytes:&params length:sizeof(params) atIndex:5];
         const size_t total = suffix_tokens * (values_per_row > v_row_stride ? values_per_row : v_row_stride);
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(key_pipeline, total), 1, 1));
@@ -67050,13 +66792,13 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
             .key_row_bytes = (uint32_t)key_row_bytes,
             .base_key_row_bytes = (uint32_t)base_key_row_bytes,
         };
-        const uint32_t mapping[2] = { (uint32_t)suffix_start, (uint32_t)page_size };
+        const uint32_t mapping[2] = { (uint32_t)local_start, (uint32_t)page_size };
 
 
         antfly_metal_set_compute_pipeline(encoder, key_pipeline);
         termite_metal_bind_two_buffers(encoder, k_buffer, k_offset, runtime->attention_span_encoded_key_buffers[slot], 0, &key_params, sizeof(key_params));
         if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
-        else [encoder setBytes:block_table length:block_table_bytes atIndex:3];
+        else [encoder setBytes:suffix_blocks length:block_table_bytes atIndex:3];
         [encoder setBytes:mapping length:sizeof(mapping) atIndex:4];
         const size_t work = suffix_tokens * work_per_row;
         if (format == 4u) {
@@ -67066,7 +66808,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
         }
 
         termite_metal_paged_f32_kv_seed_params v_params = {
-            .total_tokens = (uint32_t)total_tokens,
+            .total_tokens = (uint32_t)local_total,
             .suffix_tokens = (uint32_t)suffix_tokens,
             .values_per_row = (uint32_t)values_per_row,
             .page_size = (uint32_t)page_size,
@@ -67076,7 +66818,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
         antfly_metal_set_compute_pipeline(encoder, (runtime->paged_f32_v_seed_pipeline));
         termite_metal_bind_two_buffers_only(encoder, v_buffer, v_offset, runtime->attention_span_v_buffers[slot], 0);
         if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:2];
-        else [encoder setBytes:block_table length:block_table_bytes atIndex:2];
+        else [encoder setBytes:suffix_blocks length:block_table_bytes atIndex:2];
         [encoder setBytes:&v_params length:sizeof(v_params) atIndex:3];
         const size_t v_total = suffix_tokens * v_row_stride;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(v_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->paged_f32_v_seed_pipeline, v_total), 1, 1));
@@ -67086,16 +66828,6 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
     runtime->attention_span_slot_key_row_bytes[slot] = key_row_bytes;
     runtime->attention_span_slot_v_row_stride[slot] = v_row_stride;
     runtime->attention_span_slot_position_offset[slot] = kv_position_offset;
-    if (slot == 0) {
-        runtime->attention_span_encoded_key_buffer = runtime->attention_span_encoded_key_buffers[slot];
-        runtime->attention_span_v_buffer = runtime->attention_span_v_buffers[slot];
-        runtime->attention_span_encoded_key_capacity = runtime->attention_span_encoded_key_capacities[slot];
-        runtime->attention_span_v_capacity = runtime->attention_span_v_capacities[slot];
-        runtime->attention_span_tokens = total_tokens;
-        runtime->attention_span_key_row_bytes = key_row_bytes;
-        runtime->attention_span_v_row_stride = v_row_stride;
-        runtime->attention_span_position_offset = kv_position_offset;
-    }
     (void)block_table_buffer;
     return 0;
 }
@@ -67157,6 +66889,43 @@ int termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot
     }
 }
 
+// Each logical row has its own K/V sequence, but shares the layer planes.
+// Physical token offsets are a page-size-one map for the existing converter.
+int antfly_metal_append_f16_kv_rows(termite_metal_decode_runtime *runtime, size_t slot,
+    void *keys, size_t key_offset, void *values, size_t value_offset, size_t rows,
+    size_t heads, size_t dim, const uint32_t *physical_tokens, size_t last_total, size_t last_offset) {
+    if (!runtime || !runtime->active_frame_cb || !runtime->lighton_attention_batch ||
+        slot >= TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY || !physical_tokens ||
+        rows < 2 || rows > TERMITE_METAL_LIGHTON_BATCH_ROWS || !heads || !dim || heads > SIZE_MAX / dim ||
+        !last_total || last_total > UINT32_MAX || !keys || !values) return 0;
+    const size_t width = heads * dim;
+    if (width > UINT32_MAX / sizeof(float) || rows > UINT32_MAX / width) return 0;
+    id<MTLBuffer> dst_k = runtime->attention_span_encoded_key_buffers[slot], dst_v = runtime->attention_span_v_buffers[slot];
+    if (!dst_k || !dst_v || dst_k == dst_v || (__bridge id)keys == dst_k || (__bridge id)keys == dst_v ||
+        (__bridge id)values == dst_k || (__bridge id)values == dst_v) return 0;
+    const size_t capacity = MIN(dst_k.length, dst_v.length) / (width * sizeof(uint16_t));
+    for (size_t row = 0; row < rows; ++row) {
+        if (physical_tokens[row] >= capacity) return 0;
+        for (size_t peer = 0; peer < row; ++peer) if (physical_tokens[row] == physical_tokens[peer]) return 0;
+    }
+    // Keep both packed producers alive through the frame even when the
+    // subsequent attention consumer chooses another encoder or fallback.
+    if (termite_metal_decode_runtime_retain_frame_resource(runtime, (__bridge id<MTLBuffer>)keys) != 0 ||
+        termite_metal_decode_runtime_retain_frame_resource(runtime, (__bridge id<MTLBuffer>)values) != 0) return -1;
+    const int rc = termite_metal_decode_runtime_encode_attention_paged_update_from_f32_key_device_slot(
+        runtime, runtime->active_frame_cb, slot, 3, keys, key_offset, values, value_offset,
+        rows, rows, heads, dim, width * sizeof(uint16_t), width * sizeof(uint16_t), width,
+        last_offset, physical_tokens, rows, 1);
+    if (rc != 0) return -1;
+    runtime->attention_span_slot_tokens[slot] = last_total;
+    const uint32_t bit = 1u << (rows - 1);
+    if (!(runtime->grouped_kv_append_traced_rows & bit)) {
+        runtime->grouped_kv_append_traced_rows |= bit;
+        if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3"))) fprintf(stderr, "LIGHTONOCR3 grouped_kv_append=1 rows=%zu heads=%zu dim=%zu\n", rows, heads, dim);
+    }
+    return 1;
+}
+
 /// Reset an attention-span slot's metadata so subsequent writes re-encode
 /// from scratch rather than trying to append to stale state. The backing
 /// MTLBuffers are retained — their capacity is reusable by the next tenant
@@ -67172,12 +66941,6 @@ int termite_metal_decode_runtime_reset_attention_span_slot(
     runtime->attention_span_slot_key_row_bytes[slot] = 0;
     runtime->attention_span_slot_v_row_stride[slot] = 0;
     runtime->attention_span_slot_position_offset[slot] = 0;
-    if (slot == 0) {
-        runtime->attention_span_tokens = 0;
-        runtime->attention_span_key_row_bytes = 0;
-        runtime->attention_span_v_row_stride = 0;
-        runtime->attention_span_position_offset = 0;
-    }
     return 0;
 }
 
@@ -67444,7 +67207,8 @@ static int termite_metal_decode_runtime_encode_replace_attention_span(
     size_t kv_tokens,
     size_t key_row_bytes,
     size_t v_row_stride,
-    size_t position_offset
+    size_t position_offset,
+    size_t staging_offset
 ) {
     return termite_metal_decode_runtime_encode_replace_attention_span_slot(
         runtime,
@@ -67455,7 +67219,7 @@ static int termite_metal_decode_runtime_encode_replace_attention_span(
         kv_tokens,
         key_row_bytes,
         v_row_stride,
-        position_offset
+        position_offset, staging_offset
     );
 }
 
@@ -67468,37 +67232,33 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_slot(
     size_t kv_tokens,
     size_t key_row_bytes,
     size_t v_row_stride,
-    size_t position_offset
+    size_t position_offset,
+    size_t staging_offset
 ) {
     if (runtime == NULL || command_buffer == nil || encoded_key == NULL || v == NULL) return -1;
     if (kv_tokens == 0 || key_row_bytes == 0 || v_row_stride == 0) return -2;
     if (slot >= TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY) return -3;
-    const size_t encoded_bytes = kv_tokens * key_row_bytes;
-    const size_t v_bytes = kv_tokens * v_row_stride * sizeof(float);
-    if (termite_metal_decode_runtime_ensure_attention_span_slot_buffers(runtime, slot, encoded_bytes, v_bytes) != 0) return -4;
-    id<MTLBuffer> encoded_staging = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:encoded_key length:encoded_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-    id<MTLBuffer> v_staging = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:v length:v_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-    if (encoded_staging == nil || v_staging == nil) return -6;
+    size_t encoded_bytes, v_bytes;
+    if (!termite_metal_size_mul(kv_tokens, key_row_bytes, &encoded_bytes) ||
+        !termite_metal_size_mul3(kv_tokens, v_row_stride, sizeof(float), &v_bytes)) return -4;
+    termite_metal_host_staging_slice staging = { nil, 0 };
+    size_t value_offset;
+    if (termite_metal_stage_attention_span_upload(runtime, command_buffer, staging_offset,
+            encoded_key, encoded_bytes, v, v_bytes, &staging, &value_offset) != 0) return -6;
     termite_metal_record_active_frame_blit_source(command_buffer, TERMITE_METAL_BLIT_SOURCE_ATTENTION_SPAN);
     id<MTLBlitCommandEncoder> blit = termite_metal_tracked_blit_command_encoder(command_buffer);
     if (blit == nil) return -7;
-    [blit copyFromBuffer:encoded_staging sourceOffset:0 toBuffer:runtime->attention_span_encoded_key_buffers[slot] destinationOffset:0 size:encoded_bytes];
-    [blit copyFromBuffer:v_staging sourceOffset:0 toBuffer:runtime->attention_span_v_buffers[slot] destinationOffset:0 size:v_bytes];
+    if (termite_metal_decode_runtime_prepare_attention_span_buffers(runtime, slot, encoded_bytes, v_bytes, false) != 0) {
+        [blit endEncoding];
+        return -4;
+    }
+    [blit copyFromBuffer:staging.buffer sourceOffset:staging.offset toBuffer:runtime->attention_span_encoded_key_buffers[slot] destinationOffset:0 size:encoded_bytes];
+    [blit copyFromBuffer:staging.buffer sourceOffset:value_offset toBuffer:runtime->attention_span_v_buffers[slot] destinationOffset:0 size:v_bytes];
     [blit endEncoding];
     runtime->attention_span_slot_tokens[slot] = kv_tokens;
     runtime->attention_span_slot_key_row_bytes[slot] = key_row_bytes;
     runtime->attention_span_slot_v_row_stride[slot] = v_row_stride;
     runtime->attention_span_slot_position_offset[slot] = position_offset;
-    if (slot == 0) {
-        runtime->attention_span_encoded_key_buffer = runtime->attention_span_encoded_key_buffers[slot];
-        runtime->attention_span_v_buffer = runtime->attention_span_v_buffers[slot];
-        runtime->attention_span_encoded_key_capacity = runtime->attention_span_encoded_key_capacities[slot];
-        runtime->attention_span_v_capacity = runtime->attention_span_v_capacities[slot];
-        runtime->attention_span_tokens = kv_tokens;
-        runtime->attention_span_key_row_bytes = key_row_bytes;
-        runtime->attention_span_v_row_stride = v_row_stride;
-        runtime->attention_span_position_offset = position_offset;
-    }
     return 0;
 }
 
@@ -67515,39 +67275,10 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
     size_t key_row_bytes,
     size_t base_key_row_bytes,
     size_t v_row_stride,
-    size_t position_offset
+    size_t position_offset,
+    size_t staging_offset
 );
 
-static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_key(
-    termite_metal_decode_runtime *runtime,
-    id<MTLCommandBuffer> command_buffer,
-    uint32_t format,
-    const float *k,
-    const float *v,
-    size_t kv_tokens,
-    size_t num_kv_heads,
-    size_t head_dim,
-    size_t key_row_bytes,
-    size_t base_key_row_bytes,
-    size_t v_row_stride,
-    size_t position_offset
-) {
-    return termite_metal_decode_runtime_encode_replace_attention_span_from_f32_key_slot(
-        runtime,
-        command_buffer,
-        0,
-        format,
-        k,
-        v,
-        kv_tokens,
-        num_kv_heads,
-        head_dim,
-        key_row_bytes,
-        base_key_row_bytes,
-        v_row_stride,
-        position_offset
-    );
-}
 
 static int termite_metal_encode_compressed_span_keys(
     id<MTLCommandBuffer> command_buffer,
@@ -67582,7 +67313,8 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
     size_t key_row_bytes,
     size_t base_key_row_bytes,
     size_t v_row_stride,
-    size_t position_offset
+    size_t position_offset,
+    size_t staging_offset
 ) {
     if (runtime == NULL || command_buffer == nil || k == NULL || v == NULL) return -1;
     if (kv_tokens == 0 || num_kv_heads == 0 || head_dim == 0 || key_row_bytes == 0 || base_key_row_bytes == 0 || v_row_stride == 0) return -2;
@@ -67599,11 +67331,14 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
         if (suffix_start == kv_tokens) return 0;
     }
     const size_t suffix_tokens = kv_tokens - suffix_start;
-    const size_t encoded_bytes = kv_tokens * key_row_bytes;
-    const size_t suffix_k_values = suffix_tokens * num_kv_heads * head_dim;
-    const size_t k_bytes = suffix_k_values * sizeof(float);
-    const size_t v_bytes = kv_tokens * v_row_stride * sizeof(float);
-    const size_t suffix_v_bytes = suffix_tokens * v_row_stride * sizeof(float);
+    size_t encoded_bytes, k_bytes, v_bytes, suffix_v_bytes;
+    if (!termite_metal_size_mul(kv_tokens, key_row_bytes, &encoded_bytes) ||
+        !termite_metal_size_mul3(kv_tokens, v_row_stride, sizeof(float), &v_bytes) ||
+        !termite_metal_size_mul3(suffix_tokens, v_row_stride, sizeof(float), &suffix_v_bytes)) return -5;
+    size_t k_row_bytes;
+    if (!termite_metal_size_mul3(num_kv_heads, head_dim, sizeof(float), &k_row_bytes) ||
+        !termite_metal_size_mul(kv_tokens, k_row_bytes, &k_bytes)) return -5;
+    k_bytes -= suffix_start * k_row_bytes;
     if (termite_metal_decode_runtime_ensure_attention_span_slot_buffers(runtime, slot, encoded_bytes, v_bytes) != 0) return -5;
 
     id<MTLComputePipelineState> pipeline = nil;
@@ -67616,10 +67351,16 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
 
     const float *k_suffix = k + suffix_start * num_kv_heads * head_dim;
     const float *v_suffix = v + suffix_start * v_row_stride;
-    id<MTLBuffer> k_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)k_suffix length:k_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-    if (k_buffer == nil) k_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:k_suffix length:k_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-    id<MTLBuffer> v_staging = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:v_suffix length:suffix_v_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-    if (k_buffer == nil || v_staging == nil) return -9;
+    id<MTLBuffer> k_buffer = nil;
+    if (command_buffer != runtime->active_frame_cb && termite_metal_can_make_no_copy_buffer(k_suffix, k_bytes)) {
+        k_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)k_suffix length:k_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
+    }
+    termite_metal_host_staging_slice staging = { nil, 0 };
+    size_t value_offset;
+    if (termite_metal_stage_attention_span_upload(runtime, command_buffer, staging_offset,
+            k_suffix, k_buffer == nil ? k_bytes : 0, v_suffix, suffix_v_bytes, &staging, &value_offset) != 0) return -9;
+    const size_t k_offset = k_buffer == nil ? staging.offset : 0;
+    if (k_buffer == nil) k_buffer = staging.buffer;
 
     termite_metal_encode_key_params params = {
         .rows = (uint32_t)suffix_tokens,
@@ -67630,7 +67371,7 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
     };
     const size_t residual_bytes = (num_kv_heads * 32u + 7u) / 8u;
     const size_t work_items = format == 0u ? suffix_tokens * base_key_row_bytes : suffix_tokens * (base_key_row_bytes + residual_bytes);
-    const int rc = termite_metal_encode_compressed_span_keys(command_buffer, pipeline, k_buffer, 0,
+    const int rc = termite_metal_encode_compressed_span_keys(command_buffer, pipeline, k_buffer, k_offset,
         runtime->attention_span_encoded_key_buffers[slot], suffix_start * key_row_bytes, &params,
         MTLSizeMake(work_items, 1, 1), MTLSizeMake(termite_metal_thread_width(pipeline, work_items), 1, 1));
     if (rc != 0) return rc;
@@ -67638,23 +67379,13 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
     termite_metal_record_active_frame_blit_source(command_buffer, TERMITE_METAL_BLIT_SOURCE_ATTENTION_SPAN);
     id<MTLBlitCommandEncoder> blit = termite_metal_tracked_blit_command_encoder(command_buffer);
     if (blit == nil) return -12;
-    [blit copyFromBuffer:v_staging sourceOffset:0 toBuffer:runtime->attention_span_v_buffers[slot] destinationOffset:(suffix_start * v_row_stride * sizeof(float)) size:suffix_v_bytes];
+    [blit copyFromBuffer:staging.buffer sourceOffset:value_offset toBuffer:runtime->attention_span_v_buffers[slot] destinationOffset:(suffix_start * v_row_stride * sizeof(float)) size:suffix_v_bytes];
     [blit endEncoding];
 
     runtime->attention_span_slot_tokens[slot] = kv_tokens;
     runtime->attention_span_slot_key_row_bytes[slot] = key_row_bytes;
     runtime->attention_span_slot_v_row_stride[slot] = v_row_stride;
     runtime->attention_span_slot_position_offset[slot] = position_offset;
-    if (slot == 0) {
-        runtime->attention_span_encoded_key_buffer = runtime->attention_span_encoded_key_buffers[slot];
-        runtime->attention_span_v_buffer = runtime->attention_span_v_buffers[slot];
-        runtime->attention_span_encoded_key_capacity = runtime->attention_span_encoded_key_capacities[slot];
-        runtime->attention_span_v_capacity = runtime->attention_span_v_capacities[slot];
-        runtime->attention_span_tokens = kv_tokens;
-        runtime->attention_span_key_row_bytes = key_row_bytes;
-        runtime->attention_span_v_row_stride = v_row_stride;
-        runtime->attention_span_position_offset = position_offset;
-    }
     return 0;
 }
 
@@ -67824,16 +67555,6 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_from_f32_k
     runtime->attention_span_slot_key_row_bytes[slot] = key_row_bytes;
     runtime->attention_span_slot_v_row_stride[slot] = v_row_stride;
     runtime->attention_span_slot_position_offset[slot] = position_offset;
-    if (slot == 0) {
-        runtime->attention_span_encoded_key_buffer = runtime->attention_span_encoded_key_buffers[slot];
-        runtime->attention_span_v_buffer = runtime->attention_span_v_buffers[slot];
-        runtime->attention_span_encoded_key_capacity = runtime->attention_span_encoded_key_capacities[slot];
-        runtime->attention_span_v_capacity = runtime->attention_span_v_capacities[slot];
-        runtime->attention_span_tokens = kv_tokens;
-        runtime->attention_span_key_row_bytes = key_row_bytes;
-        runtime->attention_span_v_row_stride = v_row_stride;
-        runtime->attention_span_position_offset = position_offset;
-    }
     return 0;
 }
 
@@ -67856,54 +67577,28 @@ int termite_metal_decode_runtime_attention_span(
     if (kv_tokens == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0) return -2;
     if (num_heads > UINT32_MAX || num_kv_heads > UINT32_MAX || head_dim > UINT32_MAX || kv_tokens > UINT32_MAX) return -3;
     if (key_row_bytes > UINT32_MAX || base_key_row_bytes > UINT32_MAX || query_position > UINT32_MAX || kv_position_offset > UINT32_MAX || sliding_window > UINT32_MAX) return -4;
-    if (runtime->attention_span_encoded_key_buffer == nil || runtime->attention_span_v_buffer == nil) return -5;
-    if (runtime->attention_span_tokens != kv_tokens || runtime->attention_span_key_row_bytes != key_row_bytes || runtime->attention_span_position_offset != kv_position_offset) return -6;
-    id<MTLComputePipelineState> pipeline = nil;
-    switch (format) {
-        case 0u: pipeline = runtime->polar4_attention_span_pipeline; break;
-        case 1u: pipeline = runtime->turbo3_attention_span_pipeline; break;
-        default: return -7;
-    }
-    if (pipeline == nil) return -8;
+    if (runtime->attention_span_encoded_key_buffers[0] == nil || runtime->attention_span_v_buffers[0] == nil) return -5;
+    if (runtime->attention_span_slot_tokens[0] != kv_tokens || runtime->attention_span_slot_key_row_bytes[0] != key_row_bytes || runtime->attention_span_slot_position_offset[0] != kv_position_offset) return -6;
     @autoreleasepool {
-        const size_t q_bytes = num_heads * head_dim * sizeof(float);
-        const size_t output_bytes = num_heads * head_dim * sizeof(float);
-        id<MTLBuffer> q_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)q length:q_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-        if (q_buffer == nil) q_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:q length:q_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:output_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-        if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:output_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (q_buffer == nil || output_buffer == nil) return -9;
-        termite_metal_attention_span_params params = {
-            .kv_tokens = (uint32_t)kv_tokens,
-            .num_heads = (uint32_t)num_heads,
-            .num_kv_heads = (uint32_t)num_kv_heads,
-            .head_dim = (uint32_t)head_dim,
-            .key_row_bytes = (uint32_t)key_row_bytes,
-            .base_key_row_bytes = (uint32_t)base_key_row_bytes,
-            .query_position = (uint32_t)query_position,
-            .kv_position_offset = (uint32_t)kv_position_offset,
-            .sliding_window = (uint32_t)sliding_window,
-            .v_row_stride = (uint32_t)runtime->attention_span_v_row_stride,
-        };
-        id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (params_buffer == nil) return -10;
+        size_t q_bytes, bytes;
+        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &q_bytes)) return -9;
+        const size_t result_offset = termite_metal_align_forward_size(q_bytes, 256);
+        if (result_offset == SIZE_MAX || !termite_metal_size_add(result_offset, q_bytes, &bytes)) return -9;
+        termite_metal_host_staging_slice staging = { nil, 0 };
+        if (termite_metal_decode_runtime_reserve_host_staging(runtime, bytes, true, &staging) != 0) return -9;
+        uint8_t *base = (uint8_t *)staging.buffer.contents + staging.offset;
+        memcpy(base, q, q_bytes);
+        termite_metal_notify_managed_write(staging.buffer, NSMakeRange(staging.offset, q_bytes));
         id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
         if (command_buffer == nil) return -11;
-        id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
-        if (encoder == nil) return -12;
-        antfly_metal_set_compute_pipeline(encoder, (pipeline));
-        termite_metal_bind_five_buffers_only(encoder, q_buffer, 0, runtime->attention_span_encoded_key_buffer, 0, runtime->attention_span_v_buffer, 0, output_buffer, 0, params_buffer, 0);
-        NSUInteger thread_width = pipeline.maxTotalThreadsPerThreadgroup;
-        if (thread_width == 0) thread_width = 64;
-        if (thread_width > num_heads && num_heads > 0) thread_width = num_heads;
-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(num_heads, 1, 1), MTLSizeMake(thread_width, 1, 1));
-        [encoder endEncoding];
+        const int rc = termite_metal_decode_runtime_encode_attention_span_slot(runtime, command_buffer, 0,
+            format, staging.buffer, staging.offset, kv_tokens, num_heads, num_kv_heads, head_dim, key_row_bytes,
+            base_key_row_bytes, query_position, kv_position_offset, sliding_window, staging.buffer, staging.offset + result_offset);
+        if (rc != 0) return rc;
         antfly_metal_commit(command_buffer);
         antfly_metal_wait(command_buffer);
         if (command_buffer.status != MTLCommandBufferStatusCompleted) return -13;
-        // newBufferWithBytes (the non-page-aligned fallback) snapshots the caller's
-        // buffer instead of aliasing it, so results must be copied back after the wait.
-        if (output_buffer.contents != (void *)output) memcpy(output, output_buffer.contents, output_bytes);
+        memcpy(output, base + result_offset, q_bytes);
         return 0;
     }
 }
@@ -68001,14 +67696,9 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     }
     const size_t needed_blocks = 1u + (kv_tokens - 1u) / page_size;
     if (needed_blocks > block_count) return -9;
-    size_t referenced_tokens = 0;
-    for (size_t block = 0; block < needed_blocks; ++block) {
-        const size_t block_start = (size_t)block_table[block];
-        if (block_start > SIZE_MAX - page_size) return -9;
-        const size_t block_end = block_start + page_size;
-        if (block_end > referenced_tokens) referenced_tokens = block_end;
-    }
-    if (referenced_tokens == 0 || referenced_tokens > SIZE_MAX / key_row_bytes) return -9;
+    const antfly_metal_page_extent extent = antfly_metal_page_extent_for_offsets(block_table, needed_blocks, page_size, kv_tokens);
+    const size_t referenced_tokens = extent.physical_tokens;
+    if (!referenced_tokens || !key_row_bytes || referenced_tokens > SIZE_MAX / key_row_bytes) return -9;
     const size_t referenced_key_bytes = referenced_tokens * key_row_bytes;
     const size_t v_row_stride = runtime->attention_span_slot_v_row_stride[slot];
     if (v_row_stride == 0 || v_row_stride > SIZE_MAX / v_element_bytes) return -9;
@@ -68045,9 +67735,6 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     const uint32_t zero_position = 0u;
     const size_t block_table_bytes = needed_blocks * sizeof(uint32_t);
     const size_t sinks_bytes = sinks != NULL ? num_heads * sizeof(float) : sizeof(zero_sink);
-    id<MTLBuffer> block_table_buffer = block_table_bytes > 4096u
-        ? antfly_observe_metal_buffer([runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED)
-        : nil;
     id<MTLBuffer> sinks_buffer = sinks != NULL && sinks_bytes > 4096u
         ? antfly_observe_metal_buffer([runtime->device newBufferWithBytes:sinks length:sinks_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED)
         : nil;
@@ -68055,11 +67742,9 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     id<MTLBuffer> key_positions_buffer = has_explicit_positions
         ? antfly_observe_metal_buffer_purpose([runtime->device newBufferWithBytes:key_positions length:key_positions_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED, ANTFLY_PURPOSE_COMMAND_WORKSPACE)
         : nil;
-    if ((block_table_bytes > 4096u && block_table_buffer == nil) ||
-        (sinks != NULL && sinks_bytes > 4096u && sinks_buffer == nil) ||
+    if ((sinks != NULL && sinks_bytes > 4096u && sinks_buffer == nil) ||
         (has_explicit_positions && key_positions_buffer == nil)) return -14;
     if (frame_runtime->active_frame_cb != nil) {
-        if (block_table_buffer != nil && termite_metal_decode_runtime_retain_frame_resource(frame_runtime, block_table_buffer) != 0) return -14;
         if (sinks_buffer != nil && termite_metal_decode_runtime_retain_frame_resource(frame_runtime, sinks_buffer) != 0) return -14;
         if (key_positions_buffer != nil && termite_metal_decode_runtime_retain_frame_resource(frame_runtime, key_positions_buffer) != 0) return -14;
     }
@@ -68095,9 +67780,30 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         &split_launch,
         &decode_gqa_split_strict_failure);
     if (decode_gqa_split_strict_failure) return -15;
-    if (frame_runtime->lighton_attention_batch != NULL && use_decode_gqa_split && split_launch.lightonocr3 &&
-        q_len == 1u && needed_blocks <= 256u) {
-        termite_metal_lighton_attention_batch *batch = frame_runtime->lighton_attention_batch;
+    termite_metal_lighton_attention_batch *batch = frame_runtime->lighton_attention_batch;
+    const bool collect = batch != NULL && use_decode_gqa_split && split_launch.lightonocr3 && q_len == 1u;
+    if (collect && extent.contiguous) {
+        params.contiguous_blocks = 1u;
+        params.contiguous_base_token = block_table[0];
+    }
+    id<MTLBuffer> block_table_buffer = nil;
+    if (block_table_bytes > 4096u && !params.contiguous_blocks) {
+        block_table_buffer = antfly_observe_metal_buffer(
+            [runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared],
+            ANTFLY_BUFFER_INITIALIZED);
+        if (!block_table_buffer || (frame_runtime->active_frame_cb != nil &&
+            termite_metal_decode_runtime_retain_frame_resource(frame_runtime, block_table_buffer) != 0)) return -14;
+    }
+    if (collect) {
+        const size_t table_capacity = sizeof(batch->blocks) / sizeof(batch->blocks[0]);
+        if (!params.contiguous_blocks && !block_table_buffer && needed_blocks > table_capacity - batch->block_count) {
+            // As with the sixteen-row packet boundary, the new encoder reuses
+            // split scratch only after the previous reduction finishes. The
+            // submitted page table is immutable and retained by the frame.
+            if (termite_metal_decode_runtime_lighton_attention_batch_end(frame_runtime) != 0 ||
+                termite_metal_decode_runtime_lighton_attention_batch_begin(frame_runtime) != 0) return -15;
+            batch = frame_runtime->lighton_attention_batch;
+        }
         const size_t scratch_offset = (batch->scratch_bytes + 255u) & ~(size_t)255u;
         if (batch->count >= TERMITE_METAL_LIGHTON_BATCH_ROWS ||
             scratch_offset > batch->scratch.length || split_launch.scratch_bytes > batch->scratch.length - scratch_offset ||
@@ -68114,7 +67820,16 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         r->scratch_offset = scratch_offset;
         r->params = params;
         r->launch = split_launch;
-        memcpy(r->blocks, block_table, needed_blocks * sizeof(uint32_t));
+        if (!params.contiguous_blocks) {
+            if (block_table_buffer != nil) {
+                // The ordinary encoder already retained this table through frame completion.
+                r->separate_table = block_table_buffer;
+            } else {
+                r->block_offset = batch->block_count;
+                memcpy(batch->blocks + r->block_offset, block_table, block_table_bytes);
+                batch->block_count += needed_blocks;
+            }
+        }
         batch->scratch_bytes = scratch_offset + split_launch.scratch_bytes;
         return 0;
     }
@@ -68178,17 +67893,10 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         prefill_hd512_pipeline.threadExecutionWidth == 32u &&
         runtime->device.maxThreadgroupMemoryLength >= TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES;
     const bool use_prefill_sg = generated_prefill_sg || handwritten_prefill_sg;
-    uint32_t contiguous_base_token = 0;
     const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg) &&
-        runtime->prefill_direct_kv_enabled &&
-        termite_metal_block_table_contiguous(
-            block_table,
-            needed_blocks,
-            page_size,
-            kv_tokens,
-            &contiguous_base_token);
+        runtime->prefill_direct_kv_enabled && extent.contiguous;
     if (use_prefill_direct_kv) {
-        params.contiguous_base_token = contiguous_base_token;
+        params.contiguous_base_token = block_table[0];
         params.contiguous_blocks = 1u;
     }
     const bool use_decode_1x = !has_explicit_positions && !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&
@@ -68544,7 +68252,7 @@ static int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_slot(
     if (runtime == NULL || command_buffer == nil || input == NULL || output == NULL) return -1;
     if (runtime->rms_norm_pipeline == nil || linear_pipeline == nil || linear_weight_buffer == nil) return -2;
     if (hidden_size == 0 || hidden_size > UINT32_MAX || out_dim == 0 || out_dim > UINT32_MAX) return -3;
-    if (termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_size * sizeof(float), 0) != 0) return -4;
+    if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_NORM_HEAD, hidden_size * sizeof(float), 0) != 0) return -4;
     @autoreleasepool {
         const size_t input_bytes = hidden_size * sizeof(float);
         const size_t output_bytes = out_dim * sizeof(float);
@@ -68552,7 +68260,7 @@ static int termite_metal_decode_runtime_encode_rms_norm_quantized_linear_slot(
         if (input_buffer == nil) input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:input length:input_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:output_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:output_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> normed_buffer = runtime->hot_hidden_buffers[0];
+        id<MTLBuffer> normed_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         if (input_buffer == nil || output_buffer == nil || normed_buffer == nil) return -5;
         // Deferred encode: the caller commits/waits this command buffer, so a
         // snapshot output buffer (non-page-aligned newBufferWithBytes fallback)
@@ -68761,12 +68469,10 @@ static int termite_metal_decode_runtime_encode_attention_span_slot(
         .sliding_window = (uint32_t)sliding_window,
         .v_row_stride = (uint32_t)runtime->attention_span_slot_v_row_stride[slot],
     };
-    id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-    if (params_buffer == nil) return -10;
     id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
     if (encoder == nil) return -11;
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
-    termite_metal_bind_five_buffers_only(encoder, q_buffer, q_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0, output_buffer, output_offset, params_buffer, 0);
+    termite_metal_bind_four_buffers(encoder, q_buffer, q_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
     antfly_metal_dispatch_threads(encoder, MTLSizeMake(num_heads, 1, 1), MTLSizeMake(termite_metal_thread_width(pipeline, num_heads), 1, 1));
     [encoder endEncoding];
     return 0;
@@ -68862,21 +68568,23 @@ static int termite_metal_decode_runtime_encode_attention_block_prefix(
     @autoreleasepool {
         const size_t hidden_bytes = hidden_size * sizeof(float);
         const size_t attention_input_bytes = attention_input_size * sizeof(float);
-        const size_t scratch_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        id<MTLBuffer> tmp_a = antfly_observe_metal_buffer([runtime->device newBufferWithLength:scratch_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> tmp_b = antfly_observe_metal_buffer([runtime->device newBufferWithLength:scratch_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        if (tmp_a == nil || tmp_b == nil) return -6;
+        const size_t slots[2] = { TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1, TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2 };
+        const size_t norm_bytes = attention_pre_linear_rms_norm_slot != SIZE_MAX
+            ? MAX(attention_input_bytes, attention_post_linear_rms_norm_slot != SIZE_MAX ? hidden_bytes : 0)
+            : (attention_post_linear_rms_norm_slot != SIZE_MAX ? hidden_bytes : 0);
+        const size_t bytes[2] = { norm_bytes, hidden_bytes };
+        if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 2) != 0) return -6;
+        id<MTLBuffer> tmp_a = runtime->graph_plan_buffers[slots[0]];
+        id<MTLBuffer> tmp_b = runtime->graph_plan_buffers[slots[1]];
 
         id<MTLBuffer> current_buffer = attention_input_buffer;
         NSUInteger current_offset = attention_input_offset;
         if (attention_pre_linear_rms_norm_slot != SIZE_MAX) {
             termite_metal_apply_layer_norm_params params = { .hidden_size = (uint32_t)attention_input_size, .eps = eps };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -7;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION);
             if (encoder == nil) return -8;
             antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_pipeline));
-            termite_metal_bind_four_buffers_only(encoder, current_buffer, current_offset, runtime->rms_norm_weight_buffers[attention_pre_linear_rms_norm_slot], 0, tmp_a, 0, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, current_buffer, current_offset, runtime->rms_norm_weight_buffers[attention_pre_linear_rms_norm_slot], 0, tmp_a, 0, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
             [encoder endEncoding];
             current_buffer = tmp_a;
@@ -68885,13 +68593,11 @@ static int termite_metal_decode_runtime_encode_attention_block_prefix(
 
         {
             termite_metal_apply_linear_params params = { .in_dim = (uint32_t)attention_input_size, .out_dim = (uint32_t)hidden_size };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -9;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
             if (encoder == nil) return -10;
             const BOOL use_reduce = hidden_size >= 128;
             antfly_metal_set_compute_pipeline(encoder, ((use_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-            termite_metal_bind_five_buffers_only(encoder, current_buffer, current_offset, runtime->linear_weight_buffers[attention_linear_slot], 0, runtime->linear_bias_buffers[attention_linear_slot], 0, tmp_b, 0, params_buffer, 0);
+            termite_metal_bind_four_buffers(encoder, current_buffer, current_offset, runtime->linear_weight_buffers[attention_linear_slot], 0, runtime->linear_bias_buffers[attention_linear_slot], 0, tmp_b, 0, &params, sizeof(params));
             if (use_reduce) {
                 antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size * 32u, 1, 1), MTLSizeMake(32, 1, 1));
             } else {
@@ -68904,12 +68610,10 @@ static int termite_metal_decode_runtime_encode_attention_block_prefix(
 
         if (attention_post_linear_rms_norm_slot != SIZE_MAX) {
             termite_metal_apply_layer_norm_params params = { .hidden_size = (uint32_t)hidden_size, .eps = eps };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -11;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
             if (encoder == nil) return -12;
             antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_pipeline));
-            termite_metal_bind_four_buffers_only(encoder, current_buffer, current_offset, runtime->rms_norm_weight_buffers[attention_post_linear_rms_norm_slot], 0, tmp_a, 0, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, current_buffer, current_offset, runtime->rms_norm_weight_buffers[attention_post_linear_rms_norm_slot], 0, tmp_a, 0, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
             [encoder endEncoding];
             current_buffer = tmp_a;
@@ -68918,34 +68622,28 @@ static int termite_metal_decode_runtime_encode_attention_block_prefix(
 
         {
             termite_metal_apply_add_params params = { .rows = 1, .dim = (uint32_t)hidden_size };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -13;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
             if (encoder == nil) return -14;
             antfly_metal_set_compute_pipeline(encoder, (runtime->add_pipeline));
-            termite_metal_bind_four_buffers_only(encoder, current_buffer, current_offset, residual_buffer, residual_offset, attn_added_buffer, attn_added_offset, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, current_buffer, current_offset, residual_buffer, residual_offset, attn_added_buffer, attn_added_offset, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->add_pipeline, hidden_size), 1, 1));
             [encoder endEncoding];
         }
 
         if (ffn_layer_norm_slot != SIZE_MAX) {
             termite_metal_apply_layer_norm_params params = { .hidden_size = (uint32_t)hidden_size, .eps = eps };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -15;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
             if (encoder == nil) return -16;
             antfly_metal_set_compute_pipeline(encoder, (runtime->layer_norm_pipeline));
-            termite_metal_bind_five_buffers_only(encoder, attn_added_buffer, attn_added_offset, runtime->layer_norm_weight_buffers[ffn_layer_norm_slot], 0, runtime->layer_norm_bias_buffers[ffn_layer_norm_slot], 0, ffn_input_buffer, ffn_input_offset, params_buffer, 0);
+            termite_metal_bind_four_buffers(encoder, attn_added_buffer, attn_added_offset, runtime->layer_norm_weight_buffers[ffn_layer_norm_slot], 0, runtime->layer_norm_bias_buffers[ffn_layer_norm_slot], 0, ffn_input_buffer, ffn_input_offset, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
             [encoder endEncoding];
         } else if (ffn_rms_norm_slot != SIZE_MAX) {
             termite_metal_apply_layer_norm_params params = { .hidden_size = (uint32_t)hidden_size, .eps = eps };
-            id<MTLBuffer> params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&params length:sizeof(params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (params_buffer == nil) return -17;
             id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
             if (encoder == nil) return -18;
             antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_pipeline));
-            termite_metal_bind_four_buffers_only(encoder, attn_added_buffer, attn_added_offset, runtime->rms_norm_weight_buffers[ffn_rms_norm_slot], 0, ffn_input_buffer, ffn_input_offset, params_buffer, 0);
+            termite_metal_bind_three_buffers(encoder, attn_added_buffer, attn_added_offset, runtime->rms_norm_weight_buffers[ffn_rms_norm_slot], 0, ffn_input_buffer, ffn_input_offset, &params, sizeof(params));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
             [encoder endEncoding];
         } else {
@@ -68959,66 +68657,29 @@ static int termite_metal_decode_runtime_encode_attention_block_prefix(
     }
 }
 
-int termite_metal_decode_runtime_apply_attention_block_prefix(
-    termite_metal_decode_runtime *runtime,
-    const float *attention_input,
-    size_t attention_pre_linear_rms_norm_slot,
-    size_t attention_linear_slot,
-    size_t attention_post_linear_rms_norm_slot,
-    const float *residual,
-    size_t attention_input_size,
-    size_t hidden_size,
-    float eps,
-    size_t ffn_layer_norm_slot,
-    size_t ffn_rms_norm_slot,
-    float *attn_added,
-    float *ffn_input
+static int termite_metal_stage_direct_block(
+    termite_metal_decode_runtime *runtime, const float *input, size_t input_bytes,
+    const float *residual, size_t hidden_bytes, termite_metal_host_staging_slice *storage,
+    size_t *residual_offset, size_t *output_offset
 ) {
-    if (runtime == NULL || attention_input == NULL || residual == NULL || attn_added == NULL || ffn_input == NULL) return -1;
-    if (attention_input_size == 0 || hidden_size == 0) return -2;
-    @autoreleasepool {
-        const size_t attention_input_bytes = attention_input_size * sizeof(float);
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        id<MTLBuffer> attention_input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)attention_input length:attention_input_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-        if (attention_input_buffer == nil) attention_input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:attention_input length:attention_input_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:(void *)residual length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-        if (residual_buffer == nil) residual_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:residual length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> attn_added_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:attn_added length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-        if (attn_added_buffer == nil) attn_added_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:attn_added length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> ffn_input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:ffn_input length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-        if (ffn_input_buffer == nil) ffn_input_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:ffn_input length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (attention_input_buffer == nil || residual_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil) return -3;
-
-        id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
-        if (command_buffer == nil) return -4;
-
-        const int rc = termite_metal_decode_runtime_encode_attention_block_prefix(
-            runtime,
-            command_buffer,
-            attention_input_buffer,
-            0,
-            attention_pre_linear_rms_norm_slot,
-            attention_linear_slot,
-            attention_post_linear_rms_norm_slot,
-            residual_buffer,
-            0,
-            attention_input_size,
-            hidden_size,
-            eps,
-            ffn_layer_norm_slot,
-            ffn_rms_norm_slot,
-            attn_added_buffer,
-            0,
-            ffn_input_buffer,
-            0
-        );
-        if (rc != 0) return rc;
-
-        antfly_metal_commit(command_buffer);
-        antfly_metal_wait(command_buffer);
-        return command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -5;
-    }
+    size_t output_start, length;
+    const size_t residual_start = termite_metal_align_forward_size(input_bytes, 256);
+    const size_t hidden_stride = termite_metal_align_forward_size(hidden_bytes, 256);
+    if (input_bytes == 0 || hidden_bytes == 0 ||
+        residual_start == SIZE_MAX || hidden_stride == SIZE_MAX ||
+        !termite_metal_size_add(residual_start, hidden_stride, &output_start) ||
+        !termite_metal_size_add(output_start, hidden_bytes, &length)) return -1;
+    if (termite_metal_decode_runtime_reserve_host_staging(runtime, length, true, storage) != 0) return -2;
+    *residual_offset = storage->offset + residual_start;
+    *output_offset = storage->offset + output_start;
+    uint8_t *base = (uint8_t *)storage->buffer.contents;
+    memcpy(base + storage->offset, input, input_bytes);
+    memcpy(base + *residual_offset, residual, hidden_bytes);
+    termite_metal_notify_managed_write(storage->buffer, NSMakeRange(storage->offset, output_start));
+    return 0;
 }
+
+
 
 static int termite_metal_decode_runtime_encode_dense_ffn_residual(
     termite_metal_decode_runtime *runtime,
@@ -69030,7 +68691,8 @@ static int termite_metal_decode_runtime_encode_dense_ffn_residual(
     size_t hidden_size,
     size_t intermediate_size,
     uint32_t activation_kind,
-    id<MTLBuffer> output_buffer
+    id<MTLBuffer> output_buffer,
+    size_t output_offset
 ) {
     if (runtime == NULL || command_buffer == nil || input_buffer == nil || residual_buffer == nil || output_buffer == nil) return -1;
     if (runtime->linear_pipeline == nil || runtime->activation_pipeline == nil || runtime->add_pipeline == nil) return -2;
@@ -69043,19 +68705,15 @@ static int termite_metal_decode_runtime_encode_dense_ffn_residual(
     @autoreleasepool {
         const size_t hidden_bytes = hidden_size * sizeof(float);
         const size_t intermediate_bytes = intermediate_size * sizeof(float);
-        id<MTLBuffer> first_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> activated_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> second_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_DENSE_FFN, hidden_bytes, intermediate_bytes) != 0) return -9;
+        id<MTLBuffer> first_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+        id<MTLBuffer> second_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         if (first_output_buffer == nil || activated_buffer == nil || second_output_buffer == nil) return -9;
         termite_metal_apply_linear_params first_linear_params = { .in_dim = (uint32_t)hidden_size, .out_dim = (uint32_t)intermediate_size };
         termite_metal_apply_activation_params activation_params = { .activation_kind = activation_kind, .rows = 1, .dim = (uint32_t)intermediate_size };
         termite_metal_apply_linear_params second_linear_params = { .in_dim = (uint32_t)intermediate_size, .out_dim = (uint32_t)hidden_size };
         termite_metal_apply_add_params add_params = { .rows = 1, .dim = (uint32_t)hidden_size };
-        id<MTLBuffer> first_linear_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&first_linear_params length:sizeof(first_linear_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> activation_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&activation_params length:sizeof(activation_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> second_linear_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&second_linear_params length:sizeof(second_linear_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> add_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&add_params length:sizeof(add_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (first_linear_params_buffer == nil || activation_params_buffer == nil || second_linear_params_buffer == nil || add_params_buffer == nil) return -10;
 
         id<MTLComputeCommandEncoder> first_linear_encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
         if (first_linear_encoder == nil) return -11;
@@ -69064,7 +68722,7 @@ static int termite_metal_decode_runtime_encode_dense_ffn_residual(
         [first_linear_encoder setBuffer:runtime->linear_weight_buffers[first_linear_slot] offset:0 atIndex:1];
         [first_linear_encoder setBuffer:runtime->linear_bias_buffers[first_linear_slot] offset:0 atIndex:2];
         [first_linear_encoder setBuffer:first_output_buffer offset:0 atIndex:3];
-        [first_linear_encoder setBuffer:first_linear_params_buffer offset:0 atIndex:4];
+        [first_linear_encoder setBytes:&first_linear_params length:sizeof(first_linear_params) atIndex:4];
         antfly_metal_dispatch_threads(first_linear_encoder, MTLSizeMake(intermediate_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->linear_pipeline, intermediate_size), 1, 1));
         [first_linear_encoder endEncoding];
 
@@ -69073,7 +68731,7 @@ static int termite_metal_decode_runtime_encode_dense_ffn_residual(
         antfly_metal_set_compute_pipeline(activation_encoder, (runtime->activation_pipeline));
         [activation_encoder setBuffer:first_output_buffer offset:0 atIndex:0];
         [activation_encoder setBuffer:activated_buffer offset:0 atIndex:1];
-        [activation_encoder setBuffer:activation_params_buffer offset:0 atIndex:2];
+        [activation_encoder setBytes:&activation_params length:sizeof(activation_params) atIndex:2];
         antfly_metal_dispatch_threads(activation_encoder, MTLSizeMake(intermediate_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->activation_pipeline, intermediate_size), 1, 1));
         [activation_encoder endEncoding];
 
@@ -69084,7 +68742,7 @@ static int termite_metal_decode_runtime_encode_dense_ffn_residual(
         [second_linear_encoder setBuffer:runtime->linear_weight_buffers[second_linear_slot] offset:0 atIndex:1];
         [second_linear_encoder setBuffer:runtime->linear_bias_buffers[second_linear_slot] offset:0 atIndex:2];
         [second_linear_encoder setBuffer:second_output_buffer offset:0 atIndex:3];
-        [second_linear_encoder setBuffer:second_linear_params_buffer offset:0 atIndex:4];
+        [second_linear_encoder setBytes:&second_linear_params length:sizeof(second_linear_params) atIndex:4];
         antfly_metal_dispatch_threads(second_linear_encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->linear_pipeline, hidden_size), 1, 1));
         [second_linear_encoder endEncoding];
 
@@ -69093,8 +68751,8 @@ static int termite_metal_decode_runtime_encode_dense_ffn_residual(
         antfly_metal_set_compute_pipeline(add_encoder, (runtime->add_pipeline));
         [add_encoder setBuffer:second_output_buffer offset:0 atIndex:0];
         [add_encoder setBuffer:residual_buffer offset:0 atIndex:1];
-        [add_encoder setBuffer:output_buffer offset:0 atIndex:2];
-        [add_encoder setBuffer:add_params_buffer offset:0 atIndex:3];
+        [add_encoder setBuffer:output_buffer offset:output_offset atIndex:2];
+        [add_encoder setBytes:&add_params length:sizeof(add_params) atIndex:3];
         antfly_metal_dispatch_threads(add_encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->add_pipeline, hidden_size), 1, 1));
         [add_encoder endEncoding];
         return 0;
@@ -69135,12 +68793,13 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
     @autoreleasepool {
         const size_t hidden_bytes = hidden_size * sizeof(float);
         const size_t intermediate_bytes = intermediate_size * sizeof(float);
-        id<MTLBuffer> gate_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> up_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> activated_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> gated_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED) : nil;
-        id<MTLBuffer> projected_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:hidden_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+        if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_GATED_FFN, hidden_bytes, intermediate_bytes) != 0) return -9;
+        id<MTLBuffer> gate_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0];
+        id<MTLBuffer> up_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1];
+        id<MTLBuffer> activated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2];
+        id<MTLBuffer> gated_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3];
+        id<MTLBuffer> normed_gated_buffer = post_gate_rms_norm_slot != SIZE_MAX ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4] : nil;
+        id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
         if (gate_output_buffer == nil || up_output_buffer == nil || activated_buffer == nil || gated_buffer == nil || projected_buffer == nil || (post_gate_rms_norm_slot != SIZE_MAX && normed_gated_buffer == nil)) return -12;
         termite_metal_apply_linear_params pair_linear_params = { .in_dim = (uint32_t)hidden_size, .out_dim = (uint32_t)intermediate_size };
         termite_metal_apply_activation_params activation_params = { .activation_kind = activation_kind, .rows = 1, .dim = (uint32_t)intermediate_size };
@@ -69148,13 +68807,6 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
         termite_metal_apply_layer_norm_params gated_rms_norm_params = { .hidden_size = (uint32_t)intermediate_size, .eps = 0.0f };
         termite_metal_apply_linear_params down_linear_params = { .in_dim = (uint32_t)intermediate_size, .out_dim = (uint32_t)hidden_size };
         termite_metal_apply_add_params add_params = { .rows = 1, .dim = (uint32_t)hidden_size };
-        id<MTLBuffer> pair_linear_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&pair_linear_params length:sizeof(pair_linear_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> activation_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&activation_params length:sizeof(activation_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> multiply_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&multiply_params length:sizeof(multiply_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> gated_rms_norm_params_buffer = post_gate_rms_norm_slot != SIZE_MAX ? antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&gated_rms_norm_params length:sizeof(gated_rms_norm_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED) : nil;
-        id<MTLBuffer> down_linear_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&down_linear_params length:sizeof(down_linear_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> add_params_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:&add_params length:sizeof(add_params) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (pair_linear_params_buffer == nil || activation_params_buffer == nil || multiply_params_buffer == nil || down_linear_params_buffer == nil || add_params_buffer == nil || (post_gate_rms_norm_slot != SIZE_MAX && gated_rms_norm_params_buffer == nil)) return -13;
 
         const BOOL use_gate_reduce = intermediate_size >= 128;
         if (use_gate_reduce) {
@@ -69168,7 +68820,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
             [pair_linear_encoder setBuffer:runtime->linear_bias_buffers[up_linear_slot] offset:0 atIndex:4];
             [pair_linear_encoder setBuffer:gate_output_buffer offset:0 atIndex:5];
             [pair_linear_encoder setBuffer:up_output_buffer offset:0 atIndex:6];
-            [pair_linear_encoder setBuffer:pair_linear_params_buffer offset:0 atIndex:7];
+            [pair_linear_encoder setBytes:&pair_linear_params length:sizeof(pair_linear_params) atIndex:7];
             antfly_metal_dispatch_threads(pair_linear_encoder, MTLSizeMake(intermediate_size * 32u, 1, 1), MTLSizeMake(32, 1, 1));
             [pair_linear_encoder endEncoding];
         } else {
@@ -69179,7 +68831,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
             [gate_linear_encoder setBuffer:runtime->linear_weight_buffers[gate_linear_slot] offset:0 atIndex:1];
             [gate_linear_encoder setBuffer:runtime->linear_bias_buffers[gate_linear_slot] offset:0 atIndex:2];
             [gate_linear_encoder setBuffer:gate_output_buffer offset:0 atIndex:3];
-            [gate_linear_encoder setBuffer:pair_linear_params_buffer offset:0 atIndex:4];
+            [gate_linear_encoder setBytes:&pair_linear_params length:sizeof(pair_linear_params) atIndex:4];
             antfly_metal_dispatch_threads(gate_linear_encoder, MTLSizeMake(intermediate_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->linear_pipeline, intermediate_size), 1, 1));
             [gate_linear_encoder endEncoding];
 
@@ -69190,7 +68842,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
             [up_linear_encoder setBuffer:runtime->linear_weight_buffers[up_linear_slot] offset:0 atIndex:1];
             [up_linear_encoder setBuffer:runtime->linear_bias_buffers[up_linear_slot] offset:0 atIndex:2];
             [up_linear_encoder setBuffer:up_output_buffer offset:0 atIndex:3];
-            [up_linear_encoder setBuffer:pair_linear_params_buffer offset:0 atIndex:4];
+            [up_linear_encoder setBytes:&pair_linear_params length:sizeof(pair_linear_params) atIndex:4];
             antfly_metal_dispatch_threads(up_linear_encoder, MTLSizeMake(intermediate_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->linear_pipeline, intermediate_size), 1, 1));
             [up_linear_encoder endEncoding];
         }
@@ -69200,7 +68852,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
         antfly_metal_set_compute_pipeline(activation_encoder, (runtime->activation_pipeline));
         [activation_encoder setBuffer:gate_output_buffer offset:0 atIndex:0];
         [activation_encoder setBuffer:activated_buffer offset:0 atIndex:1];
-        [activation_encoder setBuffer:activation_params_buffer offset:0 atIndex:2];
+        [activation_encoder setBytes:&activation_params length:sizeof(activation_params) atIndex:2];
         antfly_metal_dispatch_threads(activation_encoder, MTLSizeMake(intermediate_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->activation_pipeline, intermediate_size), 1, 1));
         [activation_encoder endEncoding];
 
@@ -69210,7 +68862,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
         [multiply_encoder setBuffer:activated_buffer offset:0 atIndex:0];
         [multiply_encoder setBuffer:up_output_buffer offset:0 atIndex:1];
         [multiply_encoder setBuffer:gated_buffer offset:0 atIndex:2];
-        [multiply_encoder setBuffer:multiply_params_buffer offset:0 atIndex:3];
+        [multiply_encoder setBytes:&multiply_params length:sizeof(multiply_params) atIndex:3];
         antfly_metal_dispatch_threads(multiply_encoder, MTLSizeMake(intermediate_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->multiply_pipeline, intermediate_size), 1, 1));
         [multiply_encoder endEncoding];
 
@@ -69223,7 +68875,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
             [gated_rms_norm_encoder setBuffer:gated_buffer offset:0 atIndex:0];
             [gated_rms_norm_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
             [gated_rms_norm_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
-            [gated_rms_norm_encoder setBuffer:gated_rms_norm_params_buffer offset:0 atIndex:3];
+            [gated_rms_norm_encoder setBytes:&gated_rms_norm_params length:sizeof(gated_rms_norm_params) atIndex:3];
             antfly_metal_dispatch_threads(gated_rms_norm_encoder, MTLSizeMake(intermediate_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_pipeline, intermediate_size), 1, 1));
             [gated_rms_norm_encoder endEncoding];
             down_input_buffer = normed_gated_buffer;
@@ -69237,7 +68889,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
         [down_linear_encoder setBuffer:runtime->linear_weight_buffers[down_linear_slot] offset:0 atIndex:1];
         [down_linear_encoder setBuffer:runtime->linear_bias_buffers[down_linear_slot] offset:0 atIndex:2];
         [down_linear_encoder setBuffer:projected_buffer offset:0 atIndex:3];
-        [down_linear_encoder setBuffer:down_linear_params_buffer offset:0 atIndex:4];
+        [down_linear_encoder setBytes:&down_linear_params length:sizeof(down_linear_params) atIndex:4];
         if (use_down_reduce) {
             antfly_metal_dispatch_threads(down_linear_encoder, MTLSizeMake(hidden_size * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -69251,7 +68903,7 @@ static int termite_metal_decode_runtime_encode_gated_ffn_residual(
         [add_encoder setBuffer:projected_buffer offset:0 atIndex:0];
         [add_encoder setBuffer:residual_buffer offset:residual_offset atIndex:1];
         [add_encoder setBuffer:output_buffer offset:output_offset atIndex:2];
-        [add_encoder setBuffer:add_params_buffer offset:0 atIndex:3];
+        [add_encoder setBytes:&add_params length:sizeof(add_params) atIndex:3];
         antfly_metal_dispatch_threads(add_encoder, MTLSizeMake(hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->add_pipeline, hidden_size), 1, 1));
         [add_encoder endEncoding];
         return 0;
@@ -69291,21 +68943,21 @@ int termite_metal_decode_runtime_apply_attention_dense_block(
 ) {
     if (runtime == NULL || q == NULL || encoded_key == NULL || v == NULL || residual == NULL || output == NULL) return -1;
     @autoreleasepool {
-        const size_t q_bytes = num_heads * head_dim * sizeof(float);
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, hidden_bytes) != 0) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 0, q_bytes) != 0) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 1, hidden_bytes) != 0) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 2, hidden_bytes) != 0) return -2;
-        id<MTLBuffer> q_buffer = runtime->direct_block_shared_buffers[0];
-        id<MTLBuffer> residual_buffer = runtime->direct_block_shared_buffers[1];
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
-        id<MTLBuffer> output_buffer = runtime->direct_block_shared_buffers[2];
+        size_t q_bytes, hidden_bytes;
+        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &q_bytes) ||
+            !termite_metal_size_mul(hidden_size, sizeof(float), &hidden_bytes)) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
+        termite_metal_host_staging_slice storage = { nil, 0 };
+        size_t residual_offset = 0, output_offset = 0;
+        if (termite_metal_stage_direct_block(runtime, q, q_bytes, residual, hidden_bytes,
+                &storage, &residual_offset, &output_offset) != 0) return -2;
+        id<MTLBuffer> q_buffer = storage.buffer;
+        id<MTLBuffer> residual_buffer = storage.buffer;
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> output_buffer = storage.buffer;
         if (q_buffer == nil || residual_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil || output_buffer == nil) return -2;
-        memcpy(q_buffer.contents, q, q_bytes);
-        memcpy(residual_buffer.contents, residual, hidden_bytes);
         id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
         if (command_buffer == nil) return -3;
         int rc = termite_metal_decode_runtime_encode_replace_attention_span(
@@ -69316,15 +68968,16 @@ int termite_metal_decode_runtime_apply_attention_dense_block(
             kv_tokens,
             key_row_bytes,
             v_row_stride,
-            kv_position_offset
+            kv_position_offset, output_offset + hidden_bytes
         );
+        const bool span_encoded = rc == 0;
         if (rc == 0) {
             rc = termite_metal_decode_runtime_encode_attention_span(
                 runtime,
                 command_buffer,
                 format,
                 q_buffer,
-                0,
+                storage.offset,
                 kv_tokens,
                 num_heads,
                 num_kv_heads,
@@ -69348,7 +69001,7 @@ int termite_metal_decode_runtime_apply_attention_dense_block(
                 attention_linear_slot,
                 attention_post_linear_rms_norm_slot,
                 residual_buffer,
-                0,
+                residual_offset,
                 attention_input_size,
                 hidden_size,
                 eps,
@@ -69371,15 +69024,17 @@ int termite_metal_decode_runtime_apply_attention_dense_block(
                 hidden_size,
                 intermediate_size,
                 activation_kind,
-                output_buffer
+                output_buffer,
+                output_offset
             );
         }
         if (rc == 0) {
             antfly_metal_commit(command_buffer);
             antfly_metal_wait(command_buffer);
             rc = command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -4;
-            if (rc == 0) memcpy(output, output_buffer.contents, hidden_bytes);
+            if (rc == 0) memcpy(output, (uint8_t *)output_buffer.contents + output_offset, hidden_bytes);
         }
+        if (span_encoded && rc != 0) runtime->attention_span_slot_tokens[0] = 0;
         return rc;
     }
 }
@@ -69423,14 +69078,13 @@ int termite_metal_decode_runtime_apply_attention_dense_block_device_kv_device(
 ) {
     if (runtime == NULL || q_handle == NULL || k_handle == NULL || v_handle == NULL || residual_handle == NULL || output_handle == NULL) return -1;
     @autoreleasepool {
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, hidden_bytes) != 0) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
         if (q_buffer == nil || residual_buffer == nil || output_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil) return -2;
         id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
         if (command_buffer == nil) return -3;
@@ -69504,7 +69158,8 @@ int termite_metal_decode_runtime_apply_attention_dense_block_device_kv_device(
                 hidden_size,
                 intermediate_size,
                 activation_kind,
-                output_buffer
+                output_buffer,
+                output_offset
             );
         }
         if (rc == 0) {
@@ -69555,21 +69210,21 @@ int termite_metal_decode_runtime_apply_attention_gated_block(
     if (layer_index >= TERMITE_METAL_LEGACY_ATTENTION_SPAN_SLOT_CAPACITY) return -2;
     if (timing != NULL) memset(timing, 0, sizeof(*timing));
     @autoreleasepool {
-        const size_t q_bytes = num_heads * head_dim * sizeof(float);
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, hidden_bytes) != 0) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 0, q_bytes) != 0) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 1, hidden_bytes) != 0) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 2, hidden_bytes) != 0) return -2;
-        id<MTLBuffer> q_buffer = runtime->direct_block_shared_buffers[0];
-        id<MTLBuffer> residual_buffer = runtime->direct_block_shared_buffers[1];
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
-        id<MTLBuffer> output_buffer = runtime->direct_block_shared_buffers[2];
+        size_t q_bytes, hidden_bytes;
+        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &q_bytes) ||
+            !termite_metal_size_mul(hidden_size, sizeof(float), &hidden_bytes)) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
+        termite_metal_host_staging_slice storage = { nil, 0 };
+        size_t residual_offset = 0, output_offset = 0;
+        if (termite_metal_stage_direct_block(runtime, q, q_bytes, residual, hidden_bytes,
+                &storage, &residual_offset, &output_offset) != 0) return -2;
+        id<MTLBuffer> q_buffer = storage.buffer;
+        id<MTLBuffer> residual_buffer = storage.buffer;
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> output_buffer = storage.buffer;
         if (q_buffer == nil || residual_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil || output_buffer == nil) return -2;
-        memcpy(q_buffer.contents, q, q_bytes);
-        memcpy(residual_buffer.contents, residual, hidden_bytes);
         id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
         if (command_buffer == nil) return -3;
         uint64_t stage_started_at = termite_metal_clock_monotonic_nanos();
@@ -69586,7 +69241,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block(
             key_row_bytes,
             base_key_row_bytes,
             v_row_stride,
-            kv_position_offset
+            kv_position_offset, output_offset + hidden_bytes
         );
         if (rc != 0 && timing != NULL) {
             timing->failure_stage = 1;
@@ -69601,7 +69256,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block(
                 layer_index,
                 format,
                 q_buffer,
-                0,
+                storage.offset,
                 kv_tokens,
                 num_heads,
                 num_kv_heads,
@@ -69631,7 +69286,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block(
                 attention_linear_slot,
                 attention_post_linear_rms_norm_slot,
                 residual_buffer,
-                0,
+                residual_offset,
                 attention_input_size,
                 hidden_size,
                 eps,
@@ -69665,7 +69320,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block(
                 intermediate_size,
                 activation_kind,
                 output_buffer,
-                0
+                output_offset
             );
             if (rc != 0 && timing != NULL) {
                 timing->failure_stage = 4;
@@ -69684,9 +69339,9 @@ int termite_metal_decode_runtime_apply_attention_gated_block(
                     termite_metal_debug_dump_buffer_finite(runtime, "direct-attention", layer_index, attention_output_buffer, 0, attention_input_size);
                     termite_metal_debug_dump_buffer_finite(runtime, "direct-attn-added", layer_index, attn_added_buffer, 0, hidden_size);
                     termite_metal_debug_dump_buffer_finite(runtime, "direct-ffn-input", layer_index, ffn_input_buffer, 0, hidden_size);
-                    termite_metal_debug_dump_buffer_finite(runtime, "direct-output", layer_index, output_buffer, 0, hidden_size);
+                    termite_metal_debug_dump_buffer_finite(runtime, "direct-output", layer_index, output_buffer, output_offset, hidden_size);
                 }
-                memcpy(output, output_buffer.contents, hidden_bytes);
+                memcpy(output, (uint8_t *)output_buffer.contents + output_offset, hidden_bytes);
             }
         }
         return rc;
@@ -69741,21 +69396,20 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
         const size_t input_bytes = hidden_size * sizeof(float);
         const size_t q_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, hidden_bytes) != 0) return -7;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -7;
         if (termite_metal_decode_runtime_ensure_direct_block_q_buffer(runtime, q_bytes) != 0) return -8;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 0, input_bytes) != 0) return -9;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 1, hidden_bytes) != 0) return -9;
-        if (termite_metal_decode_runtime_ensure_direct_block_shared_buffer(runtime, 2, hidden_bytes) != 0) return -9;
-        id<MTLBuffer> input_buffer = runtime->direct_block_shared_buffers[0];
-        id<MTLBuffer> residual_buffer = runtime->direct_block_shared_buffers[1];
-        id<MTLBuffer> q_buffer = runtime->direct_block_q_buffer;
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
-        id<MTLBuffer> output_buffer = runtime->direct_block_shared_buffers[2];
+        termite_metal_host_staging_slice storage = { nil, 0 };
+        size_t residual_offset = 0, output_offset = 0;
+        if (termite_metal_stage_direct_block(runtime, attention_input, input_bytes, residual, hidden_bytes,
+                &storage, &residual_offset, &output_offset) != 0) return -9;
+        id<MTLBuffer> input_buffer = storage.buffer;
+        id<MTLBuffer> residual_buffer = storage.buffer;
+        id<MTLBuffer> q_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT];
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
+        id<MTLBuffer> output_buffer = storage.buffer;
         if (input_buffer == nil || residual_buffer == nil || q_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil || output_buffer == nil) return -9;
-        memcpy(input_buffer.contents, attention_input, input_bytes);
-        memcpy(residual_buffer.contents, residual, hidden_bytes);
 
         termite_metal_apply_linear_params q_params = {
             .in_dim = (uint32_t)hidden_size,
@@ -69770,7 +69424,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
         if (q_encoder == nil) return -11;
         const BOOL use_q_reduce = attention_input_size >= 128;
         antfly_metal_set_compute_pipeline(q_encoder, ((use_q_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        termite_metal_bind_four_buffers(q_encoder, input_buffer, 0, runtime->linear_weight_buffers[q_linear_slot], 0, runtime->linear_bias_buffers[q_linear_slot], 0, q_buffer, 0, &q_params, sizeof(q_params));
+        termite_metal_bind_four_buffers(q_encoder, input_buffer, storage.offset, runtime->linear_weight_buffers[q_linear_slot], 0, runtime->linear_bias_buffers[q_linear_slot], 0, q_buffer, 0, &q_params, sizeof(q_params));
         if (use_q_reduce) {
             antfly_metal_dispatch_threads(q_encoder, MTLSizeMake(attention_input_size * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -69796,7 +69450,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
             key_row_bytes,
             base_key_row_bytes,
             v_row_stride,
-            kv_position_offset
+            kv_position_offset, output_offset + hidden_bytes
         );
         if (rc != 0 && timing != NULL) {
             timing->failure_stage = 1;
@@ -69841,7 +69495,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
                 attention_linear_slot,
                 attention_post_linear_rms_norm_slot,
                 residual_buffer,
-                0,
+                residual_offset,
                 attention_input_size,
                 hidden_size,
                 eps,
@@ -69875,7 +69529,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
                 intermediate_size,
                 activation_kind,
                 output_buffer,
-                0
+                output_offset
             );
             if (rc != 0 && timing != NULL) {
                 timing->failure_stage = 4;
@@ -69895,9 +69549,9 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
                     termite_metal_debug_dump_buffer_finite(runtime, "direct-attention", layer_index, attention_output_buffer, 0, attention_input_size);
                     termite_metal_debug_dump_buffer_finite(runtime, "direct-attn-added", layer_index, attn_added_buffer, 0, hidden_size);
                     termite_metal_debug_dump_buffer_finite(runtime, "direct-ffn-input", layer_index, ffn_input_buffer, 0, hidden_size);
-                    termite_metal_debug_dump_buffer_finite(runtime, "direct-output", layer_index, output_buffer, 0, hidden_size);
+                    termite_metal_debug_dump_buffer_finite(runtime, "direct-output", layer_index, output_buffer, output_offset, hidden_size);
                 }
-                memcpy(output, output_buffer.contents, hidden_bytes);
+                memcpy(output, (uint8_t *)output_buffer.contents + output_offset, hidden_bytes);
             }
         }
         return rc;
@@ -69949,14 +69603,13 @@ int termite_metal_decode_runtime_apply_attention_gated_block_device_kv_device(
     if (layer_index >= TERMITE_METAL_LEGACY_ATTENTION_SPAN_SLOT_CAPACITY) return -2;
     if (timing != NULL) memset(timing, 0, sizeof(*timing));
     @autoreleasepool {
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, hidden_bytes) != 0) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
         if (q_buffer == nil || residual_buffer == nil || output_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil) return -2;
         id<MTLCommandBuffer> command_buffer = termite_metal_new_command_buffer(runtime->queue, __func__);
         if (command_buffer == nil) return -3;
@@ -70132,16 +69785,15 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot_device_kv_de
     if (hidden_size > UINT32_MAX || attention_input_size > UINT32_MAX) return -6;
     @autoreleasepool {
         const size_t q_bytes = attention_input_size * sizeof(float);
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, hidden_bytes) != 0) return -7;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -7;
         if (termite_metal_decode_runtime_ensure_direct_block_q_buffer(runtime, q_bytes) != 0) return -8;
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)attention_input_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        id<MTLBuffer> q_buffer = runtime->direct_block_q_buffer;
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
+        id<MTLBuffer> q_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT];
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
         if (input_buffer == nil || residual_buffer == nil || output_buffer == nil || q_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil) return -9;
 
         termite_metal_apply_linear_params q_params = {
@@ -70335,16 +69987,13 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q8_0_device_kv_devi
     if (layer_index >= TERMITE_METAL_LEGACY_ATTENTION_SPAN_SLOT_CAPACITY) return -2;
     if (timing != NULL) memset(timing, 0, sizeof(*timing));
     @autoreleasepool {
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        const size_t attention_input_bytes = attention_input_size * sizeof(float);
-        const size_t scratch_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, scratch_bytes) != 0) return -3;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -3;
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
         if (q_buffer == nil || residual_buffer == nil || output_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil) return -4;
 
         const bool frame_owned = (runtime->active_frame_cb == nil);
@@ -70493,16 +70142,16 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q8_0_device_kv_devi
             termite_metal_debug_dump_buffer_finite(runtime, "attention", layer_index, attention_output_buffer, 0, attention_input_size);
             termite_metal_debug_dump_buffer_finite(runtime, "attn-added", layer_index, attn_added_buffer, 0, hidden_size);
             termite_metal_debug_dump_buffer_finite(runtime, "ffn-input", layer_index, ffn_input_buffer, 0, hidden_size);
-            termite_metal_debug_dump_buffer_finite(runtime, "ffn-gate", layer_index, runtime->hot_intermediate_buffers[0], 0, intermediate_size);
-            termite_metal_debug_dump_buffer_finite(runtime, "ffn-up", layer_index, runtime->hot_intermediate_buffers[1], 0, intermediate_size);
-            termite_metal_debug_dump_buffer_finite(runtime, "ffn-activated", layer_index, runtime->hot_intermediate_buffers[2], 0, intermediate_size);
-            termite_metal_debug_dump_buffer_finite(runtime, "ffn-gated", layer_index, runtime->hot_intermediate_buffers[3], 0, intermediate_size);
+            termite_metal_debug_dump_buffer_finite(runtime, "ffn-gate", layer_index, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0], 0, intermediate_size);
+            termite_metal_debug_dump_buffer_finite(runtime, "ffn-up", layer_index, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1], 0, intermediate_size);
+            termite_metal_debug_dump_buffer_finite(runtime, "ffn-activated", layer_index, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2], 0, intermediate_size);
+            termite_metal_debug_dump_buffer_finite(runtime, "ffn-gated", layer_index, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3], 0, intermediate_size);
             if (ffn_post_gate_rms_norm_slot != SIZE_MAX) {
-                termite_metal_debug_dump_buffer_finite(runtime, "ffn-post-gate", layer_index, runtime->hot_intermediate_buffers[4], 0, intermediate_size);
+                termite_metal_debug_dump_buffer_finite(runtime, "ffn-post-gate", layer_index, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4], 0, intermediate_size);
             }
-            termite_metal_debug_dump_buffer_finite(runtime, "ffn-projected", layer_index, runtime->hot_hidden_buffers[0], 0, hidden_size);
+            termite_metal_debug_dump_buffer_finite(runtime, "ffn-projected", layer_index, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0], 0, hidden_size);
             if (ffn_post_down_rms_norm_slot != SIZE_MAX) {
-                termite_metal_debug_dump_buffer_finite(runtime, "ffn-post-down", layer_index, runtime->hot_hidden_buffers[1], 0, hidden_size);
+                termite_metal_debug_dump_buffer_finite(runtime, "ffn-post-down", layer_index, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1], 0, hidden_size);
             }
             termite_metal_debug_dump_buffer_finite(runtime, "output", layer_index, output_buffer, output_offset, hidden_size);
         }
@@ -70592,23 +70241,20 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
     if (q_len > UINT32_MAX || kv_tokens > UINT32_MAX || num_heads > UINT32_MAX || num_kv_heads > UINT32_MAX || head_dim > UINT32_MAX || query_position_offset > UINT32_MAX || kv_position_offset > UINT32_MAX || sliding_window > UINT32_MAX || total_sequence_len > UINT32_MAX) return -5;
     if (q_len != 1 && ffn_layer_norm_slot != SIZE_MAX) return -18;
     @autoreleasepool {
-        if (q_len > SIZE_MAX / hidden_size || q_len > SIZE_MAX / attention_input_size) return -6;
+        const bool has_ple = (ple_handle != NULL && ple_gate_linear_slot != SIZE_MAX && ple_proj_linear_slot != SIZE_MAX && ple_post_norm_slot != SIZE_MAX && ple_hidden_size != 0);
+        if (termite_metal_reserve_direct_block(runtime, q_len, num_heads, head_dim, attention_input_size, hidden_size, has_ple) != 0) return -6;
         const size_t hidden_bytes = q_len * hidden_size * sizeof(float);
-        const size_t attention_input_bytes = q_len * attention_input_size * sizeof(float);
-        const size_t scratch_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, scratch_bytes) != 0) return -6;
 
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> k_buffer = (__bridge id<MTLBuffer>)k_handle;
         id<MTLBuffer> v_buffer = (__bridge id<MTLBuffer>)v_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        id<MTLBuffer> attention_output_buffer = runtime->direct_block_hidden_buffers[0];
-        id<MTLBuffer> attn_added_buffer = runtime->direct_block_hidden_buffers[1];
-        id<MTLBuffer> ffn_input_buffer = runtime->direct_block_hidden_buffers[2];
-        const bool has_ple = (ple_handle != NULL && ple_gate_linear_slot != SIZE_MAX && ple_proj_linear_slot != SIZE_MAX && ple_post_norm_slot != SIZE_MAX && ple_hidden_size != 0);
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
+        id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
+        id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
         const bool has_output_scale = (output_scale_present != 0);
-        id<MTLBuffer> block_output_buffer = has_ple ? runtime->direct_block_hidden_buffers[3] : output_buffer;
+        id<MTLBuffer> block_output_buffer = has_ple ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 3] : output_buffer;
         size_t block_output_offset = has_ple ? 0 : output_offset;
         if (q_buffer == nil || residual_buffer == nil || output_buffer == nil || attention_output_buffer == nil || attn_added_buffer == nil || ffn_input_buffer == nil || block_output_buffer == nil) return -7;
         if ((!use_paged_kv || suffix_tokens != 0) && (k_buffer == nil || v_buffer == nil)) return -7;
@@ -70621,20 +70267,22 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
         }
         if (has_ple) {
             id<MTLBuffer> ple_buffer = (__bridge id<MTLBuffer>)ple_handle;
-            if (q_len > SIZE_MAX / ple_hidden_size) return -17;
-            const size_t ple_bytes = q_len * ple_hidden_size * sizeof(float);
-            if (ple_buffer == nil || ple_offset + ple_bytes > ple_buffer.length) return -17;
+            size_t ple_bytes;
+            if (!termite_metal_size_mul3(q_len, ple_hidden_size, sizeof(float), &ple_bytes) ||
+                !termite_metal_buffer_range_valid(ple_buffer, ple_offset, ple_bytes)) return -17;
             if (runtime->active_frame_cb != nil && termite_metal_decode_runtime_retain_frame_resource(runtime, ple_buffer) != 0) return -19;
         }
 
-        const size_t q_bytes = q_len * num_heads * head_dim * sizeof(float);
+        const size_t q_bytes = q_len * attention_input_size * sizeof(float);
         const size_t kv_source_tokens = use_paged_kv ? suffix_tokens : kv_tokens;
-        const size_t kv_bytes = kv_source_tokens * num_kv_heads * head_dim * sizeof(float);
-        if (q_offset + q_bytes > q_buffer.length ||
-            residual_offset + hidden_bytes > residual_buffer.length ||
-            output_offset + hidden_bytes > output_buffer.length) return -8;
-        if (kv_source_tokens != 0 &&
-            (k_offset + kv_bytes > k_buffer.length || v_offset + kv_bytes > v_buffer.length)) return -8;
+        size_t kv_width, kv_bytes;
+        if (!termite_metal_size_mul(num_kv_heads, head_dim, &kv_width) ||
+            !termite_metal_size_mul3(kv_source_tokens, kv_width, sizeof(float), &kv_bytes) ||
+            !termite_metal_buffer_range_valid(q_buffer, q_offset, q_bytes) ||
+            !termite_metal_buffer_range_valid(residual_buffer, residual_offset, hidden_bytes) ||
+            !termite_metal_buffer_range_valid(output_buffer, output_offset, hidden_bytes)) return -8;
+        if (kv_source_tokens != 0 && (!termite_metal_buffer_range_valid(k_buffer, k_offset, kv_bytes) ||
+            !termite_metal_buffer_range_valid(v_buffer, v_offset, kv_bytes))) return -8;
 
         const bool frame_owned = (runtime->active_frame_cb == nil);
         id<MTLCommandBuffer> command_buffer = frame_owned
@@ -70768,7 +70416,7 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
                     total_sequence_len,
                     attention_view.weight_buffer,
                     attention_view.weight_offset,
-                    runtime->hot_hidden_buffers[3],
+                    runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3],
                     0,
                     attention_input_size,
                     hidden_size,
@@ -71138,7 +70786,7 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
         if (rc == 0 && has_ple && !ffn_ple_done) {
             stage_started_at = termite_metal_clock_monotonic_nanos();
             const size_t previous_region = termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_PLE);
-            rc = termite_metal_encode_ple_residual_q8_0_device(
+            rc = termite_metal_encode_ple_residual_quantized_device(
                 runtime,
                 ple_quant_format,
                 command_buffer,
@@ -71157,7 +70805,7 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
                 has_output_scale ? 1 : 0,
                 output_scale,
                 output_handle,
-                output_offset
+                output_offset, NULL, 0, 0
             );
             termite_metal_restore_compute_region(runtime, previous_region);
             if (rc != 0 && timing != NULL) {
@@ -71235,6 +70883,7 @@ int termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
     float query_value_scale,
     uint32_t consecutive_pairs,
     termite_metal_planned_layer_contract setup_contract,
+    const antfly_metal_projection_range *planes,
     size_t kv_tokens,
     size_t query_position_offset,
     size_t kv_position_offset,
@@ -71284,9 +70933,6 @@ int termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
     if (!shares_kv && (k_format != TERMITE_METAL_QUANT_FORMAT_Q8_0 || v_format != TERMITE_METAL_QUANT_FORMAT_Q8_0)) return -5;
     if (suffix_tokens != 0 && suffix_tokens != rows) return -6;
 
-    void *q_ready_handle = NULL;
-    void *k_ready_handle = NULL;
-    void *v_ready_handle = NULL;
     int rc = termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
         runtime,
         shares_kv,
@@ -71319,9 +70965,7 @@ int termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
         consecutive_pairs,
         setup_contract,
         1,
-        &q_ready_handle,
-        &k_ready_handle,
-        &v_ready_handle
+        planes
     );
     if (rc != 0) {
         if (timing != NULL) {
@@ -71330,35 +70974,18 @@ int termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
         }
         return rc;
     }
-    if (q_ready_handle == NULL) {
-        if (runtime->active_planned_compute_encoder != nil) (void)termite_metal_decode_runtime_end_planned_compute_scope(runtime);
-        if (timing != NULL) {
-            timing->failure_stage = 1;
-            timing->failure_code = -7;
-        }
-        return -7;
-    }
-    if (!shares_kv && (k_ready_handle == NULL || v_ready_handle == NULL)) {
-        if (runtime->active_planned_compute_encoder != nil) (void)termite_metal_decode_runtime_end_planned_compute_scope(runtime);
-        if (timing != NULL) {
-            timing->failure_stage = 1;
-            timing->failure_code = -8;
-        }
-        return -8;
-    }
-
     rc = termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_device_kv_device(
         runtime,
         TERMITE_METAL_QUANT_FORMAT_Q8_0,
         TERMITE_METAL_QUANT_FORMAT_Q8_0,
         TERMITE_METAL_QUANT_FORMAT_Q8_0,
         TERMITE_METAL_QUANT_FORMAT_Q8_0,
-        q_ready_handle,
-        0,
-        shares_kv ? NULL : k_ready_handle,
-        0,
-        shares_kv ? NULL : v_ready_handle,
-        0,
+        planes[3].handle,
+        planes[3].offset,
+        planes[4].handle,
+        planes[4].offset,
+        planes[5].handle,
+        planes[5].offset,
         rows,
         kv_tokens,
         num_heads,
@@ -71411,7 +71038,14 @@ int termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
     if (rc != 0 && runtime->active_planned_compute_encoder != nil) {
         (void)termite_metal_decode_runtime_end_planned_compute_scope(runtime);
     }
-    return rc;
+    if (rc != 0) {
+        if (timing && !timing->failure_stage) {
+            timing->failure_stage = 2;
+            timing->failure_code = rc;
+        }
+        return -30;
+    }
+    return 0;
 }
 
 int termite_metal_decode_runtime_ready(termite_metal_decode_runtime *runtime) {
@@ -71508,10 +71142,10 @@ int termite_metal_decode_runtime_reset_state(termite_metal_decode_runtime *runti
     if (runtime->active_frame_cb != nil &&
         termite_metal_decode_runtime_cancel_frame(runtime) != 0) return -3;
     termite_metal_decode_runtime_drain_reuse_pool(runtime, 0);
-    runtime->attention_span_tokens = 0;
-    runtime->attention_span_key_row_bytes = 0;
-    runtime->attention_span_v_row_stride = 0;
-    runtime->attention_span_position_offset = 0;
+    runtime->attention_span_slot_tokens[0] = 0;
+    runtime->attention_span_slot_key_row_bytes[0] = 0;
+    runtime->attention_span_slot_v_row_stride[0] = 0;
+    runtime->attention_span_slot_position_offset[0] = 0;
     // Attention-span slots back MetalKvStorage's persistent per-sequence KV
     // cache. Runtime resets clear transient graph/frame state only; sequence
     // release owns persistent KV slot invalidation.
@@ -71749,32 +71383,86 @@ static size_t antfly_audio_buffer_charge(id<MTLBuffer> buffer) {
     if(bytes>SIZE_MAX-16383u) return SIZE_MAX;
     return (bytes+16383u)&~(size_t)16383u;
 }
-static bool antfly_audio_fence_complete(id<MTLCommandBuffer> cb) {
+static bool antfly_metal_fence_complete(id<MTLCommandBuffer> cb) {
     return cb == nil || cb.status == MTLCommandBufferStatusCompleted ||
            cb.status == MTLCommandBufferStatusError;
 }
+// Each pool has its own admission and eviction policy. A checked-out buffer
+// transfers one retain and refunds exactly the charge recorded on insertion.
+static size_t antfly_metal_retained_detach(antfly_metal_retained_pool *pool, size_t slot) {
+    const size_t charge = pool->charges[slot];
+    pool->buffers[slot] = nil;
+    pool->fences[slot] = nil;
+    pool->charges[slot] = 0;
+    pool->bytes -= charge;
+    return charge;
+}
+
+static void antfly_metal_retained_store(antfly_metal_retained_pool *pool, size_t slot,
+    id<MTLBuffer> buffer, id<MTLCommandBuffer> fence, size_t charge) {
+    pool->buffers[slot] = buffer;
+    pool->fences[slot] = fence;
+    pool->charges[slot] = charge;
+    pool->bytes += charge;
+}
+
+static void *antfly_metal_retained_take(antfly_metal_retained_pool *pool, size_t length,
+    bool exact, bool poll_fences, size_t *charge) {
+    size_t best = ANTFLY_METAL_RETAINED_SLOTS, best_length = SIZE_MAX;
+    for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS; ++i) {
+        id<MTLBuffer> buffer = pool->buffers[i];
+        if (buffer == nil) continue;
+        id<MTLCommandBuffer> fence = pool->fences[i];
+        if (fence != nil && (!poll_fences || !antfly_metal_fence_complete(fence))) continue;
+        const size_t candidate = buffer.length;
+        if (candidate < length || (exact && candidate != length) || candidate >= best_length) continue;
+        best = i;
+        best_length = candidate;
+        if (candidate == length) break;
+    }
+    if (best == ANTFLY_METAL_RETAINED_SLOTS) return NULL;
+    void *handle = (__bridge_retained void *)pool->buffers[best];
+    const size_t released = antfly_metal_retained_detach(pool, best);
+    if (charge != NULL) *charge = released;
+    ++pool->hits;
+    return handle;
+}
+
+static void antfly_metal_retained_complete(antfly_metal_retained_pool *pool, id<MTLCommandBuffer> cb) {
+    for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS; ++i)
+        if (pool->fences[i] == cb) pool->fences[i] = nil;
+}
+
 int antfly_metal_audio_storage_clear(termite_metal_decode_runtime *r) {
     if (!r || r->audio_reuse_scope || r->active_frame_cb || r->submitted_frame_cb)
         return -1;
     for (size_t i = 0; i < 128; i++) {
-        id<MTLCommandBuffer> fence = r->audio_reuse_fences[i];
-        if (fence && !antfly_audio_fence_complete(fence))
+        id<MTLCommandBuffer> fence = r->audio_storage.fences[i];
+        if (fence && !antfly_metal_fence_complete(fence))
             antfly_metal_wait(fence);
-        r->audio_reuse_buffers[i] = nil;
-        r->audio_reuse_fences[i] = nil;
+        antfly_metal_retained_detach(&r->audio_storage, i);
     }
-    r->audio_reuse_bytes = 0;
     return 0;
 }
-// Ordinary framed encoders and MPS use tracked Metal resources. A
-// concurrent planned scope needs its own explicit range/lifetime recipe.
-int antfly_metal_can_reuse_ordered_scratch(termite_metal_decode_runtime *r, void *handle) {
-    if (r == NULL || handle == NULL || r->submitted_frame_cb != nil) return 0;
-    if (r->active_frame_cb == nil) return 1;
+// A submitted frame owns its buffers until retirement. In an open frame
+// Metal tracks dependencies between encoders. Within a concurrent encoder
+// order the previous read of this exact scratch resource before rewriting it.
+int antfly_metal_audio_scratch_available(termite_metal_decode_runtime *r, void *handle,
+                                        bool order_rewrite) {
+    if (r == NULL || r->submitted_frame_cb != nil) return 0;
+    if (handle == NULL) return !order_rewrite;
     id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;
-    return r->active_planned_compute_encoder == nil && !r->audio_replay_scope &&
-        !termite_metal_lightonocr3_decode_coalescing_enabled(r) &&
-        buffer.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+    if (r->active_frame_cb == nil) return 1;
+    if (buffer.hazardTrackingMode == MTLHazardTrackingModeUntracked) return 0;
+    id<MTLComputeCommandEncoder> encoder = r->active_planned_compute_encoder;
+    if (order_rewrite && encoder != nil && encoder.dispatchType == MTLDispatchTypeConcurrent) {
+        id<MTLResource> resources[] = {buffer};
+        [encoder memoryBarrierWithResources:resources count:1];
+        r->active_frame_planned_barrier_count++;
+        r->active_frame_planned_resource_barrier_count++;
+        r->active_frame_planned_barrier_resource_count++;
+    }
+    return 1;
 }
 
 int antfly_metal_audio_storage_scope(termite_metal_decode_runtime *r, int begin) {
@@ -71795,16 +71483,16 @@ int antfly_metal_audio_storage_scope(termite_metal_decode_runtime *r, int begin)
                     "retained_hits=%llu retained_bytes=%zu linear_tunes=%llu norm_clamp=%llu\n",
                     (unsigned long long)r->audio_fused_linear_launches,
                     (unsigned long long)r->audio_parallel_attention_launches,
-                    (unsigned long long)r->audio_reuse_hits, r->audio_reuse_bytes,
+                    (unsigned long long)r->audio_storage.hits, r->audio_storage.bytes,
                     (unsigned long long)r->audio_linear_tunes,(unsigned long long)r->audio_norm_clamp_launches);
     }
     return 0;
 }
 uint64_t antfly_metal_audio_storage_hits(termite_metal_decode_runtime *r) {
-    return r ? r->audio_reuse_hits : 0;
+    return r ? r->audio_storage.hits : 0;
 }
 size_t antfly_metal_audio_storage_bytes(termite_metal_decode_runtime *r) {
-    return r ? r->audio_reuse_bytes : 0;
+    return r ? r->audio_storage.bytes : 0;
 }
 // Callbacks run synchronously under the shared provider execution lease.
 void antfly_metal_audio_storage_admission(termite_metal_decode_runtime *r, void *ctx,
@@ -71815,13 +71503,6 @@ void antfly_metal_audio_storage_admission(termite_metal_decode_runtime *r, void 
 static void antfly_audio_storage_uncharge(termite_metal_decode_runtime *r, size_t bytes) {
     if (r->audio_storage_release) r->audio_storage_release(r->audio_storage_context,bytes);
 }
-static void antfly_audio_storage_detach(termite_metal_decode_runtime *r, size_t slot) {
-    const size_t charge = antfly_audio_buffer_charge(r->audio_reuse_buffers[slot]);
-    r->audio_reuse_buffers[slot] = nil;
-    r->audio_reuse_fences[slot] = nil;
-    r->audio_reuse_bytes -= charge;
-    antfly_audio_storage_uncharge(r, charge);
-}
 static void antfly_audio_storage_retire(termite_metal_decode_runtime *r, id<MTLBuffer> buffer,
                                         id<MTLCommandBuffer> fence) {
     const size_t limit = 128u * 1024u * 1024u, charge = antfly_audio_buffer_charge(buffer);
@@ -71829,37 +71510,31 @@ static void antfly_audio_storage_retire(termite_metal_decode_runtime *r, id<MTLB
         return;
     size_t empty = 128;
     for (size_t i = 0; i < 128; i++) {
-        if (r->audio_reuse_buffers[i] == buffer) {
+        if (r->audio_storage.buffers[i] == buffer) {
             // An independently retained view can retire the same allocation.
             // A second slot would lend concurrent callers the same storage.
-            if (fence != nil) r->audio_reuse_fences[i] = fence;
+            if (fence != nil) r->audio_storage.fences[i] = fence;
             return;
         }
-        if (r->audio_reuse_buffers[i] == nil)
+        if (r->audio_storage.buffers[i] == nil)
             empty = i;
     }
     // Evict only completed, dead storage. In-flight generations remain protected.
-    for (size_t i = 0; i < 128 && (empty == 128 || r->audio_reuse_bytes > limit - charge); i++)
-        if (r->audio_reuse_buffers[i] && antfly_audio_fence_complete(r->audio_reuse_fences[i])) {
-            antfly_audio_storage_detach(r, i);
+    for (size_t i = 0; i < 128 && (empty == 128 || r->audio_storage.bytes > limit - charge); i++)
+        if (r->audio_storage.buffers[i] && antfly_metal_fence_complete(r->audio_storage.fences[i])) {
+            antfly_audio_storage_uncharge(r, antfly_metal_retained_detach(&r->audio_storage, i));
             empty = i;
         }
-    if (empty == 128 || r->audio_reuse_bytes > limit - charge)
+    if (empty == 128 || r->audio_storage.bytes > limit - charge)
         return;
     if (r->audio_storage_admit && r->audio_storage_admit(r->audio_storage_context,charge)!=0) return;
-    r->audio_reuse_buffers[empty] = buffer;
-    r->audio_reuse_fences[empty] = fence;
-    r->audio_reuse_bytes += charge;
+    antfly_metal_retained_store(&r->audio_storage, empty, buffer, fence, charge);
 }
 
 static void termite_metal_lighton_activation_clear(termite_metal_decode_runtime *runtime) {
     if (runtime == NULL) return;
-    for (size_t i = 0; i < 128; i++) {
-        runtime->lighton_activation_buffers[i] = nil;
-        runtime->lighton_activation_fences[i] = nil;
-        runtime->lighton_activation_charges[i] = 0;
-    }
-    runtime->lighton_activation_bytes = 0;
+    for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS; ++i)
+        antfly_metal_retained_detach(&runtime->activation_storage, i);
 }
 
 static bool termite_metal_lighton_activation_retire(termite_metal_decode_runtime *runtime,
@@ -71871,8 +71546,8 @@ static bool termite_metal_lighton_activation_retire(termite_metal_decode_runtime
     // Cache storage identities once: two entries would hand the same buffer to
     // simultaneous callers. The later same-queue fence covers both uses.
     for (size_t i = 0; i < 128; i++) {
-        if (runtime->lighton_activation_buffers[i] == buffer) {
-            runtime->lighton_activation_fences[i] = fence;
+        if (runtime->activation_storage.buffers[i] == buffer) {
+            runtime->activation_storage.fences[i] = fence;
             runtime->lighton_activation_duplicate_retirements++;
             return true;
         }
@@ -71881,46 +71556,26 @@ static bool termite_metal_lighton_activation_retire(termite_metal_decode_runtime
     for (;;) {
         size_t victim = 128, smallest = SIZE_MAX;
         for (size_t i = 0; i < 128; i++) {
-            if (runtime->lighton_activation_buffers[i] == nil) { if (empty == 128) empty = i; }
-            else if (runtime->lighton_activation_fences[i] == nil && runtime->lighton_activation_charges[i] < smallest) {
-                smallest = runtime->lighton_activation_charges[i]; victim = i;
+            if (runtime->activation_storage.buffers[i] == nil) { if (empty == 128) empty = i; }
+            else if (runtime->activation_storage.fences[i] == nil && runtime->activation_storage.charges[i] < smallest) {
+                smallest = runtime->activation_storage.charges[i]; victim = i;
             }
         }
-        if (empty != 128 && charge <= runtime->lighton_activation_limit - runtime->lighton_activation_bytes) break;
+        if (empty != 128 && charge <= runtime->lighton_activation_limit - runtime->activation_storage.bytes) break;
         // Never evict or recycle storage held by an unfinished frame. Idle
         // small buffers may be replaced when a larger batch needs new shapes.
         if (victim == 128) return false;
-        runtime->lighton_activation_bytes -= runtime->lighton_activation_charges[victim];
-        runtime->lighton_activation_buffers[victim] = nil;
-        runtime->lighton_activation_charges[victim] = 0;
+        antfly_metal_retained_detach(&runtime->activation_storage, victim);
         empty = victim;
     }
-    runtime->lighton_activation_buffers[empty] = buffer;
-    runtime->lighton_activation_fences[empty] = fence;
-    runtime->lighton_activation_charges[empty] = charge;
-    runtime->lighton_activation_bytes += charge;
-    runtime->lighton_activation_peak = MAX(runtime->lighton_activation_peak, runtime->lighton_activation_bytes);
+    antfly_metal_retained_store(&runtime->activation_storage, empty, buffer, fence, charge);
+    runtime->lighton_activation_peak = MAX(runtime->lighton_activation_peak, runtime->activation_storage.bytes);
     return true;
 }
 
 static void *termite_metal_lighton_activation_take(termite_metal_decode_runtime *runtime, size_t length) {
-    size_t best = 128, best_length = SIZE_MAX;
-    for (size_t i = 0; i < 128; i++) {
-        id<MTLBuffer> buffer = runtime->lighton_activation_buffers[i];
-        if (buffer != nil && runtime->lighton_activation_fences[i] == nil &&
-            // Large cached buffers must not inflate small working sets. The
-            // epoch covers retained storage; borrowed exact-size storage is
-            // already covered by the caller's ordinary working-set lease.
-            (!runtime->lighton_activation_prefill || buffer.length == length) &&
-            buffer.length >= length && buffer.length < best_length) { best = i; best_length = buffer.length; }
-    }
-    if (best == 128) return NULL;
-    void *handle = (__bridge_retained void *)runtime->lighton_activation_buffers[best];
-    runtime->lighton_activation_bytes -= runtime->lighton_activation_charges[best];
-    runtime->lighton_activation_buffers[best] = nil;
-    runtime->lighton_activation_charges[best] = 0;
-    runtime->lighton_activation_hits++;
-    return handle;
+    return antfly_metal_retained_take(&runtime->activation_storage, length,
+        runtime->lighton_activation_prefill, false, NULL);
 }
 
 static void termite_metal_decode_runtime_drain_reuse_pool(termite_metal_decode_runtime *runtime, int keep_alive) {
@@ -72232,19 +71887,8 @@ int termite_metal_decode_runtime_cancel_frame(termite_metal_decode_runtime *runt
     }
     termite_metal_decode_runtime_reset_a4b_concurrent_ffn_scope(runtime);
     termite_metal_debug_dispatch_profile_cancel();
-    if (runtime->active_stage_sample.selected != 0) {
-        // Some optimized decode paths begin a speculative full-model frame and
-        // intentionally cancel it before falling back to the qualified
-        // per-layer schedule. A cancelled frame is not a counter-sampling
-        // failure and must not consume the configured sample ordinal.
-        if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_PREFILL) {
-            if (runtime->stage_timing_prefill_seen != 0) runtime->stage_timing_prefill_seen -= 1;
-            if (runtime->stage_timing_prefill_selected != 0) runtime->stage_timing_prefill_selected -= 1;
-        } else if (runtime->active_stage_sample.regime == TERMITE_METAL_FRAME_REGIME_DECODE) {
-            if (runtime->stage_timing_decode_seen != 0) runtime->stage_timing_decode_seen -= 1;
-            if (runtime->stage_timing_decode_selected != 0) runtime->stage_timing_decode_selected -= 1;
-        }
-    }
+    // A cancelled speculative command does not consume its timing sample.
+    termite_metal_stage_timing_refund_selection(runtime);
     termite_metal_stage_sample_frame_reset(&runtime->active_stage_sample);
     runtime->active_frame_regime = TERMITE_METAL_FRAME_REGIME_NONE;
     termite_metal_decode_runtime_reset_planned_compute_ranges(runtime);
@@ -72359,9 +72003,8 @@ int termite_metal_decode_runtime_wait_frame(termite_metal_decode_runtime *runtim
     if (status_code != 0) {
         termite_metal_log_command_buffer_failure(cb, __func__);
     }
-    for (size_t i=0;i<128;i++) if(runtime->audio_reuse_fences[i]==cb) runtime->audio_reuse_fences[i]=nil;
-    for (size_t i = 0; i < 128; i++)
-        if (runtime->lighton_activation_fences[i] == cb) runtime->lighton_activation_fences[i] = nil;
+    antfly_metal_retained_complete(&runtime->audio_storage, cb);
+    antfly_metal_retained_complete(&runtime->activation_storage, cb);
     termite_metal_release_lightonocr3_vision_frame(runtime,runtime->submitted_frame_cb);
     antfly_metal_retire_submitted_frame(runtime, cb);
     runtime->submitted_frame_decode_gqa_split_scratch_valid = 0u;
@@ -72521,7 +72164,23 @@ int termite_metal_decode_runtime_set_active_frame_regime(
     if (runtime->active_frame_cb == nil) return -2;
     if (regime > TERMITE_METAL_FRAME_REGIME_DECODE) return -3;
     if (runtime->active_frame_regime == regime) return 0;
-    if (runtime->active_stage_sample.selected != 0) return -4;
+    if (!runtime->stage_timing.enabled || !runtime->stage_timing.supported) {
+        runtime->active_frame_regime = regime;
+        return 0;
+    }
+    if (runtime->active_stage_sample.regime != TERMITE_METAL_FRAME_REGIME_NONE) {
+        // A shared command can encode a prefill followed by a decode-precision
+        // head. Its numerical mode must change even when counters are active.
+        // Whole-command timing cannot attribute a partially encoded frame to
+        // either regime. Retain the sample buffer until its command retires.
+        if (!termite_metal_decode_runtime_active_frame_empty(runtime)) {
+            if (runtime->active_stage_sample.selected && runtime->active_stage_sample.complete)
+                termite_metal_stage_timing_fail_frame(runtime, &runtime->active_stage_sample, NULL);
+            runtime->active_frame_regime = regime;
+            return 0;
+        }
+        termite_metal_stage_timing_refund_selection(runtime);
+    }
     termite_metal_stage_timing_prepare_active_frame(
         runtime, (termite_metal_frame_regime)regime, false);
     // A few callers label a frame after opening its first coalesced encoder.
@@ -72732,74 +72391,29 @@ int termite_metal_decode_runtime_memory_snapshot(
         }
     }
 
-    if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->scratch_buffer)) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->scratch_buffer, &snapshot->scratch_bytes);
-    }
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->attention_decode_gqa_split_scratch_buffer, &snapshot->scratch_bytes);
-    for(size_t i=0;i<2;i++)termite_metal_decode_runtime_memory_add_buffer(snapshot,runtime->lightonocr3_vision_pack_buffers[i],&snapshot->scratch_bytes);
+    for(size_t i=0;i<ANTFLY_VISION_QKV_BANKS;i++)termite_metal_decode_runtime_memory_add_buffer(snapshot,runtime->lightonocr3_vision_pack_buffers[i],&snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->attention_decode_gqa_split_scratch_buffer_alt, &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->lighton_attention_batch_scratch[0], &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->lighton_attention_batch_scratch[1], &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->host_staging_buffer, &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->active_frame_host_staging_buffer, &snapshot->scratch_bytes);
+    for (size_t i = 0; i < 2; ++i) {
+        if (runtime->frame_host_staging_buffers[i] != runtime->active_frame_host_staging_buffer) {
+            termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->frame_host_staging_buffers[i], &snapshot->scratch_bytes);
+        }
+    }
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->token_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->dense_sg_f16_k_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->dense_sg_f16_v_buffer, &snapshot->scratch_bytes);
-    if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->sample_logits_buffer)) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->sample_logits_buffer, &snapshot->scratch_bytes);
-    }
-    if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->sample_topk_values_buffer)) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->sample_topk_values_buffer, &snapshot->scratch_bytes);
-    }
-    if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->sample_topk_ids_buffer)) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->sample_topk_ids_buffer, &snapshot->scratch_bytes);
-    }
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_route_ids_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_route_weights_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_route_slots_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_route_miss_rows_buffer, &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_checkpoint_layer_miss_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_gate_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_up_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_route_output_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_selected_expert_prefetch_scratch_buffer, &snapshot->scratch_bytes);
     for (size_t layer = 0; layer < TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY; ++layer) {
         termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_expert_slot_map_buffers[layer], &snapshot->scratch_bytes);
         termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_layer_arena_buffers[layer], &snapshot->quant_linear_bytes);
     }
-    for (size_t i = 0; i < 4; ++i) {
-        if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->hot_hidden_buffers[i])) {
-            termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->hot_hidden_buffers[i], &snapshot->scratch_bytes);
-        }
-    }
-    for (size_t i = 0; i < 5; ++i) {
-        if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->hot_intermediate_buffers[i])) {
-            termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->hot_intermediate_buffers[i], &snapshot->scratch_bytes);
-        }
-    }
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) {
-        if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->direct_block_hidden_buffers[i])) {
-            termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->direct_block_hidden_buffers[i], &snapshot->scratch_bytes);
-        }
-    }
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT; ++i) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->direct_block_shared_buffers[i], &snapshot->scratch_bytes);
-    }
-    if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->direct_block_q_buffer)) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->direct_block_q_buffer, &snapshot->scratch_bytes);
-    }
-    for (size_t i = 0; i < 6; ++i) {
-        if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->active_layer_projection_buffers[i])) {
-            termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->active_layer_projection_buffers[i], &snapshot->scratch_bytes);
-        }
-    }
-    for (size_t i = 0; i < 2; ++i) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->nomic_encoder_hidden_buffers[i], &snapshot->scratch_bytes);
-    }
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->i2s_qinput_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->i2s_scale_buffer, &snapshot->scratch_bytes);
     for (size_t slot = 0; slot < TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY; ++slot) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->graph_plan_buffers[slot], &snapshot->scratch_bytes);
+        uint64_t *category = slot >= TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE &&
+            slot < TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT
+            ? &snapshot->hidden_state_bytes : &snapshot->scratch_bytes;
+        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->graph_plan_buffers[slot], category);
         if (runtime->graph_plan_buffers[slot] != nil) {
             snapshot->graph_plan_slots += 1;
             snapshot->graph_plan_bytes += (uint64_t)runtime->graph_plan_buffers[slot].length;
@@ -72829,12 +72443,6 @@ int termite_metal_decode_runtime_memory_snapshot(
     snapshot->reuse_hit_count = runtime->reuse_hit_count;
     }
 
-    if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->attention_span_encoded_key_buffer)) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->attention_span_encoded_key_buffer, &snapshot->attention_span_bytes);
-    }
-    if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->attention_span_v_buffer)) {
-        termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->attention_span_v_buffer, &snapshot->attention_span_bytes);
-    }
     for (size_t slot = 0; slot < TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY; ++slot) {
         if (!termite_metal_decode_runtime_graph_alias(runtime, runtime->attention_span_encoded_key_buffers[slot])) {
             termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->attention_span_encoded_key_buffers[slot], &snapshot->attention_span_bytes);
@@ -72844,8 +72452,6 @@ int termite_metal_decode_runtime_memory_snapshot(
         }
     }
 
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->hidden_state_front, &snapshot->hidden_state_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->hidden_state_back, &snapshot->hidden_state_bytes);
     { ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
     termite_metal_decode_runtime_memory_add_resources(snapshot, runtime->active_frame_retained_resources, &snapshot->frame_retained_bytes);
     termite_metal_decode_runtime_memory_add_resources(snapshot, runtime->submitted_frame_retained_resources, &snapshot->frame_retained_bytes);
@@ -73106,39 +72712,20 @@ int termite_metal_decode_runtime_trim_embedding_workspace(termite_metal_decode_r
         runtime->graph_plan_capacities[i] = 0;
         runtime->graph_plan_requested_bytes[i] = 0;
     }
-    for (size_t i = 0; i < 4; ++i) runtime->hot_hidden_buffers[i] = nil;
-    for (size_t i = 0; i < 5; ++i) runtime->hot_intermediate_buffers[i] = nil;
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) runtime->direct_block_hidden_buffers[i] = nil;
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT; ++i) {
-        runtime->direct_block_shared_buffers[i] = nil;
-        runtime->direct_block_shared_capacities[i] = 0;
-    }
-    for (size_t i = 0; i < 6; ++i) {
-        runtime->active_layer_projection_buffers[i] = nil;
-        runtime->active_layer_projection_capacities[i] = 0;
-    }
     termite_metal_decode_runtime_drain_reuse_pool(runtime, 0);
-    runtime->direct_block_q_buffer = nil;
-    runtime->dense_sg_f16_k_buffer = nil;
-    runtime->dense_sg_f16_v_buffer = nil;
-    runtime->dense_sg_f16_kv_capacity = 0;
-    runtime->hidden_state_front = nil;
-    runtime->hidden_state_back = nil;
-    runtime->hidden_state_capacity = 0;
     runtime->hidden_state_max_rows = 0;
-    runtime->scratch_buffer = nil;
-    runtime->scratch_capacity = 0;
     runtime->host_staging_buffer = nil;
     runtime->active_frame_host_staging_buffer = nil;
     runtime->host_staging_capacity = 0;
     runtime->active_frame_host_staging_capacity = 0;
     runtime->active_frame_host_staging_offset = 0;
+    runtime->active_frame_host_staging_retained_buffer = nil;
+    for (size_t i = 0; i < 2; ++i) {
+        runtime->frame_host_staging_buffers[i] = nil;
+        runtime->frame_host_staging_capacities[i] = 0;
+    }
     runtime->token_buffer = nil;
     runtime->token_capacity = 0;
-    runtime->hot_hidden_capacity = 0;
-    runtime->hot_intermediate_capacity = 0;
-    runtime->direct_block_hidden_capacity = 0;
-    runtime->direct_block_q_capacity = 0;
     runtime->graph_plan_active = 0;
     runtime->embedding_workspace_bounded = false;
     return 0;
@@ -73157,8 +72744,7 @@ typedef struct antfly_metal_workspace_entry {
 static void antfly_metal_workspace_entry_info(id<MTLBuffer>, antfly_metal_workspace_entry *);
 size_t antfly_metal_workspace_snapshot_capacity(termite_metal_decode_runtime *runtime) {
     if (!runtime || runtime->active_frame_cb || runtime->submitted_frame_cb) return 0;
-    const size_t fixed = TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY + TERMITE_METAL_SCRATCH_POOL_CAPACITY +
-        4 + 5 + TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT + TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT + 6 + 128 + 11;
+    const size_t fixed = TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY + TERMITE_METAL_SCRATCH_POOL_CAPACITY + 128 + 10;
     size_t pool_count;
     { ANTFLY_METAL_RETIREMENT_SCOPE(runtime); pool_count = runtime->frame_reuse_pool_len; }
     return pool_count > SIZE_MAX - fixed ? 0 : fixed + pool_count;
@@ -73195,21 +72781,10 @@ static int antfly_metal_workspace_snapshot_impl(termite_metal_decode_runtime *ru
 } while (0)
     for (size_t i = 0; i < TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY; ++i) ADD_OWNED_WORKSPACE(runtime->graph_plan_buffers[i]);
     for (size_t i = 0; i < TERMITE_METAL_SCRATCH_POOL_CAPACITY; ++i) ADD_OWNED_WORKSPACE(runtime->scratch_pool_buffers[i]);
-    for (size_t i = 0; i < 4; ++i) ADD_OWNED_WORKSPACE(runtime->hot_hidden_buffers[i]);
-    for (size_t i = 0; i < 5; ++i) ADD_OWNED_WORKSPACE(runtime->hot_intermediate_buffers[i]);
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) ADD_OWNED_WORKSPACE(runtime->direct_block_hidden_buffers[i]);
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT; ++i) ADD_OWNED_WORKSPACE(runtime->direct_block_shared_buffers[i]);
-    for (size_t i = 0; i < 6; ++i) ADD_OWNED_WORKSPACE(runtime->active_layer_projection_buffers[i]);
     { ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
     for (size_t i = 0; i < runtime->frame_reuse_pool_len; ++i) ADD_OWNED_WORKSPACE((__bridge id<MTLBuffer>)runtime->frame_reuse_pool[i]);
     }
-    for (size_t i = 0; i < 128; i++) ADD_OWNED_WORKSPACE(runtime->lighton_activation_buffers[i]);
-    ADD_OWNED_WORKSPACE(runtime->direct_block_q_buffer);
-    ADD_OWNED_WORKSPACE(runtime->dense_sg_f16_k_buffer);
-    ADD_OWNED_WORKSPACE(runtime->dense_sg_f16_v_buffer);
-    ADD_OWNED_WORKSPACE(runtime->hidden_state_front);
-    ADD_OWNED_WORKSPACE(runtime->hidden_state_back);
-    ADD_OWNED_WORKSPACE(runtime->scratch_buffer);
+    for (size_t i = 0; i < 128; i++) ADD_OWNED_WORKSPACE(runtime->activation_storage.buffers[i]);
     ADD_OWNED_WORKSPACE(runtime->host_staging_buffer);
     ADD_OWNED_WORKSPACE(runtime->active_frame_host_staging_buffer);
     for (size_t i = 0; i < 2; ++i) ADD_OWNED_WORKSPACE(runtime->frame_host_staging_buffers[i]);
@@ -73235,7 +72810,7 @@ int antfly_metal_workspace_snapshot_owned(termite_metal_decode_runtime *runtime,
     return antfly_metal_workspace_snapshot_impl(runtime, entries, capacity, out_count, generation, accepted_operations, true);
 }
 
-_Static_assert(TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY == 32, "workspace role ABI changed");
+_Static_assert(TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY == 48, "workspace role ABI changed");
 
 // Dependent on full68's existing canonical workspace tag/Root association.
 // Actual provider/numerical owner required; no numerical work or SDK allocation.
@@ -73250,35 +72825,6 @@ typedef struct antfly_metal_graph_workspace_role {
     const antfly_metal_workspace_root_operations *operations;
 } antfly_metal_graph_workspace_role;
 
-int antfly_metal_graph_workspace_capture(termite_metal_decode_runtime *runtime,
-    const size_t *required, antfly_metal_graph_workspace_role *roles, size_t count) {
-    if (!runtime || !required || !roles || count != TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY ||
-        runtime->device == nil || runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return -1;
-    for (size_t i = 0; i < count; ++i) {
-        roles[i] = (antfly_metal_graph_workspace_role){0};
-        if (required[i] == 0) continue;
-        id<MTLBuffer> buffer __attribute__((objc_precise_lifetime)) = runtime->graph_plan_buffers[i];
-        if (buffer != nil) {
-            antfly_metal_workspace_entry entry;
-            antfly_metal_workspace_entry_info(buffer, &entry);
-            roles[i].buffer_identity = entry.buffer_identity;
-            roles[i].birth = entry.birth;
-            roles[i].root = entry.root;
-            roles[i].operations = entry.operations;
-            roles[i].capacity_bytes = runtime->graph_plan_capacities[i];
-            roles[i].allocated_bytes = MAX((size_t)buffer.length, (size_t)buffer.allocatedSize);
-        }
-        if (buffer == nil || runtime->graph_plan_capacities[i] < required[i]) {
-            if (required[i] > SIZE_MAX - 16383u) return -2;
-            const size_t sdk_bound = antfly_metal_allocation_bytes_for_mode(runtime->device, required[i], MTLResourceStorageModePrivate);
-            if (!sdk_bound) return -2;
-            // SAME guard as termite_metal_workspace_buffer, not post-SDK growth.
-            roles[i].fresh_allocation_bound = MAX(sdk_bound, (required[i] + 16383u) & ~(size_t)16383u);
-        }
-    }
-    return 0;
-}
-
 // Actual concrete physical query for a fresh workspace allocation. This is
 // the SAME pre-SDK bound consumed by workspace_buffer_impl, including its
 // minimum16KiB guard; no post-allocation quota top-up is permitted.
@@ -73288,7 +72834,7 @@ size_t antfly_metal_workspace_allocation_bound(termite_metal_decode_runtime *run
         shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate);
     return sdk ? MAX(sdk, (bytes + 16383u) & ~(size_t)16383u) : 0;
 }
-static int antfly_metal_capture_aux_role(termite_metal_decode_runtime *runtime,
+static int antfly_metal_capture_workspace_role(termite_metal_decode_runtime *runtime,
     id<MTLBuffer> buffer, size_t capacity, size_t required, int shared,
     antfly_metal_graph_workspace_role *role) {
     *role = (antfly_metal_graph_workspace_role){0};
@@ -73309,16 +72855,30 @@ static int antfly_metal_capture_aux_role(termite_metal_decode_runtime *runtime,
     }
     return 0;
 }
-// Five exact persistent roles outside graph slots: greedy scratch/token,
-// standalone staging, and the dense attention F16 key/value pair. The pair
-// uses the SAME geometry/capabilities/joint replacement as the SDK producer.
+static int antfly_metal_capture_graph_slot(termite_metal_decode_runtime *runtime, size_t slot, size_t bytes,
+    antfly_metal_graph_workspace_role *role) {
+    return antfly_metal_capture_workspace_role(runtime, runtime->graph_plan_buffers[slot], runtime->graph_plan_capacities[slot],
+        bytes, termite_metal_graph_slot_storage_mode(slot) == MTLResourceStorageModeShared, role);
+}
+
+int antfly_metal_graph_workspace_capture(termite_metal_decode_runtime *runtime,
+    const size_t *required, antfly_metal_graph_workspace_role *roles, size_t count) {
+    if (!runtime || !required || !roles || count != TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY ||
+        runtime->device == nil || runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (antfly_metal_capture_graph_slot(runtime, i, required[i], &roles[i]) != 0) return -2;
+    }
+    return 0;
+}
+
+// Extra roles for the greedy tail and the standalone host upload.
 int antfly_metal_qwen_aux_workspace_capture(termite_metal_decode_runtime *runtime,
     size_t scratch_bytes, size_t token_bytes, size_t host_ids_bytes,
-    const antfly_metal_dense_attention_request *attention,
-    antfly_metal_graph_workspace_role *roles, size_t *staging_required, size_t *f16kv_required) {
-    if (!runtime || !roles || !staging_required || !f16kv_required || runtime->active_frame_cb || runtime->submitted_frame_cb) return -1;
-    if (antfly_metal_capture_aux_role(runtime, runtime->scratch_buffer, runtime->scratch_capacity, scratch_bytes, 0, &roles[0]) != 0 ||
-        antfly_metal_capture_aux_role(runtime, runtime->token_buffer, runtime->token_capacity, token_bytes, 1, &roles[1]) != 0) return -2;
+    antfly_metal_graph_workspace_role roles[3], size_t *staging_required) {
+    if (!runtime || !roles || !staging_required || !runtime->device ||
+        runtime->active_frame_cb || runtime->submitted_frame_cb) return -1;
+    if (antfly_metal_capture_graph_slot(runtime, TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT, scratch_bytes, &roles[0]) != 0 ||
+        antfly_metal_capture_workspace_role(runtime, runtime->token_buffer, runtime->token_capacity, token_bytes, 1, &roles[1]) != 0) return -2;
     *staging_required = 0;
     if (host_ids_bytes) {
         antfly_metal_host_staging_sizes geometry;
@@ -73326,14 +72886,8 @@ int antfly_metal_qwen_aux_workspace_capture(termite_metal_decode_runtime *runtim
             runtime->host_staging_buffer != nil, 1, &geometry) != 0) return -2;
         *staging_required = geometry.capacity_bytes;
     }
-    if (antfly_metal_capture_aux_role(runtime, runtime->host_staging_buffer,
+    if (antfly_metal_capture_workspace_role(runtime, runtime->host_staging_buffer,
         runtime->host_staging_capacity, *staging_required, 1, &roles[2]) != 0) return -2;
-    if (antfly_workspace_geometry_dense_f16kv(attention, antfly_metal_dense_f16kv_capabilities(runtime), f16kv_required) != 0) return -2;
-    const bool replace = antfly_workspace_geometry_dense_f16kv_replace(runtime->dense_sg_f16_kv_capacity,
-        *f16kv_required, runtime->dense_sg_f16_k_buffer != nil, runtime->dense_sg_f16_v_buffer != nil);
-    const size_t reusable = replace ? 0 : runtime->dense_sg_f16_kv_capacity;
-    if (antfly_metal_capture_aux_role(runtime, runtime->dense_sg_f16_k_buffer, reusable, *f16kv_required, 0, &roles[3]) != 0 ||
-        antfly_metal_capture_aux_role(runtime, runtime->dense_sg_f16_v_buffer, reusable, *f16kv_required, 0, &roles[4]) != 0) return -2;
     return 0;
 }
 
@@ -73367,7 +72921,7 @@ int antfly_metal_workspace_frame_staging_capture(termite_metal_decode_runtime *r
     if (antfly_workspace_geometry_host_staging(runtime->frame_host_staging_capacities[index], 0,
         span, runtime->frame_host_staging_buffers[index] != nil, 0, &geometry) != 0) return -2;
     *required = geometry.capacity_bytes;
-    return antfly_metal_capture_aux_role(runtime, runtime->frame_host_staging_buffers[index],
+    return antfly_metal_capture_workspace_role(runtime, runtime->frame_host_staging_buffers[index],
         runtime->frame_host_staging_capacities[index], *required, 1, role);
 }
 
@@ -73395,23 +72949,13 @@ size_t termite_metal_decode_runtime_embedding_workspace_bytes(termite_metal_deco
 } while (0)
     for (size_t i = 0; i < TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY; ++i) ADD_EMBED_WORKSPACE(runtime->graph_plan_buffers[i]);
     for (size_t i = 0; i < TERMITE_METAL_SCRATCH_POOL_CAPACITY; ++i) ADD_EMBED_WORKSPACE(runtime->scratch_pool_buffers[i]);
-    for (size_t i = 0; i < 4; ++i) ADD_EMBED_WORKSPACE(runtime->hot_hidden_buffers[i]);
-    for (size_t i = 0; i < 5; ++i) ADD_EMBED_WORKSPACE(runtime->hot_intermediate_buffers[i]);
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) ADD_EMBED_WORKSPACE(runtime->direct_block_hidden_buffers[i]);
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT; ++i) ADD_EMBED_WORKSPACE(runtime->direct_block_shared_buffers[i]);
-    for (size_t i = 0; i < 6; ++i) ADD_EMBED_WORKSPACE(runtime->active_layer_projection_buffers[i]);
     { ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
     for (size_t i = 0; i < runtime->frame_reuse_pool_len; ++i) ADD_EMBED_WORKSPACE((__bridge id<MTLBuffer>)runtime->frame_reuse_pool[i]);
     }
-    for (size_t i = 0; i < 128; i++) ADD_EMBED_WORKSPACE(runtime->lighton_activation_buffers[i]);
-    ADD_EMBED_WORKSPACE(runtime->direct_block_q_buffer);
-    ADD_EMBED_WORKSPACE(runtime->dense_sg_f16_k_buffer);
-    ADD_EMBED_WORKSPACE(runtime->dense_sg_f16_v_buffer);
-    ADD_EMBED_WORKSPACE(runtime->hidden_state_front);
-    ADD_EMBED_WORKSPACE(runtime->hidden_state_back);
-    ADD_EMBED_WORKSPACE(runtime->scratch_buffer);
+    for (size_t i = 0; i < 128; i++) ADD_EMBED_WORKSPACE(runtime->activation_storage.buffers[i]);
     ADD_EMBED_WORKSPACE(runtime->host_staging_buffer);
     ADD_EMBED_WORKSPACE(runtime->active_frame_host_staging_buffer);
+    for (size_t i = 0; i < 2; ++i) ADD_EMBED_WORKSPACE(runtime->frame_host_staging_buffers[i]);
     ADD_EMBED_WORKSPACE(runtime->token_buffer);
 #undef ADD_EMBED_WORKSPACE
     return bytes;
@@ -73421,11 +72965,11 @@ int termite_metal_decode_runtime_reserve(termite_metal_decode_runtime *runtime, 
     if (runtime == NULL) return -1;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return -2;
     @autoreleasepool {
-        if (scratch_bytes > runtime->scratch_capacity) {
-            id<MTLBuffer> scratch = termite_metal_workspace_buffer(runtime, scratch_bytes, MTLResourceStorageModePrivate);
-            if (scratch == nil) return -3;
-            runtime->scratch_buffer = scratch;
-            runtime->scratch_capacity = scratch_bytes;
+        const size_t slot = TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT;
+        if (scratch_bytes > runtime->graph_plan_capacities[slot]) {
+            size_t allocations = 0, reuses = 0;
+            if (!termite_metal_graph_plan_publish_capacities(runtime, &slot, &scratch_bytes, 1, &allocations, &reuses)) return -3;
+            runtime->graph_plan_allocations += allocations;
         }
         if (token_bytes > runtime->token_capacity) {
             id<MTLBuffer> token = termite_metal_workspace_buffer(runtime, token_bytes, MTLResourceStorageModeShared);
@@ -73504,7 +73048,7 @@ void *termite_metal_buffer_retain_external(termite_metal_decode_runtime *runtime
 
 void *termite_metal_buffer_alloc(termite_metal_decode_runtime *runtime, size_t length, int storage_mode) {
     if (runtime == NULL || runtime->device == nil || length == 0) return NULL;
-    if (storage_mode == 1 && runtime->active_frame_cb != nil && runtime->lighton_activation_bytes != 0 &&
+    if (storage_mode == 1 && runtime->active_frame_cb != nil && runtime->activation_storage.bytes != 0 &&
         (runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_DECODE ||
          (runtime->lighton_activation_prefill &&
           runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_PREFILL))) {
@@ -73546,23 +73090,11 @@ void *termite_metal_buffer_alloc(termite_metal_decode_runtime *runtime, size_t l
         }
     }
     if (storage_mode == 1 && runtime->audio_reuse_scope && runtime->active_frame_cb != nil) {
-        size_t best = 128, best_len = SIZE_MAX;
-        // An admitted checkout refunds retained storage. The live workspace
-        // reservation covers a buffer of the requested size.
-        const bool admitted = runtime->audio_storage_admit != NULL;
-        for (size_t i = 0; i < 128; ++i) {
-            id<MTLBuffer> buffer = runtime->audio_reuse_buffers[i];
-            if (buffer == nil || !antfly_audio_fence_complete(runtime->audio_reuse_fences[i])) continue;
-            const size_t candidate = buffer.length;
-            if (candidate < length || (admitted && candidate != length) || candidate >= best_len) continue;
-            best = i;
-            best_len = candidate;
-            if (candidate == length) break;
-        }
-        if (best != 128) {
-            void *handle = (__bridge_retained void *)runtime->audio_reuse_buffers[best];
-            antfly_audio_storage_detach(runtime, best);
-            runtime->audio_reuse_hits++;
+        size_t charge;
+        void *handle = antfly_metal_retained_take(&runtime->audio_storage, length,
+            runtime->audio_storage_admit != NULL, true, &charge);
+        if (handle != NULL) {
+            antfly_audio_storage_uncharge(runtime, charge);
             return handle;
         }
     }
@@ -73703,7 +73235,7 @@ int termite_metal_buffer_upload(
         if (runtime == NULL || runtime->device == nil || runtime->queue == nil) return -3;
         void *receipt = NULL;
         id<MTLBuffer> staging __attribute__((objc_precise_lifetime)) = runtime->embedding_workspace_owned
-            ? antfly_metal_workspace_buffer_impl(runtime, length, MTLResourceStorageModeShared, src, &receipt)
+            ? antfly_metal_workspace_buffer_impl(runtime, length, MTLResourceStorageModeShared, src, &receipt, ANTFLY_PURPOSE_UNCLASSIFIED)
             : antfly_observe_metal_buffer([runtime->device newBufferWithBytes:src length:length options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         antfly_metal_transient_workspace staging_creator __attribute__((cleanup(antfly_metal_retire_transient_workspace))) = {
             .owner = runtime->embedding_workspace_owner, .receipt = receipt,
@@ -73758,7 +73290,7 @@ int termite_metal_buffer_download(
         if (!append_to_active && termite_metal_decode_runtime_flush_active_frame(runtime) != 0) return -8;
         void *receipt = NULL;
         id<MTLBuffer> staging __attribute__((objc_precise_lifetime)) = runtime->embedding_workspace_owned
-            ? antfly_metal_workspace_buffer_impl(runtime, length, MTLResourceStorageModeShared, NULL, &receipt)
+            ? antfly_metal_workspace_buffer_impl(runtime, length, MTLResourceStorageModeShared, NULL, &receipt, ANTFLY_PURPOSE_UNCLASSIFIED)
             : antfly_observe_metal_buffer([runtime->device newBufferWithLength:length options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
         antfly_metal_transient_workspace staging_creator __attribute__((cleanup(antfly_metal_retire_transient_workspace))) = {
             .owner = runtime->embedding_workspace_owner, .receipt = receipt,
@@ -74135,19 +73667,13 @@ int termite_metal_decode_runtime_reserve_hidden_state(
 ) {
     if (runtime == NULL || runtime->device == nil) return -1;
     if (max_prefill_rows == 0 || hidden_size == 0) return -2;
+    if (max_prefill_rows > SIZE_MAX / sizeof(float) / hidden_size) return -2;
     const size_t required_bytes = max_prefill_rows * hidden_size * sizeof(float);
     @autoreleasepool {
-        if (required_bytes > runtime->hidden_state_capacity) {
-            id<MTLBuffer> front = termite_metal_workspace_buffer(runtime, required_bytes, MTLResourceStorageModePrivate);
-            if (front == nil) return -3;
-            id<MTLBuffer> back = termite_metal_workspace_buffer(runtime, required_bytes, MTLResourceStorageModePrivate);
-            if (back == nil) return -4;
-            runtime->hidden_state_front = front;
-            runtime->hidden_state_back = back;
-            runtime->hidden_state_capacity = required_bytes;
-        }
+        const size_t slots[] = { TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE, TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE + 1 };
+        const size_t bytes[] = { required_bytes, required_bytes };
+        if (!termite_metal_reserve_exact_slots(runtime, slots, bytes, 2)) return -3;
         runtime->hidden_state_max_rows = max_prefill_rows;
-        runtime->hidden_state_hidden_size = hidden_size;
         return 0;
     }
 }
@@ -74157,7 +73683,7 @@ void *termite_metal_decode_runtime_hidden_state_buffer(
     int which
 ) {
     if (runtime == NULL) return NULL;
-    id<MTLBuffer> buffer = (which == 0) ? runtime->hidden_state_front : runtime->hidden_state_back;
+    id<MTLBuffer> buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE + (which != 0)];
     if (buffer == nil) return NULL;
     return (__bridge_retained void *)buffer;
 }
@@ -74166,7 +73692,7 @@ size_t termite_metal_decode_runtime_hidden_state_capacity(
     termite_metal_decode_runtime *runtime
 ) {
     if (runtime == NULL) return 0;
-    return runtime->hidden_state_capacity;
+    return runtime->graph_plan_capacities[TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE];
 }
 
 size_t termite_metal_decode_runtime_hidden_state_max_rows(
@@ -76711,6 +76237,19 @@ static size_t antfly_metal_allocation_bytes_for_mode(id<MTLDevice> device, size_
     }
     return bound;
 }
+// Model-load allocation. No live request runtime, frame or execution lock is
+// involved. The encoded-weight lease must cover the actual standalone size.
+void *antfly_metal_create_shared_weight_buffer(size_t bytes) {
+    @autoreleasepool {
+        id<MTLDevice> device = termite_metal_shared_device();
+        if (device == nil || !device.hasUnifiedMemory ||
+            antfly_metal_allocation_bytes_for_mode(device, bytes, MTLResourceStorageModeShared) != bytes) return NULL;
+        id<MTLBuffer> buffer = antfly_observe_metal_buffer([device newBufferWithLength:bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+        return buffer != nil && buffer.length == bytes && buffer.allocatedSize == bytes && buffer.contents != NULL
+            ? (__bridge_retained void *)buffer : NULL;
+    }
+}
+
 size_t antfly_metal_standalone_allocation_bytes_mode(void *device_handle, size_t bytes, int storage_mode) {
     MTLResourceOptions options = storage_mode == 1 ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
     return antfly_metal_allocation_bytes_for_mode((__bridge id<MTLDevice>)device_handle, bytes, options);
@@ -76720,6 +76259,10 @@ size_t antfly_metal_standalone_allocation_bytes(void *device_handle, size_t byte
 }
 // Host-initialized banks may use direct Shared writes only on a unified-memory
 // device. Discrete/managed devices keep their existing Private+staging policy.
+bool antfly_metal_runtimes_share_device(const termite_metal_decode_runtime *a, const termite_metal_decode_runtime *b) {
+    return a != NULL && b != NULL && a->device != nil && a->device == b->device;
+}
+
 bool antfly_metal_host_input_shared_supported(termite_metal_decode_runtime *r) {
     return r && r->device && r->device.hasUnifiedMemory;
 }
@@ -76814,9 +76357,169 @@ int antfly_metal_video_position(termite_metal_decode_runtime *r, void *input, si
         b, 3, params, sizeof(params), rows * 768u, 1, 256, __func__);
 }
 
+// Bind the exact immutable checkpoint cache entry selected by the caller, or
+// the supplied F32 device view. A later cache selection cannot retarget this frame.
+int antfly_metal_add_interpolated_grid(termite_metal_decode_runtime *r, void *input, size_t io,
+    void *table, size_t to, uint64_t identity, uint64_t revision,
+    void *output, size_t oo, const uint32_t *p, size_t words) {
+    if (!r || !r->interpolated_grid_pipeline || !r->precise_library_safe) return 0;
+    if (!p || words < 8 || words > 1024 || !input || !output || input == output ||
+        (table != NULL) == (identity != 0) || (table && table == output)) return -1;
+    const size_t count = p[0], dim = p[1], width = p[2], merge = p[3], side = p[4];
+    if (!dim || !width || !merge || !side || p[5] > 1 || words <= 6 + width) return -1;
+    const size_t height = words - 6 - width;
+    size_t elements, table_bytes;
+    if (width % merge || height % merge || !termite_metal_size_mul3(width, height, dim, &elements) ||
+        elements != count || !termite_metal_size_mul3(side, side, dim, &elements) || elements > UINT32_MAX ||
+        !termite_metal_size_mul3(elements, p[5] ? 2 : 4, 1, &table_bytes)) return -1;
+    if (io % 4 || oo % 4 || to % (p[5] ? 2 : 4)) return -1;
+    for (size_t i = 6; i < words; ++i) {
+        float coord;
+        memcpy(&coord, p + i, sizeof(coord));
+        if (!isfinite(coord) || coord < 0 || coord > side - 1) return -1;
+    }
+    @autoreleasepool {
+        id<MTLBuffer> x = (__bridge id<MTLBuffer>)input, y = (__bridge id<MTLBuffer>)output;
+        id<MTLBuffer> t = (__bridge id<MTLBuffer>)table;
+        if (!t) {
+            const termite_metal_embedding_table_cache_entry *entry = antfly_metal_find_embedding_cache_source(
+                r, 0, 0, side * side, dim, table_bytes, identity, revision, p[5] ? 3 : 1);
+            if (!entry || !entry->buffer) return 0;
+            t = entry->buffer;
+            to = entry->buffer_offset;
+        }
+        if (!termite_metal_buffer_range_valid(x, io, count * sizeof(float)) ||
+            !termite_metal_buffer_range_valid(t, to, table_bytes) ||
+            !termite_metal_buffer_range_valid(y, oo, count * sizeof(float))) return -1;
+        if (r->active_frame_cb && (termite_metal_decode_runtime_retain_frame_resource(r, x) ||
+            termite_metal_decode_runtime_retain_frame_resource(r, t) || termite_metal_decode_runtime_retain_frame_resource(r, y))) return -2;
+        const termite_metal_gemma4_audio_binding b[] = {
+            {x, io, count * sizeof(float), false}, {t, to, table_bytes, false}, {y, oo, count * sizeof(float), true}};
+        const int rc = termite_metal_decode_runtime_gemma4_audio_dispatch(r, r->interpolated_grid_pipeline, b, 3,
+            p, words * sizeof(uint32_t), count, 0, 0, __func__);
+        return rc == 0 ? 1 : rc;
+    }
+}
+
 // Prepared Qwen3.5 recurrent decoder block. Slot identities and vector weights
 // are retained by the model backend; frame-safe persistent workspace replaces transient
 // tensor wrappers. Dispatches and F32 state math reuse the canonical operators.
+// Preserve the two original BF16 schedules. A singleton shares activation
+// loads between unequal projections. Small split-K batches keep both complete
+// threadgroup grids and select their independent weight/output by grid plane.
+static int antfly_metal_try_bf16_projection_pair(
+    termite_metal_decode_runtime *runtime, const size_t slots[2], void *input_handle,
+    size_t input_offset, size_t rows, size_t in, const size_t widths[2], void *const outputs[2],
+    const size_t output_offsets[2]
+) {
+    id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+    if (encoder == nil || widths[0] < widths[1]) return 0;
+    id<MTLComputePipelineState> pipeline;
+    size_t threads = 32, scratch = 0, planes = 1;
+    uint32_t dims[4] = {(uint32_t)in, (uint32_t)widths[0], (uint32_t)widths[1], 0};
+    if (rows == 1 && widths[0] != widths[1]) {
+        pipeline = runtime->bf16_gemv_pair_asymmetric_pipeline;
+        if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 32) return 0;
+        for (size_t i = 0; i < 2; ++i) {
+            size_t columns = 0;
+            if (termite_metal_lightonocr3_gemv_pipeline(runtime, input_offset, in, widths[i], &columns) == nil ||
+                columns != 1) return 0;
+        }
+    } else {
+        if (rows == 0 || rows > 8 || widths[0] != widths[1] ||
+            (rows == 1 && termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_SINGLETON_GATE_PAIR)) ||
+            !((in == 1024 && widths[0] == 16) || (in == 2560 && widths[0] == 32)) ||
+            input_offset % 16 || (output_offsets[0] | output_offsets[1]) % 4 ||
+            !antfly_metal_small_bf16_projection_enabled(runtime)) return 0;
+        const size_t model = in == 2560, splits = model ? 16 : 8;
+        pipeline = model ? runtime->bf16_projection_pair_split_k16_pipeline : runtime->bf16_projection_pair_split_k8_pipeline;
+        threads = splits * 32;
+        scratch = splits * 8 * sizeof(float);
+        if (!termite_metal_lightonocr3_local_pipeline_valid(runtime, runtime->lightonocr3_recurrent_gate_vectors[model][rows - 1], threads, scratch) ||
+            !termite_metal_lightonocr3_local_pipeline_valid(runtime, pipeline, threads, scratch)) return 0;
+        planes = 2;
+        dims[0] = (uint32_t)rows;
+        dims[1] = (uint32_t)in;
+        dims[2] = (uint32_t)widths[0];
+    }
+    // Slots, BF16 dtype, dimensions and independent carriers were validated
+    // by the block. Register the joint access before encoding either output.
+    __unsafe_unretained id<MTLBuffer> buffers[7] = {
+        (__bridge id<MTLBuffer>)input_handle,
+        runtime->linear_weight_buffers[slots[0]], runtime->linear_weight_buffers[slots[1]],
+        runtime->linear_bias_buffers[slots[0]], runtime->linear_bias_buffers[slots[1]],
+        (__bridge id<MTLBuffer>)outputs[0], (__bridge id<MTLBuffer>)outputs[1],
+    };
+    for (size_t i = 0; i < 7; ++i) {
+        if (buffers[i] == nil) return -2;
+        if (i < 5 && (buffers[i] == buffers[5] || buffers[i] == buffers[6])) return -2;
+    }
+    if (buffers[5] == buffers[6]) return -2;
+    const NSUInteger offsets[7] = {input_offset, 0, 0, 0, 0, output_offsets[0], output_offsets[1]};
+    const size_t bytes[7] = {rows * in * 4, in * widths[0] * 2, in * widths[1] * 2,
+                             widths[0] * 4, widths[1] * 4, rows * widths[0] * 4, rows * widths[1] * 4};
+    termite_metal_planned_encoder_range ranges[7];
+    for (size_t i = 0; i < 7; ++i) {
+        if (termite_metal_planned_range_make(buffers[i], offsets[i], bytes[i],
+            i >= 5 ? TERMITE_METAL_PLANNED_RANGE_WRITE : TERMITE_METAL_PLANNED_RANGE_READ, &ranges[i], -2)) return -2;
+    }
+    if (termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[0]) ||
+        termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[5]) ||
+        termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[6])) return -2;
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, ranges, 7, -2)) return -2;
+    antfly_metal_set_compute_pipeline(encoder, (pipeline));
+    [encoder setBuffers:buffers offsets:offsets withRange:NSMakeRange(0, 7)];
+    [encoder setBytes:dims length:sizeof(dims) atIndex:7];
+    if (scratch) [encoder setThreadgroupMemoryLength:scratch atIndex:0];
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(widths[0], planes, 1), MTLSizeMake(threads, 1, 1));
+    return 1;
+}
+
+// A prepared block owns these buffers for the active frame. Use its exact
+// RMS tree and register both destinations together before encoding any write.
+static int antfly_metal_try_sum_rms_rows(termite_metal_decode_runtime *runtime,
+    void *left, size_t lo, void *right, size_t ro, void *weight, size_t wo,
+    void *sum, size_t so, void *normalized, size_t no, size_t rows, size_t width, float eps) {
+    id<MTLComputePipelineState> pipeline = runtime->sum_rms_rows_pipeline;
+    id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+    if (!pipeline || !encoder || !runtime->active_frame_cb || rows == 0 || rows > 64 ||
+        (width != 1024 && width != 2560) || ((lo | ro | wo | so | no) & 15u) != 0) return 0;
+    NSUInteger threads = 0, partials = 32;
+    if (termite_metal_lightonocr3_cached_norm_pipeline(runtime, rows, width, so, wo, no)) {
+        threads = 128;
+        partials = 4;
+    } else {
+        threads = termite_metal_lightonocr3_prefill_norm_threads(runtime, rows, width);
+        if (!threads && termite_metal_a4b_simd4_rms_norm_rows_preferred(runtime, rows, width)) threads = 256;
+        if (!threads) return 0;
+    }
+    if (pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < threads ||
+        pipeline.staticThreadgroupMemoryLength + partials * sizeof(float) > runtime->device.maxThreadgroupMemoryLength) return 0;
+    __unsafe_unretained id<MTLBuffer> b[] = {(__bridge id<MTLBuffer>)left, (__bridge id<MTLBuffer>)right,
+        (__bridge id<MTLBuffer>)weight, (__bridge id<MTLBuffer>)sum, (__bridge id<MTLBuffer>)normalized};
+    const NSUInteger off[] = {lo, ro, wo, so, no};
+    termite_metal_planned_encoder_range access[5];
+    for (size_t i = 0; i < 5; ++i) {
+        if (!b[i] || termite_metal_planned_range_make(b[i], off[i], width * (i == 2 ? 1 : rows) * sizeof(float),
+            i < 3 ? TERMITE_METAL_PLANNED_RANGE_READ : TERMITE_METAL_PLANNED_RANGE_WRITE, &access[i], -2)) return -2;
+        for (size_t j = 0; j < i; ++j) if (termite_metal_planned_ranges_overlap(&access[i], &access[j])) return 0;
+    }
+    termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_FFN_NORM);
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, access, 5, -2)) return -2;
+    const termite_metal_apply_row_norm_params params = {.rows = (uint32_t)rows, .hidden_size = (uint32_t)width, .eps = eps};
+    antfly_metal_set_compute_pipeline(encoder, (pipeline));
+    [encoder setBuffers:b offsets:off withRange:NSMakeRange(0, 5)];
+    [encoder setBytes:&params length:sizeof(params) atIndex:5];
+    [encoder setThreadgroupMemoryLength:partials * sizeof(float) atIndex:0];
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
+    if (!runtime->sum_rms_rows_seen) {
+        runtime->sum_rms_rows_seen = true;
+        if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+            fprintf(stderr, "LIGHTONOCR3 retained_sum_rms=1 width=%zu rows=%zu threads=%lu\n", width, rows, (unsigned long)threads);
+    }
+    return 1;
+}
+
 int termite_metal_decode_runtime_lighton_prepared_linear_block(
     termite_metal_decode_runtime *runtime, const size_t *slots,
     void *const *norms, const size_t *norm_offsets,
@@ -76864,10 +76567,34 @@ int termite_metal_decode_runtime_lighton_prepared_linear_block(
     termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_ATTENTION);
     LIGHTON_DO(termite_metal_decode_runtime_apply_rms_norm_weight_device(runtime, input_handle, input_offset,
         norms[0], norm_offsets[0], rows, hidden, 1e-6f, buffers[0], offsets[0]));
-    LIGHTON_LINEAR(0, buffers[0], offsets[0], 1);
-    LIGHTON_LINEAR(1, buffers[0], offsets[0], 2);
-    LIGHTON_LINEAR(2, buffers[0], offsets[0], 3);
-    LIGHTON_LINEAR(3, buffers[0], offsets[0], 4);
+    int paired = rows == 1 ? antfly_metal_try_bf16_projection_pair(runtime, slots, buffers[0], offsets[0],
+        rows, hidden, &outs[0], &buffers[1], &offsets[1]) : 0;
+    if (paired < 0) { rc = paired; goto done; }
+    if (!paired) {
+        LIGHTON_LINEAR(0, buffers[0], offsets[0], 1);
+        LIGHTON_LINEAR(1, buffers[0], offsets[0], 2);
+    }
+    paired = antfly_metal_try_bf16_projection_pair(runtime, &slots[2], buffers[0], offsets[0],
+        rows, hidden, &outs[2], &buffers[3], &offsets[3]);
+    if (paired < 0) { rc = paired; goto done; }
+    if (!paired) {
+        LIGHTON_LINEAR(2, buffers[0], offsets[0], 3);
+        LIGHTON_LINEAR(3, buffers[0], offsets[0], 4);
+    }
+    // Every row borrows slices of the same eight activation buffers. Pin
+    // those once and each real page state until this actual frame completes.
+    // Distinct side weights remain independently retained.
+    {
+        ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+        for (size_t i = 1; i <= 8; ++i) {
+            if (termite_metal_decode_runtime_retain_frame_resource_locked(runtime, (__bridge id)buffers[i])) { rc = -7; goto done; }
+        }
+        for (size_t row = 0; row < rows; ++row) for (size_t i = 0; i < 7; ++i) {
+            void *handle = states[row * 7 + i];
+            if (row && handle == states[i]) continue;
+            if (termite_metal_decode_runtime_retain_frame_resource_locked(runtime, (__bridge id)handle)) { rc = -7; goto done; }
+        }
+    }
     size_t core_group_rows = termite_metal_decode_runtime_lighton_recurrent_group_rows(runtime);
     for (size_t row = 1; core_group_rows > 16 && row < rows; row++)
         for (size_t weight = 3; weight < 7; weight++)
@@ -76889,18 +76616,23 @@ int termite_metal_decode_runtime_lighton_prepared_linear_block(
         size_t off[15] = {offsets[1]+row*channels*4,so[3],offsets[3]+row*value_heads*4,offsets[4]+row*value_heads*4,
             so[4],so[5],so[0],so[1],so[2],offsets[5]+row*channels*4,offsets[6]+row*value_heads*8,
             offsets[7]+row*value_width*4,offsets[2]+row*value_width*4,so[6],offsets[8]+row*value_width*4};
-        LIGHTON_DO(termite_metal_decode_runtime_qwen35_core_device(runtime, handles, off, 1, 16, value_heads, 128, 4, 1));
+        LIGHTON_DO(antfly_metal_encode_recurrent_core(runtime, handles, off, 1, 16, value_heads, 128, 4, 1, true));
         if (collecting && ((row + 1) % core_group_rows == 0 || row + 1 == rows)) {
-            LIGHTON_DO(termite_metal_decode_runtime_qwen35_core_batch_end(runtime));
+            LIGHTON_DO(antfly_metal_finish_recurrent_batch(runtime, rows != 8));
             collecting = false;
         }
     }
     LIGHTON_LINEAR(4, buffers[8], offsets[8], 9);
-    LIGHTON_DO(termite_metal_decode_runtime_apply_add_device(runtime, buffers[9], offsets[9], input_handle,
-        input_offset, rows*hidden, buffers[10], offsets[10]));
-    termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_FFN_NORM);
-    LIGHTON_DO(termite_metal_decode_runtime_apply_rms_norm_weight_device(runtime, buffers[10], offsets[10],
-        norms[1], norm_offsets[1], rows, hidden, 1e-6f, buffers[0], offsets[0]));
+    int sum_rms = antfly_metal_try_sum_rms_rows(runtime, buffers[9], offsets[9], input_handle, input_offset,
+        norms[1], norm_offsets[1], buffers[10], offsets[10], buffers[0], offsets[0], rows, hidden, 1e-6f);
+    if (sum_rms < 0) { rc = sum_rms; goto done; }
+    if (sum_rms == 0) {
+        LIGHTON_DO(termite_metal_decode_runtime_apply_add_device(runtime, buffers[9], offsets[9], input_handle,
+            input_offset, rows*hidden, buffers[10], offsets[10]));
+        termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_FFN_NORM);
+        LIGHTON_DO(termite_metal_decode_runtime_apply_rms_norm_weight_device(runtime, buffers[10], offsets[10],
+            norms[1], norm_offsets[1], rows, hidden, 1e-6f, buffers[0], offsets[0]));
+    }
     termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_FFN);
     if (termite_metal_decode_runtime_can_apply_bf16_gate_up(runtime, slots[5], slots[6], rows, hidden, intermediate)) {
         LIGHTON_DO(termite_metal_decode_runtime_apply_bf16_gate_up_device(runtime, slots[5], slots[6], buffers[0], offsets[0], rows, hidden, intermediate, buffers[13], offsets[13]));
@@ -76932,7 +76664,7 @@ static int termite_metal_set_lighton_activation_pool(termite_metal_decode_runtim
     termite_metal_lighton_activation_clear(runtime);
     runtime->lighton_activation_limit = limit;
     runtime->lighton_activation_peak = 0;
-    runtime->lighton_activation_hits = 0;
+    runtime->activation_storage.hits = 0;
     runtime->lighton_activation_duplicate_retirements = 0;
     runtime->lighton_activation_prefill_hits = 0;
     runtime->lighton_activation_prefill_hit_bytes = 0;
@@ -76954,9 +76686,9 @@ void termite_metal_decode_runtime_lighton_prefill_activation_pool_stats(termite_
 }
 void termite_metal_decode_runtime_lighton_activation_pool_stats(termite_metal_decode_runtime *runtime, uint64_t *out) {
     if (out == NULL) return;
-    out[0] = runtime != NULL ? runtime->lighton_activation_hits : 0;
+    out[0] = runtime != NULL ? runtime->activation_storage.hits : 0;
     out[1] = runtime != NULL ? runtime->lighton_activation_peak : 0;
-    out[2] = runtime != NULL ? runtime->lighton_activation_bytes : 0;
+    out[2] = runtime != NULL ? runtime->activation_storage.bytes : 0;
     out[3] = runtime != NULL ? runtime->lighton_activation_duplicate_retirements : 0;
 }
 
@@ -76964,8 +76696,9 @@ uint64_t termite_metal_decode_runtime_lighton_wide_projection_tiles(termite_meta
     return runtime != NULL ? runtime->lightonocr3_wide_projection_tile_calls : 0;
 }
 
-uint64_t termite_metal_decode_runtime_argmax_on_frame_calls(termite_metal_decode_runtime *runtime) {
-    return runtime != NULL ? runtime->argmax_on_frame_calls : 0;
+void antfly_metal_decode_frame_counts(const termite_metal_decode_runtime *runtime, uint64_t *submits, uint64_t *argmaxes) {
+    *submits = runtime != NULL ? runtime->frame_submit_count : 0;
+    *argmaxes = runtime != NULL ? runtime->argmax_on_frame_calls : 0;
 }
 
 void termite_metal_decode_runtime_lighton_wide_mpp_stats(termite_metal_decode_runtime *runtime, uint64_t *values) {
@@ -77055,7 +76788,7 @@ void termite_metal_decode_runtime_lighton_large_vision_pack_stats(termite_metal_
 int antfly_metal_lighton_embed_tokens(termite_metal_decode_runtime *r,
     size_t slot, size_t rows, size_t dim, void *out_handle, size_t out_offset) {
     if (!r || !out_handle || !r->active_frame_cb || !r->active_planned_compute_encoder ||
-        rows < 2 || rows > 64 || (dim != 1024 && dim != 2560) ||
+        rows == 0 || rows > 64 || (dim != 1024 && dim != 2560) ||
         slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || !antfly_metal_linear_slot_prepared(r, slot) ||
         r->linear_weight_dtypes[slot] != TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 ||
         r->linear_in_dims[slot] != dim || r->linear_out_dims[slot] != 248320 ||
@@ -77099,7 +76832,7 @@ int antfly_metal_lighton_prefill_pack_streaming(termite_metal_decode_runtime *r,
 }
 
 int antfly_metal_lighton_read_tokens(termite_metal_decode_runtime *r, uint32_t *out, size_t rows) {
-    if (!r || !out || rows < 2 || rows > 64 || r->submitted_frame_cb || !r->token_buffer ||
+    if (!r || !out || rows == 0 || rows > 64 || r->submitted_frame_cb || !r->token_buffer ||
         r->token_buffer.storageMode != MTLStorageModeShared || r->token_capacity < rows * sizeof(uint32_t) ||
         !r->token_buffer.contents) return -1;
     memcpy(out, r->token_buffer.contents, rows * sizeof(uint32_t));
@@ -77322,12 +77055,6 @@ void antfly_metal_kv_growth_publish(void *raw) {
             runtime->attention_span_v_buffers[layer->slot] = layer->values;
             runtime->attention_span_v_capacities[layer->slot] = layer->value_length;
         }
-        if (layer->slot == 0) {
-            runtime->attention_span_encoded_key_buffer = runtime->attention_span_encoded_key_buffers[0];
-            runtime->attention_span_v_buffer = runtime->attention_span_v_buffers[0];
-            runtime->attention_span_encoded_key_capacity = runtime->attention_span_encoded_key_capacities[0];
-            runtime->attention_span_v_capacity = runtime->attention_span_v_capacities[0];
-        }
     }
     stage->published = true;
 }
@@ -77410,7 +77137,7 @@ static int antfly_metal_workspace_custody_compatible_locked(termite_metal_decode
     int result = 0;
     os_unfair_lock_lock(&antfly_metal_retirement_witness_lock);
     for (size_t i = 0; i < 128 && result == 0; ++i) {
-        AntflyMetalRetirementWitness *tag = antfly_metal_workspace_tag_locked(runtime->lighton_activation_buffers[i]);
+        AntflyMetalRetirementWitness *tag = antfly_metal_workspace_tag_locked(runtime->activation_storage.buffers[i]);
         if (tag && tag->_workspace_root) result = 1;
     }
     for (size_t i = 0; i < 2 && result == 0; ++i) {
@@ -77725,8 +77452,8 @@ typedef struct antfly_metal_decoder_cache_custody {
     size_t lighton_activation_charges[128];
     void *lighton_activation_buffers[128];
     void *lighton_activation_fences[128];
-    void *lightonocr3_vision_pack_buffers[2];
-    void *lightonocr3_vision_pack_owners[2];
+    void *lightonocr3_vision_pack_buffers[ANTFLY_VISION_QKV_BANKS];
+    void *lightonocr3_vision_pack_owners[ANTFLY_VISION_QKV_BANKS];
     void *lighton_attention_batch_scratch[2];
     size_t lighton_activation_limit;
     size_t lighton_activation_bytes;
@@ -77791,7 +77518,7 @@ void antfly_metal_decoder_cache_custody_destroy(void *raw) {
 static bool antfly_metal_decoder_cache_idle(termite_metal_decode_runtime *runtime) {
     if (runtime == NULL || runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil || runtime->lighton_attention_batch != NULL) return false;
     for (size_t i = 0; i < 128; ++i) {
-        id<MTLCommandBuffer> fence = runtime->lighton_activation_fences[i];
+        id<MTLCommandBuffer> fence = runtime->activation_storage.fences[i];
         if (fence != nil && fence.status >= MTLCommandBufferStatusEnqueued && fence.status < MTLCommandBufferStatusCompleted) return false;
     }
     for (size_t i = 0; i < 2; ++i) {
@@ -77808,20 +77535,20 @@ static bool antfly_metal_decoder_cache_idle(termite_metal_decode_runtime *runtim
 static void antfly_metal_decoder_cache_exchange(termite_metal_decode_runtime *runtime, antfly_metal_decoder_cache_custody *state) {
     for (size_t i = 0; i < 128; ++i) {
         void *old = state->lighton_activation_buffers[i];
-        state->lighton_activation_buffers[i] = (__bridge_retained void *)runtime->lighton_activation_buffers[i];
-        runtime->lighton_activation_buffers[i] = (__bridge_transfer id<MTLBuffer>)old;
+        state->lighton_activation_buffers[i] = (__bridge_retained void *)runtime->activation_storage.buffers[i];
+        runtime->activation_storage.buffers[i] = (__bridge_transfer id<MTLBuffer>)old;
     }
     for (size_t i = 0; i < 128; ++i) {
         void *old = state->lighton_activation_fences[i];
-        state->lighton_activation_fences[i] = (__bridge_retained void *)runtime->lighton_activation_fences[i];
-        runtime->lighton_activation_fences[i] = (__bridge_transfer id<MTLCommandBuffer>)old;
+        state->lighton_activation_fences[i] = (__bridge_retained void *)runtime->activation_storage.fences[i];
+        runtime->activation_storage.fences[i] = (__bridge_transfer id<MTLCommandBuffer>)old;
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         void *old = state->lightonocr3_vision_pack_buffers[i];
         state->lightonocr3_vision_pack_buffers[i] = (__bridge_retained void *)runtime->lightonocr3_vision_pack_buffers[i];
         runtime->lightonocr3_vision_pack_buffers[i] = (__bridge_transfer id<MTLBuffer>)old;
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         void *old = state->lightonocr3_vision_pack_owners[i];
         state->lightonocr3_vision_pack_owners[i] = (__bridge_retained void *)runtime->lightonocr3_vision_pack_owners[i];
         id<MTLCommandBuffer> owner = (__bridge_transfer id<MTLCommandBuffer>)old;
@@ -77834,13 +77561,13 @@ static void antfly_metal_decoder_cache_exchange(termite_metal_decode_runtime *ru
     }
     for (size_t i = 0; i < 128; ++i) {
         size_t old = state->lighton_activation_charges[i];
-        state->lighton_activation_charges[i] = runtime->lighton_activation_charges[i];
-        runtime->lighton_activation_charges[i] = old;
+        state->lighton_activation_charges[i] = runtime->activation_storage.charges[i];
+        runtime->activation_storage.charges[i] = old;
     }
     { size_t old = state->lighton_activation_limit; state->lighton_activation_limit = runtime->lighton_activation_limit; runtime->lighton_activation_limit = old; }
-    { size_t old = state->lighton_activation_bytes; state->lighton_activation_bytes = runtime->lighton_activation_bytes; runtime->lighton_activation_bytes = old; }
+    { size_t old = state->lighton_activation_bytes; state->lighton_activation_bytes = runtime->activation_storage.bytes; runtime->activation_storage.bytes = old; }
     { size_t old = state->lighton_activation_peak; state->lighton_activation_peak = runtime->lighton_activation_peak; runtime->lighton_activation_peak = old; }
-    { uint64_t old = state->lighton_activation_hits; state->lighton_activation_hits = runtime->lighton_activation_hits; runtime->lighton_activation_hits = old; }
+    { uint64_t old = state->lighton_activation_hits; state->lighton_activation_hits = runtime->activation_storage.hits; runtime->activation_storage.hits = old; }
     { uint64_t old = state->lighton_activation_duplicate_retirements; state->lighton_activation_duplicate_retirements = runtime->lighton_activation_duplicate_retirements; runtime->lighton_activation_duplicate_retirements = old; }
     { uint64_t old = state->lighton_activation_prefill_hits; state->lighton_activation_prefill_hits = runtime->lighton_activation_prefill_hits; runtime->lighton_activation_prefill_hits = old; }
     { uint64_t old = state->lighton_activation_prefill_hit_bytes; state->lighton_activation_prefill_hit_bytes = runtime->lighton_activation_prefill_hit_bytes; runtime->lighton_activation_prefill_hit_bytes = old; }

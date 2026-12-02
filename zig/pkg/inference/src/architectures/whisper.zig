@@ -185,7 +185,7 @@ fn encoderForwardOutput(
     defer allocator.free(pos_ids);
     const total = pos_ids.len;
 
-    var frame = try beginWhisperMetalFrame(cb, .prefill, false);
+    var frame = try beginWhisperMetalFrame(cb, .prefill, false, true);
     errdefer frame.deinit();
     const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
     const linear_scope = if (comptime @import("build_options").enable_metal)
@@ -197,8 +197,6 @@ fn encoderForwardOutput(
     defer if (comptime @import("build_options").enable_metal) {
         if (linear_scope) |scope| scope.deinit();
     };
-    const scope_active = frame.owns and (cb.decoderRuntimeBeginPlannedComputeScope() catch false);
-    defer if (scope_active) cb.decoderRuntimeEndPlannedComputeScope();
     var profile = EncoderProfile{ .enabled = frame.owns and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
     profile.start();
     defer profile.finish();
@@ -749,12 +747,9 @@ const StepProfile = struct {
 
 const Submission = @import("../execution/submission.zig").Scope;
 
-fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool) !Submission {
+fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool, planned_compute: bool) !Submission {
     if (cb.kind() != .metal or !whisperMetalFramesEnabled()) return .{ .backend = cb };
-    var frame = if (pipelined) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-    errdefer frame.deinit();
-    if (frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(regime);
-    return frame;
+    return Submission.beginDecoder(cb, regime, pipelined, planned_compute);
 }
 
 /// Replace `tensor` with a device-resident copy when the backend can make
@@ -944,25 +939,31 @@ pub const CacheGeometry = struct {
     }
 
     pub fn cacheAmounts(self: CacheGeometry, cb: *const ComputeBackend) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
-        return self.cacheAmountsForCrossBytes(cb, self.cross_tensor_bytes);
+        return self.cacheAmountsWithCrossPair(cb, if (self.layers == 0) null else try CachePair.reservation(cb, self.cross_tensor_bytes));
     }
 
     pub fn eagerCacheAmounts(self: CacheGeometry, cb: *const ComputeBackend) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
-        const width = if (cb.vtable.regions.sequence_projection.reducedCrossKvElementBytes) |query|
-            query(cb.ptr) orelse @sizeOf(f32)
+        const pair = if (self.layers != 0) if (cb.vtable.regions.sequence_projection.crossKvPairReservationBytes) |query|
+            try query(cb.ptr, self.cross_tensor_bytes / @sizeOf(f32))
         else
-            @sizeOf(f32);
-        if (width != @sizeOf(f32) and width != @sizeOf(f16)) return error.InvalidPhysicalStorageReservation;
-        return self.cacheAmountsForCrossBytes(cb, try cacheMul(usize, self.cross_tensor_bytes / @sizeOf(f32), width));
+            null else null;
+        return self.cacheAmountsWithCrossPair(cb, pair);
     }
 
-    fn cacheAmountsForCrossBytes(self: CacheGeometry, cb: *const ComputeBackend, cross_bytes: usize) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
+    fn cacheReservationBytes(cb: *const ComputeBackend, bytes: usize) !usize {
+        const reserved = if (cb.vtable.kernels) |table| if (table.physical_storage_policy != null)
+            try ops.physical_storage.reservationBytes(cb.*, .{ .byte_size = bytes })
+        else
+            bytes else bytes;
+        if (reserved < bytes) return error.InvalidPhysicalStorageReservation;
+        return reserved;
+    }
+
+    fn cacheAmountsWithCrossPair(self: CacheGeometry, cb: *const ComputeBackend, prepared_pair: ?usize) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
         if (self.layers == 0) return .{ .host_scratch_bytes = self.known_metadata_bytes };
-        const functions = cb.vtable.kernels;
-        const cross = if (functions) |table| if (table.physical_storage_policy) |_| try ops.physical_storage.reservationBytes(cb.*, .{ .byte_size = cross_bytes }) else cross_bytes else cross_bytes;
-        const slab = if (functions) |table| if (table.physical_storage_policy) |_| try ops.physical_storage.reservationBytes(cb.*, .{ .byte_size = self.self_tensor_bytes }) else self.self_tensor_bytes else self.self_tensor_bytes;
-        if (cross < cross_bytes or slab < self.self_tensor_bytes) return error.InvalidPhysicalStorageReservation;
-        const bytes = try cacheMul(usize, try cacheMul(usize, self.layers, 2), try cacheAdd(usize, cross, slab));
+        const cross_pair = prepared_pair orelse try cacheMul(usize, 2, try cacheReservationBytes(cb, self.cross_tensor_bytes));
+        const self_pair = try CachePair.reservation(cb, self.self_tensor_bytes);
+        const bytes = try cacheMul(usize, self.layers, try cacheAdd(usize, cross_pair, self_pair));
         var result = @import("../runtime/tier/memory.zig").AdmissionAmounts{ .host_scratch_bytes = self.known_metadata_bytes };
         switch (cb.kind()) {
             .native => result.host_kv_bytes = bytes,
@@ -990,6 +991,50 @@ pub const CacheGeometry = struct {
         const prefill_attention = try mul(usize, try mul(usize, try mul(usize, initial_rows, prefill_keys), config.decoder_attention_heads), 3);
         const prefill_activations = try mul(usize, initial_rows, activations);
         return mul(usize, @max(decode_peak, prefill_attention, prefill_activations), @sizeOf(f32));
+    }
+
+    /// Largest initial causal block covered by the reservation taken before
+    /// entering the provider. Remaining rows use the admitted decode schedule.
+    pub fn admittedPrefix(self: CacheGeometry, config: Config, requested: usize, budget: usize) !usize {
+        if (try self.workspaceBytes(config, requested) <= budget) return requested;
+        if (try self.workspaceBytes(config, 1) > budget) return error.ResourceLimitExceeded;
+        var low: usize = 1;
+        var high = requested;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (try self.workspaceBytes(config, middle) <= budget) low = middle else high = middle;
+        }
+        return low;
+    }
+};
+
+/// K and V have identical lifetimes. Their shaped handles each retain the
+/// bank, including when a row view survives the handle that produced it.
+const CachePair = struct {
+    fn request(cb: *const ComputeBackend, plane_bytes: usize) ?ops.physical_storage.Request {
+        switch (cb.kind()) {
+            .native, .metal, .cuda => {},
+            else => return null,
+        }
+        const kernels = cb.vtable.kernels orelse return null;
+        if (!kernels.accepts(cb.vtable) or kernels.physical_storage_policy == null or kernels.physicalTensorView == null) return null;
+        return ops.physical_storage.KvPair.request(plane_bytes);
+    }
+
+    fn reservation(cb: *const ComputeBackend, plane_bytes: usize) !usize {
+        if (request(cb, plane_bytes)) |pair| return ops.physical_storage.reservationBytes(cb.*, pair);
+        return cacheMul(usize, 2, try CacheGeometry.cacheReservationBytes(cb, plane_bytes));
+    }
+
+    fn allocate(cb: *const ComputeBackend, allocator: std.mem.Allocator, shape: [2]i32, plane_bytes: usize) !?ops.physical_storage.KvPair {
+        if (request(cb, plane_bytes)) |pair| return ops.physical_storage.KvPair.allocate(allocator, cb.*, &shape, .f32, pair);
+        const k = (try cb.allocUninitF32Shape(&shape)) orelse return null;
+        errdefer cb.free(k);
+        const v = (try cb.allocUninitF32Shape(&shape)) orelse {
+            cb.free(k);
+            return null;
+        };
+        return .{ .k = k, .v = v };
     }
 };
 
@@ -1185,8 +1230,18 @@ pub const PreparedSingleToken = struct {
         schedule: *schedule_mod.Schedule,
         token_node: NodeId,
         position_node: NodeId,
-        tokens: []i64,
-        positions: []i64,
+        inputs: []i64,
+
+        pub fn queryRows(self: Initial) usize {
+            return self.inputs.len / 2;
+        }
+
+        fn tokens(self: Initial) []i64 {
+            return self.inputs[0..self.queryRows()];
+        }
+        fn positions(self: Initial) []i64 {
+            return self.inputs[self.queryRows()..];
+        }
     };
     const Authored = struct { schedule: *schedule_mod.Schedule, token_node: NodeId, position_node: NodeId };
     pub const SpecSource = struct {
@@ -1382,7 +1437,7 @@ pub const PreparedSingleToken = struct {
         }
     };
     pub fn supportsInitialRows(config: Config, query_rows: usize) bool {
-        return query_rows != 0 and query_rows <= config.max_target_positions and query_rows <= 2048;
+        return query_rows != 0 and query_rows <= config.max_target_positions and query_rows <= std.math.maxInt(i32);
     }
 
     pub fn specSource(cb: *const ComputeBackend, data: *const anyopaque, config: Config, rows: usize, weights: *const PreparedDecoderWeights, query_rows: usize, initial: bool) !?SpecSource {
@@ -1423,15 +1478,12 @@ pub const PreparedSingleToken = struct {
         }
         const shape = [_]i32{ @intCast(geometry.capacity), @intCast(config.d_model) };
         for (slabs) |*slab| {
-            const k = (try cb.allocUninitF32Shape(&shape)) orelse return error.UnsupportedDenseSchedule;
-            errdefer cb.free(k);
-            const v = (try cb.allocUninitF32Shape(&shape)) orelse return error.UnsupportedDenseSchedule;
-            errdefer cb.free(v);
+            const pair = (try CachePair.allocate(cb, a, shape, geometry.self_tensor_bytes)) orelse return error.UnsupportedDenseSchedule;
+            errdefer cb.free(pair.k);
+            errdefer cb.free(pair.v);
             const cross_shape = [_]i32{ @intCast(rows), @intCast(config.d_model) };
-            const cross_k = (try cb.allocUninitF32Shape(&cross_shape)) orelse return error.UnsupportedDenseSchedule;
-            errdefer cb.free(cross_k);
-            const cross_v = (try cb.allocUninitF32Shape(&cross_shape)) orelse return error.UnsupportedDenseSchedule;
-            slab.* = .{ .k = k, .v = v, .cross_k = cross_k, .cross_v = cross_v };
+            const cross = (try CachePair.allocate(cb, a, cross_shape, geometry.cross_tensor_bytes)) orelse return error.UnsupportedDenseSchedule;
+            slab.* = .{ .k = pair.k, .v = pair.v, .cross_k = cross.k, .cross_v = cross.v };
             built += 1;
         }
         try validateCrossDestinations(cb, source_data, config, encoder, rows, weights, slabs);
@@ -1476,37 +1528,23 @@ pub const PreparedSingleToken = struct {
     pub fn initInitial(self: *PreparedSingleToken, config: Config, rows: usize, weights: *const PreparedDecoderWeights, preparation: ?*schedule_mod.Preparation, query_rows: usize, spec: *const schedule_mod.ProgramSpec, storage: ?*schedule_mod.ProgramSpecStorage) !void {
         if (self.initial != null or !supportsInitialRows(config, query_rows) or query_rows > self.position_rows) return error.UnsupportedDenseSchedule;
         if (spec.phase != .initial or spec.geometry.query_rows != query_rows) return error.DenseDefinitionChanged;
-        const tokens = try self.allocator.alloc(i64, query_rows);
-        errdefer self.allocator.free(tokens);
-        const positions = try self.allocator.alloc(i64, query_rows);
-        errdefer self.allocator.free(positions);
-        @memset(tokens, 0);
-        for (positions, 0..) |*position, i| position.* = @intCast(i);
+        const inputs = try self.allocator.alloc(i64, try cacheMul(usize, query_rows, 2));
+        errdefer self.allocator.free(inputs);
+        @memset(inputs[0..query_rows], 0);
+        for (inputs[query_rows..], 0..) |*position, i| position.* = @intCast(i);
         const phase = try authorPhase(&self.backend, self.source_data, self.allocator, config, rows, weights, self.self_slabs, preparation, spec, storage);
-        self.initial = .{ .schedule = phase.schedule, .token_node = phase.token_node, .position_node = phase.position_node, .tokens = tokens, .positions = positions };
-    }
-    fn bindInitial(self: *PreparedSingleToken, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context, enter: bool) !void {
-        const phase = if (self.initial) |*value| value else return error.UnsupportedDenseSchedule;
-        const Tensor = @import("../backends/tensor.zig").Tensor;
-        const shape = [_]i64{@intCast(phase.tokens.len)};
-        var tokens = Tensor{ .allocator = self.allocator, .name = "decoder.initial.tokens", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(phase.tokens), .owns_data = false, .owns_shape = false };
-        var positions = Tensor{ .allocator = self.allocator, .name = "decoder.initial.positions", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(phase.positions), .owns_data = false, .owns_shape = false };
-        const inputs = [_]@import("../execution/host_ingress.zig").Input{ .{ .node_id = phase.token_node, .value = &tokens }, .{ .node_id = phase.position_node, .value = &positions } };
-        if (enter) try phase.schedule.enter(capability, current, &inputs) else {
-            const frame = phase.schedule.frame orelse return error.DenseScheduleNotEntered;
-            for (try frame.rebindProgramHostInputs(&inputs)) |input| phase.schedule.values[input.node_id] = input.value;
-        }
+        self.initial = .{ .schedule = phase.schedule, .token_node = phase.token_node, .position_node = phase.position_node, .inputs = inputs };
     }
     fn beginInitial(self: *PreparedSingleToken, tokens: []const i64) !?*schedule_mod.Schedule {
         const phase = if (self.initial) |*value| value else return null;
         // A truthful declaration is a routing hint, never permission to change
         // token shape or replay numerical work. Mismatches keep ordinary math.
-        if (phase.tokens.len != tokens.len) return null;
+        if (phase.queryRows() != tokens.len) return null;
         for (tokens) |token| if (token < 0 or @as(u64, @intCast(token)) >= self.token_rows) return error.InvalidTensorShape;
         if (tokens.len > self.position_rows) return error.InvalidTensorShape;
         try phase.schedule.beforeHostInputReuse();
-        @memcpy(phase.tokens, tokens);
-        try self.bindInitial(null, .{}, false);
+        @memcpy(phase.tokens(), tokens);
+        try self.bindInputs(phase, null, .{}, false);
         phase.schedule.cursor = 0;
         return phase.schedule;
     }
@@ -1514,20 +1552,22 @@ pub const PreparedSingleToken = struct {
         try self.schedule.beginExecution(current);
         if (self.initial) |phase| try phase.schedule.beginExecution(current);
     }
-    fn bindInputs(self: *PreparedSingleToken, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context, enter: bool) !void {
+    fn bindInputs(self: *PreparedSingleToken, initial: ?*const Initial, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context, enter: bool) !void {
+        const phase = if (initial) |p| Authored{ .schedule = p.schedule, .token_node = p.token_node, .position_node = p.position_node } else Authored{ .schedule = self.schedule, .token_node = self.token_node, .position_node = self.position_node };
+        const ids: []i64 = if (initial) |p| p.tokens() else &self.token;
+        const offsets: []i64 = if (initial) |p| p.positions() else &self.position;
+        const shape = [_]i64{@intCast(ids.len)};
         const Tensor = @import("../backends/tensor.zig").Tensor;
-        var token = Tensor{ .allocator = self.allocator, .name = "decoder.token", .dtype = .i64, .shape = &.{1}, .data = std.mem.asBytes(&self.token), .owns_data = false, .owns_shape = false };
-        var position = Tensor{ .allocator = self.allocator, .name = "decoder.position", .dtype = .i64, .shape = &.{1}, .data = std.mem.asBytes(&self.position), .owns_data = false, .owns_shape = false };
-        const inputs = [_]@import("../execution/host_ingress.zig").Input{ .{ .node_id = self.token_node, .value = &token }, .{ .node_id = self.position_node, .value = &position } };
-        if (enter) try self.schedule.enter(capability, current, &inputs) else {
-            const frame = self.schedule.frame orelse return error.DenseScheduleNotEntered;
-            const bound = try frame.rebindProgramHostInputs(&inputs);
-            for (bound) |input| self.schedule.values[input.node_id] = input.value;
-        }
+        var tokens = Tensor{ .allocator = self.allocator, .name = if (initial != null) "decoder.initial.tokens" else "decoder.token", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(ids), .owns_data = false, .owns_shape = false };
+        var positions = Tensor{ .allocator = self.allocator, .name = if (initial != null) "decoder.initial.positions" else "decoder.position", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(offsets), .owns_data = false, .owns_shape = false };
+        const inputs = [_]@import("../execution/host_ingress.zig").Input{ .{ .node_id = phase.token_node, .value = &tokens }, .{ .node_id = phase.position_node, .value = &positions } };
+        if (enter) return phase.schedule.enter(capability, current, &inputs);
+        const frame = phase.schedule.frame orelse return error.DenseScheduleNotEntered;
+        for (try frame.rebindProgramHostInputs(&inputs)) |input| phase.schedule.values[input.node_id] = input.value;
     }
     pub fn prepareInto(self: *PreparedSingleToken, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context) !void {
-        try self.bindInputs(capability, current, true);
-        if (self.initial != null) try self.bindInitial(capability, current, true);
+        try self.bindInputs(null, capability, current, true);
+        if (self.initial) |*initial| try self.bindInputs(initial, capability, current, true);
     }
     fn beginStep(self: *PreparedSingleToken, token: i64, position: usize) !void {
         // Generic gather permits normalized negative indices; original embedding
@@ -1536,15 +1576,18 @@ pub const PreparedSingleToken = struct {
         try self.schedule.beforeHostInputReuse();
         self.token[0] = token;
         self.position[0] = std.math.cast(i64, position) orelse return error.SequenceTooLong;
-        try self.bindInputs(null, .{}, false);
+        try self.bindInputs(null, null, .{}, false);
         self.schedule.cursor = 0;
     }
+    pub fn retireInitial(self: *PreparedSingleToken, current: @import("../execution/cleanup_context.zig").Context) void {
+        const phase = self.initial orelse return;
+        self.initial = null;
+        phase.schedule.deinit(current);
+        self.allocator.free(phase.inputs);
+    }
+
     pub fn deinit(self: *PreparedSingleToken, current: @import("../execution/cleanup_context.zig").Context) void {
-        if (self.initial) |phase| {
-            phase.schedule.deinit(current);
-            self.allocator.free(phase.tokens);
-            self.allocator.free(phase.positions);
-        }
+        self.retireInitial(current);
         self.schedule.deinit(current);
         if (!self.adopted) {
             for (self.self_slabs) |slab| {
@@ -1625,13 +1668,11 @@ pub const DecodeCache = struct {
         if (native) |program| try PreparedSingleToken.validateCrossDestinations(cb, program.source_data, config, encoder_hidden, enc_seq, prepared, program.self_slabs);
         // The cross projections are one batched pass over the encoder
         // output; on Metal they share a single submission.
-        var frame = try beginWhisperMetalFrame(cb, .prefill, false);
+        var frame = try beginWhisperMetalFrame(cb, .prefill, false, native != null);
         errdefer frame.deinit();
         // Assigned projections share the active encoder when their Metal
         // schedule supports it. Vendor GEMM can close it before encoding on
         // the same command buffer, and the caller still owns the terminal wait.
-        const scope_active = native != null and frame.owns and (cb.decoderRuntimeBeginPlannedComputeScope() catch false);
-        defer if (scope_active) cb.decoderRuntimeEndPlannedComputeScope();
         for (0..config.decoder_layers) |layer| {
             try cb.checkExecutionControl();
             prepared.fetcher.cb = cb;
@@ -1691,16 +1732,12 @@ pub const DecodeCache = struct {
             var all_allocated = true;
             for (layers) |*layer| {
                 try cb.checkExecutionControl();
-                const k_slab = (try cb.allocUninitF32Shape(&shape)) orelse {
+                const pair = (try CachePair.allocate(cb, allocator, shape, geometry.self_tensor_bytes)) orelse {
                     all_allocated = false;
                     break;
                 };
-                layer.k_self = k_slab;
-                const v_slab = (try cb.allocUninitF32Shape(&shape)) orelse {
-                    all_allocated = false;
-                    break;
-                };
-                layer.v_self = v_slab;
+                layer.k_self = pair.k;
+                layer.v_self = pair.v;
             }
             if (all_allocated) {
                 capacity = slab_rows;
@@ -1833,11 +1870,24 @@ pub fn decoderStepCached(
     cache: *DecodeCache,
     output: StepOutput,
 ) !StepResult {
+    return decoderStepCachedWithWorkspace(cb, allocator, config, tokens, cache, output, null);
+}
+
+pub fn decoderStepCachedWithWorkspace(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, tokens: []const i64, cache: *DecodeCache, output: StepOutput, workspace: ?usize) !StepResult {
     if (tokens.len == 0) return error.InvalidInputShape;
     const end = @import("../execution/decoder_position.zig").appendEnd(cache.positions, tokens.len) catch return error.SequenceTooLong;
     if (end > config.max_target_positions) return error.SequenceTooLong;
-    if (cache.positions == 0) return decodeBlockCached(cb, allocator, config, tokens, cache, output);
     var index: usize = 0;
+    if (cache.positions == 0) {
+        if (output == .pipelined and tokens.len != 1) return error.UnsupportedOperation;
+        const rows = if (workspace != null and tokens.len > 1)
+            try (try CacheGeometry.init(config, cache.enc_seq)).admittedPrefix(config, tokens.len, workspace.?)
+        else
+            tokens.len;
+        if (rows == tokens.len) return decodeBlockCached(cb, allocator, config, tokens, cache, output);
+        _ = try decodeBlockCached(cb, allocator, config, tokens[0..rows], cache, .none);
+        index = rows;
+    }
     while (index + 1 < tokens.len) : (index += 1) {
         _ = try decodeBlockCached(cb, allocator, config, tokens[index .. index + 1], cache, .none);
     }
@@ -1912,11 +1962,16 @@ fn stepAdd(cb: *const ComputeBackend, profile: ?*StepProfile, a: CT, b: CT) !CT 
     if (stepSchedule(profile)) |schedule| return schedule.execute(&.{ a, b }, null);
     return cb.add(a, b);
 }
+fn preparedEmbedding(schedule: *@import("../execution/dense_decoder_schedule.zig").Schedule, weight: CT, rows: usize) !CT {
+    const node = try schedule.nextNode();
+    if (node.op != .gather or node.output_shape.dims[0] != rows) return error.DenseScheduleOrderChanged;
+    return schedule.execute(&.{ weight, schedule.values[node.inputs[1]] orelse return error.MissingValue }, null);
+}
+
 fn stepEmbedding(cb: *const ComputeBackend, profile: *StepProfile, weight: CT, ids: []const i64, rows: usize, width: usize) !CT {
     if (profile.assigned) |schedule| {
-        const node = try schedule.nextNode();
-        if (rows != ids.len or node.op != .gather or node.output_shape.dims[0] != rows) return error.DenseScheduleOrderChanged;
-        return schedule.execute(&.{ weight, schedule.values[node.inputs[1]] orelse return error.MissingValue }, null);
+        if (rows != ids.len) return error.DenseScheduleOrderChanged;
+        return preparedEmbedding(schedule, weight, rows);
     }
     return cb.embeddingLookup(weight, ids, rows, width);
 }
@@ -1988,34 +2043,31 @@ fn decodeBlockCached(
     const n = tokens.len;
     const start = cache.positions;
     std.debug.assert(start == 0 or n == 1);
-    var pos_ids_buf: [2048]i64 = undefined;
-    if (n > pos_ids_buf.len) return error.SequenceTooLong;
     const weights = &cache.weights;
 
     // One submission for the whole step. Registered before any tensor so a
     // failure cancels the frame after the intermediates are released.
     // A pipelined step returns the active frame to the caller for submission.
     const pipelined = output == .pipelined;
-    var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined);
+    var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined, true);
     errdefer frame.deinit();
     if (pipelined and (!frame.owns or n != 1)) {
         pipelineTrace("step declined: frame_active={} tokens={d}", .{ frame.owns, n });
         return error.UnsupportedOperation;
     }
-    // One compute encoder for the whole step: every runtime op joins it, so
-    // the GPU sees a single command sequence rather than an encoder per op.
-    // Submitting the frame closes it; the end call only releases the scope.
-    const scope_active = frame.owns and (cb.decoderRuntimeBeginPlannedComputeScope() catch false);
-    defer if (scope_active) cb.decoderRuntimeEndPlannedComputeScope();
     var profile = StepProfile{ .enabled = frame.owns and !pipelined and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
-    if (n == 1 and start > 0 and !pipelined) if (cache.native_program) |*program| {
-        try program.beginStep(tokens[0], start);
-        profile.assigned = program.schedule;
+    var attend_to_cache = start != 0;
+    if (!pipelined) if (cache.native_program) |*program| {
+        if (start == 0) profile.assigned = try program.beginInitial(tokens);
+        if (profile.assigned == null and n == 1) {
+            // A prefix containing only the just-written row is also the
+            // single-token causal result. The decode frame owns both slabs.
+            try program.beginStep(tokens[0], start);
+            profile.assigned = program.schedule;
+            attend_to_cache = true;
+        }
     };
-    if (start == 0 and !pipelined) if (cache.native_program) |*program| {
-        profile.assigned = try program.beginInitial(tokens);
-    };
-    profile.planned_scope = scope_active;
+    profile.planned_scope = frame.planned_compute;
     profile.start();
 
     const device_token_slot: ?usize = if (pipelined) output.pipelined.device_token_slot else null;
@@ -2029,9 +2081,15 @@ fn decodeBlockCached(
     var embedded_live = true;
     defer if (embedded_live) stepRelease(cb, &profile, embedded);
 
-    const pos_ids = pos_ids_buf[0..n];
-    for (0..n) |i| pos_ids[i] = @intCast(start + i);
-    const pos_emb = try stepEmbedding(cb, &profile, weights.positions, pos_ids, n, d_model);
+    const pos_emb = if (profile.assigned) |schedule|
+        try preparedEmbedding(schedule, weights.positions, n)
+    else pos: {
+        var inline_ids: [32]i64 = undefined;
+        const ids = if (n <= inline_ids.len) inline_ids[0..n] else try allocator.alloc(i64, n);
+        defer if (n > inline_ids.len) allocator.free(ids);
+        for (ids, start..) |*id, position| id.* = @intCast(position);
+        break :pos try cb.embeddingLookup(weights.positions, ids, n, d_model);
+    };
     defer stepRelease(cb, &profile, pos_emb);
     var stream = ResidualStream{ .sum = try stepAdd(cb, &profile, embedded, pos_emb), .assigned = profile.assigned };
     defer stream.deinit(cb);
@@ -2040,7 +2098,7 @@ fn decodeBlockCached(
     profile.mark(cb, .embed);
 
     for (0..config.decoder_layers) |layer| {
-        try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, &profile);
+        try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, attend_to_cache, &profile);
     }
 
     if (output == .none) {
@@ -2076,7 +2134,7 @@ fn decodeBlockCached(
         }
         // The frame stays open; the caller submits it once the previous
         // step has been awaited (the backend keeps one frame in flight).
-        frame.owns = false;
+        try frame.handoff();
         return .encoded;
     }
     if (output == .stats) {
@@ -2198,6 +2256,7 @@ fn decoderBlockCached(
     cache: *const DecodeCache,
     dec_seq: usize,
     start: usize,
+    attend_to_cache: bool,
     profile: *StepProfile,
 ) !void {
     const d_model = config.d_model;
@@ -2218,7 +2277,7 @@ fn decoderBlockCached(
     // no blit splits the command sequence.
     var proj: Projections = undefined;
     var in_place = false;
-    const cache_row: ?@import("../ops/kernel_backend.zig").QkvCacheRow = if (cache.preallocated() and start != 0 and dec_seq == 1 and total <= cache.capacity)
+    const cache_row: ?@import("../ops/kernel_backend.zig").QkvCacheRow = if (cache.preallocated() and attend_to_cache and dec_seq == 1 and total <= cache.capacity)
         .{ .keys = layer_cache.k_self.?, .values = layer_cache.v_self.?, .position = start, .capacity = cache.capacity }
     else
         null;
@@ -2280,7 +2339,7 @@ fn decoderBlockCached(
     profile.mark(cb, .qkv);
 
     var self_attn: CT = undefined;
-    if (start == 0) {
+    if (!attend_to_cache) {
         if (cache.preallocated()) {
             if (!in_place) {
                 // Prefill attends over the projected rows directly. Copy
@@ -2424,7 +2483,7 @@ fn checkIncrementalResidentEncoder(cb: ComputeBackend, reference: ComputeBackend
         try std.testing.expectEqual(@as(usize, 0), amounts.host_kv_bytes);
         try std.testing.expect(amounts.backend_kv_bytes >= logical);
         if (cb.vtable.kernels) |table| if (table.physical_storage_policy) |_| {
-            const actual_bound = 2 * config.decoder_layers * (try ops.physical_storage.reservationBytes(cb, .{ .byte_size = geometry.cross_tensor_bytes }) + try ops.physical_storage.reservationBytes(cb, .{ .byte_size = geometry.self_tensor_bytes }));
+            const actual_bound = config.decoder_layers * (try ops.physical_storage.reservationBytes(cb, .{ .byte_size = 2 * geometry.cross_tensor_bytes, .usage = .kv_state }) + try ops.physical_storage.reservationBytes(cb, .{ .byte_size = 2 * geometry.self_tensor_bytes, .usage = .kv_state }));
             try std.testing.expectEqual(actual_bound, amounts.backend_kv_bytes);
         };
     }
@@ -2450,6 +2509,13 @@ test "incremental canonical cache geometry bounds full encoder constructor and r
     prefill_config.max_target_positions = 256;
     const prefill_geometry = try CacheGeometry.init(prefill_config, 32);
     try std.testing.expect(try prefill_geometry.workspaceBytes(prefill_config, 256) >= 256 * 256 * 2 * 3 * @sizeOf(f32));
+    const budget = try prefill_geometry.workspaceBytes(prefill_config, 192);
+    try std.testing.expectEqual(@as(usize, 192), try prefill_geometry.admittedPrefix(prefill_config, 256, budget));
+    try std.testing.expectEqual(@as(usize, 32), try prefill_geometry.admittedPrefix(prefill_config, 32, budget));
+    try std.testing.expectError(error.ResourceLimitExceeded, prefill_geometry.admittedPrefix(prefill_config, 2, 0));
+    prefill_config.max_target_positions = 4096;
+    try std.testing.expect(PreparedSingleToken.supportsInitialRows(prefill_config, 4096));
+    try std.testing.expect(!PreparedSingleToken.supportsInitialRows(prefill_config, 4097));
     try std.testing.expectError(error.ResourceLimitExceeded, geometry.workspaceBytes(config, std.math.maxInt(usize)));
     try std.testing.expectError(error.ResourceLimitExceeded, CacheGeometry.init(config, std.math.maxInt(usize)));
     try std.testing.expectError(error.InvalidInputShape, CacheGeometry.init(config, 0));

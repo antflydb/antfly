@@ -127,7 +127,7 @@ const Layer = struct {
         if (layer >= core.core_start and layer < core.core_end) {
             const down_bytes = 4 * @as(usize, text.hidden_size) * core.gate_rank;
             result.attention_controller_down = try DeviceBuffer.allocWithPurpose(ctx, 3 * down_bytes, .model_cache);
-            errdefer ctx.synchronize() catch {};
+            errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
             inline for (std.enums.values(Stream)) |stream| {
                 const controller = &result.controllers[@backingInt(stream)];
                 const weights = try source.controller(layer, stream);
@@ -141,7 +141,7 @@ const Layer = struct {
                 const each_bytes = @as(usize, text.hidden_size) * core.gate_rank * 2;
                 const gate_weights = try DeviceBuffer.allocWithPurpose(ctx, 2 * each_bytes, .model_cache);
                 controller[@backingInt(ControllerWeight.gain_forget)] = gate_weights;
-                errdefer ctx.synchronize() catch {};
+                errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
                 for ([_][]const u8{ weights.gain, weights.forget }, 0..) |gate, index|
                     try arena.copyWeight(ctx, row(gate_weights, index, each_bytes), gate);
             }
@@ -753,7 +753,7 @@ pub const Decoder = struct {
     }
 };
 
-const Temp = enum { stack, prelude, bank, inputs, mix, message, pair, rank, gain_forget, raw, attn, mlp, normalized, logits, blas, relative, router, routed, pages, cohort, position };
+const Temp = enum { stack, prelude, bank, inputs, mix, message, pair, rank, gain_forget, raw, attn, mlp, normalized, logits, blas, relative, router, routed, pages, cohort, position, attention_planes };
 
 /// A request is bound to one CUDA stream. Initialize it in place and keep it
 /// at that address until deinit so the cache can retain its internal owners.
@@ -779,11 +779,15 @@ pub const RequestPlan = struct {
     page_table_bytes: usize,
     logits_bytes: usize,
     shortlist_bytes: usize,
-    temp_bytes: std.EnumArray(Temp, usize),
+    workspace: buffer.WorkspaceLayout(Temp),
     replay_enabled: bool,
     rolling_replay: bool,
 
     pub fn init(model: *Decoder, max_tokens: u32, chunk_rows: u32) !RequestPlan {
+        return initForPrefill(model, max_tokens, chunk_rows, chunk_rows >= native_prefill_min_rows);
+    }
+
+    pub fn initForPrefill(model: *Decoder, max_tokens: u32, chunk_rows: u32, native_prefill: bool) !RequestPlan {
         const text = model.text;
         if (max_tokens == 0 or max_tokens > text.model_max_length or chunk_rows == 0 or
             chunk_rows > @min(max_prefill_chunk_rows, max_tokens)) return error.InvalidInkling2Context;
@@ -798,22 +802,25 @@ pub const RequestPlan = struct {
         const kv_row = @as(usize, text.num_key_value_heads) * text.head_dim * 2;
         const head_bytes = @as(usize, text.num_attention_heads) * text.head_dim * 2;
         const page_table_bytes = (try std.math.divCeil(usize, max_tokens, page_tokens)) * 8;
-        const nv = try moe.scratchBytes(.nvfp4, text, chunk_rows);
-        const mx = try moe.scratchBytes(.mxfp8, text, chunk_rows);
+        const precision = if (native_prefill) .block_scaled else model.expert_activation_precision;
+        const nv = try moe.scratchBytes(.nvfp4, text, chunk_rows, precision);
+        const mx = try moe.scratchBytes(.mxfp8, text, chunk_rows, precision);
+        const attention_space = try attention.Workspace.layout(text, chunk_rows);
         const activation_bytes = hidden * chunk_rows;
         return .{
             .model = model,
             .max_tokens = max_tokens,
             .chunk_rows = chunk_rows,
             .kv = requestCacheConfig(text, max_tokens, chunk_rows),
-            .attention_space = try attention.Workspace.layout(text, chunk_rows),
+            .attention_space = attention_space,
             .history_bytes = 2 * checkpoint.visit_count * 6 * (hidden + kv_row),
             .page_table_bytes = page_table_bytes,
             .logits_bytes = @as(usize, text.unpadded_vocab_size) * 4,
             .shortlist_bytes = model.head_shortlist.workspaceBytes(),
             .replay_enabled = replay_enabled,
             .rolling_replay = long_replay,
-            .temp_bytes = .initDefault(0, .{
+            .workspace = try .init(.init(.{
+                .attention_planes = attention_space.storage.bytes,
                 .stack = block_slots * activation_bytes,
                 .prelude = activation_bytes,
                 .bank = 2 * activation_bytes,
@@ -835,15 +842,12 @@ pub const RequestPlan = struct {
                 .routed = @max(nv.routed, mx.routed),
                 .pages = page_table_bytes,
                 .position = if (replay_enabled) 4 else 0,
-            }),
+            })),
         };
     }
 
     pub fn memory(self: RequestPlan, speculative: bool, batched_verification: bool) !struct { host: usize, kv: usize, workspace: usize } {
-        var workspace = self.attention_space.bytes + self.shortlist_bytes;
-        for (self.temp_bytes.values) |bytes| workspace = try std.math.add(usize, workspace, bytes);
-        const legacy_floor = 64 * 1024 * 1024 + 2 * self.page_table_bytes +
-            self.temp_bytes.get(.relative) + self.temp_bytes.get(.router) + self.temp_bytes.get(.routed);
+        var workspace = try std.math.add(usize, self.workspace.bytes, self.shortlist_bytes);
         if (speculative) {
             workspace = try std.math.add(usize, workspace, dspark.Draft.requestWorkspaceBytes(self.chunk_rows));
             if (batched_verification and speculativeBlockContextSupported(self.model.text, self.max_tokens))
@@ -851,8 +855,8 @@ pub const RequestPlan = struct {
         }
         return .{
             .host = @max(self.logits_bytes + self.page_table_bytes + @as(usize, if (self.replay_enabled) 4 else 0), 16 * self.page_table_bytes + @as(usize, self.model.text.vocab_size) * 4),
-            .kv = try self.kv.deviceBytes(.full) + try self.kv.deviceBytes(.sliding) + 2 * self.history_bytes,
-            .workspace = @max(workspace, legacy_floor),
+            .kv = try self.kv.deviceBytes(.full) + try self.kv.deviceBytes(.sliding) + self.history_bytes,
+            .workspace = workspace,
         };
     }
 };
@@ -943,6 +947,7 @@ pub const Request = struct {
     batched_verification: bool = false,
     draft: ?*dspark.Draft = null,
     floodgates_drafting: ?*const Floodgates = null,
+    command_workspace: DeviceBuffer = .{},
     temps: Weights(Temp) = @splat(.{}),
     history_side: usize = 0,
     /// Opt in to a different BF16 dot-product reduction order.
@@ -970,21 +975,16 @@ pub const Request = struct {
             .rolling_replay = plan.rolling_replay,
         };
         try self.kv.init(allocator, ctx, plan.kv);
-        errdefer self.kv.deinit() catch {};
-        self.workspace = try attention.Workspace.allocate(ctx, plan.attention_space);
-        self.workspace.rows = 1;
-        errdefer self.workspace.deinit(ctx);
+        errdefer self.kv.deinit() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         errdefer self.freeBuffers();
+        self.command_workspace = try DeviceBuffer.allocWithPurpose(ctx, plan.workspace.bytes, .command_workspace);
+        self.temps = try plan.workspace.bind(self.command_workspace);
+        self.workspace = try attention.Workspace.bind(plan.attention_space, self.get(.attention_planes));
+        self.workspace.rows = 1;
         self.history = try DeviceBuffer.allocWithPurpose(ctx, plan.history_bytes, .kv_state);
         self.pages = try HostBuffer.alloc(ctx, plan.page_table_bytes);
-        if (plan.replay_enabled) {
-            self.replay_position = try HostBuffer.alloc(ctx, 4);
-            self.temps[@backingInt(Temp.position)] = try DeviceBuffer.allocWithPurpose(ctx, plan.temp_bytes.get(.position), .command_workspace);
-        }
+        if (plan.replay_enabled) self.replay_position = try HostBuffer.alloc(ctx, 4);
         self.logits = try HostBuffer.alloc(ctx, plan.logits_bytes);
-        for (plan.temp_bytes.values[0..@backingInt(Temp.position)], self.temps[0..@backingInt(Temp.position)]) |bytes, *target| {
-            if (bytes != 0) target.* = try DeviceBuffer.allocWithPurpose(ctx, bytes, .command_workspace);
-        }
         if (plan.shortlist_bytes != 0) {
             self.shortlist_workspace = DeviceBuffer.allocWithPurpose(ctx, plan.shortlist_bytes, .command_workspace) catch |err| switch (err) {
                 error.CudaMemoryLimitExceeded => .{},
@@ -995,16 +995,15 @@ pub const Request = struct {
 
     pub fn deinit(self: *Request) !void {
         const ctx = self.model.ctx;
-        try ctx.synchronize();
+        const done = try cache.Cache.Completion.wait(ctx);
         for (&self.replay_graphs) |*phase| for (phase) |*owner| try owner.deinitChecked(ctx);
-        try self.kv.deinit();
+        self.kv.deinitCompleted(done);
         self.freeBuffers();
-        self.workspace.deinit(self.model.ctx);
     }
 
     fn freeBuffers(self: *Request) void {
         const ctx = self.model.ctx;
-        for (&self.temps) |*temp| temp.free(ctx);
+        self.command_workspace.free(ctx);
         self.history.free(ctx);
         self.verification_history.free(ctx);
         self.shortlist_workspace.free(ctx);
@@ -1404,6 +1403,10 @@ pub const Request = struct {
     /// Run a token through all visits. The logit buffer is owned by the request.
     pub fn step(self: *Request, token: u32) ![]const f32 {
         try self.run(.{ .tokens = &.{token} }, 1, .logits);
+        return self.hostLogits();
+    }
+
+    fn hostLogits(self: *const Request) []const f32 {
         const bytes: []align(@alignOf(f32)) const u8 = @alignCast(self.logits.constBytes());
         return std.mem.bytesAsSlice(f32, bytes);
     }
@@ -1416,20 +1419,24 @@ pub const Request = struct {
     /// Share the attention output projection and routed FFN. Attention scores,
     /// convolution histories and vocabulary heads stay per sequence.
     pub fn stepGreedyBatch(requests: []const *Request, tokens: []const u32, results: []u32) !void {
-        std.debug.assert(requests.len >= 2 and requests.len <= decode_batch_rows and tokens.len == requests.len and results.len == requests.len);
+        if (requests.len < 2 or requests.len > decode_batch_rows or tokens.len != requests.len or results.len != requests.len) return error.InvalidInkling2DecodeBatch;
         const leader = requests[0];
-        std.debug.assert(requests.len <= leader.append_capacity);
+        if (requests.len > leader.append_capacity) return error.InvalidInkling2DecodeBatch;
         const m = leader.model;
         const ctx = m.ctx;
         const text = m.text;
         const hidden = @as(usize, text.hidden_size) * 2;
         for (requests, tokens, 0..) |request, token, index| {
-            std.debug.assert(request.model == m and request.canBatchGreedy() and request.workspace.rows == 1);
-            std.debug.assert(std.mem.indexOfScalar(*Request, requests[0..index], request) == null);
+            if (request.model != m or !request.canBatchGreedy() or request.workspace.rows != 1 or
+                std.mem.indexOfScalar(*Request, requests[0..index], request) != null) return error.InvalidInkling2DecodeBatch;
             try request.validateInput(.{ .tokens = &.{token} }, 1);
         }
         var staged: usize = 0;
-        errdefer for (requests[0..staged]) |request| request.abortAppend();
+        var completion: ?cache.Cache.Completion = null;
+        errdefer if (staged != 0) {
+            const done = completion orelse cache.Cache.Completion.wait(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+            for (requests[0..staged]) |request| done.abort(&request.kv);
+        };
         for (requests, tokens) |request, token| {
             try request.kv.prepareAppend(1);
             staged += 1;
@@ -1469,26 +1476,36 @@ pub const Request = struct {
             try request.normalizeOutput(cursor.depth);
             try request.submitGreedy();
         }
-        for (requests, results) |request, *result| {
-            try request.commitAppend(1);
-            result.* = try request.greedyToken();
+        for (requests) |request| try request.kv.requireFullAppend(1);
+        completion = try cache.Cache.Completion.wait(ctx);
+        var selected: [decode_batch_rows]u32 = undefined;
+        for (requests, selected[0..requests.len]) |request, *token| token.* = try request.greedyToken();
+        for (requests) |request| {
+            completion.?.commitFull(&request.kv);
+            request.advanceCommittedState(1);
         }
+        @memcpy(results, selected[0..requests.len]);
     }
 
     /// The shortlist certifies which rows may tie or beat an exact capped
     /// score. The returned index always comes from the original BF16 dot.
     pub fn stepGreedy(self: *Request, token: u32) !u32 {
-        if (self.shortlist_workspace.ptr == 0 or self.use_reference_head or !self.use_packed_weights) {
-            const logits = try self.step(token);
-            var best: usize = 0;
-            for (logits, 0..) |logit, index| {
-                if (!std.math.isFinite(logit)) return error.NonFiniteInkling2Logit;
-                if (logit > logits[best]) best = index;
-            }
-            return @intCast(best);
+        var result: u32 = undefined;
+        try self.run(.{ .tokens = &.{token} }, 1, .{ .greedy = .{
+            .result = &result,
+            .shortlist = self.shortlist_workspace.ptr != 0 and !self.use_reference_head and self.use_packed_weights,
+        } });
+        return result;
+    }
+
+    fn bestHostToken(self: *const Request) !u32 {
+        const logits = self.hostLogits();
+        var best: usize = 0;
+        for (logits, 0..) |logit, index| {
+            if (!std.math.isFinite(logit)) return error.NonFiniteInkling2Logit;
+            if (logit > logits[best]) best = index;
         }
-        try self.run(.{ .tokens = &.{token} }, 1, .greedy);
-        return self.greedyToken();
+        return @intCast(best);
     }
 
     fn greedyToken(self: *const Request) !u32 {
@@ -1577,7 +1594,7 @@ pub const Request = struct {
     const Output = union(enum) {
         none,
         logits,
-        greedy,
+        greedy: struct { result: *u32, shortlist: bool },
         features: struct { output: DeviceBuffer, blocks: DeviceBuffer },
         verify: *Verification,
     };
@@ -1626,7 +1643,7 @@ pub const Request = struct {
         // speculative writes go beyond the visible target prefix. Aborting
         // returns temporary pages to the pool and leaves history uncommitted.
         try self.kv.prepareAppend(count);
-        errdefer self.abortAppend();
+        errdefer self.kv.abortSubmitted() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try self.publishPages();
         const text = m.text;
         const bytes = @as(usize, text.hidden_size) * 2;
@@ -1787,12 +1804,6 @@ pub const Request = struct {
         }
     }
 
-    fn abortAppend(self: *Request) void {
-        // Some work may be in flight even when no KV write was reached.
-        self.model.ctx.synchronize() catch {};
-        self.kv.abort() catch {};
-    }
-
     fn run(self: *Request, input: Input, rows: u32, output: Output) !void {
         std.debug.assert(rows > 0 and rows <= self.append_capacity and (rows == 1 or output == .none or output == .features or output == .verify));
         try self.validateInput(input, rows);
@@ -1801,7 +1812,7 @@ pub const Request = struct {
         self.record_history = output == .verify;
         defer self.record_history = false;
         try self.kv.prepareAppend(rows);
-        errdefer self.abortAppend();
+        errdefer self.kv.abortSubmitted() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try self.stageInput(input);
         const depth = if (try self.replayVisits(output)) block_slots - 1 else try self.runVisits(null);
         try self.finishAppend(input, rows, output, depth);
@@ -1824,8 +1835,9 @@ pub const Request = struct {
                     try capture.blocks.copyFromDevice(ctx, self.get(.stack), block_slots * self.blockBytes());
                 }
             },
-            .greedy => try self.submitGreedy(),
-            .logits => {
+            .greedy, .logits => if (output == .greedy and output.greedy.shortlist) {
+                try self.submitGreedy();
+            } else {
                 const logits = self.get(.logits);
                 try self.projectLogits(logits, normalized);
                 try m.mix.softcap(ctx, logits, text.unpadded_vocab_size, text.final_logit_softcapping);
@@ -1843,7 +1855,15 @@ pub const Request = struct {
             try draft.stage[3].copyFromDevice(ctx, normalized, self.blockBytes());
             try draft.stageContext(&m.blas, @intCast(self.position()), committed);
         }
-        try self.commitAppend(committed);
+        if (output == .greedy) {
+            try self.kv.requireFullAppend(committed);
+            const done = try cache.Cache.Completion.wait(ctx);
+            errdefer done.abort(&self.kv);
+            const selected = if (output.greedy.shortlist) try self.greedyToken() else try self.bestHostToken();
+            done.commitFull(&self.kv);
+            output.greedy.result.* = selected;
+        } else try self.kv.commitPrefix(committed);
+        self.advanceCommittedState(committed);
     }
 
     fn normalizeOutput(self: *Request, depth: usize) !void {
@@ -1872,8 +1892,7 @@ pub const Request = struct {
         return ids;
     }
 
-    fn commitAppend(self: *Request, committed: u32) !void {
-        try self.kv.commitPrefix(committed);
+    fn advanceCommittedState(self: *Request, committed: u32) void {
         if (self.draft) |draft| draft.commitContext(committed);
         self.history_side = 1 - self.history_side;
     }

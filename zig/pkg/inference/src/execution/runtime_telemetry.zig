@@ -195,11 +195,13 @@ pub const DeviceMemory = struct {
 
 pub const PeriodicWorkspace = struct {
     scope: enum { cuda_context_pinned_allocations } = .cuda_context_pinned_allocations,
-    state: enum { fixed, idle, observing, installing, validating, capture_ready, disabled },
-    /// Published ordinals and their exact bound backing. Other live buffers
+    state: enum { fixed, idle, observing, installing, validating, capture_ready, capture_ready_empty, disabled },
+    /// Logical allocations and independently addressable physical regions. Other live buffers
     /// can be retained for reuse while the current request has no active plan.
     slots: usize,
     bound_slots: usize,
+    /// Operations served by transient size classes inside the decode step.
+    interior_operations: usize = 0,
     bound_backing_bytes: usize,
     live_backing_bytes: usize,
     planned_bytes: ?usize = null,
@@ -214,7 +216,26 @@ pub const PeriodicWorkspace = struct {
     capture_binding_denials: usize,
 };
 
+/// Physical request-owned replay backing, separate from learned ordinals.
+pub const DecoderReplayScratch = struct {
+    /// Unique physical backing; command roles may use the same bank in stream order.
+    physical_bytes: usize = 0,
+    projection_argmax_bytes: usize,
+    split_attention_bytes: usize,
+    quantized_input_bytes: usize = 0,
+    operation_bytes: usize = 0,
+};
+
 pub const BatchIngress = struct {
+    /// Successful gathered input views and their unique physical backing.
+    /// This is per cohort and excludes the sources' already retained storage.
+    pub const Storage = struct {
+        columns: usize = 0,
+        leases: usize = 0,
+        logical_bytes: usize = 0,
+        backing_bytes: usize = 0,
+    };
+    storage: Storage = .{},
     transfers: @import("transfer_audit.zig").Measurements,
     // This is an ordering decision. It does not describe later retirement.
     stream_ordered: bool,
@@ -246,10 +267,13 @@ pub const Snapshot = struct {
     device_owners: ?@import("device_owner_registry.zig").Summary = null,
     cuda: ?Cuda = null,
     cuda_periodic_workspace: ?PeriodicWorkspace = null,
+    cuda_decoder_replay_scratch: ?DecoderReplayScratch = null,
     metal_serial_workspace: ?@import("runtime_observation.zig").SerialWorkspaceObservation = null,
     cuda_audio_workspace: ?@import("runtime_observation.zig").CudaAudioWorkspace = null,
+    cuda_vendor_convolution: ?@import("runtime_observation.zig").CudaVendorConvolution = null,
     cuda_decoder_workspace: ?@import("runtime_observation.zig").CudaDecoderWorkspace = null,
     cuda_decoder_declines: ?@import("runtime_observation.zig").CudaDecoderDeclines = null,
+    cuda_decoder_retirements: ?@import("runtime_observation.zig").CudaDecoderRetirements = null,
     memory: Memory = .{},
     /// Invocation interval on its submitting thread, including CPU fallbacks.
     submission: ?@import("runtime_observation.zig").Counters = null,
@@ -270,8 +294,10 @@ pub const Snapshot = struct {
         self.owned_native_fallbacks = scope.native_fallbacks;
         self.metal_serial_workspace = scope.metal_serial_workspace;
         self.cuda_audio_workspace = scope.cuda_audio_workspace;
+        self.cuda_vendor_convolution = scope.cuda_vendor_convolution;
         self.cuda_decoder_workspace = scope.cuda_decoder_workspace;
         self.cuda_decoder_declines = scope.cuda_decoder_declines;
+        self.cuda_decoder_retirements = scope.cuda_decoder_retirements;
     }
 
     pub fn since(self: Snapshot, before: Snapshot) Snapshot {
@@ -295,10 +321,13 @@ pub const Snapshot = struct {
             .counters = self.counters.since(before.counters),
             .memory = self.memory,
             .cuda_periodic_workspace = self.cuda_periodic_workspace,
+            .cuda_decoder_replay_scratch = self.cuda_decoder_replay_scratch,
             .metal_serial_workspace = self.metal_serial_workspace,
             .cuda_audio_workspace = self.cuda_audio_workspace,
+            .cuda_vendor_convolution = self.cuda_vendor_convolution,
             .cuda_decoder_workspace = self.cuda_decoder_workspace,
             .cuda_decoder_declines = self.cuda_decoder_declines,
+            .cuda_decoder_retirements = self.cuda_decoder_retirements,
             .cuda = if (self.cuda) |after| if (before.cuda) |start| after.since(start) else after else null,
             .native_allocations = if (self.native_allocations) |after| if (before.native_allocations) |start| after.since(start) else after else null,
             .process = if (self.process) |after| if (before.process) |start| after.since(start) else after else null,

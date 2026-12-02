@@ -408,19 +408,20 @@ fn eligibleStage(session: session_mod.Session, views: []const Tensor, inputs: []
         for (view.shape[1..], declared.shape[1..]) |actual, expected| if (actual < 0 or (expected > 0 and expected != actual)) return false;
         switch (value) {
             .host => if (!validTensor(view) and !@import("../backends/imported_onnx_session.zig").cachedEncoderStageInputIsShapeOnly(session, inputs, index)) return false,
-            .resident => |resident| if (declared.dtype != .f32 or resident.estimated_bytes != (denseBytes(view.shape, @sizeOf(f32)) catch return false) or !denseDeviceInput(backend, resident.value, view.shape)) return false,
+            .resident => |resident| if (declared.dtype != .f32 or resident.estimated_bytes != (denseBytes(view.shape, @sizeOf(f32)) catch return false) or !gatherableStageInput(backend, resident.value, view.shape)) return false,
         }
     }
     for (session.outputInfo()) |info| if (info.dtype != .f32 or info.shape.len == 0 or info.shape[0] > 0) return false;
     return true;
 }
 
-fn denseDeviceInput(backend: *const ops.ComputeBackend, value: ops.CT, shape: []const i64) bool {
+fn gatherableStageInput(backend: *const ops.ComputeBackend, value: ops.CT, shape: []const i64) bool {
     const ownership = @import("../execution/storage_ownership.zig");
     const Proof = struct {
         const Self = @This();
         kind: @import("../graph/backend_contracts.zig").BackendKind,
         shape: @import("ml").graph.Shape,
+        native_affine: bool,
         valid: bool = false,
 
         fn visit(raw: *anyopaque, report: ownership.Report) !void {
@@ -435,12 +436,23 @@ fn denseDeviceInput(backend: *const ops.ComputeBackend, value: ops.CT, shape: []
                 plane.descriptor.current_backend != self.kind or plane.descriptor.quant_format != null) return;
             const actual = plane.descriptor.shape;
             if (actual.rank() > actual.dims.len) return;
+            const layout = @import("../execution/metadata_alias.zig");
+            if (self.native_affine) {
+                if (actual.dtype != .f32 or !std.mem.eql(i64, actual.dims[0..actual.rank()], self.shape.dims[0..self.shape.rank()])) return;
+                const footprint = layout.readableBytes(actual, plane.descriptor.strides) orelse return;
+                self.valid = plane.readable_bytes >= footprint and plane.logical_bytes == (layout.logicalBytes(actual) orelse return);
+                return;
+            }
             const dense = @import("../graph/backend_contracts.zig").TensorStrides.dense(self.shape);
             if (plane.descriptor.strides.rank != dense.rank or !std.mem.eql(i64, plane.descriptor.strides.values[0..dense.rank], dense.values[0..dense.rank])) return;
             self.valid = @import("../execution/assigned_kernel_route.zig").denseShapeExtentMatches(self.shape, actual.dtype, actual.dims[0..actual.rank()], plane.logical_bytes, plane.readable_bytes, null);
         }
     };
-    var proof: Proof = .{ .kind = backend.kind(), .shape = @import("ml").graph.Shape.init(.f32, shape) };
+    var proof: Proof = .{
+        .kind = backend.kind(),
+        .shape = @import("ml").graph.Shape.init(.f32, shape),
+        .native_affine = @import("../ops/native_compute.zig").isCanonicalVTable(backend.vtable),
+    };
     const query = backend.vtable.kernels.?.storageOwnership orelse return false;
     const coverage = query(backend.ptr, value, .{ .context = &proof, .visit = Proof.visit }) catch return false;
     return coverage == .complete and proof.valid;
@@ -709,7 +721,7 @@ const GatheredInputs = struct {
     values: []StageInput,
     initialized: usize = 0,
     allocator: std.mem.Allocator,
-    has_device_storage: bool = false,
+    storage: @import("../execution/runtime_telemetry.zig").BatchIngress.Storage = .{},
     completion: ?@import("../ops/physical_storage.zig").Completion = null,
     transfers: ?@import("../execution/transfer_audit.zig").Measurements = null,
 
@@ -738,24 +750,22 @@ fn gatherStageInputs(first: *const Ticket, items: []const micro.ExecuteItem, ten
     const prepared_storage = @import("../execution/prepared_storage_admission.zig");
     var requirements: std.ArrayList(prepared_storage.Requirement) = .empty;
     defer requirements.deinit(allocator);
-    const shared_bank = backend.kind() == .metal;
-    const alignment = if (shared_bank) try storage.minimumAlignment(backend.*) else 1;
-    var bank_bytes: usize = 0;
+    const alignment = try storage.minimumAlignment(backend.*);
+    const canonical_native = @import("../ops/native_compute.zig").isCanonicalVTable(backend.vtable);
+    const layout = if (backend.kind() == .native and !canonical_native) GatherLayout{ .separate = true } else try GatherLayout.plan(backend.kind(), alignment, first.stage.?, tensors);
     var bytes: usize = 0;
-    for (first.stage.?, tensors) |source, tensor| if (source == .resident) {
+    if (layout.bytes != 0) {
+        bytes = try storage.reservationBytes(backend.*, .{ .byte_size = layout.bytes, .admitted = true });
+        try requirements.append(allocator, .{ .backend = backend.kind(), .class = .activation, .bytes = bytes });
+    }
+    if (layout.separate) for (first.stage.?, tensors, 0..) |source, tensor, i| {
+        if (source != .resident) continue;
         const size = try denseBytes(tensor.shape, @sizeOf(f32));
-        if (shared_bank) {
-            bank_bytes = try std.math.add(usize, try alignedGatherOffset(bank_bytes, alignment), size);
-            continue;
-        }
+        if (layout.inBank(i, size, alignment)) continue;
         const bound = try storage.reservationBytes(backend.*, .{ .byte_size = size, .admitted = true });
         bytes = try std.math.add(usize, bytes, bound);
         try requirements.append(allocator, .{ .backend = backend.kind(), .class = .activation, .bytes = bound });
     };
-    if (bank_bytes != 0) {
-        bytes = try storage.reservationBytes(backend.*, .{ .byte_size = bank_bytes, .admitted = true });
-        try requirements.append(allocator, .{ .backend = .metal, .class = .activation, .bytes = bytes });
-    }
     const storage_admission = @import("../execution/storage_admission.zig");
     const Reserve = struct {
         lease: *@import("../runtime/tier/memory.zig").AdmissionLease,
@@ -768,7 +778,7 @@ fn gatherStageInputs(first: *const Ticket, items: []const micro.ExecuteItem, ten
         }
     };
     const values = try allocator.alloc(StageInput, tensors.len);
-    var result = GatheredInputs{ .backend = backend, .values = values, .allocator = allocator, .has_device_storage = bytes != 0 };
+    var result = GatheredInputs{ .backend = backend, .values = values, .allocator = allocator };
     errdefer result.deinit(epoch);
     if (bytes == 0) {
         for (tensors, values) |tensor, *value| value.* = .{ .host = tensor };
@@ -811,20 +821,29 @@ fn gatherStageInputs(first: *const Ticket, items: []const micro.ExecuteItem, ten
     defer scope.deinitChecked() catch fatal();
     if (backend.kind() == .metal and (backend.decoderRuntimeHasActiveFrame() or backend.decoderRuntimeHasSubmittedFrame())) return error.ResidentGatherUnavailable;
 
-    const bank = if (shared_bank)
-        (try storage.Lease.createAdmitted(allocator, backend.*, bank_bytes, null, .activation, capability)) orelse return error.ResidentGatherUnavailable
+    const bank = if (layout.bytes != 0)
+        (try storage.Lease.createAdmitted(allocator, backend.*, layout.bytes, null, .activation, capability)) orelse return error.ResidentGatherUnavailable
     else
         null;
     defer if (bank) |lease| lease.releaseWithBoundary(epoch);
+    if (bank) |lease| {
+        result.storage.backing_bytes = lease.backing_byte_size orelse return error.ResidentGatherUnavailable;
+        result.storage.leases = 1;
+    }
     var bank_offset: usize = 0;
-    for (first.stage.?, tensors, values) |source, tensor, *value| {
+    for (first.stage.?, tensors, values, 0..) |source, tensor, *value, i| {
         value.* = if (source == .resident) blk: {
             const size = try denseBytes(tensor.shape, @sizeOf(f32));
-            const lease = bank orelse (try storage.Lease.createAdmitted(allocator, backend.*, size, null, .activation, capability)) orelse return error.ResidentGatherUnavailable;
-            defer if (bank == null) lease.releaseWithBoundary(epoch);
-            const offset = if (bank != null) try alignedGatherOffset(bank_offset, alignment) else 0;
-            bank_offset = try std.math.add(usize, offset, size);
-            if (lease.backing_byte_size == null) return error.ResidentGatherUnavailable;
+            const shared_bank = if (layout.inBank(i, size, alignment)) bank else null;
+            const lease = shared_bank orelse (try storage.Lease.createAdmitted(allocator, backend.*, size, null, .activation, capability)) orelse return error.ResidentGatherUnavailable;
+            defer if (shared_bank == null) lease.releaseWithBoundary(epoch);
+            const offset = if (shared_bank != null) try layout.offset(i, size, alignment, &bank_offset) else 0;
+            if (shared_bank == null) {
+                result.storage.leases += 1;
+                result.storage.backing_bytes = try std.math.add(usize, result.storage.backing_bytes, lease.backing_byte_size orelse return error.ResidentGatherUnavailable);
+            }
+            result.storage.columns += 1;
+            result.storage.logical_bytes = try std.math.add(usize, result.storage.logical_bytes, size);
             var dims: [8]i32 = undefined;
             for (tensor.shape, dims[0..tensor.shape.len]) |dim, *dest| dest.* = std.math.cast(i32, dim) orelse return error.ResidentGatherUnavailable;
             const ct = (try kernels.physicalTensorView.?(backend.ptr, .{ .storage = lease, .shape = dims[0..tensor.shape.len], .byte_offset = offset })) orelse return error.ResidentGatherUnavailable;
@@ -907,6 +926,51 @@ fn gatherStageInputs(first: *const Ticket, items: []const micro.ExecuteItem, ten
     try scope.finish();
     return result;
 }
+
+// Cache columns share a lifetime, but each view must begin at a provider-aligned
+// address. On byte-charged providers put one short column last in the shared
+// bank. Other short columns keep individual leases, irrespective of input order.
+const GatherLayout = struct {
+    bytes: usize = 0,
+    tail: ?usize = null,
+    tail_offset: usize = 0,
+    padded: bool = false,
+    separate: bool = false,
+
+    fn plan(kind: @import("../graph/backend_contracts.zig").BackendKind, alignment: usize, stage: []const StageInput, tensors: []const Tensor) !GatherLayout {
+        if (kind != .metal and kind != .native and kind != .cuda) return .{ .separate = true };
+        var layout = GatherLayout{ .padded = kind == .metal };
+        var tail_size: usize = 0;
+        for (stage, tensors, 0..) |source, tensor, i| {
+            if (source != .resident) continue;
+            const size = try denseBytes(tensor.shape, @sizeOf(f32));
+            if (layout.padded) {
+                layout.bytes = try alignedGatherOffset(layout.bytes, alignment);
+            } else if (size % alignment != 0) {
+                if (layout.tail == null) {
+                    layout.tail = i;
+                    tail_size = size;
+                } else layout.separate = true;
+                continue;
+            }
+            layout.bytes = try std.math.add(usize, layout.bytes, size);
+        }
+        layout.tail_offset = layout.bytes;
+        layout.bytes = try std.math.add(usize, layout.bytes, tail_size);
+        return layout;
+    }
+
+    fn inBank(self: GatherLayout, index: usize, size: usize, alignment: usize) bool {
+        return self.bytes != 0 and (!self.separate or self.tail == index or size % alignment == 0);
+    }
+
+    fn offset(self: GatherLayout, index: usize, size: usize, alignment: usize, cursor: *usize) !usize {
+        if (self.tail == index) return self.tail_offset;
+        const start = if (self.padded) try alignedGatherOffset(cursor.*, alignment) else cursor.*;
+        cursor.* = try std.math.add(usize, start, size);
+        return start;
+    }
+};
 
 fn alignedGatherOffset(offset: usize, alignment: usize) !usize {
     return std.mem.alignBackward(usize, try std.math.add(usize, offset, alignment - 1), alignment);
@@ -1098,7 +1162,7 @@ fn executeGroupMode(comptime placement: OutputPlacement, items: []const micro.Ex
     var ingress: @import("../execution/runtime_telemetry.zig").BatchIngress = undefined;
     if (gathered) |owned| if (owned.transfers) |measurements| {
         if (permit.session.invocation_diagnostics) |*binding| {
-            ingress = .{ .transfers = measurements, .stream_ordered = stream_ordered and owned.completion != null };
+            ingress = .{ .transfers = measurements, .storage = owned.storage, .stream_ordered = stream_ordered and owned.completion != null };
             binding.batch_ingress = &ingress;
         }
     };
@@ -1118,7 +1182,7 @@ fn executeGroupMode(comptime placement: OutputPlacement, items: []const micro.Ex
         else
             try permit.runResidentForPublication(batch_inputs, alloc, control)) orelse return error.UnexpectedResidentStageDecline;
         defer outputs.deinitWithBoundary(cleanup_owner.epoch());
-        if (gathered) |owned| outputs.physical_backing_requires_epoch = owned.has_device_storage;
+        if (gathered) |owned| outputs.physical_backing_requires_epoch = owned.storage.leases != 0;
         _ = try cleanup_owner.retainThroughBackend(outputs.backend);
         var batch = try ResidentBatch.init(alloc, &outputs, first.session, rows);
         var batch_open = true;
@@ -2263,9 +2327,37 @@ test "resident serving cohort releases actual provider before publishing receive
     try receiver.finish();
 }
 
+test "decoder gather shares aligned CUDA columns without increasing a tight admission limit" {
+    const resident: StageInput = .{ .resident = undefined };
+    const stage = [_]StageInput{ resident, .{ .host = undefined }, resident };
+    var tensors: [3]Tensor = undefined;
+    tensors[0].shape = &.{ 4, 64 };
+    tensors[2].shape = &.{ 4, 1 };
+    const dense = try GatherLayout.plan(.cuda, 256, &stage, &tensors);
+    try std.testing.expectEqual(@as(usize, 1040), dense.bytes);
+    try std.testing.expect(!dense.separate);
+    std.mem.swap(Tensor, &tensors[0], &tensors[2]);
+    const reordered = try GatherLayout.plan(.cuda, 256, &stage, &tensors);
+    try std.testing.expectEqual(dense.bytes, reordered.bytes);
+    var cursor: usize = 0;
+    try std.testing.expectEqual(@as(usize, 1024), try reordered.offset(0, 16, 256, &cursor));
+    try std.testing.expectEqual(@as(usize, 0), try reordered.offset(2, 1024, 256, &cursor));
+    tensors[2].shape = &.{ 4, 1 };
+    const separate = try GatherLayout.plan(.cuda, 256, &stage, &tensors);
+    try std.testing.expectEqual(@as(usize, 16), separate.bytes);
+    try std.testing.expect(separate.inBank(0, 16, 256) and !separate.inBank(2, 16, 256));
+    try std.testing.expectEqual(@as(usize, 272), (try GatherLayout.plan(.metal, 256, &stage, &tensors)).bytes);
+    try std.testing.expectEqual(@as(usize, 32), (try GatherLayout.plan(.native, 8, &stage, &tensors)).bytes);
+    tensors[0].shape = &.{1};
+    const native = try GatherLayout.plan(.native, 8, &stage, &tensors);
+    try std.testing.expectEqual(@as(usize, 20), native.bytes);
+    try std.testing.expectEqual(@as(usize, 16), native.tail_offset);
+}
+
 test "tensor microbatch CPU gathers backend-owned ONNX decoder cache" {
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     try checkDecoderGather(.native, 1);
+    try checkDecoderGather(.native, 65);
 }
 
 test "tensor microbatch Metal gathers ONNX decoder cache inputs on device" {
@@ -2351,6 +2443,19 @@ fn checkDecoderGather(kind: @import("../backends/backends.zig").BackendType, com
         defer input.deinit();
         sources[index] = try shared.importHostTensor(a, &input);
         created += 1;
+        if (kind == .native and cache_columns > 1) {
+            // A retained cache can be presented in token-major logical order
+            // over a channel-major allocation. Exercise the real admission path.
+            const layout = @import("../execution/metadata_alias.zig");
+            const shape = ml.graph.Shape.init(.f32, &past_shape);
+            const request: layout.Request = .{
+                .input = .{ .shape = shape, .strides = .dense(shape), .readable_bytes = @sizeOf(@TypeOf(data)) },
+                .output = .{ .shape = shape, .strides = .init(&.{ 1024, 1024, 1, 256 }), .readable_bytes = @sizeOf(@TypeOf(data)) },
+            };
+            const alias = (try backend.vtable.kernels.?.createMetadataAlias.?(backend.ptr, sources[index], &request)) orelse return error.MissingAffineCacheInput;
+            backend.free(sources[index]);
+            sources[index] = alias;
+        }
         const ids_tensor: Tensor = .{
             .name = "input_ids",
             .dtype = .i64,
@@ -2455,6 +2560,7 @@ fn checkDecoderGather(kind: @import("../backends/backends.zig").BackendType, com
         }
     }
     if (cache_columns == 1) std.debug.print("\n{s} decoder serving executor, 48 rows each: serial {d} ns, fused {d} ns\n", .{ @tagName(kind), serial_ns, fused_ns });
+    try std.testing.expect(session.configureExecutionDiagnostics(true));
     for (&callers) |*caller| try group.concurrent(std.testing.io, Submit.call, .{caller});
     try group.await(std.testing.io);
     for (&callers, 0..) |*caller, index| {
@@ -2464,6 +2570,12 @@ fn checkDecoderGather(kind: @import("../backends/backends.zig").BackendType, com
         defer a.free(cache);
         try std.testing.expectEqual(@as(f32, @floatFromInt((10 + index) * cache_columns)), cache[0]);
     }
+    const observation = session.executionDiagnostics() orelse return error.MissingBatchObservation;
+    const ingress = observation.runtime.batch_ingress orelse return error.MissingBatchObservation;
+    try std.testing.expectEqual(@as(usize, cache_columns), ingress.storage.columns);
+    try std.testing.expectEqual(@as(usize, 1), ingress.storage.leases);
+    try std.testing.expectEqual(@as(usize, cache_columns * count * 256 * 4 * @sizeOf(f32)), ingress.storage.logical_bytes);
+    try std.testing.expect(ingress.storage.backing_bytes >= ingress.storage.logical_bytes);
     const report = broker.snapshot(std.testing.io);
     try std.testing.expectEqual(@as(u64, count), report.native_items);
     try std.testing.expectEqual(@as(u64, 1), report.native_batches);
@@ -2572,6 +2684,10 @@ test "tensor microbatch released T5-small fuses suffixes after encoder retiremen
     const observation = session.executionDiagnostics() orelse return error.MissingBatchObservation;
     const ingress = observation.runtime.batch_ingress orelse return error.MissingBatchObservation;
     try std.testing.expectEqual(kind == .cuda, ingress.stream_ordered);
+    try std.testing.expectEqual(@as(usize, 24), ingress.storage.columns);
+    try std.testing.expectEqual(@as(usize, 1), ingress.storage.leases);
+    try std.testing.expectEqual(@as(usize, 2 * 24 * 4 * 512 * @sizeOf(f32)), ingress.storage.logical_bytes);
+    try std.testing.expect(ingress.storage.backing_bytes >= ingress.storage.logical_bytes);
     try std.testing.expectEqual(@as(u64, 0), ingress.transfers.download_calls);
     if (kind == .cuda) {
         try std.testing.expect((ingress.transfers.device_copy_calls orelse 0) > 0);

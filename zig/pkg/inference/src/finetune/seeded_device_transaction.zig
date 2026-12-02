@@ -643,7 +643,7 @@ test "seeded device transaction control preserves worker carrier both cancellati
 /// state. On Metal the transaction owns one command batch: every read-back
 /// reduction synchronizes it, and it is submitted and waited on (including on
 /// device failure) before prepare returns. Every batch is <=256 items and is
-/// followed by a cancellation check. trainingSynchronize is intentionally not
+/// followed by a cancellation check. synchronize is intentionally not
 /// used: its Metal vtable entry is optional and cannot prove completion.
 pub fn prepare(a: Allocator, cb: *const ops.ComputeBackend, state: State, request: Request, limits: Limits, control: ?Control) !*Pending {
     var combined = CombinedControl{ .original = cb.execution_control, .request = control };

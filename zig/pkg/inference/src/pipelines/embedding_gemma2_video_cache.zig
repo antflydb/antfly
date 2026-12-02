@@ -228,11 +228,15 @@ pub const Cache = struct {
         self.touch(slot);
         self.stats.stored += 1;
     }
-    pub fn storeDevice(self: *Cache, key: Key, tensor: ops.CT, tokens: usize) void {
+    pub fn storeDevice(self: *Cache, cb: *const ops.ComputeBackend, key: Key, tensor: ops.CT, tokens: usize) void {
         if (comptime !enabled) return;
         if (tokens == 0 or tokens > 140) return;
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.mutex.unlock();
+        if (!metal.isCanonicalVTable(cb.vtable)) {
+            self.stats.unsupported += 1;
+            return;
+        }
         if (self.guard == null) self.guard = self.control.enterUninterruptible(self.session.interruption()) catch {
             self.stats.denied += 1;
             return;
@@ -289,7 +293,7 @@ pub const Cache = struct {
         _ = self;
         return switch (ticket.entry.value) {
             .cpu => |values| cb.fromFloat32Shape(values, &.{ @intCast(ticket.entry.tokens), 512 }),
-            .device => |*tensor| if (comptime enabled) (if (cb.kind() == .metal) @as(*metal, @ptrCast(@alignCast(cb.ptr))).ctFromRetainedDeviceTensor(tensor) else error.UnsupportedVideoBackend) else error.UnsupportedVideoBackend,
+            .device => |*tensor| if (comptime enabled) (if (metal.isCanonicalVTable(cb.vtable)) @as(*metal, @ptrCast(@alignCast(cb.ptr))).ctFromRetainedDeviceTensor(tensor) else error.UnsupportedVideoBackend) else error.UnsupportedVideoBackend,
         };
     }
 };
@@ -413,7 +417,14 @@ test "embeddinggemma2 Metal video cache survives compute wrappers without interm
         const view = try cb.sliceRows2D(a, input, 1, 1, 512);
         defer cb.free(view);
         const before = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
-        cache.storeDevice(key, view, 1);
+        var foreign_table = cb.vtable.*;
+        var foreign = cb;
+        foreign.vtable = &foreign_table;
+        foreign.ptr = @ptrFromInt(@alignOf(usize));
+        cache.storeDevice(&foreign, key, @ptrFromInt(@alignOf(usize)), 1);
+        try std.testing.expectEqual(@as(usize, 1), cache.stats.unsupported);
+        try std.testing.expectEqual(@as(usize, 0), probe.arms);
+        cache.storeDevice(&cb, key, view, 1);
         try std.testing.expectEqual(@as(usize, 1), cache.stats.stored);
         try std.testing.expectEqual(before, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);
         const retained = (try metal.retainDenseDeviceTensor(view)).?;
@@ -422,7 +433,7 @@ test "embeddinggemma2 Metal video cache survives compute wrappers without interm
         try std.testing.expectEqual(owned.retainedAllocationBytes(), controller.snapshot().backend_scratch_bytes);
         const sibling = try cb.sliceRows2D(a, input, 0, 1, 512);
         defer cb.free(sibling);
-        cache.storeDevice(.{ .clip = key.clip, .picture = 2 }, sibling, 1);
+        cache.storeDevice(&cb, .{ .clip = key.clip, .picture = 2 }, sibling, 1);
         try std.testing.expectEqual(@as(usize, 2), cache.stats.stored);
         try std.testing.expectEqual(owned.retainedAllocationBytes(), cache.bytes);
         try std.testing.expectEqual(owned.retainedAllocationBytes(), controller.snapshot().backend_scratch_bytes);
@@ -430,7 +441,7 @@ test "embeddinggemma2 Metal video cache survives compute wrappers without interm
         // One pinned frame keeps the entire allocation admitted even after
         // all unborrowed siblings are evicted under a zero-byte cache limit.
         cache.limit = 0;
-        cache.storeDevice(.{ .clip = key.clip, .picture = 3 }, sibling, 1);
+        cache.storeDevice(&cb, .{ .clip = key.clip, .picture = 3 }, sibling, 1);
         try std.testing.expectEqual(@as(usize, 1), cache.stats.evicted);
         try std.testing.expect(cache.take(.{ .clip = key.clip, .picture = 2 }) == null);
         try std.testing.expectEqual(owned.retainedAllocationBytes(), controller.snapshot().backend_scratch_bytes);
@@ -447,6 +458,20 @@ test "embeddinggemma2 Metal video cache survives compute wrappers without interm
         const ticket = cache.take(key).?;
         defer cache.restore(ticket);
         const before = cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes;
+        var foreign_table = cb.vtable.*;
+        var foreign = cb;
+        foreign.vtable = &foreign_table;
+        foreign.ptr = @ptrFromInt(@alignOf(usize));
+        try std.testing.expectError(error.UnsupportedVideoBackend, cache.import(&foreign, ticket));
+        const ref = ticket.entry.value.device.device.?.ref;
+        const original_refs = ref.ref_count.load(.acquire);
+        for (0..2) |failure| {
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = failure });
+            second.allocator = failing.allocator();
+            defer second.allocator = a;
+            try std.testing.expectError(error.OutOfMemory, cache.import(&cb, ticket));
+            try std.testing.expectEqual(original_refs, ref.ref_count.load(.acquire));
+        }
         const imported = try cache.import(&cb, ticket);
         defer cb.free(imported);
         try std.testing.expectEqual(before, cb.debugTimingSnapshot().provider.metal_tensor_host_mirror_download_bytes);

@@ -223,6 +223,10 @@ pub fn closeMetalWeightsWithCleanup(allocator: std.mem.Allocator, weights: *Meta
         weights.boundary_resident = null;
     }
     metal.deinitSharedNativeProviderWithCleanup(weights, current);
+    if (weights.prepared_temporal_patch) |patch| {
+        patch.deinit(weights.allocator);
+        weights.prepared_temporal_patch = null;
+    }
     metal.deinitPrefetchQueue(weights);
     var it = weights.lazy_weights.iterator();
     while (it.next()) |entry| {

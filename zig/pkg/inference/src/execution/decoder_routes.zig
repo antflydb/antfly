@@ -280,7 +280,7 @@ pub fn shouldUsePreparedPrefillGreedyToken(backend: ops.BackendKind, model: gpt_
 }
 
 pub fn shouldUsePreparedQwenPrefillGreedyToken(backend: ops.BackendKind, model: gpt_mod.Config, request: Request, allow: bool, needs_host_logits: bool, enabled: bool) bool {
-    return backend == .cuda and model.hasQwen35VisionArchitectureContract() and
+    return model.hasQwen35VisionArchitectureContract() and
         shouldUsePreparedPrefillGreedyToken(backend, model, request, allow, needs_host_logits, enabled);
 }
 

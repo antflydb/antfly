@@ -57,6 +57,7 @@ pub const Requirements = struct {
     /// provider mode and inherits the frame's exclusion/completion ownership.
     requires_execution_profile: bool = true,
     payload_claim_required: bool = false,
+    requires_cleanup_epoch: bool = false,
     /// These phases are disjoint: a planner may share their backing only
     /// after proving the cold phase finishes before numerical dispatch.
     dispatch_workspace: descriptor.WorkspaceRequirement = .{},
@@ -270,6 +271,7 @@ pub const Prepare = struct {
     last_use: []const u32,
     partition_index: u32,
     partition_nodes: []const NodeId,
+    dispatch_requirements: []const @import("region_schedule.zig").DispatchRequirement = &.{},
     deferral_analysis: ?*?@import("region_schedule.zig").DeferralAnalysis = null,
     /// Indexed by graph NodeId. Unknown/unbacked planned representations never
     /// establish a cached immutable source or cold-upload credit.

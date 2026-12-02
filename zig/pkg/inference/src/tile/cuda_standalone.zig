@@ -54,9 +54,18 @@ fn projections(comptime is_gelu: bool) [4]Profile {
 }
 pub const gelu = projections(true);
 pub const residual = projections(false);
+pub const paged_causal_prefill: Profile = .{
+    .family = "paged_causal_prefill_f16",
+    .file = "paged_causal_prefill_f16_d256.ptx",
+    .entry = "antfly_paged_causal_prefill_f16_d256",
+    .producer = "paged_causal_prefill_f16.py",
+    .threads = 128,
+    .shared = 73728,
+};
 pub const top1 = [_]Profile{
     .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_k1024_n248320_partial.ptx", .entry = "lighton_head_top1_partial", .producer = "projection_top1_bf16.py", .hidden = 1024, .wide = 248320, .threads = 256, .shared = 32768 },
     .{ .family = "projection_top1_finish", .file = "projection_top1_bf16_k1024_n248320_finish.ptx", .entry = "lighton_head_top1_finish", .producer = "projection_top1_bf16.py", .threads = 128, .shared = 16 },
+    .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_runtime_k_rows128.ptx", .entry = "projection_top1_bf16_partial_runtime_k", .producer = "projection_top1_bf16.py", .wide = 248320, .threads = 256, .shared = 32768 },
 };
 
 // Historical image filenames and entry symbols preserve the qualification ABI.
@@ -80,7 +89,7 @@ pub const activation_bf16_entries = .{
 pub const activation_bf16 = nativeProfile("activation_bf16", "lighton_activation.ptx", "bf16_activation_programs.cu", 80, activation_bf16_entries, &.{});
 pub const paged_attention_bf16_entries = .{
     .chunks_d128 = "lighton_attention_chunks",
-    .combine_d128 = "lighton_attention_combine",
+    .combine_partials = "antfly_paged_attention_combine_partials_d256",
     .write_suffix = "lighton_attention_write_suffix",
     .chunks128_d128 = "lighton_attention_chunks128",
     .advance_graph = "lighton_graph_advance",
@@ -112,6 +121,7 @@ pub const gated_delta_entries = .{
     .ragged_recurrent_prefix_only = "lighton_ragged_recurrent_prefix_only",
     .ragged_prefix_gated_norm = "lighton_ragged_prefix_gated_norm",
     .decode_fused_p2 = "lighton_decode_fused_p2",
+    .decode_fused_p2_device_pages = "antfly_gdn_decode_p2_device_pages",
 };
 pub const gated_delta = nativeProfile("gated_delta", "lighton_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const vision_projection_bf16_entries = .{
@@ -367,4 +377,4 @@ pub const causal_relative_gqa_training_entries = .{
 };
 pub const causal_relative_gqa_training = nativeProfile("causal_relative_gqa_training", "causal_relative_gqa_training.ptx", "causal_relative_gqa_training.cu", 80, causal_relative_gqa_training_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training };

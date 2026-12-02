@@ -25,7 +25,7 @@ pub const eps = 1e-5;
 
 pub const Layer = enum { ln1, bias1, ln2, bias2, scale1, scale2, q, q_bias, k, k_bias, v, v_bias, out, out_bias, up, up_bias, down, down_bias };
 pub const Weight = enum { patch, pos, cls, cls_pos, pre, pre_bias, in, out };
-const Temp = enum { rgb, patches, patch_embed, embed, hidden, normed, q, k, v, attention, update, wide, merged, blas };
+pub const Plane = enum { patches, embedded, hidden, normalized, q, k, v, attention, update, wide, merged };
 
 const Tensor = struct { name: []const u8, shape: []const i64 };
 
@@ -88,6 +88,58 @@ pub const Geometry = struct {
     }
 };
 
+fn workspaceCounts(geometry: Geometry) std.EnumArray(Plane, usize) {
+    const patches: usize = geometry.patchRows();
+    const rows = patches + 1;
+    const narrow = rows * width;
+    return .init(.{
+        .patches = patches * patch_features,
+        .embedded = patches * width,
+        .hidden = narrow,
+        .normalized = narrow,
+        .q = narrow,
+        .k = narrow,
+        .v = narrow,
+        .attention = narrow,
+        .update = narrow,
+        .wide = rows * inner,
+        .merged = geometry.mergedRows() * (width * 4),
+    });
+}
+
+pub const WorkspacePlan = struct {
+    elements: std.EnumArray(Plane, usize),
+    offsets: std.EnumArray(Plane, usize) = .initFill(0),
+    bytes: usize = 0,
+
+    fn reserve(self: *WorkspacePlan, key: Plane, cursor: *usize) void {
+        const offset = std.mem.alignForward(usize, cursor.*, 256);
+        self.offsets.set(key, offset);
+        cursor.* = offset + self.elements.get(key) * @sizeOf(u16);
+        self.bytes = @max(self.bytes, cursor.*);
+    }
+
+    pub fn init(geometry: Geometry) WorkspacePlan {
+        var plan: WorkspacePlan = .{ .elements = workspaceCounts(geometry) };
+        var fixed: usize = 0;
+        plan.reserve(.hidden, &fixed);
+        plan.reserve(.normalized, &fixed);
+        plan.offsets.set(.update, plan.offsets.get(.normalized));
+
+        // These phases run in order in each frame. Keep their live operands
+        // disjoint within a phase and reuse the same space between phases.
+        var cursor = fixed;
+        plan.reserve(.patches, &cursor);
+        plan.reserve(.embedded, &cursor);
+        cursor = fixed;
+        for ([_]Plane{ .q, .k, .v, .attention }) |key| plan.reserve(key, &cursor);
+        cursor = fixed;
+        plan.reserve(.wide, &cursor);
+        plan.reserve(.merged, &cursor);
+        return plan;
+    }
+};
+
 pub const max_image_side = 4096;
 
 test "Inkling image grid pads each dimension to complete merge blocks" {
@@ -99,4 +151,26 @@ test "Inkling image grid pads each dimension to complete merge blocks" {
     try std.testing.expectEqual(@as(u32, 4), geometry.mergedRows());
     try std.testing.expectError(error.InvalidInkling2Image, Geometry.fromRgb(rgb[1..], 41, 79));
     try std.testing.expectError(error.InvalidInkling2Image, Geometry.fromRgb(&.{}, 4097, 1));
+}
+
+test "Inkling vision workspaces keep live planes disjoint at each phase" {
+    for ([_]Geometry{ .fromDimensions(1, 1), .fromDimensions(41, 79), .fromDimensions(max_image_side, max_image_side) }) |geometry| {
+        const plan = WorkspacePlan.init(geometry);
+        for ([_][]const Plane{
+            &.{ .hidden, .normalized, .patches, .embedded },
+            &.{ .hidden, .normalized, .q, .k, .v, .attention },
+            &.{ .hidden, .normalized, .wide, .merged },
+        }) |phase| {
+            var end: usize = 0;
+            for (phase) |plane| {
+                const offset = plan.offsets.get(plane);
+                try std.testing.expect(offset % 256 == 0 and offset >= end);
+                end = offset + plan.elements.get(plane) * @sizeOf(u16);
+            }
+            try std.testing.expect(end <= plan.bytes);
+        }
+        try std.testing.expectEqual(plan.offsets.get(.normalized), plan.offsets.get(.update));
+        try std.testing.expectEqual(plan.offsets.get(.patches), plan.offsets.get(.q));
+        try std.testing.expectEqual(plan.offsets.get(.q), plan.offsets.get(.wide));
+    }
 }

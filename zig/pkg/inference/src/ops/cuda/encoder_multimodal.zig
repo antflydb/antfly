@@ -813,7 +813,7 @@ pub const Module = struct {
         self.stats_.vision_residual_launches += 1;
     }
 
-    pub fn launchPackedHeads(self: *Module, ctx: *Context, q: Buffer, k: Buffer, v: Buffer, input: Buffer, qw: Buffer, kw: Buffer, mask: Buffer, positions: Buffer, rows: u32, sequence: u32, q_heads: u32, kv_heads: u32, dim: u32, eps: f32, theta: f32, vision: bool, q_scale: f32) !void {
+    pub fn launchPackedHeads(self: *Module, ctx: *Context, q: Buffer, k: Buffer, v: Buffer, input: Buffer, qw: Buffer, kw: Buffer, mask: Buffer, positions: Buffer, rows: u32, sequence: u32, q_heads: u32, kv_heads: u32, dim: u32, eps: f32, theta: f32, source_reference_rows: ?u32, vision: bool, q_scale: f32) !void {
         if (rows == 0 or sequence == 0 or rows % sequence != 0 or !std.math.isFinite(eps) or eps <= 0 or !std.math.isFinite(theta) or theta <= 0 or !std.math.isFinite(q_scale)) return error.InvalidEmbeddingGemma2Shape;
         if (vision) {
             if (q_heads != 12 or kv_heads != 12 or dim != 64) return error.InvalidEmbeddingGemma2Shape;
@@ -843,6 +843,13 @@ pub const Module = struct {
         var e = eps;
         var t = theta;
         var mode: u32 = @intFromBool(vision);
+        if (source_reference_rows) |reference_rows| {
+            if (vision) return error.InvalidEmbeddingGemma2Shape;
+            const Geometry = @import("../kernel_geometry.zig").RmsReductionLaunch;
+            const q_geometry = try Geometry.init(.contiguous_four_lane, try std.math.mul(u32, rows, q_heads), try std.math.mul(u32, reference_rows, q_heads), dim);
+            const kv_geometry = try Geometry.init(.contiguous_four_lane, try std.math.mul(u32, rows, kv_heads), try std.math.mul(u32, reference_rows, kv_heads), dim);
+            mode |= (q_geometry.block[0] << 8) | (kv_geometry.block[0] << 16);
+        }
         var scale = q_scale;
         var args = [_]?*anyopaque{ @ptrCast(&qp), @ptrCast(&kp), @ptrCast(&vp), @ptrCast(&ip), @ptrCast(&qwp), @ptrCast(&kwp), @ptrCast(&mp), @ptrCast(&pp), @ptrCast(&r), @ptrCast(&seq), @ptrCast(&qh), @ptrCast(&kh), @ptrCast(&d), @ptrCast(&e), @ptrCast(&t), @ptrCast(&mode), @ptrCast(&scale) };
         try launch(ctx, self.packed_heads, &args, .{ rows, q_heads + 2 * kv_heads, 1 }, .{ 256, 1, 1 });

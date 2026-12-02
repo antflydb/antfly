@@ -81,7 +81,10 @@ fn validateDecoder(ptr: *anyopaque, inputs: []const capture.Input) anyerror!void
     const ids = named_ids orelse plain_ids orelse return error.MissingInputs;
     const hidden = (try get(inputs, "encoder_hidden_states")) orelse return error.MissingInputs;
     try typed(ids, .i64, 2);
-    try typed(hidden, .f32, 3);
+    if (capture.findInput(inputs, "encoder_hidden_states").?.shape_only) {
+        if (hidden.dtype != .f32 or hidden.shape.len != 3) return error.InvalidInputShape;
+        for (hidden.shape) |dim| if (dim <= 0 or dim > std.math.maxInt(i32)) return error.InvalidInputShape;
+    } else try typed(hidden, .f32, 3);
     if (ids.shape[0] != hidden.shape[0] or hidden.shape[2] != cfg.d_model or ids.shape[1] > cfg.max_target_positions or hidden.shape[1] > cfg.max_source_positions) return error.InvalidInputShape;
     if (try get(inputs, "position_ids")) |positions| {
         try typed(positions, .i64, 2);
@@ -114,7 +117,13 @@ fn decoder(ptr: *anyopaque, cb: *const ops.ComputeBackend, allocator: std.mem.Al
     const batch: usize = @intCast(ids.shape[0]);
     const seq: usize = @intCast(ids.shape[1]);
     const enc_seq: usize = @intCast(enc.shape[1]);
-    const hidden = try cb.fromFloat32Shape(enc.asFloat32(), &.{ @intCast(batch * enc_seq), @intCast(cfg.d_model) });
+    const shape = [_]i32{ @intCast(batch * enc_seq), @intCast(cfg.d_model) };
+    const operand = capture.findInput(inputs, "encoder_hidden_states").?;
+    const hidden = if (operand.shape_only) flat: {
+        const value = try operand.value(cb);
+        defer cb.free(value);
+        break :flat try cb.primReshape(value, &.{ @intCast(batch * enc_seq), cfg.d_model });
+    } else try cb.fromFloat32Shape(enc.asFloat32(), &shape);
     defer cb.free(hidden);
     const mask_tensor = try get(inputs, "encoder_attention_mask");
     const default_mask = if (mask_tensor == null) try allocator.alloc(i64, batch * enc_seq) else null;
@@ -243,7 +252,11 @@ test "model program Whisper resident self and immutable cross KV match full pref
             var positions = [_]i64{ 0, 1, 2, 3 };
             var pos = try Tensor.initInt64(a, "position_ids", ids.shape, positions[state.position..length]);
             defer pos.deinit();
-            const inputs = [_]capture.Input{ .{ .tensor = ids }, .{ .tensor = hidden }, .{ .tensor = mask }, .{ .tensor = pos } };
+            const cross_input: capture.Input = if (state.position == 0) .{ .tensor = hidden } else .{
+                .tensor = Tensor.borrowFloat32(a, hidden.name, hidden.shape, &.{}),
+                .shape_only = true,
+            };
+            const inputs = [_]capture.Input{ .{ .tensor = ids }, cross_input, .{ .tensor = mask }, .{ .tensor = pos } };
             const prior_imports = source.encoder_imports;
             const actual = try cache.runResident(a, provider, forward, &inputs, &state, a, null);
             try std.testing.expectEqual(prior_imports + @as(usize, if (length == 1) 1 else 0), source.encoder_imports);

@@ -663,6 +663,9 @@ type Permissions struct {
 // ProcessingDeclaration defines model for ProcessingDeclaration.
 type ProcessingDeclaration struct {
 	Indexes []NativeIndexDeclaration `json:"indexes,omitempty,omitzero"`
+
+	// SubstringFields Table field paths requiring a substring representation for exact grep candidate selection. Affects physical search indexes independently of producer identity.
+	SubstringFields []string `json:"substring_fields,omitempty,omitzero"`
 }
 
 // ProcessingJobRequest defines model for ProcessingJobRequest.
@@ -684,6 +687,9 @@ type ProcessingPreset struct {
 	Metric         ProcessingPresetMetric `json:"metric,omitempty,omitzero"`
 	Name           string                 `json:"name"`
 	ProducerConfig map[string]interface{} `json:"producer_config,omitempty,omitzero"`
+
+	// SubstringIndex Request indexed substring candidates on the emitted text field. Adds index storage and build work.
+	SubstringIndex bool `json:"substring_index,omitempty,omitzero"`
 }
 
 // ProcessingPresetKind defines model for ProcessingPreset.Kind.

@@ -372,7 +372,7 @@ pub const Selection = struct {
         return result;
     }
 
-    fn densePlane(shape: ml.graph.Shape, backend: ops.ComputeBackend, role: @FieldType(ownership.Plane, "role"), epoch: u64) !ownership.Plane {
+    pub fn densePlane(shape: ml.graph.Shape, backend: ops.ComputeBackend, role: @FieldType(ownership.Plane, "role"), epoch: u64) !ownership.Plane {
         const alignment = try @import("../ops/physical_storage.zig").minimumAlignment(backend);
         const kind = backend.kind();
         const elements = shape.numElements() orelse return error.InvalidPreparedKernelShape;

@@ -48,6 +48,15 @@ pub const StagingInput = struct {
     standalone: bool,
 };
 
+extern fn antfly_metal_vision_qkv_bank_bytes(batch: usize, sequence: usize, heads: usize, dim: usize, padded_rows: ?*usize) usize;
+
+/// Use the allocation producer's exact logical span whenever Metal is linked.
+/// Other platforms can plan the same layout without a Metal SDK.
+pub fn visionQkvBankBytes(batch: usize, sequence: usize, heads: usize, dim: usize) usize {
+    if (comptime build_options.enable_metal) return antfly_metal_vision_qkv_bank_bytes(batch, sequence, heads, dim, null);
+    return @import("antfly_tile").native_attention.PackedVisionQkv.bankBytes(batch, sequence, heads, dim) orelse 0;
+}
+
 extern fn antfly_metal_greedy_workspace_requirements(hidden: usize, intermediate: usize, layers: usize, heads: usize, kv_heads: usize, head_dim: usize, vocab: usize, kv_tokens: usize, output: *Greedy) c_int;
 extern fn antfly_metal_host_staging_requirements(current_capacity: usize, current_offset: usize, length: usize, buffer_present: u32, standalone: u32, output: *Staging) c_int;
 
@@ -395,6 +404,9 @@ test "Metal shared dense prefill scratch includes exact hot intermediate banks a
     try std.testing.expectEqual(@as(usize, 7 * 2 * 32 * 4), asymmetric.kv_bytes);
     try std.testing.expectEqual(@as(usize, 7 * 256 * 4), asymmetric.direct_hidden_bytes);
     try std.testing.expectEqual(@as(usize, 68), asymmetric.tail_logits_bytes);
+    const wide_q = try prefillScratch(.{ .rows = 8, .heads = 8, .kv_heads = 2, .head_dim = 128, .hidden = 256, .intermediate = 512 });
+    const hidden = 8 * 256 * @sizeOf(f32);
+    try std.testing.expectEqualSlices(usize, &.{ 4 * hidden, hidden, hidden, hidden }, wide_q.bytes[6..10]);
     var unchanged = actual;
     try std.testing.expectEqual(@as(c_int, -3), antfly_metal_prefill_scratch_requirements(std.math.maxInt(usize), 2, 1, 128, 128, 256, 0, &unchanged));
     try std.testing.expectEqualDeep(actual, unchanged);
@@ -410,19 +422,14 @@ pub const DenseAttention = extern struct {
     head_dim: usize = 0,
 };
 extern fn antfly_metal_dense_f16kv_geometry(request: *const DenseAttention, capabilities: u32, output: *usize) c_int;
-extern fn antfly_metal_dense_f16kv_replace(capacity: usize, required: usize, key_present: bool, value_present: bool) bool;
 pub fn denseF16Kv(input: DenseAttention, capabilities: u32) !usize {
     if (comptime !build_options.enable_metal) return error.UnsupportedBackend;
     var result: usize = undefined;
     try checked(antfly_metal_dense_f16kv_geometry(&input, capabilities, &result));
     return result;
 }
-pub fn denseF16KvReplaces(capacity_bytes: usize, required: usize, key_present: bool, value_present: bool) bool {
-    if (comptime !build_options.enable_metal) return false;
-    return antfly_metal_dense_f16kv_replace(capacity_bytes, required, key_present, value_present);
-}
 
-test "Metal dense attention F16 pair geometry preserves exact selector and joint member replacement" {
+test "Metal dense attention F16 pair geometry preserves exact selector" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     try std.testing.expectEqual(4 * @sizeOf(usize), @sizeOf(DenseAttention));
     const selected: DenseAttention = .{ .sequence = 16, .heads = 2, .kv_heads = 1, .head_dim = 128 };
@@ -441,12 +448,6 @@ test "Metal dense attention F16 pair geometry preserves exact selector and joint
     other.head_dim = 48;
     try std.testing.expectEqual(@as(usize, 0), try denseF16Kv(other, 15));
     try std.testing.expectEqual(@as(usize, 0), try denseF16Kv(.{}, 15));
-    try std.testing.expect(!denseF16KvReplaces(4096, 4096, true, true));
-    try std.testing.expect(denseF16KvReplaces(4096, 4096, true, false));
-    try std.testing.expect(denseF16KvReplaces(4096, 4096, false, true));
-    try std.testing.expect(denseF16KvReplaces(4096, 4096, false, false));
-    try std.testing.expect(denseF16KvReplaces(4095, 4096, true, true));
-    try std.testing.expect(!denseF16KvReplaces(0, 0, false, false));
     other = selected;
     other.sequence = std.math.maxInt(usize);
     var preserved: usize = 17;

@@ -159,9 +159,7 @@ pub const Workspace = struct {
     rows: u32,
 
     pub const Layout = struct {
-        offsets: [@typeInfo(Temp).@"enum".field_names.len]usize,
-        lengths: [@typeInfo(Temp).@"enum".field_names.len]usize,
-        bytes: usize,
+        storage: buffer.WorkspaceLayout(Temp),
         rows: u32,
     };
 
@@ -186,25 +184,20 @@ pub const Workspace = struct {
             @as(usize, text.num_attention_heads) * text.rel_extent,
             q,
         };
-        var result: Layout = .{ .offsets = undefined, .lengths = undefined, .bytes = 0, .rows = rows };
-        for (widths, &result.offsets, &result.lengths) |width, *offset, *length| {
-            offset.* = std.mem.alignForward(usize, result.bytes, 256);
-            length.* = try std.math.mul(usize, rows, 2 * width);
-            result.bytes = try std.math.add(usize, offset.*, length.*);
-        }
-        return result;
+        var lengths: std.EnumArray(Temp, usize) = undefined;
+        for (&lengths.values, widths) |*length, width| length.* = @as(usize, rows) * width * 2;
+        return .{ .storage = try .init(lengths), .rows = rows };
     }
 
     pub fn init(ctx: *Context, text: model.TextConfig, rows: u32) !Workspace {
-        return allocate(ctx, try layout(text, rows));
+        const plan = try layout(text, rows);
+        var backing = try DeviceBuffer.allocWithPurpose(ctx, plan.storage.bytes, .command_workspace);
+        errdefer backing.free(ctx);
+        return bind(plan, backing);
     }
 
-    pub fn allocate(ctx: *Context, plan: Layout) !Workspace {
-        const backing = try DeviceBuffer.allocWithPurpose(ctx, plan.bytes, .command_workspace);
-        var slices: TempArray = undefined;
-        for (&slices, plan.lengths, plan.offsets) |*slice, length, offset|
-            slice.* = .{ .ptr = backing.ptr + offset, .len = length, .borrowed = true };
-        return .{ .backing = backing, .slices = slices, .rows = plan.rows };
+    pub fn bind(plan: Layout, backing: DeviceBuffer) !Workspace {
+        return .{ .backing = backing, .slices = try plan.storage.bind(backing), .rows = plan.rows };
     }
 
     pub fn deinit(self: *Workspace, ctx: *Context) void {
