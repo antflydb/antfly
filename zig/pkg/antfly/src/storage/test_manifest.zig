@@ -254,6 +254,10 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction_completion;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_unit_fingerprint;
     _ = @import("antfly_local_sources").storage_db_enrichment_embedder;
+    _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;
+    _ = @import("antfly_local_sources").storage_db_enrichment_ocr_region_recovery;
+    _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
+    _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_runtime;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_state;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_types;
@@ -509,6 +513,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_artifact_activation_boundary;
     _ = @import("antfly_local_sources").storage_db_artifact_asset_publication;
     _ = @import("antfly_local_sources").storage_db_artifact_authored_acceptance;
+    _ = @import("antfly_local_sources").storage_db_artifact_catalog_activation;
     _ = @import("antfly_local_sources").storage_db_artifact_catalog_view;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_cursor;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_generation;
@@ -517,6 +522,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_publication;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_scan_position;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_staging;
+    _ = @import("antfly_local_sources").storage_db_artifact_chunk_vector_cursor;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_vector_publication;
     _ = @import("antfly_local_sources").storage_db_artifact_completion_plan;
     _ = @import("antfly_local_sources").storage_db_artifact_completion_progress;

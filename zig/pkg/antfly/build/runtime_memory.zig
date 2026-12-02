@@ -253,11 +253,10 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
         // without reducing Linux runner concurrency.
         .distributed => @as(usize, if (target.os.tag == .macos) 18 else 11) * 1024 * 1024 * 1024,
         .enrichment_compute => 4 * 1024 * 1024 * 1024,
-        // This is deliberately a separate non-PIC product unit. The
-        // cold aarch64-macOS ReleaseFast build peaks near 2 GiB;
-        // the 10 GiB reservation keeps it serialized with the macOS
-        // storage kernel until both release runners confirm that.
-        .serverless => 10 * 1024 * 1024 * 1024,
+        // Native arm64 macOS ReleaseFast peaked at 13,097,746,432 bytes.
+        // Use this conservative fallback outside the qualified profiles above.
+        .serverless => @as(usize, if (profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+            target.os.tag == .macos and target.cpu.arch == .aarch64) 16 else 10) * 1024 * 1024 * 1024,
         // The broad aarch64-macOS ReleaseFast inference root
         // previously reached roughly 13.6 GB after storage integration;
         // the 16 GiB claim has since been reported as exceeded on macOS.
@@ -337,6 +336,8 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
         // 17,925,062,656 and 18,131,681,280 bytes on native Apple Silicon.
         // 22 GiB retains at least 25% above the measured upper bound.
         const floors = [_]struct { name: []const u8, gib: usize }{
+            // Native arm64 macOS Debug peaked at 11.89 GB with Zig 0.17.
+            .{ .name = "storage-engine-tests", .gib = 14 },
             .{ .name = "metadata-unit-lane-a-tests", .gib = 22 },
             .{ .name = "metadata-unit-lane-b-tests", .gib = 22 },
             .{ .name = "public-api-parity", .gib = 22 },
@@ -424,6 +425,8 @@ pub fn testPartitionCompileMaxRss(name: []const u8, host: std.Target, target: st
 test "macOS reservations cover reported storage peak and prevent unsafe overlap" {
     const macos = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
     const profile: CompileMemoryProfile = .{ .host = macos, .target = macos, .optimize = .fast, .strip = false, .cpu_inference = true };
+    const serverless_peak: usize = 13_097_746_432;
+    try std.testing.expect(runtimeCompileMaxRss(.serverless, profile) >= serverless_peak + serverless_peak / 4);
     const reported_api_bytes: usize = 19_808_337_920;
     try std.testing.expect(runtimeCompileMaxRss(.api_kernel, profile) >= reported_api_bytes + reported_api_bytes / 4);
     const reported_storage_bytes: usize = 23_000_000_000;
@@ -576,7 +579,9 @@ test "Linux cross Darwin release claims cover peaks and preserve useful overlap"
         try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
         other = profile;
         other.host = macos;
-        try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
+        var native_fallback = fallback;
+        native_fallback.host = macos;
+        try std.testing.expectEqual(runtimeCompileMaxRss(unit, native_fallback), runtimeCompileMaxRss(unit, other));
         other = profile;
         other.target.cpu.features.removeFeature(@backingInt(std.Target.aarch64.Feature.neon));
         try std.testing.expectEqual(conservative, runtimeCompileMaxRss(unit, other));
@@ -724,8 +729,8 @@ test "native Darwin Debug test reservations cover measured peaks without unsafe 
     try std.testing.expectEqual(12 * gib, testCompileMaxRss("api-docid-tests", macos, linux, .debug, 12 * gib));
     try std.testing.expectEqual(12 * gib, testCompileMaxRss("api-docid-tests", linux, macos, .debug, 12 * gib));
     try std.testing.expectEqual(7 * gib, testCompileMaxRss("api-docid-tests", linux, linux, .debug, 7 * gib));
-    const names = [_][]const u8{ "api-auth-tests", "api-derived-coverage-tests", "raft-unit-tests", "api-table-write-implementation-tests", "secret-backends-tests", "antfly-hosted-truncate-fk-recovery", "data-runtime-implementation-tests", "antfly-hosted-self-fk-recovery", "antfly-hosted-initial-fk-recovery" };
-    const peaks = [_]usize{ 13_895_155_712, 14_097_039_360, 14_420_606_976, 13_252_476_928, 15_418_605_568, 12_111_249_408, 13_980_401_664, 11_942_445_056, 11_940_200_448 };
+    const names = [_][]const u8{ "storage-engine-tests", "api-auth-tests", "api-derived-coverage-tests", "raft-unit-tests", "api-table-write-implementation-tests", "secret-backends-tests", "antfly-hosted-truncate-fk-recovery", "data-runtime-implementation-tests", "antfly-hosted-self-fk-recovery", "antfly-hosted-initial-fk-recovery" };
+    const peaks = [_]usize{ 11_890_000_000, 13_895_155_712, 14_097_039_360, 14_420_606_976, 13_252_476_928, 15_418_605_568, 12_111_249_408, 13_980_401_664, 11_942_445_056, 11_940_200_448 };
     for (names, peaks) |name, measured| {
         const floor = testCompileMaxRss(name, macos, macos, .debug, 12 * gib);
         try std.testing.expect(floor >= measured + measured / 4);
