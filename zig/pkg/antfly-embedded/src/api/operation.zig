@@ -257,6 +257,8 @@ pub const RequestContext = struct {
     /// the encoded form borrowed and transport-neutral operations decode it
     /// only when a group-local read is actually dispatched.
     catalog_route_fence_json: []const u8 = "",
+    /// Set by the authenticated routed Raft ingress for DAG commit receipts.
+    internal_dag_source_resolution: bool = false,
 
     pub fn ensureActive(self: RequestContext) ApiError!void {
         // This is a fallible operation checkpoint, not a transport probe.

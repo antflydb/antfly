@@ -109,6 +109,12 @@ def sync_detailed(
     text field. The route is shard-aware; hosted deployments route the
     request to the data group that owns the source document key.
 
+    A graph index with a rejected generated contribution returns a
+    graph_publication_inspection manifest. Its last_error_code is graph_cycle
+    while the failure is outstanding. Raw detail includes the latest rejected
+    candidate digest, source and configuration versions, and output status
+    (missing, stale, or repaired) for this document and index incarnation.
+
     On a privacy-protected table, a dense index name without a same-named
     asset also selects its stored text-chunk vectors for administrator
     inspection. The response uses route_type `dense_index_inspection` and
@@ -164,6 +170,12 @@ def sync(
     text field. The route is shard-aware; hosted deployments route the
     request to the data group that owns the source document key.
 
+    A graph index with a rejected generated contribution returns a
+    graph_publication_inspection manifest. Its last_error_code is graph_cycle
+    while the failure is outstanding. Raw detail includes the latest rejected
+    candidate digest, source and configuration versions, and output status
+    (missing, stale, or repaired) for this document and index incarnation.
+
     On a privacy-protected table, a dense index name without a same-named
     asset also selects its stored text-chunk vectors for administrator
     inspection. The response uses route_type `dense_index_inspection` and
@@ -213,6 +225,12 @@ async def asyncio_detailed(
     such as the document-unit hierarchy extracted from a PDF, HTML page, or
     text field. The route is shard-aware; hosted deployments route the
     request to the data group that owns the source document key.
+
+    A graph index with a rejected generated contribution returns a
+    graph_publication_inspection manifest. Its last_error_code is graph_cycle
+    while the failure is outstanding. Raw detail includes the latest rejected
+    candidate digest, source and configuration versions, and output status
+    (missing, stale, or repaired) for this document and index incarnation.
 
     On a privacy-protected table, a dense index name without a same-named
     asset also selects its stored text-chunk vectors for administrator
@@ -266,6 +284,12 @@ async def asyncio(
     such as the document-unit hierarchy extracted from a PDF, HTML page, or
     text field. The route is shard-aware; hosted deployments route the
     request to the data group that owns the source document key.
+
+    A graph index with a rejected generated contribution returns a
+    graph_publication_inspection manifest. Its last_error_code is graph_cycle
+    while the failure is outstanding. Raw detail includes the latest rejected
+    candidate digest, source and configuration versions, and output status
+    (missing, stale, or repaired) for this document and index incarnation.
 
     On a privacy-protected table, a dense index name without a same-named
     asset also selects its stored text-chunk vectors for administrator

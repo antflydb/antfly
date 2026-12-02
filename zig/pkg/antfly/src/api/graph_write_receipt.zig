@@ -98,12 +98,22 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
 }
 
 fn publicAbortCause(err: anyerror) anyerror {
-    if (err == error.PreDispatchCatalogGenerationChanged) return error.CatalogGenerationChanged;
+    switch (err) {
+        error.PreDispatchCatalogGenerationChanged => return error.CatalogGenerationChanged,
+        error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
+        error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
+        error.TransactionPrepareAbortedGraphUnavailable => return error.GraphConstraintNotReady,
+        else => {},
+    }
     return sessions.abortCause(err) orelse err;
 }
 
 test "transaction graph effects report fresh pre-dispatch catalog conflicts" {
     const cause = publicAbortCause(error.PreDispatchCatalogGenerationChanged);
     try std.testing.expectEqual(error.CatalogGenerationChanged, cause);
-    try std.testing.expectEqual(@as(u16, 409), @import("graph_execution.zig").httpStatus(cause));
+    const graph = @import("graph_execution.zig");
+    try std.testing.expectEqual(@as(u16, 409), graph.httpStatus(cause));
+    try std.testing.expectEqual(@as(u16, 409), graph.httpStatus(publicAbortCause(error.TransactionPrepareAbortedGraphCycle)));
+    try std.testing.expectEqual(@as(u16, 503), graph.httpStatus(publicAbortCause(error.TransactionPrepareAbortedGraphCapacity)));
+    try std.testing.expectEqual(@as(u16, 503), graph.httpStatus(publicAbortCause(error.TransactionPrepareAbortedGraphUnavailable)));
 }

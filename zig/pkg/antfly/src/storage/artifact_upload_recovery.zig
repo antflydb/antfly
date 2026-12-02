@@ -133,7 +133,7 @@ pub const RecoveryTracker = struct {
         const abandon = next orelse first;
         const ready = inventory.nextReady(after);
         const result = if (self.prefer_abandon) abandon orelse ready else ready orelse abandon;
-        if (result) |hint| self.prefer_abandon = hint.action == .finalize;
+        if (result) |hint| self.prefer_abandon = hint.action != .abandon;
         return result;
     }
 };

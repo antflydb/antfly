@@ -13261,10 +13261,60 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, false, admission, null, null);
     }
 
+    /// A certified integrity-only promotion reuses the open physical graph and
+    /// every accepted contribution. Its physical adjacency rules are identical.
+    pub fn promoteDagPolicy(self: *IndexManager, store: anytype, cfg: types.IndexConfig) !bool {
+        self.catalog_mutex.lockExclusive();
+        defer self.catalog_mutex.unlockExclusive();
+        const entry = self.graphIndex(cfg.name) orelse return false;
+        if (coverageGenerationForConfig(entry.config) != coverageGenerationForConfig(cfg) or
+            !try @import("../../../api/index_metadata.zig").isDagPromotion(self.alloc, entry.config.config_json, cfg.config_json)) return false;
+        var runtime_store = try initRuntimeStore(self.alloc, store);
+        defer runtime_store.deinit();
+        {
+            var read = try runtime_store.store.beginRead();
+            defer read.abort();
+            try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&read);
+            const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) orelse return error.GraphConstraintNotReady;
+            try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+        }
+        const old = entry.config;
+        const json = try self.alloc.dupe(u8, cfg.config_json);
+        errdefer self.alloc.free(json);
+        entry.config.config_json = json;
+        entry.config.coverage_config_fingerprint = null;
+        errdefer entry.config = old;
+        try populateCoverageConfigFingerprint(self.alloc, &entry.config);
+        try self.persistCatalog(store);
+        self.alloc.free(old.config_json);
+        return true;
+    }
+
     /// Construct the new graph privately, then publish ownership transfer,
     /// old retirement and cleanup debt in the same transaction as admission.
     pub fn replaceGraphWithAtomicMutation(self: *IndexManager, store: anytype, old: []const u8, cfg: types.IndexConfig, admission: ?AtomicCatalogMutation, prepared: ?*?DetachedIndex) !void {
         try self.addWithOptions(store, cfg, true, admission, old, prepared);
+    }
+
+    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig) !void {
+        for (graph.edge_type_configs) |edge| {
+            if (edge.topology == .dag) break;
+        } else return;
+        var runtime_store = try initRuntimeStore(self.alloc, store);
+        defer runtime_store.deinit();
+        var read = try runtime_store.store.beginRead();
+        defer read.abort();
+        if (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) |namespace| {
+            if (@import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
+                return;
+            } else |err| if (err != error.GraphConstraintNotReady) return err;
+        }
+        // Hosted admission can wait for its metadata activation job. A native
+        // owner without a certificate has no such job to retry.
+        if (try @import("../../source_authority.zig").load(&read)) |owner| {
+            if (owner.kind == .native) return error.UnsupportedOperation;
+        }
+        return error.GraphConstraintNotReady;
     }
 
     /// Reserve only the unpublished physical namespace. Corpus construction
@@ -13298,6 +13348,7 @@ pub const IndexManager = struct {
         errdefer self.truncateResolvers(resolver_checkpoint);
         var stored = try indexConfigWithCoverageGeneration(self.alloc, self.io, cfg);
         errdefer stored.deinit(self.alloc);
+        try self.requireGraphAdmission(store, stored, validated);
         try self.stageGraphReplacementResolvers(old, stored, pending.value);
         const needs_producer_replay = validated.artifact_sources.len > 0 or for (self.resolvers.items[resolver_checkpoint..]) |resolver| {
             if (self.getEnrichmentByName(resolver.source_artifact) != null) break true;
@@ -25947,6 +25998,7 @@ pub const IndexManager = struct {
                 var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
                 var graph_cfg_moved = false;
                 errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
+                try self.requireGraphAdmission(store, cfg, graph_cfg);
                 // Fence legacy writers before backfill or any prepared source
                 // can publish the new private expiry accelerator namespace.
                 if (!read_only and graph_cfg.ttl_duration_ns != 0)
@@ -25990,7 +26042,7 @@ pub const IndexManager = struct {
                 var cloned_cfg_moved = false;
                 errdefer if (!cloned_cfg_moved) cloned_cfg.deinit(self.alloc);
 
-                var index = try graph_mod.GraphIndex.openWithPrivateStores(self.alloc, zforward, zreverse, cloned_cfg.name, .{
+                var index = try graph_mod.GraphIndex.openCatalogProjection(self.alloc, zforward, zreverse, cloned_cfg.name, .{
                     .managed_ownership_range = true,
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
@@ -37614,6 +37666,41 @@ fn appendCatalogConfig(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: 
     try appendU64(out, alloc, coverageGenerationForConfig(cfg));
 }
 
+/// Build the proposed index catalog from one snapshot without opening the
+/// new projection. Preserve the generations and order of unrelated indexes.
+pub fn catalogWithGraphDeclaration(alloc: Allocator, existing: []const u8, candidate: types.IndexConfig) ![]u8 {
+    if (candidate.kind != .graph or candidate.coverage_generation == 0) return error.InvalidIndexConfig;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "AIDX");
+    try appendU32(&out, alloc, 2);
+    try appendU32(&out, alloc, 0);
+    var count: u32 = 0;
+    var found = false;
+    if (existing.len != 0) {
+        var entries = try @import("../artifact_catalog_view.zig").Iterator.init(existing);
+        while (entries.remaining != 0) {
+            const start = entries.offset;
+            const entry = (try entries.next()).?;
+            count += 1;
+            if (!std.mem.eql(u8, entry.name, candidate.name)) {
+                try out.appendSlice(alloc, existing[start..entries.offset]);
+                continue;
+            }
+            if (found or entry.kind != @backingInt(types.IndexKind.graph)) return error.InvalidIndexConfig;
+            try appendCatalogConfig(&out, alloc, candidate);
+            found = true;
+        }
+        _ = try entries.next();
+    }
+    if (!found) {
+        count += 1;
+        try appendCatalogConfig(&out, alloc, candidate);
+    }
+    std.mem.writeInt(u32, out.items[8..12], count, .little);
+    return out.toOwnedSlice(alloc);
+}
+
 fn serializeCatalog(alloc: Allocator, manager: *const IndexManager) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
@@ -39911,6 +39998,15 @@ pub fn graphConfigConsumesArtifact(alloc: Allocator, raw: []const u8, artifact_n
 }
 
 pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
+    return parseGraphConfigInternal(alloc, raw, false);
+}
+
+/// Reject duplicate type names before deriving immutable constraint domains.
+pub fn parseGraphActivationConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
+    return parseGraphConfigInternal(alloc, raw, true);
+}
+
+fn parseGraphConfigInternal(alloc: Allocator, raw: []const u8, require_unique_names: bool) !GraphConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = false });
     defer parsed.deinit();
     const root = parsed.value;
@@ -39979,6 +40075,7 @@ pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
     };
     if (edge_types != .array) return error.InvalidIndexConfig;
 
+    const check_names = require_unique_names or @import("../../../api/index_metadata.zig").hasDagEdgeType(edge_types);
     const configs = try alloc.alloc(graph_mod.EdgeTypeConfig, edge_types.array.items.len);
     var initialized: usize = 0;
     errdefer {
@@ -39989,6 +40086,8 @@ pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
         alloc.free(configs);
     }
 
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(alloc);
     for (edge_types.array.items, 0..) |item, i| {
         if (item != .object) return error.InvalidIndexConfig;
         var fields = item.object.iterator();
@@ -40001,20 +40100,24 @@ pub fn parseGraphConfig(alloc: Allocator, raw: []const u8) !GraphConfig {
         const name = item.object.get("name") orelse return error.InvalidIndexConfig;
         if (name != .string) return error.InvalidIndexConfig;
 
+        if (check_names and (try names.getOrPut(alloc, name.string)).found_existing) return error.InvalidIndexConfig;
         const topology = if (item.object.get("topology")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             if (std.mem.eql(u8, value.string, "graph")) break :blk graph_mod.TopologyMode.graph;
             if (std.mem.eql(u8, value.string, "tree")) break :blk graph_mod.TopologyMode.tree;
+            if (name.string.len != 0 and std.mem.eql(u8, value.string, "dag")) break :blk graph_mod.TopologyMode.dag;
             return error.InvalidIndexConfig;
         } else graph_mod.TopologyMode.graph;
 
+        const owned_name = try alloc.dupe(u8, name.string);
+        errdefer alloc.free(owned_name);
         const field_name = if (item.object.get("field")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             break :blk try alloc.dupe(u8, value.string);
         } else null;
 
         configs[i] = .{
-            .name = try alloc.dupe(u8, name.string),
+            .name = owned_name,
             .field_name = field_name,
             .topology = topology,
         };
@@ -40446,6 +40549,28 @@ fn parseGraphAlgebraicSemiringTraversal(root: std.json.Value) !bool {
         return enabled.bool;
     }
     return true;
+}
+
+test "graph config parses DAG declarations while standalone projections reject them" {
+    const alloc = std.testing.allocator;
+    const config =
+        \\{"edge_types":[{"name":"mentions","field":"refs","topology":"dag"},{"name":"parent","topology":"tree"},{"name":"related"}]}
+    ;
+    var declared = try parseGraphConfig(alloc, config);
+    defer declared.deinit(alloc);
+    try std.testing.expectEqual(graph_mod.TopologyMode.dag, declared.edge_type_configs[0].topology);
+    var activation = try parseGraphActivationConfig(alloc, config);
+    defer activation.deinit(alloc);
+    try std.testing.expectEqual(graph_mod.TopologyMode.dag, activation.edge_type_configs[0].topology);
+    try std.testing.expectEqualStrings("refs", activation.edge_type_configs[0].field_name.?);
+    try std.testing.expectEqual(graph_mod.TopologyMode.tree, activation.edge_type_configs[1].topology);
+    try std.testing.expectEqual(graph_mod.TopologyMode.graph, activation.edge_type_configs[2].topology);
+    try std.testing.expectError(error.GraphConstraintNotReady, graph_mod.GraphIndex.openWithPrivateStores(alloc, "unused-out", "unused-in", "g", .{
+        .edge_type_configs = activation.edge_type_configs,
+    }));
+    try std.testing.expectError(error.InvalidIndexConfig, parseGraphActivationConfig(alloc,
+        \\{"edge_types":[{"name":"mentions","topology":"dag"},{"name":"mentions"}]}
+    ));
 }
 
 test "graph config declares algebraic provenance semiring traversal law" {

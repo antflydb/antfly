@@ -7828,6 +7828,20 @@ components:
           description: Version observed while validating the transaction predicate.
         participant:
           $ref: "#/components/schemas/TransactionConflictParticipant"
+    GraphConstraintWriteError:
+      type: object
+      description: |
+        The graph authority rejected the proposed relationship changes.
+        A graph_cycle fails the atomic mutation. Capacity and readiness
+        failures allow the caller to retry. The response omits node identifiers.
+      required: [code, retryable]
+      properties:
+        code:
+          type: string
+          enum: [graph_cycle, graph_constraint_capacity, graph_constraint_not_ready]
+        retryable:
+          type: boolean
+          description: False for a semantic cycle violation and true for a temporary validation failure.
     TransactionWriteError:
       type: object
       description: A classified write failure. An aborted status confirms that the transaction did not commit.
@@ -13859,6 +13873,22 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/InferenceCapacityError"
+    BatchWriteConflict:
+      description: |
+        The atomic batch conflicted, the serving replica is fenced, or the
+        server could not determine whether a single-group Raft command
+        committed. An ambiguous outcome is not safe to replay blindly when
+        the request contains non-idempotent transforms. A graph_cycle response
+        confirms the authority rejected a cycle in the final batch state.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/GraphConstraintWriteError"
+              - $ref: "#/components/schemas/TransactionWriteError"
+        text/plain:
+          schema:
+            type: string
     WriteForbidden:
       description: Write permission was denied, or a row policy rejected the transaction.
       content:
@@ -13876,6 +13906,7 @@ components:
         application/json:
           schema:
             anyOf:
+              - $ref: "#/components/schemas/GraphConstraintWriteError"
               - $ref: "#/components/schemas/TransactionWriteError"
               - $ref: "#/components/schemas/Error"
         text/plain:
@@ -17553,15 +17584,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: |
-            The atomic batch conflicted, the serving replica is fenced, or the
-            server could not determine whether a single-group Raft command
-            committed. An ambiguous outcome is not safe to replay blindly when
-            the request contains non-idempotent transforms.
-          content:
-            text/plain:
-              schema:
-                type: string
+          $ref: "#/components/responses/BatchWriteConflict"
         "429":
           $ref: "#/components/responses/DenseRepairBackpressure"
         "503":
@@ -19017,6 +19040,12 @@ paths:
         such as the document-unit hierarchy extracted from a PDF, HTML page, or
         text field. The route is shard-aware; hosted deployments route the
         request to the data group that owns the source document key.
+
+        A graph index with a rejected generated contribution returns a
+        graph_publication_inspection manifest. Its last_error_code is graph_cycle
+        while the failure is outstanding. Raw detail includes the latest rejected
+        candidate digest, source and configuration versions, and output status
+        (missing, stale, or repaired) for this document and index incarnation.
 
         On a privacy-protected table, a dense index name without a same-named
         asset also selects its stored text-chunk vectors for administrator
@@ -20614,6 +20643,8 @@ paths:
           $ref: "#/components/responses/WriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/BatchWriteConflict"
         "503":
           $ref: "#/components/responses/WriteTemporarilyUnavailable"
         "500":

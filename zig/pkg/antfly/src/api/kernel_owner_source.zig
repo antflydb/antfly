@@ -2481,8 +2481,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         // maintenance callback waiting for this same progress driver.
         // Document postimages and prepared intents derive field edges too.
         // Their pinned graph write plan must exist before ordered apply.
+        // Decision, acknowledgement and GC entries consume the already prepared
+        // state. Installing a newly declared graph there would wait on the
+        // schema lease the decision itself must release.
+        // A generated publication can supply its complete graph replacement
+        // through a staged upload without carrying inline row mutations.
+        const generated_seal = if (req.transaction) |txn| txn == .prepare and txn.prepare.dag_publication_upload != null else false;
         const needs_index_catalog = req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
-            req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or req.transaction != null;
+            req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or
+            req.prepared_enrichments_json != null or generated_seal;
         var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
             try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, needs_index_catalog, .{ .term = raft_term, .index = raft_index })
         else blk: {
@@ -3799,6 +3806,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (target_index_name != null or (state != .complete and state != .repair_pending)) return;
         lock(&self.mutex);
         entry.catalog_deferred = false;
+        if (state == .complete and !entry.opened_for_historical_apply) entry.graph_replay_indexes_prepared = true;
         self.mutex.unlock();
     }
 
@@ -9044,6 +9052,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .cancellation = cancellation,
         });
         var catalog_deferred: u8 = 0;
+        var missing_graph_index: u8 = 0;
         var lifetime_json: []const u8 = "";
         defer if (lifetime_json.len != 0) self.alloc.free(lifetime_json);
         var lifetime_context_json: []const u8 = "";
@@ -9117,6 +9126,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .historical_raft_apply = if (controls.prepare_graph_indexes) 2 else @intFromBool(controls.historical_raft_apply),
             .catalog_mode = if (controls.native_adoption != null) .lifetime_recovery else if (controls.durable_catalog) .durable_only else .descriptor,
             .owner_catalog_deferred_out = &catalog_deferred,
+            .missing_graph_index_out = &missing_graph_index,
             .dense_embedding_storage = if (controls.native_adoption != null) .persisted else if (descriptor.table_storage) |settings| switch (settings.dense_embeddings) {
                 .primary_lsm => .primary_lsm,
                 .vector_store => .vector_store,
@@ -9171,7 +9181,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .opened_for_historical_apply = controls.historical_raft_apply,
             .restore_scope_digest = scopes.restore,
             .frozen_population_scope = scopes.frozen,
-            .graph_replay_indexes_prepared = controls.prepare_graph_indexes or !controls.historical_raft_apply,
+            .graph_replay_indexes_prepared = controls.prepare_graph_indexes or (!controls.historical_raft_apply and missing_graph_index == 0),
             .catalog_deferred = catalog_deferred != 0,
             .active_users = 1,
             .resident = residency == .resident,
@@ -13783,6 +13793,58 @@ test "source owner graph replay prepares its pinned index catalog" {
     const reconciled = try lease.owner().reconcile("docs", old.schema_json, "{\"links\":{\"type\":\"graph\"},\"new_idx\":{\"type\":\"full_text\"}}", null, false);
     try std.testing.expectEqual(@as(u64, 0), reconciled.indexes_added);
     try std.testing.expectEqual(@as(u64, 0), reconciled.indexes_removed);
+}
+
+test "source owner graph replay lets a prepared decision drain before graph admission" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const path = try std.fmt.allocPrint(a, "{s}/group-1/table-db", .{root});
+    defer a.free(path);
+    const before: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "",
+        .indexes_json = "{}",
+    };
+    const id: db_types.TxnId = @splat(3);
+    const participant = try @import("antfly_local_sources").api_local_transaction_contract.participantIdForGroup(a, "docs", 1);
+    defer a.free(participant);
+    {
+        var source = ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+        defer source.deinit();
+        try applyCommittedForTest(&source, a, 1, "docs", before, .{
+            .transaction = .{ .begin = .{ .txn_id = id, .begin_timestamp = 1, .created_at_ns = 1, .topology_epoch = 1, .participants = &.{participant} } },
+        }, 1, 1);
+        try applyCommittedForTest(&source, a, 1, "docs", before, .{
+            .transaction = .{ .prepare = .{ .txn_id = id, .topology_epoch = 1 } },
+            .writes = &.{.{ .key = "a", .value = "{}" }},
+        }, 1, 2);
+    }
+    var graph = before;
+    graph.indexes_json =
+        \\{"links":{"type":"graph","edge_types":[{"name":"parent","field":"parent","topology":"dag"}]}}
+    ;
+    var source = ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    // A current-catalog open succeeds while the certificate or a schema
+    // lease delays graph installation. It cannot lend its missing write plan.
+    {
+        var current = try source.acquireDescriptorOnce(1, "docs", path, graph, .shared, .resident, .{});
+        defer current.deinit();
+        try std.testing.expect(!current.entry.graph_replay_indexes_prepared);
+    }
+    try applyCommittedForTest(&source, a, 1, "docs", graph, .{
+        .transaction = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = 2 } },
+    }, 2, 3);
+    // Historical cold open must also be able to redeliver the exact decision
+    // while the successor graph still lacks its activation certificate.
+    _ = source.retireAll();
+    try applyCommittedForTest(&source, a, 1, "docs", graph, .{
+        .transaction = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = 2 } },
+    }, 2, 3);
 }
 
 test "current catalog acquisition replaces a replay-only owner with the same descriptor" {

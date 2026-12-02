@@ -31948,6 +31948,13 @@ fn prepareOrderedGraphPublications(runtime: *EnrichmentRuntime, alloc: Allocator
     // admission must run after the graph planning state is released.
     try encoded.ensureTotalCapacity(alloc, context.commands.items.len);
     for (context.commands.items) |command| {
+        // The owner already settled this exact candidate. Leave its failed
+        // coverage and previous accepted graph untouched, and let replay
+        // service subsequent documents and sibling graph indexes.
+        ordered_publication.requireUnrejectedGraphCandidate(&read, command) catch |err| switch (err) {
+            error.GraphCycle => continue,
+            else => return err,
+        };
         const bytes = try @import("../artifact_publication_transport_codec.zig").encodeAlloc(alloc, command);
         errdefer alloc.free(bytes);
         const source = command.sources[command.mutations[0].source_index];

@@ -1445,6 +1445,12 @@ pub const DocStore = struct {
         /// in-flight count. See `releaseSourceCertificateOnce`.
         source_certificate_released: bool = false,
 
+        pub fn setDagSourceImage(self: *Batch, image: backend_erased.Batch.DagSourceImage) !void {
+            if (self.artifact_inputs.dag_expected_source != null) return error.GraphConstraintNotReady;
+            self.artifact_inputs.dag_expected_source = image;
+            self.artifact_inputs.allocator = self.alloc;
+        }
+
         pub fn setCommitParticipant(self: *Batch, participant: @import("commit_participant.zig").Participant) !void {
             if (participant.queued) |queued| {
                 if (self.runtime) |*runtime| {
@@ -3326,6 +3332,163 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
     ) !void {
         return self.putBatchWithReplayOnceAndParticipant(writes, deletes, replay, options, null, 0);
+    }
+
+    /// Derive a source packet from the graph artifacts in the exact physical
+    /// mutation plan. The caller holds the apply fence through intent prepare.
+    /// Preview uses the native writer's preimage capture and discards all writes.
+    pub fn previewDagSourceImage(
+        self: *DocStore,
+        scratch: Allocator,
+        transaction: [16]u8,
+        writes: []const KVPair,
+        deletes: []const []const u8,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        return self.previewDagSourceImageWithPublication(scratch, transaction, writes, deletes, budget, null, null);
+    }
+
+    fn previewDagSourceImageWithPublication(
+        self: *DocStore,
+        scratch: Allocator,
+        transaction: [16]u8,
+        writes: []const KVPair,
+        deletes: []const []const u8,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+        graph_publication: ?@import("db/artifact_publication.zig").Command,
+        inputs: ?*PublicationInputReads,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        var batch = try self.beginWriteBatchWithOptions(.{});
+        defer batch.abort();
+        var txn = batch.asTxn();
+        var guard_reads: PublicationInputReads.Reader = .{ .inner = &txn, .inputs = inputs };
+        if (graph_publication) |command| {
+            const publication = @import("db/artifact_publication.zig");
+            if (inputs) |capture| {
+                try capture.record(@import("db/artifact_inventory.zig").ordered_key);
+                _ = try publication.LocalDagBinding.hasBindings(&guard_reads);
+                for (command.mutations) |mutation| try capture.record(mutation.key);
+            }
+            const namespace = try guard_reads.get(&internal_keys.identity_namespace_key);
+            if (!std.mem.eql(u8, namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
+            const authority = try publication.requireCommandAuthority(&guard_reads, command);
+            if (try @import("db/artifact_producer_obligations.zig").loadMetadata(&guard_reads)) |obligations| {
+                try obligations.requireAuthority(authority);
+                if (obligations.sealed_attempt != null) return error.GraphConstraintNotReady;
+            }
+            try publication.requireUnrejectedGraphCandidate(&guard_reads, command);
+            if (try publication.ReceiptSet.init(command).alreadyPublished(&guard_reads))
+                return error.EnrichmentSourceChanged;
+            try publication.validateSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, budget);
+            try publication.validateArtifactSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, command.artifact_sources, budget);
+            try publication.validateArtifactSourcesWithBudget(scratch, &guard_reads, command.namespace, command.sources, command.mutation_preconditions, budget);
+        }
+        for (deletes) |key| {
+            try budget.checkpoint();
+            if (internal_keys.isGraphEdgeArtifactKey(key) or internal_keys.isStoredDocumentRowKey(key))
+                txn.delete(key) catch |err| if (err != error.NotFound) return err;
+        }
+        for (writes) |write| {
+            try budget.checkpoint();
+            if (!internal_keys.isGraphEdgeArtifactKey(write.key) and !internal_keys.isStoredDocumentRowKey(write.key)) continue;
+            try budget.consume(.bytes, write.value.len);
+            try txn.put(write.key, write.value);
+        }
+        return batch.artifact_inputs.prepareDagSource(scratch, &guard_reads, transaction, budget);
+    }
+
+    /// Preview the actual graph keys written by an authenticated generated
+    /// publication. The caller holds the apply fence. Catalog, primary,
+    /// artifact dependency, and mutation guards share the preview snapshot.
+    pub fn previewDagPublicationImage(
+        self: *DocStore,
+        scratch: Allocator,
+        command: @import("db/artifact_publication.zig").Command,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        return self.previewStagedDagPublicationImage(scratch, command, @import("db/dag_graph_effects.zig").publicationTransaction(command.publication_digest), budget);
+    }
+
+    pub fn previewStagedDagPublicationImage(self: *DocStore, scratch: Allocator, command: @import("db/artifact_publication.zig").Command, transaction: [16]u8, budget: *@import("../graph/dag_validation.zig").Budget) !@import("db/dag_graph_effects.zig").PreparedSource {
+        return self.previewDagPublication(scratch, command, transaction, budget, null);
+    }
+
+    pub const FencedDagPublication = struct {
+        image: @import("db/dag_graph_effects.zig").PreparedSource,
+        inputs: []const [32]u8,
+    };
+
+    /// Capture the exact physical read and write set from one apply-fenced
+    /// preview. The caller must acquire these locks before releasing apply.
+    pub fn previewFencedDagPublication(self: *DocStore, scratch: Allocator, command: @import("db/artifact_publication.zig").Command, transaction: [16]u8, budget: *@import("../graph/dag_validation.zig").Budget) !FencedDagPublication {
+        var inputs: PublicationInputReads = .{ .alloc = scratch, .budget = budget };
+        defer inputs.keys.deinit(scratch);
+        const image = try self.previewDagPublication(scratch, command, transaction, budget, &inputs);
+        const digests = try scratch.dupe([32]u8, inputs.keys.keys());
+        std.mem.sort([32]u8, digests, {}, PublicationInputReads.lessThan);
+        return .{ .image = image, .inputs = digests };
+    }
+
+    const PublicationInputReads = struct {
+        alloc: Allocator,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+        keys: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty,
+
+        const Reader = struct {
+            inner: *Batch.BatchTxn,
+            inputs: ?*PublicationInputReads,
+
+            pub fn get(self: *Reader, key: []const u8) anyerror![]const u8 {
+                if (self.inputs) |capture| try capture.record(key);
+                return self.inner.get(key);
+            }
+        };
+
+        fn record(self: *PublicationInputReads, key: []const u8) !void {
+            const digest = @import("db/dag_publication_fence.zig").digest(key);
+            if (self.keys.contains(digest)) return;
+            try self.budget.consume(.requests, 1);
+            try self.budget.consume(.bytes, key.len + @sizeOf([32]u8));
+            try self.keys.put(self.alloc, digest, {});
+        }
+
+        fn lessThan(_: void, a: [32]u8, b: [32]u8) bool {
+            return std.mem.order(u8, &a, &b) == .lt;
+        }
+    };
+
+    fn previewDagPublication(
+        self: *DocStore,
+        scratch: Allocator,
+        command: @import("db/artifact_publication.zig").Command,
+        transaction: [16]u8,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+        inputs: ?*PublicationInputReads,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        const publication = @import("db/artifact_publication.zig");
+        if (command.mode != .publish or command.producer_kind != .graph) return error.InvalidBatchRequest;
+        if (command.mutations.len > publication.max_mutations or command.sources.len > publication.max_source_documents or
+            command.artifact_sources.len > publication.max_source_documents or
+            command.mutation_preconditions.len > publication.max_source_documents - command.artifact_sources.len)
+            return error.GraphConstraintCapacity;
+        try budget.consume(.requests, command.mutations.len + command.sources.len + command.artifact_sources.len + command.mutation_preconditions.len);
+        const encoded_size = try @import("db/artifact_publication_transport_codec.zig").encodedLength(command);
+        try budget.consume(.bytes, encoded_size);
+        if (!std.mem.eql(u8, &command.digest(), &command.publication_digest)) return error.InvalidBatchRequest;
+        var writes: std.ArrayList(KVPair) = .empty;
+        defer writes.deinit(scratch);
+        var deletes: std.ArrayList([]const u8) = .empty;
+        defer deletes.deinit(scratch);
+        for (command.mutations) |mutation| {
+            try budget.checkpoint();
+            if (!internal_keys.isGraphEdgeArtifactKey(mutation.key)) continue;
+            if (mutation.value) |value| {
+                try writes.append(scratch, .{ .key = mutation.key, .value = value });
+            } else try deletes.append(scratch, mutation.key);
+        }
+        const image = try self.previewDagSourceImageWithPublication(scratch, transaction, writes.items, deletes.items, budget, command, inputs);
+        if (!std.mem.eql(u8, &image.namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
+        return image;
     }
 
     /// Shared preparation for `putBatchWithReplayOnceAndParticipant` and its
@@ -7656,6 +7819,46 @@ test "docstore runtime lsm persists replay rows across namespace reopen" {
     }
     try std.testing.expectEqual(@as(usize, 1), entries.len);
     try std.testing.expectEqualStrings("replay:1", entries[0].payload);
+}
+
+test "DAG source fence prevents primary and artifact writes until released" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = tmpPath(&path_buf);
+    defer cleanupTmp(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    const document = try internal_keys.documentKeyAlloc(alloc, "source");
+    defer alloc.free(document);
+    const edge = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, "source", "g", "R", "target");
+    defer alloc.free(edge);
+    const dag = @import("../graph/dag_authority.zig");
+    const fence: dag.SourceFence = .{ .activation = @splat(1), .snapshot = @splat(2) };
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try fence.acquire(&writer);
+        try writer.commit();
+    }
+    try std.testing.expectError(error.GraphConstraintBusy, store.put(document, "{}"));
+    try std.testing.expectError(error.GraphConstraintBusy, store.putBatch(&.{.{ .key = edge, .value = "edge" }}, &.{}));
+    {
+        var writer = try store.beginWriteTxn();
+        defer writer.abort();
+        try fence.release(&writer);
+        try writer.put(document, "{}");
+        try std.testing.expectError(error.GraphConstraintBusy, writer.commit());
+    }
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        const stale: dag.SourceFence = .{ .activation = @splat(3), .snapshot = fence.snapshot };
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, stale.release(&writer));
+        try fence.release(&writer);
+        try writer.commit();
+    }
+    try store.put(document, "{}");
+    try store.putBatch(&.{.{ .key = edge, .value = "edge" }}, &.{});
 }
 
 test "graph incoming directory follows primary transaction commit and rollback" {

@@ -73,7 +73,8 @@ pub const batch_scalar_window_retirement_protocol_version: u16 = 76;
 /// of accepting the seeds against their own embedder (#1791). Older peers
 /// reject the packet as a direct requirement they were not asked to meet.
 pub const batch_seed_preparation_protocol_version: u16 = 77;
-pub const batch_protocol_version: u16 = batch_seed_preparation_protocol_version;
+pub const batch_dag_constraint_protocol_version: u16 = 78;
+pub const batch_protocol_version: u16 = batch_dag_constraint_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

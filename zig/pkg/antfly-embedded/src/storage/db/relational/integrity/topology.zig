@@ -153,6 +153,7 @@ fn stageBeginImpl(txn: anytype, fence: Fence, handoff: ?@import("topology_contra
             if (validation.progress.state != .enforced or (!validation_handoff and !generation_handoff)) return error.IntegrityTopologyBusy;
         }
     }
+    if (try @import("../../../../graph/dag_authority.zig").SourceFence.read(txn) != null) return error.IntegrityTopologyBusy;
     if (handoff != null and fence.role != .rewrite_source) return error.InvalidGenerationHandoff;
     _ = try fence.encode();
     const abort_key = abortedKey(fence);

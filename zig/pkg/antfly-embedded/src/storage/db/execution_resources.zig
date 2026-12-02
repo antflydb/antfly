@@ -1327,6 +1327,10 @@ pub const BatchExecutionOptions = struct {
     /// Borrowed upload identity. Finalization retires staged bytes in the
     /// same transaction as either accepted effects or a durable rejection.
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
+    dag_publication_resolution: ?struct {
+        upload: @import("artifact_publication_transport.zig").DagCustody,
+        request: types.ExternalTransactionResolution,
+    } = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
     snapshot_mutation: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
@@ -1372,6 +1376,8 @@ pub const BatchExecutionOptions = struct {
     extra_store_deletes: []const []const u8 = &.{},
     merge_chunk_expected_progress: ?[32]u8 = null,
     transaction_resolution: ?TransactionResolution = null,
+    /// Internal consumer of the final graph artifact plan while apply is held.
+    dag_source_preview: ?DagSourcePreview = null,
     prepared_graph_indexes: []const @import("prepared_graph_effects.zig").Index = &.{},
     durable_rows: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     /// lite-single-commit-write-path.md §3.3c. `.none` (default): a
@@ -1411,7 +1417,17 @@ pub const BatchExecutionOptions = struct {
 
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
 
+pub const DagSourcePreview = struct {
+    owner: ?transactions_mod.ExternalDecisionOwner,
+    ordered_receipt: ?OrderedApplyReceipt = null,
+    already_applied: *bool,
+    scratch: std.mem.Allocator,
+    budget: *@import("../../graph/dag_validation.zig").Budget,
+    result: *?@import("dag_graph_effects.zig").PreparedSource,
+};
+
 pub const TransactionResolution = struct {
+    dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
     replication_resolution: ?transactions_mod.ReplicationOrderedPhase = null,
     document_revision_references: []const @import("../document_revision_reservation.zig").Reference = &.{},
     prepared_graph_effects_checked: bool = false,

@@ -2605,6 +2605,12 @@ export interface paths {
          *     text field. The route is shard-aware; hosted deployments route the
          *     request to the data group that owns the source document key.
          *
+         *     A graph index with a rejected generated contribution returns a
+         *     graph_publication_inspection manifest. Its last_error_code is graph_cycle
+         *     while the failure is outstanding. Raw detail includes the latest rejected
+         *     candidate digest, source and configuration versions, and output status
+         *     (missing, stale, or repaired) for this document and index incarnation.
+         *
          *     On a privacy-protected table, a dense index name without a same-named
          *     asset also selects its stored text-chunk vectors for administrator
          *     inspection. The response uses route_type `dense_index_inspection` and
@@ -12798,6 +12804,17 @@ export interface components {
             current_version?: number;
             participant?: components["schemas"]["TransactionConflictParticipant"];
         };
+        /**
+         * @description The graph authority rejected the proposed relationship changes.
+         *     A graph_cycle fails the atomic mutation. Capacity and readiness
+         *     failures allow the caller to retry. The response omits node identifiers.
+         */
+        GraphConstraintWriteError: {
+            /** @enum {string} */
+            code: "graph_cycle" | "graph_constraint_capacity" | "graph_constraint_not_ready";
+            /** @description False for a semantic cycle violation and true for a temporary validation failure. */
+            retryable: boolean;
+        };
         /** @description A classified write failure. An aborted status confirms that the transaction did not commit. */
         TransactionWriteError: {
             /** @description Set to aborted for a confirmed transaction abort. */
@@ -20178,17 +20195,18 @@ export interface components {
             /**
              * @description Document field containing target node key(s) for automatic edge creation.
              *     Supports string (single target) or array of strings (multiple targets).
-             *     When omitted, edges must be provided explicitly via _edges.
+             *     Explicit writes and configured artifact sources can also contribute edges.
              */
             field?: string;
             /**
              * @description Topology constraint for this edge type:
              *     - tree: Single parent per node, no cycles
+             *     - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges of this type must be acyclic across the index.
              *     - graph: No constraints (default)
              * @default graph
              * @enum {string}
              */
-            topology?: "tree" | "graph";
+            topology?: "tree" | "dag" | "graph";
         };
         /** @description Document input used by an artifact producer. Field sources read one document field; template sources render a Handlebars template. */
         GraphArtifactProducerSourceConfig: {
@@ -34423,6 +34441,22 @@ export interface components {
                 "application/json": components["schemas"]["InferenceCapacityError"];
             };
         };
+        /**
+         * @description The atomic batch conflicted, the serving replica is fenced, or the
+         *     server could not determine whether a single-group Raft command
+         *     committed. An ambiguous outcome is not safe to replay blindly when
+         *     the request contains non-idempotent transforms. A graph_cycle response
+         *     confirms the authority rejected a cycle in the final batch state.
+         */
+        BatchWriteConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["GraphConstraintWriteError"] | components["schemas"]["TransactionWriteError"];
+                "text/plain": string;
+            };
+        };
         /** @description Write permission was denied, or a row policy rejected the transaction. */
         WriteForbidden: {
             headers: {
@@ -34439,7 +34473,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["TransactionWriteError"] | components["schemas"]["Error"];
+                "application/json": components["schemas"]["GraphConstraintWriteError"] | components["schemas"]["TransactionWriteError"] | components["schemas"]["Error"];
                 "text/plain": string;
             };
         };
@@ -38352,20 +38386,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             403: components["responses"]["WriteForbidden"];
             404: components["responses"]["NotFound"];
-            /**
-             * @description The atomic batch conflicted, the serving replica is fenced, or the
-             *     server could not determine whether a single-group Raft command
-             *     committed. An ambiguous outcome is not safe to replay blindly when
-             *     the request contains non-idempotent transforms.
-             */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/plain": string;
-                };
-            };
+            409: components["responses"]["BatchWriteConflict"];
             429: components["responses"]["DenseRepairBackpressure"];
             500: components["responses"]["StatelessTransactionFailure"];
             503: components["responses"]["WriteTemporarilyUnavailable"];
@@ -41312,6 +41333,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             403: components["responses"]["WriteForbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["BatchWriteConflict"];
             500: components["responses"]["StatelessTransactionFailure"];
             /** @description Catalog target cannot be delegated to legacy table storage unambiguously. */
             501: {
