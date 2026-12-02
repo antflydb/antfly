@@ -5903,6 +5903,23 @@ pub const DB = struct {
         self.startArtifactRepairMetadataWorkerIfNeeded();
         self.startQuarantineRetryWorkerIfNeeded();
         self.startGraphEndpointCleanupWorker();
+        if (self.open_mode == .writer and self.async_context.native_projection_owner.enabled and
+            self.local_execution.optional_runtime_workers_enabled)
+        {
+            // The restored posting WAL is already authoritative. Wake its
+            // physical owner without holding up the listener or opening a
+            // writer for a query-only handle.
+            if (self.tryAcquireIndexCatalogReadLease()) |lease| {
+                var pin = lease;
+                defer pin.release();
+                for (self.core.index_manager.dense_indexes.items) |*entry| {
+                    if (entry.native_physical_v2 and entry.index.servingCheckpointDue()) {
+                        scheduleNativeProjectionMaintenance(self.async_context);
+                        break;
+                    }
+                }
+            } else scheduleNativeProjectionMaintenance(self.async_context);
+        }
         if (self.local_execution.optional_runtime_workers_enabled)
             self.group_source_owner.start(.{ .ptr = self, .runtime = self.backend_runtime, .run = runLocalGroupSourceSlice });
     }
@@ -76490,7 +76507,18 @@ fn nativeProjectionMaintenanceRound(ctx: *AsyncContext) !bool {
         if (entry.index.stats().active_count != expected) continue;
         const sequence = entry.index.experimentalPostingDurableAppliedSequence() orelse continue;
         if (manager.vectorBlockReadyForDenseEntryAtSequence(entry, sequence, expected) and
-            checkpoint.status == .clean) continue;
+            checkpoint.status == .clean)
+        {
+            if (entry.native_physical_v2 and !manager.repairUnavailable(entry.config.name) and entry.index.servingCheckpointDue()) {
+                if (!entry.apply_mutex.tryLock()) {
+                    pending = true;
+                    continue;
+                }
+                defer entry.apply_mutex.unlock();
+                if (try entry.index.advanceServingCheckpoint()) pending = true;
+            }
+            continue;
+        }
         _ = try manager.publishVectorBlockBaseForEntryOnlineReported(entry, .{
             // Ordinary finite loads wait for a stable tip instead of building
             // a new corpus projection after each small foreground batch.

@@ -3000,7 +3000,7 @@ const ExperimentalPostingReadState = struct {
 
     fn leafScanViewDiagnosed(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
         const directory = (try self.resolveLeafScanDirectory(posting_id)) orelse {
-            reason.* = if (self.walShadowsLeafScan(posting_id)) .wal else if (self.quantized_directory == null) .no_directory else .delta;
+            reason.* = if (self.walShadowsLeafScan(posting_id)) .wal else if (self.latest_leaf_delta.contains(posting_id)) .delta else if (self.quantized_directory == null) .no_directory else .delta;
             return null;
         };
         const view = (try directory.get(posting_id)) orelse {
@@ -3018,6 +3018,13 @@ const ExperimentalPostingReadState = struct {
         if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return directory;
         if (!try self.leafScanEntryUnmodified(posting_id)) return null;
         return if (self.quantized_directory) |*directory| directory else null;
+    }
+
+    fn servingCheckpointDue(self: *const ExperimentalPostingReadState, wal_bytes: u64) bool {
+        if (wal_bytes < managedPostingIdleCheckpointWalBytes or self.obsolete_delta_scan_bytes == 0) return false;
+        var total_bytes: u64 = 0;
+        for (self.retained_segments) |segment| total_bytes +|= segment.bytes().len;
+        return shouldCompactObsoletePostingScans(total_bytes, self.obsolete_delta_scan_bytes);
     }
 
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
@@ -5057,7 +5064,8 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
-            if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
+            if ((self.kind == .full and value.result.segment_len >= managedPostingIdleCheckpointWalBytes) or
+                @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
                 const readers_started_ns = nowNs();
@@ -10438,6 +10446,33 @@ pub const HBCIndex = struct {
         });
     }
 
+    /// Admission hint from the immutable serving generation. Checking both
+    /// recovered mutations and dead scan rows keeps small healthy chains on
+    /// their ordinary idle policy. This never affects queryability.
+    pub fn servingCheckpointDue(self: *HBCIndex) bool {
+        if (!self.experimentalPostingWalAuthoritative() or self.generationRepairPending()) return false;
+        const generation = self.retainCurrentExperimentalPostingReadGeneration() orelse return false;
+        defer generation.release();
+        const root = experimentalPostingRootState(generation) orelse return false;
+        return root.servingCheckpointDue(generation.wal_committed_bytes.load(.acquire));
+    }
+
+    /// Caller owns the index apply mutex. Share the normal checkpoint slot,
+    /// budget, and foreground-yield policy. Never wait for file construction.
+    pub fn advanceServingCheckpoint(self: *HBCIndex) !bool {
+        if (!self.servingCheckpointDue()) return false;
+        if (self.write_session_depth != 0 or self.experimental_posting_capture_enabled or
+            self.experimental_posting_maintenance_capture_active) return true;
+        if (self.experimentalPostingCheckpointBuildPresent()) {
+            _ = try self.publishReadyExperimentalPostingCheckpointForRecovery();
+        } else {
+            if (self.experimental_posting_write_store == null)
+                self.experimental_posting_write_store = try self.openExperimentalPostingStore();
+            _ = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
+        }
+        return self.servingCheckpointDue();
+    }
+
     fn maintainExperimentalPostingCheckpoint(
         self: *HBCIndex,
         posting_store: *posting_segment_store_mod.Store,
@@ -10493,6 +10528,9 @@ pub const HBCIndex = struct {
                 _ = try self.publishExperimentalPostingCheckpoint(posting_store.covered_source_sequence);
             }
         }
+        if (posting_store.wal_committed_bytes >= managedPostingIdleCheckpointWalBytes and
+            !self.experimentalPostingCheckpointBuildPresent() and self.servingCheckpointDue())
+            _ = try self.startExperimentalPostingCheckpointBuild(posting_store, null);
     }
 
     /// Starts or publishes opportunistic posting compaction at an explicit
@@ -27120,6 +27158,9 @@ test "immutable posting delta embeds exact centroid replacements" {
     try std.testing.expectError(error.InvalidQuantizedDirectory, current.loadDeltaScanBlocks(metadata.dims, metadata.metric));
     try current.setBorrowed(id, .posting_state, null);
     try current.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+    var miss: vectorindex_search_types.NativeLeafMiss = .no_row;
+    try std.testing.expect((try current.leafScanViewDiagnosed(id, &miss)) == null);
+    try std.testing.expectEqual(vectorindex_search_types.NativeLeafMiss.wal, miss);
     try std.testing.expectEqual(@as(usize, 0), current.delta_scan_blocks.count());
     try std.testing.expectEqual(@as(u64, scan_directory_bytes + 3), current.obsolete_delta_scan_bytes);
 
@@ -27133,7 +27174,9 @@ test "immutable posting delta embeds exact centroid replacements" {
         defer alloc.destroy(mutated);
         defer mutated.deinit();
         try mutated.loadDeltaScanBlocks(metadata.dims, metadata.metric);
-        try std.testing.expectEqual(kind == .vector_metadata, (try mutated.leafScanViewIfUnmodified(id)) != null);
+        miss = .no_row;
+        try std.testing.expectEqual(kind == .vector_metadata, (try mutated.leafScanViewDiagnosed(id, &miss)) != null);
+        if (kind != .vector_metadata) try std.testing.expectEqual(vectorindex_search_types.NativeLeafMiss.delta, miss);
         const restored = try createTestExperimentalPostingReadState(alloc, &.{ base_segment, built.segment_bytes, mutation, built.segment_bytes });
         defer alloc.destroy(restored);
         defer restored.deinit();
@@ -28648,6 +28691,8 @@ test "native posting initial acceleration is distinct from later consolidation" 
     defer results.deinit();
     try std.testing.expectEqual(@as(usize, 2), results.items.items.len);
     try std.testing.expect(idx.nativePostingAccelerationPending());
+    try std.testing.expect(!idx.servingCheckpointDue());
+    try std.testing.expect(!try idx.advanceServingCheckpoint());
     try std.testing.expect(try idx.requestNativePostingAcceleration());
     idx.experimental_posting_checkpoint_build.?.awaitCompletion();
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
