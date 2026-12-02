@@ -44286,8 +44286,11 @@ test "Metal packed two-axis rotary publishes exact QKV planes across cancellatio
             var request = SplitRotaryQkvRequest{ .input = input, .token_count = rows, .hidden = hidden + 1, .head_dim = head_dim, .theta = theta, .positions = &positions };
             try std.testing.expect((try decoderRuntimeSplitRotaryQkv(&provider, request)) == null);
             request.hidden = hidden;
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_frame(runtime));
+            try beginPreparedFrame(runtime);
             active = true;
+            if (getenvBool("TERMITE_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("TERMITE_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
+                try std.testing.expect(antfly_metal_slot_mutation_needs_drain(runtime) != 0);
+            }
             break :encode (try decoderRuntimeSplitRotaryQkv(&provider, request)) orelse return error.UnexpectedNull;
         };
         defer planes.first.deinit();
