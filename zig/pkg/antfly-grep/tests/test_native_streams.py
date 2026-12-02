@@ -341,6 +341,21 @@ class NativeStreams(unittest.TestCase):
         self.assertEqual(first["parent"], pages[1]["hierarchy"]["children"]["parent"])
         self.assertEqual(pages[0]["remote_snapshot"], pages[1]["remote_snapshot"])
 
+    def test_fixed_member_hint_respects_request_budget_and_unicode_length(self):
+        for pattern, flags in [("Tuesday", ["--max-requests", "10"]), ("水", [])]:
+            self.requests.clear()
+            result = self.cli(pattern, "-F", *flags)
+            self.assertEqual(
+                result.returncode, 0 if pattern == "Tuesday" else 1, result.stderr
+            )
+            children = [
+                b["hierarchy"]["children"]
+                for method, b in self.requests
+                if method == "POST" and b.get("hierarchy", {}).get("children")
+            ]
+            self.assertTrue(children)
+            self.assertFalse(any("literal_hint" in child for child in children))
+
     def test_quiet_lexical_hit_verifies_canonical_members_and_coverage(self):
         self.parent_ids = ["earlier", "recording"]
         self.hint_parent = "recording"

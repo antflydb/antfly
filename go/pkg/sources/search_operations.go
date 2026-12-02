@@ -152,7 +152,7 @@ func (p *Publisher) ProcessingJob(ctx context.Context, source management.Source,
 	return DecodeProcessingJob(raw)
 }
 func (b localManagement) PreviewProcessing(ctx context.Context, id string, input management.ProcessingPreset) (management.ProcessingPreview, error) {
-	source, err := b.GetSource(ctx, id)
+	source, err := b.configuredSource(id)
 	if err != nil {
 		return management.ProcessingPreview{}, err
 	}

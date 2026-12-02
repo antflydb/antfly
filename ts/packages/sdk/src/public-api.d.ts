@@ -14717,14 +14717,14 @@ export interface components {
              * @enum {string}
              */
             level: "unit" | "member";
+            /** @description Producer name; required for member traversal and omitted for unit traversal. */
+            artifact?: string;
             /** @description Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal. */
             literal_hint?: {
                 index: string;
                 field: string;
                 contains: string;
             };
-            /** @description Producer name; required for member traversal and omitted for unit traversal. */
-            artifact?: string;
         };
         /**
          * @description The required public order for sequential hierarchy traversal. Specify

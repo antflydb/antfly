@@ -10713,6 +10713,10 @@ components:
       required: [parent, level]
       not:
         anyOf:
+          - required: [literal_hint]
+            properties:
+              level:
+                enum: [unit]
           - required: [artifact]
             properties:
               level:
@@ -10743,6 +10747,10 @@ components:
             Scalar member payloads are returned as {"$": value} in _source so
             every query hit retains an object-shaped projection. Continuation
             requires the remote_snapshot returned with the first page.
+        artifact:
+          type: string
+          minLength: 1
+          description: Producer name; required for member traversal and omitted for unit traversal.
         literal_hint:
           type: object
           additionalProperties: false
@@ -10752,10 +10760,6 @@ components:
             index: {type: string, minLength: 1, maxLength: 256}
             field: {type: string, minLength: 1, maxLength: 256}
             contains: {type: string, minLength: 3, maxLength: 4096}
-        artifact:
-          type: string
-          minLength: 1
-          description: Producer name; required for member traversal and omitted for unit traversal.
 
     HierarchyChildrenOrderBy:
       type: array

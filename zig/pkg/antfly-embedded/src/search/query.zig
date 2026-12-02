@@ -2923,6 +2923,54 @@ pub fn executeFilterBitmap(
     return result;
 }
 
+/// Probe a substring dictionary only while all matching term postings fit the
+/// caller's budget. Charge document frequencies before opening posting lists,
+/// including duplicates and tombstones. A broad prefix returns no proof.
+pub fn boundedPrefixDocs(
+    alloc: Allocator,
+    snap: *const index_mod.IndexSnapshot,
+    field: []const u8,
+    prefix: []const u8,
+    control: ExecutionControl,
+    buffer: []u32,
+) !?[]const u32 {
+    var remaining = buffer.len;
+    var count: usize = 0;
+    var offset: u32 = 0;
+    for (snap.segments, 0..) |*physical, ordinal| {
+        try control.check();
+        const next_offset = try std.math.add(u32, offset, physical.reader.doc_count);
+        defer offset = next_offset;
+        if (physical.liveDocCount() == 0) continue;
+        var lease = try snap.leaseSegment(ordinal);
+        defer lease.deinit();
+        var dictionary = (try lease.entry.reader.invertedIndexScoped(alloc, field)) orelse continue;
+        defer dictionary.deinit();
+        var terms = try dictionary.rangeTermIterator(prefix, null);
+        defer terms.deinit();
+        terms.setControl(control);
+        var local = roaring.RoaringBitmap.init(alloc);
+        defer local.deinit();
+        while (try terms.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry.term, prefix)) break;
+            const frequency = entry.result.docFreq();
+            if (frequency > remaining) return null;
+            remaining -= frequency;
+            try unionTermEntry(alloc, &local, entry, control);
+        }
+        lease.entry.shared.lockDeletionShared();
+        defer lease.entry.shared.unlockDeletionShared();
+        if (lease.entry.shared.deleted) |d| local.andNotWith(&d);
+        var docs = local.iterator();
+        while (docs.next()) |id| {
+            if (count == buffer.len or id >= physical.reader.doc_count) return error.InvalidData;
+            buffer[count] = offset + id;
+            count += 1;
+        }
+    }
+    return buffer[0..count];
+}
+
 /// Count filter matches that also occur in a global document bitmap. Memory is
 /// bounded by one segment posting bitmap rather than global posting cardinality.
 pub fn countFilterIntersection(
@@ -3594,6 +3642,11 @@ test "prefix filter" {
     try testing.expect(bm.contains(0));
     try testing.expect(bm.contains(1));
     try testing.expect(!bm.contains(2));
+
+    var ids: [2]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, (try boundedPrefixDocs(alloc, snap, "body", "app", .{}, &ids)).?);
+    try testing.expect(try boundedPrefixDocs(alloc, snap, "body", "app", .{}, ids[0..1]) == null);
+    try testing.expectEqual(@as(usize, 0), (try boundedPrefixDocs(alloc, snap, "body", "absent", .{}, &ids)).?.len);
 }
 
 test "prefix filter seeks late range in large term dictionary" {

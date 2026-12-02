@@ -3034,7 +3034,13 @@ pub const MemberLiteralHint = struct {
     contains: []const u8,
 
     pub fn valid(self: @This()) bool {
-        return self.index.len > 0 and self.index.len <= 256 and self.field.len > 0 and self.field.len <= 256 and self.contains.len >= 3 and self.contains.len <= 4096;
+        return validLength(self.index, 1, 256) and validLength(self.field, 1, 256) and validLength(self.contains, 3, 4096);
+    }
+
+    fn validLength(value: []const u8, min: usize, max: usize) bool {
+        if (value.len < min or value.len > max * 4) return false;
+        const length = std.unicode.utf8CountCodepoints(value) catch return false;
+        return length >= min and length <= max;
     }
 };
 pub const HierarchyChildrenRequest = struct {

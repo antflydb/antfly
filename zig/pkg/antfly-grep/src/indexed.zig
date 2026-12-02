@@ -281,9 +281,13 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     var parents = Fetch{ .table = parent_table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = filter, .http = http, .fields = try record_view.parentFields(a, table.fields.?) };
     defer search.summary.index_requests += parents.summary.index_requests;
     var children = Fetch{ .table = table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = null, .http = http, .fields = try tableProjectionFields(a, search.options, table) };
-    if (search.options.fixed and canPrune(search.options) and search.options.ask == null and stream.index != null and !std.mem.eql(u8, stream.field, "$")) {
+    const finite_requests = search.options.max_requests_explicit and search.options.max_requests != std.math.maxInt(usize);
+    if (!finite_requests and search.options.fixed and canPrune(search.options) and search.options.ask == null and stream.index != null and !std.mem.eql(u8, stream.field, "$")) {
         if (try search.matcher.requiredLiterals(a)) |literals| {
-            if (literals.len == 1 and literals[0].len <= 4096 and std.unicode.utf8ValidateSlice(literals[0])) children.member_literal = literals[0];
+            if (literals.len == 1 and literals[0].len <= 4096 * 4) {
+                const chars = std.unicode.utf8CountCodepoints(literals[0]) catch 0;
+                if (chars >= 3 and chars <= 4096) children.member_literal = literals[0];
+            }
         }
     }
     defer search.summary.index_requests += children.summary.index_requests;

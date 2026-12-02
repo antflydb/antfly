@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/antflydb/antfly/go/pkg/sources/management"
@@ -90,8 +91,16 @@ func applySubstringFields(next map[string]any, fields []string) (SubstringSchema
 	if len(plan.ChangedFields) > 0 {
 		slices.Sort(plan.ChangedFields)
 		// The public schema update endpoint assigns the next version.
-		if version, ok := next["version"].(json.Number); ok {
-			plan.IfMatch = fmt.Sprintf(`"schema-%s"`, version)
+		if raw, exists := next["version"]; exists {
+			version, ok := raw.(json.Number)
+			if !ok {
+				return SubstringSchemaPlan{}, fmt.Errorf("table schema version must be an unsigned 32-bit integer")
+			}
+			n, err := strconv.ParseUint(version.String(), 10, 32)
+			if err != nil {
+				return SubstringSchemaPlan{}, fmt.Errorf("invalid table schema version: %w", err)
+			}
+			plan.IfMatch = fmt.Sprintf(`"schema-%d"`, n)
 		}
 		delete(next, "version")
 		plan.Schema = next
@@ -290,6 +299,11 @@ func PreviewTableSubstringSchema(raw []byte, fields []string) (SubstringSchemaPl
 	dec.UseNumber()
 	if err := dec.Decode(&tableInfo); err != nil {
 		return SubstringSchemaPlan{}, err
+	}
+	// The native schema endpoint treats an omitted generation as version zero.
+	// A change planned against an existing table always needs its strong ETag.
+	if _, exists := tableInfo.Schema["version"]; !exists && tableInfo.Schema != nil {
+		tableInfo.Schema["version"] = json.Number("0")
 	}
 	plan, err := applySubstringFields(tableInfo.Schema, fields)
 	if err != nil {
