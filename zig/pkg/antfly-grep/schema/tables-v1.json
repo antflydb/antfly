@@ -311,9 +311,23 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 256,
-            "pattern": "^[^.\\x00\\r\\n]+(?:\\.[^.\\x00\\r\\n]+)*$"
+            "pattern": "^[^.\\u0000\\r\\n]+(?:\\.[^.\\u0000\\r\\n]+)*$"
           },
           "description": "Member paths relative to location_field. Omit to return the complete location."
+        }
+      },
+      "dependentSchemas": {
+        "location_projection": {
+          "required": [
+            "artifact"
+          ],
+          "properties": {
+            "field": {
+              "not": {
+                "const": "$"
+              }
+            }
+          }
         }
       }
     },

@@ -231,9 +231,8 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     var member_size = max_size;
     while (!search.stopped()) {
         const page = try parents.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = parent_size });
-        parent_size = nextPageSize(page, config, max_size);
         defer page.deinit(search.a);
-        const result = try responseResult(page.parsed.value);
+        const result = page.result;
         const cut = try document.string(result, "remote_snapshot");
         if (cut.len == 0 or (snapshot != null and !std.mem.eql(u8, snapshot.?, cut))) return error.IndexSnapshotChanged;
         const hits = document.at(result, "hits.hits") orelse return error.InvalidIndexResponse;
@@ -270,9 +269,8 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
             var child_cursor: ?[]const std.json.Value = null;
             while (!search.stopped()) {
                 const members = try children.load(.{ .cursor = child_cursor, .snapshot = cut, .page_size = member_size });
-                member_size = nextPageSize(members, config, max_size);
                 defer members.deinit(search.a);
-                const response = try responseResult(members.parsed.value);
+                const response = members.result;
                 if (!std.mem.eql(u8, cut, try document.string(response, "remote_snapshot"))) return error.IndexSnapshotChanged;
                 const rows = document.at(response, "hits.hits") orelse return error.InvalidIndexResponse;
                 if (rows != .array or rows.array.items.len > members.page_size) return error.InvalidIndexResponse;
@@ -322,7 +320,11 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
                     doc.path = try std.fmt.allocPrint(members.arena.allocator(), "{s}::{s}{s}/{s}", .{ doc.path, stream.name, if (stream.generated) "[generated]" else "", id });
                     search.indexDocument(doc) catch |err| try search.reportError(doc.path, err);
                 }
-                if (rows.array.items.len < members.page_size) break;
+                // A short final page says nothing about the cost of a full page
+                // in the next parent batch. Keep the last accepted limit.
+                member_size = members.page_size;
+                if (rows.array.items.len < member_size) break;
+                member_size = nextPageSize(members, config, max_size);
                 var fresh = std.heap.ArenaAllocator.init(search.a);
                 errdefer fresh.deinit();
                 child_cursor = (try std.json.parseFromSlice([]const std.json.Value, fresh.allocator(), try std.json.Stringify.valueAlloc(members.arena.allocator(), previous orelse return error.InvalidIndexCursor, .{}), .{ .allocate = .alloc_always })).value;
@@ -331,6 +333,7 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
             }
         }
         if (hits.array.items.len < page.page_size) return;
+        parent_size = nextPageSize(page, config, max_size);
         const last = hits.array.items[hits.array.items.len - 1];
         const sort = document.field(last, "_sort") orelse return error.InvalidIndexCursor;
         if (sort != .array or sort.array.items.len != 1 or sort.array.items[0] != .string) return error.InvalidIndexCursor;
@@ -352,12 +355,13 @@ fn nextPageSize(page: *const Page, config: Config, maximum: usize) usize {
         return @min(maximum, page.page_size * 2);
     return page.page_size;
 }
-fn responseResult(value: std.json.Value) !std.json.Value {
-    const responses = document.field(value, "responses") orelse return error.InvalidIndexResponse;
-    if (responses != .array or responses.array.items.len != 1) return error.InvalidIndexResponse;
-    const result = responses.array.items[0];
-    if (document.field(result, "error") != null) return error.IndexQueryFailed;
-    return result;
+fn queryConflict(snapshot: ?[]const u8, failure: ?std.json.Value) anyerror {
+    if (snapshot != null) {
+        // Older servers may report only the status for a stale cut.
+        const code = failure orelse return error.IndexSnapshotExpired;
+        if (code == .null or (code == .string and std.mem.eql(u8, code.string, "retained_query_snapshot_unavailable"))) return error.IndexSnapshotExpired;
+    }
+    return error.IndexQueryFailed;
 }
 
 fn readinessRevision(value: ?std.json.Value) !u64 {
@@ -720,17 +724,8 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
         pending = false;
         defer loaded.deinit(search.a);
         const a = loaded.arena.allocator();
-        const parsed = loaded.parsed;
         page_size = loaded.page_size;
-        const responses = document.field(parsed.value, "responses") orelse return error.InvalidIndexResponse;
-        if (responses != .array or responses.array.items.len != 1) return error.InvalidIndexResponse;
-        const result = responses.array.items[0];
-        const status = document.integer(document.field(result, "status")) orelse return error.InvalidIndexResponse;
-        // The public multi-query envelope may carry a per-table failure in an
-        // HTTP 200 response. Preserve the same diagnostics as HTTP failures.
-        if (status == 401 or status == 403) return error.IndexAuthorizationFailed;
-        if (status == 409) return error.IndexSnapshotExpired;
-        if (status < 200 or status >= 300 or document.field(result, "error") != null and document.field(result, "error").? != .null) return error.IndexQueryFailed;
+        const result = loaded.result;
         const current_snapshot = try document.string(result, "remote_snapshot");
         if (current_snapshot.len == 0 or (snapshot != null and !std.mem.eql(u8, snapshot.?, current_snapshot))) return error.IndexSnapshotChanged;
         const hits = document.field(document.field(result, "hits") orelse return error.InvalidIndexResponse, "hits") orelse return error.InvalidIndexResponse;
@@ -1206,7 +1201,7 @@ const Page = struct {
     response: ?httpx.Response = null,
     memory: @import("antfly_regex").Budget,
     arena: std.heap.ArenaAllocator,
-    parsed: struct { value: std.json.Value },
+    result: std.json.Value,
     page_size: usize,
     fn retain(self: *Page) void {
         _ = self.references.fetchAdd(1, .monotonic);
@@ -1325,7 +1320,7 @@ const Fetch = struct {
         const page_size = &size;
         resize: while (true) {
             const page = try self.a.create(Page);
-            page.* = .{ .memory = .{ .backing = self.a, .limit = self.config.max_page_memory }, .arena = undefined, .parsed = undefined, .page_size = undefined };
+            page.* = .{ .memory = .{ .backing = self.a, .limit = self.config.max_page_memory }, .arena = undefined, .result = undefined, .page_size = undefined };
             page.arena = std.heap.ArenaAllocator.init(page.memory.allocator());
             var retained = false;
             defer if (!retained) page.deinit(self.a);
@@ -1347,7 +1342,7 @@ const Fetch = struct {
             const body = if (self.artifact_parents) |parents| try std.json.Stringify.valueAlloc(a, .{ .hierarchy = .{ .children = .{ .parent = .{ .level = "source", .ids = parents }, .level = "member", .artifact = self.table.selected_stream.?.artifact.? } }, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = [_]struct { field: []const u8, desc: bool }{.{ .field = "_hierarchy.position", .desc = false }}, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false }) else try std.json.Stringify.valueAlloc(a, .{ .full_text_index = full_text_index, .hierarchy = hierarchy, .full_text_search = if (artifact) try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}) else null, .select = selected, .query = if (artifact) @as(?std.json.Value, null) else self.text_query orelse try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"match_all\":{}}", .{}), .execution = if (self.ordered) @as(?Execution, self.config.execution) else null, .filter_query = self.filter, .fields = if (root_text) @as(?[]const []const u8, null) else source_fields.items, .order_by = if (self.ordered) @as(?[1]struct { field: []const u8, desc: bool }, .{.{ .field = "_id", .desc = false }}) else null, .limit = page_size.*, .search_after = request.cursor, .remote_snapshot = request.snapshot, .timeout_ms = self.options.timeout_ms }, .{ .emit_null_optional_fields = false });
             var refreshed = false;
             var attempt: usize = 0;
-            const parsed = retry: while (true) {
+            page.result = retry: while (true) {
                 if (self.stopped()) return error.Canceled;
                 if (self.valid_until) |until| if (std.Io.Clock.real.now(self.io).toSeconds() >= until) return error.SourceNotSearchable;
                 if (!Limits.reserve(&self.limits.requests, 1, self.options.max_requests)) return error.RequestBudgetExceeded;
@@ -1366,7 +1361,7 @@ const Fetch = struct {
                     };
                 }
                 var response = self.http.post(self.url, .{ .borrowed_body = body, .headers = headers.items, .timeout_ms = self.options.timeout_ms, .max_response_size = self.config.max_response_bytes, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .cancellation = httpx.CancellationToken.fromCallback(self, Fetch.cancelled) }) catch |err| {
-                    if (self.options.trace) std.debug.print("antfly-grep: indexed query request={d} parents={d} limit={d} continued={} transport={s}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.cursor != null, @errorName(err) });
+                    if (self.options.trace) std.debug.print("antfly-grep: indexed query requests_total={d} parents={d} limit={d} continued={} transport={s}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.snapshot != null, @errorName(err) });
                     if (self.ordered and err == error.ResponseTooLarge and page_size.* > 1) {
                         page_size.* = @max(1, page_size.* / 2);
                         continue :resize;
@@ -1379,7 +1374,7 @@ const Fetch = struct {
                 var transferred = false;
                 defer if (!transferred) response.deinit();
                 const status = response.status.code;
-                if (self.options.trace) std.debug.print("antfly-grep: indexed query request={d} parents={d} limit={d} continued={} http={d} bytes={d}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.cursor != null, status, if (response.body) |bytes| bytes.len else 0 });
+                if (self.options.trace) std.debug.print("antfly-grep: indexed query requests_total={d} parents={d} limit={d} continued={} http={d} bytes={d}\n", .{ self.limits.requests.load(.monotonic), if (self.artifact_parents) |ids| ids.len else 0, size, request.snapshot != null, status, if (response.body) |bytes| bytes.len else 0 });
                 if ((status == 400 or status == 422) and conditional) {
                     // Older servers may reject unsupported expressions. Retry
                     // ordinary source fields once without changing filters.
@@ -1395,7 +1390,10 @@ const Fetch = struct {
                     if (response.header("x-antfly-source-publication")) |fence| if (std.mem.eql(u8, fence, "changed")) return error.SourcePublicationChanged;
                     if (response.header("x-antfly-source-access")) |proof| if (std.mem.eql(u8, proof, "changed")) return error.CloudSourceAccessChanged;
                     if (response.header("x-antfly-source-state") != null) return error.SourceNotSearchable;
-                    return error.IndexSnapshotExpired;
+                    const raw = response.body orelse return queryConflict(request.snapshot, null);
+                    memory.limit = self.config.max_page_memory -| raw.len;
+                    const detail = @import("borrowed_json.zig").parse(a, raw) catch return queryConflict(request.snapshot, null);
+                    return queryConflict(request.snapshot, document.field(detail, "error"));
                 }
                 if (status == 401 and !refreshed) if (self.options.cloud_session) |session| {
                     refreshed = true;
@@ -1433,17 +1431,17 @@ const Fetch = struct {
                     }
                     return if (memory.denied) error.IndexPageMemoryExceeded else err;
                 };
-                const decoded: @FieldType(Page, "parsed") = .{ .value = value };
-                const envelope = document.field(decoded.value, "responses") orelse return error.InvalidIndexResponse;
+                const envelope = document.field(value, "responses") orelse return error.InvalidIndexResponse;
                 if (envelope != .array or envelope.array.items.len != 1) return error.InvalidIndexResponse;
-                const result_status = document.integer(document.field(envelope.array.items[0], "status")) orelse return error.InvalidIndexResponse;
+                const result = envelope.array.items[0];
+                const result_status = document.integer(document.field(result, "status")) orelse return error.InvalidIndexResponse;
                 if (self.options.trace and result_status != 200) std.debug.print("antfly-grep: indexed query response status={d}\n", .{result_status});
                 if ((result_status == 400 or result_status == 422) and conditional) {
                     self.limits.select_unsupported.store(true, .release);
                     continue :resize;
                 }
                 if (conditional and result_status >= 200 and result_status < 300) {
-                    const rows = document.at(envelope.array.items[0], "hits.hits");
+                    const rows = document.at(result, "hits.hits");
                     if (rows) |list| if (list == .array) for (list.array.items) |hit| {
                         const computed = document.field(hit, "_computed");
                         const complete = if (computed) |map| for (selected.?.object.keys()) |alias| {
@@ -1468,19 +1466,20 @@ const Fetch = struct {
                     attempt += 1;
                     continue;
                 }
-                if (result_status == 409 and request.snapshot != null) return error.IndexSnapshotExpired;
+                if (result_status == 401 or result_status == 403) return error.IndexAuthorizationFailed;
+                const failure = document.field(result, "error");
+                if (result_status == 409) return queryConflict(request.snapshot, failure);
                 if (result_status == 503) return error.IndexTemporarilyUnavailable;
+                if (result_status < 200 or result_status >= 300 or (failure != null and failure.? != .null)) return error.IndexQueryFailed;
                 if (request.snapshot == null and self.options.sourced()) {
-                    const result = envelope.array.items[0];
                     const pinned = try document.string(result, "remote_snapshot");
                     if (result_status != 200 or pinned.len == 0) return error.InvalidIndexResponse;
                     try @import("catalog.zig").validatePublication(a, self.io, self.options, self.config.endpoint, self.table);
                 }
                 page.response = response;
                 transferred = true;
-                break :retry decoded;
+                break :retry result;
             };
-            page.parsed = parsed;
             page.page_size = size;
             retained = true;
             return page;
@@ -1797,12 +1796,7 @@ fn AssetResolver(comptime SearchType: type) type {
             const page = if (borrowed) self.materialized.?.page else try fetch.load(.{ .cursor = null, .snapshot = null, .page_size = 1 });
             var transferred = false;
             defer if (!borrowed and !transferred) page.deinit(self.search.a);
-            const responses = document.field(page.parsed.value, "responses") orelse return error.InvalidIndexResponse;
-            if (responses != .array or responses.array.items.len != 1) return error.InvalidIndexResponse;
-            const result = responses.array.items[0];
-            const status = document.integer(document.field(result, "status")) orelse return error.InvalidIndexResponse;
-            if (status == 401 or status == 403) return error.IndexAuthorizationFailed;
-            if (status < 200 or status >= 300 or document.field(result, "error") != null and document.field(result, "error").? != .null) return error.IndexQueryFailed;
+            const result = page.result;
             const hits = document.field(result, "hits") orelse return error.InvalidIndexResponse;
             const list = document.field(hits, "hits") orelse return error.InvalidIndexResponse;
             if (list != .array or (!borrowed and list.array.items.len != 1)) return error.IndexAuthorizationFailed;

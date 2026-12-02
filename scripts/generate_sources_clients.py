@@ -188,7 +188,14 @@ if __name__ == "__main__":
         # Local table bindings can narrow the displayed artifact location
         # without changing a source's published retrieval declaration.
         if path.name == "tables-v1.json":
-            data["$defs"]["SearchStream"]["properties"]["location_projection"] = {
+            stream = data["$defs"]["SearchStream"]
+            stream["dependentSchemas"] = {
+                "location_projection": {
+                    "required": ["artifact"],
+                    "properties": {"field": {"not": {"const": "$"}}},
+                }
+            }
+            stream["properties"]["location_projection"] = {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 64,
@@ -196,7 +203,7 @@ if __name__ == "__main__":
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 256,
-                    "pattern": r"^[^.\x00\r\n]+(?:\.[^.\x00\r\n]+)*$",
+                    "pattern": r"^[^.\u0000\r\n]+(?:\.[^.\u0000\r\n]+)*$",
                 },
                 "description": "Member paths relative to location_field. Omit to return the complete location.",
             }

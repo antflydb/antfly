@@ -56,9 +56,10 @@ pub fn validate(fields: Fields, streams: []const Stream) !void {
         }
 
         if (declared.location_projection) |projection| {
+            if (declared.artifact == null or std.mem.eql(u8, declared.field, "$")) return error.InvalidArtifactStream;
             if (projection.len == 0 or projection.len > 64) return error.InvalidArtifactStream;
             for (projection) |field| {
-                if (field.len == 0 or field.len > 256 or std.mem.indexOfAny(u8, field, "\x00\r\n") != null) return error.InvalidArtifactStream;
+                if (field.len == 0 or (std.unicode.utf8CountCodepoints(field) catch return error.InvalidArtifactStream) > 256 or std.mem.indexOfAny(u8, field, "\x00\r\n") != null) return error.InvalidArtifactStream;
                 var path = std.mem.splitScalar(u8, field, '.');
                 while (path.next()) |segment| if (segment.len == 0) return error.InvalidArtifactStream;
             }
@@ -135,6 +136,24 @@ test "versioned stream adapters preserve exact text and exclude semantic media" 
     const media_stream: Stream = .{ .name = "image", .resource_field = "content.resource", .retrieval = .{ .semantic = .null } };
     try std.testing.expect(exact(media_stream) == null);
     try validate(.{}, &.{ text_stream, media_stream });
+}
+
+test "location projections require an object artifact and valid relative paths" {
+    var stream: Stream = .{ .name = "page", .location_projection = &.{"coords.start"} };
+    try std.testing.expectError(error.InvalidArtifactStream, validate(.{}, &.{stream}));
+    stream.artifact = "pages";
+    stream.index = "pages_text";
+    stream.field = "$";
+    try std.testing.expectError(error.InvalidArtifactStream, validate(.{}, &.{stream}));
+    stream.field = "text";
+    const too_long: [257]u8 = @splat('a');
+    for ([_][]const u8{ "", ".page", "coords.", "coords..start", "a\nb", &too_long }) |invalid| {
+        stream.location_projection = &.{invalid};
+        try std.testing.expectError(error.InvalidArtifactStream, validate(.{}, &.{stream}));
+    }
+    const unicode_path: [256][2]u8 = @splat("é".*);
+    stream.location_projection = &.{ std.mem.asBytes(&unicode_path), "coords.start" };
+    try validate(.{}, &.{stream});
 }
 
 test "raw text asset projections use the native scalar envelope" {

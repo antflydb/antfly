@@ -2209,6 +2209,7 @@ pub const AntflyApiHandler = struct {
 
     fn respondQueryOperationalError(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
         const normalized = http_server_mod.normalizeQueryOperationalError(err) orelse return null;
+        if (normalized == error.RetainedQuerySnapshotUnavailable) return try respondJsonErrorBody(ctx, 409, public_table_http.retained_snapshot_unavailable_body);
         var response = switch (normalized) {
             error.QueryEmbeddingInputTooLarge => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 413, "query_embedding_input_too_large", "query embedding input too large", false),
             error.InferenceAttributionDenied => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),

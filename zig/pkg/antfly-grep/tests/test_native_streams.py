@@ -40,16 +40,36 @@ class NativeStreams(unittest.TestCase):
         self.index_timestamp = {"indexed_at": 1793740000}
         self.wrong_field = False
         self.requests = []
+        self.parent_ids = ["recording"]
         self.readers = ["user:self"]
         owner = self
+
+        def project(records, body):
+            if "fields" not in body:
+                return
+            for row in records:
+                projected = {}
+                for path in body["fields"]:
+                    value = row["_source"]
+                    parts = path.split(".")
+                    for part in parts:
+                        if not isinstance(value, dict) or part not in value:
+                            break
+                        value = value[part]
+                    else:
+                        target = projected
+                        for part in parts[:-1]:
+                            target = target.setdefault(part, {})
+                        target[parts[-1]] = value
+                row["_source"] = projected
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
 
-            def reply(self, body):
+            def reply(self, body, status=200):
                 raw = json.dumps(body).encode()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -108,17 +128,12 @@ class NativeStreams(unittest.TestCase):
                     parent["content"] = {"resource": {"type": "source"}}
                 children = body.get("hierarchy", {}).get("children")
                 if children is None:
-                    records = (
-                        []
-                        if body.get("search_after")
-                        else [
-                            {
-                                "_id": "recording",
-                                "_sort": ["recording"],
-                                "_source": parent,
-                            }
-                        ]
-                    )
+                    after = (body.get("search_after") or [""])[0]
+                    records = [
+                        {"_id": key, "_sort": [key], "_source": parent}
+                        for key in owner.parent_ids
+                        if key > after
+                    ][: body["limit"]]
                     query = json.dumps(body.get("query"))
                     if (
                         owner.binary
@@ -126,22 +141,7 @@ class NativeStreams(unittest.TestCase):
                         and "content.resource.type" not in query
                     ):
                         records = []
-                    if "fields" in body:
-                        projected = {}
-                        for path in body["fields"]:
-                            value = parent
-                            parts = path.split(".")
-                            for part in parts:
-                                if not isinstance(value, dict) or part not in value:
-                                    break
-                                value = value[part]
-                            else:
-                                target = projected
-                                for part in parts[:-1]:
-                                    target = target.setdefault(part, {})
-                                target[parts[-1]] = value
-                        for row in records:
-                            row["_source"] = projected
+                    project(records, body)
                     self.reply(
                         {
                             "responses": [
@@ -188,6 +188,7 @@ class NativeStreams(unittest.TestCase):
                 if artifact == "summary":
                     records = records[:1]
                     records[0]["_source"] = {"$": "Tuesday summary"}
+                project(records, body)
                 cursor = body.get("search_after")
                 start = int(cursor[1].split("-")[-1]) + 1 if cursor else 0
                 self.reply(
@@ -291,7 +292,7 @@ class NativeStreams(unittest.TestCase):
             )
         )
 
-    def test_expired_member_snapshot_stops_without_recapturing(self):
+    def test_member_query_errors_stop_without_recapturing(self):
         handler = self.server.RequestHandlerClass
         original = handler.do_POST
         requests = []
@@ -302,34 +303,37 @@ class NativeStreams(unittest.TestCase):
             requests.append(body)
             if body.get("hierarchy", {}).get("children"):
                 self.assertEqual(body["remote_snapshot"], "retained-1")
-                request.reply(
-                    {
-                        "responses": [
-                            {
-                                "status": 409,
-                                "error": "retained_query_snapshot_unavailable",
-                            }
-                        ]
-                    }
-                )
+                if enveloped:
+                    request.reply({"responses": [{"status": status, "error": code}]})
+                else:
+                    request.reply({"error": code}, status)
                 return
             request.rfile = io.BytesIO(raw)
             return original(request)
 
         handler.do_POST = post
-        result = self.run_grep("absent")
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("IndexSnapshotExpired", result.stderr)
-        self.assertFalse(
-            json.loads(result.stdout.splitlines()[-1])["stats"]["scan_complete"]
-        )
-        self.assertEqual(len(requests), 2)
+        for enveloped in (True, False):
+            for status, code, expected in (
+                (409, "retained_query_snapshot_unavailable", "IndexSnapshotExpired"),
+                (409, "document_artifact_publication_failed", "IndexQueryFailed"),
+                (403, "forbidden", "IndexAuthorizationFailed"),
+            ):
+                with self.subTest(enveloped=enveloped, code=code):
+                    requests.clear()
+                    result = self.run_grep("absent")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertFalse(
+                        json.loads(result.stdout.splitlines()[-1])["stats"][
+                            "scan_complete"
+                        ]
+                    )
+                    self.assertEqual(len(requests), 2)
 
     def test_location_projection_preserves_member_location(self):
         cfg = json.loads(self.config.read_text())
         cfg["tables"][0]["streams"][0]["location_projection"] = [
             "start_time_ms",
-            "end_time_ms",
         ]
         self.config.write_text(json.dumps(cfg))
         result = self.run_grep("Tuesday")
@@ -343,12 +347,18 @@ class NativeStreams(unittest.TestCase):
         for body in children:
             self.assertEqual(
                 body["fields"],
-                ["text", "provenance.start_time_ms", "provenance.end_time_ms"],
+                ["text", "provenance.start_time_ms"],
             )
-        self.assertIn('"start_time_ms"', result.stdout)
+        locations = [
+            row["source"]["location"]
+            for row in map(json.loads, result.stdout.splitlines())
+            if row["type"] == "match"
+        ]
+        self.assertEqual(locations, [{"start_time_ms": 0}, {"start_time_ms": 2000}])
 
     def test_member_cursor_keeps_negotiated_page_size(self):
         cfg = json.loads(self.config.read_text())
+        self.parent_ids = [f"recording-{n}" for n in range(9)]
         cfg.update(page_size=8, max_response_bytes=4096)
         self.config.write_text(json.dumps(cfg))
         handler = self.server.RequestHandlerClass
@@ -361,19 +371,24 @@ class NativeStreams(unittest.TestCase):
             if not body.get("hierarchy", {}).get("children"):
                 request.rfile = io.BytesIO(raw)
                 return original(request)
+            parent_id = body["hierarchy"]["children"]["parent"]["ids"][0]
             size = body["limit"]
             sizes.append(size)
-            start = int(body["search_after"][0]) + 1 if "search_after" in body else 0
+            start = (
+                int(body["search_after"][0].split(":")[-1]) + 1
+                if "search_after" in body
+                else 0
+            )
             hits = []
             for i in range(start, min(start + size, 16)):
-                key = f"{i:03}"
+                key = f"{parent_id}:{i:03}"
                 hits.append(
                     {
                         "_id": key,
                         "_sort": [key, key],
                         "_source": {"text": "x" * 1050},
                         "hierarchy": {
-                            "parent_doc_key": "recording",
+                            "parent_doc_key": parent_id,
                             "artifact": {"name": "speech", "revision": "1"},
                         },
                     }
@@ -394,7 +409,7 @@ class NativeStreams(unittest.TestCase):
         result = self.run_grep("absent")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(
-            json.loads(result.stdout.splitlines()[-1])["stats"]["files"], 16
+            json.loads(result.stdout.splitlines()[-1])["stats"]["files"], 32
         )
         self.assertEqual(sizes[:3], [8, 4, 2])
         self.assertTrue(all(size == 2 for size in sizes[3:]), sizes)

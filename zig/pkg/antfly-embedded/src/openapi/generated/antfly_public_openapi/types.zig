@@ -9975,6 +9975,7 @@ pub const QueryCandidateBudgetExceededError = struct {
 
 pub const QueryConflictError = union(enum) {
     hierarchy_cursor_stale_error: HierarchyCursorStaleError,
+    retained_query_snapshot_unavailable_error: RetainedQuerySnapshotUnavailableError,
     topology_changed_error: TopologyChangedError,
     document_artifact_publication_failed_error: DocumentArtifactPublicationFailedError,
 
@@ -9998,6 +9999,9 @@ pub const QueryConflictError = union(enum) {
         };
         if (std.mem.eql(u8, disc_str, "hierarchy_cursor_stale")) {
             return .{ .hierarchy_cursor_stale_error = try std.json.parseFromSliceLeaky(HierarchyCursorStaleError, allocator, input, options) };
+        }
+        if (std.mem.eql(u8, disc_str, "retained_query_snapshot_unavailable")) {
+            return .{ .retained_query_snapshot_unavailable_error = try std.json.parseFromSliceLeaky(RetainedQuerySnapshotUnavailableError, allocator, input, options) };
         }
         if (std.mem.eql(u8, disc_str, "topology_changed")) {
             return .{ .topology_changed_error = try std.json.parseFromSliceLeaky(TopologyChangedError, allocator, input, options) };
@@ -10025,6 +10029,9 @@ pub const QueryConflictError = union(enum) {
         if (std.mem.eql(u8, disc_str, "hierarchy_cursor_stale")) {
             return .{ .hierarchy_cursor_stale_error = try std.json.parseFromValueLeaky(HierarchyCursorStaleError, allocator, source, options) };
         }
+        if (std.mem.eql(u8, disc_str, "retained_query_snapshot_unavailable")) {
+            return .{ .retained_query_snapshot_unavailable_error = try std.json.parseFromValueLeaky(RetainedQuerySnapshotUnavailableError, allocator, source, options) };
+        }
         if (std.mem.eql(u8, disc_str, "topology_changed")) {
             return .{ .topology_changed_error = try std.json.parseFromValueLeaky(TopologyChangedError, allocator, source, options) };
         }
@@ -10037,6 +10044,7 @@ pub const QueryConflictError = union(enum) {
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         switch (self) {
             .hierarchy_cursor_stale_error => |v| try jw.write(v),
+            .retained_query_snapshot_unavailable_error => |v| try jw.write(v),
             .topology_changed_error => |v| try jw.write(v),
             .document_artifact_publication_failed_error => |v| try jw.write(v),
         }
@@ -14506,6 +14514,11 @@ pub const RestoreRoutineMapping = struct {
     source_routine_id: []const u8,
     /// Existing immutable destination function identifier, expressed losslessly as decimal.
     destination_routine_id: []const u8,
+};
+
+/// The retained snapshot can no longer serve this continuation. Restart the scan without its snapshot or cursor.
+pub const RetainedQuerySnapshotUnavailableError = struct {
+    @"error": []const u8,
 };
 
 /// Request for the retrieval agent. Queries define which tables and indexes to search, each as an ordinary QueryRequest. Optional tree or graph exploration is configured by steps.retrieval.navigation, targeting one query by index. **Pipeline mode** (default, max_internal_iterations=0): Queries are executed directly without an LLM tool-calling loop. **Agentic mode** (max_internal_iterations > 0): The LLM decides which tools to call, using the queries to determine available tables and indexes. A query may contain only a table scope and caller constraints: build_query delegates to the query-builder agent, then search executes its validated QueryRequest. Refinements use the same canonical full-DSL validator, not keyword substitution. Authenticated row filters are enforced on every initial and generated operation in both modes, including scans, aggregates, and graph/tree traversal. They cannot be replaced or weakened by model tool arguments.

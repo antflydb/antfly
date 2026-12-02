@@ -418,7 +418,9 @@ antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'patte
 Set `PDF_TABLE` to the table you published (the hosted PDF example uses
 `grepstein_corpus_rc11`). In the JSON output, each `match` includes its parent
 document and artifact unit. PDF bindings select page and character coordinates
-from native provenance. Full layout diagnostics remain in the stored artifact.
+from native provenance. Use an `antfly-grep` build that supports
+`location_projection` with the generated PDF binding. Older builds can read the
+binding after you remove that property, which requests full provenance.
 For a split PDF, the original page is the window’s starting page plus
 `source.location.page_number - 1`. The final `summary.stats` describes the search:
 
@@ -430,7 +432,7 @@ For a split PDF, the original page is the window’s starting page plus
 
 For example, a truncated OCR page can retain its PDF text and still contribute
 matches. Use `--require-complete` when an exhaustive result is required.
-Use `--trace` to diagnose an interrupted scan. The request count in the summary
+Use `--trace` to diagnose an interrupted scan. The `summary.stats.index_requests` count
 includes retried queries. An exit status of 2 alone does not identify which
 limit or operation interrupted a scan.
 
