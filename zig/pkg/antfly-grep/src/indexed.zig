@@ -227,10 +227,10 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
     var snapshot: ?[]const u8 = null;
     var parent_count: usize = 0;
     const max_size: usize = @min(config.page_size, 100);
-    var parent_size = max_size;
-    var member_size = max_size;
+    var parent_pages: PageSizing = .{ .limit = max_size };
+    var member_pages: PageSizing = .{ .limit = max_size };
     while (!search.stopped()) {
-        const page = try parents.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = parent_size });
+        const page = try parents.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = parent_pages.limit });
         defer page.deinit(search.a);
         const result = page.result;
         const cut = try document.string(result, "remote_snapshot");
@@ -268,7 +268,7 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
             defer child_state.deinit();
             var child_cursor: ?[]const std.json.Value = null;
             while (!search.stopped()) {
-                const members = try children.load(.{ .cursor = child_cursor, .snapshot = cut, .page_size = member_size });
+                const members = try children.load(.{ .cursor = child_cursor, .snapshot = cut, .page_size = member_pages.limit });
                 defer members.deinit(search.a);
                 const response = members.result;
                 if (!std.mem.eql(u8, cut, try document.string(response, "remote_snapshot"))) return error.IndexSnapshotChanged;
@@ -320,11 +320,8 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
                     doc.path = try std.fmt.allocPrint(members.arena.allocator(), "{s}::{s}{s}/{s}", .{ doc.path, stream.name, if (stream.generated) "[generated]" else "", id });
                     search.indexDocument(doc) catch |err| try search.reportError(doc.path, err);
                 }
-                // A short final page says nothing about the cost of a full page
-                // in the next parent batch. Keep the last accepted limit.
-                member_size = members.page_size;
-                if (rows.array.items.len < member_size) break;
-                member_size = nextPageSize(members, config, max_size);
+                member_pages.observe(members, rows.array.items.len, config, max_size);
+                if (rows.array.items.len < members.page_size) break;
                 var fresh = std.heap.ArenaAllocator.init(search.a);
                 errdefer fresh.deinit();
                 child_cursor = (try std.json.parseFromSlice([]const std.json.Value, fresh.allocator(), try std.json.Stringify.valueAlloc(members.arena.allocator(), previous orelse return error.InvalidIndexCursor, .{}), .{ .allocate = .alloc_always })).value;
@@ -333,7 +330,7 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
             }
         }
         if (hits.array.items.len < page.page_size) return;
-        parent_size = nextPageSize(page, config, max_size);
+        parent_pages.observe(page, hits.array.items.len, config, max_size);
         const last = hits.array.items[hits.array.items.len - 1];
         const sort = document.field(last, "_sort") orelse return error.InvalidIndexCursor;
         if (sort != .array or sort.array.items.len != 1 or sort.array.items[0] != .string) return error.InvalidIndexCursor;
@@ -346,15 +343,31 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
         continuation = fresh;
     }
 }
-// Size the next request using the accepted page, including the retained wire
-// bytes. Leave headroom for a larger successor page.
-fn nextPageSize(page: *const Page, config: Config, maximum: usize) usize {
-    const wire: usize = if (page.response) |r| (if (r.body) |bytes| bytes.len else 0) else 0;
-    const used = page.memory.peak +| wire;
-    if (used < config.max_page_memory / 4 and wire < config.max_response_bytes / 4)
-        return @min(maximum, page.page_size * 2);
-    return page.page_size;
-}
+const PageSizing = struct {
+    limit: usize,
+    probe_interval: usize = 1,
+    wait_pages: usize = 0,
+
+    fn observe(self: *PageSizing, page: *const Page, rows: usize, config: Config, maximum: usize) void {
+        if (page.page_size < self.limit) {
+            // A server-side limit can reject even tiny wire responses. Back
+            // off successive growth probes, but allow later pages to recover.
+            self.probe_interval = @min(32, self.probe_interval * 2);
+            self.wait_pages = self.probe_interval;
+        }
+        self.limit = page.page_size;
+        if (self.limit == maximum) self.probe_interval = 1;
+        // A short final page cannot predict the cost of the next parent batch.
+        if (rows < self.limit or self.limit == maximum) return;
+        if (self.wait_pages != 0) {
+            self.wait_pages -= 1;
+            return;
+        }
+        const wire = (page.response.?.body orelse return).len;
+        if (page.memory.peak +| wire < config.max_page_memory / 4 and wire < config.max_response_bytes / 4)
+            self.limit = @min(maximum, self.limit * 2);
+    }
+};
 fn queryConflict(snapshot: ?[]const u8, failure: ?std.json.Value) anyerror {
     if (snapshot != null) {
         // Older servers may report only the status for a stale cut.
@@ -717,19 +730,18 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
     };
     var scheduler: Scheduler = .{ .root = search, .pool = &pool };
     defer scheduler.deinit();
-    var page_size = config.page_size;
+    var pages: PageSizing = .{ .limit = config.page_size };
     var pending = false;
     while (!search.stopped()) {
-        const loaded = if (pending) try fetcher.take() else try fetcher.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = page_size });
+        const loaded = if (pending) try fetcher.take() else try fetcher.load(.{ .cursor = cursor, .snapshot = snapshot, .page_size = pages.limit });
         pending = false;
         defer loaded.deinit(search.a);
         const a = loaded.arena.allocator();
-        page_size = loaded.page_size;
         const result = loaded.result;
         const current_snapshot = try document.string(result, "remote_snapshot");
         if (current_snapshot.len == 0 or (snapshot != null and !std.mem.eql(u8, snapshot.?, current_snapshot))) return error.IndexSnapshotChanged;
         const hits = document.field(document.field(result, "hits") orelse return error.InvalidIndexResponse, "hits") orelse return error.InvalidIndexResponse;
-        if (hits != .array or hits.array.items.len > page_size) return error.InvalidIndexResponse;
+        if (hits != .array or hits.array.items.len > loaded.page_size) return error.InvalidIndexResponse;
         var next_cursor: ?[]const std.json.Value = null;
         for (hits.array.items) |hit| {
             const id = try document.string(hit, "_id");
@@ -739,8 +751,8 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
             if (sort != .array or sort.array.items.len != 1 or sort.array.items[0] != .string or !std.mem.eql(u8, sort.array.items[0].string, id)) return error.InvalidIndexCursor;
             next_cursor = sort.array.items;
         }
-        const has_next = hits.array.items.len == page_size;
-        page_size = nextPageSize(loaded, config, config.page_size);
+        const has_next = hits.array.items.len == loaded.page_size;
+        pages.observe(loaded, hits.array.items.len, config, config.page_size);
         if (has_next) {
             // Copy only continuation state. Recycle every previous page before
             // receiving the next; no document corpus accumulates in memory.
@@ -756,7 +768,7 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
             state = fresh;
         }
         if (overlap and has_next and count.* + hits.array.items.len < search.options.max_index_documents and prefetchHeadroom(search, table, hits.array.items, scheduler.pendingRequestBound())) {
-            fetcher.submit(.{ .cursor = cursor, .snapshot = snapshot, .page_size = page_size });
+            fetcher.submit(.{ .cursor = cursor, .snapshot = snapshot, .page_size = pages.limit });
             pending = true;
         }
         var materialized: ?MaterializationWindow = null;
