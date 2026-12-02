@@ -25612,7 +25612,7 @@ fn recoverTruncatedPdfPage(
     defer window.deinit();
     const rendered = window.batch.raster.results[0];
     const page = rendered.rendered orelse return rendered.failure orelse error.MissingRenderedPdfPage;
-    if (page.quality == .compatibility_backend) return;
+    if (page.quality == .compatibility_backend and page.compatibility_transform == null) return;
     const owner = scoped.invocation_context;
     const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
@@ -25632,11 +25632,8 @@ fn recoverTruncatedPdfPage(
     var evidence_count: usize = 0;
     for (plan.boxes[0..plan.count]) |box| {
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
-        const source_box = document_extraction_mod.nativeRasterBboxToPagePoints(
+        const source_box = page.bboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
-            page.effective_dpi,
-            page.width,
-            page.height,
             unit.page_rotation,
             box.rasterBbox(),
         ) orelse return;

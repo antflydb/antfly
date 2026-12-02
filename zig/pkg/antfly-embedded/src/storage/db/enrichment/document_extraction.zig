@@ -639,7 +639,6 @@ pub fn renderPdfPagePngAlloc(alloc: Allocator, pdf_bytes: []const u8, page_numbe
     return try pdf.renderPagePngAlloc(alloc, pdf_bytes, page_number, dpi, max_pixels);
 }
 
-pub const nativeRasterBboxToPagePoints = pdf.nativeRasterBboxToPagePoints;
 pub const RenderedPdfPage = pdf.RenderedPagePng;
 pub const RenderedPdfPageRaster = pdf.RenderedPageRaster;
 pub const PdfPageRenderRequest = pdf.PageRenderRequest;
