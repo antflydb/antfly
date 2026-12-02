@@ -46,8 +46,7 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
         } else if (std.mem.eql(u8, entry.key_ptr.*, "max_ocr_recovery_regions")) {
             if (entry.value_ptr.* == .null) continue;
             const limit = try parsePositiveExecutionInteger(entry.value_ptr.*);
-            if (limit > @import("ocr_region_recovery.zig").max_regions) return error.InvalidEnrichmentExecutionConfig;
-            out.max_ocr_recovery_regions = @intCast(limit);
+            out.max_ocr_recovery_regions = try validateOcrRecoveryLimit(limit);
         } else if (std.mem.eql(u8, entry.key_ptr.*, "batch_items")) {
             if (entry.value_ptr.* == .null) continue;
             out.batch_items = try parsePositiveExecutionInteger(entry.value_ptr.*);
@@ -62,6 +61,11 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
         }
     }
     return out;
+}
+
+pub fn validateOcrRecoveryLimit(limit: usize) !u8 {
+    if (limit == 0 or limit > @import("ocr_region_recovery.zig").max_regions) return error.InvalidEnrichmentExecutionConfig;
+    return @intCast(limit);
 }
 
 fn parsePositiveExecutionInteger(value: std.json.Value) !usize {

@@ -42787,9 +42787,9 @@ components:
         skip_windows:
           type: array
           maxItems: 4096
-          description: Execution-only repair mask for accepted receipts. A sub_index of 4294967295
-            skips all outputs at that ordinal. Other entries skip individual sub-windows. Masks leave
-            recipe and boundary identities unchanged.
+          description: Execution-only repair mask for accepted receipts. A sub_index of 4294967295 skips
+            all outputs at that ordinal. Other entries skip individual sub-windows. Masks leave recipe
+            and boundary identities unchanged.
           items:
             type: object
             required:
@@ -43865,14 +43865,6 @@ components:
           minimum: 1
           format: uint32
           description: Maximum PDF pages admitted for one request-atomic document operation.
-        max_ocr_recovery_regions:
-          type: integer
-          minimum: 1
-          maximum: 8
-          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
-            additional reader calls per affected page. Requires visible marks separable by whitespace
-            and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
-            to disable. Changing this execution limit preserves published generations.
         max_encoded_bytes_per_attachment:
           x-go-type-skip-optional-pointer: true
           type: integer
@@ -43882,6 +43874,14 @@ components:
             Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
             adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
             retain their own budgets. Changing this setting preserves accepted artifacts.
+        max_ocr_recovery_regions:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
+            additional reader calls per affected page. Requires visible marks separable by whitespace
+            and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
+            to disable. Changing this execution limit preserves published generations.
     TranscriberEnrichmentConfig:
       description: >-
         Speech-to-text provider for the `transcriber` enrichment shorthand.

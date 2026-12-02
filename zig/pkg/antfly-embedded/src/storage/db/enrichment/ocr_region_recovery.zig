@@ -24,10 +24,8 @@ pub const Box = struct {
     right: u32,
     bottom: u32,
 
-    pub fn sourceBox(self: Box, page: [4]f64, width: u32, height: u32) [4]f64 {
-        const dx = (page[2] - page[0]) / @as(f64, @floatFromInt(width));
-        const dy = (page[3] - page[1]) / @as(f64, @floatFromInt(height));
-        return .{ page[0] + dx * @as(f64, @floatFromInt(self.left)), page[3] - dy * @as(f64, @floatFromInt(self.bottom)), page[0] + dx * @as(f64, @floatFromInt(self.right)), page[3] - dy * @as(f64, @floatFromInt(self.top)) };
+    pub fn rasterBbox(self: Box) [4]f64 {
+        return .{ @floatFromInt(self.left), @floatFromInt(self.top), @floatFromInt(self.right), @floatFromInt(self.bottom) };
     }
 };
 
@@ -151,7 +149,7 @@ fn corroborated(expected: []const u8, actual: []const u8) bool {
     return check.accept(actual) and check.complete();
 }
 
-test "region recovery covers every mark, preserves source geometry and rejects partial plans" {
+test "region recovery covers every mark, preserves raster geometry and rejects partial plans" {
     const Owner = struct {
         pub fn check(_: @This()) !void {}
     };
@@ -160,7 +158,7 @@ test "region recovery covers every mark, preserves source geometry and rejects p
     px[(60 * 64 + 21) * 4] = 0;
     const p = (try plan(&px, 64, 64, 256, 2, Owner{})).?;
     try std.testing.expectEqual(@as(usize, 2), p.count);
-    try std.testing.expectEqual([4]f64{ 0, 77, 16, 84 }, p.boxes[0].sourceBox(.{ 0, 20, 128, 84 }, 64, 64));
+    try std.testing.expectEqual([4]f64{ 0, 0, 8, 7 }, p.boxes[0].rasterBbox());
     try std.testing.expect((try plan(&px, 64, 64, 256, 1, Owner{})) == null);
     @memset(&px, 16);
     try std.testing.expect((try plan(&px, 64, 64, 256, 8, Owner{})) == null);

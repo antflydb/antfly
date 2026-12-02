@@ -638,6 +638,7 @@ pub fn renderPdfPagePngAlloc(alloc: Allocator, pdf_bytes: []const u8, page_numbe
     return try pdf.renderPagePngAlloc(alloc, pdf_bytes, page_number, dpi, max_pixels);
 }
 
+pub const nativeRasterBboxToPagePoints = pdf.nativeRasterBboxToPagePoints;
 pub const RenderedPdfPage = pdf.RenderedPagePng;
 pub const RenderedPdfPageRaster = pdf.RenderedPageRaster;
 pub const PdfPageRenderRequest = pdf.PageRenderRequest;
@@ -7424,7 +7425,7 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     defer config.deinit(a);
     const before = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
     defer a.free(before);
-    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}", "{\"max_encoded_bytes_per_attachment\":1024}", "{\"max_encoded_bytes_per_attachment\":16777216}" }) |policy| {
+    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}", "{\"max_encoded_bytes_per_attachment\":1024}", "{\"max_encoded_bytes_per_attachment\":16777216}", "{\"max_ocr_recovery_regions\":1}", "{\"max_ocr_recovery_regions\":8}" }) |policy| {
         try applyExecutionPolicy(a, &config, policy);
         const after = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
         defer a.free(after);

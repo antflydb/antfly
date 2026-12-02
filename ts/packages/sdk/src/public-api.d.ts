@@ -17831,7 +17831,7 @@ export interface components {
              * @default true
              */
             execute?: boolean;
-            /** @description Execution-only repair mask for already accepted sub-windows; does not affect the model recipe or boundary plan. Skipped windows return receipts with status skipped. */
+            /** @description Execution-only repair mask for accepted receipts. A sub_index of 4294967295 skips all outputs at that ordinal. Other entries skip individual sub-windows. Masks leave recipe and boundary identities unchanged. */
             skip_windows?: {
                 /** Format: uint64 */
                 ordinal: number;
@@ -18498,13 +18498,13 @@ export interface components {
              * @description Maximum PDF pages admitted for one request-atomic document operation.
              */
             max_document_pages?: number;
-            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
-            max_ocr_recovery_regions?: number;
             /**
              * Format: uint64
              * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
              */
             max_encoded_bytes_per_attachment?: number;
+            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
+            max_ocr_recovery_regions?: number;
         };
         /**
          * @description Speech-to-text provider for the `transcriber` enrichment shorthand.
