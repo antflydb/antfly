@@ -29981,7 +29981,8 @@ static bool termite_metal_lightonocr3_prefill_attention_mpp_eligible(
         !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_MPP")) &&
         p->format == 3 && p->v_element_bytes == 2 && p->head_dim == 256 && p->has_sinks == 0 &&
         p->has_explicit_positions == 0 &&
-        p->softcap == 0 && p->sliding_window == 0 && (p->q_len >= 128 || short_direct) && p->q_len <= 2048 &&
+        p->softcap == 0 && p->sliding_window == 0 && (p->q_len >= 128 || short_direct) &&
+        (p->q_len <= 2048 || pipeline == runtime->lightonocr3_prefill_attention_direct_pipeline) &&
         p->kv_tokens >= p->q_len && p->kv_tokens <= 4096 && p->page_size > 0 &&
         p->query_position_offset >= p->kv_position_offset &&
         p->q_len <= UINT32_MAX - p->query_position_offset &&
