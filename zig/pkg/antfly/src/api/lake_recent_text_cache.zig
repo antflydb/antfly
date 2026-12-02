@@ -101,6 +101,7 @@ pub const Cache = struct {
                         result.text_analysis = analysis;
                         result.runtime_schema = schema;
                         result.selected_field = field;
+                        result.value_projection_scope = if (field) |path| .{ .only = path } else .all;
                         return result;
                     }
                     waiting = true;
@@ -164,6 +165,7 @@ pub const Cache = struct {
             pin.text_analysis = .{};
             pin.runtime_schema = null;
             pin.selected_field = null;
+            pin.value_projection_scope = .none;
             pin = try pin.share(std.heap.page_allocator);
             self.lock();
             self.entries[index].?.pin = pin;
@@ -173,6 +175,7 @@ pub const Cache = struct {
             result.text_analysis = analysis;
             result.runtime_schema = schema;
             result.selected_field = field;
+            result.value_projection_scope = if (field) |path| .{ .only = path } else .all;
             return result;
         }
     }
@@ -197,6 +200,10 @@ test "external lake global frontier recent corpora share exact cuts and own no r
     var second = try cache.acquire(identity, &overlay, "different borrowed name", .{}, null, "body", .{ .io = std.testing.io });
     defer second.deinit();
     try std.testing.expect(first.snapshot == second.snapshot);
+    for ([_]Source{ first, second }) |pin| {
+        try std.testing.expect(pin.valueProjectionScope().permits("body"));
+        try std.testing.expect(!pin.valueProjectionScope().permits("other"));
+    }
     try std.testing.expectEqual(@as(usize, 1), cache.builds);
     try std.testing.expectEqualStrings("different borrowed name", second.name);
     // A reset queue may reuse the same LSNs and stable keys for different

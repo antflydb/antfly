@@ -965,6 +965,7 @@ pub const TextProjectionBatchBuilder = struct {
     observed_field_analyzers: ?*std.ArrayListUnmanaged(ObservedFieldAnalyzer),
     selected_field: ?[]const u8 = null,
     store_source_columns: bool = false,
+    selected_plans: std.StringHashMapUnmanaged(SelectedValueFields) = .empty,
     text_docs: std.ArrayListUnmanaged(introducer_mod.TextDocument) = .empty,
     numeric_coverage_terminals: std.StringHashMapUnmanaged(*NumericCoverageNode) = .empty,
     numeric_coverage_emitted: std.ArrayListUnmanaged(*NumericCoverageNode) = .empty,
@@ -1025,6 +1026,14 @@ pub const TextProjectionBatchBuilder = struct {
         return self.appendSourceDocForIndex(doc, selected_field, false);
     }
 
+    fn selectedPlan(self: *TextProjectionBatchBuilder, field: []const u8) !SelectedValueFields {
+        const schema = self.schema orelse return .{};
+        if (self.selected_plans.get(field)) |plan| return plan;
+        const plan = SelectedValueFields.resolve(schema, field);
+        try self.selected_plans.put(self.arena, try self.arena.dupe(u8, field), plan);
+        return plan;
+    }
+
     /// Empty primary rows still belong to a complete default index. Retain
     /// their identities for match_all, filters and sorting without inventing
     /// postings. The catalog supplies this proof per source document.
@@ -1037,7 +1046,7 @@ pub const TextProjectionBatchBuilder = struct {
         const has_selected_field = selected_field != null;
         const extraction_root = doc.typed_source orelse doc.root;
         const extracted = if (selected_field) |field|
-            try extractSelectedTextField(self.arena, extraction_root, field)
+            try extractSelectedTextField(self.arena, extraction_root, field, try self.selectedPlan(field), self.text_analysis)
         else if (self.schema == null and doc.schema_less_fast_projection)
             ExtractedTextFields{ .fields = doc.schema_less_text_fields }
         else
@@ -1149,9 +1158,10 @@ pub const TextProjectionBatchBuilder = struct {
             var values: std.ArrayListUnmanaged([]const u8) = .empty;
             try collectFieldValues(self.arena, &values, value, "");
             var fields: std.ArrayListUnmanaged(introducer_mod.TextField) = .empty;
+            const plan = try self.selectedPlan(field);
             for (values.items) |text| {
                 input_bytes +|= text.len;
-                try appendSchemaLessStringTextFields(self.arena, &fields, field, text);
+                try plan.append(self.arena, &fields, field, text, self.text_analysis);
             }
             if (fields.items.len != 0) try self.text_docs.append(self.arena, .{ .id = key, .stored_data = "", .text_fields = fields.items, .typed_fields = &.{}, .index_sort_projection_valid = false });
             return input_bytes;
@@ -1187,6 +1197,52 @@ fn putTextProjectionPath(a: Allocator, root: *std.json.Value, path: []const u8, 
     } else try root.object.put(a, path, value);
 }
 
+/// The same source-to-representation resolution used for exact value queries.
+pub const SelectedValueFields = struct {
+    keyword: ?[]const u8 = null,
+    substring: ?[]const u8 = null,
+
+    pub fn resolve(schema: runtime_schema.TableSchema, field: []const u8) SelectedValueFields {
+        return .{
+            .keyword = runtime_schema.resolveLogicalTextRepresentation(schema, field, "keyword"),
+            .substring = runtime_schema.resolveLogicalTextRepresentation(schema, field, "substring"),
+        };
+    }
+
+    pub fn changesPostings(self: SelectedValueFields, schema: runtime_schema.TableSchema, source: []const u8) bool {
+        // Since before selected companions, the writer emits the selected root
+        // for every string. The catalog installs declared root analyzers from
+        // full_text_documents (except _all), with index overrides winning.
+        for ([_]?[]const u8{ self.keyword, self.substring }) |name| {
+            const emitted = name orelse continue;
+            if (schema.full_text_documents.len == 0 or std.mem.eql(u8, source, "_all") or !std.mem.eql(u8, emitted, source)) return true;
+        }
+        return false;
+    }
+
+    fn append(self: SelectedValueFields, a: Allocator, out: *std.ArrayListUnmanaged(introducer_mod.TextField), field: []const u8, text: []const u8, analysis: introducer_mod.TextAnalysisConfig) !void {
+        const start = out.items.len;
+        try appendSchemaLessStringTextFields(a, out, field, text);
+        inline for (.{ self.keyword, self.substring }, .{ "keyword", "substring" }) |maybe_name, analyzer| {
+            if (maybe_name) |name| {
+                // The root, _all and the bounded legacy exact field may already
+                // have been emitted for this value. Never double its positions.
+                for (out.items[start..]) |*emitted| {
+                    if (std.mem.eql(u8, emitted.field_name, name)) {
+                        emitted.analyzer = introducer_mod.resolveAnalyzerName(analyzer, analysis);
+                        break;
+                    }
+                } else try out.append(a, .{
+                    .field_name = name,
+                    .source_field = out.items[start].source_field,
+                    .text = text,
+                    .analyzer = introducer_mod.resolveAnalyzerName(analyzer, analysis),
+                });
+            }
+        }
+    }
+};
+
 /// Project exactly one source field while retaining the original stored
 /// document. Missing, null, and non-text values produce no postings. Arrays
 /// are traversed so a selected multi-valued string field remains searchable.
@@ -1194,6 +1250,8 @@ fn extractSelectedTextField(
     alloc: Allocator,
     root: std.json.Value,
     field: []const u8,
+    plan: SelectedValueFields,
+    analysis: introducer_mod.TextAnalysisConfig,
 ) !ExtractedTextFields {
     var values = std.ArrayListUnmanaged([]const u8).empty;
     defer values.deinit(alloc);
@@ -1202,7 +1260,7 @@ fn extractSelectedTextField(
 
     var fields = std.ArrayListUnmanaged(introducer_mod.TextField).empty;
     defer fields.deinit(alloc);
-    for (values.items) |value| try appendSchemaLessStringTextFields(alloc, &fields, field, value);
+    for (values.items) |value| try plan.append(alloc, &fields, field, value, analysis);
     return .{ .fields = try alloc.dupe(introducer_mod.TextField, fields.items) };
 }
 
@@ -2889,7 +2947,7 @@ pub fn highlightTextFieldsFromValueWithSelectedField(
     schema: ?runtime_schema.TableSchema,
     selected_field: ?[]const u8,
 ) ![]const HighlightTextField {
-    const extracted = if (selected_field) |field| try extractSelectedTextField(alloc, root, field) else try extractTextFieldsFromValue(alloc, root, text_analysis, schema, null, null);
+    const extracted = if (selected_field) |field| try extractSelectedTextField(alloc, root, field, if (schema) |v| SelectedValueFields.resolve(v, field) else .{}, text_analysis) else try extractTextFieldsFromValue(alloc, root, text_analysis, schema, null, null);
     var fields = std.ArrayListUnmanaged(HighlightTextField).empty;
     for (extracted.fields) |field| {
         try fields.append(alloc, .{
