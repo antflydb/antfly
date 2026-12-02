@@ -175,6 +175,8 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/ops/cuda/prototypes/projection_top1_bf16.py",
         "src/ops/cuda/prototypes/projection_gelu_bf16.py",
         "src/ops/cuda/prototypes/projection_dot_bias_bf16.py",
+        "src/ops/cuda/prototypes/paged_causal_prefill_f16.py",
+        "src/ops/cuda/paged_causal_prefill_f16_d256.ptx",
         "src/ops/cuda/prototypes/producer_support.py",
         "src/ops/cuda/generated/standalone_programs.json",
         "src/ops/cuda/generated/standalone_images.zig",

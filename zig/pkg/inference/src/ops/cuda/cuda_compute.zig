@@ -1476,6 +1476,7 @@ pub const RuntimeStats = struct {
     launch_attention_gqa_prefill_tiled: usize = 0,
     launch_attention_gqa_prefill_mma: usize = 0,
     launch_attention_gqa_prefill_mma_m32: usize = 0,
+    launch_attention_gqa_prefill_paged_f16_d256: usize = 0,
     launch_attention_gqa_prefill_tiled_f16_exact: usize = 0,
     launch_attention_gqa_prefill_tiled_f16_exact_hd256: usize = 0,
     launch_attention_gqa_prefill_tiled_f16_exact_hd512: usize = 0,
@@ -34362,6 +34363,10 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
         .prefill_mma => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_prefill_mma += 1;
+        },
+        .prefill_paged_f16_d256 => {
+            self.stats.launch_attention += 1;
+            self.stats.launch_attention_gqa_prefill_paged_f16_d256 += 1;
         },
         .prefill_mma_m32 => {
             self.stats.launch_attention += 1;

@@ -226,6 +226,23 @@
     "bf16": false
   },
   {
+    "family": "paged_causal_prefill_f16",
+    "file": "paged_causal_prefill_f16_d256.ptx",
+    "entry": "antfly_paged_causal_prefill_f16_d256",
+    "producer": "paged_causal_prefill_f16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 73728,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
     "family": "activation_bf16",
     "file": "lighton_activation.ptx",
     "entry": "lighton_silu_up_bf16",

@@ -1115,6 +1115,51 @@ pub const GqaAttentionRequest = struct {
     }
 };
 
+const paged_prefill = @import("../../tile/cuda_standalone.zig").paged_causal_prefill;
+const PagedPrefillProgram = @import("embedded_module.zig").EmbeddedPrograms(struct {
+    pub const programs = .{ .causal = @import("embedded_module.zig").profile(paged_prefill) };
+});
+
+fn tiledCausalPrefillEligible(r: *const GqaAttentionRequest) bool {
+    if (r.batch != 1 or r.q_seq_len < 2049 or r.q_seq_len > 4096 or
+        r.kv_seq_len != r.q_seq_len or r.total_sequence_len != r.q_seq_len or
+        r.query_position_offset != 0 or r.kv_position_offset != 0 or r.sliding_window != 0 or
+        r.head_dim != 256 or (r.num_heads != 8 and r.num_heads != 16) or
+        r.num_kv_heads != r.num_heads / 4 or r.format != 2 or r.value_format != 2 or
+        r.mask_len != 0 or r.bias_mode != 0 or r.decode_scalars.ptr != 0 or
+        r.page_size_tokens != 16 or r.physical_token_capacity == 0) return false;
+    const stride = r.num_kv_heads * 256 * @sizeOf(u16);
+    return r.q.ptr != 0 and r.k.ptr != 0 and r.v.ptr != 0 and r.dst.ptr != 0 and
+        r.key_row_bytes == stride and r.base_key_row_bytes == stride and r.value_row_bytes == stride and
+        (r.q.ptr | r.k.ptr | r.v.ptr | r.dst.ptr) & 15 == 0 and
+        (r.block_count == 0 or (r.block_table.ptr != 0 and r.block_table.ptr & 3 == 0));
+}
+
+test "paged causal prefill selects only the qualified independent page and precision layouts" {
+    const data = buffer_mod.DeviceBuffer{ .ptr = 16, .len = 0 };
+    var r = GqaAttentionRequest{ .q = data, .k = data, .v = data, .dst = data, .batch = 1, .q_seq_len = 2049, .kv_seq_len = 2049, .total_sequence_len = 2049, .num_heads = 8, .num_kv_heads = 2, .head_dim = 256, .key_row_bytes = 1024, .base_key_row_bytes = 1024, .value_row_bytes = 1024, .format = 2, .value_format = 2, .physical_token_capacity = 4096, .page_size_tokens = 16 };
+    try std.testing.expect(tiledCausalPrefillEligible(&r));
+    r.block_count = 129;
+    try std.testing.expect(!tiledCausalPrefillEligible(&r));
+    r.block_table = data;
+    try std.testing.expect(tiledCausalPrefillEligible(&r));
+    inline for (.{ "batch", "q_seq_len", "kv_seq_len", "total_sequence_len", "num_heads", "head_dim", "key_row_bytes", "base_key_row_bytes", "value_row_bytes", "format", "value_format", "page_size_tokens" }) |field| {
+        var other = r;
+        @field(other, field) += 1;
+        try std.testing.expect(!tiledCausalPrefillEligible(&other));
+    }
+    inline for (.{ "mask_len", "bias_mode", "sliding_window", "query_position_offset", "kv_position_offset" }) |field| {
+        var other = r;
+        @field(other, field) = 1;
+        try std.testing.expect(!tiledCausalPrefillEligible(&other));
+    }
+    r.q.ptr += 4;
+    try std.testing.expect(!tiledCausalPrefillEligible(&r));
+    r.q = data;
+    r.decode_scalars = data;
+    try std.testing.expect(!tiledCausalPrefillEligible(&r));
+}
+
 pub const GqaAttentionLaunchKind = enum {
     none,
     decode,
@@ -1132,6 +1177,7 @@ pub const GqaAttentionLaunchKind = enum {
     prefill_tiled,
     prefill_mma,
     prefill_mma_m32,
+    prefill_paged_f16_d256,
     prefill_tiled_f16_exact,
     prefill_tiled_f16_warp,
     prefill_flash_f16_sm89,
@@ -1628,6 +1674,7 @@ fn gqaPrefillRouteLogSlot(kind: GqaAttentionLaunchKind, head_dim: usize) ?GqaPre
         .prefill_tiled_f16_exact => 4,
         .prefill_tiled_f16_warp => 5,
         .prefill_flash_f16_sm89 => 6,
+        .prefill_paged_f16_d256 => 7,
         else => return null,
     };
     if (head_dim == 0 or head_dim > 512 or head_dim % 32 != 0) return null;
@@ -1684,6 +1731,7 @@ fn gqaPrefillLaunchName(kind: GqaAttentionLaunchKind) ?[]const u8 {
         .prefill_tiled => "prefill-tiled",
         .prefill_mma => "prefill-mma",
         .prefill_mma_m32 => "prefill-mma-m32",
+        .prefill_paged_f16_d256 => "prefill-paged-f16-d256",
         .prefill_tiled_f16_exact => "prefill-tiled-f16-exact",
         .prefill_tiled_f16_warp => "prefill-tiled-f16-warp",
         .prefill_flash_f16_sm89 => "prefill-flash-f16-sm89",
@@ -2661,6 +2709,8 @@ pub const KernelModule = struct {
     /// once per module load (per function).
     gqa_prefill_mma_smem_opted_in: bool = false,
     gqa_prefill_mma_m32_smem_opted_in: bool = false,
+    paged_prefill_program: PagedPrefillProgram = .{},
+    paged_prefill_state: enum { cold, ready, disabled } = .disabled,
     gqa_prefill_flash_e4b_smem_functions: [2]driver_mod.CUfunction = .{ null, null },
     gqa_attention_decode_f16_warp_stage1_f32: driver_mod.CUfunction = null,
     f16_gqa_warp_split_enabled: bool = false,
@@ -3907,6 +3957,9 @@ pub const KernelModule = struct {
         loaded.gqa_attention_decode_splitk_online_workspace = gqa_attention_decode_splitk_online_workspace;
         loaded.gqa_decode_profile = gqa_decode_profile;
         loaded.gqa_prefill_profile = gqa_prefill_profile_config.profile;
+        if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and ctx.info.driver_version >= 13000 and
+            !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_TILED_CAUSAL_PREFILL"))
+            loaded.paged_prefill_state = .cold;
         loaded.gqa_score_prework_mode = gqa_score_prework_mode;
         loaded.gqa_score_prework_consumer_mode = gqa_score_prework_consumer_mode;
         loaded.gliner25_attention = gliner25_attention;
@@ -3969,6 +4022,9 @@ pub const KernelModule = struct {
     }
 
     pub fn unload(self: *KernelModule, ctx: *context_mod.CudaContext) void {
+        if (self.paged_prefill_program.function(.causal) != null or self.paged_prefill_program.pending_modules[0] != null)
+            self.paged_prefill_program.deinit(ctx);
+        self.paged_prefill_state = .disabled;
         self.gqa_attention_generated_workspace.free(ctx);
         self.gqa_attention_decode_splitk_online_workspace.free(ctx);
         if (self.runtime_jit_module_count > 0) ctx.makeCurrent() catch {};
@@ -9889,6 +9945,30 @@ pub const KernelModule = struct {
         return self.gqa_decode_profile.failClosed();
     }
 
+    fn launchTiledCausalPrefill(self: *KernelModule, ctx: *context_mod.CudaContext, r: *const GqaAttentionRequest, wire: *GqaAttentionRequest.Wire) !bool {
+        if (self.paged_prefill_state == .disabled or !tiledCausalPrefillEligible(r)) return false;
+        if (self.paged_prefill_state == .cold) {
+            if (ctx.debug_graph_capture_active) return false;
+            const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return false;
+            self.paged_prefill_program.init(ctx, .causal) catch |err| {
+                self.paged_prefill_state = .disabled;
+                std.log.warn("paged F16 prefill image unavailable: {s}", .{@errorName(err)});
+                return false;
+            };
+            if (set_attribute(self.paged_prefill_program.function(.causal), 8, paged_prefill.shared) != 0) {
+                self.paged_prefill_state = .disabled;
+                return false;
+            }
+            self.paged_prefill_state = .ready;
+        }
+        var scratch: u64 = 0;
+        var args = launch_abi.addresses(.{ &wire.dst, &wire.q, &wire.k, &wire.v, &wire.block_table, &wire.q_seq_len, &wire.num_heads, &wire.physical_token_capacity, &wire.block_count, &scratch, &scratch });
+        try ctx.launchKernel(self.paged_prefill_program.function(.causal), (wire.q_seq_len + 63) / 64, wire.num_heads, 1, paged_prefill.threads, 1, 1, paged_prefill.shared, ctx.stream, &args, null);
+        ctx.noteKernelLaunch();
+        self.noteGqaPrefillRouteActive(.prefill_paged_f16_d256, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
+        return true;
+    }
+
     pub fn launchGqaAttentionDecodeTurboquantF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -10101,6 +10181,8 @@ pub const KernelModule = struct {
                 return error.CudaKernelUnavailable;
             }
         }
+        if (launch_kind == .prefill_mma_m32 and try self.launchTiledCausalPrefill(ctx, r, &arguments))
+            return .{ .kind = .prefill_paged_f16_d256, .splitk_online_fallback = splitk_online_fallback };
         if ((r.format == 0 or r.format == 2) and
             r.base_key_row_bytes == r.key_row_bytes and
             fastGqaDecodeEligible(r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim, r.mask_len, r.bias_mode))
