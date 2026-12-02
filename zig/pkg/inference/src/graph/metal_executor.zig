@@ -1328,7 +1328,7 @@ fn submitSampledPipelineToken(cb: *const ops.ComputeBackend, token: i64, vocab_s
     // Frame A has completed, but B still depends on its device token. An
     // invalid draw (including the nucleus UINT32_MAX sentinel) must cancel B
     // rather than submit it with an invalid embedding index.
-    errdefer decoder_gated_runtime.pipelinedCancelPending(cb);
+    errdefer decoder_gated_runtime.pipelinedCancelPending(cb) catch platform.inference_process_supervisor.restartWorker();
     if (token < 0 or @as(u64, @intCast(token)) >= vocab_size) return error.InvalidModelOutput;
     if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(cb, .submit_pending)) == null) {
         return error.ResidentSamplingFrameFailed;
@@ -1341,7 +1341,7 @@ fn cancelStoppedPipelineToken(cb: *const ops.ComputeBackend, token: i64, vocab_s
     const policy = continuation orelse return false;
     if (!policy.stops(token)) return false;
     if (token < 0 or @as(u64, @intCast(token)) >= vocab_size) return error.InvalidModelOutput;
-    if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(cb, .cancel_pending)) == null) return error.PendingDecodeCancelDeclined;
+    try decoder_gated_runtime.pipelinedCancelPending(cb);
     return true;
 }
 
@@ -2018,7 +2018,7 @@ const RuntimeContext = struct {
             self.pipelined_decode_armed = false;
             self.pipelined_decode_mode = null;
             self.pipelined_sampling = null;
-            errdefer decoder_gated_runtime.pipelinedCancelPending(&self.cb);
+            errdefer decoder_gated_runtime.pipelinedCancelPending(&self.cb) catch platform.inference_process_supervisor.restartWorker();
             if (token < 0) return error.InvalidModelOutput;
             if (try cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.continuation)) {
                 // Same metadata-only speculative append as the existing
@@ -2029,7 +2029,7 @@ const RuntimeContext = struct {
                 self.pipelined_decode_mode = .greedy;
                 self.pipelined_next_position = request.position + 1;
             } else {
-                decoder_gated_runtime.pipelinedCancelPending(&self.cb);
+                try decoder_gated_runtime.pipelinedCancelPending(&self.cb);
                 self.pipelined_kv_advanced_for = request.position + 1;
             }
             self.noteDecoderRuntimeStateFromCurrentView();
@@ -2125,7 +2125,7 @@ const RuntimeContext = struct {
         self.pipelined_decode_mode = null;
         self.pipelined_sampling = null;
         if (cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.decode.continuation) catch |err| {
-            decoder_gated_runtime.pipelinedCancelPending(&self.cb);
+            try decoder_gated_runtime.pipelinedCancelPending(&self.cb);
             return err;
         }) {
             self.pipelined_kv_advanced_for = request.decode.position + 1;

@@ -52,6 +52,7 @@ pub const DepthwiseGatedDeltaRequest = struct {
 };
 pub const kernel_descriptor = @import("kernel_descriptor.zig");
 pub const physical_storage = @import("physical_storage.zig");
+pub const DecoderWorkspace = @import("kernel_backend.zig").DecoderWorkspace;
 pub const KernelBackend = @import("kernel_backend.zig").VTable;
 
 /// Result of an optional backend lookup for immutable scalar model metadata.
@@ -145,14 +146,42 @@ pub const GraphDType = ml.graph.DType;
 pub const SourceScalarStorage = enum { full_f32, bf16 };
 /// Cold actual program availability selects an entire row phase, before its
 /// producer materializes input. This grants no allocation or execution credit.
+/// Project contiguous row ranges using their individual reduction geometry.
+/// The backend publishes one output in partition order.
+pub const PartitionedProjection = struct {
+    input: CT,
+    weight: union(enum) {
+        tensor: CT,
+        named: struct { names: []const []const u8, widths: []const usize },
+    },
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    segments: []const usize,
+};
+
 pub const SourceVisionGeometry = enum { legacy_dense, source_padded };
 pub const SourceScalarProgram = enum { linear, audio };
 pub const SourceMatrixLayout = enum { row_major, column_major };
 pub const SourceRmsLayout = enum { contiguous, channel_major };
 pub const SourceConvReduction = enum { direct_fma, tensorcore, vendor_f32 };
 pub const SourceBiasAddition = enum { gemm_addend, lt_epilogue };
+pub const SourceClampBounds = struct {
+    min: ?f32 = null,
+    max: ?f32 = null,
+};
+pub const SourceProjectionEpilogue = struct {
+    bounds: SourceClampBounds = .{},
+    silu: bool = false,
+};
 pub const Bf16SourceOperation = union(enum) {
-    clamp: struct { input: CT, min: ?f32 = null, max: ?f32 = null },
+    clamp: struct {
+        input: CT,
+        min: ?f32 = null,
+        max: ?f32 = null,
+        /// The caller may consume its unique F32 input as the output.
+        reuse_owned_input: bool = false,
+    },
     sinusoidal: struct { frequencies: CT, positions: usize, components: usize, reverse: bool = false, frequency_storage: SourceScalarStorage = .full_f32 },
     softplus: struct { input: CT },
     linear: struct {
@@ -164,10 +193,14 @@ pub const Bf16SourceOperation = union(enum) {
         weight: CT,
         bias: ?CT = null,
         bias_addition: SourceBiasAddition = .lt_epilogue,
+        input_bounds: SourceClampBounds = .{},
+        epilogue: SourceProjectionEpilogue = .{},
         rows: usize,
         /// Full source-operator M. Null retains rows exactly. Every physical
         /// input row must already exist; all physical output rows remain owned.
         source_rows: ?usize = null,
+        /// Preserve each logical matrix's GEMM geometry in a shared bank.
+        segments: []const usize = &.{},
         width: usize,
         columns: usize,
         /// Largest packed projection geometry expected in a shared scratch
@@ -185,6 +218,8 @@ pub const Bf16SourceOperation = union(enum) {
         /// Original [batch,time,channels] time extent; channel-major reduction
         /// vectorization depends on this stride, not the flattened row count.
         reference_rows_per_batch: usize = 0,
+        /// Unequal channel-major clips partition the rows in source order.
+        segments: []const usize = &.{},
     },
     channel_layer_norm_relu: struct {
         input: CT,
@@ -2147,6 +2182,9 @@ pub const ComputeBackend = struct {
     execution_control: ?InferenceExecutionControl = null,
     /// Borrowed from this synchronous invocation only. It is installed only
     /// on a local header by a typed owner; ptr/vtable/affinity remain unchanged.
+    /// Synchronous attribution on the media producer's local header. Model
+    /// storage and the admitting request outlive every weight lookup.
+    mapped_auxiliary_weights: ?*const AuxiliaryWeights.Store = null,
     call_context: ?*const @import("../execution/invocation_context.zig").Context = null,
     embedding_stage: ?*const EmbeddingStageControl = null,
     native_weight_cache: ?*const NativeWeightCacheControl = null,
@@ -2179,6 +2217,7 @@ pub const ComputeBackend = struct {
         var durable = self;
         durable.execution_control = null;
         durable.call_context = null;
+        durable.mapped_auxiliary_weights = null;
         durable.embedding_stage = null;
         durable.native_weight_cache = null;
         durable.execution_budget = null;
@@ -2190,6 +2229,22 @@ pub const ComputeBackend = struct {
         durable.execution_cleanup = null;
         durable.execution_release = null;
         return durable;
+    }
+
+    pub const AuxiliaryWeights = @import("kernel_backend.zig").AuxiliaryWeights;
+    pub fn auxiliaryWeights(self: *const ComputeBackend) ?*const AuxiliaryWeights {
+        const kernels = self.vtable.kernels orelse return null;
+        if ((kernels.implementation_table == null and kernels.acceptsImplementation == null) or !kernels.accepts(self.vtable)) return null;
+        return kernels.auxiliary_weights;
+    }
+    pub fn forAuxiliaryWeights(self: ComputeBackend, source: ?*const AuxiliaryWeights.Store, admission: ?AuxiliaryWeights.Admission) ComputeBackend {
+        var media = self;
+        media.mapped_auxiliary_weights = null;
+        const store = source orelse return media;
+        const funding = admission orelse return media;
+        const provider = self.auxiliaryWeights() orelse return media;
+        if (provider.acceptsMapping(&self, store, funding)) media.mapped_auxiliary_weights = store;
+        return media;
     }
 
     pub fn checkExecutionControl(self: *const ComputeBackend) !void {
@@ -2290,6 +2345,12 @@ pub const ComputeBackend = struct {
         try self.checkExecutionControl();
     }
 
+    pub fn decoderWorkspace(self: *const ComputeBackend) ?*const DecoderWorkspace {
+        const kernels = self.vtable.kernels orelse return null;
+        const workspace = kernels.decoderWorkspace orelse return null;
+        return if (kernels.accepts(self.vtable)) workspace else null;
+    }
+
     pub fn kind(self: *const ComputeBackend) BackendKind {
         return self.vtable.backendKind(self.ptr);
     }
@@ -2387,7 +2448,8 @@ pub const ComputeBackend = struct {
     /// Fixed mathematical operations, not an arbitrary callback interpreter.
     /// Every CT is borrowed synchronously; a selected operation returns exactly
     /// one owning F32 tensor whose values publish the declared BF16 boundary.
-    /// Linear with an assigned output instead returns that borrowed destination.
+    /// Assigned linear returns its destination. A consuming clamp may return
+    /// its input when the caller grants mutation and the backend proves ownership.
     pub fn tryBf16SourceOperation(self: *const ComputeBackend, request: *const Bf16SourceOperation) !?CT {
         const op = self.vtable.bf16SourceOperation orelse return null;
         if (self.vtable.operation_services) |services| {
@@ -2400,6 +2462,15 @@ pub const ComputeBackend = struct {
         const op = self.vtable.roundBf16F32 orelse return null;
         if (self.vtable.operation_services) |services| {
             if (!services.accepts(self.vtable)) return null;
+        }
+        return op(self.ptr, tensor);
+    }
+
+    /// Rounds an exclusively owned result in place. A decline preserves it.
+    pub fn tryRoundOwnedBf16F32(self: *const ComputeBackend, tensor: CT) !bool {
+        const op = self.vtable.roundOwnedBf16F32 orelse return false;
+        if (self.vtable.operation_services) |services| {
+            if (!services.accepts(self.vtable)) return false;
         }
         return op(self.ptr, tensor);
     }
@@ -2755,13 +2826,16 @@ pub const ComputeBackend = struct {
     pub const ProjectionInputRetention = enum { transient, provider_backing };
 
     pub const SequenceProjectionRegion = struct {
+        partitionedLinear: ?*const fn (ctx: *anyopaque, request: *const PartitionedProjection) anyerror!?CT = null,
         retireInput: ?*const fn (ctx: *anyopaque, tensor: CT, retention: ProjectionInputRetention) void = null,
         /// Null hook retains legacy unfold policy. A present false decision
         /// declines before dense-slot preparation or any numerical submission.
         unfold1dReady: ?*const fn (ctx: *anyopaque, request: *const Conv1dUnfoldRequest) anyerror!bool = null,
         /// Physical element width of the retained result of prepareCrossKv.
         /// A null value preserves the projection output's F32 storage.
-        reducedCrossKvElementBytes: ?*const fn (ctx: *anyopaque) ?usize = null,
+        /// Physical bytes of a prepared cross K/V pair per layer. Null
+        /// preserves the ordinary independent F32 allocation contract.
+        crossKvPairReservationBytes: ?*const fn (ctx: *anyopaque, elements_per_plane: usize) anyerror!?usize = null,
         /// Immutable backend-preferred cross-attention cache; null preserves input precision.
         prepareCrossKv: ?*const fn (ctx: *anyopaque, k: CT, v: CT) anyerror!?LinearNoBiasPairResult = null,
         /// GLiNER-specific word embedding aggregation:
@@ -2784,18 +2858,51 @@ pub const ComputeBackend = struct {
         projectImageFeatures: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, rows: usize, vision_dim: usize, projection_dim: usize) anyerror!?CT = null,
     };
 
+    pub const LocalRelativeDestination = struct {
+        tensor: CT,
+        first_row: usize,
+        /// Independent causal windows over contiguous rows. Empty denotes one window.
+        segments: []const usize = &.{},
+    };
+
     pub const AudioAttentionRegion = struct {
         localRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
+        localRelativeInto: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams, destination: LocalRelativeDestination, control: ?InferenceExecutionControl) anyerror!bool = null,
         packedLocalRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
     };
 
     /// Admission, cancellation and publication for composite audio execution.
+    pub const GroupedAudioGeometry = struct {
+        recipe: *const @import("../execution/audio_schedule.zig").AudioRecipe,
+        segments: []const usize,
+        rows: usize,
+    };
+
+    pub const AudioWorkspaceDeclaration = @import("../execution/audio_schedule.zig").WorkspaceDeclaration;
+
+    pub const AudioDispatch = struct {
+        cleanup: @import("../execution/cleanup_context.zig").Context = .{},
+        control: ?InferenceExecutionControl = null,
+        defer_arena: bool = false,
+        geometry: ?GroupedAudioGeometry = null,
+        workspace: ?AudioWorkspaceDeclaration = null,
+    };
+
+    pub const AudioWorkspaceChoice = union(enum) {
+        compile,
+        observe,
+        declared: AudioWorkspaceDeclaration,
+    };
+
     pub const AudioExecutionRegion = struct {
+        workspaceChoice: ?*const fn (ctx: *anyopaque, recipe: @import("../execution/audio_schedule.zig").AudioRecipe) anyerror!AudioWorkspaceChoice = null,
+        /// Exact pre-submission scratch bytes, or null for an unsupported schedule.
+        workspaceBytes: ?*const fn (ctx: *anyopaque, physical: @import("../execution/grouped_audio_block.zig").Physical) anyerror!?usize = null,
         setControl: ?*const fn (ctx: *anyopaque, control: ?InferenceExecutionControl) ?InferenceExecutionControl = null,
         storage: ?*const fn (ctx: *anyopaque, begin: bool) anyerror!bool = null,
         /// run submits work synchronously. Input handles are borrowed for the
         /// callback and its returned output must own an independent handle.
-        execute: ?*const fn (ctx: *anyopaque, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, cleanup: @import("../execution/cleanup_context.zig").Context, defer_arena: bool) anyerror!?CT = null,
+        execute: ?*const fn (ctx: *anyopaque, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: AudioDispatch) anyerror!?CT = null,
     };
 
     pub const TokenSelectionRegion = struct {
@@ -2933,6 +3040,7 @@ pub const ComputeBackend = struct {
         cumulativeSum: ?*const fn (ctx: *anyopaque, tensor: CT, axis: u8, exclusive: bool, reverse: bool) anyerror!?CT = null,
         convertDType: ?*const fn (ctx: *anyopaque, tensor: CT, target: GraphDType) anyerror!?CT = null,
         roundBf16F32: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!?CT = null,
+        roundOwnedBf16F32: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!bool = null,
         sourceScalarStorage: ?*const fn (ctx: *anyopaque, program: SourceScalarProgram) SourceScalarStorage = null,
         bf16SourceOperation: ?*const fn (ctx: *anyopaque, request: *const Bf16SourceOperation) anyerror!?CT = null,
         recordLossGradient: ?*const fn (ctx: *anyopaque, request: *const record_loss_math.Request) anyerror!void = null,
@@ -3669,6 +3777,9 @@ pub const ComputeBackend = struct {
         /// Returns null when the backend has no strict device implementation.
         mrope: ?*const fn (ctx: *anyopaque, input: CT, token_count: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: []const u32, sections: [3]u32) anyerror!?CT = null,
 
+        /// The same device op accepts physical heads wider than their rotary prefix.
+        mrope_strided_prefix: bool = false,
+
         /// Qwen3-VL vision RoPE. `positions` is axis-major [height][width].
         /// Each axis owns half of the rotary frequencies in every head.
         embeddingHeadPrepare: ?*const fn (ctx: *anyopaque, input: CT, weight: ?CT, gather: ?CT, params: EmbeddingHeadParams) anyerror!CT = null,
@@ -3764,7 +3875,10 @@ pub const ComputeBackend = struct {
         /// Copy a tensor from another backend instance into this backend
         /// without host materialization when the two backends are compatible.
         /// Backends return null when unsupported.
-        copyTensorFromBackend: ?*const fn (ctx: *anyopaque, src_ctx: *anyopaque, src_kind: BackendKind, src_tensor: CT) anyerror!?CT = null,
+        /// Receives an independently owned dense F32 result after peer copy
+        /// declined. The caller has resolved the runtime shape and checked its extent.
+        receiveFloat32: ?*const fn (*const ComputeBackend, *const ComputeBackend, CT, []const i32, usize) anyerror!?CT = null,
+        copyTensorFromBackend: ?*const fn (ctx: *anyopaque, source: *const ComputeBackend, src_tensor: CT) anyerror!?CT = null,
 
         /// Return the logical tensor dtype when the backend can report it.
         tensorDType: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!tensor_mod.DType = null,
@@ -3795,11 +3909,15 @@ pub const ComputeBackend = struct {
         /// to 1 if any output is not finite. On error no output is returned.
         trainingAdamWIntoManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAdamWBatchInput, shapes: []const []const i32, opts: TrainingAdamWBatchOptions, outputs: []TrainingAdamWOutputs, flag: CT) anyerror!void = null,
         trainingSumSquaresManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingSumSquaresInput) anyerror!f32 = null,
-        trainingSynchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        synchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
         /// Return the argmax token id from the last row of a [rows, dim] tensor.
         /// Backends may return null when they do not provide a specialized path.
         argmaxLastRow: ?*const fn (ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 = null,
+
+        /// Strict host scan semantics: start at column zero and replace only
+        /// on greater values. A leading NaN wins. Null requests a row readback.
+        argmaxLastRowFirstSeeded: ?*const fn (ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 = null,
 
         /// Return argmax token ids for a contiguous row range of a [rows, dim]
         /// tensor. Backends may return null to use repeated argmaxLastRow calls.
@@ -4345,6 +4463,11 @@ pub const ComputeBackend = struct {
             return self.observeBackendEntry(.linear_no_bias, run, .{ self, &request, &receipt, self.call_context.?.cleanup });
         }
         return self.observeBackendEntry(.linear_no_bias, self.vtable.linearNoBias, .{ self.ptr, input, weight, rows, in_dim, out_dim });
+    }
+
+    pub fn partitionedLinear(self: *const ComputeBackend, request: *const PartitionedProjection) !?CT {
+        const apply = self.vtable.regions.sequence_projection.partitionedLinear orelse return null;
+        return self.observeBackendEntry(.linear_no_bias, apply, .{ self.ptr, request });
     }
 
     /// Writes to caller-owned storage, preserving it across recyclable frames.
@@ -5886,10 +6009,11 @@ pub const ComputeBackend = struct {
     }
 
     pub fn audioExecution(self: *const ComputeBackend, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT) !?CT {
-        return self.audioExecutionWithArenaFunding(key, inputs, context, run, false);
+        return self.audioExecutionWithArenaFunding(key, inputs, context, run, false, null);
     }
 
-    pub fn audioExecutionWithArenaFunding(self: *const ComputeBackend, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, defer_arena: bool) !?CT {
+    /// The callback borrows read-only inputs and returns an independent output.
+    pub fn audioExecutionWithArenaFunding(self: *const ComputeBackend, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, defer_arena: bool, geometry: ?GroupedAudioGeometry) !?CT {
         const op = self.vtable.regions.audio_execution.execute orelse return null;
         const previous = if (self.vtable.regions.audio_execution.setControl) |set| set(self.ptr, self.execution_control) else null;
         defer if (self.vtable.regions.audio_execution.setControl) |set| {
@@ -5897,7 +6021,14 @@ pub const ComputeBackend = struct {
         };
         try self.checkExecutionControl();
         const cleanup = if (self.call_context) |invocation| invocation.cleanup else @import("../execution/cleanup_context.zig").Context{};
-        const result = try self.observeBackendEntry(.audio_execution, op, .{ self.ptr, key, inputs, context, run, cleanup, defer_arena });
+        const dispatch: AudioDispatch = .{
+            .cleanup = cleanup,
+            .control = self.execution_control,
+            .defer_arena = defer_arena,
+            .workspace = if (geometry) |group| group.recipe.workspace else null,
+            .geometry = geometry,
+        };
+        const result = try self.observeBackendEntry(.audio_execution, op, .{ self.ptr, key, inputs, context, run, dispatch });
         errdefer if (result) |ct| self.free(ct);
         try self.checkExecutionControl();
         return result;
@@ -5963,6 +6094,11 @@ pub const ComputeBackend = struct {
     pub fn gemma4AudioLocalAttention(self: *const ComputeBackend, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) !?CT {
         const op = self.vtable.regions.audio_attention.localRelative orelse return null;
         return op(self.ptr, q, k, v, rel, q_dim_scales, valid, params);
+    }
+
+    pub fn localRelativeAttentionInto(self: *const ComputeBackend, q: CT, k: CT, v: CT, rel: CT, scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams, destination: LocalRelativeDestination) !bool {
+        const op = self.vtable.regions.audio_attention.localRelativeInto orelse return false;
+        return op(self.ptr, q, k, v, rel, scales, valid, params, destination, self.execution_control);
     }
 
     pub fn addScalar(self: *const ComputeBackend, input: CT, value: f32) !?CT {
@@ -6052,6 +6188,7 @@ pub const ComputeBackend = struct {
 
     pub fn mrope(self: *const ComputeBackend, input: CT, token_count: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: []const u32, sections: [3]u32) !?CT {
         const op = self.vtable.mrope orelse return null;
+        if (self.vtable.mrope_strided_prefix and rotaryPrefixWidth(sections) != head_dim) return error.InvalidRoPEInput;
         return op(self.ptr, input, token_count, head_dim, theta, freq_scale, positions, sections);
     }
 
@@ -6072,13 +6209,24 @@ pub const ComputeBackend = struct {
         return .{ .query = query, .gate = gate };
     }
 
-    /// Rotate a prefix of each head using the existing device M-RoPE kernel.
-    /// Slicing per-head views preserves the unrotated tail without changing
-    /// the kernel ABI or downloading decoder tensors to the host.
+    fn rotaryPrefixWidth(sections: [3]u32) u64 {
+        return 2 * (@as(u64, sections[0]) + sections[1] + sections[2]);
+    }
+
+    /// Physical head stride and rotary frequency width are independent. Backends
+    /// with a strided kernel can rotate and preserve the tail in one dispatch.
     pub fn partialMrope(self: *const ComputeBackend, input: CT, token_count: usize, heads: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: []const u32, sections: [3]u32) !?CT {
-        const rotary_dim = 2 * (@as(usize, sections[0]) + sections[1] + sections[2]);
+        const rotary_dim = std.math.cast(usize, rotaryPrefixWidth(sections)) orelse return error.InvalidRoPEInput;
         if (rotary_dim == 0 or rotary_dim > head_dim) return error.InvalidRoPEInput;
         if (rotary_dim == head_dim) return self.mrope(input, token_count, head_dim, theta, freq_scale, positions, sections);
+        if (self.vtable.mrope_strided_prefix) {
+            const op = self.vtable.mrope orelse return null;
+            const width = try std.math.mul(usize, heads, head_dim);
+            if (token_count == 0 or heads == 0 or token_count > std.math.maxInt(i32) or width > std.math.maxInt(i32)) return error.InvalidRoPEInput;
+            const shaped = (try self.reshape2d(input, token_count, width)) orelse return error.UnsupportedOperation;
+            defer self.free(shaped);
+            return op(self.ptr, shaped, token_count, head_dim, theta, freq_scale, positions, sections);
+        }
         const rows = try std.math.mul(usize, token_count, heads);
         const per_head = (try self.reshape2d(input, rows, head_dim)) orelse return error.UnsupportedOperation;
         defer self.free(per_head);
@@ -6270,8 +6418,8 @@ pub const ComputeBackend = struct {
         return op(self.ptr, inputs);
     }
 
-    pub fn trainingSynchronize(self: *const ComputeBackend) !void {
-        const op = self.vtable.trainingSynchronize orelse return;
+    pub fn synchronize(self: *const ComputeBackend) !void {
+        const op = self.vtable.synchronize orelse return;
         return op(self.ptr);
     }
 
@@ -6304,6 +6452,20 @@ pub const ComputeBackend = struct {
 
     pub fn readFloat32Into(self: *const ComputeBackend, tensor: CT, output: []f32) !bool {
         return self.readFloat32SelectionInto(tensor, null, output);
+    }
+
+    /// Download exactly one dense activation into storage owned by its receiver.
+    pub fn downloadFloat32(self: *const ComputeBackend, tensor: CT, allocator: std.mem.Allocator, count: usize) ![]f32 {
+        if (self.vtable.kernels) |kernels| if (kernels.readFloat32Into != null) {
+            const output = try allocator.alloc(f32, count);
+            errdefer allocator.free(output);
+            if (try self.readFloat32Into(tensor, output)) return output;
+            allocator.free(output);
+        };
+        const output = try self.toFloat32(tensor, allocator);
+        errdefer allocator.free(output);
+        if (output.len != count) return error.InvalidShape;
+        return output;
     }
 
     pub fn readFloat32RangeInto(self: *const ComputeBackend, tensor: CT, offset: usize, output: []f32) !bool {
@@ -6403,7 +6565,7 @@ pub const ComputeBackend = struct {
 
     pub fn copyTensorFromBackend(self: *const ComputeBackend, src_backend: *const ComputeBackend, src_tensor: CT) !?CT {
         if (self.vtable.copyTensorFromBackend) |copy_tensor_from_backend| {
-            return copy_tensor_from_backend(self.ptr, src_backend.ptr, src_backend.kind(), src_tensor);
+            return copy_tensor_from_backend(self.ptr, src_backend, src_tensor);
         }
         return null;
     }
@@ -6474,6 +6636,11 @@ pub const ComputeBackend = struct {
             return argmax_last_row(self.ptr, tensor, rows, dim);
         }
         return null;
+    }
+
+    pub fn argmaxLastRowFirstSeeded(self: *const ComputeBackend, tensor: CT, rows: usize, dim: usize) !?u32 {
+        const reduce = self.vtable.argmaxLastRowFirstSeeded orelse return null;
+        return reduce(self.ptr, tensor, rows, dim);
     }
 
     pub fn argmaxRows(self: *const ComputeBackend, tensor: CT, row_start: usize, row_count: usize, dim: usize, allocator: std.mem.Allocator) !?[]u32 {
@@ -7971,9 +8138,9 @@ test "audio execution forwards caller cleanup authority" {
     const Invocation = @import("../execution/invocation_context.zig").Context;
     const Epoch = @import("../execution/retirement_sink.zig").Epoch;
     const Fixture = struct {
-        fn execute(raw: *anyopaque, _: u64, _: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, cleanup: Cleanup, _: bool) anyerror!?CT {
+        fn execute(raw: *anyopaque, _: u64, _: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: ComputeBackend.AudioDispatch) anyerror!?CT {
             const observed: *Cleanup = @ptrCast(@alignCast(raw));
-            observed.* = cleanup;
+            observed.* = dispatch.cleanup;
             return try run(context, &.{});
         }
         fn body(_: *anyopaque, _: []const CT) anyerror!CT {
@@ -8093,9 +8260,11 @@ test "durable backend header strips all synchronous borrows without invoking hoo
     var budget = runtime.tier.memory.RunBudget.init(.{});
     const context = @import("../execution/invocation_context.zig").Context{ .cleanup = .{} };
     const stage = EmbeddingStageControl{ .ptr = &endpoint, .pause_fn = Probe.pause, .resume_fn = Probe.pause, .cleanup_fn = Probe.cleanup };
-    const local = ComputeBackend{ .ptr = &endpoint, .vtable = &table, .execution_control = .{ .check_fn = Probe.check }, .call_context = &context, .embedding_stage = &stage, .execution_budget = &budget, .execution_budget_bind = Probe.bind, .execution_owner = 17, .execution_batch_rows = Probe.rows, .execution_batch_drain = Probe.pause, .execution_enter = Probe.enter, .execution_cleanup = Probe.leave, .execution_release = Probe.leave };
+    var mapping: ComputeBackend.AuxiliaryWeights.Store = undefined;
+    const local = ComputeBackend{ .mapped_auxiliary_weights = &mapping, .ptr = &endpoint, .vtable = &table, .execution_control = .{ .check_fn = Probe.check }, .call_context = &context, .embedding_stage = &stage, .execution_budget = &budget, .execution_budget_bind = Probe.bind, .execution_owner = 17, .execution_batch_rows = Probe.rows, .execution_batch_drain = Probe.pause, .execution_enter = Probe.enter, .execution_cleanup = Probe.leave, .execution_release = Probe.leave };
     const copy = local.withoutSynchronousBorrows();
     try std.testing.expect(copy.ptr == local.ptr and copy.vtable == local.vtable);
+    try std.testing.expect(copy.mapped_auxiliary_weights == null and local.mapped_auxiliary_weights == &mapping);
     try std.testing.expect(copy.execution_control == null and copy.call_context == null and copy.embedding_stage == null);
     try std.testing.expect(copy.execution_budget == null and copy.execution_budget_bind == null and copy.execution_owner == 0);
     try std.testing.expect(copy.execution_batch_rows == null and copy.execution_batch_drain == null and copy.execution_enter == null and copy.execution_cleanup == null and copy.execution_release == null);

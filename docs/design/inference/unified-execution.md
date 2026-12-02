@@ -28,6 +28,40 @@ use the shared fixed-point optimizer. Public and state bindings follow composed
 node mappings through rewrites. Already analyzed graphs can borrow their cached
 analysis and immutable weights during shape specialization.
 
+## Acceptance scope for #1166 and #1771
+
+The baseline is the merged #1404 tree at `9e4af7f847`. The seven entries
+below map the original open requirements to the production callers and
+the evidence for retaining each compatibility route. The [historical
+audit](#issue-closure-audit) records earlier partial implementations.
+
+| Requirement | Production owner and evidence | Limit of the claim |
+| --- | --- | --- |
+| Authoritative storage | The [physical frame](../../../zig/pkg/inference/src/execution/physical_buffers.zig) binds outputs, transfers and workspace. [Device coverage](../../../zig/pkg/inference/src/execution/device_owned_coverage.zig) checks the actual backend, representation, live operands, output publication and workspace. Physical tests hold an output across reuse and reject foreign or unfunded storage. | Opaque MPS scratch stays in compatibility admission. A stateful Metal callback owns its K/V pages and cursor even when the frame supplies the final output range. |
+| Stable CUDA capture | The [bounded decoder](../../../zig/pkg/inference/src/ops/cuda/bounded_decode_graph.zig) and [audio plan](../../../zig/pkg/inference/src/ops/cuda/audio_execution_plan.zig) retain banks through replay. Released T5-small replayed prefixes 1, 8, 32 and 64. Grouped EG2 audio matched eager execution on changed inputs with F32 and source BF16 weights. | A dynamic recording without a declared recipe retains address learning and invalidation. An ordinary scratch address without a stable lease cannot publish a reusable graph. |
+| Runtime state | [Decoder storage](../../../zig/pkg/inference/src/execution/decoder_storage.zig) sets request replay capacity. [Decoder prefill](../../../zig/pkg/inference/src/execution/decoder_prefill.zig) chooses physical chunk geometry. Tests cancel after prefix attachment and retain actual K/V across cache eviction. | A provider that mutates cache pages keeps the mutation and publication authority. |
+| Resident handoffs | [Stage transfer](../../../zig/pkg/inference/src/execution/stage_transfer.zig) chooses peer, upload, download or staged transfer from both providers' capabilities. [Encoder/decoder execution](../../../zig/pkg/inference/src/execution/encoder_decoder_runtime.zig) publishes a requested row or token. T5 gathers all 24 self/cross slots after encoder retirement. | A host-only encoder or decoder ABI requires a host boundary. Explicit final embedding vectors, scores and tokens remain public outputs. |
+| Task orchestration | [Decoder work](../../../zig/pkg/inference/src/execution/decoder_work.zig) and [seq2seq execution](../../../zig/pkg/inference/src/execution/seq2seq_runtime.zig) own submitted work and cache advancement. Tasks supply token, grammar, sampling, stopping and publication semantics. The released fixtures exercise those owners through HTTP. | Capability declines happen before submission. An error after state mutation propagates to the caller. |
+| Deletion and dependencies | The old graph-owned ONNX tensor cache, CUDA-only coverage wrapper and CUDA execution arena/plan files are gone. [ONNX cache names](../../../zig/pkg/inference/src/execution/onnx_kv_cache.zig) now describe the public slots. [Grouped decoder execution](../../../zig/pkg/inference/src/execution/decoder_step_executor.zig) moved from graph to execution. | Moving the grouped executor is an ownership change. The independent interpreter and host ABI adapters still have consumers. |
+| Actual telemetry | [Invocation observation](../../../zig/pkg/inference/src/execution/invocation_observation.zig) samples dispatch, transfers and bytes. [Pending observation](../../../zig/pkg/inference/src/execution/pending_observation.zig) joins callbacks through readback, cancellation and drain and retains the initiating failure. | SDK-private work and exclusive per-request shares of process-wide peaks are unavailable. A submission records a callback return. Only readback or a driver await establishes the corresponding completion. |
+
+Relative to the issue baseline, the deleted graph-owned ONNX cache had
+262 lines, the CUDA coverage wrapper 24, and the old CUDA arena and plan
+170 and 592 respectively, including their tests and headers. The current
+ONNX slot-name contract has 73 lines and owns no tensors. These are file
+deletions and a replacement, measured separately from edits to moved
+executors, generated PTX and packaged binaries.
+
+The exercised workload families are native Whisper Small transcription,
+EmbeddingGemma 2 embeddings and grouped audio, LightOnOCR 0.8B and 4B reading,
+Google Gemma 4 E4B and E2B Q4_0 text/image/audio/video, GLiNER 2.5 extraction,
+DECIDE classification, Qwen3 generation, and imported ONNX T5-small.
+Inkling short text and image fixtures are additional GPU cases. The [serving
+comparisons](#serving-comparisons) identify the device, revision, workload
+and baseline for each result. CPU and Metal results use the M4 Max. CUDA
+hardware results use the DGX Spark GB10. Other devices and unsupported
+model/format combinations require their own qualification.
+
 ## Execution invariants
 
 - Select a backend or specialized candidate using dtype, shape, layout, storage,
@@ -425,7 +459,48 @@ preparation API do not by themselves complete these remaining requirements:
   scheduler turns and publishes progress after successful runtime completion.
   The CUDA replay-capacity and native prefill chunk-size decisions named in
   #1771 already live in `decoder_storage.zig` and `decoder_prefill.zig`,
-  respectively.
+  respectively. The Qwen3-VL projector owns the checkpoint-derived image
+  limits and prompt budget clipping used by admission, image preparation,
+  pinned CUDA uploads and singleton publication. The Qwen processor
+  descriptor owns parsing for both projector families. The singleton
+  publisher's unused batched planning branch was removed. Seven local
+  checks verified processor parsing, header geometry, admission and exact
+  pinned upload sizing, including text-only requests without allocation.
+  The Qwen2-VL fallback also forecasts visual rows and host working
+  bytes from the same encoded-image header pass. Generation sums
+  those actual visual rows in prompt order and keeps the existing
+  per-image allowance. Nine local checks passed, including repeated
+  image references, agreement with prepared pixels, and rejection
+  of out-of-range processor integers. The fallback workspace forecast
+  now takes the peak of codec decode and resize with the live RGB
+  input, including earlier prepared images in both phases. Codec
+  allocations above the forecast still acquire credit through the
+  runtime allocator. Eighteen focused checks passed, covering retained
+  inputs, late growth, denial, cancellation and refunds. Generation
+  transfers each prepared image to the encoder after validating the
+  full prompt. Normalized pixels retire after patch-row construction
+  and host patch rows retire after patch embedding. The borrowed encoder
+  callers share the same short patch-row lifetime. Seven Native and
+  Metal checks passed locally, and Spark passed all four CUDA and
+  cleanup checks, including parity against the Native image producer.
+  ColQwen document scoring uses the same consuming encoder for native
+  streaming and compatibility projection. Its imported-session route
+  retires each input after the session returns. A pre-submission decline
+  preserves the entire input cohort for compatibility, while failure
+  after consumption retires only the remaining images. Six Native and
+  Metal checks and two Spark checks passed, covering held outputs,
+  imported and native allocation failures, and provider parity.
+  The imported vision input now adopts the normalized pixels directly
+  into its host tensor. The tensor releases the pixels on session exit,
+  and the prepared image keeps cleanup responsibility if shape allocation
+  fails. Four focused checks passed, including pointer identity at the
+  session callback, allocation failure and Native/Metal output parity.
+  Qwen2-VL and the Qwen3-VL split patch projection now borrow their
+  host patch rows through the shared compute input contract on Native.
+  The patch row owner outlives the input handle and projection call.
+  Six focused checks passed, including the Native no-copy contract,
+  actual ColQwen projection parity on Native and Metal, and allocation
+  failure and cancellation cleanup.
 
 - Imported ONNX and architecture graphs share the bounded specialization owner
   in `execution/specialization_cache.zig`, with stable executable handles,
@@ -800,12 +875,34 @@ preparation API do not by themselves complete these remaining requirements:
 
 | Signature | Owner and boundary | Replacement and qualification needed |
 | --- | --- | --- |
-| Metal graph with a deferred producer or specialized region | Product-add, dense F32 single- and dual-scaled add, eligible shared transpose-dot groups, and F32 gather-after-bias can publish through assigned regions inside the prepared frame. The scaled-add route uses the existing fused shader and shares scalar-product matching with the compatibility route. Physical Metal at `1b33d39ea0` verified both operand orders, retained outputs across reuse, and one fused dispatch for the dual-scaled case in both prepared and eligible compatibility execution. The cancellation case verified separate product rounding. At `c4ad51d61a`, baked-only constants had no live physical allocation. A scalar also published as an output retained its backing and returned the same value. A complete frame skips the compatibility region planner. Published intermediates and unqualified representations still use their supported routes. | Map remaining deferred edges to their existing tuned regions and prove producer lifetime, command count, numerical parity and held outputs before removing the corresponding allocating branch. |
-| Metal vendor projections and raw decoder entrypoints | Eligible prepared F32 MPS projections bind planned inputs and outputs and retire their matrix views with the command buffer. At `3cbdc9d93b`, the first result remained correct after a second assigned MPS submission with different input, with zero intermediate device-to-host accesses in both calls. Compatibility admission still covers opaque SDK workspace. Eligible raw decoder frames reserve one shared graph scratch bank across layers and bind direct-Q, hidden, projection, and hot FFN slots from it. Physical Metal at `60486c69ee` also verified the assigned packed pair and QKV routes against Native values, including output offsets, resident dispatch, retained outputs and allocation-failure bounds. Other vendor or raw decoder signatures can still retain provider-visible scratch. | Assign the remaining provider-visible inputs, destinations and scratch. Retain admission for opaque SDK storage and qualify cancellation and retirement before removing redundant envelopes. |
-| Whisper with an undeclared or unsupported causal prefill shape, or with denied prefill workspace | The accepted single-token plan keeps its own bank and KV charge. Prefill uses the ordinary decoder when its phase is unavailable. A joint phase admission denial retires the cold attempt before retrying with the decode plan alone. Construction diagnostics record the requested phase outcome separately. At `074f568642`, physical Metal tests verified encoder publication and a foreign-provider Whisper handoff without host transport. | At `e7b4110b5a`, the Native fixture cancelled during cross-cache construction, retained prepared weight ownership and retried successfully. Spark GB10 transcribed the same English clip five times with the shared Whisper Small checkpoint, returning identical text with cached K/V. At `3f0c53809f`, Spark also cancelled during cross-cache construction with the released weights, verified that the caller retained the weights, rebuilt the cache, and transcribed the same clip five times in the same model session. At `5a45d64ec0`, eager CUDA admission used the actual retained F16 cross-cache width while keeping the F32 projection and conversion allowance. The physical masked-attention oracle verified both cache widths. Five calls each with the default and explicit reduced policies returned identical Whisper Small transcripts with cached K/V. At `7e8e97c714`, both constructors included declared prefill rows in the compatibility workspace bound. Native and Metal passed the workspace, admission and decoder tests. Spark GB10 passed the geometry test and returned ten identical cached transcripts across the default and reduced policies. Exact packed workspace ownership and complete phase coverage remain open. The physical Metal fixture at `40c1b8c072` matched ordinary logits through both prepared phases. Both the ordinary Metal compute constructor and the same-provider resident handoff already hold a managed provider operation before the decoder resolves projection slots. An attempted cold-funding insertion at that point left the pack cache empty. At `573d80fb3b`, opt-in host-input prefill released its cold provider lease for pack funding, reentered the provider, and dispatched with assigned workspace. Physical Metal Whisper Small selected packed QKV in all 12 decoder layers on three successive constructions. Four-token prefill matched the ordinary Metal route within 0.01 per logit. The failed priming probe used request-local slot declarations. The opt-in model preparation now retains admitted F32 declarations with the provider and primes their packs before the encoder enters. The resident or host-input receiver borrows those declarations while preserving its source operation. Model load fetches only self-attention Q, K and V for this preparation. Requests neither publish persistent slots nor repack weights during decoder construction. Missing packs use the existing per-slot path. The model-owned F32 slots reserve SDK backing bounds before preparation and validate the actual retained weight and bias sizes before publication. The reservation conservatively includes a bias buffer bound per slot, including shared canonical zero bias. The physical Metal Whisper Small fixture executes four-token prefill with all 12 packed regions after the same-model resident encoder handoff. The public single-window Metal benchmark used a request arena and independently admitted decoder storage. On M4 Max, Whisper Small with a fixed English clip and four-token decoder prefix returned identical text, tokens, language, and EOS across 60 warmed samples. Five warmups preceded each 12-sample phase in A–A–B–B–A order. Pooled ABBA task lifecycle median/p95 improved from 432.23/433.49 ms to 418.43/419.55 ms with packed preparation enabled. The separate diagnostic run reported prepared four-token prefill and 2,869,437 retained definition bytes. The lifecycle check subtracts those measured model-owned definition bytes and requires all request-private charges to return to baseline. This measures the combined prepared route against the same revision with the opt-in disabled. A separate frozen comparison used automatic language detection on both revisions, the same clip and shared Whisper Small checkpoint, and the same warmup/sample schedule. Relative to the issue baseline `9e4af7f847`, the packed-preparation opt-in at `9e9d40a2d7` improved pooled ABBA median/p95 from 462.15/463.70 ms to 448.85/449.80 ms. All 60 measured outcomes matched exactly and reached EOS. The diagnostic run reported one initial query row for automatic language detection, so this measures full-route parity without a multirow packed prefill. The fixed-English frozen comparison used the same schedule and added only the benchmark language option to `9e4af7f847`. Inference source at the baseline was unchanged. The four-token candidate improved median/p95 from 431.97/433.01 ms to 419.25/420.41 ms. All 60 measured outputs matched exactly and reached EOS. On the public Metal HTTP reader at `f6b0f889cb`, packed preparation was compared with the same binary with the opt-in disabled. Fixed-English requests ran at offered concurrency 1, 2, and 4, using three warmup waves and twelve measured waves per phase in A–A–B–B–A order. ABBA successful requests per second were 2.189 → 2.255, 2.188 → 2.254, and 2.180 → 2.242, respectively. Both configurations admitted exactly one request per wave and returned retryable HTTP 503 for the remaining overlapping requests. All successful responses matched exactly. The one-admission limit came from the HTTP weighted work cap, which defaulted to the 16 request slots. With the request cap held at 16 and weighted work units explicitly set to 128, all 525 HTTP requests at offered concurrency 1, 2, and 4 completed with identical responses. The run sent no application deadline, so the experimental deadline-only FIFO was bypassed and subsequently removed. Under the existing scheduler, pooled ABBA throughput was 2.218 → 2.279, 2.267 → 2.336, and 2.289 → 2.361 successful requests per second. The corresponding p95 latencies were 455.40 → 445.56 ms, 890.23 → 862.28 ms, and 1,756.09 → 1,701.64 ms. These cohorts establish shared-model HTTP behavior under overlapping requests. A separate M4 Max single-window cohort held the full encoder window fixed and varied audio duration and decoder prompt geometry. A 14.483-second repeated clip used four initial rows, the timestamped short clip used three, and the conditioned short clip used 22. All 120 warmed samples matched text, token IDs, language, timestamps where requested, and EOS within each case. The same-binary A–A–B–B–A comparison with three warmups and eight samples per phase gave ABBA median/p95 of 423.06/443.21 → 415.19/418.86 ms for repeated audio, 445.66/449.34 → 432.31/436.08 ms for timestamps, and 440.76/448.01 → 427.62/434.15 ms for conditioning. Separate diagnostics confirmed all three prepared initial shapes. The repeated clip returned one sentence in both arms. Multiple-window and quality comparisons remain outside this cohort. |
+| Metal graph with a deferred producer or specialized region | Product-add, dense F32 single- and dual-scaled add, eligible shared transpose-dot groups, and F32 gather-after-bias can publish through assigned regions inside the prepared frame. The scaled-add route uses the existing fused shader and shares scalar-product matching with the compatibility route. Physical Metal at `1b33d39ea0` verified both operand orders, retained outputs across reuse, and one fused dispatch for the dual-scaled case in both prepared and eligible compatibility execution. The cancellation case verified separate product rounding. At `c4ad51d61a`, baked-only constants had no live physical allocation. A scalar also published as an output retained its backing and returned the same value. A complete frame skips the compatibility region planner. At `c6489b548c`, an unplanned dense F32 dot consumed its deferred weight transpose and returned the assigned destination with exact matrix orientation on physical Metal. When the transpose itself is published, its assigned kernel writes the dense transposed matrix. Both dot results and the published transpose match the reference element for element. Unqualified representations still use their supported routes. | Map remaining deferred edges to their existing tuned regions and prove producer lifetime, command count, numerical parity and held outputs before removing the corresponding allocating branch. |
+| Metal vendor projections and raw decoder entrypoints | Eligible prepared F32 MPS projections bind planned inputs and outputs and retire their matrix views with the command buffer. At `3cbdc9d93b`, the first result remained correct after a second assigned MPS submission with different input, with zero intermediate device-to-host accesses in both calls. Compatibility admission still covers opaque SDK workspace. Eligible raw decoder frames reserve one shared graph scratch bank across layers and bind direct-Q, hidden, projection, and hot FFN slots from it. Physical Metal at `60486c69ee` also verified the assigned packed pair and QKV routes against Native values, including output offsets, resident dispatch, retained outputs and allocation-failure bounds. Dense batched attention and both paged-slot routes validate assigned Metal destinations through the same physical bounds, runtime, alignment, type and write-custody checks. Paged attention returns an independently retained view and accepts disjoint spans of one allocation. Other vendor or raw decoder signatures can still retain provider-visible scratch. | Assign the remaining provider-visible inputs, destinations and scratch. Retain admission for opaque SDK storage and qualify cancellation and retirement before removing redundant envelopes. |
+| Whisper with an undeclared or unsupported causal prefill shape, or with denied prefill workspace | The accepted single-token plan keeps its own bank and KV charge. When the prepared phase is unavailable, the first causal block fits the admitted workspace and subsequent tokens use cached decoding. Successful consumption retires the one-use prefill frame and its host inputs. A joint phase admission denial retires the cold attempt before retrying with the decode plan alone. Construction diagnostics record the requested phase outcome separately. At `074f568642`, physical Metal tests verified encoder publication and a foreign-provider Whisper handoff without host transport. | At `e7b4110b5a`, the Native fixture cancelled during cross-cache construction, retained prepared weight ownership and retried successfully. Spark GB10 transcribed the same English clip five times with the shared Whisper Small checkpoint, returning identical text with cached K/V. At `3f0c53809f`, Spark also cancelled during cross-cache construction with the released weights, verified that the caller retained the weights, rebuilt the cache, and transcribed the same clip five times in the same model session. At `5a45d64ec0`, eager CUDA admission used the actual retained F16 cross-cache width while keeping the F32 projection and conversion allowance. The physical masked-attention oracle verified both cache widths. Five calls each with the default and explicit reduced policies returned identical Whisper Small transcripts with cached K/V. At `7e8e97c714`, both constructors included declared prefill rows in the compatibility workspace bound. Native and Metal passed the workspace, admission and decoder tests. Spark GB10 passed the geometry test and returned ten identical cached transcripts across the default and reduced policies. Exact packed workspace ownership and complete phase coverage remain open. The physical Metal fixture at `40c1b8c072` matched ordinary logits through both prepared phases. Both the ordinary Metal compute constructor and the same-provider resident handoff already hold a managed provider operation before the decoder resolves projection slots. An attempted cold-funding insertion at that point left the pack cache empty. At `573d80fb3b`, opt-in host-input prefill released its cold provider lease for pack funding, reentered the provider, and dispatched with assigned workspace. Physical Metal Whisper Small selected packed QKV in all 12 decoder layers on three successive constructions. Four-token prefill matched the ordinary Metal route within 0.01 per logit. The failed priming probe used request-local slot declarations. The opt-in model preparation now retains admitted F32 declarations with the provider and primes their packs before the encoder enters. The resident or host-input receiver borrows those declarations while preserving its source operation. Model load fetches only self-attention Q, K and V for this preparation. Requests neither publish persistent slots nor repack weights during decoder construction. Missing packs use the existing per-slot path. The model-owned F32 slots reserve SDK backing bounds before preparation and validate the actual retained weight and bias sizes before publication. The reservation conservatively includes a bias buffer bound per slot, including shared canonical zero bias. The physical Metal Whisper Small fixture executes four-token prefill with all 12 packed regions after the same-model resident encoder handoff. The public single-window Metal benchmark used a request arena and independently admitted decoder storage. On M4 Max, Whisper Small with a fixed English clip and four-token decoder prefix returned identical text, tokens, language, and EOS across 60 warmed samples. Five warmups preceded each 12-sample phase in A–A–B–B–A order. Pooled ABBA task lifecycle median/p95 improved from 432.23/433.49 ms to 418.43/419.55 ms with packed preparation enabled. The separate diagnostic run reported prepared four-token prefill and 2,869,437 retained definition bytes. The lifecycle check subtracts those measured model-owned definition bytes and requires all request-private charges to return to baseline. This measures the combined prepared route against the same revision with the opt-in disabled. A separate frozen comparison used automatic language detection on both revisions, the same clip and shared Whisper Small checkpoint, and the same warmup/sample schedule. Relative to the issue baseline `9e4af7f847`, the packed-preparation opt-in at `9e9d40a2d7` improved pooled ABBA median/p95 from 462.15/463.70 ms to 448.85/449.80 ms. All 60 measured outcomes matched exactly and reached EOS. The diagnostic run reported one initial query row for automatic language detection, so this measures full-route parity without a multirow packed prefill. The fixed-English frozen comparison used the same schedule and added only the benchmark language option to `9e4af7f847`. Inference source at the baseline was unchanged. The four-token candidate improved median/p95 from 431.97/433.01 ms to 419.25/420.41 ms. All 60 measured outputs matched exactly and reached EOS. On the public Metal HTTP reader at `f6b0f889cb`, packed preparation was compared with the same binary with the opt-in disabled. Fixed-English requests ran at offered concurrency 1, 2, and 4, using three warmup waves and twelve measured waves per phase in A–A–B–B–A order. ABBA successful requests per second were 2.189 → 2.255, 2.188 → 2.254, and 2.180 → 2.242, respectively. Both configurations admitted exactly one request per wave and returned retryable HTTP 503 for the remaining overlapping requests. All successful responses matched exactly. The one-admission limit came from the HTTP weighted work cap, which defaulted to the 16 request slots. With the request cap held at 16 and weighted work units explicitly set to 128, all 525 HTTP requests at offered concurrency 1, 2, and 4 completed with identical responses. The run sent no application deadline, so the experimental deadline-only FIFO was bypassed and subsequently removed. Under the existing scheduler, pooled ABBA throughput was 2.218 → 2.279, 2.267 → 2.336, and 2.289 → 2.361 successful requests per second. The corresponding p95 latencies were 455.40 → 445.56 ms, 890.23 → 862.28 ms, and 1,756.09 → 1,701.64 ms. These cohorts establish shared-model HTTP behavior under overlapping requests. A separate M4 Max single-window cohort held the full encoder window fixed and varied audio duration and decoder prompt geometry. A 14.483-second repeated clip used four initial rows, the timestamped short clip used three, and the conditioned short clip used 22. All 120 warmed samples matched text, token IDs, language, timestamps where requested, and EOS within each case. The same-binary A–A–B–B–A comparison with three warmups and eight samples per phase gave ABBA median/p95 of 423.06/443.21 → 415.19/418.86 ms for repeated audio, 445.66/449.34 → 432.31/436.08 ms for timestamps, and 440.76/448.01 → 427.62/434.15 ms for conditioning. Separate diagnostics confirmed all three prepared initial shapes. The repeated clip returned one sentence in both arms. Multiple-window and quality comparisons remain outside this cohort. |
 | Metal audio with a cold, disabled, or unfunded serial schedule | The frontend uses eager execution; the backend owns learned metadata and any retained bank. A managed stage funds banks across its quiescent boundary and backs off repeat funding denials. Schedule planning uses the retained cache capacity. Owned F32 output compaction can run in the final frame and publish after retirement. Eager fused and prepared audio projections share dispatch, and an unfused input clamp binds either the planned scratch view or one invocation-owned device tensor. Physical Metal at `074f568642` verified eight projections through planned scratch with no additional device tensor allocations. The eager route submitted once per projection and reused its completed scratch on the second call while preserving both held outputs. A separate test verified recovery after workspace denial. | The earlier `1b17c39854` Metal batch covered ragged compaction and stage arena funding with the official Gemma4 E4B projector. A funded schedule can also lend the same clamp scratch to eager projections in synchronous submissions and ordinary caller-owned frames with tracked resources. The physical Metal fixture queued two distinct inputs in one frame, reused the scratch for both, preserved both results and declined borrowing while the frame was submitted. Cold and unfunded schedules and concurrent planned encoders keep their existing workspace path. |
-| CUDA legacy decoder workspace with an incomplete event recipe | The decoder provider keeps learned periodic scratch and replay retirement. Legacy replay inputs and outputs use shared physical leases. Replay validates the captured scratch phase and rejects borrowed slots before submission. Spark GB10 qualification at `4bab4cafc5` verified phase mismatch, transient borrows, preserved warm graphs, and refusal before device submission. Bounded production recipes use stable workspace and explicit publication spans. At `3037d7a4b7`, Glowworm verified that a recording with unpinned ordinary scratch produces its result once without publishing a persistent exec. Whole-iteration replay records the proven trace directly and reconstructs it if a later allocation changes the boundary. | Require ordinary and capture execution to consume the same event, state and workspace plan before deleting learned address policy for a production signature. |
-| Opaque or unsupported encoder-to-decoder provider pair | The resident-stage dispatcher retains the declared host route when the provider cannot accept the exact source or controlled invocation. On Spark GB10 at `416c70fe8c`, the imported ONNX path copied independently admitted cross-cache groups with one host wait, preserved the previous cache on denied admission, and passed merged T5-small decoder parity with CUDA capture and replay. The Metal run at `be941f1990` verified one command submission and wait for a two-group copy and passed merged T5-small parity. The admission-enabled fixture at `0e133b822b` verified independent ownership of all self- and cross-cache slots after the first suffix at all tested prefixes on CPU, Metal and Spark, and zero retained charges after shutdown. At `074f568642` on Metal and CPU and `3037d7a4b7` on CUDA, the real merged decoder retained all 24 cache slots independently after the first suffix at prefixes 1, 8, 32 and 64. At `295d708326`, the real Metal merged decoder independently owned all 24 slots before the first suffix at those same prefixes. At 21c7bab6ec, exact-span pooled cross-cache adoption also gave Spark independently owned backing for all 24 slots at the end of prefill at all four prefixes, with ONNX Runtime logit parity and successful capture and replay. Native now detaches cache slots that still borrow a larger producer bank with a bounded, synchronous copy at prefill. The released T5-small fixture requires independent self- and cross-cache backing at prefill on Native, Metal and CUDA, and verifies the same logit reference across all four prefixes. The released graph also proves that encoder-payload bindings are eliminated from cached specializations after shape folding. Keeping a separate encoder upload was redundant for these suffixes and was omitted after it disturbed CUDA replay selection at prefix 64. Prepared stage dispatch now skips host ingress for any payload eliminated by the selected graph. The released fixture clears the encoder bytes after prefill and verifies ONNX Runtime parity and CUDA replay with shape metadata alone. | Qualify source custody, cancellation and final-row readback for each supported producer and consumer pair before removing intermediate host materialization. |
+| CUDA legacy decoder workspace with an incomplete event recipe | The decoder provider keeps learned periodic scratch and replay retirement. Legacy replay inputs and outputs use shared physical leases. Replay validates the captured scratch phase and rejects borrowed slots before submission. Spark GB10 qualification at `4bab4cafc5` verified phase mismatch, transient borrows, preserved warm graphs, and refusal before device submission. Bounded production recipes use stable workspace and explicit publication spans. At `3037d7a4b7`, Glowworm verified that a recording with unpinned ordinary scratch produces its result once without publishing a persistent exec. Whole-iteration replay records the proven trace directly and reconstructs it if a later allocation changes the boundary. The fixed and observed schedules now bind views of one request-owned allocation. At `34cfdd2a5d`, equal-size temporaries could share a region only when their reused address also appeared in the idle pool at the boundary. At `b7bd93ac1e`, recording allocation and release replaced address observation. Transient outputs lease any idle region of the same width. Values held across a token boundary have dedicated regions. Capture records exactly which regions it touches. | Signatures without a declared event and state recipe still need a warm trace or ordinary decoding. Qualify the replacement on each supported signature before deleting this route. |
+| Opaque or unsupported encoder-to-decoder provider pair | The resident-stage dispatcher retains the declared host route when the provider cannot accept the exact source or controlled invocation. For F32 host transfer the receiving backend can supply final storage directly. Typed and peer transfers preserve their existing representation and ownership. On Spark GB10 at `416c70fe8c`, the imported ONNX path copied independently admitted cross-cache groups with one host wait, preserved the previous cache on denied admission, and passed merged T5-small decoder parity with CUDA capture and replay. The Metal run at `be941f1990` verified one command submission and wait for a two-group copy and passed merged T5-small parity. The admission-enabled fixture at `0e133b822b` verified independent ownership of all self- and cross-cache slots after the first suffix at all tested prefixes on CPU, Metal and Spark, and zero retained charges after shutdown. At `074f568642` on Metal and CPU and `3037d7a4b7` on CUDA, the real merged decoder retained all 24 cache slots independently after the first suffix at prefixes 1, 8, 32 and 64. At `295d708326`, the real Metal merged decoder independently owned all 24 slots before the first suffix at those same prefixes. At 21c7bab6ec, exact-span pooled cross-cache adoption also gave Spark independently owned backing for all 24 slots at the end of prefill at all four prefixes, with ONNX Runtime logit parity and successful capture and replay. Native now detaches cache slots that still borrow a larger producer bank with a bounded, synchronous copy at prefill. The released T5-small fixture requires independent self- and cross-cache backing at prefill on Native, Metal and CUDA, and verifies the same logit reference across all four prefixes. The released graph also proves that encoder-payload bindings are eliminated from cached specializations after shape folding. Keeping a separate encoder upload was redundant for these suffixes and was omitted after it disturbed CUDA replay selection at prefix 64. Prepared stage dispatch now skips host ingress for any payload eliminated by the selected graph. The released fixture clears the encoder bytes after prefill and verifies ONNX Runtime parity and CUDA replay with shape metadata alone. | Qualify source custody, cancellation and final-row readback for each supported producer and consumer pair before removing intermediate host materialization. |
+
+The imported encoder/decoder path can publish one receiver-owned F32 activation
+for independent CUDA sessions sharing a primary context and device, independent
+Metal sessions sharing an MTLDevice, and transfers in either direction between
+Native and those GPUs. Admission covers the actual receiver backing before the
+copy. The source stays live through submission and the destination stays live
+across decoder steps. On M4 Max and Spark GB10, the three placements on each
+machine produced the same greedy IDs as the host reference. Both rejected an
+undersized destination budget and returned its charge on release. Native Whisper
+can also send a published CPU activation directly to a Metal or CUDA decoder.
+The Metal fixture produced identical second-step logits after releasing the
+encoder result. Released Whisper-small on Spark transcribed the English
+speech fixture identically with a CPU encoder and with a CUDA encoder feeding
+the same CUDA decoder.
+
+The two-page LightOnOCR 3 0.8B HTTP fixture on Spark reached declared replay
+with fused input projections disabled. Its sequence was warm, record, replay.
+With declared warm-up disabled, the same binary ran an additional learning
+burst before recording. Both plans had zero temporary events and bytes and
+both page outputs matched serial decoding. This comparison enabled fair
+scheduling, two-item vision and prefill, and a zero prefill decode streak.
+The default scheduling run processed the pages individually.
 
 The issue checklist records implementation and evidence separately from remaining
 migration. Compatibility paths stay until their replacements satisfy correctness,
@@ -1460,6 +1557,32 @@ The released two-row LightOnOCR HTTP graph replay reported a
 297,216-byte shared layer workspace and a 44-byte admitted pinned
 readback. The reported workspace equals the largest stage bound.
 
+At `e208032e8d`, all 26 scoped Spark CUDA checks passed without skips.
+With the declared shared logits bank enabled, released LightOnOCR
+replayed two rows with exact HTTP output parity. The shared stage bank
+was 1,986,560 bytes, including the logits span, with a 44-byte admitted
+pinned readback. The assigned-buffer fixture also matched the separate
+bank path while consuming an empty stream workspace for the head.
+
+At `4492c73407`, all 28 scoped Spark CUDA checks passed without skips.
+The declared BF16 source convolution packs produced exact border values
+with and without bias in two cuDNN forwards. The released shared-head
+HTTP replay and the 128-page recurrent partition fixture passed again.
+
+A same-binary default/shared/shared/default comparison at
+`4492c73407` completed 64 pages per arm with exact serial parity.
+Rates were 18.6430, 19.1465, 19.6339 and 20.7716 pages/s. Timed
+replay widths were 7, 3, none and 64. Only the final default arm met
+the 64-row gate. In the second shared arm, page-state cleanup retired
+the 64-row graph before capture finished, after two tokens of progress.
+Throughput parity for the shared bank remains unqualified.
+
+At `2c6206072a`, the scoped page retirement changes passed the host
+dispatch geometry, recurrent cleanup and checked KV release tests.
+The physical graph park/restore fixture compiled and skipped locally.
+Its Spark run checks unrelated retirement, replay and affected-sequence
+retirement before the unchanged timed cohort is retried.
+
 At `ee3629cec0`, five scoped Metal audio tests passed without skips.
 The replay fixture rejected missing and excess input bindings before
 dispatch. The same run covered fresh inputs, held results, and
@@ -1469,21 +1592,37 @@ At `194e567a75`, six scoped Metal tests passed without skips. They
 covered checked attention geometry, rejection of live output aliases,
 reuse of retired handles, and the existing audio replay paths.
 
+At `ce443928a5`, all seven selected local tests passed without skips
+with direct Metal access. The run covered prepared audio replay with
+fresh inputs, selector eviction, held results and admission recovery,
+plus pending cuDNN receipt aggregation and both CUDA workspace reports.
+
+Spark at `bb2c665e11` passed all 31 selected CUDA checks without skips.
+The source convolution fixture matched exact BF16 values and recorded
+two accepted forwards, one accepted bias call and a source bank larger
+than the explicit SDK workspace. The physical graph convolution and
+pending receipt aggregation checks passed in the same run.
+
 This audit reconciles the original `2f2438e67f` implementation review
 against merged main `4951ca13f9` with later evidence. Each serving
 measurement identifies the revision that ran.
-The seven remaining #1166 requirements map to the #1771 implementation,
-deletion and qualification gates.
+The [decoder, audio and stage handoff results](#decoder-audio-and-stage-handoff-at-47f4704ead) cover the later projection pairs, CUDA FFN fallbacks, cross-session activation custody, Metal workspace loans and portable admission wakeups.
+
+The following table preserves the seven partial findings and the evidence
+available at that audit. The [decoder workspace and cache retirement results](#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2)
+cover the subsequent Metal slot, CUDA replay and cross-session handoff work.
+The [physical banks and stage ownership results](#physical-banks-and-stage-ownership)
+record later dispatches, deletions and scoped compatibility paths.
 
 | Requirement | State | Evidence and remaining gate |
 | --- | --- | --- |
-| Shared liveness and authoritative storage | Partial | Assigned execution and admitted storage share dependency analysis. Metal image and video bind workspaces through the vision region. CUDA attention and unfused recurrent decoding share one declared bank, verified on the released LightOnOCR HTTP route at `4da5997db2`. Grouped audio and the remaining decoder operations still learn their composite schedules. The compatibility table identifies opaque vendor workspaces with separate accounting. |
-| Stable addresses and CUDA capture | Partial | Released T5-small replayed at prefixes 1, 8, 32 and 64. Released EmbeddingGemma 2 grouped audio captured and replayed using a 38,017,792-byte arena. The context-level projector guard declines unplanned cuBLASLt staging before allocation. LightOnOCR-3-4B shared logits backing replayed at up to 98 rows with exact parity across repeated 128-page, 24 GiB runs. The full-width default had no wide replay in the ABBA pair, while the shared arena was 1.55% slower on average. Default throughput and declared ordinary and capture workspace parity remain open. |
-| Runtime-owned state and physical policy | Partial | `decoder_storage.zig` owns Gemma 4 replay capacity and `decoder_prefill.zig` owns chunk selection, eager binding and scheduled cancellation. The shared frame owner controls media view retirement. Metal HTTP acquires and pins the existing per-layer input table before decoder state advances. Residual task-bound state and cache policy need provider-specific verification and migration. |
-| Resident placement | Partial | The released fused T5-small step retired its encoder activations before decoding on CPU, Metal and CUDA. Spark recorded 393,216 device-to-device gather bytes and zero gather downloads. Imported ONNX handoff tests exercise exact output custody and host fallback on all three providers. Metal verifies a scalar token readback and a one-row fallback. At `bd0e05a4e3`, Spark passed the device gather and consumed a retained audio output view without a device copy. Other eligible stateful and opaque producer/consumer pairs still need qualification. |
-| Task orchestration | Partial | Media tasks call shared frame and projection retirement owners. Scheduled generation routes publish independent outputs through runtime callbacks. Some hardware-specific paths still choose or own physical transitions in model and task code. |
-| Ownership and deletion | Partial | Nine execution source moves, removal of the 34-line legacy ONNX KV file and 24-line CUDA coverage wrapper, and removal of direct Metal frame-view, projection-slot and vision-workspace wrappers. The remaining compatibility owners retain the deletion gates in the preceding table. |
-| Common telemetry | Partial | Invocation reports distinguish gather transfers and ordering, CUDA audio learning and replay outcomes, and actual workspace bindings. LightOnOCR reports warmed and learned eager bursts alongside capture and replay, distinguishes declared and bound scratch, and attributes recurrent use to the shared backing. The nested report and physical replay fixtures verify completed-burst accounting and pinned readback. The Metal audio selector uses completed GPU timing through existing frame retirement. Cross-provider lifetime attribution and coverage of opaque and pending routes remain open. |
+| Shared liveness and authoritative storage | Partial | Assigned execution and admitted storage share dependency analysis. Metal image and video use the admitted vision region. CUDA decoder attention, recurrent projections, norm adjustment and dense FFN share admitted layer storage. At `e32afca66d`, the released cache-disabled 0.8B reader replayed with no learned bytes and the 4B graph recorded zero allocations at 98 rows. Released BF16 and F32 grouped audio derive their lifetimes before dispatch. F32 warms vendor storage once and binds the declared schedule without learning allocation lifetimes. At `ee73544213`, the Metal planner owns the column-bias destination and the subsequent integer gather output, including immutable index validation before submission. The corresponding Spark CUDA regression cohort passed all eight checks, including early rejection of both column-bias operand orders by the flat assigned path. Dense F32 QKV can now publish into an assigned Metal region. At `59d9ae0873`, CUDA split-repeat scratch also came from the caller’s exact stream workspace. Fixed and learned CUDA decoder banks now share offsets, high-water checks, borrowing and retirement. Grouped QKV inside larger Metal decoder frames writes three independent destinations. Other decoder and audio representations and specialized Metal scopes remain open. Opaque vendor workspace retains separate accounting. |
+| Stable addresses and CUDA capture | Partial | Released T5-small captured and replayed at prefixes 1, 8, 32 and 64. Released BF16 grouped audio captured and replayed within its 36,788,736-byte arena, including cancellation before staging and successful later replay. At `ec457e03ca`, declared F32 captured and replayed with exact eager parity at widths two through four, with and without RMS mirrors. The released two-page LightOnOCR reader skipped its learning burst with declared warmup. At `e32afca66d`, 4B replayed a declared zero-byte plan at 60 rows and an observed zero-byte plan at 98 rows. At `4985997ee6`, both timed 256-page 4B runs replayed declared zero-byte plans at 98 rows with exact serial parity and zero retirement-capacity retries. A failed CUDA layout replacement preserves the previous capture and parked addresses. Paired ordinary/capture throughput and other signatures remain open. |
+| Runtime-owned state and physical policy | Partial | `decoder_storage.zig` owns Gemma 4 replay capacity and `decoder_prefill.zig` owns chunk selection, eager binding and scheduled cancellation. The shared frame owner controls media view retirement. Metal HTTP acquires and pins the existing per-layer input table before decoder state advances. CUDA checkpoint and repeat operations require their original physical provider, including at readout. Whisper uses one admitted frame for a one-token prompt and its suffix. Residual task-bound state and cache policy need provider-specific verification and migration. |
+| Resident placement | Partial | Released T5-small retired encoder activations before fused suffix execution and kept all 24 cache slots independently owned at prefixes 1, 8, 32 and 64 on CPU, Metal and CUDA. Spark recorded 393,216 device-to-device gather bytes and zero gather downloads. Imported ONNX handoff tests exercise exact output custody and host fallback on all three providers. Metal verifies a scalar token readback and a one-row fallback. At `bd0e05a4e3`, Spark passed the device gather and consumed a retained audio output view without a device copy. At `47a2e790ed` each of the three providers gathered all 24 T5 cache columns into one physical activation lease after encoder retirement. The stage runtime selects peer, upload, download or staged transport from each provider’s storage capabilities. Strided Metal host and mapped-device views can gather into receiver-owned CPU storage. Whisper can retire a copied encoder, including between separate CUDA sessions, and Native can retain an admitted F32 download without a second host allocation. Other eligible stateful and opaque producer/consumer pairs still need qualification. |
+| Task orchestration | Partial | Media tasks call shared frame and projection retirement owners. Scheduled generation routes publish independent outputs through runtime callbacks. Positioned OCR prefill checks every input owner before KV mutation and publishes each logit row through its request allocator. Some hardware-specific paths still choose or own physical transitions in model and task code. |
+| Ownership and deletion | Partial | Nine execution source moves, removal of the 34-line legacy ONNX KV file and 24-line CUDA coverage wrapper, removal of direct Metal frame-view, projection-slot and vision-workspace wrappers, and deletion of the observed device-address branch for CUDA source temporary scratch at `4c91972c58`. The eight CUDA source-audio, vendor and capture checks passed on GB10 with cuDNN 9.19 at `377d39c531`. Metal now retires partially published results through their workspace owner. CUDA paged and standalone decoder attention share residual execution. Metal packed and grouped sliced projections share dispatch and have no per-operation retirement hash allocation. CUDA replay now requires the actual captured bank addresses. The three Metal compatibility pools share one physical allocator. The remaining compatibility owners retain the deletion gates in the preceding table. |
+| Common telemetry | Partial | Invocation reports distinguish gather transfers and ordering, CUDA audio learning and replay outcomes, and actual workspace bindings. LightOnOCR reports warmed and learned eager bursts alongside capture and replay, distinguishes declared and bound scratch, and attributes recurrent use to the shared backing. Nested and physical fixtures verify burst accounting and pinned readback. Wide receipts identify replay width, workspace origin and learned bytes. The benchmark also preserves the capacity-retry count when a run fails. The released BF16 EmbeddingGemma 2 receipt at `a1e8a50b22` counted 132 operation scratch intervals in the declared and captured 36,788,736-byte arena and verified repeated outputs. The Metal audio selector uses completed GPU timing through existing frame retirement. Decoder batch receipts now count physical leases and their backing bytes once per cohort, alongside logical columns and bytes. Cross-provider lifetime attribution and coverage of opaque and pending routes remain open. |
 
 At `f61c0c11f4`, a rename-aware source diff against merged main
 `4951ca13f9` shows 11,153 removed and 51,938 added lines across non-renamed
@@ -1550,6 +1689,13 @@ Subsequent scoped qualification covers these production paths:
 | `defbd61b8f` | Spark GB10 CUDA, page-capacity bounds and assigned attention output | All 27 focused checks passed with zero skips. The 1,025-token batch matched independent paged attention and verified direct destination parity and alias rejection before KV writes. The released 0.8B HTTP fixture replayed two rows with a 44-byte pinned receipt. Direct driver validation of the checked-in PTX captured 64 rows and a three-row tail with reused scratch, then matched all outputs on two replays with changed inputs. | The direct driver result covers the CUDA packets. Actual serving replay above 64 rows, comparative performance and the complete composite declaration remain open. |
 | `21c14d7bf4` | Spark GB10 CUDA, stable paged-attention backing and released LightOnOCR 0.8B | All 26 focused checks passed with zero skips. The HTTP fixture replayed two rows with 297,216 bytes of admitted attention scratch and a 44-byte pinned receipt. A separate prefill-first run admitted a 128-page window across two requests, completed all 128 pages with exact serial parity, and replayed at most three rows. | The wide replay gate failed. Physical replay above 64 rows, comparative performance and the complete composite declaration remain open. |
 | `7b3f44fccc` | Spark GB10 CUDA, predeclared paged-attention geometry | All 24 checks passed with zero skips. The layout test checked full and tail packets; the released LightOnOCR HTTP fixture replayed two rows with a 44-byte admitted pinned receipt. Grouped audio and paged KV mutation checks passed in the same run. | Physical wide-cohort replay and a complete composite workspace declaration. |
+| `c35ca1e482` | Spark GB10 CUDA, assigned FFN and merged ONNX token readback | All 60 checks passed with zero skips. The full and compact FFN precision schedules recorded one declared scratch interval and preserved numerical parity. GLiDE passed the tiled FFN checks. The merged decoder downloaded exactly four bytes after stage submission, preserved cache position when readback was denied, and matched the next reference row after retry. | The paired public CUDA HTTP benchmark uses this same revision. Later split audio attention publication has a separate qualification gate. |
+| `58b3917a89` | M4 Max Native CPU and Metal, released Whisper Small against issue baseline `9e4af7f847` | All ABBA task outputs matched exactly and reached EOS on the selected backend. Each backend had 32 measured requests per side, with three warmups per arm. CPU task-lifecycle median/p95 was 654.25/658.25 → 654.47/656.11 ms. Metal was 461.86/462.96 → 345.08/345.92 ms. Both same-binary controls passed, with less than 0.25% drift across measured percentiles. | One fixed audio fixture and the complete task lifecycle. Updated public HTTP and Spark performance comparisons remain separate gates. |
+| `29393629e3` | Spark GB10 CUDA, bounded decoder workspace and released T5-small | All 56 checks passed with zero skips. The imported CUDA decoder passed resident cache handoff. Released T5-small matched its full-prefix reference, held 12 independent self-cache and 12 cross-cache slots starting at prefill for prefixes 1, 8, 32 and 64, and fused serving suffixes after encoder retirement. Released LightOnOCR replayed a two-row decode with 44 bytes of admitted pinned readback and 2,017,280 bytes of shared layer storage. | The last warm T5 samples were 1.85, 1.88, 1.94 and 1.69 ms by prefix. These are single-cohort measurements without a paired baseline. The later exact FFN binding and scoped allocator changes are in a separate build. |
+| `78da7dbf0c` | M4 Max Metal, shared audio frame ownership and merged ONNX handoff with released T5-small | All seven checks passed with zero skips. The cohort covered shared submission cancellation and foreign-frame ownership, audio scratch reuse and recovery after admission pressure, and merged decoder token selection with a denied-transfer retry. Released T5-small retained 12 independent self-cache and 12 cross-cache slots at each tested step and matched cached decoding against its full-prefix reference. The separate serving fixture fused suffixes after encoder retirement. | This cohort verified correctness and custody. Current-head comparison against the issue baseline remains open. |
+| `3ab6ccb1d1` | M4 Max Metal, merged ONNX token selection and released T5-small | All four checks passed with zero skips. The synthetic merged decoder selected a token with less than one vocabulary row of download, preserved its suffix position when readback was denied, and matched the reference next row after retry. Released T5-small retained independent cache ownership at prefixes 1, 8, 32 and 64, and the separate microbatch fixture fused suffixes after encoder retirement. The Metal audio projection workspace test also passed. | The subsequent shared audio submission owner and readback preflight need physical qualification. This run did not compare latency against the issue baseline. |
+| `c33d8628ee` | Spark GB10 CUDA, physical source convolution and channel RMS, released EmbeddingGemma 2 grouped audio | All 49 checks passed with zero skips. Direct convolution bound one conversion interval without application device allocation in the assigned run. Single-CTA F32 channel RMS needed no scratch interval. Grouped audio replayed twice and reported 132 operation-declared scratch intervals in the same 38,017,792-byte planned and captured arena. | The composite recipe still observes cross-operation lifetimes. This cohort measured correctness and physical ownership. |
+| `c2448bed34` | Spark GB10 CUDA, physical FFN and cuDNN workspace, released LightOnOCR HTTP | All 47 checks passed with zero skips. Both direct FFN precision variants passed. LightOnOCR replayed a two-row decode with 44 admitted pinned readback bytes and 2,017,280 bytes of shared layer backing. | The separate 64-page ABBA run matched the serial reference in all four arms. Independent head storage measured 19.3975 and 20.1913 pages/s, with maximum replay widths of 0 and 64. Shared head storage measured 19.8275 and 19.3277 pages/s and reached 64 rows in both arms. The first control failed the 64-row replay gate, so the run does not establish throughput parity at matched replay widths. |
 | `d239dbfdaa` | Spark GB10 CUDA, paged KV suffix validation, released LightOnOCR and grouped audio | All 22 checks passed with zero skips, including the direct paged-attention page-binding test and shared region validation. The released HTTP reader replayed with a 44-byte admitted pinned receipt. | The paged-attention scratch declaration landed after this run. The decoder still learns the composite lifetime schedule. |
 | `20a5386d14` | Spark GB10 CUDA, released LightOnOCR 0.8B HTTP, assigned decoder head, and released grouped audio | The initial run passed 19 checks and missed the grouped audio fixture. That check passed on the same binary using the established fixture, for 20 verified checks with zero skips. LightOn used a 44-byte pinned receipt and the assigned head test wrote directly into its declared bank. Grouped audio again captured once and replayed twice. | Later preflight ordering changes and the complete declared scratch schedule. |
 | `999368a573` | Spark GB10 CUDA, released LightOnOCR 0.8B HTTP and EmbeddingGemma 2 grouped audio | All 17 checks passed with zero skips. LightOn replayed a two-row decode with a 44-byte receipt in admitted pinned storage. Grouped audio recorded one graph and replayed twice with an identical 38,017,792-byte planned and captured arena. | The two composite scratch recipes still depend on observed allocation schedules. This run tested dispatch and ownership without a throughput comparison. |
@@ -2946,3 +3092,744 @@ mean arm-median latency was 643.89 versus 643.86 ms for image and
 across arms. The toggle did not yield a measurable serving improvement,
 so the experimental source was removed. The receipt hash is
 `d5f38ffee83de0327e1fb51684e3001629da39d85e6ae2d32126d18f5a0bb2a0`.
+
+## Workspace migration qualification
+
+| Production path | What the physical check established |
+| --- | --- |
+| Grouped CUDA audio | Declared and observed BF16 execution use the same encoder block and prepared relative keys. Both paths used 36,788,736 bytes for 132 scratch intervals. Declared execution replayed four times in seven calls, compared with two after learning. All 576 paired HTTP requests returned matching vectors. [Hardware results, per-width timings and receipt hashes](https://github.com/antflydb/antfly/blob/66644e14f99886aba2be98197ba9099133236e3f/docs/design/inference/unified-execution.md#shared-grouped-cuda-audio-block-at-b4d02a9862) |
+| CUDA LightOnOCR | All four 2×32-page control arms returned the serial outputs. Peak timed replay width varied from zero to 64 depending on retirement. The four throughputs spanned 19.69–20.90 pages/s. This fixture did not isolate a throughput gain from shared scratch. [Capture, retirement and serial controls](https://github.com/antflydb/antfly/blob/66644e14f99886aba2be98197ba9099133236e3f/docs/design/inference/unified-execution.md#spark-http-regression-comparison-at-c35ca1e482) |
+| Metal Inkling | Released weights produced the same grouped and serial logits at 16 rows and the same next token at 273 rows. A 57×62 image produced four projected rows and the expected color answer. Full-context performance was outside that cohort. [Checkpoint and image results](https://github.com/antflydb/antfly/blob/66644e14f99886aba2be98197ba9099133236e3f/docs/design/inference/unified-execution.md#released-inkling-metal-checkpoint-at-7f0ff56ff8) |
+| Tier-one serving | The frozen CPU, Metal and GB10 HTTP cohorts cover Whisper, EG2, LightOnOCR, GLiNER, DECIDE, Qwen3 and Gemma 4. Each receipt identifies the measured revision. Cold admission refusals, changed envelopes, noisy controls and failed prototypes remain in the [per-revision qualification record](https://github.com/antflydb/antfly/blob/66644e14f99886aba2be98197ba9099133236e3f/docs/design/inference/unified-execution.md#tier-one-metal-http-comparison-at-dc5b5f8072). |
+
+### Shared decoder workspace and cache retirement at `d05a0052b2`
+
+Dense F16 Metal attention publishes K/V through graph slots 46 and 47.
+Growing one plane preserves its peer's storage and charge. Audio and reader
+activation storage use fenced checkout and retirement. CUDA replay verifies
+the captured lease and exact live input span. In-process and cross-session
+handoffs check physical overlap before reuse. [Fixtures, measurements and limitations](https://github.com/antflydb/antfly/blob/66644e14f99886aba2be98197ba9099133236e3f/docs/design/inference/unified-execution.md#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2)
+
+### Decoder, audio and stage handoff at `47f4704ead`
+
+Whisper and imported T5 pass activations to independently admitted decoder
+storage. Initial and cached calls validate the source representation, live
+cache and absolute suffix position. Under a 21 GiB combined budget the
+revised Metal loader served the released Inkling arithmetic and image
+requests. The former loader refused the first request. The WASM32 build
+and its 96 browser-compute checks passed on the same integration.
+[Transfer checks, GPU memory and HTTP comparison by model](https://github.com/antflydb/antfly/blob/66644e14f99886aba2be98197ba9099133236e3f/docs/design/inference/unified-execution.md#decoder-audio-and-stage-handoff-at-47f4704ead)
+
+## Physical banks and stage ownership
+
+At `451456a525` and `4723100ebc`, Whisper can retire the encoder after
+a receiver-owned transfer. Native can reuse the immutable host allocation
+and its admission charge through the last alias. The copy route reports
+logical, backing and temporary host bytes separately. Eight GB10 tests
+passed, including real Whisper Small transcription with two independent
+CUDA sessions and both CPU/CUDA directions. The M4 Max held a Native
+view through decoder teardown and verified the remaining admission charge.
+
+At `67397e48eb`, the Metal executor selects the packed biased projection
+from the graph shape, slices and liveness. At `772aabc5fd`, attention,
+FFN and PLE finish the Metal scope before publishing their results.
+All 14 Native, 17 Metal and 17 GB10 release-server response fixtures
+matched recent main at that revision. The browser WASM suite passed 96
+tests. These are correctness results.
+
+The following are warmed end-to-end HTTP timings, in milliseconds. Each
+adjacent-revision comparison used four warmups, eight measured requests
+per server and 16 responses per revision in the mixed comparison.
+The AA and BB runs used the same requests. All outputs matched.
+
+| Workload | Baseline median / p95 | Candidate median / p95 |
+| --- | ---: | ---: |
+| Whisper Small, Native | 665.16 / 677.96 | 663.79 / 667.21 |
+| Whisper Small, Metal | 369.31 / 372.20 | 368.30 / 370.10 |
+| GLiNER, Metal | 9.58 / 9.85 | 9.72 / 9.95 |
+| DECIDE, Metal | 29.94 / 30.87 | 30.18 / 30.50 |
+
+Whisper compared `9e3d48245e` with `d3e59988ca`. GLiNER and DECIDE
+compared `451456a525` with `67397e48eb`. GLiNER's baseline control
+medians were 9.68 and 9.21 ms. These runs establish no projection
+speedup.
+
+At `57d606ee68`, CUDA replay requires the physical bank set recorded
+during capture. A graph that used ordinary scratch can run once. A
+missing or invalid set cannot qualify it for persistent replay. One
+phase check covers fixed and learned layouts. A borrowed captured bank
+temporarily declines replay and a disjoint live bank can coexist. All
+nine GB10 checks passed, including lifetime reuse, OOM during replacement
+and failure before an invalid graph could submit.
+
+At `ce907fc341` and `fd691a9433`, persistent, eager and chunked Metal
+outputs share allocation, resizing, release, budget checks and shape
+validation. A surviving view retains the backing through replacement.
+The compatibility allocator accepts dense F32 destinations within the
+device ABI. Retirement telemetry uses the graph value's actual dtype
+width. At `7278ceab79`, positioned prefill validates the whole cohort
+before its first KV reservation, forwards cleanup authority and gives
+each request ownership of its logits. A singleton directly receives the
+original readback. Six Mac checks passed in each of the final prefill
+and Metal destination cohorts, including allocation failure and alias
+rejection. The physical decoder event recipe and vendor compatibility
+rows above retain their individual qualification boundaries.
+
+At `28869ba800`, positioned prefill and scheduled decode use one head-row
+selector. It borrows an entire result, slices a contiguous interval or
+gathers disjoint rows once per packet. The released serving matrix matched
+all 14 CPU, 17 Metal and 17 GB10 reference responses. The Spark packet
+fixture compared logits bit for bit between unmanaged and admitted CUDA
+execution with the optional attention library loaded.
+
+| Two-page LightOnOCR HTTP | Previous median / p95, ms | Shared selection median / p95, ms |
+| --- | ---: | ---: |
+| M4 Max Metal | 547.45 / 560.11 | 549.24 / 562.23 |
+| GB10 CUDA | 608.23 / 612.08 | 610.50 / 612.87 |
+
+All two-page outputs matched. The mixed comparison had 16 measured
+requests per revision. The two baseline control medians were 546.04 and
+552.92 ms on Metal and 612.88 and 607.50 ms on CUDA.
+
+At `4da92ae896`, Metal decoder operations request the intermediate buffers
+used by their schedule. Cold quantized PLE claimed four graph slots.
+Ternary attention without pre/post normalization claimed one and reused
+it on its second call. Q8_0 and Q4 PLE share the launch path and preserve
+their tuned kernels. Encoding and submission errors propagate to the
+caller. The M4 Max cohort passed 21 of 22 checks. The optional staged
+Q4_K/Q6_K attention-FFN case skipped. The full serving results above
+precede this Metal-only change.
+
+The M4 Max follow-up exercised TL1 and TL2 with a pending GPU copy into the
+host input. Both host entrypoints drain pending work before acquiring the
+input or reserving shared scratch. The caller retains its frame and the
+next call reuses the projection slot. TL1 and TL2 span attention now both
+use the graph bank for the span result. With Q8 staging enabled and the
+Q4_K/Q6_K fixture reserving its workspace before opening the frame, all
+22 focused Metal checks passed.
+
+The warmed M4 Max serving comparison for operation-sized hot scratch used
+four warmups and eight measured requests per process, with 16 observations
+per revision in the mixed run. All outputs matched in the AA, ABBA and BB
+orders. The candidate also matched all 17 recent-main Metal HTTP goldens.
+
+| Workload | Before median / p95, ms | After median / p95, ms |
+| --- | ---: | ---: |
+| Gemma 4 E2B image | 555.51 / 567.40 | 555.71 / 566.38 |
+| Gemma 4 E4B audio | 286.39 / 288.92 | 281.93 / 282.99 |
+| LightOnOCR | 356.34 / 387.53 | 353.51 / 366.36 |
+
+Eight raw Metal decoder entrypoints and the prefill planner now share the
+same direct-block scratch widths. The attention result uses its projection
+width. The residual and feed-forward input use the model's hidden width.
+The optional block output is reserved by raw kernels only when consumed.
+Dense prepared frames retain the fourth slot for live outputs. Physical
+checks cover unequal widths, allocation reuse and rejection of inconsistent
+head geometry before allocation.
+
+Whisper encoder, cross-cache preparation and decoder steps use the shared
+submission owner for their planned Metal encoder. Florence uses it for
+single-step decode. The owner closes the encoder on submission, cancellation
+or transfer of a pipelined frame. A provider failure while opening an encoder
+aborts the owned frame. The M4 Max cohort passed all 36 checks, including
+released Whisper Small prefill, initial and cached decoder parity, and
+Florence cross-cache reuse.
+
+At `fa13a8b93a`, all 17 Metal HTTP responses matched recent main. With
+four warmups per process and 16 observations per revision in mixed order,
+the M4 Max median/p95 timings were:
+
+| Workload | Before median / p95, ms | After median / p95, ms |
+| --- | ---: | ---: |
+| Whisper Small | 386.10 / 389.94 | 384.67 / 388.10 |
+| Gemma 4 E4B audio | 284.37 / 288.80 | 284.31 / 287.20 |
+| LightOnOCR | 370.36 / 390.07 | 365.54 / 377.22 |
+
+On Spark CUDA, E2B audio was replayed against the frozen `9e4af7f847`
+and `28869ba800` servers in ABBA order. Six samples per revision and
+prompt reproduced the article difference on the capped description
+(“over a lazy” versus “over the lazy”). Allowing generation to reach
+EOS preserved the same difference. Asking for an exact transcription
+returned “The quick brown fox jumps over the lazy dog.” on both servers
+for all 12 samples, matching the reference for this clip. The original
+description therefore still differs byte for byte.
+
+Whisper now releases its encoder activation once construction has projected
+all cross-attention keys and values. Host and resident publications can retire
+after prefill. A receiver with independent compute can release its source pin
+through the cleanup boundary after projection. A shared provider or outstanding
+submission still holds the authority it needs. The foreign Metal fixture
+retires the producer, executes both initial and cached decoding, and reenters
+both providers after their gates reopen. On M4 Max the pipelined Whisper
+fixture also passed; the broader 36-test run skipped the optional PJRT fixture.
+
+## Decoder scratch, encoder workspaces and stage handoff
+
+The shared decoder owns CUDA scratch loans, captured addresses and replay
+eligibility. A live loan blocks only a graph that captured that bank. The
+ordinary and captured paths use the same allocation ceiling. Independent K/V,
+exported tensors and opaque SDK storage retain separate lifetimes and charges.
+
+| Serving path | Ownership change | Physical evidence |
+| --- | --- | --- |
+| Gemma 4 A4B routed experts | Six allocations became one phase-reused bank, with the original routing and projection kernels | 250,281,984 → 197,656,576 bytes at the qualified geometry |
+| Inkling decoder and vision | One decoder bank replaces up to 21 temporaries. Metal and CUDA share image-plane offsets. CUDA uses one allocation for 14 image scratch roles | 1024 × 768 image plan fell from 77,798,400 to 42,975,232 bytes. Greedy publication waited once per batch across 24 mixed positions and replayed through position 130 |
+| EmbeddingGemma 2 CUDA vision | Projection, vendor GEMM scratch and attention share one admitted backing in eager execution and capture | At 2,520 rows, 346,526,464 → 282,006,272 bytes. At 192 rows, 88,397,824 → 41,867,264 bytes |
+| EmbeddingGemma 2 encoder | One aligned backing replaces 11 private allocations. Eager execution, capture and replay consume the same invocation. Pooled singletons can adopt their readback and batched rows are allocated by the requesting caller | GB10 passed 35 focused tests at `363e3df495`, including failed capture, refreshed graph input, admission and imported T5 |
+| Whisper, seq2seq and ONNX | The decoding stage owns its four cache banks per layer. An independent receiver can retire its encoder after cross-K/V projection. Mapped Metal or bounded CUDA pinned storage accepts a strided F32 source | Released T5-small exercised prefixes 1, 8, 32 and 64. The cancellation fixture drains submitted DMA before refunding pinned staging |
+| Metal graph partitions | Both chunk triggers use the same submit and retirement boundary. Exported and foreign handles survive. Owned buffers and physical leases can cross the boundary directly. Recyclable views require an independent copy | The first export test misidentified an independently owned buffer as recyclable. The revised fixture exercises both ownership classes |
+| CPU and WASM embedding head | The provider pools directly from its tensor view into a compact owned result. Both use the same strided tile reduction. Reduced-precision projection stays ahead of pooling | The former model-local host activation copy, scalar mean, per-row centroid allocation and result re-upload are removed |
+
+Generation calls the physical decoder for compiled setup, speculative
+verification and KV advancement. The activation owner seeds the draft from
+the final prefill row when available and recomputes the prompt for another
+hidden representation. The deletion at `26c7e9f789` removed 417 lines and
+added 36 across nine files. Those edits also retired unreachable vision,
+Metal release, admission and timing adapters. This count excludes generated
+device code, artifacts and file moves.
+
+### Serving comparisons
+
+The frozen #1771 baseline was `9e4af7f847`. On M4 Max native CPU against
+`0980b2185d`, mixed-arm p50 for Gemma 4 text/image/audio/video moved from
+8,172/5,701/1,276/5,207 ms to 3,093/3,637/950/3,036 ms. Responses matched
+on those four cases and on EG2, GLiNER, DECIDE and Qwen3. Qwen3 moved
+from 1,499 to 1,511 ms inside same-version variation. Whisper and LightOnOCR
+changed their versioned response envelopes. The raw comparisons are distinct
+from task-content checks across versions.
+
+On Spark GB10, the release server at `363e3df495` matched all 17 recent-main
+HTTP references. In the mixed arm against `abc3d529d8`, EG2 p50 in ms was
+8.04 → 8.16 for text, 125.14 → 125.50 for image, 16.88 → 17.20 for audio and
+160.55 → 161.72 for video. All returned vectors matched. The separate vision
+comparison at `3024fd194b` measured 125.26 → 124.63 ms for image and
+160.15 → 160.47 ms for video. The measured benefit is lower workspace use.
+Isolated Spark Whisper p50/p95 was 385.88/388.01 → 384.81/386.28 ms across
+32 samples per revision. Two- and four-lane Inkling returned the scalar
+tokens at 28.11 → 28.13 and 30.02 → 30.03 tokens/s respectively.
+
+Google E2B Q4_0 and the matching projector were compared with llama.cpp
+b12706 at 16 generated tokens with prompt caching disabled. The GB10 text,
+image and audio medians were 240.72/324.79/274.27 ms for Antfly and
+195.18/237.46/193.08 ms for llama.cpp. The image routes processed different
+prompt lengths. On M4 Max the corrected silent-video comparison measured
+Antfly at 596 and 603 ms across two arms, and llama.cpp at 350 and 353 ms.
+Gemma 4 now probes MP4 sample descriptions and routes supported AAC/ALAC
+tracks through the audio projector alongside the timestamped frame rows.
+
+Metal dense pair and QKV projection, grouped quantized QKV, paired rotary,
+prefill projection and normalization, and full-logit publication now write
+owned output ranges. Only live results retain those ranges. The packed linear
+workspace and normalized head input retire independently. The Nomic encoder
+reuses its QKV range for the gated activation and its attention range for the
+FFN down projection. The three compatibility output pools hold physical
+leases and check outstanding views before reissuing a bank.
+
+CUDA LightOnOCR and Florence projection/GELU commands preflight both vendor
+plans before encoding and declare the compact and F32 temporary ranges in
+one allocation. Replay-enabled decoders can borrow the same command banks
+after entering their numerical decode boundary. Fixed ordinal plans retain
+their recorded addresses. Native Whisper holds one allocation per K/V pair.
+A retained row blocks mutation of its original plane while the sibling plane
+remains writable.
+
+The ordinary CUDA scalar FFN can reserve its operation bank on the first
+token. Florence channel attention uses one backing for three temporaries.
+The BF16 vision projection reuses the input and output phases of its bank,
+reducing its width from thirteen hidden rows to six. Grouped F32 audio
+declares the schedule before packing QKV on its first eligible invocation.
+LightOnOCR reserves the captured head packets before issuing the decoder
+layer. Explicit periodic schedules still retain their recorded addresses.
+
+An imported ONNX encoder can feed native incremental Whisper. The receiver
+checks the concrete activation width and owns the projected cross-K/V.
+When a public SDK supplies host F32 at an unaligned address, the transfer
+stages the actual bytes under admission. A host logit consumer can acquire
+only the requested row. With diagnostics enabled, each ordered provider
+pair counts receiver backing bytes through the last alias release. These
+counters describe shared process storage. They cannot attribute a
+process-wide peak to an individual request.
+
+Scheduled generation now carries the original cleanup authority through
+packed greedy, scalar and host-logit publication. On EOS or cancellation
+it releases unused positions in a completed device burst before making the
+request ready. If a CUDA lookahead fails after it may have submitted a KV
+write, the decoder fences its stream before returning the position. The
+normal accepted continuation passes its tensor directly to the next step.
+Speculative draft and target decoders retire their own unpublished suffixes
+under their respective backend operations. Predictor verification retains a
+previously accepted prefix once its KV write has completed.
+Fresh paired prefill prepares both the KV manager and backend storage
+before publishing the sequence to either owner. A failed storage
+reservation leaves the sequence available for retry. The first generated
+suffix also stages its sliding-window retirement and replacement block
+view before it publishes either sequence. A failed host
+penalty calculation after a CUDA readback releases the unpublished
+position through the same decoder authority.
+
+Metal verifies each specialized dispatch before granting a complete frame.
+Dense FFN and adapter projections pin their prepared linear slots. The GELU
+and LayerNorm backward paths write their declared gradients and reductions.
+The same adapter owner supports QKV dropout, B-only updates and transposed
+rank adapters. Both normalized-only and residual-plus-normalized consumers
+retain the original fused Metal schedule. One reachability pass counts graph
+edges, including repeated operands, so a gradient or residual becomes a
+separate output exactly when another consumer or the caller needs it.
+
+The fused Metal per-layer embedding projection pins both packed
+projections and the post-projection RMS weight. Q8_0, Q4_0 and Q4_K
+can write the residual directly into its assigned output. The four
+intermediate values reuse two disjoint ranges. An external consumer
+of an intermediate, a mixed format or a missing immutable weight
+binding selects the existing compatible execution path.
+
+The normalized multirow QKV and dense gated FFN owners preserve the
+prepared grouped projections. A functional GQA projection can use the
+assigned attention output and workspace. Stateful GQA executes through
+the decoder callback that holds the writable K/V pages and advances the
+layer cursor. The static partition has no authority to publish those
+mutations. An authored decoder accepts a grouped QKV dispatch only when
+its three steps match the published program order.
+
+Whole-frame admission excludes MPS operations with undisclosed scratch,
+base projections without an attested slot, and normalization or transpose
+intermediates that the selected fused kernel cannot publish. The ordinary
+routes keep serving those graphs. A compiled slot, an allocated buffer and
+a successful fallback each provide different evidence from a dispatch into
+the frame's declared output.
+
+At `efde84edf2` all 17 released GB10 HTTP fixtures matched the default
+engine controls. Enabling cuDNN changed the exact EG2 reference hash. In
+a separate comparison with cuDNN enabled on both binaries, every vector
+matched. Across 12 samples per side the text median was 8.780 ms for the
+control and 8.755 ms for the candidate. The corresponding p95 values were
+9.162 and 9.398 ms.
+
+At `121a33e4d4` all 17 released GB10 HTTP responses matched the frozen
+default-engine references. The M4 Max run passed 108 focused cases and
+skipped two. Four Metal gradient or adapter routing checks failed. The
+GB10 run passed 207 focused cases and skipped seven. Its pinned-metadata
+wrap fixture attempted an unadmitted allocation under an active admission
+policy. Both runs reported zero leaks. The M4 run passed the released T5
+prefixes, the real LightOnOCR invoice, the imported ONNX-to-Whisper
+handoff, the Q4_0 offset comparison and first-token K/V rollback.
+
+After merging the LightOnOCR CUDA prefill fix from main at
+`28eaa2adb5`, GB10 at `11c7c6f160` passed all 34 build steps, including
+the shipping server and kernel inventory. Of 216 focused cases, 209 passed
+and seven skipped. The optional BF16 prefill case passed separately with
+the installed library. The other six skips target Metal. All 17 released
+CUDA HTTP outputs again matched their default-engine reference hashes.
+The wrap test exercised both cold admission denial and a funded pinned
+arena, including exact bytes through repeated reuse.
+
+M4 Max at `8106c85a94` passed 113 of 115 focused Debug checks. The
+two skips target CUDA. All five specialized Metal gradient and adapter
+checks passed, including the actual parameter ownership, dispatch counts,
+escaping output values and gradient reductions. Changes after the
+`11c7c6f160` shipping builds affect two assertions in Metal-only tests.
+
+The integrated GB10 HTTP run used one warmed model at a time. The
+preceding integrated server and the candidate met the 5% median and 10%
+p95 limits for Whisper, EmbeddingGemma 2, GLiNER2.5, Qwen3, and all four
+modalities on each of Gemma 4 E4B and E2B. DECIDE initially had unstable
+same-build controls. With eight warmups and 24 measured requests per side,
+its control/candidate medians were 39.034/39.057 ms and its p95s were
+39.702/39.750 ms. Both same-build controls passed on the repeat.
+
+LightOnOCR-3-0.8B on one page took 326.096/346.028 ms at median against
+the control preceding main's page-prefill correction. Against the server
+with the same inference production code as main `28eaa2adb5`, its
+median was 345.151/344.982 ms and its p95 was 347.712/347.410 ms.
+The comparison used 16 measurements per side with matching responses
+and passing same-build controls. The two controls answer different
+questions.
+
+In a separate batch-one HTTP comparison on GB10, the native server and
+vLLM 0.34.0 read the same LightOnOCR-3-0.8B safetensors and invoice PNG.
+Both processed 432 prompt tokens and returned the complete identical
+invoice. Native reported 21 completion tokens and vLLM reported 22,
+including EOS. The native/vLLM/vLLM/native runs each used one pilot,
+16 warmups and 12 timed requests. Startup and acknowledged cache resets
+were outside the timer. Pooled median/p95 was 346.75/348.80 ms for
+native and 230.46/236.49 ms for vLLM. Both within-engine controls
+passed. The 50.5% median gap applies to single-page HTTP latency.
+
+The same Spark also repeated the official Gemma 4 E4B QAT comparison,
+using Q4_0 GGUF on native CUDA and W4A16 compressed tensors on vLLM.
+Each prompt length below was verified on both servers. Both
+same-engine stability controls passed for each row. The text-generation
+checks require the task answer and generation length. The video answers
+were “Red, blue” and “red blue”, each with three reported completion tokens.
+The separate audio comparison pinned both servers to the same ten
+higher-capacity CPU cores on the Spark.
+
+| E4B HTTP request | Native median / p95, ms | vLLM median / p95, ms |
+| --- | ---: | ---: |
+| Short text, 12 prompt tokens | 201.23 / 202.93 | 204.54 / 206.23 |
+| 32-token response, 18 prompt tokens | 612.81 / 614.14 | 633.47 / 635.27 |
+| 4,037 prompt tokens | 1,149.96 / 1,153.64 | 1,318.22 / 1,322.35 |
+| 8,133 prompt tokens | 1,876.57 / 1,906.08 | 2,108.79 / 2,116.44 |
+| Image, 294 prompt tokens | 229.39 / 231.11 | 231.18 / 234.37 |
+| Audio, 85 prompt tokens | 266.39 / 271.20 | 266.32 / 283.70 |
+| Video, 319 prompt tokens | 183.10 / 185.55 | 190.15 / 191.86 |
+
+The E2B comparison used the corresponding Google QAT checkpoints in the
+same two formats. The engines returned identical visible answers for all
+four requests and used the same number of prompt tokens. Each vLLM stop
+count included one additional EOS token. Both same-engine controls passed
+for the rows below. The first audio run showed 10.3% drift between vLLM
+phases, so the table uses the repeat with identical CPU affinity.
+
+| E2B HTTP request | Native median / p95, ms | vLLM median / p95, ms |
+| --- | ---: | ---: |
+| Short text, 12 prompt tokens | 113.93 / 114.31 | 118.01 / 120.33 |
+| Image, 294 prompt tokens | 164.40 / 165.88 | 168.94 / 171.53 |
+| Audio, 85 prompt tokens | 166.58 / 171.82 | 179.51 / 197.85 |
+| Video, 319 prompt tokens | 128.23 / 130.09 | 158.60 / 163.45 |
+
+On the same integrated executable the M4 Max returned matching native
+CPU results for all 14 released requests. Across the initial paired
+HTTP check and subsequent model-isolated reruns, both binaries returned
+matching results on Metal for all 17 cases. The initial run timed out
+on a cold Inkling request and some latency phases returned capacity
+refusals. The subsequent Metal Inkling comparisons passed the task and
+latency checks for the short text prompt and both image prompts.
+
+| Original requirement | Production ownership and remaining boundary |
+| --- | --- |
+| Authoritative storage | Eligible CUDA decoder and grouped audio commands borrow admitted banks. Metal verifies each specialized owner, pinned weight and escaping output. An MPS command with undisclosed scratch continues through its compatible provider path. |
+| Stable addresses and capture | A replay uses the addresses of its admitted or recorded recipe. Dynamic signatures without a declaration retain learning and invalidation. The measured T5 prefixes and reader/audio signatures bound the capture claim. |
+| Runtime state | The decoder owns paired K/V publication, suffix reservation, rollback and cancellation. A stateful Metal attention callback keeps the authority to update its actual pages and layer cursor. |
+| Resident placement | Native Whisper, T5 and imported stages transfer the requested activation or cache planes. A host-only ABI supplies a real host result for an admitted receiver upload. A requested public host value ends the resident chain. |
+| Task orchestration | Tasks retain EOS, sampling, grammar and response policy. The common decoder and stage owners carry physical cleanup through readback, cancellation and publication. |
+| Deletions | The superseded ONNX K/V owner, CUDA coverage wrapper, task-local decoder wrappers and duplicate scratch paths are identified above. The reference interpreter and externally consumed ABIs remain in service. |
+| Diagnostics | The report distinguishes planned scratch, observed allocation, submitted work and completed lifetimes. Shared receiver backing is charged through the last alias. SDK-private storage and per-request attribution of a process peak remain unavailable. |
+
+The [closure audit](#issue-closure-audit) distinguishes declared execution
+from observation of dynamic CUDA recipes, specialized regions outside
+whole-frame Metal coverage, and opaque provider imports. Each physical
+qualification result above applies to the revision named with it.
+
+### Production cutover at `ce67da2d3c`
+
+| Serving path | What the numerical implementation now consumes | Boundary |
+| --- | --- | --- |
+| LightOnOCR and Qwen vision preparation | The Pillow resampler emits RGB8 and normalization writes directly into merge-major patch rows. The intermediate raster uses three bytes per pixel instead of twelve. CUDA prompt admission computes feature publication and the maximum pinned patch upload from the same resized geometry. | Each image keeps its own size, pixel and prompt limits. The model loader still consumes its tokenizer. Unmanaged reader admission rereads current task and MIME metadata. |
+| CUDA vision and recurrent decode | Ordinary vision attention shares a three-plane QKV split and the available output projection epilogue. Grouped vision writes pages into one batch allocation. A private unit-scale F32 prompt receives visual spans directly. Unbatched recurrent convolution and its live core share one scratch layout. | Unit-scale, shape, provider and storage ownership checks precede writes. Cached gates with overlapping lifetimes retain a separate core range. Reduced-precision vision and the optional external BF16 prefill library are separate numerical choices. |
+| Metal stateful attention | Eligible ordinary paged decode and prefill write directly into final batch rows. The graph executor can also supply an actual output range while the original K/V owner writes its pages and advances its layer cursor. | The destination must belong to the right runtime and be disjoint from live inputs and K/V. A foreign result can still require copying. Private MPS scratch has no published address contract. |
+| Imported encoder and decoder | A GPU full-prefix decoder can keep logits resident even when the encoder returns host memory. The task reads a selected row or a token. T5's strict greedy selection reads the winner and first logit with one completion wait. Shape-only lexical captures can release the encoder payload on the cached branch. | Payload captures retain the encoder. Host-only decoder ABIs still return host rows. A CUDA reduction whose sentinel cannot distinguish a real winner falls back to the existing resident row without rerunning the decoder. |
+
+The earlier latency tables describe the pre-cutover executable. A subsequent
+fixed-affinity native CUDA repeat on that executable passed both same-build
+controls for Inkling short text and the two image requests. Control/candidate
+medians were 280.57/279.61, 374.74/372.88 and 374.07/373.39 ms, respectively.
+
+The next cutover passes the admitted prompt text and token IDs into direct,
+cohort, continuous and PJRT generation. A request borrows them while its
+preparation owner is alive. A changed grammar suffix or token limit triggers
+a fresh encode. CUDA uploads spatial image patches once and expands the
+temporal plane on-device for the original Conv3D weights. The GB10 16/16-head
+prefill uses the parallel F32 recurrence prefix. Other device profiles retain
+their existing selection.
+
+Singleton EmbeddingGemma 2 CUDA audio can now admit hidden rows and validity
+without a segment-start input. The declared and observed schedules preserve
+unsegmented attention and convolution. Metal reports actual destination
+offers, uses and declines separately for chunk-local, eager and slot-bound
+outputs in completed partitions.
+
+On GB10 at `8e26624ad7`, the released LightOnOCR invoice passed, along with
+220 other focused checks. Fifteen selected checks skipped and one imported
+encoder/decoder test failed because its fixture supplied a raw admission
+controller to a bank requiring a retained domain. The follow-up fixture
+binds the physical sessions to the same kind of domain as the serving manager
+and checks for a zero balance after retirement.
+
+At `1b632ef556`, all 34 Spark build steps passed. The focused suite
+passed 226 checks and skipped eight, including the optional profiles exercised
+separately. The released EmbeddingGemma 2 audio fixture passed at widths
+one, two and four with both F32 and source BF16. At width one, planned and
+captured workspace sizes matched at 1,741,056 bytes for F32 and 35,286,272
+bytes for BF16. The fixture also exercised changed-input replay against eager
+results. CUDA audio graph selection remained opt-in.
+
+On the same GB10, the single-page invoice HTTP comparison against the
+pre-cutover native server improved median/p95 from 341.95/343.90 ms to
+299.97/301.23 ms. The median improved 12.3%, with all responses matching.
+Control medians were 341.33/340.34 ms for the old binary and 299.89/299.72
+ms for the candidate. In the independent native/vLLM/vLLM/native run,
+each engine returned the same complete text across 24 timed requests.
+Native median/p95 was 299.67/300.95 ms and vLLM was 235.78/238.40 ms.
+Native remained 27.1% slower at median on this workload.
+
+The same revision passed all 36 M4 Max build steps. The focused suite
+passed 130 checks and skipped four CUDA checks. Model-isolated serving
+compared exact response content and verified backend selection for 17/17
+Metal and 14/14 native CPU cases against the retained pre-cutover binary.
+The GB10 CUDA server independently matched 17/17 frozen HTTP references.
+On Metal the warmed invoice median/p95 improved from 382.34/404.68 ms to
+331.60/338.77 ms. Both same-binary control arms passed the existing 5%
+median and 10% p95 stability gates.
+
+Additional paired M4 Max CPU measurements at `1b632ef556` used the
+same retained pre-cutover executable and required exact HTTP responses.
+LightOnOCR invoice median/p95 was 7,060.79/7,207.39 ms before and
+7,118.84/7,374.18 ms after. Qwen3 was 1,522.51/1,538.92 ms before and
+1,488.79/1,566.72 ms after. Both workloads passed the same-build median
+and tail controls. CPU OCR's median increased 0.8% in the mixed arms.
+
+On GB10, 128 concurrent HTTP clients submitted three distinct LightOnOCR
+documents in rounds of 256 pages. The two timed rounds in each of four
+native/vLLM/vLLM/native phases produced 1,024 measured pages per engine.
+Both returned the complete serial reference for every page. With CUDA
+batching enabled and the default scratch limit, native achieved 2.00 pages/s
+across timed rounds and vLLM 0.34.0 achieved 16.73. Native reported 935
+batched pages, 89 serial pages, zero fallbacks and zero rejections. Admission
+repeatedly reported scratch pressure. This run used the 64 GiB native process
+budget and the ordinary scratch limit. The large-memory throughput profile
+uses a separate configuration.
+
+A separate GB10 comparison at the same revision used four synthetic
+documents from the committed OCR corpus, with four warmups and eight
+timed requests per document in each of two phases per configuration.
+All engines returned byte-identical complete text on all four documents.
+
+| Document | Native default p50 / p95 (ms) | Native BF16 vision and optional prefill library | vLLM 0.34.0 |
+| --- | ---: | ---: | ---: |
+| Invoice | 299.26 / 301.15 | 247.07 / 248.96 | 237.05 / 239.72 |
+| Receipt | 1,993.95 / 1,999.60 | 1,908.90 / 1,915.84 | 1,854.00 / 1,866.31 |
+| Letter | 705.78 / 706.89 | 553.57 / 557.18 | 519.15 / 522.12 |
+| Shipping | 768.87 / 771.19 | 653.17 / 656.50 | 619.38 / 622.32 |
+
+The optional profile reduced median latency on each document. Its median
+was 3.0–6.6% higher than vLLM's. Each same-configuration repeat stayed
+within the published stability gates. Accuracy here covers the four
+documents in this comparison.
+
+On GB10 at `1b632ef556`, Antfly and vLLM's Inkling 2 renderer produced
+the same visible answers on the same checkpoint. The text request used
+28 prompt tokens on both engines. Both color-image requests used 33.
+vLLM's native renderer opened the answer channel for an empty assistant
+text continuation with `continue_final_message=true`. With the template
+override alone, it spent the four-token budget in reasoning. That earlier run contributes no latency samples here.
+
+| Inkling 2 Mini request | Native p50 / p95 (ms) | vLLM p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Short arithmetic, answer `4` | 270.74 / 272.94 | 199.45 / 200.84 |
+| Red image, answer `Red` | 357.92 / 359.52 | 159.94 / 161.10 |
+| Blue image, answer `Blue` | 358.06 / 360.14 | 160.42 / 161.67 |
+
+The test used vLLM `0.34.1rc1.dev416+gcd7499201` with seven DSpark
+speculative tokens. CPU affinity and visible output budgets matched.
+Each engine served 24 timed HTTP requests per case across two phases,
+with 16 warmups per phase. All same-engine controls passed.
+
+The optional GB10 BF16 prefill-library test passed separately at
+`1b632ef556`. Public EmbeddingGemma 2 audio responses were also compared
+with CUDA graph execution enabled and disabled at widths one, two and
+four. With both source BF16 and F32, every measured embedding coordinate
+matched. Each policy published its own expected `model_identity` in the
+JSON. A preliminary timing run compared that identity as part of the
+answer and rejected all graph-enabled arms before collecting their timings.
+
+
+### Integrated reader and audio qualification
+
+On the Spark at `ee3d3baa5a`, 34/34 build steps succeeded. The
+focused suite passed 233 checks and skipped nine. Both official Gemma 4
+GGUF audio projectors (E2B and E4B) captured a CUDA graph and replayed
+it on two different inputs. Their projected rows exactly matched eager
+execution for an uploaded WAV and for PCM supplied through the video
+soundtrack entry point. Unloading returned both host and device scratch
+charges to zero. The HTTP server also matched all 17 frozen CUDA
+references with default execution policies.
+
+On M4 Max the same revision passed 137 focused checks with three skips.
+One check found a stale host read after reusing a Metal output for an
+ordinary add following a scaled add. At `7a37de098e`, a successful
+binary write advances the mutation generation on the actual backing so
+all retained views see the new values. WASM built successfully.
+
+The funded CUDA reader at `ee3d3baa5a` completed its three serial
+references and one 256-page warmup under a debugger. All 256 concurrent
+outputs matched serial execution and all 256 reported native batching.
+An untraced native/vLLM/vLLM/native repeat then completed 1,024 timed
+pages per engine with exact serial text. Native delivered 10.39 pages/s
+and vLLM 16.73. All 1,024 native pages reported batched execution, with
+zero serial pages, fallbacks or rejections. Native timed rounds varied
+from 9.65 to 11.52 pages/s. The earlier reset remains unexplained. The
+ordinary standalone
+listener accepted at most 64 simultaneous connections under that
+configuration despite the 128-client load and the 256-request inference
+limit. A separate single-invoice comparison at this revision saw native
+phase medians of 299.75 and 346.39 ms. Its same-engine control failed,
+so it supplies no qualified latency comparison.
+
+At `94e7700221`, a one-page reader request funds one vocabulary row.
+Previously the 0.8B model reserved an additional 127 rows, or 126,146,560
+bytes, before accounting for other work. Larger cohorts still fund both
+queued working sets, including padded eager GEMM rows when enabled. The
+native HTTP limits can now be set independently and observed on the live
+metrics endpoint. The reported number of native pages counts pages that
+participated in at least one batched step. It does not measure average
+physical batch width.
+
+The released EG2 audio replay case passed separately at widths 1, 2 and
+4 with both precisions, as did the optional LightOnOCR BF16 prefill library.
+At the same revision, native CUDA served the following warmed audio requests.
+Each mixed arm had 24 timed samples per policy and width. Coordinates and
+token usage matched across graph policies.
+
+| Precision and batch width | Eager p50 / p95 (ms) | CUDA graph p50 / p95 (ms) | Same-policy controls |
+| --- | ---: | ---: | --- |
+| F32, 1 | 16.72 / 17.39 | 15.99 / 16.67 | Passed |
+| F32, 2 | 31.17 / 31.70 | 28.98 / 29.89 | Passed |
+| F32, 4 | 60.18 / 60.92 | 55.17 / 56.16 | Passed |
+| BF16, 1 | 30.00 / 30.88 | 24.80 / 26.57 | Graph median and p95 drifted |
+| BF16, 2 | 57.15 / 58.35 | 47.37 / 48.45 | Graph median and p95 drifted |
+| BF16, 4 | 111.94 / 113.33 | 91.74 / 93.84 | Graph p95 drifted |
+
+The F32 medians improved by 4.3%, 7.0% and 8.3% respectively on this
+clip. The BF16 graph-only control exceeded the 10% p95 threshold at all
+three widths. Those BF16 mixed-arm timings remain unqualified.
+
+
+At `94e7700221` all 36 M4 Max build steps passed, including 145 focused
+checks with seven skips. The Metal bank regression read the correct values
+from both the output and an independently retained alias after reuse.
+WASM built successfully. The integrated HTTP server matched the frozen
+control on all 17 Metal and all 14 native CPU requests. Its warmed Metal
+invoice median/p95 was 323.1/325.7 ms versus 353.3/357.8 ms for the
+pre-cutover executable. Both same-binary controls passed.
+
+For dense-page qualification, the maintained synthetic table generator
+produced a 1,800 × 2,400 PNG with 32 data rows and 128 data cells. On
+GB10, the `ee3d3baa5a` 0.8B CUDA profile and vLLM 0.34.0 produced
+byte-identical HTML with all expected cells in order. They emitted 2,039
+visible tokens. With its ordinary image limit vLLM used 4,214 prompt
+tokens versus Antfly's 4,029. Applying Antfly's 4,194,304-pixel processor
+limit on vLLM matched the 4,029-token geometry and produced identical
+HTML. These were single accuracy probes during CPU compilation.
+
+At `94e7700221` the Spark completed all 34 build steps with 241 focused
+checks passing and 10 skipped. The HTTP matrix matched 17/17 frozen CUDA
+responses. With 160 HTTP connections and 160 request tasks available,
+1,024 timed pages per engine at 128 clients gave 12.18 native vs 16.70
+vLLM 0.34.0 pages/s. The four native rounds ranged from 11.29 to 12.60.
+All 1,024 native pages used batching, matched the serial output and
+reported zero fallback or rejection. Peak connection/task counts were
+128 in the first native phase and 129 in the second (including the
+metrics sampler), with no listener or request dispatch rejections.
+The prior funded native result was 10.39 pages/s, with a different
+listener limit. These runs do not isolate the contribution of each change.
+On M4 Max, the pre-cutover and current CPU invoice medians/p95s were
+7,191/7,851 and 7,175/7,823 ms. Qwen3 was 1,497/1,559 vs 1,500/1,560 ms.
+
+The same dense 0.8B validation on M4 Max produced identical 2,039-token
+HTML at 4,029 prompt tokens, with zero character error and all 32 ordered
+rows present. The first request took 21.70 s in native Metal and 17.55 s
+in vLLM Metal 0.34.0 using its matching upstream core and pinned Torch
+build. These single-request measurements include model startup effects
+and establish output equivalence. Warmed throughput and tail latency are
+separate measurements.
+
+Use `zig/pkg/inference/scripts/lightonocr3/benchmark_http_corpus.py` to
+collect a native or vLLM HTTP phase on an already-running server. Shut
+down that server before collecting the other phase on the same GPU.
+Supply the same corpus, concurrency, token budget and checkpoint tokenizer
+with `--match-work`. Use `--min-samples-per-case 20` for tail latency so
+each fixture contributes at least 20 timed responses at each concurrency.
+The offline `--compare native.json vllm.json
+--require-native-win` command requires complete OCR, equal prompt lengths
+and visible tokens, lower native median and p95 overall and for each
+fixture, and higher pages/s at every measured concurrency. To compare two
+Antfly revisions, pass the baseline native receipt as the second argument.
+Both native revisions must report the same completion count. The vLLM
+comparison allows its single terminal EOS. Both comparisons require the
+same transcript bytes. For isolated dense throughput, generate the maintained table with `make_corpus.py
+--dense` and select `--cases dense-table`.
+
+The next 0.8B serving comparisons used the same image bytes, complete
+transcriptions and matched token work. The Spark ran the funded 128-client
+three-document schedule. The M4 Max rows below use the ordinary Metal
+configuration and the first native/vLLM pair from the width-one run.
+
+| Hardware and native revision | Workload | Native pages/s | vLLM pages/s | Native p50 / p95 | vLLM p50 / p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Spark GB10, `3fbe0b1aaf` | 1,024 measured pages per engine, 128 clients | 9.10 | 15.83 | 10.60 / 29.13 s | 5.68 / 14.74 s |
+| M4 Max, `62b5a97945` | 20 ordinary pages per engine, one client | 1.215 | 1.350 | 664 / 1,639 ms | 585 / 1,523 ms |
+| M4 Max, `62b5a97945` | 3 dense pages per engine, one client | 0.0496 | 0.0601 | 20.19 / 20.25 s | 16.64 / 16.67 s |
+
+Spark native rounds ranged from 6.81 to 12.43 pages/s under shared load.
+On Metal the initial concurrent run hit the HTTP work-unit admission limit.
+Its width-16 ordinary and width-eight dense samples fail the completion
+gate. A successful dense page contained all 128 ordered cells, with 4,029
+prompt tokens and 2,039 visible tokens. On both hosts vLLM retained the
+lead in each complete comparison above. The Metal first-request trace also
+reported host publication for the dense table, even though the funded
+physical-storage fixture passed. Later changes need both a normal HTTP
+routing receipt and an end-to-end comparison.
+
+At `032541cd39` both released LightOnOCR towers used GPU position
+interpolation and published the projected image directly to an admitted
+device buffer on M4 Max. The 4B model served the 32-row page under the
+same 16 GiB scratch limit that previously rejected it. The plan accounts
+for both 16,128-row packed QKV banks and requires resident SDPA. The
+ordinary cold request completed in 76.4 seconds with all 128 cells, zero
+character error, 4,029 prompt tokens and 2,039 visible tokens.
+
+The following 0.8B figures are independent native/vLLM HTTP pairs in
+native–vLLM–vLLM–native order. Each pair passed text and token-work checks.
+The concurrency-16 ordinary workload measured 80 pages per phase. The
+concurrency-eight dense workload measured 24. Native used the throughput
+profile, 2,048 work units and a 20 GiB scratch limit for these load tests.
+
+| M4 Max workload | Native pages/s, two phases | vLLM pages/s, two phases | Native p50 / p95, first pair | vLLM p50 / p95, first pair |
+| --- | ---: | ---: | ---: | ---: |
+| Four ordinary documents, one client | 1.386 / 1.389 | 1.334 / 1.342 | 0.583 / 1.435 s | 0.587 / 1.551 s |
+| Four ordinary documents, 16 clients | 4.133 / 4.118 | 4.036 / 4.049 | 2.830 / 8.434 s | 2.754 / 9.027 s |
+| Dense table, one client | 0.0557 / 0.0560 | 0.0598 / 0.0598 | 17.98 / 17.99 s | 16.73 / 16.75 s |
+| Dense table, eight clients | 0.1309 / 0.1307 | 0.1789 / 0.1789 | 60.91 / 67.67 s | 44.67 / 44.86 s |
+
+The ordinary throughput lead held in both orders. Invoice latency and
+dense throughput still missed the per-fixture acceptance gate. The Metal
+single-row paired BF16 projections matched the two individual GEMVs
+bitwise at hidden widths 1,024 and 2,560 in both tested math modes.
+
+On the shared GB10, the optional BF16 vision and prefill profile at
+`3fbe0b1aaf` delivered 14.28 vs 13.97 pages/s at 128 clients. Native
+p50 was 6.611 vs 6.567 seconds and p95 was 16.152 vs 16.215 seconds.
+At `b27d3ed618`, the same workload delivered 7.90 vs 16.01 pages/s,
+p50 9.83 vs 5.58 seconds and p95 45.84 vs 14.31 seconds. Each pair
+included 1,024 measured pages per engine with matching text and token
+work. Native rounds on the latter revision ranged from 3.82 to 13.26
+pages/s. Other GPU workloads varied during the run. Neither result
+qualifies a cross-workload CUDA advantage. The separate 17-case CUDA
+HTTP output comparison matched its frozen reference.
+
+On the same GB10, the 0.8B dense-table run alternated the candidate
+(`b27d3ed618`), the frozen native baseline (`94e7700221`), and vLLM in
+N/B/V/V/B/N order. Each request returned byte-identical HTML with all
+128 cells, 4,029 prompt tokens and 2,039 visible output tokens.
+
+| Dense-page workload | Native pages/s | Baseline pages/s | vLLM pages/s | Native p50 / p95 | vLLM p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One client, 16 timed pages per engine | 0.0415 | 0.0441 | 0.0523 | 22.40 / 42.59 s | 19.12 / 19.15 s |
+| 16 clients, 64 timed pages per engine | 0.2402 | 0.2585 | 0.4620 | 41.66 / 78.59 s | 34.47 / 34.62 s |
+
+The candidate missed both throughput controls. In its first phase the
+reader reported about 512 seconds of decode and 4.6 seconds of vision
+work. These accumulated stage times isolate decoding as the larger cost
+for this page. The GPU was shared during the comparison.
+
+The native-to-native comparison on the M4 Max matched the full HTTP
+outputs at one client. Relative to `62b5a97945`, `032541cd39` improved
+0.8B ordinary pages/s by 14.1% and 15.4% in the two orders and dense
+pages/s by 12.4% and 13.3%. The 4B ordinary improvements were 4.5%
+and 5.6%. Each of those pairs also improved every measured document's p50
+and p95. The first configuration used the ordinary Metal profile, 16 GiB of scratch
+and the default work-unit limit. The later one enabled the throughput
+profile and used 20 GiB and 2,048 work units, so the
+comparison includes the resource-policy change. Concurrent groups with
+incomplete baseline requests have no qualified speedup.

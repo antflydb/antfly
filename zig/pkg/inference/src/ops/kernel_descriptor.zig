@@ -275,6 +275,15 @@ pub const Gather = struct {
     }
 };
 /// Rank-two input plus a column bias, independent of add operand order.
+fn columnBiasMatrix(output: ml.graph.Shape, inputs: []const ml.graph.Shape) ?usize {
+    if (output.dtype != .f32 or output.rank() != 2 or inputs.len != 2) return null;
+    for (0..2) |matrix| {
+        const bias = inputs[1 - matrix];
+        if (inputs[matrix].eq(output) and bias.dtype == .f32 and bias.rank() == 1 and bias.dim(0) == output.dim(1)) return matrix;
+    }
+    return null;
+}
+
 pub const MatrixColumnBias = struct {
     matrix: ml.graph.NodeId,
     bias: ml.graph.NodeId,
@@ -392,6 +401,11 @@ pub const DenseAttentionRows = struct {
     }
 
     pub fn valid(self: @This(), descriptor: *const Descriptor) bool {
+        return self.validWithKvDType(descriptor, .f32);
+    }
+
+    pub fn validWithKvDType(self: @This(), descriptor: *const Descriptor, kv_dtype: ml.graph.DType) bool {
+        if (kv_dtype != .f32 and (kv_dtype != .f16 or self.kind != .cross)) return false;
         if (self.query_rows == 0 or self.key_rows == 0 or self.num_heads == 0 or self.head_dim == 0 or descriptor.input_count != 3) return false;
         if (self.num_kv_heads == 0) {
             if (self.sliding_window != 0 or (self.kind == .causal and self.query_rows != self.key_rows)) return false;
@@ -400,15 +414,15 @@ pub const DenseAttentionRows = struct {
         if (descriptor.output_shape.dtype != .f32 or descriptor.output_shape.rank() != 2 or descriptor.output_shape.dims[0] != self.query_rows or descriptor.output_shape.dims[1] != width) return false;
         const key_width = std.math.mul(i64, if (self.num_kv_heads == 0) self.num_heads else self.num_kv_heads, self.head_dim) catch return false;
         for (descriptor.input_shapes[0..3], 0..) |shape, i| {
-            if (shape.dtype != .f32 or shape.rank() != 2 or shape.dims[0] != (if (i == 0) self.query_rows else self.key_rows) or shape.dims[1] != (if (i == 0) width else key_width)) return false;
+            if (shape.dtype != (if (i == 0) .f32 else kv_dtype) or shape.rank() != 2 or shape.dims[0] != (if (i == 0) self.query_rows else self.key_rows) or shape.dims[1] != (if (i == 0) width else key_width)) return false;
             const count = shape.numElements() orelse return false;
-            _ = std.math.mul(usize, std.math.cast(usize, count) orelse return false, 4) catch return false;
+            _ = std.math.mul(usize, std.math.cast(usize, count) orelse return false, shape.dtype.byteSize()) catch return false;
         }
         return true;
     }
 };
 
-pub const Operation = union(enum) { transpose: Layout, broadcast: Layout, unary: Unary, binary: Binary, add_mul_scalar: ml.graph.node.ScalarResidualAttrs, linear: Linear, norm: Norm, softmax: Softmax, rope: Rope, reduction: Reduction, dot: Dot, concat: kernel_geometry.ConcatAxis, slice: Slice, gather: Gather, paged_attention: PagedAttention, dense_attention_prefix: DenseAttentionPrefix, dense_attention_rows: DenseAttentionRows };
+pub const Operation = union(enum) { transpose: Layout, broadcast: Layout, unary: Unary, binary: Binary, gelu_backward: struct { exact: bool }, add_mul_scalar: ml.graph.node.ScalarResidualAttrs, linear: Linear, norm: Norm, softmax: Softmax, rope: Rope, reduction: Reduction, dot: Dot, concat: kernel_geometry.ConcatAxis, slice: Slice, gather: Gather, paged_attention: PagedAttention, dense_attention_prefix: DenseAttentionPrefix, dense_attention_rows: DenseAttentionRows };
 
 pub const HeadMajorAttention = struct {
     query_rows: u32,
@@ -530,6 +544,7 @@ pub fn projectionRelu(graph: *const ml.graph.Graph, output: ml.graph.NodeId) ?Pr
 /// projection heads. It never owns a CT, prepared slot, or execution policy.
 pub const ProjectionHead = struct {
     form: enum { independent, pair, grouped_qkv },
+    transposed_weights: bool = false,
     count: u8,
     input: ml.graph.NodeId,
     weights: [3]ml.graph.NodeId = @splat(ml.graph.null_node),
@@ -539,6 +554,14 @@ pub const ProjectionHead = struct {
     covered_count: u8 = 0,
     entry: ml.graph.NodeId,
     linears: [3]Descriptor = undefined,
+
+    pub fn hasDistinctF32Sources(head: *const ProjectionHead) bool {
+        for (head.linears[0..head.count], 0..) |linear, index| {
+            if (linear.output_shape.dtype != .f32 or linear.input_shapes[0].dtype != .f32 or linear.input_shapes[1].dtype != .f32) return false;
+            for (head.weights[0..index]) |prior| if (prior == head.weights[index]) return false;
+        }
+        return true;
+    }
 
     fn append(self: *@This(), node: ml.graph.NodeId) bool {
         if (std.mem.indexOfScalar(ml.graph.NodeId, self.covered[0..self.covered_count], node) != null) return true;
@@ -583,15 +606,59 @@ fn projectionConcatLeaves(graph: *const ml.graph.Graph, node: ml.graph.NodeId, r
 /// matcher. Execution values, liveness, scheduling and backend policy remain
 /// obligations of the receiving owner.
 pub const ProjectionSliceSelection = struct {
+    strict_shapes: bool = false,
     context: *anyopaque,
     find: *const fn (*anyopaque, ml.graph.NodeId, usize, usize) ?ml.graph.NodeId,
 };
 
-pub fn groupedProjectionHead(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId) ?ProjectionHead {
-    return groupedProjectionHeadWithSelection(graph, linear_id, null);
+/// Infer contiguous widths [Q, KV, KV] from any full-row output slice of
+/// the packed projection. The caller proves all three consumers and liveness.
+pub fn packedProjectionSplit(graph: *const ml.graph.Graph, producer: ml.graph.NodeId, consumer: ml.graph.NodeId) ?struct { q: usize, kv: usize } {
+    if (producer >= graph.nodeCount() or consumer >= graph.nodeCount()) return null;
+    const node = graph.node(consumer);
+    if (node.op != .slice or node.op.slice.num_axes != 2 or graph.node(producer).output_shape.rank() != 2) return null;
+    const total = std.math.cast(usize, graph.node(producer).output_shape.dim(1)) orelse return null;
+    const start = std.math.cast(usize, node.op.slice.starts[1]) orelse return null;
+    const end = std.math.cast(usize, node.op.slice.limits[1]) orelse return null;
+    if (end <= start or end > total or !projectionSliceMatches(graph, consumer, producer, start, end)) return null;
+    const kv = if (start == 0) (total - end) / 2 else end - start;
+    if (kv == 0 or kv > (total - 1) / 2) return null;
+    const q = total - 2 * kv;
+    if (start == 0 and end == q or start == q and end == q + kv or start == q + kv and end == total) return .{ .q = q, .kv = kv };
+    return null;
 }
 
-pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId, selection: ?ProjectionSliceSelection) ?ProjectionHead {
+pub fn projectionSliceMatches(graph: *const ml.graph.Graph, id: ml.graph.NodeId, linear: ml.graph.NodeId, start: usize, end: usize) bool {
+    if (id >= graph.nodeCount() or linear >= graph.nodeCount() or graph.node(linear).output_shape.rank() != 2) return false;
+    const node = graph.node(id);
+    if (node.op != .slice or node.getInputs().len != 1 or node.inputs[0] != linear) return false;
+    const slice = node.op.slice;
+    const source = graph.node(linear).output_shape;
+    const output = node.output_shape;
+    if (end <= start or output.rank() != 2 or output.dtype != source.dtype or output.dim(0) != source.dim(0) or output.dim(1) != end - start) return false;
+    return slice.num_axes == 2 and slice.starts[0] == 0 and slice.limits[0] == source.dim(0) and
+        slice.strides[0] == 1 and slice.strides[1] == 1 and slice.starts[1] == start and slice.limits[1] == end;
+}
+
+/// Recheck just the three outputs selected by the partition's tuned schedule.
+/// Other regions and unreachable slices do not participate in this projection.
+pub fn groupedProjectionForOutputs(graph: *const ml.graph.Graph, linear: ml.graph.NodeId, outputs: [3]ml.graph.NodeId) ?ProjectionHead {
+    const Selection = struct {
+        graph: *const ml.graph.Graph,
+        outputs: [3]ml.graph.NodeId,
+        fn find(raw: *anyopaque, producer: ml.graph.NodeId, start: usize, end: usize) ?ml.graph.NodeId {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (self.outputs) |id| if (projectionSliceMatches(self.graph, id, producer, start, end)) return id;
+            return null;
+        }
+    };
+    var chosen = Selection{ .graph = graph, .outputs = outputs };
+    const head = groupedProjectionHeadWithSelection(graph, linear, .{ .context = &chosen, .find = Selection.find, .strict_shapes = true }) orelse return null;
+    if (!std.mem.eql(ml.graph.NodeId, &outputs, &head.outputs)) return null;
+    return head;
+}
+
+pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId, selection: ProjectionSliceSelection) ?ProjectionHead {
     if (linear_id >= graph.nodeCount()) return null;
     const linear = graph.node(linear_id);
     if (linear.op != .fused_linear_no_bias or linear.getInputs().len != 2) return null;
@@ -600,7 +667,8 @@ pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_i
     const rows = std.math.cast(usize, linear.output_shape.dim(0)) orelse return null;
     const total = std.math.cast(usize, linear.output_shape.dim(1)) orelse return null;
     if (rows == 0 or total == 0) return null;
-    if (selection == null and (attrs.rows != rows or attrs.out_dim != total)) return null;
+    const strict = selection.strict_shapes;
+    if (strict and (attrs.rows != rows or attrs.out_dim != total)) return null;
     var result = ProjectionHead{ .form = .grouped_qkv, .count = 3, .input = linear.inputs[0], .entry = linear_id };
     var leaves: [3]ml.graph.NodeId = undefined;
     var count: usize = 0;
@@ -612,17 +680,8 @@ pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_i
         if (shape.rank() < 2 or shape.dim(0) <= 0) return null;
         const columns = std.math.cast(usize, shape.dim(0)) orelse return null;
         const end = std.math.add(usize, cursor, columns) catch return null;
-        var found: ?ml.graph.NodeId = if (selection) |chosen| chosen.find(chosen.context, linear_id, cursor, end) else null;
-        if (selection == null) for (graph.nodes.items, 0..) |node, id| {
-            if (node.op != .slice or node.getInputs().len != 1 or node.inputs[0] != linear_id) continue;
-            const slice = node.op.slice;
-            if (slice.num_axes != 2 or slice.starts[0] != 0 or slice.limits[0] != rows or slice.strides[0] != 1 or slice.strides[1] != 1 or
-                slice.starts[1] != cursor or slice.limits[1] != end) continue;
-            if (found != null) return null;
-            found = @intCast(id);
-        };
-        const output = found orelse return null;
-        if (!result.source(graph, index, weight, output, rows, attrs.in_dim, columns, selection == null) or !result.append(output)) return null;
+        const output = selection.find(selection.context, linear_id, cursor, end) orelse return null;
+        if (!result.source(graph, index, weight, output, rows, attrs.in_dim, columns, strict) or !result.append(output)) return null;
         cursor = end;
     }
     if (cursor != total or result.linears[1].operation.linear.out_dim != result.linears[2].operation.linear.out_dim) return null;
@@ -780,7 +839,7 @@ pub fn independentProjectionHead(graph: *const ml.graph.Graph, outputs: []const 
 /// A complete one-row head eligible for the pair or QKV region. Slot
 /// readiness and precise input bindings are checked by the region owner.
 pub fn metalRowProjectionHead(graph: *const ml.graph.Graph) bool {
-    const head = independentProjectionHead(graph, graph.outputs.items, true) orelse return false;
+    const head = independentProjectionHead(graph, graph.outputs.items, true) orelse transposedProjectionHead(graph, graph.outputs.items) orelse return false;
     if (graph.node(head.input).op != .parameter or head.linears[0].operation.linear.rows != 1) return false;
     const ops = head.linears;
     return if (head.count == 2)
@@ -793,6 +852,40 @@ pub fn metalRowProjectionHead(graph: *const ml.graph.Graph) bool {
 /// original executor and schedule; no reachability/placement is guessed here.
 pub fn projectionHead(graph: *const ml.graph.Graph) ?ProjectionHead {
     return projectionHeadWithBias(graph, false);
+}
+
+pub fn transposedProjectionHead(graph: *const ml.graph.Graph, outputs: []const ml.graph.NodeId) ?ProjectionHead {
+    if (outputs.len != 2) return null;
+    var head = ProjectionHead{ .form = .independent, .transposed_weights = true, .count = 2, .input = ml.graph.null_node, .entry = outputs[0] };
+    for (outputs, 0..) |output, index| {
+        if (output >= graph.nodeCount()) return null;
+        const node = graph.node(output);
+        var projection = output;
+        if (node.op == .add or node.op == .fused_elem_add) {
+            if (node.num_inputs != 2 or node.inputs[0] >= graph.nodeCount() or node.inputs[1] >= graph.nodeCount()) return null;
+            const side: usize = if (graph.node(node.inputs[0]).op == .parameter) 0 else 1;
+            const bias = graph.node(node.inputs[side]);
+            projection = node.inputs[1 - side];
+            if (bias.op != .parameter or bias.output_shape.rank() != 1 or bias.output_shape.dtype != .f32 or
+                node.output_shape.rank() != 2 or bias.output_shape.dim(0) != node.output_shape.dim(1) or
+                !node.output_shape.eq(graph.node(projection).output_shape)) return null;
+            head.biases[index] = node.inputs[side];
+        }
+        const dot = TransposedRightDot.match(graph, projection) orelse return null;
+        const lhs = dot.descriptor.input_shapes[0];
+        const weight = dot.descriptor.input_shapes[1];
+        if (index == 0) head.input = dot.inputs[0] else if (head.input != dot.inputs[0] or dot.inputs[1] == head.weights[0]) return null;
+        if (!head.source(graph, index, dot.inputs[1], output, @intCast(lhs.dim(0)), @intCast(lhs.dim(1)), @intCast(weight.dim(0)), true) or
+            !head.append(dot.transpose) or !head.append(projection) or !head.append(output)) return null;
+        if (head.biases[index] != ml.graph.null_node) {
+            const linear = &head.linears[index];
+            linear.operation.linear.bias = true;
+            linear.input_count = 3;
+            linear.input_shapes[2] = graph.node(head.biases[index]).output_shape;
+        }
+    }
+    if (head.linears[0].operation.linear.out_dim != head.linears[1].operation.linear.out_dim) return null;
+    return head;
 }
 
 pub fn metalProjectionHead(graph: *const ml.graph.Graph) ?ProjectionHead {
@@ -808,18 +901,15 @@ fn projectionHeadWithBias(graph: *const ml.graph.Graph, allow_bias: bool) ?Proje
     } else {
         const first = graph.node(outputs[0]);
         if (first.op == .slice and first.getInputs().len == 1) {
-            const head = groupedProjectionHead(graph, first.inputs[0]) orelse return null;
-            if (!std.mem.eql(ml.graph.NodeId, outputs, head.outputs[0..3])) return null;
-            result = head;
+            result = groupedProjectionForOutputs(graph, first.inputs[0], outputs[0..3].*) orelse return null;
         }
     }
-    if (result == null) result = independentProjectionHead(graph, outputs, allow_bias) orelse return null;
+    if (result == null) result = independentProjectionHead(graph, outputs, allow_bias);
+    if (result == null and allow_bias) result = transposedProjectionHead(graph, outputs);
+    if (result == null) return null;
     const head = result.?;
     if (graph.node(head.input).op != .parameter) return null;
-    for (head.linears[0..head.count], 0..) |linear, index| {
-        if (linear.output_shape.dtype != .f32 or linear.input_shapes[0].dtype != .f32 or linear.input_shapes[1].dtype != .f32) return null;
-        for (head.weights[0..index]) |prior| if (prior == head.weights[index]) return null;
-    }
+    if (!head.hasDistinctF32Sources()) return null;
     for (head.linears[1..head.count]) |linear| {
         if (linear.operation.linear.rows != head.linears[0].operation.linear.rows or linear.operation.linear.in_dim != head.linears[0].operation.linear.in_dim) return null;
     }
@@ -838,6 +928,26 @@ pub const Descriptor = struct {
     input_count: u8,
     /// Minimum alignment; target vector/tile schedules may require more.
     alignment: u32 = @alignOf(f32),
+    pub fn hasMatchingGradientOperands(self: *const Descriptor) bool {
+        return self.input_count == 2 and self.output_shape.dtype == .f32 and
+            self.input_shapes[0].eq(self.output_shape) and self.input_shapes[1].eq(self.output_shape);
+    }
+
+    pub fn hasFlatBinaryOperands(self: *const Descriptor) bool {
+        if (self.input_count != 2) return false;
+        for (self.input_shapes[0..2]) |input| {
+            if (input.numElements() != 1 and !input.eq(self.output_shape)) return false;
+        }
+        return true;
+    }
+
+    pub fn columnBiasOperand(self: *const Descriptor) ?usize {
+        if (self.operation != .binary or self.operation.binary != .add or self.input_count != 2) return null;
+        const count = self.output_shape.numElements() orelse return null;
+        if (count <= 0 or count > std.math.maxInt(u32)) return null;
+        return columnBiasMatrix(self.output_shape, self.input_shapes[0..2]);
+    }
+
     pub fn elements(self: *const Descriptor) usize {
         return @intCast(self.output_shape.numElements().?);
     }
@@ -858,6 +968,7 @@ pub const TransposedRightDot = struct {
         if (attrs.num_batch != 0 or attrs.num_contracting != 1 or attrs.lhs_contracting[0] != 1 or attrs.rhs_contracting[0] != 0) return null;
         const transpose_id = node.inputs[1];
         if (transpose_id >= graph.nodeCount() or node.inputs[0] >= graph.nodeCount()) return null;
+        if (node.inputs[0] == transpose_id) return null;
         const transpose = graph.node(transpose_id);
         if (transpose.op != .transpose or transpose.num_inputs != 1 or transpose.inputs[0] >= graph.nodeCount()) return null;
         const lhs = graph.node(node.inputs[0]).output_shape;
@@ -1020,6 +1131,7 @@ pub fn lower(graph: *const ml.graph.Graph, id: ml.graph.NodeId) ?Descriptor {
             if ((geometry.count(@intCast(index_count)) catch return null) != count) return null;
             break :blk .{ .gather = gather };
         },
+        .fused_gelu_backward, .fused_gelu_exact_backward => .{ .gelu_backward = .{ .exact = node.op == .fused_gelu_exact_backward } },
         .add, .fused_elem_add => .{ .binary = .add },
         .sub => .{ .binary = .subtract },
         .mul, .fused_elem_multiply => .{ .binary = .multiply },
@@ -1082,7 +1194,7 @@ pub fn lower(graph: *const ml.graph.Graph, id: ml.graph.NodeId) ?Descriptor {
     const inputs: u8 = switch (operation) {
         .paged_attention, .dense_attention_prefix, .dense_attention_rows, .add_mul_scalar => 3,
         .unary => 1,
-        .binary, .dot, .concat, .gather => 2,
+        .binary, .gelu_backward, .dot, .concat, .gather => 2,
         .softmax, .rope, .reduction, .transpose, .broadcast, .slice => 1,
         .norm => |norm| if (norm.kind == .layer) 3 else 2,
         .linear => |linear| if (linear.bias) 3 else 2,
@@ -1095,16 +1207,20 @@ pub fn lower(graph: *const ml.graph.Graph, id: ml.graph.NodeId) ?Descriptor {
         const input_count = input_shape.numElements() orelse return null;
         const reduced_weight = index == 1 and (operation == .linear or operation == .dot) and
             (input_shape.dtype == .f16 or input_shape.dtype == .bf16);
+        const reduced_cross_kv = index != 0 and operation == .dense_attention_rows and
+            operation.dense_attention_rows.kind == .cross and input_shape.dtype == .f16;
         const integer_indices = index == 1 and operation == .gather and
             (input_shape.dtype == .i32 or input_shape.dtype == .i64);
         const integer_layout_input = integer_layout and input_shape.dtype == shape.dtype;
-        if ((input_shape.dtype != .f32 and !reduced_weight and !integer_indices and !integer_layout_input) or input_count <= 0 or input_count > std.math.maxInt(i32)) return null;
-        if ((operation == .unary or operation == .binary or operation == .softmax or operation == .rope) and input_count != 1 and !std.mem.eql(i64, input_shape.dims[0..input_shape.rank()], shape.dims[0..shape.rank()])) return null;
+        if ((input_shape.dtype != .f32 and !reduced_weight and !reduced_cross_kv and !integer_indices and !integer_layout_input) or input_count <= 0 or input_count > std.math.maxInt(i32)) return null;
+        if ((operation == .unary or operation == .softmax or operation == .rope) and input_count != 1 and !std.mem.eql(i64, input_shape.dims[0..input_shape.rank()], shape.dims[0..shape.rank()])) return null;
         if ((operation == .unary or operation == .softmax or operation == .rope) and input_count != count) return null;
+        if (operation == .gelu_backward and !input_shape.eq(shape)) return null;
         result.input_shapes[index] = input_shape;
     }
+    if (operation == .binary and !result.hasFlatBinaryOperands() and result.columnBiasOperand() == null) return null;
     if (operation == .add_mul_scalar and (result.input_count != 3 or !shape.eq(result.input_shapes[0]) or !shape.eq(result.input_shapes[1]) or result.input_shapes[2].numElements() != 1)) return null;
-    if (operation == .dense_attention_rows and !operation.dense_attention_rows.valid(&result)) return null;
+    if (operation == .dense_attention_rows and !operation.dense_attention_rows.validWithKvDType(&result, result.input_shapes[1].dtype)) return null;
     if (operation == .linear) {
         const linear = operation.linear;
         if (result.input_shapes[0].numElements().? != @as(u64, linear.rows) * linear.in_dim or result.input_shapes[1].numElements().? != @as(u64, linear.out_dim) * linear.in_dim or (linear.bias and result.input_shapes[2].numElements().? != linear.out_dim)) return null;
@@ -1249,6 +1365,9 @@ test "semantic projection heads retain optimizer pair and grouped QKV source out
         if (count == 3) {
             const first_slice = optimized.graph.node(head.outputs[0]);
             const linear = first_slice.inputs[0];
+            // A dead, identical slice has no place in the published QKV tuple.
+            _ = try optimized.graph.addNode(optimized.graph.node(head.outputs[0]).*);
+            try std.testing.expectEqual(head.outputs, projectionHead(&optimized.graph).?.outputs);
             const saved_rows = optimized.graph.nodes.items[linear].op.fused_linear_no_bias.rows;
             optimized.graph.nodes.items[linear].op.fused_linear_no_bias.rows += 1;
             try std.testing.expect(projectionHead(&optimized.graph) == null);
@@ -1260,7 +1379,7 @@ test "semantic projection heads retain optimizer pair and grouped QKV source out
             // Broader compatibility receives its own exact scheduling/liveness
             // selection. Reduced dtype does not shrink the old structural path.
             for (optimized.graph.nodes.items) |*node| node.output_shape.dtype = .f16;
-            try std.testing.expect(groupedProjectionHead(&optimized.graph, linear) != null);
+            try std.testing.expect(groupedProjectionForOutputs(&optimized.graph, linear, head.outputs) != null);
             try std.testing.expect(projectionHead(&optimized.graph) == null);
         }
     }

@@ -99,8 +99,9 @@ pub const PendingInterval = struct {
         metal_command_waits: ?u64 = null,
         cuda_accepted_launch_calls: ?u64 = null,
         cuda_host_waits: ?observation.CudaHostWaits = null,
+        cuda_vendor_convolution: ?observation.CudaVendorConvolution = null,
 
-        pub fn join(self: *ObservedPhases, transfers: @import("transfer_audit.zig").Measurements, submission: observation.Counters, cuda_launch_calls: ?u64, wall_ns: ?u64) void {
+        pub fn join(self: *ObservedPhases, transfers: @import("transfer_audit.zig").Measurements, submission: observation.Counters, cuda_launch_calls: ?u64, wall_ns: ?u64, vendor_convolution: ?observation.CudaVendorConvolution) void {
             self.uploads +|= transfers.upload_calls;
             self.upload_bytes +|= transfers.upload_bytes;
             self.downloads +|= transfers.download_calls;
@@ -119,6 +120,10 @@ pub const PendingInterval = struct {
             self.metal_command_submissions = sum(self.count, self.metal_command_submissions, submission.metal_command_submissions);
             self.metal_command_waits = sum(self.count, self.metal_command_waits, submission.metal_command_waits);
             self.cuda_accepted_launch_calls = sum(self.count, self.cuda_accepted_launch_calls, cuda_launch_calls);
+            if (vendor_convolution) |delta| {
+                if (self.cuda_vendor_convolution == null) self.cuda_vendor_convolution = .{};
+                self.cuda_vendor_convolution.?.accumulate(delta);
+            }
             self.cuda_host_waits = if (self.count == 0) submission.cuda_host_waits else if (self.cuda_host_waits) |prior|
                 if (submission.cuda_host_waits) |delta| prior.add(delta) else null
             else
@@ -166,7 +171,7 @@ pub const NativeProgramConstruction = struct {
     outcome: enum { not_attempted, declined, prepared, failed },
     error_name: ?Text = null,
     /// Cold result for an explicitly requested causal prefill phase.
-    initial_outcome: ?enum { prepared, unsupported, admission_pressure } = null,
+    initial_outcome: ?enum { prepared, unsupported, admission_pressure, reused_decode } = null,
     initial_query_rows: ?usize = null,
     /// Independently sampled initial-phase cache; not an atomic two-cache view.
     initial_definition_templates: ?NativeDefinitionTemplates = null,
@@ -181,9 +186,23 @@ pub const NativeProgramConstruction = struct {
         initial_definition_host_scratch_bytes: ?usize = null,
     } = null,
 };
-/// Immutable cold routing decision. This event reports placement selection,
-/// never numerical completion, an allocation peak or a backend kernel count.
+/// Stage selection and, upon handoff, the published receiver allocation.
 pub const StagePlacement = struct {
+    pub const Transfer = struct {
+        transport: enum { retained, device_copy, upload, download, host_bridge, host_publication },
+        logical_bytes: usize,
+        /// Newly published backing. A retained source adds zero bytes. A borrowed host view can hide its backing extent.
+        receiver_backing_bytes: ?usize,
+        /// Unknown when an external host dispatcher does not expose staging.
+        temporary_host_bytes: ?usize,
+        /// Measured receiver-lease custody for this ordered provider pair in
+        /// this process. SDK resources can outlive the final wrapper. Samples
+        /// include overlapping observed requests, and exclude opaque storage.
+        observed_process_pair_banks: ?@import("storage_accounting.zig").Usage = null,
+        /// Buffer-wrapper calls within this handoff, including both providers.
+        observed_transfers: ?@import("transfer_audit.zig").Measurements = null,
+    };
+    transfer: ?Transfer = null,
     source_backend: @import("../backends/backends.zig").BackendType,
     destination_backend: @import("../backends/backends.zig").BackendType,
     reason: Reason,
@@ -191,9 +210,15 @@ pub const StagePlacement = struct {
         resident_pair,
         resident_incremental,
         resident_merged_decoder,
+        host_encoder_upload,
         dispatcher_host_only,
         no_source_context,
+        no_destination_context,
         foreign_context,
+        stage_operation_boundary,
+        stage_provider_busy,
+        stage_representation,
+        stage_storage,
         missing_resident_entry,
         missing_controlled_entry,
         unsupported_encoder_signature,
@@ -206,10 +231,19 @@ pub const StagePlacement = struct {
 /// Request-owned state selection after construction, separate from numerical
 /// dispatch and independently sampled memory/kernel counters.
 pub const DecoderRoute = struct {
+    pub const HostInput = struct {
+        logical_bytes: usize,
+        receiver_backing_bytes: ?usize,
+        alignment_staging_bytes: usize = 0,
+        observed_transfers: @import("transfer_audit.zig").Measurements,
+    };
     pub const Selection = enum { native_incremental, compiled_incremental, merged_incremental, full_prefix, failed };
     selected: Selection,
     backend: @import("../backends/backends.zig").BackendType,
     encoder_storage: enum { host, resident },
+    /// Binding of an already-published host activation to this decoder. The
+    /// producing SDK may have used any backend to publish those bytes.
+    host_input: ?HostInput = null,
     /// A provider-owned state may itself use host storage. This field names
     /// the owner independently of encoder placement.
     cache_custody: enum { unavailable, none, merged_resident, native_runtime, compiled_runtime },
@@ -272,12 +306,21 @@ pub const Snapshot = struct {
     /// Owned error text from the last program snapshot. The corresponding
     /// borrowed ExecutionStats.physical_replay_error is cleared on publication.
     program_error: ?Text = null,
+    fn sampleStageBanks(self: *Snapshot) void {
+        const stage = if (self.stage_placement) |*value| value else return;
+        const transfer = if (stage.transfer) |*value| value else return;
+        if (transfer.observed_process_pair_banks == null) return;
+        transfer.observed_process_pair_banks = @import("stage_transfer.zig").bankLedger(stage.source_backend, stage.destination_backend).snapshot().activation;
+        if (self.report) |*report| report.stage_placement = stage.*;
+    }
+
     pub fn owned(self: Snapshot) Snapshot {
         var result = self;
         if (result.execution) |*program| if (program.physical_replay_error) |message| {
             result.program_error = Text.init(message);
             program.physical_replay_error = null;
         };
+        result.sampleStageBanks();
         result.report = @import("invocation_report.zig").Report.init(result);
         return result;
     }
@@ -402,8 +445,10 @@ pub const Diagnostics = struct {
     }
     pub fn snapshot(self: *Diagnostics) ?Snapshot {
         @import("antfly_platform").sync.lockYielding(&self.mutex);
-        defer self.mutex.unlock();
-        return self.last;
+        var latest = self.last;
+        self.mutex.unlock();
+        if (latest) |*value| value.sampleStageBanks();
+        return latest;
     }
     pub fn publish(self: *Diagnostics, value: Snapshot) void {
         const owned = value.owned();
@@ -618,4 +663,20 @@ test "invocation capture preserves route metadata alongside later program counte
     program.publishProgram(.{ .execution = .{ .assigned_kernel_dispatches = 1 } });
     const next = capture.finish().?;
     try std.testing.expect(next.report.?.stage_placement == null and next.report.?.decoder_route == null);
+}
+
+test "pending cuDNN phases sum SDK calls and retain the maximum explicit scratch" {
+    var phases: PendingInterval.ObservedPhases = .{};
+    const transfer = @import("transfer_audit.zig").Measurements{};
+    phases.join(transfer, .{}, null, null, null);
+    try std.testing.expect(phases.cuda_vendor_convolution == null);
+    phases.join(transfer, .{}, null, null, .{ .forward_calls = 1, .max_explicit_workspace_bytes = 512, .max_source_bank_bytes = 1024 });
+    phases.join(transfer, .{}, null, null, .{ .forward_calls = 2, .bias_calls = 1, .max_explicit_workspace_bytes = 256, .max_source_bank_bytes = 1536 });
+    phases.join(transfer, .{}, null, null, null);
+    try std.testing.expectEqualDeep(observation.CudaVendorConvolution{
+        .forward_calls = 3,
+        .bias_calls = 1,
+        .max_explicit_workspace_bytes = 512,
+        .max_source_bank_bytes = 1536,
+    }, phases.cuda_vendor_convolution.?);
 }

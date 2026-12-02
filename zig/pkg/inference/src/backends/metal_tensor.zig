@@ -830,13 +830,6 @@ pub const MetalTensor = struct {
         return ref;
     }
 
-    fn releaseDeviceBuffer(ref: *DeviceBufferRef) void {
-        releaseDeviceBufferWithBoundary(ref, null);
-    }
-
-    fn releaseDeviceBufferWithBoundary(ref: *DeviceBufferRef, boundary: ?*const @import("../execution/retirement_sink.zig").Epoch) void {
-        releaseDeviceBufferWithCleanup(ref, .{ .boundary = boundary });
-    }
     fn validateDeviceBufferCleanup(ref: *const DeviceBufferRef, cleanup: @import("../execution/cleanup_context.zig").Context) !void {
         if (ref.ref_count.load(.acquire) == 0) return; // existing stale diagnostic
         if (ref.workspace_reference and antfly_metal_workspace_validate_reference_release(ref.handle, &cleanup, &@import("metal_workspace_ownership.zig").RootOperations.canonical) != 0)
@@ -1348,7 +1341,7 @@ pub const MetalTensor = struct {
 
     /// Physical allocation retained by a view, for lifetime admission.
     pub fn retainedAllocationBytes(self: *const MetalTensor) usize {
-        if (self.device) |d| return d.ref.byte_len;
+        if (self.device) |d| return (d.ref.write_owner orelse d.ref).byte_len;
         return self.len * @sizeOf(f32);
     }
 
@@ -1415,6 +1408,7 @@ pub const MetalTensor = struct {
                 .role = .primary,
                 .backing = identity,
                 .byte_offset = dev.byte_offset,
+                .backing_requested_bytes = span.requested_bytes,
                 .logical_bytes = dev.byte_len,
                 .readable_bytes = dev.byte_len,
                 // No padded writable tail is inferred from MTLBuffer.allocatedSize.
@@ -1440,9 +1434,15 @@ pub const MetalTensor = struct {
         return if (allocation_owned or lease != null) .complete else .unknown;
     }
 
+    /// A writer borrowing this view can invalidate all cached reads without
+    /// taking ownership of any wrapper's host mirror.
+    pub fn noteDeviceWrite(self: *const MetalTensor) void {
+        if (self.device) |d| d.ref.noteMutation();
+    }
+
     pub fn invalidateHostMirror(self: *MetalTensor) void {
         if (self.device) |*d| {
-            d.ref.noteMutation();
+            self.noteDeviceWrite();
             if (d.mirror_owned and self.owned_by_c_allocator) {
                 noteHostMirrorFree(self.len * @sizeOf(f32));
                 std.heap.c_allocator.free(self.data[0..self.len]);
@@ -1455,6 +1455,27 @@ pub const MetalTensor = struct {
     }
 
     pub fn copyInto(self: *const MetalTensor, dst: *MetalTensor) !void {
+        return self.copyIntoOnQueue(dst, false);
+    }
+
+    /// Same-queue copies may reuse a frame allocation. A different queue
+    /// needs a fresh destination: its pool can still have earlier writers.
+    pub fn copyToPeer(self: *const MetalTensor, allocator: std.mem.Allocator, runtime: *anyopaque, mode: StorageMode) !MetalTensor {
+        const cross_queue = if (self.device) |source| source.ref.runtime != runtime else false;
+        var dst = try deviceAllocateChecked(allocator, runtime, self.deviceByteLen(), mode, self.shape(), cross_queue, self.dtype);
+        errdefer dst.deinit();
+        try self.copyIntoFreshPeer(&dst);
+        return dst;
+    }
+
+    /// Caller supplies a fresh destination whose previous queue has no writer.
+    pub fn copyIntoFreshPeer(self: *const MetalTensor, dst: *MetalTensor) !void {
+        const target = dst.device orelse return error.UnsupportedTensorType;
+        const cross_queue = if (self.device) |src| src.ref.runtime != target.ref.runtime else false;
+        return self.copyIntoOnQueue(dst, cross_queue);
+    }
+
+    fn copyIntoOnQueue(self: *const MetalTensor, dst: *MetalTensor, cross_queue: bool) !void {
         if (dst.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
         if (self.dtype != dst.dtype) return error.UnsupportedTensorType;
         const dst_dev = dst.device orelse return error.UnsupportedTensorType;
@@ -1467,8 +1488,9 @@ pub const MetalTensor = struct {
         if (self.device) |src_dev| {
             if (src_dev.ref.released or src_dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
             if (byte_len == 0) return;
+            const runtime = if (cross_queue) src_dev.ref.runtime else dst_dev.ref.runtime;
             const rc = termite_metal_buffer_copy(
-                dst_dev.ref.runtime,
+                runtime,
                 src_dev.ref.handle,
                 src_dev.byte_offset,
                 dst_dev.ref.handle,
@@ -1476,6 +1498,8 @@ pub const MetalTensor = struct {
                 byte_len,
             );
             if (rc != 0) return error.MetalBufferCopyFailed;
+            if (cross_queue and termite_metal_decode_runtime_has_active_frame(runtime) != 0 and
+                termite_metal_decode_runtime_flush_active_frame(runtime) != 0) return error.MetalBufferCopyFailed;
             transfer_audit.deviceCopy(byte_len);
             return;
         }
@@ -1491,6 +1515,20 @@ pub const MetalTensor = struct {
         );
         if (rc != 0) return error.MetalBufferUploadFailed;
         transfer_audit.upload(byte_len);
+    }
+
+    /// Borrow readable F32 storage for a synchronous logical gather. A
+    /// private buffer has no mapping and must use the download route.
+    pub fn mappedF32ForRead(self: *const MetalTensor) !?[]const f32 {
+        if (self.dtype != .f32) return null;
+        const dev = self.device orelse return self.slice();
+        if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
+        if (dev.byte_offset % @alignOf(f32) != 0 or dev.byte_len % @sizeOf(f32) != 0) return error.InvalidTensorShape;
+        const raw = termite_metal_buffer_contents(dev.ref.handle) orelse return null;
+        try transfer_audit.hostAccess(dev.byte_len);
+        if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) return error.MetalFrameSyncFailed;
+        const words: [*]const f32 = @ptrCast(@alignCast(raw));
+        return words[dev.byte_offset / @sizeOf(f32) ..][0 .. dev.byte_len / @sizeOf(f32)];
     }
 
     /// Explicit bounded readback into caller-owned memory. No persistent host

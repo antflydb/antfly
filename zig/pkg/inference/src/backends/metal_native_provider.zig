@@ -117,6 +117,8 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
     // Provider/model custody outlives every plan pin. Pure metadata only.
     private_declaration_mutex: std.atomic.Mutex = .unlocked,
     private_linear_pins: [decoder_runtime_linear_slot_capacity]std.atomic.Value(usize) = @splat(.init(0)),
+    private_rms_norm_pins: [decoder_runtime_rms_norm_slot_capacity]std.atomic.Value(usize) = @splat(.init(0)),
+    private_rms_norm_pin_epochs: [decoder_runtime_rms_norm_slot_capacity]u64 = @splat(0),
     private_linear_pin_epochs: [decoder_runtime_linear_slot_capacity]u64 = @splat(0),
     // Same declaration record: a cached epoch is retired only by its actual
     // cache owner, never by a transient PRIVATE slot cleanup callback.
@@ -206,38 +208,66 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
     fn lockPrivateDeclarations(self: *MetalNativeProvider) void {
         while (!self.private_declaration_mutex.tryLock()) std.atomic.spinLoopHint();
     }
-    pub const PrivateLinearPin = struct {
+    pub const PrivateLinearPin = PrivateDeclarationPin;
+    pub const PrivateDeclarationPin = struct {
         provider: *MetalNativeProvider,
         slot: usize,
         epoch: u64,
+        kind: metal_runtime.PreparedBindingKind = .linear,
         pub fn valid(self: @This()) bool {
             self.provider.lockPrivateDeclarations();
             defer self.provider.private_declaration_mutex.unlock();
-            return self.provider.private_linear_pins[self.slot].load(.acquire) != 0 and self.provider.private_linear_pin_epochs[self.slot] == self.epoch and self.provider.privateSlotDeclaration(.linear, self.slot) == self.epoch;
+            return self.provider.privatePins(self.kind)[self.slot].load(.acquire) != 0 and self.provider.privatePinEpochs(self.kind)[self.slot] == self.epoch and self.provider.privateSlotDeclaration(self.kind, self.slot) == self.epoch;
         }
         pub fn release(self: @This()) void {
             const provider = self.provider;
             provider.lockPrivateDeclarations();
             defer provider.private_declaration_mutex.unlock();
-            std.debug.assert(provider.private_linear_pin_epochs[self.slot] == self.epoch);
-            const previous = provider.private_linear_pins[self.slot].fetchSub(1, .acq_rel);
+            std.debug.assert(provider.privatePinEpochs(self.kind)[self.slot] == self.epoch);
+            const previous = provider.privatePins(self.kind)[self.slot].fetchSub(1, .acq_rel);
             std.debug.assert(previous > 0);
-            if (previous == 1 and provider.private_linear_retirements[self.slot].load(.acquire) != 0) provider.private_retirement_dirty.store(true, .release);
+            if (previous == 1 and provider.privateRetirementMarks(self.kind)[self.slot].load(.acquire) != 0) provider.private_retirement_dirty.store(true, .release);
         }
     };
     /// Actual provider ownership already excludes numerical mutation. This
     /// narrow mutex also orders asynchronous pure retirement marks with pins.
     pub fn pinPrivateLinearDeclaration(self: *MetalNativeProvider, slot: usize, expected: u64) !PrivateLinearPin {
-        if (slot >= decoder_runtime_linear_slot_capacity or expected == 0 or (expected & 1) != 0) return error.PreparedSlotUnavailable;
+        return self.pinPrivateDeclaration(.linear, slot, expected);
+    }
+    pub fn pinPrivateRmsNormDeclaration(self: *MetalNativeProvider, slot: usize, expected: u64) !PrivateDeclarationPin {
+        return self.pinPrivateDeclaration(.rms_norm, slot, expected);
+    }
+    fn privatePins(self: *MetalNativeProvider, kind: metal_runtime.PreparedBindingKind) []std.atomic.Value(usize) {
+        return switch (kind) {
+            .linear => &self.private_linear_pins,
+            .rms_norm => &self.private_rms_norm_pins,
+            .layer_norm => &.{},
+        };
+    }
+    fn privatePinEpochs(self: *MetalNativeProvider, kind: metal_runtime.PreparedBindingKind) []u64 {
+        return switch (kind) {
+            .linear => &self.private_linear_pin_epochs,
+            .rms_norm => &self.private_rms_norm_pin_epochs,
+            .layer_norm => &.{},
+        };
+    }
+    pub fn privateDeclarationPinned(self: *MetalNativeProvider, kind: metal_runtime.PreparedBindingKind, slot: usize) bool {
+        const pins = self.privatePins(kind);
+        return slot < pins.len and pins[slot].load(.acquire) != 0;
+    }
+    fn pinPrivateDeclaration(self: *MetalNativeProvider, kind: metal_runtime.PreparedBindingKind, slot: usize, expected: u64) !PrivateDeclarationPin {
+        const pins = self.privatePins(kind);
+        const epochs = self.privatePinEpochs(kind);
+        if (slot >= pins.len or expected == 0 or (expected & 1) != 0) return error.PreparedSlotUnavailable;
         self.lockPrivateDeclarations();
         defer self.private_declaration_mutex.unlock();
-        if (self.privateSlotDeclaration(.linear, slot) != expected) return error.PreparedSlotUnavailable;
-        const count = self.private_linear_pins[slot].load(.acquire);
+        if (self.privateSlotDeclaration(kind, slot) != expected) return error.PreparedSlotUnavailable;
+        const count = pins[slot].load(.acquire);
         if (count == std.math.maxInt(usize)) return error.PreparedSlotPinOverflow;
-        if (count != 0 and self.private_linear_pin_epochs[slot] != expected) return error.PreparedSlotUnavailable;
-        self.private_linear_pin_epochs[slot] = expected;
-        self.private_linear_pins[slot].store(count + 1, .release);
-        return .{ .provider = self, .slot = slot, .epoch = expected };
+        if (count != 0 and epochs[slot] != expected) return error.PreparedSlotUnavailable;
+        epochs[slot] = expected;
+        pins[slot].store(count + 1, .release);
+        return .{ .provider = self, .slot = slot, .epoch = expected, .kind = kind };
     }
     pub fn pinCachedLinearDeclaration(self: *MetalNativeProvider, slot: usize, expected: u64, payload: prepared_slot.Owner.Pin) !PrivateLinearPin {
         if (!self.linear_slot_index_mutex.tryLock()) return error.QueueFull;
@@ -261,7 +291,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
     pub fn replacePrivateSlotDeclaration(self: *MetalNativeProvider, kind: metal_runtime.PreparedBindingKind, slot: usize) void {
         self.lockPrivateDeclarations();
         defer self.private_declaration_mutex.unlock();
-        if (kind == .linear and slot < self.private_linear_pins.len and self.private_linear_pins[slot].load(.acquire) != 0) return;
+        if (self.privateDeclarationPinned(kind, slot)) return;
         if (kind == .linear and slot < self.cached_linear_declaration_epochs.len and self.cached_linear_declaration_epochs[slot] != 0 and !self.allowsOwnedSlotMutation(slot)) return;
         metal_runtime.antfly_metal_replace_prepared_declaration(self.raw_decode_runtime, kind, slot);
         if (kind == .linear and slot < self.cached_linear_declaration_epochs.len) self.cached_linear_declaration_epochs[slot] = 0;
@@ -287,7 +317,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         // Preserve the live declaration while a parked plan still owns it.
         // The SAME generation is marked/cleared by the actual terminal owner
         // after its last pin, never by a metadata-only callback.
-        const pinned = kind == .linear and self.private_linear_pins[slot].load(.acquire) != 0;
+        const pinned = self.privateDeclarationPinned(kind, slot);
         if (pinned and self.privateSlotDeclaration(kind, slot) != generation) return;
         const retired_generation = if (pinned) generation else metal_runtime.antfly_metal_retire_prepared_binding(self.raw_decode_runtime, kind, slot, generation);
         if (retired_generation == 0) return;
@@ -316,7 +346,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         inline for ([_]metal_runtime.PreparedBindingKind{ .linear, .layer_norm, .rms_norm }) |kind| {
             const marks = self.privateRetirementMarks(kind);
             for (marks, 0..) |*mark, slot| {
-                if (kind == .linear and self.private_linear_pins[slot].load(.acquire) != 0) continue;
+                if (self.privateDeclarationPinned(kind, slot)) continue;
                 var expected = mark.swap(0, .acq_rel);
                 if (expected == 0) continue;
                 if ((expected & 1) == 0) {

@@ -18,6 +18,20 @@ const std = @import("std");
 const NativeData = @import("../../ops/native_compute.zig").WeightStore;
 const Tensor = @import("../../backends/tensor.zig").Tensor;
 pub const config: @import("../../models/whisper.zig").Config = .{ .d_model = 4, .num_mel_bins = 2, .encoder_layers = 0, .decoder_layers = 1, .encoder_attention_heads = 2, .decoder_attention_heads = 2, .encoder_ffn_dim = 8, .decoder_ffn_dim = 8, .max_source_positions = 2, .max_target_positions = 8, .vocab_size = 4 };
+const ops = @import("../../ops/ops.zig");
+const whisper = @import("../../architectures/whisper.zig");
+
+pub fn encoderOperand(cb: *const ops.ComputeBackend, values: []const f32, rows: usize, width: usize) !ops.CT {
+    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ 1, @intCast(rows), @intCast(width) }));
+}
+
+/// Build the independent reference cache from the fixture's original input.
+pub fn referenceCache(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, cfg: @TypeOf(config), values: []const f32, rows: usize) !whisper.DecodeCache {
+    const operand = try encoderOperand(cb, values, rows, cfg.d_model);
+    defer cb.free(operand);
+    return whisper.DecodeCache.init(cb, allocator, cfg, operand, rows);
+}
+
 fn put(store: *NativeData, name: []const u8, shape: []const i64, norm: bool) !void {
     var count: usize = 1;
     for (shape) |dim| count *= @intCast(dim);

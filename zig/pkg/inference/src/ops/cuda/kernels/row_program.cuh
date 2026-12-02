@@ -161,44 +161,61 @@ __device__ __forceinline__ void antfly_row_layer_norm(
 // the historical training adapter divides, while source mean multiplies by
 // the rounded F32 reciprocal. These differ at non-power-of-two widths.
 enum class AntflyRmsReadSchedule : unsigned { ContiguousVector4, ContiguousScalar4 };
-template<AntflyRmsReadSchedule Read, bool ReciprocalMean, typename Load, typename Weight, typename Store>
-__device__ __forceinline__ void antfly_row_contiguous_rms(
-    unsigned rows, unsigned width, float eps, float* shared, float* inv, Load load, Weight weight, Store store) {
-    const unsigned row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= rows) return;
-    const size_t base = (size_t)row * width;
+template<AntflyRmsReadSchedule Read, bool ReciprocalMean, bool PaddedLanes, typename Load, typename Weight, typename Store>
+__device__ __forceinline__ void antfly_row_contiguous_rms_at(
+    size_t base, unsigned width, unsigned lanes, float eps, float* shared, float* inv,
+    Load load, Weight weight, Store store) {
     float s0=0.f,s1=0.f,s2=0.f,s3=0.f;
-    if constexpr (Read == AntflyRmsReadSchedule::ContiguousVector4) {
-        for (unsigned v=threadIdx.x; v<width/4; v+=blockDim.x) {
+    const bool active_lane = !PaddedLanes || threadIdx.x < lanes;
+    if (active_lane) if constexpr (Read == AntflyRmsReadSchedule::ContiguousVector4) {
+        for (unsigned v=threadIdx.x; v<width/4; v+=lanes) {
             const unsigned i=v*4;
             const float x0=load(base+i),x1=load(base+i+1),x2=load(base+i+2),x3=load(base+i+3);
             s0=__fadd_rn(s0,__fmul_rn(x0,x0));s1=__fadd_rn(s1,__fmul_rn(x1,x1));
             s2=__fadd_rn(s2,__fmul_rn(x2,x2));s3=__fadd_rn(s3,__fmul_rn(x3,x3));
         }
     } else {
-        for (unsigned i=threadIdx.x; i<width; i+=4*blockDim.x) {
+        for (unsigned i=threadIdx.x; i<width; i+=4*lanes) {
             float x=load(base+i);s0=__fadd_rn(s0,__fmul_rn(x,x));
-            if(i+blockDim.x<width){x=load(base+i+blockDim.x);s1=__fadd_rn(s1,__fmul_rn(x,x));}
-            if(i+2*blockDim.x<width){x=load(base+i+2*blockDim.x);s2=__fadd_rn(s2,__fmul_rn(x,x));}
-            if(i+3*blockDim.x<width){x=load(base+i+3*blockDim.x);s3=__fadd_rn(s3,__fmul_rn(x,x));}
+            if(i+lanes<width){x=load(base+i+lanes);s1=__fadd_rn(s1,__fmul_rn(x,x));}
+            if(i+2*lanes<width){x=load(base+i+2*lanes);s2=__fadd_rn(s2,__fmul_rn(x,x));}
+            if(i+3*lanes<width){x=load(base+i+3*lanes);s3=__fadd_rn(s3,__fmul_rn(x,x));}
         }
     }
     float sum=((s0+s1)+s2)+s3;
-    const unsigned lane=threadIdx.x,offset=threadIdx.y*blockDim.x;
-    ANTFLY_CUDA_TRAINING_FOLD(
-        shared[offset+lane]=sum;,
-        shared[offset+lane]+=shared[offset+lane+d];,
-        sum=shared[offset+lane];,
-        sum+=__shfl_down_sync(0xffffffffu,sum,d);)
+    const unsigned lane=threadIdx.x,offset=threadIdx.y*lanes;
+    if constexpr (PaddedLanes) {
+        if (lane < lanes) shared[offset+lane]=sum;
+        for (unsigned d=lanes/2; d>=32; d>>=1) {
+            __syncthreads();
+            if (lane<d) shared[offset+lane]+=shared[offset+lane+d];
+        }
+        if (lane < lanes) sum=shared[offset+lane];
+        for(int d=16;d>0;d>>=1)sum+=__shfl_down_sync(0xffffffffu,sum,d);
+    } else {
+        ANTFLY_CUDA_TRAINING_FOLD(
+            shared[offset+lane]=sum;,
+            shared[offset+lane]+=shared[offset+lane+d];,
+            sum=shared[offset+lane];,
+            sum+=__shfl_down_sync(0xffffffffu,sum,d);)
+    }
     if(lane==0) {
         if constexpr(ReciprocalMean) inv[threadIdx.y]=rsqrtf(__fadd_rn(__fmul_rn(sum,1.f/(float)width),eps));
         else inv[threadIdx.y]=rsqrtf(sum/(float)width+eps);
     }
     __syncthreads();
-    for(unsigned i=lane;i<width;i+=blockDim.x) {
+    for(unsigned i=lane;i<width && active_lane;i+=lanes) {
         const float normalized=load(base+i)*inv[threadIdx.y];
         store(base+i,normalized*weight(i));
     }
+}
+
+template<AntflyRmsReadSchedule Read, bool ReciprocalMean, typename Load, typename Weight, typename Store>
+__device__ __forceinline__ void antfly_row_contiguous_rms(
+    unsigned rows, unsigned width, float eps, float* shared, float* inv, Load load, Weight weight, Store store) {
+    const unsigned row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    antfly_row_contiguous_rms_at<Read, ReciprocalMean, false>((size_t)row * width, width, blockDim.x, eps, shared, inv, load, weight, store);
 }
 
 // A BF16 attention value GEMM consumes unnormalized softmax weights in BF16;

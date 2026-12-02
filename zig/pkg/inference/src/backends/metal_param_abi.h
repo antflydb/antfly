@@ -253,10 +253,6 @@
     F(u32, batch) F(u32, seq_len) F(u32, num_heads) F(u32, head_dim) F(u32, has_mask) F(u32, reserved0) \
     F(u32, reserved1) F(u32, reserved2)
 
-#define TERMITE_METAL_ABI_FIELDS_deberta_relative_score_gemm_f32(F) \
-    F(u32, batch) F(u32, seq_len) F(u32, rel_len) F(u32, num_heads) F(u32, head_dim) F(u32, mode) \
-    F(u32, reserved0) F(u32, reserved1)
-
 #define TERMITE_METAL_ABI_FIELDS_transpose_last2(F) \
     F(u32, batch) F(u32, rows) F(u32, cols) F(u32, reserved0)
 

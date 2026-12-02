@@ -23,6 +23,12 @@ struct RoutedBlockScaledParams {
     uint format;
 };
 
+constant ushort antfly_routed_weight_format [[function_constant(1)]];
+
+inline uint antfly_routed_format(constant RoutedBlockScaledParams &p) {
+    return is_function_constant_defined(antfly_routed_weight_format) ? uint(antfly_routed_weight_format) : p.format;
+}
+
 inline float antfly_routed_decode_e2m1(uint nibble) {
     constexpr float magnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const float value = magnitude[nibble & 7u];
@@ -83,18 +89,18 @@ kernel void antfly_routed_block_scaled_bf16(
         if (lane == 0) output[output_index] = bfloat(0.0f);
         return;
     }
-    const bool fp4 = p.format == 0;
+    const bool fp4 = antfly_routed_format(p) == 0;
     const uint block = fp4 ? 16u : 32u;
     const uint blocks = p.input_width / block;
     const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;
     const ulong weight_row = ulong(expert) * p.output_width + column;
     const device uchar *weight = values + weight_row * packed_width;
-    const device uchar *weight_scales = scales + weight_row * blocks * (p.format == 2u ? 2u : 1u);
+    const device uchar *weight_scales = scales + weight_row * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u);
     const device bfloat *activation = input + ulong(row / p.input_repeat) * p.input_width;
     const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;
     float accumulator = 0.0f;
     for (uint index = lane; index < p.input_width; index += simd_width) {
-        accumulator = fma(float(activation[index]), float(antfly_routed_weight(weight, weight_scales, index, p.format, outer)), accumulator);
+        accumulator = fma(float(activation[index]), float(antfly_routed_weight(weight, weight_scales, index, antfly_routed_format(p), outer)), accumulator);
     }
     const float total = simd_sum(accumulator);
     if (lane == 0) output[output_index] = bfloat(total);
@@ -270,7 +276,7 @@ inline void antfly_routed_group_dot(
             #pragma unroll
             for (uint step = 0u; step < 2u; ++step) {
                 const uint index = k + step * 32u;
-                const float w = float(antfly_routed_weight(weight, weight_scales, index, p.format, outer));
+                const float w = float(antfly_routed_weight(weight, weight_scales, index, antfly_routed_format(p), outer));
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i)
                     accum[i] = fma(float(input[offsets[i] + index]), w, accum[i]);
@@ -278,7 +284,7 @@ inline void antfly_routed_group_dot(
         }
     }
     for (; k < p.input_width; k += 32u) {
-        const float w = float(antfly_routed_weight(weight, weight_scales, k, p.format, outer));
+        const float w = float(antfly_routed_weight(weight, weight_scales, k, antfly_routed_format(p), outer));
         // Keep the per-lane accumulation and reduction order of the one-row
         // kernel. Only the decoded weight is shared across grouped rows.
         #pragma unroll
@@ -326,18 +332,18 @@ inline void antfly_routed_group_projection(
         return;
     }
 
-    const bool fp4 = nvfp4_repeat8 || p.format == 0u;
+    const bool fp4 = nvfp4_repeat8 || antfly_routed_format(p) == 0u;
     const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;
     const uint blocks = p.input_width / (fp4 ? 16u : 32u);
     const ulong weight_row = ulong(expert) * p.output_width + column;
     const device uchar *weight = values + weight_row * packed_width;
-    const device uchar *weight_scales = scales + weight_row * blocks * (p.format == 2u ? 2u : 1u);
+    const device uchar *weight_scales = scales + weight_row * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u);
     const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;
     if (count == 1u) {
         const device bfloat *activation = input + ulong(route / (nvfp4_repeat8 ? 8u : p.input_repeat)) * p.input_width;
         float accumulator = 0.0f;
         for (uint k = lane; k < p.input_width; k += 32u) {
-            const float w = float(antfly_routed_weight(weight, weight_scales, k, p.format, outer));
+            const float w = float(antfly_routed_weight(weight, weight_scales, k, antfly_routed_format(p), outer));
             accumulator = fma(float(activation[k]), w, accumulator);
         }
         const float dot = simd_sum(accumulator);
@@ -449,7 +455,7 @@ inline void antfly_routed_matrix_projection(
         }
         return;
     }
-    const bool fp4 = vector_nvfp4 || p.format == 0u;
+    const bool fp4 = vector_nvfp4 || antfly_routed_format(p) == 0u;
     const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;
     const uint blocks = p.input_width / (fp4 ? 16u : 32u);
     const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;
@@ -496,7 +502,7 @@ inline void antfly_routed_matrix_projection(
             #pragma unroll
             for (uint i = tid; i < 32u * 64u; i += 128u) {
                 const ulong wr = ulong(expert) * p.output_width + column + i / 64u;
-                weight_tile[i] = antfly_routed_weight(values + wr * packed_width, scales + wr * blocks * (p.format == 2u ? 2u : 1u), start + i % 64u, p.format, outer);
+                weight_tile[i] = antfly_routed_weight(values + wr * packed_width, scales + wr * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u), start + i % 64u, antfly_routed_format(p), outer);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

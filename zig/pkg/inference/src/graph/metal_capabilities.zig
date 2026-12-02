@@ -85,6 +85,7 @@ pub fn supportsMetalEagerGraph(op: OpCode) bool {
         .fused_linear_no_bias,
         .fused_linear_no_bias_pair,
         .fused_layer_norm,
+        .fused_layer_norm_backward,
         .fused_rms_norm,
         .fused_gelu,
         .fused_gelu_exact,
@@ -351,11 +352,36 @@ fn metalEagerGraphNodeHasSupportedResidentShape(query: CapabilityQuery) bool {
         .argmax => metalArgmaxHasResidentShape(query),
         .fused_sdpa => metalSdpaHasResidentShape(query),
         .fused_gqa_causal_attention => metalGqaCausalAttentionHasResidentShape(query),
+        .fused_layer_norm_backward => layerNormGradientRows(query.graph, query.node_id) != null,
         .fused_cross_attention => @import("../ops/kernel_descriptor.zig").lower(query.graph, query.node_id) != null,
         .fused_softmax, .fused_log_softmax => metalSoftmaxHasResidentShape(query),
         .convert_dtype => metalConvertDTypeHasResidentShape(query),
         else => true,
     };
+}
+
+/// The two Metal gradient kernels publish one F32 matrix containing dX,
+/// dGamma and dBeta, indexed with unsigned 32-bit shader offsets.
+pub fn layerNormGradientRows(graph: *const Graph, id: NodeId) ?usize {
+    const node = graph.node(id);
+    if (node.op != .fused_layer_norm_backward or node.num_inputs != 4) return null;
+    const dim = node.op.fused_layer_norm_backward.dim;
+    if (dim == 0) return null;
+    for (node.getInputs()) |source| if (source >= graph.nodeCount()) return null;
+    const input = graph.node(node.inputs[0]).output_shape;
+    if (input.dtype != .f32 or input.rank() == 0 or input.dim(input.rank() - 1) != dim or
+        !input.eq(graph.node(node.inputs[3]).output_shape)) return null;
+    for (node.inputs[1..3]) |source| {
+        const shape = graph.node(source).output_shape;
+        if (shape.dtype != .f32 or shape.rank() != 1 or shape.dim(0) != dim) return null;
+    }
+    const elements = std.math.cast(u32, input.numElements() orelse return null) orelse return null;
+    if (elements == 0 or elements % dim != 0) return null;
+    const rows = elements / dim;
+    if (rows > std.math.maxInt(u32) - 2 or dim > std.math.maxInt(u32) / (rows + 2)) return null;
+    const output = node.output_shape;
+    if (output.dtype != .f32 or output.rank() != 2 or output.dim(0) != rows + 2 or output.dim(1) != dim) return null;
+    return rows;
 }
 
 fn metalConvertDTypeHasResidentShape(query: CapabilityQuery) bool {

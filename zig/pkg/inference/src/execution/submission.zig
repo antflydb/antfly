@@ -57,6 +57,7 @@ pub const Scope = struct {
     owns: bool = false,
     foreign: bool = false,
     submit_attempted: bool = false,
+    planned_compute: bool = false,
 
     pub fn begin(backend: *const ops.ComputeBackend) !Scope {
         return beginIfNeeded(backend, true);
@@ -89,6 +90,29 @@ pub const Scope = struct {
     pub fn finish(self: *Scope) !void {
         if (!self.owns) return;
         try self.finishUsing(self.backend.vtable.regions.commands.submitAndWaitFrame.?);
+    }
+
+    pub fn beginDecoder(backend: *const ops.ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool, planned_compute: bool) !Scope {
+        var frame = if (pipelined) try beginPipelined(backend) else try begin(backend);
+        if (!frame.owns) return frame;
+        errdefer frame.deinit();
+        try backend.decoderRuntimeSetActiveFrameRegime(regime);
+        if (planned_compute) frame.planned_compute = try backend.decoderRuntimeBeginPlannedComputeScope();
+        return frame;
+    }
+
+    fn endCompute(self: *Scope) void {
+        if (!self.planned_compute) return;
+        self.planned_compute = false;
+        self.backend.decoderRuntimeEndPlannedComputeScope();
+    }
+
+    /// The caller takes an open frame for submission after the previous
+    /// pipeline step retires. Its encoder belongs to the completed stage.
+    pub fn handoff(self: *Scope) !void {
+        if (!self.owns or self.submit_attempted) return error.InvalidFrameSubmissionOwner;
+        self.endCompute();
+        self.owns = false;
     }
 
     /// Complete an owned frame and retire only its transient activation views.
@@ -124,6 +148,7 @@ pub const Scope = struct {
 
     fn finishUsing(self: *Scope, submit_frame: *const fn (*anyopaque) anyerror!void) !void {
         if (self.submit_attempted) return error.FrameSubmissionAlreadyAttempted;
+        self.endCompute();
         self.submit_attempted = true;
         self.owns = false;
         const commands = self.backend.vtable.regions.commands;
@@ -136,6 +161,7 @@ pub const Scope = struct {
 
     pub fn deinitChecked(self: *Scope) !void {
         if (!self.owns) return;
+        self.endCompute();
         self.owns = false;
         const commands = self.backend.vtable.regions.commands;
         if (commands.hasActiveFrame.?(self.backend.ptr)) try commands.cancelFrame.?(self.backend.ptr);
@@ -159,6 +185,22 @@ test "submission scopes preserve foreign batches unwind encoding and never repla
         cancels: usize = 0,
         released_views: usize = 0,
         detached_views: usize = 0,
+        encoder_open: bool = false,
+        encoder_ends: usize = 0,
+        fail_encoder: bool = false,
+        fn beginEncoder(ptr: *anyopaque) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.fail_encoder) return error.EncoderFailed;
+            try std.testing.expect(self.active and !self.encoder_open);
+            self.encoder_open = true;
+            return true;
+        }
+        fn endEncoder(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(self.active and self.encoder_open);
+            self.encoder_open = false;
+            self.encoder_ends += 1;
+        }
         fn releaseViews(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(!self.active and !self.submitted);
@@ -278,4 +320,25 @@ test "submission scopes preserve foreign batches unwind encoding and never repla
     try pending.wait();
     try std.testing.expectEqual(@as(usize, 4), probe.commits);
     try std.testing.expectEqual(@as(usize, 2), probe.cancels);
+
+    table.regions.decoder.beginPlannedComputeScope = Probe.beginEncoder;
+    table.regions.decoder.endPlannedComputeScope = Probe.endEncoder;
+    probe.fail_encoder = true;
+    try std.testing.expectError(error.EncoderFailed, Scope.beginDecoder(&backend, .prefill, false, true));
+    try std.testing.expect(!probe.active and !probe.encoder_open);
+    probe.fail_encoder = false;
+    var decoder = try Scope.beginDecoder(&backend, .decode, true, true);
+    var nested = try Scope.beginDecoder(&backend, .decode, false, true);
+    try std.testing.expect(!nested.planned_compute and nested.foreign);
+    try std.testing.expectError(error.InvalidFrameSubmissionOwner, nested.handoff());
+    try decoder.handoff();
+    try std.testing.expect(probe.active and !probe.encoder_open);
+    try std.testing.expectError(error.InvalidFrameSubmissionOwner, decoder.handoff());
+    try Probe.cancel(&probe);
+    var terminal = try Scope.beginDecoder(&backend, .prefill, false, true);
+    try terminal.finish();
+    var cancelled = try Scope.beginDecoder(&backend, .decode, false, true);
+    try cancelled.deinitChecked();
+    try std.testing.expect(!probe.active and !probe.encoder_open);
+    try std.testing.expectEqual(@as(usize, 3), probe.encoder_ends);
 }

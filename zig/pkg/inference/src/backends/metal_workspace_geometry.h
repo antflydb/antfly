@@ -107,14 +107,6 @@ static inline int antfly_workspace_geometry_dense_f16kv(
     *out = bytes;
     return 0;
 }
-// One transaction replaces BOTH members, even if only one member is absent.
-// An existing other member still owns its old SDK/root; it earns no reuse
-// credit for the replacement. This predicate grants no allocation authority.
-static inline bool antfly_workspace_geometry_dense_f16kv_replace(
-    size_t capacity, size_t required, bool key_present, bool value_present
-) {
-    return required && (capacity < required || !key_present || !value_present);
-}
 
 // SAME fixed scratch roles reserved by the authored dense causal prefill
 // block. Logical sizes only; concrete device bounds and current roots remain
@@ -127,6 +119,16 @@ enum {
     ANTFLY_PREFILL_HOT_HIDDEN_BASE = 17,
     ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE = 21,
 };
+// Attention output, residual, FFN input and optional block output, in graph slot order.
+static inline void antfly_workspace_direct_block_sizes(
+    size_t attention, size_t hidden, bool block_output, size_t bytes[4]
+) {
+    bytes[0] = attention;
+    bytes[1] = hidden;
+    bytes[2] = hidden;
+    bytes[3] = block_output ? hidden : 0;
+}
+
 typedef struct antfly_metal_prefill_scratch_sizes {
     size_t q_bytes, kv_bytes, direct_hidden_bytes, intermediate_bytes, tail_logits_bytes;
     size_t slots[ANTFLY_PREFILL_SCRATCH_COUNT];
@@ -150,7 +152,7 @@ static inline int antfly_workspace_geometry_prefill_scratch_widths(
         !antfly_workspace_geometry_mul(ffn, sizeof(float), &ffn) ||
         !antfly_workspace_geometry_mul(tail_vocab, sizeof(float), &tail)) return -3;
     const size_t direct = q > h ? q : h;
-    const antfly_metal_prefill_scratch_sizes value = {
+    antfly_metal_prefill_scratch_sizes value = {
         .q_bytes = q, .kv_bytes = kv, .direct_hidden_bytes = direct,
         .intermediate_bytes = ffn, .tail_logits_bytes = tail,
         .slots = { 0, 1, 2, 3, 4, 5,
@@ -162,9 +164,12 @@ static inline int antfly_workspace_geometry_prefill_scratch_widths(
             ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE, ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE + 1,
             ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE + 2, ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE + 3,
             ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE + 4 },
-        .bytes = { q, kv, kv, q, kv, kv, direct, direct, direct, direct, q, tail,
+        .bytes = { q, kv, kv, q, kv, kv, 0, 0, 0, 0, q, tail,
             direct, direct, direct, direct, ffn, ffn, ffn, ffn, ffn },
     };
+    // Dense prepared blocks can publish a hidden-width projection in the
+    // attention slot; the other direct slots always hold hidden-width values.
+    antfly_workspace_direct_block_sizes(direct, h, true, value.bytes + ANTFLY_PREFILL_DIRECT_HIDDEN_BASE);
     *out = value;
     return 0;
 }

@@ -184,6 +184,7 @@ pub const Pool = struct {
     // Cold immutable installed-plan legality; the actual live operation/profile
     // is still attested at every receiving boundary before any backend hook.
     managed_terminal_eligible: bool = false,
+    requires_region_cleanup_epoch: bool = false,
     prepared_backings: std.atomic.Value(bool) = .init(false),
     allocator: std.mem.Allocator,
     accounting: ?*accounting.Ledger = null,
@@ -202,7 +203,7 @@ pub const Pool = struct {
     /// synchronous region. The root grants no primitive Frame credit.
     metal_projection_region_candidate: bool = false,
     coverage_backend: ?ops.ComputeBackend = null,
-    metal_required_deferrals: []const @import("region_schedule.zig").DeferredProducer = &.{},
+    metal_dispatch_requirements: []const @import("region_schedule.zig").DispatchRequirement = &.{},
     cold_coverage_decline: ?@import("owned_coverage.zig").Reason = null,
     payload_coverage: @import("owned_coverage.zig").Coverage = .{ .compatibility = .no_selected_routes },
     route_owner: ?*prepared_routes.PreparedRoutes = null,
@@ -772,7 +773,7 @@ pub const Pool = struct {
             cache.deinitWithCleanup(cleanup);
             self.allocator.destroy(cache);
         }
-        self.allocator.free(self.metal_required_deferrals);
+        self.allocator.free(self.metal_dispatch_requirements);
         for (self.frames.items) |frame| frame.deinitWithCleanup(cleanup);
         self.deinitRegions();
         if (self.selection) |*selected| selected.deinitWithCleanup(cleanup);
@@ -926,9 +927,17 @@ pub const Pool = struct {
             self.region_owner != null or self.regions.len != 0 or self.region_by_node.len != 0 or self.region_runtime_last_use.len != 0 or
             self.region_policy != .select_regions or self.region_execution_profile != .unknown or self.managed_terminal_eligible or
             self.replay_config != null or self.replay_backend != null or self.replay_inputs.len != 0 or self.replay_outputs.len != 0 or self.replay_input_indices.len != 0 or self.replay_kernel_count != 0 or
-            self.literal_store != null or self.host_input_plans.len != 0 or self.device_input_plans.len != 0 or self.storage_requirement != null or self.storage_requirement_bounds.len != 0 or self.host_workspace_allocator != null) return null;
+            self.host_input_plans.len != 0 or self.device_input_plans.len != 0 or self.storage_requirement != null or self.storage_requirement_bounds.len != 0 or self.host_workspace_allocator != null) return null;
         for (self.transfers) |transfer| if (transfer != null) return null;
         for (self.plan.allocations) |allocation| if (allocation.backend != backend.kind()) return null;
+        if (self.literal_store) |store| {
+            // Builder's gradient alternatives can own literal descriptors even
+            // when the entire forward program has no literal operands.
+            if (store.references.load(.acquire) != 1 or store.prepared_backings.load(.acquire)) return null;
+            for (store.literals) |literal| if (literal.node >= reachable.len or reachable[literal.node]) return null;
+            store.release();
+            self.literal_store = null;
+        }
         self.immutable_bindings = try prepared_routes.ImmutableBindings.createSource(self.allocator, immutable_inputs);
         const metal_enabled = @import("build_options").enable_metal;
         var metadata: if (metal_enabled) @import("../ops/metal_compute.zig").MetalCompute.DecoderMetadataScope else struct {} = .{};
@@ -1186,15 +1195,17 @@ pub const Pool = struct {
             };
             const slot = self.plan.slotForNode(input.node_id) orelse return error.InvalidDeviceIngressBinding;
             const count = device.logical.numElements() orelse return error.InvalidDeviceIngressBinding;
-            if ((device.logical.dtype != .f32 and device.logical.dtype != .i32 and device.logical.dtype != .i64) or count <= 0 or !device.logical.eq(slot.desc.shape) or self.hostInputIndex(input.node_id) != null) return error.InvalidDeviceIngressBinding;
+            const dtype = device.logical.dtype;
+            const index_payload = dtype == .i32 or dtype == .i64;
+            if ((dtype != .f32 and dtype != .f16 and !index_payload) or count <= 0 or !device.logical.eq(slot.desc.shape) or self.hostInputIndex(input.node_id) != null) return error.InvalidDeviceIngressBinding;
             var backend_index: ?usize = null;
             for (self.backends, 0..) |backend, index| {
                 const supported = backend.kind() == .cuda or
                     (backend.kind() == .metal and self.metal_frame_dispatch and !self.mixed_frame_dispatch);
-                if (!supported or backend.ptr != device.implementation.context or @as(*const anyopaque, @ptrCast(backend.vtable)) != device.implementation.table) continue;
+                if (!supported or (dtype == .f16 and backend.kind() != .cuda) or backend.ptr != device.implementation.context or @as(*const anyopaque, @ptrCast(backend.vtable)) != device.implementation.table) continue;
                 const functions = backend.vtable.kernels orelse continue;
                 if (!functions.accepts(backend.vtable) or functions.copyPhysicalInput == null or functions.physicalTensorView == null or
-                    (device.logical.dtype != .f32 and functions.copyPhysicalIndexInput == null)) continue;
+                    (index_payload and functions.copyPhysicalIndexInput == null)) continue;
                 backend_index = index;
                 break;
             }
@@ -1625,7 +1636,7 @@ pub const Pool = struct {
         const facts = try self.allocator.alloc(route.Binding, graph.nodeCount());
         defer self.allocator.free(facts);
         for (facts, 0..) |*fact, node| fact.* = selected.binding(self, @intCast(node), selected.inputs.entries);
-        var owned = (try preparation.select(.{ .allocator = self.allocator, .graph = graph, .reachable = reachable, .plan = &self.plan, .backends = self.backends, .node_facts = facts, .execution_profile = self.region_execution_profile })) orelse return;
+        var owned = (try preparation.select(.{ .allocator = self.allocator, .graph = graph, .reachable = reachable, .plan = &self.plan, .backends = self.backends, .node_facts = facts, .dispatch_requirements = (self.root_pool orelse self).metal_dispatch_requirements, .execution_profile = self.region_execution_profile })) orelse return;
         errdefer owned.deinit();
         if (owned.owners.len == 0) {
             // Keep cold readiness watches so legacy slot warming forces a new
@@ -1717,6 +1728,10 @@ pub const Pool = struct {
         self.replay_kernel_count = 0;
         self.replay_decision = .unsupported_graph;
         self.replay_blocker = null;
+        for (self.regions) |region| if (region.owner.requirements.requires_cleanup_epoch) {
+            self.requires_region_cleanup_epoch = true;
+            break;
+        };
         self.managed_terminal_eligible = self.managedTerminalPlanEligible(graph, reachable);
     }
     fn managedTerminalPlanEligible(self: *const Pool, graph: *const Graph, reachable: []const bool) bool {
@@ -2224,7 +2239,7 @@ pub const Frame = struct {
     claim_nonce: u64 = 0,
     retired: bool = false,
     managed_terminal_evidence: @import("backend_operation.zig").TerminalEvidence = .{},
-    private_decoder_drained: bool = false,
+    managed_metal_drained: bool = false,
     stats: Stats = .{},
     scope_backends: usize = 0,
     scope_cleanup: @import("cleanup_context.zig").Context = .{},
@@ -2454,7 +2469,7 @@ pub const Frame = struct {
                     proven = true;
                 };
             };
-            if (!proven and kind == .metal and self.pool.backends.len == 1 and self.private_decoder_drained) proven = true;
+            if (!proven and kind == .metal and self.managed_metal_drained) proven = true;
             if (!proven and kind == .metal and self.pool.backends.len == 1) {
                 const backend = self.pool.backends[0];
                 try self.managed_terminal_evidence.validateTerminal(.{ .context = backend.ptr, .table = backend.vtable });
@@ -2699,14 +2714,35 @@ pub const Frame = struct {
     pub fn finish(self: *Frame) !Stats {
         return self.finishWithCleanup(.{});
     }
+    fn managedMetalDrainTarget(self: *const Frame) ?*const ops.ComputeBackend {
+        const pool = self.pool;
+        if (self.prepared_program and pool.private_decoder_program and pool.backends.len == 1 and pool.backends[0].kind() == .metal)
+            return &pool.backends[0];
+        if (self.scope_backends != pool.backends.len or self.scope_cleanup.operation == null or
+            !pool.metal_frame_dispatch or !pool.requiresManagedExecution() or pool.replay_backend != null or
+            pool.transfers.len != 0 or pool.completeOwnedPayload() == null) return null;
+        const owner = pool.coverage_backend orelse return null;
+        // Imported partitions can register an idle CPU fallback. Only the
+        // attested Metal receiver may own device work in this failed frame.
+        var receiver: ?*const ops.ComputeBackend = null;
+        for (pool.backends) |*backend| switch (backend.kind()) {
+            .native => {},
+            .metal => {
+                if (receiver != null or backend.ptr != owner.ptr or backend.vtable != owner.vtable) return null;
+                receiver = backend;
+            },
+            else => return null,
+        };
+        return receiver;
+    }
     pub fn finishWithCleanup(self: *Frame, cleanup: @import("cleanup_context.zig").Context) !Stats {
         if (comptime @import("build_options").enable_metal) {
-            if (self.retired and self.prepared_program and self.pool.private_decoder_program and self.pool.backends.len == 1 and self.pool.backends[0].kind() == .metal) {
+            if (self.retired) if (self.managedMetalDrainTarget()) |backend| {
                 const operation = self.scope_cleanup.operation orelse return error.PhysicalCompletionUnavailable;
                 const graph = self.pool.coverage_graph orelse return error.PhysicalCompletionUnavailable;
-                try @import("../ops/metal_compute.zig").MetalCompute.drainPrivateDecoderFrame(&self.pool.backends[0], graph, operation);
-                self.private_decoder_drained = true;
-            }
+                try @import("../ops/metal_compute.zig").MetalCompute.drainManagedFrame(backend, graph, operation);
+                self.managed_metal_drained = true;
+            };
         }
         try self.releaseRegionClaimsChecked();
         if (self.prepared_program) {
@@ -4024,10 +4060,14 @@ const TestHostIngress = struct {
     compute: *anyopaque,
     slot: route.OutputSlot,
     staging: []u8,
+    fn physicalView(ctx: *anyopaque, request: ops.physical_storage.View) !?CT {
+        return native.physicalTensorViewForTestTable(ctx, request, &table);
+    }
     const test_kernels: ops.KernelBackend = blk: {
         var value = native.vtable_impl.kernels.?.*;
         value.implementation_table = null;
         value.acceptsImplementation = null;
+        value.physicalTensorView = physicalView;
         value.hostInputRequirements = requirement;
         value.createHostInput = create;
         break :blk value;
@@ -4289,10 +4329,14 @@ const RegionFrameFixture = struct {
     fn policy(_: *anyopaque) !?u64 {
         return 11;
     }
+    fn physicalView(ctx: *anyopaque, request: ops.physical_storage.View) !?CT {
+        return native.physicalTensorViewForTestTable(ctx, request, &test_backend_table);
+    }
     const test_kernels = blk: {
         var value = native.vtable_impl.kernels.?.*;
         value.implementation_table = null;
         value.acceptsImplementation = null;
+        value.physicalTensorView = physicalView;
         value.regionPolicyKey = policy;
         break :blk value;
     };
@@ -4387,6 +4431,10 @@ const RegionFrameFixture = struct {
         fixture.ready = false; // queued eviction cannot revoke admitted pins
         var bound = try frame.executeRegion(&regions[0], &.{}, &.{});
         defer bound.deinit();
+        const view_request = ops.physical_storage.View{ .storage = frame.storages[0].?, .shape = &.{4} };
+        try std.testing.expectError(error.ForeignPhysicalExecutionScope, native.vtable_impl.kernels.?.physicalTensorView.?(cb.ptr, view_request));
+        try std.testing.expectError(error.ForeignPhysicalExecutionScope, TestHostIngress.physicalView(cb.ptr, view_request));
+        try std.testing.expectError(error.ForeignPhysicalExecutionScope, physicalView(&fixture, view_request));
         const held = try bound.take(0);
         var held_live = true;
         defer if (held_live) cb.free(held);

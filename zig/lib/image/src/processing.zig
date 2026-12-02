@@ -914,10 +914,70 @@ pub const PillowResizeCache = struct {
     }
 };
 
+/// Return the quantized RGB samples of the Pillow bicubic filter for clients
+/// that normalize directly into another tensor layout.
+pub fn resizePillowRgb8(allocator: std.mem.Allocator, img: ImageU8, width: usize, height: usize) ![]u8 {
+    try img.validate();
+    if (width == 0 or height == 0) return error.InvalidImageDimensions;
+    const pixels = try std.math.mul(usize, width, height);
+    const result = try allocator.alloc(u8, try std.math.mul(usize, pixels, 3));
+    errdefer allocator.free(result);
+    const RgbRows = struct {
+        output: []u8,
+        width: usize,
+
+        pub fn writeRow(self: @This(), y: usize, row: []const u8, channels: usize) void {
+            const target = self.output[y * self.width * 3 ..][0 .. self.width * 3];
+            if (channels == 3) return @memcpy(target, row);
+            for (0..self.width) |x| target[x * 3 ..][0..3].* = row[x * 4 ..][0..3].*;
+        }
+    };
+    try resizePillowRgb8Rows(allocator, img, width, height, RgbRows{ .output = result, .width = width });
+    return result;
+}
+
+/// Deliver the quantized Pillow samples one row at a time. An identity resize
+/// borrows the original RGB/RGBA row (alpha is ignored by RGB consumers).
+pub fn resizePillowRgb8Rows(allocator: std.mem.Allocator, img: ImageU8, width: usize, height: usize, sink: anytype) !void {
+    try img.validate();
+    if (width == 0 or height == 0) return error.InvalidImageDimensions;
+    var view = img;
+    view.row_stride_bytes = try img.rowStride();
+    if (width == img.width and height == img.height) {
+        const n = width * img.channels();
+        for (0..height) |y| {
+            try @import("image_work_control").check();
+            sink.writeRow(y, img.data[y * view.row_stride_bytes ..][0..n], img.channels());
+        }
+        return;
+    }
+    const row = try allocator.alloc(u8, try std.math.mul(usize, width, 3));
+    defer allocator.free(row);
+    if (try solidRgb(view)) |rgb| {
+        for (0..width) |x| row[x * 3 ..][0..3].* = rgb;
+        for (0..height) |y| {
+            try @import("image_work_control").check();
+            sink.writeRow(y, row, 3);
+        }
+    } else {
+        var cache = PillowResizeCache{};
+        defer cache.deinit();
+        try preprocessDecodedRectPillowBicubic(allocator, view, .{ .row = row, .sink = sink }, width, height, undefined, undefined, undefined, .pillow_bicubic, &cache);
+    }
+}
+
+pub fn normalizationTable(mean: [3]f32, std_dev: [3]f32, rescale_factor: f32) [3][256]f32 {
+    var table: [3][256]f32 = undefined;
+    for (&table, 0..) |*channel, c| {
+        for (channel, 0..) |*value, byte| value.* = normalizeSample(@floatFromInt(byte), mean[c], std_dev[c], rescale_factor);
+    }
+    return table;
+}
+
 fn preprocessDecodedRectPillowBicubic(
     allocator: std.mem.Allocator,
     img: ImageU8,
-    result: []f32,
+    result: anytype,
     target_width: usize,
     target_height: usize,
     mean: [3]f32,
@@ -973,24 +1033,34 @@ fn preprocessDecodedRectPillowBicubic(
                     @max(accum >> @as(@Vector(8, u5), @splat(@intCast(vertical_axis.precision_bits))), @as(Vec, @splat(0))),
                     @as(Vec, @splat(255)),
                 );
-                inline for (0..8) |lane| {
-                    const channel = (byte_x + lane) % 3;
-                    const x = (byte_x + lane) / 3;
-                    const sample: f32 = @floatFromInt(clipped[lane]);
-                    result[channel * target_height * target_width + target_y * target_width + x] =
-                        normalizeSample(sample, mean[channel], std_dev[channel], rescale_factor);
+                if (@TypeOf(result) != []f32) {
+                    const bytes: @Vector(8, u8) = @intCast(clipped);
+                    result.row[byte_x..][0..8].* = bytes;
+                } else {
+                    inline for (0..8) |lane| {
+                        const channel = (byte_x + lane) % 3;
+                        const x = (byte_x + lane) / 3;
+                        const sample: f32 = @floatFromInt(clipped[lane]);
+                        result[channel * target_height * target_width + target_y * target_width + x] =
+                            normalizeSample(sample, mean[channel], std_dev[channel], rescale_factor);
+                    }
                 }
             }
         }
         while (byte_x < row_bytes) : (byte_x += 1) {
             var value: i64 = @as(i64, 1) << (vertical_axis.precision_bits - 1);
             for (weights, 0..) |weight, offset| value += @as(i64, horizontal[((start + offset) & row_mask) * row_bytes + byte_x]) * weight;
-            const channel = byte_x % 3;
-            const x = byte_x / 3;
-            const sample: f32 = @floatFromInt(clipPillowAccumulator(value, vertical_axis.precision_bits));
-            result[channel * target_height * target_width + target_y * target_width + x] =
-                normalizeSample(sample, mean[channel], std_dev[channel], rescale_factor);
+            const byte = clipPillowAccumulator(value, vertical_axis.precision_bits);
+            if (@TypeOf(result) != []f32) {
+                result.row[byte_x] = byte;
+            } else {
+                const channel = byte_x % 3;
+                const x = byte_x / 3;
+                result[channel * target_height * target_width + target_y * target_width + x] =
+                    normalizeSample(@floatFromInt(byte), mean[channel], std_dev[channel], rescale_factor);
+            }
         }
+        if (@TypeOf(result) != []f32) result.sink.writeRow(target_y, result.row, 3);
     }
 }
 

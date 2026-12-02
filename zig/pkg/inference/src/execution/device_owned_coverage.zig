@@ -246,7 +246,6 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
     const service = services(target) orelse return .{ .compatibility = .execution_path };
     const authority = metadata orelse return .{ .compatibility = .execution_path };
     authority.validate(.{ .implementation = .{ .context = target.ptr, .table = target.vtable }, .program = pool.coverage_graph, .mode = .metadata }) catch return .{ .compatibility = .execution_path };
-    if (target.kind() == .metal and !@import("../graph/metal_partition_executor.zig").ownedFramePolicyAvailable()) return .{ .compatibility = .execution_path };
     const selected = if (pool.selection) |*value| value else return .{ .compatibility = .no_selected_routes };
     const graph = pool.coverage_graph orelse return .{ .compatibility = .execution_path };
     const reachable = pool.coverage_reachable orelse return .{ .compatibility = .execution_path };
@@ -255,13 +254,7 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
         .metal => pool.metal_frame_dispatch,
         else => false,
     }) or reachable.len != graph.nodeCount() or pool.plan.node_slots.len != graph.nodeCount() or graph.outputs.items.len == 0) return .{ .compatibility = .execution_path };
-    if (target.kind() == .metal) {
-        for ((pool.root_pool orelse pool).metal_required_deferrals) |required| {
-            const installed = pool.regionForNode(required.producer) orelse return .{ .compatibility = .deferred_producer };
-            if (pool.regionForNode(required.consumer) != installed)
-                return .{ .compatibility = .deferred_producer };
-        }
-    }
+    if (service.frameDecline) |decline| if (decline(pool, target, graph)) |reason| return .{ .compatibility = reason };
     const mixed = pool.mixed_frame_dispatch;
     if (mixed) {
         if (!pool.attestsOwnedTransfers(reachable)) return .{ .compatibility = .transfer };

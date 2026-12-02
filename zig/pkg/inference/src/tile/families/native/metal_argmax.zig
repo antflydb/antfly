@@ -81,11 +81,22 @@ pub const source_2 =
         \\    termite_argmax_partial_tree(sh_vals, sh_ids, tid, tg_size);
         \\    if (tid == 0u) { partial_values[block] = sh_vals[0]; partial_ids[block] = sh_ids[0]; }
         \\}
-        \\kernel void termite_lighton_batch_argmax_reduce(device const float *partial_values [[buffer(0)]], device const uint *partial_ids [[buffer(1)]], device uint *output [[buffer(2)]], constant uint &partial_count [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
-        \\    output += gid;
-        \\    partial_values += size_t(gid) * partial_count;
-        \\    partial_ids += size_t(gid) * partial_count;
-        \\{{argmax_partial_merge}}
+        \\kernel void termite_lighton_batch_argmax_reduce(device const float *partial_values [[buffer(0)]], device const uint *partial_ids [[buffer(1)]], device uint *output [[buffer(2)]], constant uint &partial_count [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
+        \\    partial_values += size_t(row) * partial_count;
+        \\    partial_ids += size_t(row) * partial_count;
+        \\    float best = -INFINITY;
+        \\    uint best_idx = 0xffffffffu;
+        \\    for (uint i = lane; i < partial_count; i += 32u) {
+        \\        float value = partial_values[i];
+        \\        uint idx = partial_ids[i];
+        \\        if (value > best || (value == best && idx < best_idx)) { best = value; best_idx = idx; }
+        \\    }
+        \\    for (ushort distance = 16u; distance != 0u; distance >>= 1u) {
+        \\        float other = simd_shuffle_down(best, distance);
+        \\        uint idx = simd_shuffle_down(best_idx, distance);
+        \\        if (lane < distance && (other > best || (other == best && idx < best_idx))) { best = other; best_idx = idx; }
+        \\    }
+        \\    if (lane == 0u) output[row] = best_idx == 0xffffffffu ? 0u : best_idx;
         \\}
         \\
     , metal_phases.phases));

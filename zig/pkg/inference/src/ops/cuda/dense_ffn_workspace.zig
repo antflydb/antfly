@@ -18,6 +18,81 @@
 const std = @import("std");
 const storage = @import("../../execution/prepared_storage_admission.zig");
 
+pub const GateUp = enum {
+    separate_bf16,
+    joined_bf16,
+    joined_f32,
+
+    pub fn scratchBytes(self: GateUp, rows: usize, hidden: usize, intermediate: usize) !usize {
+        if (self == .separate_bf16) return (try Layout.init(rows, hidden, intermediate, 0)).scratch_bytes;
+        return (try self.joined(rows, intermediate)).bytes;
+    }
+
+    pub fn joined(self: GateUp, rows: usize, intermediate: usize) !struct { projection: usize, activation: @import("buffer.zig").ByteSpan, bytes: usize } {
+        if (rows == 0 or intermediate == 0 or self == .separate_bf16) return error.InvalidShape;
+        const elements = try std.math.mul(usize, rows, intermediate);
+        const projection = try std.math.mul(usize, elements, 2 * @sizeOf(f32));
+        var bytes = projection;
+        const activation = try @import("buffer.zig").ByteSpan.append(&bytes, try std.math.mul(usize, elements, if (self == .joined_bf16) @as(usize, 2) else 4), Layout.alignment);
+        return .{ .projection = projection, .activation = activation, .bytes = bytes };
+    }
+};
+
+/// The ordinary projection writes F32 before GELU narrows its result. The
+/// fused projection reads the narrowed input and writes GELU directly. The
+/// final biased projection, if needed, can overwrite the expired F32 plane.
+pub const GeluWorkspace = struct {
+    const buffer = @import("buffer.zig");
+    const Span = buffer.ByteSpan;
+    normalized: Span,
+    projected: Span,
+    activated: Span,
+    biased: Span,
+    bytes: usize,
+
+    pub fn init(elements: usize, wide_elements: usize, fused_up: bool, separate_bias_output: bool) !GeluWorkspace {
+        if (elements == 0 or wide_elements == 0) return error.InvalidShape;
+        const narrow = try std.math.mul(usize, elements, @sizeOf(u16));
+        const wide = try std.math.mul(usize, wide_elements, @sizeOf(u16));
+        const projection = if (fused_up) 0 else try std.math.mul(usize, wide_elements, @sizeOf(f32));
+        const bias_output = if (separate_bias_output) try std.math.mul(usize, elements, @sizeOf(f32)) else 0;
+        const banks = try buffer.WorkspaceLayout(2).init(if (fused_up)
+            .{ @max(narrow, bias_output), wide }
+        else
+            .{ @max(narrow, wide), @max(projection, bias_output) });
+        return .{
+            .normalized = .{ .offset = banks.spans[0].offset, .bytes = narrow },
+            .activated = .{ .offset = banks.spans[@intFromBool(fused_up)].offset, .bytes = wide },
+            .projected = .{ .offset = banks.spans[1].offset, .bytes = projection },
+            .biased = .{ .offset = banks.spans[@intFromBool(!fused_up)].offset, .bytes = bias_output },
+            .bytes = banks.bytes,
+        };
+    }
+};
+
+test "GELU command workspace reuses only nonoverlapping projection lifetimes" {
+    for ([_]bool{ false, true }) |fused| {
+        const plan = try GeluWorkspace.init(17, 68, fused, true);
+        try std.testing.expectEqual(@as(usize, 34), plan.normalized.bytes);
+        try std.testing.expectEqual(@as(usize, 136), plan.activated.bytes);
+        try std.testing.expectEqual(@as(usize, 68), plan.biased.bytes);
+        try std.testing.expect(plan.activated.offset != plan.biased.offset);
+        if (fused) {
+            try std.testing.expectEqual(@as(usize, 0), plan.projected.bytes);
+            try std.testing.expect(plan.normalized.offset != plan.activated.offset);
+        } else {
+            try std.testing.expectEqual(@as(usize, 272), plan.projected.bytes);
+            try std.testing.expectEqual(plan.normalized.offset, plan.activated.offset);
+            try std.testing.expectEqual(plan.projected.offset, plan.biased.offset);
+        }
+        for ([_]GeluWorkspace.Span{ plan.normalized, plan.activated, plan.projected, plan.biased }) |span| {
+            try std.testing.expect(span.offset + span.bytes <= plan.bytes);
+            try std.testing.expectEqual(@as(usize, 0), span.offset % @import("buffer.zig").DeviceBuffer.allocation_alignment);
+        }
+    }
+    try std.testing.expectError(error.Overflow, GeluWorkspace.init(std.math.maxInt(usize), 1, true, false));
+}
+
 pub const Layout = struct {
     rows: usize,
     hidden: usize,
@@ -34,6 +109,14 @@ pub const Layout = struct {
         return (try std.math.add(usize, bytes, alignment - 1)) & ~@as(usize, alignment - 1);
     }
     pub fn init(rows: usize, hidden: usize, intermediate: usize, vendor_bytes: usize) !Layout {
+        return initStorage(rows, hidden, intermediate, vendor_bytes, .f32);
+    }
+
+    pub fn initCompact(rows: usize, hidden: usize, intermediate: usize) !Layout {
+        return initStorage(rows, hidden, intermediate, 0, .bf16);
+    }
+
+    fn initStorage(rows: usize, hidden: usize, intermediate: usize, vendor_bytes: usize, comptime intermediate_storage: enum { f32, bf16 }) !Layout {
         if (rows == 0 or rows > 8192 or hidden == 0 or intermediate == 0 or hidden > std.math.maxInt(u32) or intermediate > std.math.maxInt(u32)) return error.InvalidShape;
         const narrow = try std.math.mul(usize, rows, hidden);
         const wide = try std.math.mul(usize, rows, intermediate);
@@ -41,9 +124,13 @@ pub const Layout = struct {
         // Normalized BF16 dies after gate AND up; activated BF16 is then
         // written on that same stream. Gate/up remain distinct through SiLU.
         const activation = try alignBytes(try std.math.mul(usize, @max(narrow, wide), 2));
-        const plane = try alignBytes(try std.math.mul(usize, wide, 4));
-        const up = try std.math.add(usize, activation, plane);
-        return .{ .rows = rows, .hidden = hidden, .intermediate = intermediate, .gate_offset = activation, .up_offset = up, .scratch_bytes = try std.math.add(usize, up, plane), .output_bytes = try alignBytes(try std.math.mul(usize, narrow, 4)), .vendor_bytes = try alignBytes(vendor_bytes), .vendor_workspace_bytes = vendor_bytes };
+        const gate_bytes = switch (intermediate_storage) {
+            .f32 => try alignBytes(try std.math.mul(usize, wide, @sizeOf(f32))),
+            .bf16 => try alignBytes(try std.math.mul(usize, @max(narrow, wide), @sizeOf(u16))),
+        };
+        const up_bytes = if (intermediate_storage == .f32) gate_bytes else try alignBytes(try std.math.mul(usize, wide, @sizeOf(u16)));
+        const up = try std.math.add(usize, activation, gate_bytes);
+        return .{ .rows = rows, .hidden = hidden, .intermediate = intermediate, .gate_offset = activation, .up_offset = up, .scratch_bytes = try std.math.add(usize, up, up_bytes), .output_bytes = try alignBytes(try std.math.mul(usize, narrow, 4)), .vendor_bytes = try alignBytes(vendor_bytes), .vendor_workspace_bytes = vendor_bytes };
     }
     pub fn requirements(self: Layout, builder: *storage.Builder) !void {
         try builder.append(.{ .backend = .cuda, .class = .workspace, .bytes = self.scratch_bytes });
@@ -66,6 +153,11 @@ test "dense FFN layout derives original lifetimes and checked physical banks" {
     try std.testing.expect(small.gate_offset >= 2 * 3584);
     try std.testing.expect(small.up_offset >= small.gate_offset + 4 * 3584);
     try std.testing.expect(small.scratch_bytes >= small.up_offset + 4 * 3584);
+    const compact = try Layout.initCompact(1, 1024, 3584);
+    try std.testing.expectEqual(@as(usize, 3 * 3584 * @sizeOf(u16)), compact.scratch_bytes);
+    try std.testing.expectEqual(compact.output_bytes, small.output_bytes);
+    const compact_narrow = try Layout.initCompact(1, 1024, 512);
+    try std.testing.expect(compact_narrow.up_offset - compact_narrow.gate_offset >= 1024 * @sizeOf(u16));
     const vendor = try Layout.init(1, 1024, 3584, 9);
     try std.testing.expectEqual(@as(usize, 256), vendor.vendor_bytes);
     try std.testing.expectEqual(@as(usize, 9), vendor.vendor_workspace_bytes);

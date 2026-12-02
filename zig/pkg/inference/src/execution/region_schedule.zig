@@ -19,7 +19,123 @@ const std = @import("std");
 const ml = @import("ml");
 const region = @import("region_route.zig");
 const NodeId = ml.graph.NodeId;
-pub const DeferredProducer = struct { producer: NodeId, consumer: NodeId };
+pub const DispatchRequirement = union(enum) {
+    shared_region: struct { producer: NodeId, consumer: NodeId },
+    standalone_linear: NodeId,
+    adapter_gradient: @import("metal_adapter_gradient.zig").Plan,
+    training_ffn: @import("metal_training_ffn.zig").Plan,
+    qkv: Qkv,
+    adapter: Adapter,
+    adapter_norm: ResidualNorm,
+
+    ple_residual: Ple,
+    dense_pair: Pair,
+    standalone_rms: Rms,
+    functional_attention: NodeId,
+    pub const Pair = struct { input: NodeId, weights: [2]NodeId, outputs: [2]NodeId };
+    pub const Rms = struct { node: NodeId, input: NodeId, weight: NodeId, rows: usize, dim: usize, eps: f32 };
+    pub const Ple = struct {
+        gate_id: NodeId,
+        activation_id: NodeId,
+        multiply_id: NodeId,
+        projection_id: NodeId,
+        post_norm_id: NodeId,
+        add_id: NodeId,
+        hidden_id: NodeId,
+        ple_id: NodeId,
+        gate_weight_id: NodeId,
+        projection_weight_id: NodeId,
+        post_norm_weight_id: NodeId,
+        rows: usize,
+        hidden_size: usize,
+        ple_hidden_size: usize,
+        eps: f32,
+        activation: @import("../ops/ops.zig").DecoderRuntimeActivationKind,
+
+        pub fn norm(self: Ple) RmsResidual {
+            return .{ .operands = .{ self.projection_id, self.post_norm_weight_id, self.hidden_id }, .normalized = self.post_norm_id, .output = self.add_id, .rows = self.rows, .dim = self.hidden_size, .eps = self.eps };
+        }
+        pub fn elidedNodeCount(_: Ple) u64 {
+            return 5;
+        }
+    };
+    pub const RmsResidual = struct {
+        operands: [3]NodeId,
+        normalized: NodeId,
+        output: NodeId,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    };
+
+    pub const ResidualNorm = struct {
+        operands: [4]NodeId,
+        sum: NodeId,
+        output: NodeId,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        decomposition: ?Decomposition = null,
+
+        pub const Decomposition = struct {
+            // Mean, broadcast, subtraction, square, variance, epsilon-add,
+            // sqrt/rsqrt, broadcast, normalize and scale by gamma.
+            nodes: [10]NodeId,
+            epsilon: NodeId,
+        };
+
+        pub fn covers(self: ResidualNorm, id: NodeId) bool {
+            if (self.sum == id or self.output == id) return true;
+            const series = self.decomposition orelse return false;
+            return std.mem.indexOfScalar(NodeId, &series.nodes, id) != null;
+        }
+    };
+
+    /// The ordinary adapter dispatch consumes A and B in checkpoint order,
+    /// even when dot_general represents their transposes explicitly.
+    pub const Adapter = struct {
+        input: NodeId,
+        base: NodeId,
+        weights: [2]NodeId,
+        transposes: [2]?NodeId,
+        mask: ?NodeId,
+        masked: ?NodeId,
+        after_a: NodeId,
+        after_b: NodeId,
+        scaled: NodeId,
+        output: NodeId,
+        literal: NodeId,
+        coefficient: f32,
+        rows: usize,
+        width: usize,
+        rank: usize,
+        columns: usize,
+
+        pub fn covers(self: Adapter, id: NodeId) bool {
+            return self.masked == id or self.after_a == id or self.after_b == id or self.scaled == id or self.output == id or
+                self.transposes[0] == id or self.transposes[1] == id;
+        }
+    };
+
+    pub const Qkv = struct {
+        input: NodeId,
+        weights: [3]NodeId,
+        outputs: [3]NodeId,
+        /// The ordinary multi-row RMS + QKV region issues one RMS rows
+        /// dispatch followed by the grouped projections. Its normalized
+        /// activation must have its own assigned output until QKV consumes it.
+        normalization: ?Rms = null,
+        // Concatenations and the joined projection disappear only when the same
+        // callback publishes all three slices.
+        intermediates: ?[3]NodeId = null,
+
+        pub fn covers(self: Qkv, node: NodeId) bool {
+            if (std.mem.indexOfScalar(NodeId, &self.outputs, node) != null) return true;
+            const joined = self.intermediates orelse return false;
+            return std.mem.indexOfScalar(NodeId, &joined, node) != null;
+        }
+    };
+};
 const none = std.math.maxInt(usize);
 
 /// Lazily compute graph-order facts once for all participating partitions.
@@ -140,11 +256,8 @@ pub fn reachableUseCount(graph: *const ml.graph.Graph, node_id: NodeId, reachabl
     return count;
 }
 
-/// Per-node count of reachable consumers, capped at 2 (callers only need to tell
-/// "exactly one consumer" from "more than one"). Built once in O(edges) so the
-/// per-node execution loop can answer the deferral use-count query in O(1)
-/// instead of an O(nodes) `reachableUseCount` scan per candidate — the fix for
-/// the O(nodes^2) term on the hot path. Caller owns the returned slice.
+/// Shared O(edges) pass for both single-consumer deferral and fused regions.
+/// One byte per node covers the internal fan-out of the supported regions.
 pub fn computeReachableUseCountsCapped(allocator: std.mem.Allocator, graph: *const ml.graph.Graph, reachable: []const bool) ![]u8 {
     const counts = try allocator.alloc(u8, graph.nodeCount());
     @memset(counts, 0);
@@ -155,10 +268,21 @@ pub fn computeReachableUseCountsCapped(allocator: std.mem.Allocator, graph: *con
         for (graph.node(candidate).getInputs()) |input_id| {
             if (input_id == ml.graph.null_node or input_id >= graph.nodeCount()) continue;
             const input_index: usize = @intCast(input_id);
-            if (counts[input_index] < 2) counts[input_index] += 1;
+            counts[input_index] +|= 1;
         }
     }
     return counts;
+}
+
+/// A node needs an independent output when a reachable consumer lies outside
+/// the region or the caller requested the value. Saturation preserves it.
+pub fn regionValueEscapes(graph: *const ml.graph.Graph, uses: []const u8, covered: []const NodeId, id: NodeId) bool {
+    if (uses[id] == std.math.maxInt(u8) or std.mem.indexOfScalar(NodeId, graph.outputs.items, id) != null) return true;
+    var internal: usize = 0;
+    for (covered) |member| for (graph.node(member).getInputs()) |source| {
+        internal += @intFromBool(source == id);
+    };
+    return uses[id] != internal;
 }
 
 /// True when `node_id` has exactly one reachable consumer. Uses the precomputed
@@ -316,6 +440,28 @@ test "frozen region boundary proof preserves independent packed outputs and adva
     owner.input_nodes = &.{input};
     try std.testing.expectError(error.OverlappingRegionBoundary, validateBoundaries(a, &graph, &.{ &owner, &owner }));
     try std.testing.expectError(error.InvalidRegionOrder, firstUseOverrides(a, &graph, &.{ input, right, left }, &.{&owner}));
+}
+
+test "region outputs follow external uses including repeated operands and requested intermediates" {
+    const a = std.testing.allocator;
+    var graph = ml.graph.Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const input = try builder.parameter("input", ml.graph.Shape.init(.f32, &.{4}));
+    const activation = try builder.neg(input);
+    const pair = try builder.add(activation, activation);
+    const tail = try builder.mul(pair, activation);
+    _ = try builder.neg(activation);
+    try graph.markOutput(pair);
+    try graph.markOutput(tail);
+    const reachable = try @import("../graph/interpreter.zig").computeReachable(a, &graph);
+    defer a.free(reachable);
+    const uses = try computeReachableUseCountsCapped(a, &graph, reachable);
+    defer a.free(uses);
+    try std.testing.expectEqual(@as(u8, 3), uses[activation]);
+    try std.testing.expect(!regionValueEscapes(&graph, uses, &.{ activation, pair, tail }, activation));
+    try std.testing.expect(regionValueEscapes(&graph, uses, &.{ activation, pair }, activation));
+    try std.testing.expect(regionValueEscapes(&graph, uses, &.{ activation, pair, tail }, pair));
 }
 
 test "region partition membership follows interleaved submission order" {

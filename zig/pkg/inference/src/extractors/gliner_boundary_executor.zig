@@ -1819,27 +1819,50 @@ test "CUDA boundary managed Multi-Decide batches windows and recovers after canc
     defer watchdog.destroy();
     try watchdog.start(std.testing.io);
     const Cancel = struct {
-        cancelled: bool = false,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        owner_thread: std.Thread.Id,
         session: @TypeOf(session),
         after_kernel_launch: ?usize = null,
         fn check(raw: ?*anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.cancelled) return error.Cancelled;
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            // The watchdog may poll on another thread. Only the request owner
+            // can sample a running backend's non-atomic launch counters.
+            if (std.Thread.getCurrentId() != self.owner_thread) return;
             if (comptime factory.CudaRuntimeStats != void) {
                 if (self.after_kernel_launch) |limit| {
-                    if (factory.getCudaRuntimeStats(self.session).?.kernel_launches >= limit) return error.Cancelled;
+                    if (factory.getCudaRuntimeStats(self.session).?.kernel_launches >= limit) {
+                        self.cancelled.store(true, .release);
+                        return error.Cancelled;
+                    }
                 }
             }
         }
     };
-    var cancellation = Cancel{ .session = session };
-    const control = Control{ .ptr = &cancellation, .check_fn = Cancel.check, .hard_cancellation = watchdog.boundary(), .deadline_ns = @import("antfly_platform").time.monotonicNs() + 180 * std.time.ns_per_s };
+    var cancellation = Cancel{ .session = session, .owner_thread = std.Thread.getCurrentId() };
+    const control = Control{ .ptr = &cancellation, .check_fn = Cancel.check, .hard_cancellation = watchdog.boundary(), .cancellation_grace_ns = 5 * std.time.ns_per_s };
     var bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = a, .limit = 256 * 1024 * 1024 };
     defer std.debug.assert(bounded.live == 0);
     const scratch = bounded.allocator();
-    var managed = try compute_provider.acquire(session, scratch, null, control);
-    defer managed.deinit();
-    const options = Options{ .identity = identity, .control = control };
+    const RequestRunner = struct {
+        session: @TypeOf(session),
+        allocator: Allocator,
+        config: *const model.Config,
+        tokenizer: Tokenizer,
+        control: Control,
+
+        fn run(self: @This(), request: *const wire.Request, policy: Options) ![]u8 {
+            var active = self.control;
+            active.deadline_ns = @import("antfly_platform").time.monotonicNs() + 180 * std.time.ns_per_s;
+            var managed = try compute_provider.acquire(self.session, self.allocator, null, active);
+            defer managed.deinit();
+            var options = policy;
+            options.control = active;
+            return executeDevice(&managed.backend, self.allocator, self.config, self.tokenizer, request, options);
+        }
+    };
+    const runner = RequestRunner{ .session = session, .allocator = scratch, .config = &config, .tokenizer = tokenizer.tokenizer(), .control = control };
+    const options = Options{ .identity = identity };
     for ([_]usize{ 0, 2, 8, 32 }) |window_count| {
         var texts = [_][]const u8{
             "Please refund the duplicate charge. I do not need technical help.",
@@ -1871,12 +1894,12 @@ test "CUDA boundary managed Multi-Decide batches windows and recovers after canc
         if (window_count != 0) for (request.items) |*item| {
             item.options.long_document = .{ .mode = .window, .window_words = 8, .overlap_words = 2, .max_windows = 32 };
         };
-        const batched = try executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options);
+        const batched = try runner.run(&request, options);
         defer scratch.free(batched);
         var serial_options = options;
         serial_options.engine.limits.max_batch = 1;
         serial_options.long_document.window_batch_size = 1;
-        const serial = try executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, serial_options);
+        const serial = try runner.run(&request, serial_options);
         defer scratch.free(serial);
         const expected = try std.json.parseFromSlice(std.json.Value, scratch, serial, .{});
         defer expected.deinit();
@@ -1898,16 +1921,17 @@ test "CUDA boundary managed Multi-Decide batches windows and recovers after canc
                 try std.testing.expectApproxEqAbs(label.object.get("score").?.float, other.object.get("score").?.float, 5e-4);
             }
         }
-        cancellation.cancelled = true;
-        try std.testing.expectError(error.Cancelled, executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options));
-        cancellation.cancelled = false;
+        cancellation.cancelled.store(true, .release);
+        try std.testing.expectError(error.Cancelled, runner.run(&request, options));
+        cancellation.cancelled.store(false, .release);
         if (comptime factory.CudaRuntimeStats != void) {
             const before = factory.getCudaRuntimeStats(session).?.kernel_launches;
             cancellation.after_kernel_launch = before + 8;
-            try std.testing.expectError(error.Cancelled, executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options));
+            try std.testing.expectError(error.Cancelled, runner.run(&request, options));
             try std.testing.expect(factory.getCudaRuntimeStats(session).?.kernel_launches >= before + 8);
             cancellation.after_kernel_launch = null;
-            const recovered = try executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options);
+            cancellation.cancelled.store(false, .release);
+            const recovered = try runner.run(&request, options);
             defer scratch.free(recovered);
             try std.testing.expectEqualStrings(batched, recovered);
         }

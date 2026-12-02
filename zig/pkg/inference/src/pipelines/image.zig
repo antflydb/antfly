@@ -1313,6 +1313,16 @@ pub fn preprocessDecodedRectWithResample(
     return shared.preprocessDecodedRectWithResample(allocator, toSharedImage(img), target_width, target_height, mean, std_dev, resample);
 }
 
+pub fn resizePillowRgb8(allocator: std.mem.Allocator, img: Image, width: usize, height: usize) ![]u8 {
+    return shared.resizePillowRgb8(allocator, toSharedImage(img), width, height);
+}
+
+pub fn resizePillowRgb8Rows(allocator: std.mem.Allocator, img: Image, width: usize, height: usize, sink: anytype) !void {
+    return shared.resizePillowRgb8Rows(allocator, toSharedImage(img), width, height, sink);
+}
+
+pub const normalizationTable = shared.normalizationTable;
+
 pub fn preprocessDecodedRectScaledWithResample(
     allocator: std.mem.Allocator,
     img: Image,

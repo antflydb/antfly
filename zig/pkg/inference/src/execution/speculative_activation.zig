@@ -339,6 +339,13 @@ pub const State = struct {
         });
         return evictions;
     }
+    /// Seed the draft from the target's published prefill row when it has
+    /// the requested representation. Recompute only when no such row exists.
+    pub fn seedFromPrefill(self: *State, target: decoder_forward.Runtime, prompt: []const i64, hidden: ?ops.CT, rows: usize, source: decoder_forward.HiddenSource, resident: bool, draft: *const ComputeBackend) !void {
+        if (hidden) |value| if (try self.replaceFromPrefillHidden(target, value, rows, source, resident, draft)) return;
+        try self.replaceFromPrompt(target, prompt, prompt.len, source, resident, draft, "gpt.mtp_seed_prompt_hidden");
+    }
+
     pub fn replaceFromPrompt(
         self: *State,
         target_runtime: decoder_forward.Runtime,

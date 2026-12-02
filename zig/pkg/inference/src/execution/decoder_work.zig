@@ -103,7 +103,7 @@ pub fn markStepFailed(
 }
 
 /// Locate the last vocabulary row without trusting a provider's output length.
-pub fn lastLogitRow(logits: []const f32, item: StepItem, ordinal: usize, query_window: usize, vocabulary: usize, last_rows_only: bool) ![]const f32 {
+pub fn lastLogitRow(logits: []f32, item: StepItem, ordinal: usize, query_window: usize, vocabulary: usize, last_rows_only: bool) ![]f32 {
     if (vocabulary == 0 or item.query_sequence_len == 0) return error.InvalidBatchDecodeState;
     const row = if (last_rows_only) ordinal else full: {
         if (item.query_sequence_len > query_window) return error.InvalidBatchDecodeState;

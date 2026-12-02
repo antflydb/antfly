@@ -843,9 +843,18 @@ fn readAt(fd: std.posix.fd_t, buf: []u8, offset: u64) !usize {
         }
     }
     if (comptime builtin.link_libc) {
-        const n = c.pread(fd, buf.ptr, buf.len, @intCast(offset));
-        if (n < 0) return error.ReadFailed;
-        return @intCast(n);
+        // Darwin rejects a single read above INT_MAX. The region reader
+        // advances the destination and file offset after each partial read.
+        const count = @min(buf.len, std.math.maxInt(i32));
+        const file_offset = std.math.cast(std.c.off_t, offset) orelse return error.ReadFailed;
+        while (true) {
+            const n = c.pread(fd, buf.ptr, count, file_offset);
+            switch (std.c.errno(n)) {
+                .SUCCESS => return @intCast(n),
+                .INTR => continue,
+                else => return error.ReadFailed,
+            }
+        }
     }
     return error.ReadFailed;
 }

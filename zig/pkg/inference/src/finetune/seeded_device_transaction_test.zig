@@ -56,7 +56,7 @@ const Fake = struct {
         result.vtable.residentTrainingBeginBatch = null;
         result.vtable.residentTrainingEndBatch = null;
         result.vtable.trainingAdamWManyF32 = adam;
-        result.vtable.trainingSynchronize = synchronize;
+        result.vtable.synchronize = synchronize;
         return result;
     }
     fn cb(self: *Fake) ops.ComputeBackend {

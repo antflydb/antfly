@@ -102,11 +102,12 @@ pub const KvManager = struct {
             return row;
         }
 
-        pub fn canPreparePrefillAppend(self: *@This(), count: usize) bool {
-            if (count == 0) return false;
-            const row = self.state();
-            const storage = self.manager.getPoolMut(row.pool_id) orelse return false;
-            return writable.canPrepareAppend(storage, &row.block_table, &row.reserved_tail_blocks, true, null);
+        pub fn canPrepareAppend(self: *@This(), count: usize) bool {
+            return self.manager.canPrepareOnState(self.state(), count);
+        }
+
+        pub fn prepareGeneratedAppend(self: *@This(), count: usize, reserve_to: usize) !writable.PreparedAppend {
+            return self.manager.prepareGeneratedOnState(self.state(), count, reserve_to);
         }
 
         pub fn preparePrefillAppend(self: *@This(), count: usize, reserve_to: usize) !writable.PreparedAppend {
@@ -301,8 +302,11 @@ pub const KvManager = struct {
     /// Metadata-only eligibility for the canonical staged mutation owner.
     /// Opaque/custom providers retain their original compatibility operation.
     pub fn canPrepareGeneratedAppend(self: *KvManager, sequence_id: SequenceId, count: usize) bool {
+        return self.canPrepareOnState(self.sequenceMut(sequence_id) catch return false, count);
+    }
+
+    fn canPrepareOnState(self: *KvManager, state: *SequenceState, count: usize) bool {
         if (count == 0) return false;
-        const state = self.sequenceMut(sequence_id) catch return false;
         const storage = self.getPoolMut(state.pool_id) orelse return false;
         return writable.canPrepareAppend(storage, &state.block_table, &state.reserved_tail_blocks, true, null);
     }
@@ -310,10 +314,13 @@ pub const KvManager = struct {
     /// The caller holds the common KV exclusion across both owners' prepare
     /// and commit. A prepared delta owns unpublished pages, never a run credit.
     pub fn prepareGeneratedAppend(self: *KvManager, sequence_id: SequenceId, count: usize, reserve_to: usize) !writable.PreparedAppend {
-        const state = try self.sequenceMut(sequence_id);
+        return self.prepareGeneratedOnState(try self.sequenceMut(sequence_id), count, reserve_to);
+    }
+
+    fn prepareGeneratedOnState(self: *KvManager, state: *SequenceState, count: usize, reserve_to: usize) !writable.PreparedAppend {
         const storage = self.getPoolMut(state.pool_id) orelse return error.InvalidPoolId;
         const window: ?usize = if (state.compacted) null else if (storage.config.sliding_window_size) |value| @as(usize, value) else null;
-        return writable.prepareAppend(storage, &state.block_table, &state.reserved_tail_blocks, self.allocator, count, reserve_to, window, sequence_id, true, null);
+        return writable.prepareAppend(storage, &state.block_table, &state.reserved_tail_blocks, self.allocator, count, reserve_to, window, state.id, true, null);
     }
 
     pub fn canPreparePrefillAppend(self: *KvManager, sequence_id: SequenceId, count: usize) bool {
@@ -1514,7 +1521,7 @@ test "manager pending attachment abort preserves unpublished slot and prepared p
     var pending = try manager.prepareAttachment(pool);
     const id = pending.sequence_id;
     try std.testing.expectError(error.InvalidSequenceId, manager.sequenceMut(id));
-    try std.testing.expect(pending.canPreparePrefillAppend(7));
+    try std.testing.expect(pending.canPrepareAppend(7));
     {
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         manager.allocator = failing.allocator();

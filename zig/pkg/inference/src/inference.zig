@@ -69,6 +69,8 @@ test "dense projection cache metadata declarations compile" {
 
 test {
     _ = @import("ops/cuda/libraries.zig");
+    _ = @import("ops/cuda/cudnn_conv.zig");
+
     _ = @import("ops/cuda/local_relative_source.zig");
     _ = @import("ops/cuda/retained_execution_cache.zig");
     _ = @import("backends/embedding_gemma2_cuda.zig");
@@ -199,6 +201,7 @@ test {
     _ = execution.decoder_pending_step;
     _ = execution.decoder_prefill;
     _ = @import("execution/cold_metadata.zig");
+    _ = @import("execution/periodic_workspace.zig");
     _ = execution.cached_decoder;
     _ = execution.decoder_stage;
     _ = execution.speculative_activation;
