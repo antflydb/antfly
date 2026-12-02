@@ -6672,6 +6672,11 @@ __device__ float termite_tq_turbo3_projected_residual_score(
     return acc / 32.0f;
 }
 
+__device__ constexpr size_t tq_row_offset(unsigned int physical_token, unsigned int row_bytes) {
+    return (size_t)physical_token * row_bytes;
+}
+static_assert(tq_row_offset(1u << 20, 4096u) == (1ull << 32), "KV row addresses span the full allocation");
+
 __device__ __forceinline__ unsigned int termite_tq_physical_token(
     unsigned int logical_token,
     const unsigned int* block_table,
@@ -6825,7 +6830,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
         const float* src_row = k_src + token * row_width;
         unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
-        unsigned char* dst_row = k_dst + physical_token * key_row_bytes;
+        unsigned char* dst_row = k_dst + tq_row_offset(physical_token, key_row_bytes);
         if (format == 0u) {
             unsigned int value_index = byte * 2u;
             unsigned char lo = value_index < row_width ? termite_tq_encode_polar4_scalar(src_row[value_index]) : 0u;
@@ -6857,7 +6862,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
         unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
         const float* src_row = v_src + token * row_width;
-        unsigned char* dst_row = v_dst + physical_token * value_row_bytes;
+        unsigned char* dst_row = v_dst + tq_row_offset(physical_token, value_row_bytes);
         if (value_format == 0u) {
             reinterpret_cast<float*>(dst_row)[lane_or_byte] = src_row[lane_or_byte];
         } else if (value_format == 1u) {
@@ -7599,17 +7604,21 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_mma_m32_f32(
 }
 // tile-codegen:end attention.direct.15 family
 
+// tile-codegen:begin attention.direct.32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
 #define TERMITE_TQ_MMA_RESIDUAL 1
 #define TERMITE_TQ_MMA_PREFILL_ROWS 16u
 #include "../kernels/tq_mma_prefill.cuh"
 }
+// tile-codegen:end attention.direct.32 family
 
+// tile-codegen:begin attention.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
 #define TERMITE_TQ_MMA_RESIDUAL 1
 #define TERMITE_TQ_MMA_PREFILL_ROWS 32u
 #include "../kernels/tq_mma_prefill.cuh"
 }
+// tile-codegen:end attention.direct.33 family
 
 // Opt-in E4B F16 decode: independent warp softmax avoids per-key CTA barriers.
 // Each CTA emits the existing split-attention partial ABI. Window-relative
@@ -7838,9 +7847,11 @@ __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLI
     }
 }
 
+// tile-codegen:begin attention.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
     termite_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
+// tile-codegen:end attention.direct.34 family
 
 // tile-codegen:begin attention.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gqa_attention_decode_turboquant_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
@@ -7961,7 +7972,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
         unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
-        const unsigned char* k_row = valid ? k + physical_token * key_row_bytes : k;
+        const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
         float partial = 0.0f;
         if (valid && lane < head_dim) {
             unsigned int value_index = kv_head * head_dim + lane;
@@ -8002,7 +8013,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
         unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
-        const unsigned char* k_row = valid ? k + physical_token * key_row_bytes : k;
+        const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
         if (cache_scores) {
             if (lane == 0u) shared_score = shared_scores[ki];
             __syncthreads();
@@ -8042,7 +8053,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         float e = (valid && shared_score > neg_inf * 0.5f) ? expf(shared_score - shared_max_score) : 0.0f;
         if (lane == 0u) shared_denom += e;
         if (valid && lane < head_dim) {
-            const unsigned char* v_row = v + physical_token * value_row_bytes;
+            const unsigned char* v_row = v + tq_row_offset(physical_token, value_row_bytes);
             float value = termite_tq_value_at(v_row, kv_head, lane, head_dim, value_format);
             acc += e * value;
         }

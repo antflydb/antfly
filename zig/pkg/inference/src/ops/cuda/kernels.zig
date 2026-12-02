@@ -958,6 +958,16 @@ fn fastGqaDecodeEligible(batch: usize, q_seq_len: usize, num_heads: usize, num_k
         head_dim % 32 == 0;
 }
 
+// Both native schedules consume whole warps and the codec's complete sign sketch.
+fn turbo3WarpKeyLayout(num_kv_heads: usize, head_dim: usize, key_row_bytes: usize, base_key_row_bytes: ?usize) bool {
+    const heads = std.math.cast(u32, num_kv_heads) orelse return false;
+    const dim = std.math.cast(u32, head_dim) orelse return false;
+    if (heads == 0 or dim % 32 != 0) return false;
+    const base = turboquant.turbo3KeyBytes(heads, dim);
+    return base != 0 and (base_key_row_bytes == null or base_key_row_bytes.? == base) and
+        key_row_bytes == base + turboquant.turbo3ResidualBytes(heads, dim);
+}
+
 fn gqaPrefillShapeEligible(batch: usize, q_seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, mask_len: usize, bias_mode: u32) bool {
     return batch > 0 and
         q_seq_len > 1 and
@@ -9859,8 +9869,8 @@ pub const KernelModule = struct {
         const fallback_function = self.gqa_attention_decode_turboquant_f32 orelse return error.CudaKernelUnavailable;
         var function = fallback_function;
         var launch_kind: GqaAttentionLaunchKind = .decode;
-        const turbo3_layout = r.batch == 1 and r.format == 1 and r.base_key_row_bytes == r.num_kv_heads * ((r.head_dim * 3 + 7) / 8) and
-            r.key_row_bytes - r.base_key_row_bytes == r.num_kv_heads * 4 and r.base_key_row_bytes % 4 == 0;
+        const turbo3_layout = r.batch == 1 and r.format == 1 and r.k.ptr % 4 == 0 and
+            turbo3WarpKeyLayout(r.num_kv_heads, r.head_dim, r.key_row_bytes, r.base_key_row_bytes);
         const mma16_function = if (turbo3_layout) self.gqa_attention_prefill_turbo3_mma_f32 else self.gqa_attention_prefill_turboquant_mma_f32;
         const mma32_function = if (turbo3_layout) self.gqa_attention_prefill_turbo3_mma_m32_f32 else self.gqa_attention_prefill_turboquant_mma_m32_f32;
         const prefill_storage_eligible = r.decode_scalars.ptr == 0 and
@@ -10052,8 +10062,8 @@ pub const KernelModule = struct {
                 .decode_fast => "gqa_attention_decode_turboquant_fast",
                 .prefill_fast => "gqa_attention_prefill_turboquant_fast",
                 .prefill_tiled => "gqa_attention_prefill_turboquant_tiled",
-                .prefill_mma => "gqa_attention_prefill_turboquant_mma",
-                .prefill_mma_m32 => "gqa_attention_prefill_turboquant_mma_m32",
+                .prefill_mma => if (turbo3_layout) "gqa_attention_prefill_turbo3_mma" else "gqa_attention_prefill_turboquant_mma",
+                .prefill_mma_m32 => if (turbo3_layout) "gqa_attention_prefill_turbo3_mma_m32" else "gqa_attention_prefill_turboquant_mma_m32",
                 .prefill_tiled_f16_exact => "gqa_attention_prefill_tiled_f16_exact",
                 .prefill_tiled_f16_warp => "gqa_attention_prefill_tiled_f16_warp",
                 .prefill_flash_f16_sm89 => "gqa_attention_prefill_flash_f16_sm89",
@@ -10520,6 +10530,12 @@ pub const KernelModule = struct {
             format == 2 and value_format == 2;
     }
 
+    pub fn turbo3SplitDecodeEligible(self: *const KernelModule, num_kv_heads: usize, head_dim: usize, key_row_bytes: usize, base_key_row_bytes: ?usize) bool {
+        return self.gqa_attention_decode_turbo3_split_stage1_f32 != null and
+            self.gqa_attention_decode_turboquant_split_stage2_f32 != null and
+            turbo3WarpKeyLayout(num_kv_heads, head_dim, key_row_bytes, base_key_row_bytes);
+    }
+
     pub fn launchGqaAttentionDecodeTurboquantSplitF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -10559,7 +10575,7 @@ pub const KernelModule = struct {
         else
             (self.gqa_attention_decode_turboquant_split_stage1_f32 orelse return false);
         const stage2 = self.gqa_attention_decode_turboquant_split_stage2_f32 orelse return false;
-        if (format == 1 and key_row_bytes != num_kv_heads * ((head_dim * 3 + 7) / 8 + 4)) return false;
+        if (format == 1 and !turbo3WarpKeyLayout(num_kv_heads, head_dim, key_row_bytes, null)) return false;
         if (format > 2 or chunk_size == 0 or chunk_count <= 1 or chunk_count > 128) return false;
         if (!fastGqaDecodeEligible(1, 1, num_heads, num_kv_heads, head_dim, 0, 0)) return false;
         if (key_row_bytes == 0 or value_row_bytes == 0) return false;
@@ -24001,4 +24017,18 @@ test "partitioned decode preference preserves explicit attention contracts" {
     try std.testing.expectEqual(GeneratedGqaScorePreworkMode.disabled, scorePreworkModeForPartitionedDecode(.disabled, .serial, true));
     inline for (.{ GeneratedGqaScorePreworkConsumerMode.tiled64, GeneratedGqaScorePreworkConsumerMode.required_tiled64, GeneratedGqaScorePreworkConsumerMode.invalid }) |consumer|
         try std.testing.expectEqual(GeneratedGqaScorePreworkMode.automatic, scorePreworkModeForPartitionedDecode(.automatic, consumer, true));
+}
+
+test "Turbo3 split decode declines incomplete modules and unsupported layouts before scratch allocation" {
+    var module = KernelModule{};
+    module.gqa_attention_decode_turboquant_split_stage2_f32 = @ptrFromInt(16);
+    try std.testing.expect(!module.turbo3SplitDecodeEligible(4, 256, 400, 384));
+    module.gqa_attention_decode_turbo3_split_stage1_f32 = @ptrFromInt(32);
+    try std.testing.expect(module.turbo3SplitDecodeEligible(4, 256, 400, 384));
+    try std.testing.expect(!module.turbo3SplitDecodeEligible(4, 256, 400, 383));
+    try std.testing.expect(!module.turbo3SplitDecodeEligible(4, 256, 384, null));
+    try std.testing.expect(!module.turbo3SplitDecodeEligible(4, 80, 136, 120));
+    try std.testing.expect(!module.turbo3SplitDecodeEligible(4, 96, 160, 144));
+    module.gqa_attention_decode_turboquant_split_stage2_f32 = null;
+    try std.testing.expect(!module.turbo3SplitDecodeEligible(4, 256, 400, null));
 }

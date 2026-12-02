@@ -37,7 +37,14 @@
 #endif
     extern __shared__ __align__(32) unsigned char TERMITE_TQ_MMA_SMEM[];
     __shared__ unsigned int tile_phys[64];
+#if __CUDA_ARCH__ == 750 && TERMITE_TQ_MMA_PREFILL_ROWS == 16u
+    // M16 at HD256 uses 65280 dynamic bytes plus the 256-byte page table.
+    // Publish alpha in the first unused score column to fit Turing's 64 KiB.
+#define TERMITE_TQ_ROW_ALPHA(row) s_tile[(row) * sp_pitch + 64u]
+#else
     __shared__ float alpha_sh[TERMITE_TQ_MMA_ALPHA_ROWS];
+#define TERMITE_TQ_ROW_ALPHA(row) alpha_sh[row]
+#endif
 
     if (batch != 1u ||
         q_seq_len <= 1u ||
@@ -249,13 +256,13 @@
 
             p_tile[row * sp_pitch + ja] = __float2half(p_a);
             p_tile[row * sp_pitch + jb] = __float2half(p_b);
-            if (lane == 0u) alpha_sh[row] = alpha;
+            if (lane == 0u) TERMITE_TQ_ROW_ALPHA(row) = alpha;
         }
         __syncthreads();
 
         for (unsigned int idx = tid; idx < TERMITE_TQ_MMA_TILE_M * head_dim; idx += 256u) {
             unsigned int row = idx / head_dim;
-            o_tile[idx] *= alpha_sh[row];
+            o_tile[idx] *= TERMITE_TQ_ROW_ALPHA(row);
         }
 #define TERMITE_TQ_MMA_STAGE_VALUES
 #include "../kernels/tq_mma_stage_kv.cuh"
@@ -327,6 +334,7 @@
         }
     }
 #endif
+#undef TERMITE_TQ_ROW_ALPHA
 #undef TERMITE_TQ_ROW_MAX
 #undef TERMITE_TQ_ROW_SUM
 #undef TERMITE_TQ_ROW_START

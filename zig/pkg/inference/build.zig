@@ -821,6 +821,7 @@ pub fn build(b: *std.Build) void {
         });
         quant_kernel_cuda_paged_attention_diff_exe.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
         quant_kernel_cuda_paged_attention_diff_exe.root_module.addImport("antfly_platform", configured_platform_mod);
+        quant_kernel_cuda_paged_attention_diff_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
         runtime_graph.identities.addImports(quant_kernel_cuda_paged_attention_diff_exe.root_module);
         quant_kernel_cuda_paged_attention_diff_exe.root_module.link_libc = true;
         // Build the diagnostic tool independently of the pinned SM89 candidate
@@ -837,6 +838,7 @@ pub fn build(b: *std.Build) void {
         });
         quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
         quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+        quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
         quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("ml", ml_mod);
         runtime_graph.identities.addImports(quant_kernel_cuda_paged_attention_diff_tests.root_module);
         quant_kernel_cuda_paged_attention_diff_tests.root_module.link_libc = true;

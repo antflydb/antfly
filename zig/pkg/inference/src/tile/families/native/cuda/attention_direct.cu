@@ -1308,7 +1308,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         float e = (valid && shared_score > neg_inf * 0.5f) ? expf(shared_score - shared_max_score) : 0.0f;
         if (lane == 0u) shared_denom += e;
         if (valid && lane < head_dim) {
-            const unsigned char* v_row = v + physical_token * value_row_bytes;
+            const unsigned char* v_row = v + tq_row_offset(physical_token, value_row_bytes);
             float value = termite_tq_value_at(v_row, kv_head, lane, head_dim, value_format);
             acc += e * value;
         }
@@ -1948,4 +1948,20 @@ extern "C" __global__ void termite_head_major_attention_f32(ANTFLY_CUDA_HEAD_MAJ
             value += probabilities[key] * v[key_base + (size_t)key * head_dim + d];
         output[(size_t)row * head_dim + d] = value;
     }
+}
+// native-program:entry termite_gqa_attention_prefill_turbo3_mma_f32
+extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define TERMITE_TQ_MMA_RESIDUAL 1
+#define TERMITE_TQ_MMA_PREFILL_ROWS 16u
+#include "../kernels/tq_mma_prefill.cuh"
+}
+// native-program:entry termite_gqa_attention_prefill_turbo3_mma_m32_f32
+extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define TERMITE_TQ_MMA_RESIDUAL 1
+#define TERMITE_TQ_MMA_PREFILL_ROWS 32u
+#include "../kernels/tq_mma_prefill.cuh"
+}
+// native-program:entry termite_gqa_attention_decode_turbo3_split_stage1_f32
+extern "C" __global__ void termite_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    termite_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }

@@ -31,7 +31,7 @@
 #else
         bool valid = physical_token != 0xffffffffu;
 #endif
-        const unsigned char* k_row = valid ? k + physical_token * key_row_bytes : k;
+        const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
         float partial = 0.0f;
         if (valid && lane < head_dim) {
             unsigned int value_index = kv_head * head_dim + lane;
@@ -71,7 +71,7 @@
         if (lane < head_dim) {
             acc *= shared_alpha;
             if (valid) {
-                const unsigned char* v_row = v + physical_token * value_row_bytes;
+                const unsigned char* v_row = v + tq_row_offset(physical_token, value_row_bytes);
 #ifdef TERMITE_TQ_SCALAR_SPLIT
                 float value = Identity ? termite_tq_value_int8_per_head(v_row, kv_head, lane, head_dim) : termite_tq_value_at(v_row, kv_head, lane, head_dim, value_format);
 #else

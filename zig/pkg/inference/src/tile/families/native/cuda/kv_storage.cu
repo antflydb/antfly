@@ -54,7 +54,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
         const float* src_row = k_src + token * row_width;
         unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
-        unsigned char* dst_row = k_dst + physical_token * key_row_bytes;
+        unsigned char* dst_row = k_dst + tq_row_offset(physical_token, key_row_bytes);
         if (format == 0u) {
             unsigned int value_index = byte * 2u;
             unsigned char lo = value_index < row_width ? termite_tq_encode_polar4_scalar(src_row[value_index]) : 0u;
@@ -86,7 +86,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
         unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
         const float* src_row = v_src + token * row_width;
-        unsigned char* dst_row = v_dst + physical_token * value_row_bytes;
+        unsigned char* dst_row = v_dst + tq_row_offset(physical_token, value_row_bytes);
         if (value_format == 0u) {
             reinterpret_cast<float*>(dst_row)[lane_or_byte] = src_row[lane_or_byte];
         } else if (value_format == 1u) {

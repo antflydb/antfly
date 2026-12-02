@@ -37,7 +37,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-
 HEADS = 8
 KV_HEADS = 1
 PAGE_SIZE = 16
@@ -172,6 +171,9 @@ class Cuda:
         self.cuModuleGetFunction = bind(
             "cuModuleGetFunction",
             [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p],
+        )
+        self.cuFuncSetAttribute = bind(
+            "cuFuncSetAttribute", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         )
         self.cuMemAlloc = bind(
             "cuMemAlloc_v2", [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
@@ -2665,9 +2667,11 @@ def main() -> int:
     selected_cases = (
         locked_cases()
         if args.suite == "locked"
-        else boundary_cases()
-        if args.suite == "boundaries"
-        else locked_cases() + boundary_cases()
+        else (
+            boundary_cases()
+            if args.suite == "boundaries"
+            else locked_cases() + boundary_cases()
+        )
     )
     if args.head_dim:
         selected_cases = [

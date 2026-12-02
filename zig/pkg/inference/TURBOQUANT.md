@@ -117,6 +117,11 @@ physical page table and partial tiles. The six cases also passed CUDA Compute Sa
 at head dimensions 128 and 512. On sm_121 the F16/Polar4 M16, M32 and
 general split stage-one kernels retained their register counts (47, 64 and 37).
 
+The harness also covers F16 and group-int4 values. Pass `--large-page` on a
+GPU with 10 GiB free to compare split decode with a compact scalar reference
+when both physical KV row offsets exceed 4 GiB. On GB10 this case exposed a
+maximum absolute difference of 0.336 with 32-bit row addressing.
+
 The warmed HTTP reader on the same Spark and page (`doj-12-1-p1.png`) gave the
 following elapsed seconds at each requested output cap. The one-token time
 includes image processing and prefill. All short requests reached their cap.
