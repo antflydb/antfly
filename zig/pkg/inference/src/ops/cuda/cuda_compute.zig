@@ -6108,6 +6108,7 @@ pub const CudaCompute = struct {
     pub const VerifiedPair = struct {
         const gdn = @import("gated_delta.zig");
         owner: *CudaCompute,
+        attention: ?*VerifiedPairPages = null,
         records: buffer_mod.DeviceBuffer,
         states: []*gdn.State,
         rows: usize,
@@ -35614,7 +35615,7 @@ test "CUDA decoder attention assigned scratch cannot alias its inputs or output"
 /// A packed pair has two contiguous query rows per independent sequence. Both
 /// writes use the already admitted physical cache; rejected proposals never
 /// change the logical visibility of either a neighbor's pages or an older token.
-const VerifiedPairPages = struct {
+pub const VerifiedPairPages = struct {
     const program = @import("paged_attention_bf16.zig");
     const max_lanes = 16;
     const heads = 8;
@@ -35630,6 +35631,11 @@ const VerifiedPairPages = struct {
     scratch_bytes: usize,
     device: *CudaKvDeviceStorage,
     layer_count: usize,
+
+    layers: []const usize,
+    next_layer: usize,
+    first_revision: u64,
+    scratch: buffer_mod.DeviceBuffer,
 
     fn prepare(self: *VerifiedPairPages, cb: *const ops.ComputeBackend, views: []const ops.KvBatchView) bool {
         if (views.len < 2 or views.len > max_lanes) return false;
@@ -35704,27 +35710,35 @@ const VerifiedPairPages = struct {
 
 /// Called after tentative logical append, before any numerical submission.
 /// A sparse block can require more physical capacity than its logical end.
-pub fn verifiedPairAttentionLayersAvailable(cb: *const ops.ComputeBackend, views: []const ops.KvBatchView, layers: []const usize) bool {
+pub fn prepareVerifiedPairAttention(pages: *VerifiedPairPages, cb: *const ops.ComputeBackend, views: []const ops.KvBatchView, layers: []const usize) !bool {
     if (comptime !cuda_enabled) return false;
-    var pages: VerifiedPairPages = undefined;
     if (layers.len == 0 or !pages.prepare(cb, views) or layers.len > std.math.maxInt(u64) - pages.device.revision) return false;
     var capacity: usize = std.math.maxInt(usize);
     for (layers) |index| {
         const layer = pages.layerBacking(index) orelse return false;
         capacity = @min(capacity, layer.capacity_tokens);
     }
-    return VerifiedPairPages.program.pairSuffixesDisjoint(pages.packets[0..pages.count], capacity);
+    if (!VerifiedPairPages.program.pairSuffixesDisjoint(pages.packets[0..pages.count], capacity)) return false;
+    pages.layers = layers;
+    pages.next_layer = 0;
+    pages.first_revision = pages.device.revision;
+    pages.scratch = try allocOperationScratch(pages.device.compute, pages.scratch_bytes);
+    return true;
 }
 
-pub fn runVerifiedPairAttention(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize) !CT {
+pub fn releaseVerifiedPairAttention(pages: *VerifiedPairPages) void {
+    releaseDeviceBuffer(pages.device.compute, &pages.scratch);
+}
+
+pub fn runVerifiedPairAttention(pages: *VerifiedPairPages, cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize) !CT {
     const views = attention.kv_batch orelse return error.InvalidPagedKvBatch;
     if (heads != VerifiedPairPages.heads or kv_heads != VerifiedPairPages.kv_heads or dim != VerifiedPairPages.dim or
         attention.skip_kv_write or attention.forward_kv_reuse != null or attention.sliding_window != 0 or
         attention.attn_or_mask != null or attention.attention_sink.hasMetadata()) return error.InvalidExecutionPlan;
-    var pages: VerifiedPairPages = undefined;
-    if (!pages.prepare(cb, views) or pages.device.revision == std.math.maxInt(u64)) return error.InvalidPagedKvBatch;
+    if (pages.next_layer >= pages.layers.len or pages.layers[pages.next_layer] != attention.layer_index or
+        pages.device.revision != pages.first_revision + pages.next_layer or @intFromPtr(cb.ptr) != @intFromPtr(pages.device.compute))
+        return error.InvalidExecutionPlan;
     const layer = pages.layerBacking(attention.layer_index) orelse return error.InvalidPagedKvState;
-    if (!VerifiedPairPages.program.pairSuffixesDisjoint(pages.packets[0..pages.count], layer.capacity_tokens)) return error.InvalidPagedKvBatch;
     const rows = views.len * 2;
     const width = heads * dim;
     const kv_width = kv_heads * dim;
@@ -35740,8 +35754,7 @@ pub fn runVerifiedPairAttention(cb: *const ops.ComputeBackend, q: CT, k: CT, v: 
     const result = try self.allocLightOnF32Tensor(rows, width, null);
     errdefer cb.free(result);
     const out = tensorFromCt(result).buffer;
-    var scratch = try allocOperationScratch(self, pages.scratch_bytes);
-    defer releaseDeviceBuffer(self, &scratch);
+    const scratch = pages.scratch;
     try validateAttentionWorkspaceAliases(out, scratch, &buffers);
     var start: usize = 0;
     for (pages.packets[0..pages.count], pages.layouts[0..pages.count]) |*p, layout| {
@@ -35764,6 +35777,7 @@ pub fn runVerifiedPairAttention(cb: *const ops.ComputeBackend, q: CT, k: CT, v: 
         if (i == 0) pages.device.revision += 1;
         try self.lighton_attention.runPair(&self.ctx, p);
     }
+    pages.next_layer += 1;
     layer.token_count = @max(layer.token_count, pages.max_tokens);
     self.stats.device_kv_writes += views.len;
     self.stats.device_kv_batch_steps += 1;

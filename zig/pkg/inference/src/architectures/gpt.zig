@@ -701,7 +701,6 @@ pub const DecodeContext = struct {
     prepared_lighton_decode: bool = false,
     /// The executor retains the transaction across the packed forward and
     /// commits only the second inputs verified by greedy target selection.
-    verified_greedy_pair: bool = false,
     verified_greedy_transaction: ?*anyopaque = null,
     dense_ffn_program: ?*@import("../ops/cuda/cuda_compute.zig").CudaCompute.DenseFfnProgram = null,
     forward_kv_reuse: ?backend_contracts.ForwardKvReuse = null,
@@ -9557,7 +9556,6 @@ fn qwen35PackedProjectedCore(
     const caches = context.qwen35_linear_batch orelse return error.InvalidPackedQueryShape;
     if (comptime build_options.enable_cuda) {
         const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-        if (context.verified_greedy_pair != (context.verified_greedy_transaction != null)) return error.InvalidExecutionPlan;
         const verified: ?*CudaCompute.VerifiedPair = if (context.verified_greedy_transaction) |ptr| @ptrCast(@alignCast(ptr)) else null;
         if (config.qwen35_device_only_state and CudaCompute.lightOnRaggedCoreEnabled(cb)) ragged: {
             if (caches.len != lengths.len) return error.InvalidPackedQueryShape;
@@ -9593,7 +9591,7 @@ fn qwen35PackedProjectedCore(
             }
         }
     }
-    if (context.verified_greedy_pair) return error.InvalidExecutionPlan;
+    if (context.verified_greedy_transaction != null) return error.InvalidExecutionPlan;
     const output = (try cb.allocUninitF32Shape(&.{ @intCast(total), @intCast(width) })) orelse return error.UnsupportedTensorType;
     errdefer cb.free(output);
     var index: usize = 0;
@@ -10677,10 +10675,12 @@ fn runPackedQwenAttention(
         if (view.per_item_query_len != len or view.per_item_total_len == null or view.per_item_kv_len == null or
             view.per_item_kv_position_offset == null or view.per_item_mode == null) return error.InvalidPackedQueryShape;
     }
-    if (context) |dc| if (dc.verified_greedy_pair) {
+    if (context) |dc| if (dc.verified_greedy_transaction) |raw| {
         if (comptime !build_options.enable_cuda) return error.UnsupportedOperation;
         if (sink.hasMetadata() or terminal != null) return error.InvalidExecutionPlan;
-        return @import("../ops/cuda/cuda_compute.zig").runVerifiedPairAttention(cb, Q, K, V, attention, num_heads, num_kv_heads, head_dim);
+        const cuda = @import("../ops/cuda/cuda_compute.zig");
+        const transaction: *cuda.CudaCompute.VerifiedPair = @ptrCast(@alignCast(raw));
+        return cuda.runVerifiedPairAttention(transaction.attention orelse return error.InvalidExecutionPlan, cb, Q, K, V, attention, num_heads, num_kv_heads, head_dim);
     };
     const a = std.heap.page_allocator;
     const width = num_heads * head_dim;

@@ -595,6 +595,7 @@ pub const Executor = struct {
         const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         const storage = items[0].state.kv_storage orelse return null;
         const manager = items[0].state.kv_manager orelse return null;
+        const kv_lock = items[0].state.kv_lock orelse return null;
         if (!C.verifiedPairAttentionAvailable(cb, storage) or !C.lightOnRaggedCoreEnabled(cb) or
             storage.storage.config.page_size_tokens != 16 or storage.storage.config.sliding_window_size != null) return null;
         var proposals: [capacity]?u32 = undefined;
@@ -606,9 +607,9 @@ pub const Executor = struct {
         const total = 2 * claimed.len;
         for (items, claimed, input_ids, 0..) |item, claim, input, i| {
             const state = item.state;
-            if (state.kv_manager != manager or state.kv_storage != storage or state.sequence_id == null or
+            if (state.kv_lock != kv_lock or state.kv_manager != manager or state.kv_storage != storage or state.sequence_id == null or
                 state.force_full_recompute or state.kv_compacted or state.allow_swa_ring or state.selection_capture_enabled or
-                state.qwen35_linear_cache == null or item.kv_position_offset != 0 or
+                state.qwen35_linear_cache == null or item.kv_position_offset != 0 or item.kv_sequence_len == 0 or
                 item.total_sequence_len != state.total_tokens or item.kv_sequence_len != item.total_sequence_len or
                 item.total_sequence_len >= cfg.max_position_embeddings) return null;
             for (items[0..i]) |prior| if (prior.state.sequence_id == state.sequence_id) return null;
@@ -664,23 +665,48 @@ pub const Executor = struct {
             defer reserved += @intFromBool(item.state.total_tokens > before);
             try item.state.appendGeneratedTokenWithCleanup(.{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() });
         }
+        // Sibling requests may attach or retire page tables even while this
+        // claim owns the model lane. Pin both managers through numerical submission.
+        platform.sync.lockYielding(kv_lock);
+        var kv_held = true;
+        defer if (kv_held) kv_lock.unlock();
+        for (items) |item| {
+            const seq = try manager.sequenceMut(item.state.sequence_id.?);
+            const pool = manager.getPoolMut(seq.pool_id) orelse return null;
+            const first_block = (item.kv_sequence_len - 1) / 16;
+            const last_block = item.kv_sequence_len / 16;
+            if (first_block < seq.block_table.shared_prefix_blocks or last_block >= seq.block_table.blocks.items.len) return null;
+            for (seq.block_table.blocks.items[first_block .. last_block + 1]) |id| {
+                if ((pool.blockInfo(id) orelse return null).refcount != 1) return null;
+            }
+        }
         var owned = try buildOwnedMixedBatchDecodeContextLayout(a, rows[0..claimed.len], positions[0 .. 3 * total], lengths[0..claimed.len]);
         defer owned.deinit();
         try self.context.bindDecoderCleanup(&owned.context);
-        if (!@import("../ops/cuda/cuda_compute.zig").verifiedPairAttentionLayersAvailable(cb, owned.context.kv_batch orelse return null, attention_layers[0..attention_count])) return null;
-        try C.invalidateLightOnDecodeGraphWithCleanup(cb, .{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() }, .eager_decode);
-        // Failed work may still reference private KV. Drain it before the
-        // rollback defer can return a physical page to either manager.
+        const cuda = @import("../ops/cuda/cuda_compute.zig");
+        var pages: cuda.VerifiedPairPages = undefined;
+        if (!try cuda.prepareVerifiedPairAttention(&pages, cb, owned.context.kv_batch orelse return null, attention_layers[0..attention_count])) return null;
+        {
+            defer cuda.releaseVerifiedPairAttention(&pages);
+            try C.invalidateLightOnDecodeGraphWithCleanup(cb, .{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() }, .eager_decode);
+            // Failed work may still reference private KV. Drain it before the
+            // rollback defer can return a physical page to either manager.
+            errdefer cb.synchronize() catch platform.inference_process_supervisor.restartWorker();
+            transaction.attention = &pages;
+            defer transaction.attention = null;
+            owned.context.verified_greedy_transaction = @ptrCast(&transaction);
+            try cb.checkExecutionControl();
+            try C.prepareLightOnMatmulFrame(cb);
+            const embedded = try gpt_arch.lookupScaledTokenEmbeddings(cb, a, cfg, embedding, ids[0..total], total, cfg.hidden_size);
+            const result = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, cfg, embedded, .{}, 1, total, &owned.context, null);
+            defer cb.free(result.hidden);
+            if (result.total_rows != total) return error.InvalidExecutionPlan;
+            if (pages.next_layer != attention_count) return error.InvalidExecutionPlan;
+            try choices.projectArgmax(result.hidden, head, 0);
+        }
+        kv_lock.unlock();
+        kv_held = false;
         errdefer cb.synchronize() catch platform.inference_process_supervisor.restartWorker();
-        owned.context.verified_greedy_pair = true;
-        owned.context.verified_greedy_transaction = @ptrCast(&transaction);
-        try cb.checkExecutionControl();
-        try C.prepareLightOnMatmulFrame(cb);
-        const embedded = try gpt_arch.lookupScaledTokenEmbeddings(cb, a, cfg, embedding, ids[0..total], total, cfg.hidden_size);
-        const result = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, cfg, embedded, .{}, 1, total, &owned.context, null);
-        defer cb.free(result.hidden);
-        if (result.total_rows != total) return error.InvalidExecutionPlan;
-        try choices.projectArgmax(result.hidden, head, 0);
         var winners: [capacity * 2]u32 = undefined;
         try self.readLightOnCudaBurst(&choices, winners[0..total]);
         try cb.checkExecutionControl();
