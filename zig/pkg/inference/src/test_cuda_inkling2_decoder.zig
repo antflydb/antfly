@@ -802,6 +802,8 @@ fn verifyPrefillAdmission(model: *decoder.Decoder) !void {
     session.run_admission.?.limits.combined_limit_bytes -= 1;
     try std.testing.expectError(error.ResourceLimitExceeded, serving.admitPrefill(session, preferred, false, false, 0, 0));
     // A peer can occupy capacity even when the wide plan fits in isolation.
+    var failure: memory.AdmissionFailure = .{};
+    session = session.withAdmissionFailure(&failure);
     const wide = try preferred.memory(false, false);
     session.run_admission.?.limits.combined_limit_bytes = wide.host + wide.kv + wide.workspace;
     {
@@ -810,6 +812,7 @@ fn verifyPrefillAdmission(model: *decoder.Decoder) !void {
         var admitted = try serving.admitPrefill(session, preferred, false, false, 0, 0);
         defer admitted.permit.deinit();
         try std.testing.expectEqual(decoder.prefill_chunk_rows, admitted.plan.chunk_rows);
+        try std.testing.expect(failure.contentionSnapshot() == null);
     }
     try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
 }

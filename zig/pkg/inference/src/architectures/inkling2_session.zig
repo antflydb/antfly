@@ -56,7 +56,9 @@ pub fn admitPrefill(session: backends.Session, preferred: decoder.RequestPlan, s
         const workspace = try std.math.add(usize, amount.workspace, image_workspace);
         const narrow = plan.chunk_rows <= decoder.prefill_chunk_rows;
         if (narrow or try session.fitsRetainedStateWithWorkspace(host, kv, workspace)) {
-            if (session.admitRetainedStateWithWorkspace(host, kv, workspace)) |permit| {
+            // Only the final candidate may publish a request-level failure.
+            const attempt = if (narrow) session else session.withAdmissionFailure(null);
+            if (attempt.admitRetainedStateWithWorkspace(host, kv, workspace)) |permit| {
                 return .{ .plan = plan, .permit = permit };
             } else |err| {
                 if (narrow or (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded)) return err;
