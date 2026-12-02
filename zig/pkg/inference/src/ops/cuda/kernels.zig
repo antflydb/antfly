@@ -10200,6 +10200,7 @@ pub const KernelModule = struct {
                 return error.CudaKernelUnavailable;
             }
         }
+        try ctx.makeCurrent();
         if (launch_kind == .prefill_mma_m32 and try self.launchTiledCausalPrefill(ctx, r, &arguments))
             return .{ .kind = .prefill_paged_f16_d256, .splitk_online_fallback = splitk_online_fallback };
         if ((r.format == 0 or r.format == 2) and
@@ -10312,7 +10313,6 @@ pub const KernelModule = struct {
                 return error.CudaKernelUnavailable);
             shared_bytes = @intCast(plan.launch.dynamic_shared_memory_bytes);
         }
-        try ctx.makeCurrent();
         if (launch_kind == .prefill_flash_f16_sm89 and shared_bytes > 48 * 1024) {
             // Both E4B specializations exceed the default limit. Track the
             // concrete function so a JIT replacement receives its own opt-in.
@@ -23147,7 +23147,14 @@ fn checkPagedCausalPrefillFixture(
         .format = 2,
         .value_format = 2,
     };
+    // A serving worker can arrive here with another (or no) context current.
+    try ctx.driver.check(ctx.driver.fns.cuCtxSetCurrent(null));
     const result = try module.launchGqaAttentionDecodeTurboquantF32(ctx, &request);
+    if (ctx.driver.fns.cuCtxGetCurrent) |get_current| {
+        var current: driver_mod.CUcontext = null;
+        try ctx.driver.check(get_current(&current));
+        try std.testing.expectEqual(ctx.ctx, current);
+    }
     try std.testing.expectEqual(GqaAttentionLaunchKind.prefill_paged_f16_d256, result.kind);
     try ctx.synchronize();
     // Zero queries yield a uniform distribution over visible, valid physical rows.
