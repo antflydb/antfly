@@ -305,6 +305,13 @@ const AttentionPlan = struct {
 pub const LightOnProjectionProfile = enum { off, sm121 };
 
 pub const CublasLt = struct {
+    pub const ClassicBf16Schedule = struct {
+        blas: *@import("libraries.zig").Cublas,
+        arithmetic: @import("libraries.zig").MatmulArithmetic,
+        workspace: buffer_mod.DeviceBuffer,
+    };
+
+    training_classic_bf16: ?ClassicBf16Schedule = null,
     // Immutable serving policy, scoped by the owning CUDA model profile.
     florence_canonical_f16_decode: bool = false,
     lighton_projection_profile: LightOnProjectionProfile = .off,
@@ -701,6 +708,12 @@ pub const CublasLt = struct {
             .bias = bias,
         };
         try validateWeightOutInvocation(kind, input_type, output_type, rows, in_dim, out_dim, invocation, residual);
+        if (self.training_classic_bf16) |schedule| {
+            if (kind == .dense and input_type == CUDA_R_16BF and output_type == CUDA_R_16BF and bias == null and residual == null) {
+                schedule.blas.linearBf16(ctx.stream, @ptrFromInt(dst.ptr), @ptrFromInt(input.ptr), @ptrFromInt(weight.ptr), rows, in_dim, out_dim, schedule.arithmetic, @ptrFromInt(schedule.workspace.ptr), schedule.workspace.len, ctx.info.compute_major, .{}) catch return error.CublasLtError;
+                return .heuristic;
+            }
+        }
         var plan_lease = try self.tensorCorePlanFor(kind, input_type, output_type, 1, rows, in_dim, out_dim, workspace.len, tuning, ctx, invocation, false);
         defer plan_lease.deinit(self);
         const plan = plan_lease.plan;

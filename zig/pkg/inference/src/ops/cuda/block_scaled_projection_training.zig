@@ -59,18 +59,23 @@ pub const Expanded = struct {
     expansion: Buffer,
     workspace: Buffer,
 
-    pub fn inputGradient(self: Expanded, ctx: *Context, blas: *Blas, input: Buffer, output: Buffer) !void {
+    pub fn inputGradient(self: Expanded, ctx: *Context, blas: *Blas, input: Buffer, output: Buffer, classic: ?Blas.ClassicBf16Schedule) !void {
         const g = self.geometry;
         const weight = self.packed_weights;
         const input_bytes = try std.math.mul(usize, @as(usize, self.rows) * g.out_dim, 2);
         const output_bytes = try std.math.mul(usize, @as(usize, self.rows) * g.in_dim, 4);
+        const workspace = if (classic) |schedule| schedule.workspace else self.workspace;
         try buffer.validateRegions(8, .{
-            weight.values, weight.scales, weight.amax, weight.denominator, input, self.expansion, output, self.workspace,
+            weight.values, weight.scales, weight.amax, weight.denominator, input, self.expansion, output, workspace,
         }, .{
             weight.values.len, weight.scales.len,      weight.amax.len, weight.denominator.len,
-            input_bytes,       try g.expansionBytes(), output_bytes,    self.workspace.len,
+            input_bytes,       try g.expansionBytes(), output_bytes,    workspace.len,
         }, .{ 4, 1, 4, 4, 2, 4, 4, 16 }, 6);
-        _ = try blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, output, input, self.expansion, self.workspace, self.rows, g.in_dim, g.out_dim, .{});
+        if (classic) |schedule| {
+            try schedule.blas.linearBf16(ctx.stream, @ptrFromInt(output.ptr), @ptrFromInt(input.ptr), @ptrFromInt(self.expansion.ptr), self.rows, g.out_dim, g.in_dim, schedule.arithmetic, @ptrFromInt(workspace.ptr), workspace.len, ctx.info.compute_major, .{ .weight_layout = .column_major, .output_type = .f32 });
+        } else {
+            _ = try blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, output, input, self.expansion, workspace, self.rows, g.in_dim, g.out_dim, .{});
+        }
     }
 };
 

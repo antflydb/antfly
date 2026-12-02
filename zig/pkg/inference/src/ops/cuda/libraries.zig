@@ -224,6 +224,8 @@ const CublasLibrary = struct {
 /// state has the same cold owner/deinit contract as the existing Lt handle.
 pub const Bf16GemmProgram = struct {
     input_layout: enum { row_major, column_major } = .row_major,
+    weight_layout: enum { row_major, column_major } = .row_major,
+    output_type: enum { bf16, f32 } = .bf16,
     addend: enum { zero, output } = .zero,
 
     pub const Span = @import("buffer.zig").ByteSpan;
@@ -335,19 +337,19 @@ pub const F32StridedBatchedLayout = struct {
     }
 
     pub fn validate(self: F32StridedBatchedLayout) !void {
-        _ = try self.checkedSpans();
+        _ = try self.checkedSpans(false);
     }
 
     const UsedSpans = struct { a: usize, b: usize, c: usize };
 
-    fn checkedSpans(self: F32StridedBatchedLayout) !UsedSpans {
+    fn checkedSpans(self: F32StridedBatchedLayout, broadcast_b: bool) !UsedSpans {
         for ([_]usize{ self.m, self.n, self.k, self.batches, self.lda, self.ldb, self.ldc }) |value| try dimension(value);
         const a_span = try matrixSpan(if (self.transpose_a) self.k else self.m, if (self.transpose_a) self.m else self.k, self.lda);
         const b_span = try matrixSpan(if (self.transpose_b) self.n else self.k, if (self.transpose_b) self.k else self.n, self.ldb);
         const c_span = try matrixSpan(self.m, self.n, self.ldc);
         const used: UsedSpans = .{
             .a = try checkSpan(self.batches, self.stride_a, a_span, self.a_elements),
-            .b = try checkSpan(self.batches, self.stride_b, b_span, self.b_elements),
+            .b = try checkSpan(if (broadcast_b) 1 else self.batches, self.stride_b, b_span, self.b_elements),
             .c = try checkSpan(self.batches, self.stride_c, c_span, self.c_elements),
         };
         if (self.batches > 1 and self.stride_c < c_span) {
@@ -370,8 +372,8 @@ pub const F32StridedBatchedLayout = struct {
     };
 
     const Addresses = struct { a: AddressSpan, b: AddressSpan, c: AddressSpan };
-    fn checkedAddresses(self: F32StridedBatchedLayout, output: *anyopaque, a: *const anyopaque, b: *const anyopaque) !Addresses {
-        const used = try self.checkedSpans();
+    fn checkedAddresses(self: F32StridedBatchedLayout, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, broadcast_b: bool) !Addresses {
+        const used = try self.checkedSpans(broadcast_b);
         const addresses: Addresses = .{ .a = try checkAddress(a, used.a), .b = try checkAddress(b, used.b), .c = try checkAddress(output, used.c) };
         // SGEMM is not an in-place operation. Bounding intervals conservatively
         // reject output hidden in interleaved padding; A/B may overlap freely.
@@ -478,12 +480,20 @@ pub const Cublas = struct {
         return self.stridedBatchedF32(stream, output, rhs, lhs, try F32StridedBatchedLayout.packedRowMajor(batches, rows, width, columns, lhs_transposed, rhs_transposed));
     }
 
-    /// The caller retains the three device spans through stream retirement.
-    /// Validate all layout/address arithmetic before even rebinding the stream.
-    pub fn stridedBatchedF32(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, layout: F32StridedBatchedLayout) !void {
-        _ = try layout.checkedAddresses(output, a, b);
+    /// Broadcast a single read-only query matrix across the residual source batches.
+    pub fn stridedBatchedF32BroadcastB(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, layout: F32StridedBatchedLayout) !void {
+        if (layout.stride_b != 0) return error.InvalidCublasShape;
+        _ = try layout.checkedAddresses(output, a, b, true);
         try self.bindStream(stream);
-        try self.submitStridedF32(output, a, b, layout);
+        try self.submitStridedF32(output, a, b, layout, true);
+    }
+
+    /// The caller retains the three device spans through stream retirement.
+    /// Validate all layout/address arithmetic before rebinding the stream.
+    pub fn stridedBatchedF32(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, layout: F32StridedBatchedLayout) !void {
+        _ = try layout.checkedAddresses(output, a, b, false);
+        try self.bindStream(stream);
+        try self.submitStridedF32(output, a, b, layout, false);
     }
 
     pub const f32_source_workspace_bytes = 32 * 1024 * 1024;
@@ -504,7 +514,7 @@ pub const Cublas = struct {
 
         pub fn stridedBatched(self: *const F32Workspace, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, layout: F32StridedBatchedLayout) !void {
             try checkWorkspaceOperands(self.occupied, output, a, b, layout);
-            try self.blas.submitStridedF32(output, a, b, layout);
+            try self.blas.submitStridedF32(output, a, b, layout, false);
         }
     };
 
@@ -514,7 +524,7 @@ pub const Cublas = struct {
     }
 
     fn checkWorkspaceOperands(occupied: F32StridedBatchedLayout.AddressSpan, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, layout: F32StridedBatchedLayout) !void {
-        const addresses = try layout.checkedAddresses(output, a, b);
+        const addresses = try layout.checkedAddresses(output, a, b, false);
         if (occupied.overlaps(addresses.a) or occupied.overlaps(addresses.b) or occupied.overlaps(addresses.c)) return error.InvalidCublasWorkspace;
     }
 
@@ -547,7 +557,7 @@ pub const Cublas = struct {
         self.calls +|= 1;
     }
 
-    fn submitStridedF32(self: *Cublas, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, layout: F32StridedBatchedLayout) !void {
+    fn submitStridedF32(self: *Cublas, output: *anyopaque, a: *const anyopaque, b: *const anyopaque, layout: F32StridedBatchedLayout, broadcast_b: bool) !void {
         const alpha: f32 = 1;
         const beta: f32 = 0;
         try check(self.library.fns.sgemmStridedBatched(
@@ -565,7 +575,7 @@ pub const Cublas = struct {
             @intCast(@max(1, layout.stride_a)),
             b,
             @intCast(layout.ldb),
-            @intCast(@max(1, layout.stride_b)),
+            @intCast(if (broadcast_b) 0 else @max(1, layout.stride_b)),
             &beta,
             output,
             @intCast(layout.ldc),
@@ -643,8 +653,8 @@ pub const Cublas = struct {
         if (self.library.fns.setWorkspace == null or self.library.fns.gemmEx == null) return error.CublasBf16Unavailable;
     }
 
-    /// Row-major output = input * weight^T, BF16 inputs and output. The
-    /// external workspace remains caller-owned until actual stream retirement.
+    /// Row-major output = input * weight^T with BF16 inputs. The program
+    /// selects physical layouts and publication precision.
     pub fn linearBf16(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, input: *const anyopaque, weight: *const anyopaque, rows: usize, width: usize, columns: usize, arithmetic: MatmulArithmetic, workspace: ?*anyopaque, workspace_bytes: usize, compute_major: i32, program: Bf16GemmProgram) !void {
         const m = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
         const k = std.math.cast(c_int, width) orelse return error.InvalidCublasShape;
@@ -669,7 +679,10 @@ pub const Cublas = struct {
         try check(set_workspace(self.handle, workspace, required));
         const alpha: f32 = 1;
         const beta: f32 = if (program.addend == .output) 1 else 0;
-        try check(self.library.fns.gemmEx.?(self.handle, CUBLAS_OP_T, if (program.input_layout == .column_major) CUBLAS_OP_T else CUBLAS_OP_N, n, m, k, &alpha, weight, CUDA_R_16BF, k, input, CUDA_R_16BF, if (program.input_layout == .column_major) m else k, &beta, output, CUDA_R_16BF, n, CUBLAS_COMPUTE_32F, 99));
+        const operation = self.library.fns.gemmEx.?;
+        const weight_columns_contiguous = program.weight_layout == .row_major;
+        const input_rows_contiguous = program.input_layout == .column_major;
+        try check(operation(self.handle, if (weight_columns_contiguous) CUBLAS_OP_T else CUBLAS_OP_N, if (input_rows_contiguous) CUBLAS_OP_T else CUBLAS_OP_N, n, m, k, &alpha, weight, CUDA_R_16BF, if (weight_columns_contiguous) k else n, input, CUDA_R_16BF, if (input_rows_contiguous) m else k, &beta, output, if (program.output_type == .bf16) CUDA_R_16BF else CUDA_R_32F, n, CUBLAS_COMPUTE_32F, 99));
         self.calls +|= 1;
     }
 
@@ -1225,6 +1238,34 @@ test "F32 strided single batch unused zero offsets normalize without changing ad
     StridedGemmProbe.fail = true;
     try std.testing.expectError(error.CublasError, blas.stridedBatchedF32(null, @ptrCast(&c), @ptrCast(&a), @ptrCast(&b), layout));
     try std.testing.expectEqual(@as(u64, 1), blas.calls);
+}
+
+test "F32 strided broadcast B uses one read-only matrix across batches" {
+    var a = [_]f32{ 2, 3, 4, 5 };
+    var b = [_]f32{7};
+    var c: [4]f32 = undefined;
+    const layout: F32StridedBatchedLayout = .{
+        .m = 2,
+        .n = 1,
+        .k = 1,
+        .batches = 2,
+        .lda = 2,
+        .ldb = 1,
+        .ldc = 2,
+        .stride_a = 2,
+        .stride_b = 0,
+        .stride_c = 2,
+        .a_elements = a.len,
+        .b_elements = b.len,
+        .c_elements = c.len,
+    };
+    var blas = StridedGemmProbe.owner();
+    try std.testing.expectError(error.InvalidCublasShape, blas.stridedBatchedF32(null, @ptrCast(&c), @ptrCast(&a), @ptrCast(&b), layout));
+    try std.testing.expectError(error.InvalidCublasShape, blas.stridedBatchedF32BroadcastB(null, @ptrCast(&c), @ptrCast(&a), @ptrCast(&c), layout));
+    try std.testing.expectEqual(@as(u64, 0), blas.calls);
+    try blas.stridedBatchedF32BroadcastB(null, @ptrCast(&c), @ptrCast(&a), @ptrCast(&b), layout);
+    try std.testing.expectEqual(@as(i64, 0), StridedGemmProbe.last.sb);
+    try std.testing.expectEqualSlices(f32, &.{ 14, 21, 28, 35 }, &c);
 }
 
 test "F32 strided rejects output input aliases before stream or SDK publication" {

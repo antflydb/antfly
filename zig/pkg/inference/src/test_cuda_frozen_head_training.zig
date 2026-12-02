@@ -170,3 +170,34 @@ test "CUDA frozen vocabulary LoRA accumulates shared factors across visits" {
     for (expected_a, grad_a) |expected, got| try std.testing.expectApproxEqAbs(expected, got, 1e-7);
     for (expected_b, grad_b) |expected, got| try std.testing.expectApproxEqAbs(expected, got, 1e-7);
 }
+
+test "CUDA frozen vocabulary LoRA FP32 AdamW reproduces fused optimizer weights and moments across updates" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var optimizer: @import("ops/cuda/adamw_f32.zig").Module = .{};
+    defer optimizer.deinit(&ctx);
+
+    const initial = [4]f32{ 0, 1e-5, -3e-4, 1.25 };
+    const gradients = [2][4]f32{ .{ 1e-9, -0.125, 3.125e-5, 0 }, .{ 3e-7, 0.0625, -2e-6, 0.117 } };
+    // FP32 bit patterns from torch.optim.AdamW(fused=True), lr=0.0002.
+    const expected_weights = [2][4]u32{
+        .{ 0xb9288b3e, 0x398a071f, 0xba239b1c, 0x3f9ffb20 },
+        .{ 0xb9288b3b, 0x398a0710, 0xba239b01, 0x3f9ffaf6 },
+    };
+    const expected_mean = [4]u32{ 0x33013c51, 0xbba3d70c, 0x362f526b, 0x3c3fb15e };
+    const expected_variance = [4]u32{ 0x24cf8689, 0x37a3b4f2, 0x2b89dcda, 0x3765a90c };
+    for ([_]f32{ 0, 0.01 }, expected_weights) |decay, weights| {
+        var p = try training.Parameter.init(std.testing.allocator, &ctx, initial.len, &initial);
+        defer p.deinit(&ctx);
+        for (&gradients, 1..) |*gradient, step| {
+            try p.gradient.copyFromHost(&ctx, std.mem.asBytes(gradient));
+            try optimizer.update(&ctx, .{ p.values, p.gradient, p.first_moment, p.second_moment }, @intCast(step), 0.0002, .{ .weight_decay = decay });
+        }
+        for ([_]cuda.DeviceBuffer{ p.values, p.first_moment, p.second_moment }, [_][4]u32{ weights, expected_mean, expected_variance }) |tensor, expected| {
+            var actual: [4]u32 = undefined;
+            try tensor.copyToHost(&ctx, std.mem.asBytes(&actual));
+            try ctx.synchronize();
+            try std.testing.expectEqualSlices(u32, &expected, &actual);
+        }
+    }
+}

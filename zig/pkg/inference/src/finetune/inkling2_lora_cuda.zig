@@ -10,8 +10,67 @@ const attention = @import("../architectures/inkling2_attention_weights.zig");
 const checkpoint = @import("../architectures/inkling2_checkpoint.zig");
 const frozen = @import("frozen_head_lora_cuda.zig");
 const cuda = @import("../ops/cuda/buffer.zig");
+const libraries = @import("../ops/cuda/libraries.zig");
 const Context = @import("../ops/cuda/context.zig").CudaContext;
 const Buffer = cuda.DeviceBuffer;
+
+pub const Arithmetic = enum { fast, reference };
+
+const ReferenceSchedule = struct {
+    f32_blas: libraries.Cublas,
+    bf16_blas: libraries.Cublas,
+    bf16_workspace: Buffer,
+    scratch: Buffer = .{},
+
+    fn init(ctx: *Context) !ReferenceSchedule {
+        if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return error.UnsupportedInkling2TrainingArithmetic;
+        var f32_blas = try libraries.Cublas.init(ctx.stream);
+        errdefer f32_blas.deinit();
+        var bf16_blas = try libraries.Cublas.init(ctx.stream);
+        errdefer bf16_blas.deinit();
+        try bf16_blas.requireBf16();
+        return .{
+            .f32_blas = f32_blas,
+            .bf16_blas = bf16_blas,
+            .bf16_workspace = try Buffer.alloc(ctx, try libraries.MatmulArithmetic.bf16_reduced.workspaceBytes(ctx.info.compute_major)),
+        };
+    }
+
+    fn deinit(self: *ReferenceSchedule, ctx: *Context) void {
+        self.bf16_blas.deinit();
+        self.f32_blas.deinit();
+        self.bf16_workspace.free(ctx);
+        self.scratch.free(ctx);
+    }
+
+    fn bind(self: *ReferenceSchedule, model: *decoder.Decoder, tape: *graph.Tape) !void {
+        const rows: usize = tape.rows;
+        const width: usize = tape.width;
+        const rank = model.text.loop_config.gate_rank;
+        // Eight normalized sources, three grouped queries, and their scores
+        // and weights dominate the other residual/controller scratch layouts.
+        const bytes = @max(@max(rows * (11 * width + 48), rows * (6 * width + 16) + 4 * width), (rows + width) * rank) * @sizeOf(f32);
+        if (self.scratch.len < bytes) {
+            const replacement = try Buffer.alloc(model.ctx, bytes);
+            self.scratch.free(model.ctx);
+            self.scratch = replacement;
+        }
+        model.mix.training_schedule = .{ .blas = &self.f32_blas, .scratch = self.scratch };
+        model.blas.training_classic_bf16 = .{ .blas = &self.bf16_blas, .arithmetic = .bf16_reduced, .workspace = self.bf16_workspace };
+        model.attn.convolution.reference_arithmetic = true;
+        model.attn.normalization.reference_arithmetic = true;
+        tape.ffn.training_blas = &self.f32_blas;
+        tape.attention_backward.tape.bf16_probability_context = true;
+        tape.attention_backward.tape.tiled_bf16_probability_context = true;
+    }
+
+    fn unbind(model: *decoder.Decoder) void {
+        model.mix.training_schedule = null;
+        model.blas.training_classic_bf16 = null;
+        model.attn.convolution.reference_arithmetic = false;
+        model.attn.normalization.reference_arithmetic = false;
+    }
+};
 
 pub const Step = struct {
     loss: f64,
@@ -36,8 +95,13 @@ pub const Trainer = struct {
     norm: Buffer,
     host: cuda.HostBuffer,
     tape: ?graph.Tape = null,
+    reference: ?ReferenceSchedule = null,
 
     pub fn init(allocator: std.mem.Allocator, model: *decoder.Decoder, head: *frozen.Trainer, seed: u64) !Trainer {
+        return initWithArithmetic(allocator, model, head, seed, .fast);
+    }
+
+    pub fn initWithArithmetic(allocator: std.mem.Allocator, model: *decoder.Decoder, head: *frozen.Trainer, seed: u64, arithmetic: Arithmetic) !Trainer {
         if (!model.training_graph or model.ctx != head.ctx or model.text.hidden_size != head.hidden) return error.InvalidInkling2TrainingState;
         const ctx = model.ctx;
         const rank = head.rank;
@@ -84,6 +148,8 @@ pub const Trainer = struct {
         errdefer partial.free(ctx);
         var norm = try Buffer.alloc(ctx, 4);
         errdefer norm.free(ctx);
+        var reference: ?ReferenceSchedule = if (arithmetic == .reference) try ReferenceSchedule.init(ctx) else null;
+        errdefer if (reference) |*active| active.deinit(ctx);
         return .{
             .allocator = allocator,
             .model = model,
@@ -93,6 +159,7 @@ pub const Trainer = struct {
             .partial = partial,
             .norm = norm,
             .host = try cuda.HostBuffer.alloc(ctx, 4),
+            .reference = reference,
         };
     }
 
@@ -100,6 +167,7 @@ pub const Trainer = struct {
         if (self.tape) |*tape| tape.deinit();
         const ctx = self.model.ctx;
         ctx.synchronize() catch {};
+        if (self.reference) |*active| active.deinit(ctx);
         self.host.free(ctx);
         self.norm.free(ctx);
         self.partial.free(ctx);
@@ -118,6 +186,7 @@ pub const Trainer = struct {
         }
         if (self.tape == null) self.tape = try graph.Tape.init(ctx, model.text, rows, self.head.rank, &self.bindings);
         const tape = &self.tape.?;
+        if (self.reference) |*active| try active.bind(model, tape);
         var request: decoder.Request = undefined;
         try request.initWithPrefill(self.allocator, model, rows, rows);
         defer request.deinit() catch @panic("unable to release drained Inkling training request");
@@ -130,6 +199,7 @@ pub const Trainer = struct {
     }
 
     pub fn evaluate(self: *Trainer, tokens: []const u32, targets: []const u32) !f64 {
+        defer if (self.reference != null) ReferenceSchedule.unbind(self.model);
         var batch = try self.forward(tokens, targets);
         defer batch.deinit(self.model.ctx);
         return self.head.evaluate(batch);
@@ -138,6 +208,7 @@ pub const Trainer = struct {
     /// Materialize both the vocabulary and all tied attention gradients.
     pub fn backward(self: *Trainer, tokens: []const u32, targets: []const u32) !Step {
         const ctx = self.model.ctx;
+        defer if (self.reference != null) ReferenceSchedule.unbind(self.model);
         var batch = try self.forward(tokens, targets);
         defer batch.deinit(ctx);
         const tape = &self.tape.?;
@@ -146,6 +217,9 @@ pub const Trainer = struct {
         const grad = tape.get(.feature_grad);
         if (skip != 0) try tape.math.zeroF32(ctx, grad, @intCast(skip * tape.width));
         const loss = try self.head.seedTrainingGradient(batch, try grad.borrowRange(skip * bytes, targets.len * bytes));
+        // The vocabulary head consumes an F32 view of a BF16 decoder output.
+        // Its cotangent crosses the same BF16 boundary before decoder backward.
+        if (self.reference != null) try tape.math.roundF32ThroughBf16(ctx, grad, grad, tape.values);
         try self.model.trainingGraphVjp(tape);
 
         const math = &self.head.math;
@@ -163,7 +237,7 @@ pub const Trainer = struct {
         if (step == 0 or step > 16777216 or !std.math.isFinite(rate) or rate <= 0) return error.InvalidOptimizerState;
         const result = try self.backward(tokens, targets);
         const ctx = self.model.ctx;
-        try self.parameters.update(ctx, &self.head.math, step, rate);
+        try self.parameters.update(ctx, &self.head.optimizer, step, rate);
         try self.head.update(step, rate);
         try ctx.synchronize();
         return result;

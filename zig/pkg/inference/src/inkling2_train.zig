@@ -12,6 +12,7 @@ const chat = @import("architectures/inkling2_chat.zig");
 const Message = @import("pipelines/generation.zig").Message;
 const files = @import("util/c_file.zig");
 const training = @import("finetune/frozen_head_lora_cuda.zig");
+const state = @import("finetune/inkling2_training_state.zig");
 const full = @import("finetune/inkling2_lora_cuda.zig");
 const attention = @import("architectures/inkling2_attention_weights.zig");
 const safetensors = @import("models/safetensors.zig");
@@ -21,7 +22,7 @@ const Loss = @import("ops/cuda/softcapped_cross_entropy.zig").Module;
 const Context = @import("ops/cuda/context.zig").CudaContext;
 
 const Allocator = std.mem.Allocator;
-const Example = struct { tokens: []const u32, completion_start: usize };
+const Example = struct { inputs: []const u32, targets: []const u32 };
 const JsonExample = struct { messages: []const struct { role: []const u8, content: []const u8 } };
 const adapter_names = [_][]const u8{
     "base_model.model.model.llm.unembed.lora_A.weight",
@@ -42,6 +43,11 @@ const Options = struct {
     max_tokens: u32 = 2048,
     rate: f64 = 0.001,
     seed: u64 = 7,
+    save_state: bool = false,
+    capture_trajectory: ?[]const u8 = null,
+    resume_state: ?[]const u8 = null,
+    dataset_format: enum { chat, token_fixture } = .chat,
+    arithmetic: full.Arithmetic = .fast,
     targets: enum { head, all } = .head,
 };
 
@@ -52,8 +58,16 @@ fn options(args: *std.process.Args.Iterator, model_dir: []const u8) !Options {
         .output_dir = args.next() orelse return error.InvalidArguments,
     };
     while (args.next()) |name| {
+        if (std.mem.eql(u8, name, "--save-state")) {
+            opts.save_state = true;
+            continue;
+        }
         const value = args.next() orelse return error.InvalidArguments;
-        if (std.mem.eql(u8, name, "--eval-dataset")) {
+        if (std.mem.eql(u8, name, "--capture-trajectory")) {
+            opts.capture_trajectory = value;
+        } else if (std.mem.eql(u8, name, "--resume-state")) {
+            opts.resume_state = value;
+        } else if (std.mem.eql(u8, name, "--eval-dataset")) {
             opts.evaluation = value;
         } else if (std.mem.eql(u8, name, "--rank")) {
             opts.rank = try std.fmt.parseInt(u32, value, 10);
@@ -65,11 +79,19 @@ fn options(args: *std.process.Args.Iterator, model_dir: []const u8) !Options {
             opts.rate = try std.fmt.parseFloat(f64, value);
         } else if (std.mem.eql(u8, name, "--seed")) {
             opts.seed = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, name, "--dataset-format")) {
+            opts.dataset_format = std.meta.stringToEnum(@TypeOf(opts.dataset_format), value) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, name, "--arithmetic")) {
+            opts.arithmetic = std.meta.stringToEnum(full.Arithmetic, value) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, name, "--targets")) {
             opts.targets = std.meta.stringToEnum(@TypeOf(opts.targets), value) orelse return error.InvalidArguments;
         } else return error.InvalidArguments;
     }
     if (opts.rank == 0 or opts.steps == 0 or opts.steps > 16777216 or opts.max_tokens < 2 or
+        (opts.arithmetic != .fast and opts.targets != .all) or
+        ((opts.save_state or opts.resume_state != null) and opts.targets != .all) or
+        (opts.capture_trajectory != null and opts.dataset_format != .token_fixture) or
+        (opts.dataset_format == .token_fixture and (opts.targets != .all or opts.steps < 2 or opts.resume_state != null)) or
         !std.math.isFinite(opts.rate) or opts.rate <= 0) return error.InvalidArguments;
     return opts;
 }
@@ -100,7 +122,7 @@ fn prepareExample(allocator: Allocator, scratch: Allocator, tok: Tokenizer, line
             dest.* = @intCast(token);
         }
     }
-    return .{ .tokens = tokens, .completion_start = prompt.suffix.len };
+    return .{ .inputs = tokens[0 .. tokens.len - 1], .targets = tokens[prompt.suffix.len..] };
 }
 
 fn readExamples(allocator: Allocator, scratch: Allocator, tok: Tokenizer, path: []const u8, max_tokens: u32, vocab: u32) ![]const Example {
@@ -125,9 +147,9 @@ fn readExamples(allocator: Allocator, scratch: Allocator, tok: Tokenizer, path: 
 
 fn cacheBatch(allocator: Allocator, model: *decoder.Decoder, loss: *Loss, example: Example) !training.Batch {
     const ctx = model.ctx;
-    const inputs = example.tokens[0 .. example.tokens.len - 1];
-    const first = example.completion_start - 1;
-    const targets = example.tokens[example.completion_start..];
+    const inputs = example.inputs;
+    const first = inputs.len - example.targets.len;
+    const targets = example.targets;
     const fast = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
     const chunk: u32 = @intCast(@min(inputs.len, decoder.preferredPrefillRows(inputs.len, fast)));
     const width = model.text.hidden_size;
@@ -153,7 +175,7 @@ fn cacheBatch(allocator: Allocator, model: *decoder.Decoder, loss: *Loss, exampl
 
 fn maxRows(examples: []const Example) u32 {
     var rows: u32 = 0;
-    for (examples) |example| rows = @max(rows, @as(u32, @intCast(example.tokens.len - example.completion_start)));
+    for (examples) |example| rows = @max(rows, @as(u32, @intCast(example.targets.len)));
     return rows;
 }
 
@@ -311,28 +333,200 @@ fn evaluateFull(trainer: *full.Trainer, examples: []const Example) !?f64 {
     var sum: f64 = 0;
     var count: usize = 0;
     for (examples) |example| {
-        const targets = example.tokens[example.completion_start..];
-        const loss = try trainer.evaluate(example.tokens[0 .. example.tokens.len - 1], targets);
+        const targets = example.targets;
+        const loss = try trainer.evaluate(example.inputs, targets);
         sum += loss * @as(f64, @floatFromInt(targets.len));
         count += targets.len;
     }
     return sum / @as(f64, @floatFromInt(count));
 }
 
-fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, head: *training.Trainer, train: []const Example, eval: []const Example) !void {
-    var trainer = try full.Trainer.init(a, model, head, opts.seed);
+const Qualification = struct {
+    io: std.Io,
+    source: std.Io.Dir,
+    active_lora: bool,
+    initial: [3][]const u8 = undefined,
+    captured: [5][]const u8 = undefined,
+
+    const initial_names = [_][]const u8{ "attention_initial.f32", "head_a_initial.f32", "head_b_initial.f32" };
+    const captured_names = [_][]const u8{ "attention_gradient.f32", "attention_updated.f32", "head_a_gradient.f32", "head_b_gradient.f32", "features.bf16" };
+
+    fn open(a: Allocator, io: std.Io, opts: Options) !Qualification {
+        var source = try std.Io.Dir.cwd().openDir(io, opts.dataset, .{});
+        errdefer source.close(io);
+        const data = try source.readFileAlloc(io, "native.json", a, .limited(8192));
+        defer a.free(data);
+        const parsed = try std.json.parseFromSlice(struct { rank: u32, active_lora: bool }, a, data, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        if (parsed.value.rank != opts.rank) return error.InvalidInkling2QualificationFixture;
+        return .{ .io = io, .source = source, .active_lora = parsed.value.active_lora };
+    }
+
+    fn readTokens(self: Qualification, a: Allocator, name: []const u8, max_tokens: u32, vocab: u32) ![]const u32 {
+        const bytes = try self.source.readFileAlloc(self.io, name, a, .limited(@as(usize, max_tokens) * 4 + 1));
+        defer a.free(bytes);
+        if (bytes.len == 0 or bytes.len % 4 != 0) return error.InvalidInkling2QualificationFixture;
+        const tokens = try a.alloc(u32, bytes.len / 4);
+        errdefer a.free(tokens);
+        for (tokens, 0..) |*token, i| {
+            token.* = std.mem.readInt(u32, bytes[4 * i ..][0..4], .little);
+            if (token.* >= vocab) return error.InvalidInkling2Token;
+        }
+        return tokens;
+    }
+
+    fn examples(self: Qualification, a: Allocator, opts: Options, vocab: u32) ![]const Example {
+        const inputs = try self.readTokens(a, "tokens.u32", opts.max_tokens - 1, vocab);
+        const targets = try self.readTokens(a, "targets.u32", opts.max_tokens - 1, vocab);
+        if (targets.len > inputs.len) return error.InvalidInkling2QualificationFixture;
+        const set = try a.alloc(Example, 1);
+        set[0] = .{ .inputs = inputs, .targets = targets };
+        return set;
+    }
+
+    fn initialize(self: *Qualification, a: Allocator, trainer: *full.Trainer) !void {
+        const head = trainer.head;
+        const ctx = trainer.model.ctx;
+        for (initial_names, [_]cuda.DeviceBuffer{ trainer.parameters.values, head.a.values, head.b.values }, &self.initial) |name, dest, *saved| {
+            const bytes = try self.source.readFileAlloc(self.io, name, a, .limited(dest.len + 1));
+            if (bytes.len != dest.len) return error.InvalidInkling2QualificationFixture;
+            var i: usize = 0;
+            while (i < bytes.len) : (i += 4) {
+                const value: f32 = @bitCast(std.mem.readInt(u32, bytes[i..][0..4], .little));
+                if (!std.math.isFinite(value)) return error.NonFiniteTrainingWeights;
+            }
+            try dest.copyFromHost(ctx, bytes);
+            try ctx.synchronize();
+            saved.* = bytes;
+        }
+    }
+
+    fn capture(self: *Qualification, a: Allocator, trainer: *full.Trainer) !void {
+        const ctx = trainer.model.ctx;
+        const head = trainer.head;
+        const buffers = [_]cuda.DeviceBuffer{
+            trainer.parameters.gradient, trainer.parameters.values, head.a.gradient, head.b.gradient, trainer.tape.?.features,
+        };
+        for (buffers, &self.captured) |device, *result| {
+            var pinned = try cuda.HostBuffer.alloc(ctx, device.len);
+            defer pinned.free(ctx);
+            try device.copyToHost(ctx, pinned.bytes());
+            try ctx.synchronize();
+            result.* = try a.dupe(u8, pinned.constBytes());
+        }
+    }
+
+    fn publish(self: Qualification, a: Allocator, opts: Options, example: Example, losses: []const f64, timings: []const f64, peak: usize, heldout: []const Example, initial_eval: ?f64, final_eval: ?f64) !void {
+        var out = try std.Io.Dir.cwd().openDir(self.io, opts.output_dir, .{});
+        defer out.close(self.io);
+        try out.writeFile(self.io, .{ .sub_path = "tokens.u32", .data = std.mem.sliceAsBytes(example.inputs) });
+        try out.writeFile(self.io, .{ .sub_path = "targets.u32", .data = std.mem.sliceAsBytes(example.targets) });
+        for (initial_names, self.initial) |name, data|
+            try out.writeFile(self.io, .{ .sub_path = name, .data = data });
+        for (captured_names, self.captured) |name, data|
+            try out.writeFile(self.io, .{ .sub_path = name, .data = data });
+        if (heldout.len > 0) {
+            const eval_tokens = try std.json.Stringify.valueAlloc(a, heldout, .{});
+            defer a.free(eval_tokens);
+            try out.writeFile(self.io, .{ .sub_path = "heldout_tokens.json", .data = eval_tokens });
+        }
+        const summary = try std.json.Stringify.valueAlloc(a, .{
+            .rank = opts.rank,
+            .active_lora = self.active_lora,
+            .learning_rate = opts.rate,
+            .heldout_nll_before = initial_eval,
+            .heldout_nll_after = final_eval,
+            .arithmetic = opts.arithmetic,
+            .loss = losses,
+            .steps_s = timings,
+            .peak_bytes = peak,
+        }, .{ .whitespace = .indent_2 });
+        defer a.free(summary);
+        try out.writeFile(self.io, .{ .sub_path = "native.json", .data = summary });
+    }
+};
+
+fn trainingDigest(a: Allocator, opts: Options, source: *const checkpoint.Checkpoint, trainer: *full.Trainer, examples: []const Example) !state.Digest {
+    var hash = state.Hasher.init(.{});
+    const config = try std.json.Stringify.valueAlloc(a, source.config.value, .{});
+    defer a.free(config);
+    state.hashInt(&hash, u64, config.len);
+    hash.update(config);
+    state.hashInt(&hash, u64, source.reader.file_bytes.len);
+    files.MmapRegion.adviseBytesSequential(source.reader.file_bytes);
+    hash.update(source.reader.file_bytes);
+    state.hashInt(&hash, u64, opts.seed);
+    state.hashInt(&hash, u32, opts.rank);
+    state.hashInt(&hash, u64, @bitCast(opts.rate));
+    state.hashInt(&hash, u8, @backingInt(opts.arithmetic));
+    // Exact resume binds the optimizer snapshot to the decoder's backward arithmetic.
+    hash.update("fused-adamw-f32-v1");
+    if (opts.arithmetic == .reference) hash.update("reference-adjoint-v5-bounded-gqa-clamp");
+    state.hashInt(&hash, u32, trainer.head.max_rows);
+    const device = trainer.model.ctx.info;
+    state.hashInt(&hash, i32, device.driver_version);
+    state.hashInt(&hash, i32, device.compute_major);
+    state.hashInt(&hash, i32, device.compute_minor);
+    state.hashInt(&hash, u64, trainer.model.blas.version orelse 0);
+    state.hashInt(&hash, u32, if (trainer.reference) |schedule| schedule.bf16_blas.version else 0);
+    state.hashInt(&hash, u64, examples.len);
+    for (examples) |example| {
+        for ([_][]const u32{ example.inputs, example.targets }) |tokens| {
+            state.hashInt(&hash, u64, tokens.len);
+            for (tokens) |token| state.hashInt(&hash, u32, token);
+        }
+    }
+    var digest: state.Digest = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+fn captureTrajectoryStep(io: std.Io, dir: std.Io.Dir, trainer: *full.Trainer, step: usize) !void {
+    const ctx = trainer.model.ctx;
+    const head = trainer.head;
+    const names = [_][]const u8{ "attention_gradient", "attention_weights", "head_a_gradient", "head_b_gradient", "head_a_weights", "head_b_weights" };
+    for (names, [_]cuda.DeviceBuffer{
+        trainer.parameters.gradient, trainer.parameters.values, head.a.gradient, head.b.gradient, head.a.values, head.b.values,
+    }) |name, device| {
+        var host = try cuda.HostBuffer.alloc(ctx, device.len);
+        defer host.free(ctx);
+        errdefer ctx.synchronize() catch {};
+        try device.copyToHost(ctx, host.bytes());
+        try ctx.synchronize();
+        var buffer: [96]u8 = undefined;
+        try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buffer, "step-{d}-{s}.f32", .{ step, name }), .data = host.constBytes() });
+    }
+}
+
+fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, source: *const checkpoint.Checkpoint, head: *training.Trainer, train: []const Example, eval: []const Example, qualification: ?*Qualification) !void {
+    var trainer = try full.Trainer.initWithArithmetic(a, model, head, opts.seed, opts.arithmetic);
     defer trainer.deinit();
+    var trace_output: ?std.Io.Dir = null;
+    defer if (trace_output) |dir| dir.close(io);
+    if (opts.capture_trajectory) |path| {
+        try std.Io.Dir.cwd().createDir(io, path, .default_dir);
+        trace_output = try std.Io.Dir.cwd().openDir(io, path, .{});
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    if (qualification) |capture| try capture.initialize(arena.allocator(), &trainer);
+    const digest = if (opts.save_state or opts.resume_state != null) try trainingDigest(a, opts, source, &trainer, train) else null;
+    const completed = if (opts.resume_state) |path| try state.restore(a, io, path, &trainer, opts.steps, digest.?) else 0;
     const initial_train = (try evaluateFull(&trainer, train)).?;
     const initial_eval = try evaluateFull(&trainer, eval);
-    const timings = try a.alloc(f64, opts.steps);
-    defer a.free(timings);
-    for (timings, 0..) |*time, i| {
+    const timings = try arena.allocator().alloc(f64, opts.steps - completed);
+    const losses = try arena.allocator().alloc(f64, opts.steps - completed);
+    for (timings, 0..) |*time, index| {
+        const i = completed + index;
         const example = train[i % train.len];
-        const inputs = example.tokens[0 .. example.tokens.len - 1];
-        const targets = example.tokens[example.completion_start..];
+        const inputs = example.inputs;
+        const targets = example.targets;
         const tick = platform.time.monotonicNs();
         const step = try trainer.train(inputs, targets, @intCast(i + 1), opts.rate);
         time.* = @as(f64, @floatFromInt(platform.time.monotonicNs() - tick)) / 1e9;
+        losses[index] = step.loss;
+        if (trace_output) |dir| try captureTrajectoryStep(io, dir, &trainer, i + 1);
+        if (i == 0) if (qualification) |capture| try capture.capture(arena.allocator(), &trainer);
         std.debug.print("step {d} loss={d:.6} grad_norm={d:.6} attention_grad_norm={d:.6} input_tokens={d} supervised_tokens={d} seconds={d:.4}\n", .{ i + 1, step.loss, step.gradient_norm, step.attention_gradient_norm, inputs.len, targets.len, time.* });
     }
     const final_train = (try evaluateFull(&trainer, train)).?;
@@ -340,12 +534,17 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, h
     try saveAndVerify(a, io, opts.output_dir, opts.model_dir, head, model.text.vocab_size, &trainer);
     if (final_train != (try evaluateFull(&trainer, train)).? or final_eval != try evaluateFull(&trainer, eval))
         return error.AdapterRoundTripMismatch;
+    if (opts.save_state) try state.save(a, io, opts.output_dir, &trainer, opts.steps, digest.?);
+    if (qualification) |capture| try capture.publish(a, opts, train[0], losses, timings, model.ctx.device_allocations.snapshot().physical_peak, eval, initial_eval, final_eval);
     try writeResult(a, io, opts.output_dir, .{
         .targets = checkpoint.layer_count * attention.lora_projection_weights.len + 1,
         .decoder_visits = checkpoint.visit_count,
         .device = model.ctx.info.nameSlice(),
         .steps = opts.steps,
+        .resumed_steps = completed,
+        .training_state = if (opts.save_state) state.file_name else null,
         .rank = opts.rank,
+        .arithmetic = opts.arithmetic,
         .seed = opts.seed,
         .learning_rate = opts.rate,
         .train_examples = train.len,
@@ -355,6 +554,7 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, h
         .eval_nll_before = initial_eval,
         .eval_nll_after = final_eval,
         .step_seconds = timings,
+        .step_losses = losses,
         .device_peak_bytes = model.ctx.device_allocations.snapshot().physical_peak,
         .adapter_reload_exact = true,
     });
@@ -366,7 +566,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     const model_dir = args.next() orelse "--help";
     if (std.mem.eql(u8, model_dir, "--help")) {
-        std.debug.print("usage: antfly-inference-inkling2-train-cuda MODEL DATASET.jsonl OUTPUT_DIR [--targets head|all] [--eval-dataset EVAL.jsonl] [--rank N] [--steps N] [--max-tokens N] [--learning-rate RATE] [--seed N]\n", .{});
+        std.debug.print("usage: antfly-inference-inkling2-train-cuda MODEL DATASET.jsonl OUTPUT_DIR [--targets head|all] [--arithmetic fast|reference] [--dataset-format chat|token_fixture] [--capture-trajectory DIR] [--save-state] [--resume-state FILE] [--eval-dataset EVAL.jsonl] [--rank N] [--steps N] [--max-tokens N] [--learning-rate RATE] [--seed N]\n--steps is the total optimizer step count, including any restored steps. --save-state writes training_state.safetensors.\n", .{});
         return;
     }
     const opts = try options(&args, model_dir);
@@ -384,7 +584,12 @@ pub fn main(init: std.process.Init) !void {
     if (opts.targets == .all and opts.max_tokens > decoder.max_prefill_chunk_rows + 1) return error.InvalidInkling2TrainingLength;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const train = try readExamples(arena.allocator(), a, hf.tokenizer(), opts.dataset, opts.max_tokens, text.unpadded_vocab_size);
+    var qualification: ?Qualification = if (opts.dataset_format == .token_fixture) try Qualification.open(a, init.io, opts) else null;
+    defer if (qualification) |capture| capture.source.close(init.io);
+    const train = if (qualification) |capture|
+        try capture.examples(arena.allocator(), opts, text.unpadded_vocab_size)
+    else
+        try readExamples(arena.allocator(), a, hf.tokenizer(), opts.dataset, opts.max_tokens, text.unpadded_vocab_size);
     const eval = if (opts.evaluation) |file| try readExamples(arena.allocator(), a, hf.tokenizer(), file, opts.max_tokens, text.unpadded_vocab_size) else &.{};
 
     var ctx = try Context.initDefault();
@@ -398,7 +603,7 @@ pub fn main(init: std.process.Init) !void {
     defer model.deinit();
     var trainer = try training.Trainer.init(a, &ctx, &model.blas, try model.trainingHead(), text.hidden_size, text.unpadded_vocab_size, opts.rank, @max(maxRows(train), maxRows(eval)), text.final_logit_softcapping, opts.seed);
     defer trainer.deinit();
-    if (opts.targets == .all) return trainFull(a, init.io, opts, &model, &trainer, train, eval);
+    if (opts.targets == .all) return trainFull(a, init.io, opts, &model, &source, &trainer, train, eval, if (qualification) |*capture| capture else null);
 
     const batches = try a.alloc(training.Batch, train.len + eval.len);
     defer a.free(batches);
@@ -409,7 +614,7 @@ pub fn main(init: std.process.Init) !void {
     var max_input_tokens: usize = 0;
     const started = platform.time.monotonicNs();
     for ([_][]const Example{ train, eval }) |set| for (set) |example| {
-        max_input_tokens = @max(max_input_tokens, example.tokens.len - 1);
+        max_input_tokens = @max(max_input_tokens, example.inputs.len);
         batches[initialized] = try cacheBatch(a, &model, &feature_loss, example);
         initialized += 1;
     };

@@ -1560,6 +1560,60 @@ across its three visits. The validated query path captures those
 visits separately and sums their contributions into one adapter
 gradient.
 
+On the DGX Spark, select `--targets all --arithmetic reference` for the
+deterministic packed PyTorch comparison. With PyTorch `2.14.1+cu130`, the
+independent rank-8 trajectories covered eight updates on 27 tokens with
+active A and B factors and three updates each on 85, 512, 1,024 and
+2,048 tokens. The two long fixtures
+supervised the final eight tokens of one sequence per update. Both trainers
+started with identical parameters and computed their own activations, routes,
+gradients and optimizer updates. Every saved FP32 attention and head
+gradient and every post-update weight matched bit for bit. The strict
+gate allows 1% aggregate attention relative L2 error, 2% for the worst
+attention projection and 2% for each vocabulary-head factor.
+
+Median training-step times on the shared Spark covered the forward pass,
+backward pass and AdamW update. Each median used the three updates from
+the corresponding qualification trajectory.
+
+| Input tokens | Native reference | Deterministic packed PyTorch | Observed speedup |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 8.45 s | 18.98 s | 2.25× |
+| 2,048 | 18.98 s | 49.57 s | 2.61× |
+
+The long-sequence reference backward pass computes Q/K/V contractions in
+K8 order and batches complete groups of query heads. The temporary storage
+for these contractions is 165 MiB at 1,024 tokens and 154.5 MiB at 2,048.
+At the L2 clipping threshold, a scale ratio that rounds to one retains the
+direct input gradient and contributes zero through the clamp. Reference
+optimizer snapshots include the arithmetic version in their resume identity.
+
+To reproduce the three-update check, use a native token fixture of the
+desired length. The token limit includes the final label. Run the native
+trainer from the repository root, then use the packed PyTorch oracle to
+check the exported tensors.
+
+```sh
+zig/zig-out/bin/antfly-inference-inkling2-train-cuda \
+  "$INKLING2_MODEL_DIR" "$TOKEN_FIXTURE" "$OUTPUT_DIR" \
+  --targets all --arithmetic reference --dataset-format token_fixture \
+  --rank 8 --learning-rate 0.0002 --max-tokens 2049 --steps 3 \
+  --capture-trajectory "$STEP_DIR"
+CUBLAS_WORKSPACE_CONFIG=:4096:8 "$QLORA_PYTHON" \
+  zig/pkg/inference/scripts/inkling2/qualify_native_training.py \
+  "$INKLING2_MODEL_DIR" "$OUTPUT_DIR" --kernel "$PACKED_EXPERT_KERNEL" \
+  --deterministic-reference --compare-trajectory \
+  --matched-step-captures "$STEP_DIR" --require-multistep-gradient-parity
+```
+
+To localize a gradient sign change, enable both
+`ANTFLY_INKLING2_FULL_TRAINING_BACKWARD_TRACE=1` and
+`ANTFLY_INKLING2_FULL_TRAINING_PROJECTION_TRACE=1` in the native readout
+test. Pass `--trace-projection-signs` to the comparison script to inspect
+the projection inputs, upstream gradients and tied-visit contributions
+to each A and B factor. The following operator measurements and earlier
+fast-mode experiments use their own arithmetic schedules.
+
 The loss seed reaches all five branches of the final residual mixer.
 A separate full-sequence replay runs the four rank-8 attention adapters
 with nonzero A and B factors at a selected visit. The backward pass
@@ -1652,7 +1706,7 @@ to the two activation streams selected different expert sets on 41 of 576
 token-visits, first at visit 6 (zero-based). An isolated CUDA residual
 mixer that normalized each source explicitly before both contractions
 reduced the first visit's FFN-input mismatch from two values to one on
-the same operands. Full unrestricted numerical parity remains open.
+the same operands. These measurements used the fast arithmetic schedule.
 
 Longer training sequences use the F32 streaming attention schedule. The
 512-token regression reproduced the previous features, gradients, and

@@ -8,6 +8,7 @@ const cuda = @import("../ops/cuda/buffer.zig");
 const Context = @import("../ops/cuda/context.zig").CudaContext;
 const Blas = @import("../ops/cuda/cublaslt.zig").CublasLt;
 const Loss = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
+const AdamW = @import("../ops/cuda/adamw_f32.zig").Module;
 const TrainingMath = @import("../ops/cuda/training_math.zig").Module;
 const Buffer = cuda.DeviceBuffer;
 const linear_lora = @import("../ops/cuda/linear_lora_f32.zig");
@@ -74,8 +75,8 @@ pub const Parameter = struct {
         self.values.free(ctx);
     }
 
-    pub fn update(self: Parameter, ctx: *Context, math: *const TrainingMath, step: u32, rate: f64) !void {
-        try math.launchAdamW(ctx, .{ self.values, self.gradient, self.first_moment, self.second_moment }, self.values.len / 4, step, rate, .{ .weight_decay = 0 });
+    pub fn update(self: Parameter, ctx: *Context, optimizer: *AdamW, step: u32, rate: f64) !void {
+        try optimizer.update(ctx, .{ self.values, self.gradient, self.first_moment, self.second_moment }, step, @floatCast(rate), .{ .weight_decay = 0 });
     }
 };
 
@@ -84,6 +85,7 @@ pub const Trainer = struct {
     blas: *Blas,
     loss: Loss = .{},
     math: TrainingMath,
+    optimizer: AdamW = .{},
     head: Buffer,
     hidden: u32,
     vocab: u32,
@@ -163,6 +165,7 @@ pub const Trainer = struct {
         self.host.free(self.ctx);
         self.b.deinit(self.ctx);
         self.a.deinit(self.ctx);
+        self.optimizer.deinit(self.ctx);
         self.math.deinit(self.ctx);
         self.loss.deinit(self.ctx);
     }
@@ -172,7 +175,9 @@ pub const Trainer = struct {
         try self.blas.matmulBf16WeightF32Out(self.ctx, self.base_logits, batch.bf16, self.head, self.workspace, batch.rows, self.hidden, self.vocab);
         try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.rank_rows, batch.f32, self.a.values, self.workspace, batch.rows, self.hidden, self.rank);
         try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.delta, self.rank_rows, self.b.values, self.workspace, batch.rows, self.rank, self.vocab);
-        try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, self.cap);
+        const schedule: @import("../ops/cuda/softcapped_cross_entropy.zig").LossSchedule =
+            if (self.blas.training_classic_bf16 != null and self.vocab >= 65536 and std.math.isFinite(1.0 / self.cap)) .wide_log_softmax else .fused;
+        try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, self.cap, schedule);
         const host = self.host.bytes()[0 .. @as(usize, batch.rows) * 4];
         try self.loss_rows.copyToHost(self.ctx, host);
         try self.ctx.synchronize();
@@ -266,8 +271,8 @@ pub const Trainer = struct {
     }
 
     pub fn update(self: *Trainer, step: u32, rate: f64) !void {
-        try self.a.update(self.ctx, &self.math, step, rate);
-        try self.b.update(self.ctx, &self.math, step, rate);
+        try self.a.update(self.ctx, &self.optimizer, step, rate);
+        try self.b.update(self.ctx, &self.optimizer, step, rate);
     }
 
     pub fn weights(self: *const Trainer) [2]Buffer {

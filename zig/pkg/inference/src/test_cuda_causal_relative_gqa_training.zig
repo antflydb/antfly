@@ -20,6 +20,7 @@ const Fixture = struct {
     score_scale: f32,
     torch_sdpa_median_ms: ?f64 = null,
     fp32_reference: ?bool = null,
+    deterministic_sdpa: bool = false,
 
     fn geometry(self: Fixture) training.Geometry {
         return .{ .query = .{
@@ -60,7 +61,15 @@ fn f32At(data: []const u8, byte: usize, bf16: bool) f32 {
     return @bitCast(std.mem.readInt(u32, data[byte..][0..4], .little));
 }
 
-fn check(ctx: *Context, path: []const u8, label: []const u8, names: []const []const u8, images: []const buffer.DeviceBuffer, matched_sdpa: bool) !void {
+const Publication = enum { streaming, single_tile, tiled, deterministic_tiled };
+
+fn publishedBf16(value: f32) f32 {
+    const bits: u32 = @bitCast(value);
+    const rounded = bits +% 0x7fff +% ((bits >> 16) & 1);
+    return @bitCast(rounded & 0xffff0000);
+}
+
+fn check(ctx: *Context, path: []const u8, label: []const u8, names: []const []const u8, images: []const buffer.DeviceBuffer, publication: Publication) !void {
     const a = std.testing.allocator;
     const exact = std.mem.eql(u8, label, "fp32");
     for (names, images, 0..) |name, image, index| {
@@ -81,7 +90,8 @@ fn check(ctx: *Context, path: []const u8, label: []const u8, names: []const []co
         var at: usize = 0;
         while (at < image.len) : (at += step) {
             const target: f64 = f32At(reference, at, bf16);
-            const got: f64 = f32At(host.constBytes(), at, bf16);
+            const value = f32At(host.constBytes(), at, bf16);
+            const got: f64 = if (publication == .tiled or publication == .deterministic_tiled) publishedBf16(value) else value;
             try std.testing.expect(std.math.isFinite(got));
             const diff = @abs(target - got);
             max = @max(max, diff);
@@ -94,7 +104,9 @@ fn check(ctx: *Context, path: []const u8, label: []const u8, names: []const []co
         // strict F32 oracle. Input gradients are checked in F32 separately.
         try std.testing.expect(relative <= (if (exact and !bf16) @as(f64, 0.00001) else 0.02));
         try std.testing.expect(max <= (if (exact and !bf16) @as(f64, 0.000002) else 0.006));
-        if (matched_sdpa and (bf16 or std.mem.eql(u8, name, "dv.f32"))) {
+        if (publication == .deterministic_tiled) try std.testing.expectEqual(@as(f64, 0), max);
+        if (publication == .tiled) try std.testing.expect(relative <= 0.0002);
+        if (publication == .single_tile and (bf16 or std.mem.eql(u8, name, "dv.f32"))) {
             try std.testing.expect(relative <= 0.0005);
         }
     }
@@ -136,8 +148,8 @@ fn run(ctx: *Context, module: *training.Module, root: []const u8, name: []const 
     try module.backward(&tape, inputs[6], grads);
     try ctx.synchronize();
     std.debug.print("case {s}\n", .{name});
-    if (fixture.fp32_reference orelse (fixture.torch_sdpa_median_ms == null)) try check(ctx, path, "fp32", &result_names, &results, false);
-    try check(ctx, path, "sdpa", &result_names, &results, false);
+    if (fixture.fp32_reference orelse (fixture.torch_sdpa_median_ms == null)) try check(ctx, path, "fp32", &result_names, &results, .streaming);
+    try check(ctx, path, "sdpa", &result_names, &results, .streaming);
     if (fixture.torch_sdpa_median_ms) |torch_ms| {
         const pair = try ctx.createProfileEventPair();
         defer ctx.destroyProfileEventPair(pair);
@@ -155,13 +167,21 @@ fn run(ctx: *Context, module: *training.Module, root: []const u8, name: []const 
             name, samples[samples.len / 2], torch_ms, try l.tapeBytes(),
         });
     }
+    if (fixture.rows >= 512 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
+        tape.bf16_probability_context = true;
+        tape.tiled_bf16_probability_context = true;
+        try module.forward(&tape, args, results[0]);
+        try module.backwardContractions(&tape, inputs[6], grads);
+        std.debug.print("Grouped K8 SDPA publication {s}\n", .{name});
+        try check(ctx, path, "sdpa", &result_names, &results, if (fixture.deterministic_sdpa) .deterministic_tiled else .tiled);
+    }
     if (fixture.keys <= training.max_single_tile_keys) {
         tape.bf16_probability_context = true;
         try module.forward(&tape, args, results[0]);
         try module.backward(&tape, inputs[6], grads);
         try ctx.synchronize();
         std.debug.print("BF16 SDPA publication {s}\n", .{name});
-        try check(ctx, path, "sdpa", &result_names, &results, true);
+        try check(ctx, path, "sdpa", &result_names, &results, .single_tile);
     }
 }
 
@@ -174,6 +194,8 @@ test "CUDA causal relative GQA training matches the offline gradient oracle" {
     for ([_][]const u8{ "global-prefix", "sliding-prefix", "no-relative" }) |name|
         try run(&ctx, &module, path, name);
     if (platform.env.getenvBool("ANTFLY_INKLING2_ATTENTION_BACKWARD_BENCHMARK")) {
+        if (try files.fileExistsInDirChecked(std.testing.allocator, path, "model-1024/geometry.json"))
+            try run(&ctx, &module, path, "model-1024");
         for ([_][]const u8{ "model-128", "model-512", "model-2048" }) |name|
             try run(&ctx, &module, path, name);
     }

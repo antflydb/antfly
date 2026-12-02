@@ -54,6 +54,48 @@ fn upload(ctx: *Context, bytes: []const u8) !buffer.DeviceBuffer {
     return result;
 }
 
+test "CUDA reference L2 clipping keeps the direct gradient at the rounded clamp boundary" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var norm: normalization.Module = .{ .reference_arithmetic = true };
+    defer norm.deinit(&ctx);
+
+    const heads = 3;
+    var x: [heads * head_dim]u16 = @splat(0);
+    var dy: [heads * head_dim]f32 = @splat(0);
+    var expected: [heads * head_dim]f32 = @splat(0);
+    for ([_]f32{ 16, 32, 64 }, 0..) |length, head| {
+        const first = head * head_dim;
+        x[first] = bf16(length);
+        dy[first] = 1;
+        dy[first + 1] = 2;
+        // At 32, adding epsilon rounds back to 32 and the ratio is exactly one.
+        expected[first] = if (length > 32) 0 else 1;
+        expected[first + 1] = if (length > 32) 1 else 2;
+    }
+    var input = try upload(&ctx, std.mem.sliceAsBytes(&x));
+    defer input.free(&ctx);
+    var upstream = try upload(&ctx, std.mem.sliceAsBytes(&dy));
+    defer upstream.free(&ctx);
+    var output = try buffer.DeviceBuffer.alloc(&ctx, @sizeOf(@TypeOf(dy)));
+    defer output.free(&ctx);
+    var host = try buffer.HostBuffer.alloc(&ctx, output.len);
+    defer host.free(&ctx);
+    try norm.inputVjp(&ctx, .{
+        .input = input,
+        .output = output,
+        .rows = 1,
+        .heads = heads,
+        .dim = head_dim,
+        .position = 0,
+        .clip = 32,
+        .eps = 1e-6,
+    }, upstream);
+    try output.copyToHost(&ctx, host.bytes());
+    try ctx.synchronize();
+    try std.testing.expectEqualSlices(f32, &expected, std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(host.constBytes()))));
+}
+
 test "CUDA four-tap convolution and grouped BF16 normalization match separate launches" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();

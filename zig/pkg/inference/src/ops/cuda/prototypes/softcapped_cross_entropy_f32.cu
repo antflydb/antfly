@@ -69,3 +69,60 @@ extern "C" __global__ void antfly_softcapped_sparse_cross_entropy_f32(
         additive[row + i] = (p - (i == target ? 1.0f : 0.0f)) * (1.0f - t * t) * inverse_rows;
     }
 }
+
+extern "C" __global__ void antfly_round_f32_through_bf16(float* output, const float* input, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) output[i] = __bfloat162float(__float2bfloat16_rn(input[i]));
+}
+
+// Wide F32 rows use the log-softmax publication boundary. The aligned groups
+// of four and scalar tail define the order of the row denominator reduction.
+extern "C" __global__ void antfly_softcapped_log_softmax_nll_vjp_wide_f32(
+    float* additive, float* losses, const float* base, const unsigned* targets,
+    unsigned width, float cap, float inverse_rows
+) {
+    const size_t row = size_t(blockIdx.x) * width;
+    const unsigned lane = threadIdx.x;
+    const unsigned target = targets[blockIdx.x];
+    const float inverse_cap = 1.0f / cap;
+    __shared__ float partials[32], maximum, log_denominator;
+    float* const planes[] = {partials};
+
+    float maximums[] = {-INFINITY};
+    for (size_t i = lane; i < width; i += blockDim.x) {
+        const float value = tanhf((base[row + i] + additive[row + i]) * inverse_cap);
+        additive[row + i] = value;
+        maximums[0] = fmaxf(maximums[0], cap * value);
+    }
+    antfly_warp_block_statistics<true, 1, 32>(maximums, planes,
+        [&](const float* v) { maximum = v[0]; }, -INFINITY);
+    __syncthreads();
+
+    const unsigned shift = row % 4;
+    const unsigned first = shift ? min(blockDim.x - shift, width) : 0;
+    const size_t aligned_end = first + (width - first) / (4 * blockDim.x) * (4 * blockDim.x);
+    const auto term = [&](size_t i) { return expf(cap * additive[row + i] - maximum); };
+    float sum = 0.0f;
+    if (shift && lane >= shift && lane - shift < width) sum = term(lane - shift);
+    for (size_t i = first + 4 * lane; i < aligned_end; i += 4 * blockDim.x) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) sum += term(i + j);
+    }
+    for (size_t i = aligned_end + lane; i < width; i += blockDim.x) sum += term(i);
+    float sums[] = {sum};
+    antfly_warp_block_statistics<false, 1, 32>(sums, planes, [&](const float* v) {
+        log_denominator = logf(v[0]);
+        losses[blockIdx.x] = target < width
+            ? -((cap * additive[row + target] - maximum) - log_denominator)
+            : NAN;
+    });
+    __syncthreads();
+
+    for (size_t i = lane; i < width; i += blockDim.x) {
+        const float value = additive[row + i];
+        const float log_probability = (cap * value - maximum) - log_denominator;
+        const float d_score = __fmaf_rn(expf(log_probability), inverse_rows, i == target ? -inverse_rows : 0.0f);
+        const float d_tanh = (d_score * cap) * __fmaf_rn(-value, value, 1.0f);
+        additive[row + i] = d_tanh * inverse_cap;
+    }
+}

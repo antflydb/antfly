@@ -300,7 +300,8 @@ extern "C" __global__ void antfly_softcapped_swiglu_split_bf16(
         antfly_routed_swiglu::weighted(input[base], input[base + width], 1.0f, gate_cap, up_cap);
 }
 
-extern "C" __global__ void antfly_softcapped_swiglu_split_input_vjp_bf16(
+template<bool fused_gate_derivative>
+__device__ void softcapped_swiglu_split_input_vjp(
     __nv_bfloat16* output, const __nv_bfloat16* input, const float* upstream, unsigned width,
     float gate_cap, float up_cap
 ) {
@@ -309,10 +310,24 @@ extern "C" __global__ void antfly_softcapped_swiglu_split_input_vjp_bf16(
     const size_t i = (size_t)blockIdx.y * width + column;
     const size_t base = (size_t)blockIdx.y * width * 2 + column;
     const float gradient = __bfloat162float(__float2bfloat16_rn(upstream[i]));
-    const float2 dx = antfly_routed_swiglu::input_adjoint(
+    const float2 dx = antfly_routed_swiglu::input_adjoint<fused_gate_derivative>(
         __bfloat162float(input[base]), __bfloat162float(input[base + width]), gradient, gate_cap, up_cap);
     output[base] = __float2bfloat16_rn(dx.x);
     output[base + width] = __float2bfloat16_rn(dx.y);
+}
+
+extern "C" __global__ void antfly_softcapped_swiglu_split_input_vjp_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, const float* upstream, unsigned width,
+    float gate_cap, float up_cap
+) {
+    softcapped_swiglu_split_input_vjp<false>(output, input, upstream, width, gate_cap, up_cap);
+}
+
+extern "C" __global__ void antfly_softcapped_swiglu_split_fused_gate_input_vjp_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, const float* upstream, unsigned width,
+    float gate_cap, float up_cap
+) {
+    softcapped_swiglu_split_input_vjp<true>(output, input, upstream, width, gate_cap, up_cap);
 }
 
 extern "C" __global__ void antfly_routed_output_weight_input_vjp_bf16_f32(
@@ -362,4 +377,147 @@ extern "C" __global__ void antfly_accumulate_routed_input_adjoints_f32(
         sum += __bfloat162float(__float2bfloat16_rn(value));
     }
     dx[(size_t)blockIdx.y * width + c] = sum;
+}
+
+extern "C" __global__ void antfly_training_gather_sigmoid_top8(
+    unsigned* ids, float* weights, const float* logits, const float* bias,
+    unsigned experts, unsigned topk, float scale) {
+    __shared__ float score[256];
+    __shared__ float sigmoid[256];
+    const unsigned row = blockIdx.x;
+    const unsigned column = threadIdx.x;
+    if (column < experts) {
+        const float value = 1.0f / (1.0f + expf(-logits[size_t(row) * experts + column]));
+        sigmoid[column] = value;
+        score[column] = value + bias[column];
+    }
+    __syncthreads();
+    if (column != 0) return;
+    float ranked_scores[256];
+    for (unsigned i = 0; i < experts; ++i) ranked_scores[i] = score[i];
+    float threshold = -INFINITY;
+    for (unsigned k = 0; k < topk; ++k) {
+        unsigned selected = 0;
+        for (unsigned i = 1; i < experts; ++i)
+            if (ranked_scores[i] > ranked_scores[selected]) selected = i;
+        threshold = ranked_scores[selected];
+        ranked_scores[selected] = -INFINITY;
+    }
+    unsigned selected[8] = {};
+    unsigned count = 0;
+    for (unsigned i = 0; i < experts; ++i)
+        if (score[i] > threshold) selected[count++] = i;
+    for (unsigned i = 0; i < experts && count < topk; ++i)
+        if (score[i] == threshold) selected[count++] = i;
+    float s[8] = {};
+    for (unsigned k = 0; k < topk; ++k) s[k] = sigmoid[selected[k]];
+    const float sum = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7])) + 1e-20f;
+    for (unsigned k = 0; k < topk; ++k) {
+        ids[size_t(row) * topk + k] = selected[k];
+        weights[size_t(row) * topk + k] = (s[k] / sum) * scale;
+    }
+}
+
+extern "C" __global__ void antfly_training_combine_four_partials(__nv_bfloat16* output, const __nv_bfloat16* projected,
+    const float* weights, const unsigned* inverse, unsigned width, unsigned topk) {
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const size_t start = size_t(blockIdx.y) * topk;
+    float s[4] = {};
+    for (unsigned i = 0; i < topk; ++i)
+        s[i % 4] += weights[start+i] * __bfloat162float(projected[size_t(inverse[start+i])*width+col]);
+    output[size_t(blockIdx.y)*width+col] = __float2bfloat16_rn(((s[0]+s[1])+s[2])+s[3]);
+}
+
+extern "C" __global__ void antfly_accumulate_ordered_routed_input_adjoints_bf16_f32(
+    float* output, const float* expert, const unsigned* inverse, unsigned width, unsigned topk
+) {
+    __shared__ unsigned ordered[8];
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t first = size_t(blockIdx.y) * topk;
+    if (threadIdx.x == 0) {
+        // Packed slots are grouped in ascending expert order.
+        for (unsigned route = 0; route < topk; ++route) {
+            const unsigned index = inverse[first + route];
+            unsigned pos = route;
+            while (pos != 0 && ordered[pos - 1] > index) {
+                ordered[pos] = ordered[pos - 1];
+                --pos;
+            }
+            ordered[pos] = index;
+        }
+    }
+    __syncthreads();
+    if (col >= width) return;
+    float sum = 0.0f;
+    for (unsigned k = 0; k < topk; ++k) {
+        const float value = __bfloat162float(__float2bfloat16_rn(expert[size_t(ordered[k]) * width + col]));
+        sum = __bfloat162float(__float2bfloat16_rn(sum + value));
+    }
+    const size_t index = size_t(blockIdx.y) * width + col;
+    const float router = __bfloat162float(__float2bfloat16_rn(output[index]));
+    output[index] = __bfloat162float(__float2bfloat16_rn(router + sum));
+}
+
+// A row follows the contiguous four-value reduction used for the F32
+// product of the expert output and the published upstream cotangent.
+extern "C" __global__ void antfly_routed_weight_adjoint_vec4_f32(
+    float* dweights, const __nv_bfloat16* output, const float* upstream,
+    const uint32_t* order, unsigned width, unsigned topk
+) {
+    const unsigned slot = blockIdx.x;
+    const unsigned route = order[slot];
+    const size_t token_base = size_t(route / topk) * width;
+    const size_t expert_base = size_t(slot) * width;
+    const unsigned lane = threadIdx.x;
+    float partials[4] = {};
+    for (unsigned c = lane * 4; c < width; c += blockDim.x * 4) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            if (c + i < width)
+                partials[i] += __bfloat162float(output[expert_base + c + i]) * upstream[token_base + c + i];
+        }
+    }
+    __shared__ float sum[512];
+    sum[lane] = ((partials[0] + partials[1]) + partials[2]) + partials[3];
+    for (unsigned distance = blockDim.x / 2; distance >= 32; distance /= 2) {
+        __syncthreads();
+        if (lane < distance) sum[lane] += sum[lane + distance];
+    }
+    __syncthreads();
+    if (lane < 32) {
+        const float total = antfly_row_warp_sum(sum[lane]);
+        if (lane == 0) dweights[route] = total;
+    }
+}
+
+namespace {
+__device__ float sum_route_terms(const float (&x)[8]) {
+    return ((x[0] + x[4]) + (x[2] + x[6])) + ((x[1] + x[5]) + (x[3] + x[7]));
+}
+}
+
+extern "C" __global__ void antfly_gather_sigmoid_top8_adjoint_f32(
+    float* output, const float* logits, const unsigned* indices, const float* dweights,
+    unsigned experts, float scale
+) {
+    const unsigned row = blockIdx.x;
+    const unsigned lane = threadIdx.x;
+    auto* dx = output + size_t(row) * experts;
+    for (unsigned e = lane; e < experts; e += blockDim.x) dx[e] = 0.f;
+    __syncthreads();
+    if (lane >= 8) return;
+    const auto* ids = indices + size_t(row) * 8;
+    const auto* raw_grad = dweights + size_t(row) * 8;
+    const auto* row_logits = logits + size_t(row) * experts;
+    float scores[8], d_denom[8];
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+        scores[i] = 1.f / (1.f + expf(-row_logits[ids[i]]));
+    const float denominator = sum_route_terms(scores) + 1e-20f;
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+        d_denom[i] = -(raw_grad[i] * scale) * ((scores[i] / denominator) / denominator);
+    const float ds = (raw_grad[lane] * scale) / denominator + sum_route_terms(d_denom);
+    dx[ids[lane]] = (ds * (1.f - scores[lane])) * scores[lane];
 }

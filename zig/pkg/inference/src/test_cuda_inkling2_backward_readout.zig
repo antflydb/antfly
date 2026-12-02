@@ -33,6 +33,23 @@ fn exportBuffer(ctx: *Context, output: std.Io.Dir, name: []const u8, src: Buffer
     try output.writeFile(std.testing.io, .{ .sub_path = name, .data = host.constBytes() });
 }
 
+fn exportProjectionTrace(
+    sink: *anyopaque,
+    ctx: *Context,
+    visit: usize,
+    projection: weights.Weight,
+    operands: attention_backward.ProjectionOperands,
+) !void {
+    const dir: *std.Io.Dir = @ptrCast(@alignCast(sink));
+    const labels = [_][]const u8{ "output-gradient", "rank-features", "rank-gradient", "a-gradient", "b-gradient" };
+    const buffers = [_]Buffer{ operands.upstream, operands.features, operands.rank_gradient, operands.gradients.a, operands.gradients.b };
+    for (labels, buffers) |label, data| {
+        var filename: [96]u8 = undefined;
+        const name = try std.fmt.bufPrint(&filename, "visit-{d}-{s}-{s}.f32", .{ visit, @tagName(projection), label });
+        try exportBuffer(ctx, dir.*, name, data);
+    }
+}
+
 fn seedActiveAdapter(allocator: std.mem.Allocator, ctx: *Context, destination: Buffer, rng: std.Random) !void {
     const values = try allocator.alloc(f32, destination.len / @sizeOf(f32));
     defer allocator.free(values);
@@ -477,15 +494,35 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
     var head_trainer = try head.Trainer.init(a, &ctx, &model.blas, try model.trainingHead(), text.hidden_size, text.unpadded_vocab_size, 8, @intCast(supervised.len), text.final_logit_softcapping, 7);
     defer head_trainer.deinit();
     const full = @import("finetune/inkling2_lora_cuda.zig");
-    var trainer = try full.Trainer.init(a, &model, &head_trainer, 7);
+    const arithmetic: full.Arithmetic = if (platform.env.getenvBool("ANTFLY_INKLING2_FULL_TRAINING_REFERENCE")) .reference else .fast;
+    var trainer = try full.Trainer.initWithArithmetic(a, &model, &head_trainer, 7, arithmetic);
     defer trainer.deinit();
-    const active_lora = platform.env.getenvBool("ANTFLY_INKLING2_FULL_TRAINING_ACTIVE_LORA");
-    if (active_lora) {
+    const replay_adapters = platform.env.getenvBool("ANTFLY_INKLING2_FULL_TRAINING_REPLAY_ADAPTERS");
+    const active_lora = replay_adapters or platform.env.getenvBool("ANTFLY_INKLING2_FULL_TRAINING_ACTIVE_LORA");
+    if (replay_adapters) {
+        const directory = fixture_path orelse return error.InvalidInkling2TrainingFixture;
+        var fixture = try std.Io.Dir.cwd().openDir(std.testing.io, directory, .{});
+        defer fixture.close(std.testing.io);
+        const names = [_][]const u8{ "attention_initial.f32", "head_a_initial.f32", "head_b_initial.f32" };
+        for (names, [_]Buffer{ trainer.parameters.values, head_trainer.weights()[0], head_trainer.weights()[1] }) |name, destination| {
+            const data = try fixture.readFileAlloc(std.testing.io, name, a, .limited(destination.len + 1));
+            defer a.free(data);
+            if (data.len != destination.len) return error.InvalidInkling2TrainingFixture;
+            try destination.copyFromHost(&ctx, data);
+            try ctx.synchronize();
+        }
+    } else if (active_lora) {
         var rng = std.Random.DefaultPrng.init(17);
         for (trainer.bindings) |layer| for (layer) |factor| try seedActiveAdapter(a, &ctx, factor.b, rng.random());
         try seedActiveAdapter(a, &ctx, head_trainer.weights()[1], rng.random());
     }
     const training_graph = @import("architectures/inkling2_training_cuda.zig");
+    const seed_name = platform.env.getenv("ANTFLY_INKLING2_FULL_TRAINING_SEED_STAGE");
+    const seed_dir = platform.env.getenv("ANTFLY_INKLING2_FULL_TRAINING_SEED_DIR");
+    if ((seed_name == null) != (seed_dir == null) or (seed_name != null and !backward_trace))
+        return error.InvalidInkling2TrainingFixture;
+    var seed_storage: Buffer = .{};
+    defer seed_storage.free(&ctx);
     const legacy_attention = platform.env.getenvBool("ANTFLY_INKLING2_FULL_TRAINING_LEGACY_ATTENTION");
     var backward_storage: Buffer = .{};
     defer backward_storage.free(&ctx);
@@ -497,6 +534,30 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
             const planes = checkpoint.visit_count * @typeInfo(training_graph.BackwardStage).@"enum".field_names.len;
             backward_storage = try Buffer.alloc(&ctx, @as(usize, tape.values) * 4 * planes);
             tape.backward_trace = backward_storage;
+            if (seed_name) |name| {
+                const stage = std.meta.stringToEnum(training_graph.BackwardStage, name) orelse return error.InvalidInkling2TrainingFixture;
+                // Shared Q/K/V inputs have one accumulated autograd cotangent.
+                // A single captured source cannot be injected independently.
+                switch (stage) {
+                    .query_source, .key_source, .value_source => return error.InvalidInkling2TrainingFixture,
+                    else => {},
+                }
+                var seed_files = try std.Io.Dir.cwd().openDir(std.testing.io, seed_dir.?, .{});
+                defer seed_files.close(std.testing.io);
+                const bytes = @as(usize, tape.values) * @sizeOf(f32);
+                seed_storage = try Buffer.alloc(&ctx, checkpoint.visit_count * bytes);
+                for (0..checkpoint.visit_count) |visit| {
+                    var buf: [64]u8 = undefined;
+                    const filename = try std.fmt.bufPrint(&buf, "visit-{d}-d-{s}.f32", .{ visit, @tagName(stage) });
+                    const data = try seed_files.readFileAlloc(std.testing.io, filename, a, .limited(bytes + 1));
+                    defer a.free(data);
+                    if (data.len != bytes) return error.InvalidInkling2TrainingFixture;
+                    const dest = try seed_storage.borrowRange(visit * bytes, bytes);
+                    try dest.copyFromHost(&ctx, data);
+                    try ctx.synchronize();
+                }
+                tape.backward_replay = .{ .stage = stage, .values = seed_storage };
+            }
         }
     }
     var output: ?std.Io.Dir = if (platform.env.getenv("ANTFLY_INKLING2_FULL_TRAINING_DIR")) |directory|
@@ -510,6 +571,10 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
         try exportBuffer(&ctx, dir, "attention_initial.f32", trainer.parameters.values);
         try exportBuffer(&ctx, dir, "head_a_initial.f32", head_trainer.weights()[0]);
         try exportBuffer(&ctx, dir, "head_b_initial.f32", head_trainer.weights()[1]);
+    }
+    if (platform.env.getenvBool("ANTFLY_INKLING2_FULL_TRAINING_PROJECTION_TRACE")) {
+        if (!backward_trace or output == null) return error.InvalidInkling2TrainingFixture;
+        trainer.tape.?.attention_backward.projection_trace = .{ .sink = &output.?, .write = exportProjectionTrace };
     }
     const start = platform.time.monotonicNs();
     const first = try trainer.train(input, supervised, 1, 0.0002);
@@ -533,8 +598,8 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
             try exportBuffer(&ctx, dir, "d-features.f32", tape.get(.feature_grad));
             for (0..checkpoint.visit_count) |ordinal| {
                 var name: [64]u8 = undefined;
-                try exportBuffer(&ctx, dir, try std.fmt.bufPrint(&name, "visit-{d}-d-residual.f32", .{ordinal}), try tape.residualGradient(ordinal + 1));
-                inline for (std.meta.tags(training_graph.BackwardStage)) |stage| {
+                for (std.meta.tags(training_graph.BackwardStage)) |stage| {
+                    if (ordinal == 0 and (stage == .query_source or stage == .key_source or stage == .value_source)) continue;
                     try exportBuffer(&ctx, dir, try std.fmt.bufPrint(&name, "visit-{d}-d-{s}.f32", .{ ordinal, @tagName(stage) }), try tape.backwardTraceSlice(ordinal, stage));
                 }
             }
@@ -579,7 +644,11 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
             }
         }
     }
-    if (backward_trace) trainer.tape.?.backward_trace = .{};
+    if (backward_trace) {
+        trainer.tape.?.attention_backward.projection_trace = null;
+        trainer.tape.?.backward_replay = null;
+        trainer.tape.?.backward_trace = .{};
+    }
     const next = platform.time.monotonicNs();
     const second = try trainer.train(input, supervised, 2, 0.0002);
     const second_seconds = @as(f64, @floatFromInt(platform.time.monotonicNs() - next)) / 1e9;
@@ -593,6 +662,8 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
         const result = try std.json.Stringify.valueAlloc(a, .{
             .rank = head_trainer.rank,
             .active_lora = active_lora,
+            .first_step_cotangent_replay = seed_name,
+            .arithmetic = arithmetic,
             .loss = .{ first.loss, second.loss },
             .steps_s = .{ first_seconds, second_seconds },
             .peak_bytes = ctx.device_allocations.snapshot().physical_peak,
@@ -602,4 +673,48 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
     }
     std.debug.print("full training on {d} input rows across {d} visits: loss {d:.8} -> {d:.8}; gradient L2 {d:.8}, {d:.8}; step seconds {d:.4}, {d:.4}\n", .{ input.len, checkpoint.visit_count, first.loss, second.loss, first.gradient_norm, second.gradient_norm, first_seconds, second_seconds });
     if (fixture_path == null and input.len == rows) try std.testing.expect(second.loss < first.loss);
+}
+
+test "CUDA Inkling 2 vocabulary loss static adjoint publishes BF16" {
+    @setFloatMode(.strict);
+    const convolution = @import("ops/cuda/causal_depthwise4_bf16.zig");
+    const row_count: u32 = 5;
+    const width: u32 = 3;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 5.0));
+    const upstream = [_]f32{
+        0.003051, -0.1049, 0.8261,
+        -1.0037,  0.1457,  0.24512,
+        0.415,    -0.2102, -0.00781,
+        0.1517,   0.6185,  -0.9442,
+        -0.2061,  0.9015,  0.03276,
+    };
+    const taps = [_]u16{ 0x3e00, 0xbf40, 0x3f00, 0xbe00, 0x3eb8, 0x3efc, 0x3f64, 0xbf26, 0xbf45, 0x3ea9, 0xbe98, 0x3de1 };
+    // Independent training trace after BF16 publication at both interfaces.
+    const expected = [_]u32{
+        0xbeb50000, 0x3dc10000, 0x3f330000,
+        0xbeb90000, 0x3e610000, 0xbce60000,
+        0x3e880000, 0x3ed30000, 0x3e010000,
+        0x3c580000, 0x3eea0000, 0xbef20000,
+        0xbda50000, 0x3e110000, 0x3c850000,
+    };
+
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var stencil: convolution.Module = .{};
+    defer stencil.deinit(&ctx);
+    var tap_buffer = try Buffer.alloc(&ctx, @sizeOf(@TypeOf(taps)));
+    defer tap_buffer.free(&ctx);
+    var input = try Buffer.alloc(&ctx, @sizeOf(@TypeOf(upstream)));
+    defer input.free(&ctx);
+    var output = try Buffer.alloc(&ctx, input.len);
+    defer output.free(&ctx);
+    try tap_buffer.copyFromHost(&ctx, std.mem.asBytes(&taps));
+    try input.copyFromHost(&ctx, std.mem.asBytes(&upstream));
+    try stencil.staticInputVjp(&ctx, row_count, width, scale, tap_buffer, input, output, true);
+    var host = try readback(&ctx, output);
+    defer host.free(&ctx);
+    for (expected, 0..) |value, index| {
+        const bits = std.mem.readInt(u32, host.constBytes()[index * 4 ..][0..4], .little);
+        try std.testing.expectEqual(value, bits);
+    }
 }

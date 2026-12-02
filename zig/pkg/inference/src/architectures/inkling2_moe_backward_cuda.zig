@@ -9,6 +9,7 @@ const checkpoint = @import("inkling2_checkpoint.zig");
 const moe = @import("inkling2_moe_cuda.zig");
 const buffer = @import("../ops/cuda/buffer.zig");
 const Context = @import("../ops/cuda/context.zig").CudaContext;
+const Cublas = @import("../ops/cuda/libraries.zig").Cublas;
 const Blas = @import("../ops/cuda/cublaslt.zig").CublasLt;
 const routed = @import("../ops/cuda/routed_block_scaled_projection.zig");
 const Packed = @import("../ops/cuda/block_scaled_projection_training.zig");
@@ -51,6 +52,7 @@ pub const Workspace = struct {
     operations: routed.Module = .{},
     packed_projection: Packed.Module = .{},
     math: Math = .{},
+    training_blas: ?*Cublas = null,
 
     pub fn init(ctx: *Context, text: checkpoint.TextConfig, rows: u32, format: routed.Format) !Workspace {
         const topk = text.num_experts_per_tok;
@@ -141,6 +143,26 @@ pub const Workspace = struct {
         return self.get(.ids);
     }
 
+    pub fn backwardTrace(self: *const Workspace) [14]struct { name: []const u8, buffer: Buffer } {
+        comptime if (!@import("builtin").is_test) @compileError("Expert backward tracing is test-only");
+        return .{
+            .{ .name = "logits.f32", .buffer = self.get(.logits) },
+            .{ .name = "ids.u32", .buffer = self.get(.ids) },
+            .{ .name = "weights.f32", .buffer = self.get(.weights) },
+            .{ .name = "order.u32", .buffer = self.get(.order) },
+            .{ .name = "expert_inputs.bf16", .buffer = self.get(.expert_inputs) },
+            .{ .name = "expert_upstream.bf16", .buffer = self.get(.expert_upstream) },
+            .{ .name = "gate_up.bf16", .buffer = self.get(.gate_up) },
+            .{ .name = "activated.bf16", .buffer = self.get(.activated) },
+            .{ .name = "projected.bf16", .buffer = self.get(.projected) },
+            .{ .name = "d_activated.f32", .buffer = self.get(.d_activated) },
+            .{ .name = "d_gate.bf16", .buffer = self.get(.d_gate) },
+            .{ .name = "d_expert.f32", .buffer = self.get(.d_expert) },
+            .{ .name = "d_weights.f32", .buffer = self.get(.d_weights) },
+            .{ .name = "d_logits.f32", .buffer = self.get(.d_logits) },
+        };
+    }
+
     fn segment(self: *const Workspace, temp: Temp, start: u32, count: u32, row_bytes: usize) !Buffer {
         return self.get(temp).borrowRange(@as(usize, start) * row_bytes, @as(usize, count) * row_bytes);
     }
@@ -196,7 +218,8 @@ pub const Workspace = struct {
         if (backward) {
             var upstream = (try self.segment(.d_activated, start, count, @as(usize, width) * 4)).ptr;
             var args = [_]?*anyopaque{ &ptr[0], &ptr[1], &upstream, &width, &gate_cap, &up_cap };
-            try self.operations.program.launch(self.ctx, .training_activation_vjp, blocks, count, threads, &args);
+            const fused_gate = self.training_blas != null;
+            try self.operations.program.launch(self.ctx, if (fused_gate) .training_activation_fused_gate_vjp else .training_activation_vjp, blocks, count, threads, &args);
         } else {
             var args = [_]?*anyopaque{ &ptr[0], &ptr[1], &width, &gate_cap, &up_cap };
             try self.operations.program.launch(self.ctx, .training_activation, blocks, count, threads, &args);
@@ -218,7 +241,8 @@ pub const Workspace = struct {
 
     fn adjoint(self: *Workspace, blas: *Blas, projected: Packed.Expanded, start: u32, upstream: Temp, output: Temp) !void {
         const g = projected.geometry;
-        try projected.inputGradient(self.ctx, blas, try self.segment(upstream, start, projected.rows, @as(usize, g.out_dim) * 2), try self.segment(output, start, projected.rows, @as(usize, g.in_dim) * 4));
+        const classic = if (self.training_blas != null) blas.training_classic_bf16 else null;
+        try projected.inputGradient(self.ctx, blas, try self.segment(upstream, start, projected.rows, @as(usize, g.out_dim) * 2), try self.segment(output, start, projected.rows, @as(usize, g.in_dim) * 4), classic);
     }
 
     fn finish(self: *Workspace, blas: *Blas, layer: *const moe.Layer, upstream: Buffer, output: Buffer) !void {
@@ -228,17 +252,34 @@ pub const Workspace = struct {
         var scale = self.text.route_scale;
         var weight_ptr = [_]u64{ self.get(.d_weights).ptr, self.get(.projected).ptr, upstream.ptr, self.get(.order).ptr };
         var weight_args = [_]?*anyopaque{ &weight_ptr[0], &weight_ptr[1], &weight_ptr[2], &weight_ptr[3], &hidden, &topk };
-        try self.operations.program.launch(self.ctx, .training_weight_vjp, self.routes, 1, 32, &weight_args);
+        const reference = self.training_blas;
+        // The reference forward selects distinct top-8 routes. Its adjoint
+        // publishes the same routing reduction and BF16 expert scatter.
+        if (reference != null) {
+            const reduction_threads = 512 / std.math.floorPowerOfTwo(u32, @min(self.routes, 16));
+            try self.operations.program.launch(self.ctx, .training_weight_vjp_vec4, self.routes, 1, reduction_threads, &weight_args);
+        } else {
+            try self.operations.program.launch(self.ctx, .training_weight_vjp, self.routes, 1, 32, &weight_args);
+        }
 
         var router_ptr = [_]u64{ self.get(.d_logits).ptr, self.get(.logits).ptr, self.get(.ids).ptr, self.get(.weights).ptr, self.get(.d_weights).ptr };
         var router_args = [_]?*anyopaque{ &router_ptr[0], &router_ptr[1], &router_ptr[2], &router_ptr[3], &router_ptr[4], &experts, &topk, &scale };
-        try self.operations.program.launch(self.ctx, .training_router_vjp, self.rows, 1, threads, &router_args);
+        if (reference != null) {
+            var args = [_]?*anyopaque{ &router_ptr[0], &router_ptr[1], &router_ptr[2], &router_ptr[4], &experts, &scale };
+            try self.operations.program.launch(self.ctx, .training_router_vjp_top8, self.rows, 1, 128, &args);
+        } else {
+            try self.operations.program.launch(self.ctx, .training_router_vjp, self.rows, 1, threads, &router_args);
+        }
         try self.math.convertBf16(self.ctx, self.get(.router_f32), layer.router_weight, experts * hidden);
-        try blas.matmulAttentionStridedTyped(self.ctx, output, self.get(.d_logits), self.get(.router_f32), self.get(.blas), self.rows, hidden, experts, experts, hidden, hidden, 1, 0, 0, 0, false, false, true, 1, .f32);
+        if (reference) |classic| {
+            try classic.matrix(self.ctx.stream, @ptrFromInt(output.ptr), @ptrFromInt(self.get(.d_logits).ptr), @ptrFromInt(self.get(.router_f32).ptr), self.rows, experts, hidden, false, false, false);
+        } else {
+            try blas.matmulAttentionStridedTyped(self.ctx, output, self.get(.d_logits), self.get(.router_f32), self.get(.blas), self.rows, hidden, experts, experts, hidden, hidden, 1, 0, 0, 0, false, false, true, 1, .f32);
+        }
 
         var combine_ptr = [_]u64{ output.ptr, self.get(.d_expert).ptr, self.get(.inverse).ptr };
         var combine_args = [_]?*anyopaque{ &combine_ptr[0], &combine_ptr[1], &combine_ptr[2], &hidden, &topk };
-        try self.operations.program.launch(self.ctx, .training_combine_vjp, (hidden - 1) / threads + 1, self.rows, threads, &combine_args);
+        try self.operations.program.launch(self.ctx, if (reference != null) .training_combine_vjp_bf16 else .training_combine_vjp, (hidden - 1) / threads + 1, self.rows, threads, &combine_args);
     }
 
     pub fn forward(self: *Workspace, blas: *Blas, layer: *const moe.Layer, input: Buffer, output: Buffer) !void {
@@ -247,7 +288,7 @@ pub const Workspace = struct {
         var width: u32 = self.text.hidden_size;
         var topk: u32 = self.text.num_experts_per_tok;
         var args = [_]?*anyopaque{ &pointers[0], &pointers[1], &pointers[2], &pointers[3], &width, &topk };
-        try self.operations.program.launch(self.ctx, .training_combine, (width - 1) / threads + 1, self.rows, threads, &args);
+        try self.operations.program.launch(self.ctx, if (self.training_blas != null) .training_combine_four_partials else .training_combine, (width - 1) / threads + 1, self.rows, threads, &args);
     }
 
     pub fn run(self: *Workspace, blas: *Blas, layer: *const moe.Layer, input: Buffer, upstream: Buffer, output: Buffer) !void {
@@ -266,17 +307,7 @@ pub const Workspace = struct {
         try buffer.validateRegions(4, .{ input, upstream, output, self.storage }, .{
             values * 2, if (backward) values * 4 else 0, values * @as(usize, if (backward) 4 else 2), self.storage.len,
         }, .{ 2, 4, if (backward) 4 else 2, 16 }, 2);
-        try blas.matmulBf16WeightF32Out(self.ctx, self.get(.logits), input, layer.router_weight, self.get(.blas), self.rows, hidden, experts);
-        try self.operations.selectRoutes(self.ctx, .{
-            .logits = self.get(.logits),
-            .bias = layer.router_bias,
-            .ids = self.get(.ids),
-            .weights = self.get(.weights),
-            .rows = self.rows,
-            .experts = experts,
-            .topk = self.text.num_experts_per_tok,
-            .scale = self.text.route_scale,
-        });
+        try self.selectTrainingRoutes(blas, layer, input);
         const starts = try self.sortRoutes();
         try self.stageRoutes(input, upstream);
         for (0..experts) |expert| {
@@ -292,5 +323,39 @@ pub const Workspace = struct {
                 try self.adjoint(blas, gate, start, .d_gate, .d_expert);
             }
         }
+    }
+
+    fn selectTrainingRoutes(self: *Workspace, blas: *Blas, layer: *const moe.Layer, input: Buffer) !void {
+        const hidden = self.text.hidden_size;
+        const experts = self.text.n_routed_experts;
+        const logits = self.get(.logits);
+        const ids = self.get(.ids);
+        const weights = self.get(.weights);
+        if (self.training_blas) |classic| {
+            const inputs = try self.get(.d_expert).borrowRange(0, @as(usize, self.rows) * hidden * 4);
+            const router = self.get(.router_f32);
+            var expert_count: u32 = experts;
+            var topk: u32 = self.text.num_experts_per_tok;
+            if (topk != 8 or experts > 256) return error.InvalidShape;
+            try self.math.convertBf16(self.ctx, inputs, input, self.rows * hidden);
+            try self.math.convertBf16(self.ctx, router, layer.router_weight, experts * hidden);
+            try classic.linear(self.ctx.stream, @ptrFromInt(logits.ptr), @ptrFromInt(inputs.ptr), @ptrFromInt(router.ptr), self.rows, hidden, experts, false);
+            try self.operations.program.init(self.ctx);
+            var ptrs = [_]u64{ ids.ptr, weights.ptr, logits.ptr, layer.router_bias.ptr };
+            var scale = self.text.route_scale;
+            var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &expert_count, &topk, &scale };
+            return self.operations.program.launch(self.ctx, .training_gather_routes, self.rows, 1, 256, &args);
+        }
+        try blas.matmulBf16WeightF32Out(self.ctx, logits, input, layer.router_weight, self.get(.blas), self.rows, hidden, experts);
+        try self.operations.selectRoutes(self.ctx, .{
+            .logits = logits,
+            .bias = layer.router_bias,
+            .ids = ids,
+            .weights = weights,
+            .rows = self.rows,
+            .experts = experts,
+            .topk = self.text.num_experts_per_tok,
+            .scale = self.text.route_scale,
+        });
     }
 };

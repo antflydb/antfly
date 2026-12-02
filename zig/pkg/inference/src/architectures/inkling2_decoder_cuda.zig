@@ -281,6 +281,9 @@ pub const Decoder = struct {
     }
 
     pub fn trainingAttentionVjp(self: *Decoder, ordinal: usize, workspace: *@import("inkling2_attention_backward_cuda.zig").Workspace, request: @import("inkling2_attention_backward_cuda.zig").Request) !void {
+        if (comptime @import("builtin").is_test) {
+            if (workspace.projection_trace) |*trace| trace.visit = ordinal;
+        }
         if (ordinal >= self.schedule.len or workspace.ctx != self.ctx) return error.InvalidInkling2Layer;
         try workspace.run(&self.blas, &self.layers[self.schedule[ordinal].weight_layer].attn, request);
     }
@@ -291,7 +294,28 @@ pub const Decoder = struct {
         return row(self.weight(key), 2 * (layer_id - self.text.loop_config.core_start) + lane, @as(usize, self.text.hidden_size) * 4);
     }
 
-    fn trainingControllerVjp(self: *Decoder, tape: *training.Tape, id: usize, stream: Stream, bank: [2]usize, gamma: DeviceBuffer, upstream: DeviceBuffer) !DeviceBuffer {
+    fn controllerPair(self: *Decoder, shape: residual.Shape, id: usize, stream: Stream, first: DeviceBuffer, second: DeviceBuffer, dest: DeviceBuffer, message: DeviceBuffer, pair: DeviceBuffer) !void {
+        if (self.mix.training_schedule != null) {
+            const bytes = @as(usize, shape.width) * 4;
+            const offset = (id - self.text.loop_config.core_start) * 2 * bytes;
+            const queries = [2]DeviceBuffer{
+                try self.weight(.cross_queries).borrowRange(offset, 2 * bytes),
+                try self.weight(.cross_kv_queries).borrowRange(offset, 2 * bytes),
+            };
+            return self.mix.trainingControllerPair(self.ctx, shape, .{ first, second }, queries, @backingInt(stream), dest, message, pair);
+        }
+        try self.mix.mixPair(self.ctx, shape, first, second, self.controllerQuery(id, stream), dest, message, pair);
+    }
+
+    fn trainingControllerGate(self: *Decoder, shape: residual.Shape, hidden: DeviceBuffer, gate_weights: DeviceBuffer, output: DeviceBuffer) !bool {
+        if (self.mix.training_schedule != null) {
+            try self.mix.trainingControllerGate(self.ctx, shape, self.text.loop_config.gate_rank, hidden, gate_weights, output);
+            return true;
+        }
+        return false;
+    }
+
+    fn trainingControllerVjp(self: *Decoder, tape: *training.Tape, id: usize, stream: Stream, bank: [2]usize, gamma: DeviceBuffer, upstream: DeviceBuffer, publish_pair: bool, grouped_message: DeviceBuffer, prior_dest: DeviceBuffer) !DeviceBuffer {
         const ctx = self.ctx;
         const shape: residual.Shape = .{ .rows = tape.rows, .width = tape.width };
         const bytes = @as(usize, tape.values) * 4;
@@ -307,11 +331,13 @@ pub const Decoder = struct {
         const pair = tape.get(.pair);
         const hidden = tape.get(.rank);
         const blas = tape.get(.blas);
-        try self.mix.mixPair(ctx, shape, first, second, query, dest, message, pair);
+        try self.controllerPair(shape, id, stream, first, second, dest, message, pair);
         try self.blas.matmulBf16WeightBf16Out(ctx, hidden, pair, down, blas, tape.rows, 2 * @as(usize, tape.width), rank);
         const weight_elements: u32 = tape.width * rank;
-        for (0..2) |lane| {
-            try self.blas.matmulBf16WeightF32Out(ctx, row(tape.get(.gates), lane, bytes), hidden, row(gate, lane, @as(usize, weight_elements) * 2), blas, tape.rows, rank, tape.width);
+        if (!try self.trainingControllerGate(shape, hidden, gate, tape.get(.gates))) {
+            for (0..2) |lane| {
+                try self.blas.matmulBf16WeightF32Out(ctx, row(tape.get(.gates), lane, bytes), hidden, row(gate, lane, @as(usize, weight_elements) * 2), blas, tape.rows, rank, tape.width);
+            }
         }
         const d_dest = tape.get(.mix_grad);
         const d_message = tape.get(.message_grad);
@@ -327,6 +353,7 @@ pub const Decoder = struct {
             .upstream = upstream,
             .output = .{ d_dest, d_message, dg[0], dg[1] },
         });
+        if (prior_dest.ptr != 0) try tape.math.accumulateF32(ctx, d_dest, prior_dest, tape.values);
         const d_rank = tape.get(.rank_grad);
         const d_rank_alt = tape.get(.rank_extra);
         for (dg, [_]DeviceBuffer{ d_rank, d_rank_alt }, 0..) |source_grad, output, lane| {
@@ -338,8 +365,16 @@ pub const Decoder = struct {
         try tape.math.accumulateF32(ctx, d_rank, d_rank_alt, rank_values);
         try tape.math.convertF32(ctx, tape.get(.rank_bf16), d_rank, rank_values);
         const d_pair = tape.get(.pair_grad);
-        _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, d_pair, tape.get(.rank_bf16), down, blas, tape.rows, 2 * @as(usize, tape.width), rank, .{});
+        if (self.blas.training_classic_bf16) |schedule| {
+            try schedule.blas.linearBf16(ctx.stream, @ptrFromInt(pair.ptr), @ptrFromInt(tape.get(.rank_bf16).ptr), @ptrFromInt(down.ptr), tape.rows, rank, 2 * @as(usize, tape.width), schedule.arithmetic, @ptrFromInt(schedule.workspace.ptr), schedule.workspace.len, ctx.info.compute_major, .{ .weight_layout = .column_major, .output_type = .bf16 });
+            try tape.math.convertBf16(ctx, d_pair, pair, tape.values * 2);
+        } else _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, d_pair, tape.get(.rank_bf16), down, blas, tape.rows, 2 * @as(usize, tape.width), rank, .{});
+        if (publish_pair) try tape.math.roundF32ThroughBf16(ctx, d_pair, d_pair, tape.values * 2);
         try self.mix.accumulatePairInputVjp(ctx, shape, .{ dest, message }, d_pair, .{ d_dest, d_message });
+        if (grouped_message.len == 4 * bytes) {
+            try row(grouped_message, @backingInt(stream), bytes).copyFromDevice(ctx, d_message, bytes);
+            return d_dest;
+        }
         const d_bank = tape.get(.mixed_grads);
         try self.mix.mixInputVjp(ctx, .{
             .shape = shape,
@@ -350,17 +385,82 @@ pub const Decoder = struct {
             .upstream = d_message,
             .output = d_bank,
         });
-        for (bank, 0..) |index, lane| try tape.addResidualGradient(index, row(d_bank, lane, bytes));
+        for (bank, 0..) |index, lane| {
+            const gradient = row(d_bank, lane, bytes);
+            if (grouped_message.ptr == 0) {
+                try tape.addResidualGradient(index, gradient);
+            } else {
+                try tape.math.accumulateF32(ctx, row(grouped_message, lane, bytes), gradient, tape.values);
+            }
+        }
         return d_dest;
     }
 
+    const StackAdjoints = struct {
+        tape: *training.Tape,
+        storage: DeviceBuffer,
+        temp: DeviceBuffer,
+        before: [checkpoint.visit_count]usize,
+        after: [checkpoint.visit_count]usize,
+        bank: [checkpoint.visit_count]usize,
+        bytes: usize,
+
+        fn init(self: *Decoder, tape: *training.Tape, bytes: usize) !StackAdjoints {
+            var result: StackAdjoints = .{ .tape = tape, .storage = .{}, .temp = .{}, .before = undefined, .after = undefined, .bank = undefined, .bytes = bytes };
+            var count: usize = 0;
+            var current: usize = 0;
+            var prelude: usize = 0;
+            var bank: usize = 0;
+            for (self.schedule, 0..) |visit, i| {
+                switch (visit.preludeAction(self.text.loop_config.core_start)) {
+                    .save => prelude = current,
+                    .restore => {
+                        bank = current;
+                        current = prelude;
+                    },
+                    .none => {},
+                }
+                result.bank[i] = bank;
+                result.before[i] = current;
+                if (visit.weight_layer % self.text.n_layers_per_attn_res_block == 0) {
+                    count += 1;
+                    current = count;
+                }
+                result.after[i] = current;
+            }
+            result.storage = try DeviceBuffer.alloc(self.ctx, ((count + 1) * block_slots + 1) * bytes);
+            errdefer result.storage.free(self.ctx);
+            result.temp = try result.storage.borrowRange((count + 1) * block_slots * bytes, bytes);
+            try tape.math.zeroF32(self.ctx, result.storage, @intCast(result.storage.len / 4));
+            return result;
+        }
+        fn plane(self: *StackAdjoints, node: usize, slot: usize) DeviceBuffer {
+            return row(self.storage, node * block_slots + slot, self.bytes);
+        }
+        fn add(self: *StackAdjoints, node: usize, slot: usize, incoming: DeviceBuffer) !void {
+            const dst = self.plane(node, slot);
+            const tape = self.tape;
+            try tape.math.roundF32ThroughBf16(tape.ctx, self.temp, incoming, tape.values);
+            try tape.math.accumulateF32(tape.ctx, dst, self.temp, tape.values);
+            try tape.math.roundF32ThroughBf16(tape.ctx, dst, dst, tape.values);
+        }
+    };
+
     const TrainingMix = struct {
         prefix: []const usize,
+        stack_adjoints: ?*StackAdjoints = null,
+        stack_node: usize = 0,
+        stack_depth: usize = 0,
         last: DeviceBuffer,
         addend: ?usize = null,
         query: DeviceBuffer,
         gamma: DeviceBuffer,
         track_last: ?usize = null,
+        defer_addend: bool = false,
+        publish_controller_pair: bool = false,
+        grouped_query_mix: DeviceBuffer = .{},
+        grouped_message_mix: DeviceBuffer = .{},
+        publish_prefix: bool = false,
     };
 
     fn trainingMixVjp(self: *Decoder, tape: *training.Tape, visit: checkpoint.Visit, captured: *const training.Visit, stream: Stream, mix: TrainingMix, upstream: DeviceBuffer) !DeviceBuffer {
@@ -372,8 +472,14 @@ pub const Decoder = struct {
         var incoming = upstream;
         var gamma = mix.gamma;
         if (visit.pass > 0) {
-            try self.mix.mix(self.ctx, shape, blocks, mix.last, add, count, mix.query, tape.get(.mix));
-            incoming = try self.trainingControllerVjp(tape, visit.weight_layer, stream, captured.bank, gamma, upstream);
+            const layer = &self.layers[visit.weight_layer];
+            // A full-attention controller takes its input from the grouped
+            // Q/K/V mix. Recompute that same schedule before differentiating it.
+            if (self.mix.training_schedule != null and stream != .mlp and !layer.attn.local)
+                try self.mix.trainingThree(self.ctx, shape, blocks, mix.last, count, layer.weight(.attn_query), null, self.text.rms_norm_eps, @backingInt(stream), tape.get(.mix))
+            else
+                try self.mix.mix(self.ctx, shape, blocks, mix.last, add, count, mix.query, tape.get(.mix));
+            incoming = try self.trainingControllerVjp(tape, visit.weight_layer, stream, captured.bank, gamma, upstream, mix.publish_controller_pair, mix.grouped_message_mix, .{});
             gamma = .{};
         }
         const grads = tape.get(.mixed_grads);
@@ -389,10 +495,24 @@ pub const Decoder = struct {
             .upstream = incoming,
             .output = grads,
         });
-        for (mix.prefix, 0..) |source, slot| try tape.addResidualGradient(source, row(grads, slot, bytes));
         const last = row(grads, mix.prefix.len, bytes);
+        if (mix.grouped_query_mix.ptr != 0) {
+            for (0..count) |slot| try tape.math.accumulateF32(self.ctx, row(mix.grouped_query_mix, slot, bytes), row(grads, slot, bytes), tape.values);
+            return last;
+        }
+        for (mix.prefix, 0..) |source, slot| {
+            const gradient = row(grads, slot, bytes);
+            if (mix.stack_adjoints) |stack_adjoints| {
+                if (slot < mix.stack_depth) {
+                    try stack_adjoints.add(mix.stack_node, slot, gradient);
+                    continue;
+                }
+            }
+            if (mix.publish_prefix) try tape.math.roundF32ThroughBf16(self.ctx, gradient, gradient, tape.values);
+            try tape.addResidualGradient(source, gradient);
+        }
         if (mix.track_last) |source| try tape.addResidualGradient(source, last);
-        if (mix.addend) |source| try tape.addResidualGradient(source, last);
+        if (!mix.defer_addend) if (mix.addend) |source| try tape.addResidualGradient(source, last);
         return last;
     }
 
@@ -405,12 +525,31 @@ pub const Decoder = struct {
         tape.ready = false;
         const ctx = self.ctx;
         const bytes = @as(usize, tape.values) * 4;
+        const reference = self.mix.training_schedule != null;
+        var version_storage = if (reference) try StackAdjoints.init(self, tape, bytes) else undefined;
+        defer if (reference) version_storage.storage.free(self.ctx);
+        const versions: ?*StackAdjoints = if (reference) &version_storage else null;
+        tape.round_residual_updates = reference;
+        tape.attention_backward.reference_arithmetic = reference;
+        tape.attention_backward.norm.reference_arithmetic = reference;
+        var grouped_storage = if (reference) try DeviceBuffer.alloc(ctx, (tape.stack.len + 6) * bytes) else DeviceBuffer{};
+        defer grouped_storage.free(ctx);
+        const grouped_query = if (reference) try grouped_storage.borrowRange(0, tape.stack.len * bytes) else DeviceBuffer{};
+        const grouped_message = if (reference) try grouped_storage.borrowRange(tape.stack.len * bytes, 4 * bytes) else DeviceBuffer{};
         const residual_grads = tape.get(.residual_grads);
         try tape.math.zeroF32(ctx, residual_grads, @intCast(residual_grads.len / 4));
         const stack = try tape.gatherStack(&tape.stack);
         const seed = tape.get(.mixed_grads);
         try self.trainingReadoutVjp(tape.rows, stack, tape.get(.feature_grad), seed);
-        for (tape.stack, 0..) |source, slot| try tape.addResidualGradient(source, row(seed, slot, bytes));
+        for (tape.stack, 0..) |source, slot| {
+            const part = row(seed, slot, bytes);
+            if (versions) |v| if (slot + 1 < tape.stack.len) {
+                try v.add(v.after[self.schedule.len - 1], slot, part);
+                continue;
+            };
+            if (reference) try tape.math.roundF32ThroughBf16(ctx, part, part, tape.values);
+            try tape.addResidualGradient(source, part);
+        }
 
         var visited: [checkpoint.layer_count]bool = @splat(false);
         var ordinal: usize = self.schedule.len;
@@ -422,28 +561,50 @@ pub const Decoder = struct {
             const captured = &tape.visits[ordinal];
             const depth = captured.depth;
             const boundary = id % self.text.n_layers_per_attn_res_block == 0;
+            if (versions) |v| if (boundary) {
+                for (0..depth) |slot| try v.add(v.before[ordinal], slot, v.plane(v.after[ordinal], slot));
+                try tape.addResidualGradient(captured.stack[depth], v.plane(v.after[ordinal], depth));
+            };
             const previous = if (boundary) null else captured.stack[depth];
             const d_block = try tape.residualGradient(ordinal + 1);
             const d_ffn = tape.get(.ffn_grad);
             const d_ffn_input = tape.get(.attention_grad);
             const conv_scale = 1.0 / @sqrt(@as(f32, 5.0));
-            if (previous) |source| try tape.addResidualGradient(source, d_block);
-            try self.conv.staticInputVjp(ctx, tape.rows, tape.width, conv_scale, layer.weight(.mlp_taps), d_block, d_ffn);
+            if (visit.pass > 0 and grouped_message.ptr != 0) try tape.math.zeroF32(ctx, grouped_message, tape.values * 2);
+            // Publish the completed block cotangent before the residual and FFN consume it.
+            if (reference) try tape.math.roundF32ThroughBf16(ctx, d_block, d_block, tape.values);
+            try tape.traceBackward(ordinal, .residual, d_block);
+            if (!reference) if (previous) |source| try tape.addResidualGradient(source, d_block);
+            try self.conv.staticInputVjp(ctx, tape.rows, tape.width, conv_scale, layer.weight(.mlp_taps), d_block, d_ffn, reference);
             try tape.traceBackward(ordinal, .ffn_output, d_ffn);
             try tape.ffn.run(&self.blas, &layer.ffn, captured.ffn_input, d_ffn, d_ffn_input);
             try tape.traceBackward(ordinal, .ffn_input, d_ffn_input);
             const d_attn = try self.trainingMixVjp(tape, visit, captured, .mlp, .{
                 .prefix = captured.stack[0 .. depth + @as(usize, @intFromBool(boundary))],
+                .stack_adjoints = versions,
+                .stack_node = if (versions) |v| v.before[ordinal] else 0,
+                .stack_depth = depth,
                 .last = captured.convolved_attention,
                 .addend = previous,
                 .query = layer.weight(.mlp_query),
                 .gamma = layer.weight(.mlp_norm),
+                .defer_addend = reference,
+                .publish_controller_pair = grouped_message.ptr != 0,
+                .grouped_message_mix = grouped_message,
+                .publish_prefix = reference,
             }, d_ffn_input);
             try tape.math.accumulateF32(ctx, d_attn, d_block, tape.values);
             try tape.traceBackward(ordinal, .attention_stencil, d_attn);
             const d_proj = tape.get(.attention_grad);
-            try self.conv.staticInputVjp(ctx, tape.rows, tape.width, conv_scale, layer.weight(.attn_taps), d_attn, d_proj);
+            if (reference) if (previous) |source| {
+                try tape.math.roundF32ThroughBf16(ctx, d_proj, d_attn, tape.values);
+                try tape.addResidualGradient(source, d_proj);
+            };
+            try self.conv.staticInputVjp(ctx, tape.rows, tape.width, conv_scale, layer.weight(.attn_taps), d_attn, d_proj, reference);
             try tape.traceBackward(ordinal, .attention_projected, d_proj);
+            const shared = layer.attn.local and visit.pass == 0;
+            const loop = self.text.loop_config;
+            const shared_bf16 = shared and (id < loop.core_start or id >= loop.core_end);
             const partials = try tape.pendingAdapters(id, visited[id]);
             const d_q = tape.get(.q_grad);
             const d_k = tape.get(.k_grad);
@@ -452,23 +613,81 @@ pub const Decoder = struct {
                 .capture = captured.attention,
                 .upstream = d_proj,
                 .adapters = partials,
+                .publish_inputs = reference,
+                .shared_bf16_input = shared_bf16,
+                .publish_static_stencil = reference,
+                .publish_dynamic_stencil = reference,
                 .inputs = .{ .q = d_q, .k = d_k, .v = d_v },
             });
             if (visited[id]) try tape.addAdapterGradients(id, partials);
             visited[id] = true;
             if (id == 0) continue;
 
+            if (!shared_bf16) {
+                try tape.traceBackward(ordinal, .query_source, d_q);
+                try tape.traceBackward(ordinal, .key_source, d_k);
+                try tape.traceBackward(ordinal, .value_source, d_v);
+            }
+            const d_query = blk: {
+                if (shared and !reference) {
+                    try tape.math.accumulateF32(ctx, d_q, d_k, tape.values);
+                    try tape.math.accumulateF32(ctx, d_q, d_v, tape.values);
+                } else if (shared and !shared_bf16) {
+                    // Loop visits cast each projection input independently
+                    // from the shared F32 mixer output.
+                    try tape.math.accumulateF32(ctx, d_v, d_k, tape.values);
+                    try tape.math.accumulateF32(ctx, d_v, d_q, tape.values);
+                    break :blk d_v;
+                }
+                break :blk d_q;
+            };
+            if (shared_bf16) {
+                try tape.traceBackward(ordinal, .query_source, d_query);
+                try tape.traceBackward(ordinal, .key_source, d_query);
+                try tape.traceBackward(ordinal, .value_source, d_query);
+            }
+
             const partial = captured.stack[depth];
             const query_bytes = @as(usize, tape.width) * 4;
-            const shared = layer.attn.local and visit.pass == 0;
-            if (shared) {
-                try tape.math.accumulateF32(ctx, d_q, d_k, tape.values);
-                try tape.math.accumulateF32(ctx, d_q, d_v, tape.values);
-            }
             const streams_and_norms = [_]struct { Stream, LayerWeight, DeviceBuffer }{
-                .{ .attn, .q_norm, d_q }, .{ .k, .k_norm, d_k }, .{ .v, .v_norm, d_v },
+                .{ .attn, .q_norm, d_query }, .{ .k, .k_norm, d_k }, .{ .v, .v_norm, d_v },
             };
-            for (streams_and_norms[0..if (shared) 1 else 3], 0..) |stream, lane| {
+            if (grouped_query.ptr != 0) try tape.math.zeroF32(ctx, grouped_query, @intCast((depth + 1) * @as(usize, tape.values)));
+            if (reference and visit.pass > 0) {
+                const shape: residual.Shape = .{ .rows = tape.rows, .width = tape.width };
+                const prefix = try tape.gatherStack(captured.stack[0..depth]);
+                const last = tape.residualValue(partial);
+                const count: u32 = @intCast(depth + 1);
+                const query = layer.weight(.attn_query);
+                const accumulator = try grouped_query.borrowRange(0, bytes);
+                for (0..streams_and_norms.len) |i| {
+                    const lane = if (layer.attn.local) streams_and_norms.len - 1 - i else i;
+                    const stream = streams_and_norms[lane];
+                    if (layer.attn.local) {
+                        try self.mix.mix(ctx, shape, prefix, last, .{}, count, query, tape.get(.mix));
+                    } else {
+                        try self.mix.trainingThree(ctx, shape, prefix, last, count, query, null, self.text.rms_norm_eps, @intCast(lane), tape.get(.mix));
+                    }
+                    // For a shared input, autograd adds a gate's direct contribution, then
+                    // the direct and radial normalization contributions, into the same adjoint.
+                    const prior: DeviceBuffer = if (layer.attn.local and i != 0) accumulator else .{};
+                    const upstream = try self.trainingControllerVjp(tape, id, stream[0], captured.bank, layer.weight(if (layer.attn.local) .q_norm else stream[1]), stream[2], true, grouped_message, prior);
+                    if (layer.attn.local) {
+                        try accumulator.copyFromDevice(ctx, upstream, bytes);
+                    } else {
+                        try stream[2].copyFromDevice(ctx, upstream, bytes);
+                    }
+                }
+                if (layer.attn.local) {
+                    try d_v.copyFromDevice(ctx, accumulator, bytes);
+                    try self.mix.mixInputVjp(ctx, .{ .shape = shape, .blocks = prefix, .last = last, .sources = count, .query = query, .upstream = d_v, .output = grouped_query });
+                } else {
+                    try self.mix.groupInputVjp(3, ctx, shape, prefix, last, count, query, .{ .{}, .{}, .{} }, .{ d_query, d_k, d_v }, grouped_query, self.text.rms_norm_eps);
+                }
+            } else if (reference and !layer.attn.local and visit.pass == 0) {
+                const prefix = try tape.gatherStack(captured.stack[0..depth]);
+                try self.mix.groupInputVjp(3, ctx, .{ .rows = tape.rows, .width = tape.width }, prefix, tape.residualValue(partial), @intCast(depth + 1), layer.weight(.attn_query), .{ layer.weight(.q_norm), layer.weight(.k_norm), layer.weight(.v_norm) }, .{ d_query, d_k, d_v }, grouped_query, self.text.rms_norm_eps);
+            } else for (streams_and_norms[0..if (shared) 1 else 3], 0..) |stream, lane| {
                 const query = row(layer.weight(.attn_query), if (layer.attn.local) 0 else lane, query_bytes);
                 _ = try self.trainingMixVjp(tape, visit, captured, stream[0], .{
                     .prefix = captured.stack[0..depth],
@@ -476,8 +695,45 @@ pub const Decoder = struct {
                     .track_last = partial,
                     .query = query,
                     .gamma = layer.weight(if (layer.attn.local) .q_norm else stream[1]),
+                    .publish_controller_pair = grouped_message.ptr != 0,
+                    .grouped_query_mix = grouped_query,
+                    .grouped_message_mix = grouped_message,
+                    .publish_prefix = reference,
                 }, stream[2]);
             }
+            if (grouped_query.ptr != 0) for (captured.stack[0 .. depth + 1], 0..) |source, slot| {
+                const gradient = row(grouped_query, slot, bytes);
+                if (versions) |v| if (slot < depth) {
+                    try v.add(v.before[ordinal], slot, gradient);
+                    continue;
+                };
+                try tape.math.roundF32ThroughBf16(ctx, gradient, gradient, tape.values);
+                try tape.addResidualGradient(source, gradient);
+            };
+            var bank_gradients = grouped_message;
+            if (reference and visit.pass > 0) {
+                const query_stride = @as(usize, tape.width) * 4;
+                const queries = try tape.get(.gate_weights).borrowRange(0, 4 * query_stride);
+                var incoming: [4]DeviceBuffer = undefined;
+                for ([_]Stream{ .attn, .k, .v, .mlp }, 0..) |stream, lane| {
+                    try row(queries, lane, query_stride).copyFromDevice(ctx, self.controllerQuery(id, stream), query_stride);
+                    incoming[lane] = row(grouped_message, lane, bytes);
+                }
+                bank_gradients = try grouped_storage.borrowRange((tape.stack.len + 4) * bytes, 2 * bytes);
+                try self.mix.groupInputVjp(4, ctx, .{ .rows = tape.rows, .width = tape.width }, tape.residualValue(captured.bank[0]), tape.residualValue(captured.bank[1]), 2, queries, @splat(.{}), incoming, bank_gradients, self.text.rms_norm_eps);
+            }
+            if (visit.pass > 0 and grouped_message.ptr != 0) for (captured.bank, 0..) |source, slot| {
+                const gradient = row(bank_gradients, slot, bytes);
+                if (versions) |v| if (slot == 0) {
+                    const bank_node = v.bank[ordinal];
+                    // The message view selects the last completed block of the previous pass.
+                    const previous_depth = tape.visits[self.text.loop_config.core_end - 1].depth;
+                    try v.add(bank_node, previous_depth - 1, gradient);
+                    continue;
+                };
+                try tape.math.roundF32ThroughBf16(ctx, gradient, gradient, tape.values);
+                try tape.addResidualGradient(source, gradient);
+            };
         }
     }
 
@@ -896,6 +1152,7 @@ pub const Request = struct {
         const weights = layer.controllers[@backingInt(stream)];
         try self.projectControllerDown(layer, stream, pair, hidden);
         const gate_weight = weights[@backingInt(ControllerWeight.gain_forget)];
+        if (try m.trainingControllerGate(self.shape(), hidden, gate_weight, gate)) return;
         if (self.use_dense and self.workspace.rows == 1) {
             if (!try m.matvec.tryRun(ctx, gate, hidden, gate_weight, rank, @as(u32, width) * 2, .f32))
                 try m.blas.matmulBf16WeightF32Out(ctx, gate, hidden, gate_weight, blas_space, 1, rank, @as(usize, width) * 2);
@@ -915,7 +1172,7 @@ pub const Request = struct {
         const msg = self.get(.message);
         const pair = self.get(.pair);
         const gate = self.get(.gain_forget);
-        try m.mix.mixPair(m.ctx, self.shape(), row(bank, 0, bytes), row(bank, 1, bytes), m.controllerQuery(layer_id, stream), input, msg, pair);
+        try m.controllerPair(self.shape(), layer_id, stream, row(bank, 0, bytes), row(bank, 1, bytes), input, msg, pair);
         try self.projectController(layer, stream, pair, gate);
         try m.mix.blend(m.ctx, self.shape(), input, msg, row(gate, 0, bytes * 2), row(gate, 1, bytes * 2), gamma, m.text.rms_norm_eps, output);
     }
@@ -991,6 +1248,12 @@ pub const Request = struct {
         const grouped = looped and self.workspace.rows == 1 and !self.use_separate_controllers and self.training_tape == null and supportsGroupedControllers(ctx);
         var input: [3]DeviceBuffer = undefined;
         var gammas: [3]DeviceBuffer = undefined;
+        const training_group = m.mix.training_schedule != null;
+        const materialized_group = !layer.attn.local and !looped and i > 0 and training_group;
+        if (materialized_group) {
+            const group_gammas = [3]DeviceBuffer{ layer.weight(.q_norm), layer.weight(.k_norm), layer.weight(.v_norm) };
+            try m.mix.trainingThree(ctx, self.shape(), self.get(.stack), partial, @intCast(stack_depth + 1), layer.weight(.attn_query), group_gammas, eps, 0, self.get(.inputs));
+        }
         for ([_]Stream{ .attn, .k, .v }, [_]LayerWeight{ .q_norm, .k_norm, .v_norm }, 0..) |stream, norm_key, channel| {
             if (layer.attn.local and channel > 0 and !looped) {
                 input[channel] = input[0];
@@ -998,6 +1261,7 @@ pub const Request = struct {
             }
             const gamma = layer.weight(if (layer.attn.local) .q_norm else norm_key);
             input[channel] = row(self.get(.inputs), channel, bytes);
+            if (materialized_group) continue;
             if (i == 0) {
                 try m.mix.norm(ctx, self.shape(), partial, .bf16, gamma, eps, input[channel]);
                 continue;
@@ -1007,7 +1271,11 @@ pub const Request = struct {
                 if (!layer.attn.local or channel == 0) {
                     const query = row(layer.weight(.attn_query), channel, query_bytes);
                     const mixed = if (grouped) row(self.get(.mix), channel, bytes * 2) else self.get(.mix);
-                    try m.mix.mix(ctx, self.shape(), self.get(.stack), partial, .{}, @intCast(stack_depth + 1), query, mixed);
+                    const staged = if (training_group and !layer.attn.local) blk: {
+                        try m.mix.trainingThree(ctx, self.shape(), self.get(.stack), partial, @intCast(stack_depth + 1), layer.weight(.attn_query), null, eps, @intCast(channel), mixed);
+                        break :blk true;
+                    } else false;
+                    if (!staged) try m.mix.mix(ctx, self.shape(), self.get(.stack), partial, .{}, @intCast(stack_depth + 1), query, mixed);
                 }
                 if (!grouped) try self.controller(layer, i, stream, gamma, input[channel]);
             } else {

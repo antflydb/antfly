@@ -66,6 +66,7 @@ const Plane = extern struct {
 const Pair = extern struct { planes: [2]Plane };
 
 pub const Module = struct {
+    reference_arithmetic: bool = false,
     program: Program = .{},
 
     pub fn deinit(self: *Module, ctx: *Context) void {
@@ -86,7 +87,7 @@ pub const Module = struct {
         var eps = r.eps;
         var alpha = r.log_alpha;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &heads, &dim, &position, &log_floor, &clip, &eps, &alpha };
-        try self.program.launch(ctx, .run, f.items, 1, 32, &args);
+        try self.program.launch(ctx, if (self.reference_arithmetic) .run_training else .run, f.items, 1, 32, &args);
     }
 
     /// Reuse the forward geometry and frozen scale. Output and upstream are F32.
@@ -104,7 +105,7 @@ pub const Module = struct {
         var eps = r.eps;
         var alpha = r.log_alpha;
         var args = [_]?*anyopaque{ &ptr[0], &ptr[1], &ptr[2], &ptr[3], &heads, &dim, &position, &floor, &clip, &eps, &alpha };
-        try self.program.launch(ctx, .input_vjp, f.items, 1, 32, &args);
+        try self.program.launch(ctx, if (self.reference_arithmetic) .input_vjp_training else .input_vjp, f.items, 1, 32, &args);
     }
 
     /// Group independent head dimensions and scales on the same position schedule.
@@ -137,9 +138,9 @@ pub const Module = struct {
         } else if (a.rows >= 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
             var items = fa.items;
             var packed_args = args ++ [_]?*anyopaque{&items};
-            try self.program.launch(ctx, .pair_warp4, (items - 1) / 4 + 1, 2, 128, &packed_args);
+            try self.program.launch(ctx, if (self.reference_arithmetic) .pair_warp4_training else .pair_warp4, (items - 1) / 4 + 1, 2, 128, &packed_args);
         } else {
-            try self.program.launch(ctx, .pair, fa.items, 2, 32, &args);
+            try self.program.launch(ctx, if (self.reference_arithmetic) .pair_training else .pair, fa.items, 2, 32, &args);
         }
     }
 };

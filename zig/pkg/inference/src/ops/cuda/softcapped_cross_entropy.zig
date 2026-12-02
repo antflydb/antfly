@@ -13,6 +13,8 @@ const Program = embedded.EmbeddedModule(struct {
 }, catalog.softcapped_cross_entropy_entries);
 const threads = 256;
 
+pub const LossSchedule = enum { fused, wide_log_softmax };
+
 pub const Module = struct {
     program: Program = .{},
 
@@ -38,6 +40,17 @@ pub const Module = struct {
         try self.elementwise(ctx, .accumulate, output, input, count, 4);
     }
 
+    pub fn roundF32ThroughBf16(self: *Module, ctx: *Context, output: Buffer, input: Buffer, count: u32) !void {
+        if (output.ptr != input.ptr) return self.elementwise(ctx, .round_bf16, output, input, count, 4);
+        if (count == 0 or count > std.math.maxInt(u32) - threads) return error.InvalidShape;
+        try buffer.validateRegions(2, .{ output, input }, @splat(@as(usize, count) * 4), .{ 4, 4 }, 2);
+        var addresses = [_]u64{ output.ptr, input.ptr };
+        var elements = count;
+        var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &elements };
+        try self.program.init(ctx);
+        try self.program.launch(ctx, .round_bf16, (count - 1) / threads + 1, 1, threads, &args);
+    }
+
     pub fn zeroF32(self: *Module, ctx: *Context, output: Buffer, count: u32) !void {
         if (count == 0 or count > std.math.maxInt(u32) - threads) return error.InvalidShape;
         try buffer.validateRegions(1, .{output}, .{@as(usize, count) * 4}, .{4}, 0);
@@ -59,7 +72,7 @@ pub const Module = struct {
     }
 
     /// Writes per-row losses and replaces additive with the gradient of their mean.
-    pub fn lossAndVjp(self: *Module, ctx: *Context, additive: Buffer, losses: Buffer, base: Buffer, targets: Buffer, rows: u32, width: u32, cap: f32) !void {
+    pub fn lossAndVjp(self: *Module, ctx: *Context, additive: Buffer, losses: Buffer, base: Buffer, targets: Buffer, rows: u32, width: u32, cap: f32, schedule: LossSchedule) !void {
         if (rows == 0 or width == 0 or width > std.math.maxInt(u32) - threads or !std.math.isFinite(cap) or cap <= 0)
             return error.InvalidShape;
         const bytes = try std.math.mul(usize, @as(usize, rows) * width, 4);
@@ -71,6 +84,9 @@ pub const Module = struct {
         var softcap = cap;
         var inverse_rows = 1.0 / @as(f32, @floatFromInt(rows));
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &vocab, &softcap, &inverse_rows };
-        try self.program.launch(ctx, .loss_vjp, rows, 1, threads, &args);
+        switch (schedule) {
+            .fused => try self.program.launch(ctx, .loss_vjp, rows, 1, threads, &args),
+            .wide_log_softmax => try self.program.launch(ctx, .wide_log_softmax_vjp, rows, 1, 1024, &args),
+        }
     }
 };

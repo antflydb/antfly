@@ -359,6 +359,291 @@ extern "C" __global__ void antfly_mix_residual_blocks_input_vjp_bf16_f32(
     }
 }
 
+// The training schedule rounds normalized sources before the score and value products.
+namespace {
+template<class Read>
+__device__ float inverse_rms(unsigned width, float eps, float* partial, Read read) {
+    const unsigned tid = threadIdx.x;
+    float x[4] = {};
+    for (unsigned i = tid * 4; i < width; i += blockDim.x * 4) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            if (i + j < width) {
+                const float term = read(i + j);
+                x[j] += term * term;
+            }
+        }
+    }
+    partial[tid] = ((x[0] + x[1]) + x[2]) + x[3];
+    for (unsigned stride = blockDim.x / 2; stride >= 32; stride /= 2) {
+        __syncthreads();
+        if (tid < stride) partial[tid] += partial[tid + stride];
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float sum = partial[tid];
+        for (unsigned offset = 16; offset > 0; offset /= 2)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (tid == 0) partial[0] = rsqrtf(sum * (1.0f / float(width)) + eps);
+    }
+    __syncthreads();
+    return partial[0];
+}
+}
+
+extern "C" __global__ void antfly_residual_training_normalized_sources(float* dst, const __nv_bfloat16* blocks,
+        const __nv_bfloat16* last, const __nv_bfloat16* addend, unsigned rows,
+        unsigned width, unsigned sources, float eps) {
+    const unsigned row = blockIdx.x / sources;
+    const unsigned source = blockIdx.x % sources;
+    const bool is_last = source + 1 == sources;
+    const auto* x = is_last ? last + size_t(row)*width : blocks + (size_t(source)*rows+row)*width;
+    const auto* add = is_last && addend ? addend + size_t(row)*width : nullptr;
+    const auto read = [&](unsigned col) {
+        return __bfloat162float(x[col]) + (add ? __bfloat162float(add[col]) : 0.0f);
+    };
+    __shared__ float partial[512];
+    const float inverse = inverse_rms(width, eps, partial, read);
+    for (unsigned col=threadIdx.x; col<width; col+=blockDim.x)
+        dst[size_t(blockIdx.x)*width+col] = read(col) * inverse;
+}
+
+extern "C" __global__ void antfly_residual_training_scaled_softmax(float* weights, const float* scores, unsigned sources, float scale) {
+    const unsigned lane = threadIdx.x;
+    float score = lane < sources ? scores[blockIdx.x*sources+lane]*scale : -INFINITY;
+    float maximum = score;
+    for (unsigned d=4; d; d/=2) maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu,maximum,d));
+    const float value = expf(score-maximum);
+    float sum = value;
+    for (unsigned d=4; d; d/=2) sum += __shfl_xor_sync(0xffffffffu,sum,d);
+    if (lane < sources) weights[blockIdx.x*sources+lane] = value/sum;
+}
+
+extern "C" __global__ void antfly_residual_training_mixed_rms(__nv_bfloat16* out, const float* mixed, const __nv_bfloat16* gamma,
+                          unsigned width, float eps) {
+    const float* x = mixed + size_t(blockIdx.x)*width;
+    __shared__ float partial[512];
+    const float inverse = inverse_rms(width, eps, partial, [&](unsigned col) { return x[col]; });
+    for (unsigned col=threadIdx.x; col<width; col+=blockDim.x)
+        out[size_t(blockIdx.x)*width+col] = __float2bfloat16_rn((x[col]*inverse)*__bfloat162float(gamma[col]));
+}
+
+extern "C" __global__ void antfly_residual_training_group_rms(__nv_bfloat16* out, const float* mixed,
+        const __nv_bfloat16* q_gamma, const __nv_bfloat16* k_gamma, const __nv_bfloat16* v_gamma,
+        unsigned rows, unsigned width, float eps) {
+    const unsigned query = blockIdx.y;
+    const auto* gamma = query == 0 ? q_gamma : query == 1 ? k_gamma : v_gamma;
+    const float* x = mixed + (size_t(blockIdx.x)*3+query)*width;
+    auto* y = out + (size_t(query)*rows+blockIdx.x)*width;
+    __shared__ float partial[512];
+    const float inverse = inverse_rms(width, eps, partial, [&](unsigned col) { return x[col]; });
+    for (unsigned col=threadIdx.x; col<width; col+=blockDim.x)
+        y[col]=__float2bfloat16_rn((x[col]*inverse)*__bfloat162float(gamma[col]));
+}
+
+extern "C" __global__ void antfly_residual_training_select_three(float* result, const float* values, unsigned rows, unsigned width, unsigned index) {
+    const size_t i = size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i < size_t(rows)*width)
+        result[i]=values[(i/width*3+index)*width+i%width];
+}
+
+extern "C" __global__ void antfly_residual_training_normalize_controller_pair(__nv_bfloat16* pair, float* message, const float* input,
+        const float* messages, unsigned rows, unsigned width, unsigned stream_id, float eps) {
+    const unsigned row = blockIdx.x, side = blockIdx.y;
+    const float* x = side == 0 ? input + size_t(row)*width :
+        messages + (size_t(row)*4 + stream_id)*width;
+    auto* dst = pair + (size_t(row)*2 + side)*width;
+    __shared__ float partial[512];
+    const float inverse = inverse_rms(width,eps,partial,[&](unsigned col) { return x[col]; });
+    for (unsigned i=threadIdx.x;i<width;i+=blockDim.x) {
+        dst[i]=__float2bfloat16_rn(x[i]*inverse);
+        if (side != 0) message[size_t(row)*width+i]=x[i];
+    }
+}
+
+extern "C" __global__ void antfly_residual_training_controller_value(float* scratch, const float* input, const float* message,
+        const float* gain, const float* forget, size_t count) {
+    const size_t i = size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i < count) scratch[i] = (1.0f - tanhf(forget[i]))*input[i] + tanhf(gain[i])*message[i];
+}
+
+extern "C" __global__ void antfly_residual_training_plain_rms(__nv_bfloat16* output, const void* input, const __nv_bfloat16* gamma,
+        const unsigned* ids, unsigned table_rows, unsigned width, float eps, unsigned input_f32) {
+    const unsigned row = blockIdx.x;
+    const size_t source_row = ids ? ids[row] : row;
+    auto* out = output+size_t(row)*width;
+    if (ids && source_row >= table_rows) {
+        for (unsigned i=threadIdx.x;i<width;i+=blockDim.x) out[i]=__float2bfloat16_rn(0);
+        return;
+    }
+    const auto read=[&](unsigned col) {
+        const size_t index=source_row*width+col;
+        if (input_f32) return static_cast<const float*>(input)[index];
+        else return __bfloat162float(static_cast<const __nv_bfloat16*>(input)[index]);
+    };
+    __shared__ float partial[512];
+    const float inverse=inverse_rms(width,eps,partial,read);
+    for (unsigned col=threadIdx.x;col<width;col+=blockDim.x)
+        out[col]=__float2bfloat16_rn((read(col)*inverse)*__bfloat162float(gamma[col]));
+}
+
+extern "C" __global__ void antfly_staged_residual_input_vjp(
+    float* output, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
+    const float* query, const __nv_bfloat16* gamma, const float* upstream, const float* normalized,
+    const float* weights, const float* mixed, unsigned rows, unsigned width, unsigned sources, float eps) {
+    const unsigned tid=threadIdx.x, row=blockIdx.x;
+    const size_t offset=size_t(row)*width;
+    __shared__ float reduce[4], incoming[4096], dots[8], center;
+    const float* y=mixed+offset;
+    if (gamma) {
+        float sq=0,cross=0;
+        for (unsigned i=tid;i<width;i+=128) {
+            float g=upstream[offset+i]*__bfloat162float(gamma[i]);
+            sq+=y[i]*y[i]; cross+=y[i]*g;
+            incoming[i]=g;
+        }
+        const float inv=rsqrtf(block_sum(sq,reduce)*(1.0f/float(width))+eps);
+        const float radial=(block_sum(cross,reduce)*(-0.5f*(inv*inv*inv)))/float(width);
+        for(unsigned i=tid;i<width;i+=128) incoming[i]=incoming[i]*inv+(2.0f*y[i])*radial;
+    } else {
+        for(unsigned i=tid;i<width;i+=128) incoming[i]=upstream[offset+i];
+    }
+    __syncthreads();
+    for(unsigned j=0;j<sources;++j) {
+        const float* z=normalized+(size_t(row)*sources+j)*width;
+        float dot=0;
+        for(unsigned i=tid;i<width;i+=128) dot=__fmaf_rn(incoming[i],z[i],dot);
+        dot=block_sum(dot,reduce);
+        if(tid==0) dots[j]=dot;
+    }
+    __syncthreads();
+    float prod=tid<sources?weights[size_t(row)*sources+tid]*dots[tid]:0;
+    if(tid<32) {
+        for(unsigned d=4;d;d/=2) prod+=__shfl_xor_sync(0xffffffff,prod,d);
+        if(tid==0) center=prod;
+    }
+    __syncthreads();
+    for(unsigned j=0;j<sources;++j) {
+        bool final=j+1==sources;
+        const __nv_bfloat16* x=final?last+offset:blocks+(size_t(j)*rows+row)*width;
+        const __nv_bfloat16* add=final && add_last?add_last+offset:nullptr;
+        const float weight=weights[size_t(row)*sources+j];
+        const float d_score=(weight*(dots[j]-center))*rsqrtf(float(width));
+        float square=0,cross=0;
+        for(unsigned i=tid;i<width;i+=128) {
+            const float a=__bfloat162float(x[i])+(add?__bfloat162float(add[i]):0.0f);
+            const float g=weight*incoming[i]+d_score*query[i];
+            square+=a*a;cross+=a*g;
+        }
+        const float inv=rsqrtf(block_sum(square,reduce)*(1.0f/float(width))+1e-6f);
+        const float radial=(block_sum(cross,reduce)*(-0.5f*(inv*inv*inv)))/float(width);
+        float* dest=output+(size_t(j)*rows+row)*width;
+        for(unsigned i=tid;i<width;i+=128) {
+            const float a=__bfloat162float(x[i])+(add?__bfloat162float(add[i]):0.0f);
+            const float g=weight*incoming[i]+d_score*query[i];
+            dest[i]=g*inv+(2.0f*a)*radial;
+        }
+    }
+}
+
+namespace {
+__device__ float vector_sum(float(&part)[4], float* shared) {
+    const unsigned t=threadIdx.x;
+    shared[t]=((part[0]+part[1])+part[2])+part[3];
+    for(unsigned stride=blockDim.x/2;stride>=32;stride/=2) {
+        __syncthreads();
+        if(t<stride)shared[t]+=shared[t+stride];
+    }
+    __syncthreads();
+    if(t<32){
+        float v=shared[t];for(unsigned offset=16;offset;offset/=2)v+=__shfl_down_sync(0xffffffffu,v,offset);
+        if(!t)shared[0]=v;
+    }
+    __syncthreads();float result=shared[0];__syncthreads();return result;
+}
+
+template<bool accumulate = false, class Value, class Gradient>
+__device__ void row_rms_vjp(float* output, unsigned width, float eps, Value value, Gradient gradient) {
+    __shared__ float shared[512];
+    float squares[4] = {}, products[4] = {};
+    for (unsigned i = threadIdx.x * 4; i < width; i += blockDim.x * 4) {
+        #pragma unroll
+        for (unsigned k = 0; k < 4; ++k) if (i + k < width) {
+            const float x = value(i + k);
+            squares[k] += x * x;
+            products[k] += x * gradient(i + k);
+        }
+    }
+    const float reciprocal = 1.0f / float(width);
+    const float inv = rsqrtf(vector_sum(squares, shared) * reciprocal + eps);
+    const float dot = vector_sum(products, shared);
+    const float radial = ((-0.5f * dot) * ((inv * inv) * inv)) * reciprocal;
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        float direct = gradient(i) * inv;
+        if constexpr (accumulate) direct = output[i] + direct;
+        output[i] = direct + (2.0f * value(i)) * radial;
+    }
+}
+}
+extern "C" __global__ void antfly_row_rms_scaled_input_vjp_vec4_f32(
+        float* mixed, const float* upstream, const __nv_bfloat16* scale, unsigned width, float eps) {
+    const size_t off = size_t(blockIdx.x) * width;
+    row_rms_vjp(mixed + off, width, eps, [&](unsigned i) { return mixed[off + i]; },
+        [&](unsigned i) { return upstream[off + i] * __bfloat162float(scale[i]); });
+}
+extern "C" __global__ void antfly_scaled_softmax_input_vjp_warp8_f32(
+        float* gradients, const float* weights, unsigned sources, float scale) {
+    const unsigned lane = threadIdx.x;
+    const size_t base = size_t(blockIdx.x) * sources;
+    const float w = lane < sources ? weights[base+lane] : 0.f;
+    const float weighted = lane < sources ? gradients[base+lane] * w : 0.f;
+    float sum=weighted;
+    for (unsigned delta=4; delta; delta/=2) sum+=__shfl_xor_sync(0xffffffffu,sum,delta);
+    if(lane<sources) gradients[base+lane]=__fmaf_rn(-w,sum,weighted)*scale;
+}
+extern "C" __global__ void antfly_residual_weighted_source_vjp_vec4_f32(
+        float* output, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* addend,
+        const float* query, const float* incoming, const float* weights, const float* score_grad,
+        unsigned rows, unsigned width, unsigned sources) {
+    const unsigned row=blockIdx.x/sources, slot=blockIdx.x%sources;
+    const size_t at=size_t(row)*width;
+    const bool final = slot+1 == sources;
+    const auto* source = final ? last + at : blocks + (size_t(slot)*rows+row)*width;
+    const float w=weights[blockIdx.x], ds=score_grad[blockIdx.x];
+    row_rms_vjp(output+(size_t(slot)*rows+row)*width,width,1.e-6f,
+        [&](unsigned i) { return __bfloat162float(source[i])+(final&&addend?__bfloat162float(addend[at+i]):0.f); },
+        [&](unsigned i) { return w*incoming[at+i]+ds*query[i]; });
+}
+
+extern "C" __global__ void antfly_residual_three_normalized_vjp(
+        float* mixed, float* expanded_queries, const float* queries,
+        const float* gq, const float* gk, const float* gv, const float* gm,
+        const __nv_bfloat16* sq, const __nv_bfloat16* sk, const __nv_bfloat16* sv,
+        unsigned width, float epsilon, unsigned lanes) {
+    const unsigned row = blockIdx.x / lanes, channel = blockIdx.x % lanes;
+    const size_t at = size_t(blockIdx.x) * width;
+    const float* dy = (channel == 0 ? gq : channel == 1 ? gk : channel == 2 ? gv : gm) + size_t(row) * width;
+    const auto* scale = channel == 0 ? sq : channel == 1 ? sk : sv;
+    if (scale) {
+        row_rms_vjp(mixed + at, width, epsilon, [&](unsigned i) { return mixed[at+i]; },
+            [&](unsigned i) { return dy[i] * __bfloat162float(scale[i]); });
+    } else {
+        for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
+            mixed[at+i] = dy[i];
+    }
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
+        expanded_queries[at+i] = queries[channel*width+i];
+}
+extern "C" __global__ void antfly_residual_joint_source_vjp(
+        float* output, const __nv_bfloat16* blocks, const __nv_bfloat16* last,
+        const float* direct, const float* indirect, unsigned rows, unsigned width, unsigned sources) {
+    const unsigned row = blockIdx.x / sources, slot = blockIdx.x % sources;
+    const size_t at = size_t(blockIdx.x) * width, plane = (size_t(slot)*rows+row)*width;
+    const auto* source = slot+1 == sources ? last+size_t(row)*width : blocks+plane;
+    row_rms_vjp(output+plane, width, 1.e-6f, [&](unsigned i) { return __bfloat162float(source[i]); },
+        [&](unsigned i) { return direct[at+i]+indirect[at+i]; });
+}
+
 extern "C" __global__ void antfly_controller_blend_rms_input_vjp_f32(
     float* dinput, float* dmessage, float* dgain, float* dforget,
     const float* input, const float* message, const float* gain, const float* forget,
@@ -387,8 +672,27 @@ extern "C" __global__ void antfly_controller_blend_rms_input_vjp_f32(
     }
 }
 
-// The two normalized F32 operands were published as one row-interleaved BF16 pair.
-// Accumulate the two pair cotangents into the corresponding blend cotangents.
+extern "C" __global__ void antfly_controller_blend_row_rms_input_vjp_f32(
+    float* dinput, float* dmessage, float* dgain, float* dforget,
+    const float* input, const float* message, const float* gain, const float* forget,
+    const __nv_bfloat16* gamma, const float* upstream, unsigned width, float eps
+) {
+    const size_t base = size_t(blockIdx.x) * width;
+    row_rms_vjp(dinput + base, width, eps, [&](unsigned i) {
+        size_t at = base + i;
+        return (1.0f - tanhf(forget[at])) * input[at] + tanhf(gain[at]) * message[at];
+    }, [&](unsigned i) { return upstream[base + i] * __bfloat162float(gamma[i]); });
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        const size_t at = base + i;
+        const float dy = dinput[at];
+        const float g = tanhf(gain[at]), f = tanhf(forget[at]);
+        dinput[at] = dy * (1.0f - f);
+        dmessage[at] = dy * g;
+        dgain[at] = (dy * message[at]) * __fmaf_rn(-g, g, 1.0f);
+        dforget[at] = (-dy * input[at]) * __fmaf_rn(-f, f, 1.0f);
+    }
+}
+
 extern "C" __global__ void antfly_normalized_pair_accumulate_input_vjp_f32(
     float* dfirst, float* dsecond, const float* first, const float* second,
     const float* upstream, unsigned width, float eps
@@ -407,4 +711,16 @@ extern "C" __global__ void antfly_normalized_pair_accumulate_input_vjp_f32(
     const float center = block_sum(cross, reduce) * scale * scale / width;
     for (unsigned i = threadIdx.x; i < width; i += 128u)
         dx[i] += (dy[i] - src[i] * center) * scale;
+}
+
+extern "C" __global__ void antfly_normalized_pair_row_rms_accumulate_input_vjp_f32(
+    float* dfirst, float* dsecond, const float* first, const float* second,
+    const float* upstream, unsigned width, float eps
+) {
+    const size_t base = size_t(blockIdx.x) * width;
+    const float* source = (blockIdx.y == 0 ? first : second) + base;
+    float* gradient = (blockIdx.y == 0 ? dfirst : dsecond) + base;
+    const float* dy = upstream + base * 2 + blockIdx.y * width;
+    row_rms_vjp<true>(gradient, width, eps, [&](unsigned i) { return source[i]; },
+        [&](unsigned i) { return dy[i]; });
 }

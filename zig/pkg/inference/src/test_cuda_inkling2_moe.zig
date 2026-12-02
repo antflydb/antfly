@@ -25,6 +25,71 @@ fn readBf16(bytes: []const u8, i: usize) f32 {
     return @bitCast(@as(u32, std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)) << 16);
 }
 
+test "CUDA Inkling 2 replays a captured expert backward pass" {
+    const env = @import("antfly_platform").env;
+    const input_path = env.getenv("ANTFLY_INKLING2_EXPERT_ADJOINT_INPUT") orelse return error.SkipZigTest;
+    const output_path = env.getenv("ANTFLY_INKLING2_EXPERT_ADJOINT_OUTPUT") orelse return error.Inkling2FixtureRequired;
+    const model_path = env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
+    const layer_index = try std.fmt.parseInt(usize, env.getenv("ANTFLY_INKLING2_EXPERT_ADJOINT_LAYER") orelse "23", 10);
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var fixture = try std.Io.Dir.cwd().openDir(io, input_path, .{});
+    defer fixture.close(io);
+    var destination = try std.Io.Dir.cwd().openDir(io, output_path, .{});
+    defer destination.close(io);
+    const input = try fixture.readFileAlloc(io, "input.bf16", a, .limited(32 * 1024 * 1024));
+    defer a.free(input);
+    const upstream = try fixture.readFileAlloc(io, "upstream.f32", a, .limited(64 * 1024 * 1024));
+    defer a.free(upstream);
+    var source = try checkpoint.Checkpoint.open(a, model_path);
+    defer source.deinit();
+    const text = source.config.value.text_config;
+    const row_bytes = @as(usize, text.hidden_size) * 2;
+    if (input.len == 0 or input.len % row_bytes != 0 or upstream.len != input.len * 2) return error.InvalidInkling2TrainingFixture;
+    const rows: u32 = @intCast(input.len / row_bytes);
+
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    const libraries = @import("ops/cuda/libraries.zig");
+    var f32_blas = try libraries.Cublas.init(ctx.stream);
+    defer f32_blas.deinit();
+    var bf16_blas = try libraries.Cublas.init(ctx.stream);
+    defer bf16_blas.deinit();
+    try bf16_blas.requireBf16();
+    var bf16_workspace = try buffer.DeviceBuffer.alloc(&ctx, try libraries.MatmulArithmetic.bf16_reduced.workspaceBytes(ctx.info.compute_major));
+    defer bf16_workspace.free(&ctx);
+    blas.training_classic_bf16 = .{ .blas = &bf16_blas, .arithmetic = .bf16_reduced, .workspace = bf16_workspace };
+    var staging: Staging = .{};
+    defer staging.deinit(&ctx);
+    var layer = try moe.Layer.load(&ctx, &source, &staging, layer_index);
+    defer layer.deinit(&ctx);
+    const training = @import("architectures/inkling2_moe_backward_cuda.zig");
+    var expert = try training.Workspace.init(&ctx, text, rows, layer.format);
+    defer expert.deinit();
+    expert.training_blas = &f32_blas;
+    var x = try buffer.DeviceBuffer.alloc(&ctx, input.len);
+    defer x.free(&ctx);
+    var dy = try buffer.DeviceBuffer.alloc(&ctx, upstream.len);
+    defer dy.free(&ctx);
+    var dx = try buffer.DeviceBuffer.alloc(&ctx, upstream.len);
+    defer dx.free(&ctx);
+    try x.copyFromHost(&ctx, input);
+    try dy.copyFromHost(&ctx, upstream);
+    try expert.run(&blas, &layer, x, dy, dx);
+
+    const stages = expert.backwardTrace();
+    inline for (0..stages.len + 1) |i| {
+        const phase = if (i == stages.len) .{ .name = "d_input.f32", .buffer = dx } else stages[i];
+        var host = try buffer.HostBuffer.alloc(&ctx, phase.buffer.len);
+        defer host.free(&ctx);
+        try phase.buffer.copyToHost(&ctx, host.bytes());
+        try ctx.synchronize();
+        try destination.writeFile(io, .{ .sub_path = phase.name, .data = host.constBytes() });
+    }
+}
+
 test "CUDA Inkling 2 loads and executes both resident MoE formats" {
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(std.testing.allocator, dir);

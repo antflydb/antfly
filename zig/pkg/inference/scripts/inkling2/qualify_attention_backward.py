@@ -63,7 +63,8 @@ def generate(root, name, rows, keys, q_start, k_start, heads, kv_heads, window, 
     out.mkdir()
     case = dict(rows=rows, keys=keys, q_start=q_start, k_start=k_start, q_heads=heads,
                 kv_heads=kv_heads, window=window, extent=extent, score_scale=1/math.sqrt(128),
-                fp32_reference=not timed or rows <= 512)
+                fp32_reference=not timed or rows <= 512,
+                deterministic_sdpa=torch.are_deterministic_algorithms_enabled())
     generator = torch.Generator().manual_seed(700 + rows + window)
     shapes = ((rows, heads, 128), (keys, kv_heads, 128), (keys, kv_heads, 128),
               (rows, heads, extent), (rows, heads), (rows, heads, 128))
@@ -325,17 +326,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--deterministic", action="store_true",
+                        help="generate the deterministic SDPA backward oracle for reference training")
     parser.add_argument("--readout-model", type=Path, help="compare an exported native readout against the released weights")
     args = parser.parse_args()
     torch.set_float32_matmul_precision("highest")
     if args.readout_model is not None:
         readout(args.output, args.readout_model)
         return
+    if args.deterministic:
+        torch.use_deterministic_algorithms(True)
     args.output.mkdir()
     generate(args.output, "global-prefix", 9, 12, 3, 0, 6, 2, 0, 4, False)
     generate(args.output, "sliding-prefix", 9, 13, 13, 11, 6, 2, 3, 6, False)
     generate(args.output, "no-relative", 4, 4, 0, 0, 2, 1, 0, 0, False)
     if args.benchmark:
+        if args.deterministic:
+            generate(args.output, "model-1024", 1024, 1024, 0, 0, 24, 8, 0, 1024, True)
         for rows in (128, 512, 2048):
             generate(args.output, f"model-{rows}", rows, rows, 0, 0, 24, 8, 1024, 1024, True)
 

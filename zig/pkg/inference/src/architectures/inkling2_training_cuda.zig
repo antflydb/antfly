@@ -57,9 +57,10 @@ pub const Temp = enum {
     b_grad,
 };
 
-pub const BackwardStage = enum { ffn_output, ffn_input, attention_stencil, attention_projected };
+pub const BackwardStage = enum { ffn_output, ffn_input, attention_stencil, attention_projected, query_source, key_source, value_source, residual };
 
 pub const Tape = struct {
+    round_residual_updates: bool = false,
     ctx: *Context,
     rows: u32,
     width: u32,
@@ -78,6 +79,7 @@ pub const Tape = struct {
     bank: [2]usize = @splat(0),
     prelude: usize = 0,
     ready: bool = false,
+    backward_replay: if (builtin.is_test) ?struct { stage: BackwardStage, values: Buffer } else void = if (builtin.is_test) null else {},
     backward_trace: if (builtin.is_test) Buffer else void = if (builtin.is_test) .{} else {},
 
     pub fn init(ctx: *Context, text: checkpoint.TextConfig, rows: u32, rank: u32, adapters: *const Bindings) !Tape {
@@ -220,6 +222,10 @@ pub const Tape = struct {
             if (self.backward_trace.ptr == 0) return;
             const destination = try self.backwardTraceSlice(visit, stage);
             try destination.copyFromDevice(self.ctx, value, destination.len);
+            if (self.backward_replay) |replay| if (replay.stage == stage) {
+                const seed = try replay.values.borrowRange(visit * destination.len, destination.len);
+                try value.copyFromDevice(self.ctx, seed, destination.len);
+            };
         }
     }
 
@@ -236,7 +242,9 @@ pub const Tape = struct {
     pub fn addResidualGradient(self: *Tape, index: usize, gradient: Buffer) !void {
         // The embedding is frozen and has no trainable ancestors.
         if (index == 0) return;
-        try self.math.accumulateF32(self.ctx, try self.residualGradient(index), gradient, self.values);
+        const dest = try self.residualGradient(index);
+        try self.math.accumulateF32(self.ctx, dest, gradient, self.values);
+        if (self.round_residual_updates) try self.math.roundF32ThroughBf16(self.ctx, dest, dest, self.values);
     }
 
     pub fn pendingAdapters(self: *Tape, layer: usize, accumulate: bool) !attn_backward.Adapters {
