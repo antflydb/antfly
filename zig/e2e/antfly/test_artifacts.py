@@ -449,7 +449,13 @@ def _region_window_pdf(pages):
     ]
     for n in range(1, pages + 1):
         text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
-        stream = f"BT /F1 18 Tf 20 50 Td ({text}) Tj ET".encode()
+        grid = ""
+        if n in (9, 17):
+            # A mostly empty ruled form joins distant rows into one ink band.
+            horizontal = [f"6 {y} m 196 {y} l" for y in range(6, 163, 26)]
+            vertical = [f"{x} 6 m {x} 162 l" for x in (6, 106, 196)]
+            grid = "q 0.5 G 1 w " + " ".join(horizontal + vertical) + " S Q "
+        stream = f"{grid}BT /F1 18 Tf 20 50 Td ({text}) Tj ET".encode()
         objects.extend(
             [
                 (

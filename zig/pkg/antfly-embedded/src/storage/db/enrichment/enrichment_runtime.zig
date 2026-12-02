@@ -25555,13 +25555,17 @@ fn recoverTruncatedPdfPage(
     var pending = unit.*;
     pending.extraction_status = @constCast("pending_ocr");
     var stop = std.atomic.Value(bool).init(false);
+    // Respect explicit sampling. On an automatic retry use PDF interpolation
+    // so smoothing cannot manufacture marks between a rule and its cells.
+    var recovery_config = config;
+    if (recovery_config.ocr_render_sampling == .auto) recovery_config.ocr_render_sampling = .pdf;
     const preparer = RuntimePdfRenderWindowPreparer{
         .runtime = runtime,
         .guard = runtime.active_provider_guard,
         .lifecycle = runtime.config.cancellation,
         .producer = scoped,
         .coordinator = coordinator,
-        .config = config,
+        .config = recovery_config,
         .batch_policy = policy,
         .producer_type = .reader,
         .producer_config_json = recipe,
@@ -25593,7 +25597,9 @@ fn recoverTruncatedPdfPage(
         },
     };
     const stride = try image.rowStride();
-    const plan = (try recovery.plan(image.data, image.width, image.height, stride, limit, probe)) orelse return;
+    const ruled = @import("ocr_ruled_layout.zig");
+    const plan = (try ruled.plan(work, image.data, image.width, image.height, stride, limit, probe)) orelse
+        (try recovery.plan(image.data, image.width, image.height, stride, limit, probe)) orelse return;
     req.source_parts_json = window.planned_parts_json[0];
     var text = std.ArrayList(u8).empty;
     defer text.deinit(work);
