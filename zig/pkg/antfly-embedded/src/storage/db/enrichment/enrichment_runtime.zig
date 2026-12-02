@@ -27793,8 +27793,12 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
     // remote reader to fetch a private locator again. Metadata carries the same
     // explicit task prompt used for rendered PDF pages.
     const borrowed_image = kind == .ocr and std.mem.eql(u8, route_type, "image");
-    const reader_mime = if (borrowed_image) source_content_type else "image/png";
-    const source_media = [_]asset_producer_mod.EncodedMedia{.{ .bytes = source_bytes, .mime_type = source_content_type }};
+    const media_mime = if (borrowed_image and document_extraction_mod.contentTypeIsUnspecified(source_content_type))
+        antfly_image.inferenceMimeEssenceForFormat(antfly_image.detectFormat(source_bytes)) orelse source_content_type
+    else
+        source_content_type;
+    const reader_mime = if (borrowed_image) media_mime else "image/png";
+    const source_media = [_]asset_producer_mod.EncodedMedia{.{ .bytes = source_bytes, .mime_type = media_mime }};
     const method = switch (kind) {
         .ocr => "ocr_text",
         .transcript => "transcript_text",
@@ -28081,8 +28085,17 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                 .max_pixels = @intCast(@min(admitted_batch_policy.max_pixels, antfly_image.DecodeLimits.inference_default.max_pixels)),
                 .max_rgba_bytes = @min(raster_byte_limit, antfly_image.DecodeLimits.inference_default.max_rgba_bytes),
             };
-            const decoded = try antfly_image.decodeStillRgbaLimited(item_alloc, source_bytes, limits);
+            const scope = antfly_image.work_control.Scope.enter(.{ .context = &invocation_producer.invocation_context, .check_fn = checkImageDecodeOwner });
+            defer scope.deinit();
+            try antfly_image.work_control.check();
+            const decoded = antfly_image.decodeStillRgbaLimited(item_alloc, source_bytes, limits) catch |err| {
+                if (!shouldIsolateOcrPageRenderFailure(err)) return err;
+                try setRuntimeGeneratedUnitFailureStage(alloc, &units[idx], kind, "render");
+                try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, err);
+                continue;
+            };
             rendered_raster = .{ .bytes = decoded.rgba, .width = decoded.width, .height = decoded.height, .stride = @as(usize, decoded.width) * 4, .pixel_format = .rgba8, .requested_dpi = 0, .effective_dpi = 0 };
+            units[idx].ocr_rendered_bytes = decoded.rgba.len;
             units[idx].ocr_rendered_width = decoded.width;
             units[idx].ocr_rendered_height = decoded.height;
         }
@@ -28182,6 +28195,11 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
         clearRuntimeGeneratedTextBatchRasters(item_alloc, &rendered_raster_values, &raster_values);
     }
     try SharedPdfWindowScheduler.WindowWork.finish(&shared_work);
+}
+
+fn checkImageDecodeOwner(context: ?*const anyopaque) !void {
+    const owner: *const asset_producer_mod.InvocationContext = @ptrCast(@alignCast(context.?));
+    return checkPreparedSourceOwner(owner.*);
 }
 
 fn runtimeGeneratedTextRequestBytes(request: asset_producer_mod.Request) usize {

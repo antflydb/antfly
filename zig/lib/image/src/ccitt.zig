@@ -31,6 +31,8 @@ pub const SubFormat = enum {
 pub const Options = struct {
     byte_align: bool = false,
     mixed_2d: bool = false,
+    // TIFF strips prefix each Group 3 row with EOL and may end at the last run.
+    require_final_eol: bool = true,
 };
 
 const mode_pass: u32 = 0;
@@ -177,7 +179,7 @@ const Decoder = struct {
         self.pen_color_is_white = !self.pen_color_is_white;
     }
 
-    fn decodeRow(self: *Decoder) !void {
+    fn decodeRow(self: *Decoder, expect_eol: bool) !void {
         self.wi = 0;
         self.at_start_of_row = true;
         self.pen_color_is_white = true;
@@ -192,7 +194,7 @@ const Decoder = struct {
                 } else {
                     try self.decode2dRow();
                 }
-                try self.decodeEol();
+                if (expect_eol) try self.decodeEol();
             },
             .group4 => {
                 try self.decode2dRow();
@@ -234,7 +236,8 @@ pub fn decodeGrayAlloc(
     var row: usize = 0;
     while (row < height) : (row += 1) {
         decoder.curr = pixels[row * width .. (row + 1) * width];
-        try decoder.decodeRow();
+        try @import("image_work_control").check();
+        try decoder.decodeRow(row + 1 < height or opts.require_final_eol);
         @memcpy(prev, decoder.curr);
     }
     return pixels;

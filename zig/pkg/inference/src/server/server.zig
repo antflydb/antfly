@@ -32784,9 +32784,6 @@ fn appendResolvedInferenceCapabilities(
         .{ accepts_image, "image/png" },
         .{ accepts_image, "image/jpeg" },
         .{ accepts_image, "image/webp" },
-        .{ native_image_embedding, "image/bmp" },
-        .{ native_image_embedding, "image/gif" },
-        .{ native_image_embedding, "image/tiff" },
         .{ accepts_audio and audio_mod.canDecodeMime("audio/wav"), "audio/wav" },
         .{ accepts_audio and audio_mod.canDecodeMime("audio/mpeg"), "audio/mpeg" },
         .{ accepts_audio and audio_mod.canDecodeMime("audio/aac"), "audio/aac" },
@@ -32808,6 +32805,8 @@ fn appendResolvedInferenceCapabilities(
         try jsonEncodeString(buf, allocator, mime[1]);
         mime_index += 1;
     }
+    // Older v4 peers reject the entire descriptor on an unknown required codec.
+    var optional_images: [3]bool = @splat(native_image_embedding);
     var extension_mime_count: usize = 0;
     for (manifest_capabilities, 0..) |capability, capability_index| {
         const prefix = "inference.mime_type=";
@@ -32821,8 +32820,13 @@ fn appendResolvedInferenceCapabilities(
             accepts_document,
             accepts_video,
         );
-        var duplicate = native_image_embedding and
-            (std.mem.eql(u8, value, "image/bmp") or std.mem.eql(u8, value, "image/gif") or std.mem.eql(u8, value, "image/tiff"));
+        if (std.mem.eql(u8, value, "image/tiff")) {
+            optional_images[2] = true;
+            continue;
+        }
+        if (std.mem.eql(u8, value, "image/bmp")) optional_images[0] = false;
+        if (std.mem.eql(u8, value, "image/gif")) optional_images[1] = false;
+        var duplicate = false;
         for (manifest_capabilities[0..capability_index]) |prior| {
             if (std.mem.eql(u8, prior, capability)) duplicate = true;
         }
@@ -32842,7 +32846,19 @@ fn appendResolvedInferenceCapabilities(
         mime_index += 1;
         extension_mime_count += 1;
     }
-    try buf.appendSlice(allocator, "],\"input_granularity\":");
+    try buf.append(allocator, ']');
+    if (std.mem.indexOfScalar(bool, &optional_images, true) != null) {
+        try buf.appendSlice(allocator, ",\"optional_image_mime_types\":[");
+        var first = true;
+        for (optional_images, [_][]const u8{ "image/bmp", "image/gif", "image/tiff" }) |include, mime| {
+            if (!include) continue;
+            if (!first) try buf.append(allocator, ',');
+            try jsonEncodeString(buf, allocator, mime);
+            first = false;
+        }
+        try buf.append(allocator, ']');
+    }
+    try buf.appendSlice(allocator, ",\"input_granularity\":");
     try jsonEncodeString(buf, allocator, if (accepts_document) "document" else if (accepts_image) "page" else if (accepts_text and
         (std.mem.eql(u8, resolved_task, "read") or std.mem.eql(u8, resolved_task, "generate") or
             std.mem.eql(u8, resolved_task, "embed"))) "chunk" else "item");
@@ -34467,11 +34483,16 @@ test "standalone inference catalog validates extensible MIME against executor co
     try std.testing.expect(resolved.object.get("framed_attachments").?.bool);
     try std.testing.expect(resolved.object.get("numeric_responses_v1").?.bool);
     const mime_values = resolved.object.get("accepted_mime_types").?.array.items;
-    var found_gif = false;
-    for (mime_values) |value| if (std.mem.eql(u8, value.string, "image/gif")) {
-        found_gif = true;
-    };
-    try std.testing.expect(found_gif);
+    var gif_count: usize = 0;
+    for (mime_values) |value| {
+        if (std.mem.eql(u8, value.string, "image/gif")) gif_count += 1;
+        try std.testing.expect(!std.mem.eql(u8, value.string, "image/tiff"));
+    }
+    try std.testing.expectEqual(@as(usize, 1), gif_count);
+    const optional = resolved.object.get("optional_image_mime_types").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), optional.len);
+    try std.testing.expectEqualStrings("image/bmp", optional[0].string);
+    try std.testing.expectEqualStrings("image/tiff", optional[1].string);
 
     var invalid = std.ArrayListUnmanaged(u8).empty;
     defer invalid.deinit(alloc);

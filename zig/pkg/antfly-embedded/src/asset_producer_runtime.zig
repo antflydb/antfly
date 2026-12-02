@@ -234,6 +234,14 @@ test "reader split windows share WebP canvas geometry from an incomplete RIFF" {
     try std.testing.expectEqual(@as(u8, 16), mime.batch);
 }
 
+test "reader split windows share conservative discovery for TIFF in mixed image requests" {
+    var complete = true;
+    var mime: Runtime.ReaderMimeShape = .{};
+    _ = try Runtime.readerMediaGeometry(readers.Request{ .images = &.{ test_png_data_uri, "data:image/tiff;base64,SUkqAA==" } }, &complete, &mime);
+    try std.testing.expect(!mime.known);
+    try std.testing.expect(!complete);
+}
+
 test "reader split windows share the proxy JPEG metadata scan boundary" {
     const frame = "\xff\xc0\x00\x08\x08\x00\x0d\x00\x0b\x01";
     try std.testing.expect(Runtime.readerGeometryVerifiable("\xff\xd8" ++ frame));
@@ -4372,6 +4380,8 @@ pub const Runtime = struct {
     // Colony validates JPEG placement from at most this upload prefix. The
     // native reader may still execute images with larger metadata sections.
     fn readerGeometryVerifiable(bytes: []const u8) bool {
+        // The proxy's bounded geometry probe does not inspect TIFF directories.
+        if (@import("antfly_image").detectFormat(bytes) == .tiff) return false;
         return !std.mem.startsWith(u8, bytes, "\xff\xd8") or readerJpegPrefixPixels(bytes) != null;
     }
 
@@ -4402,17 +4412,20 @@ pub const Runtime = struct {
     }
 
     const ReaderMimeShape = struct {
+        known: bool = true,
         batch: u8 = 0,
         first: u8 = 0,
 
         fn add(self: *ReaderMimeShape, mime: []const u8, index: usize) void {
             const essence = std.mem.trim(u8, mime[0 .. std.mem.indexOfScalar(u8, mime, ';') orelse mime.len], " \t");
-            const names = [_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp", "image/tiff" };
+            // Five-bit wire field implemented by the discovery proxy.
+            const names = [_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp" };
             var mask: u8 = 0;
             for (names, 0..) |name, bit| {
                 if (std.ascii.eqlIgnoreCase(essence, name)) mask = @as(u8, 1) << @intCast(bit);
             }
             if (std.ascii.eqlIgnoreCase(essence, "image/jpg")) mask = 2;
+            if (mask == 0) self.known = false;
             self.batch |= mask;
             if (index == 0) self.first = mask;
         }
@@ -4451,6 +4464,7 @@ pub const Runtime = struct {
                 var small: [96]u8 = undefined;
                 const prefix = (try inference_work.inlineImageDiscoveryPrefix(image, &small)) orelse {
                     complete.* = false;
+                    mime_shape.known = false;
                     continue;
                 };
                 mime_shape.add(prefix.mime_type, index);
@@ -4513,7 +4527,7 @@ pub const Runtime = struct {
             headers.* = shaped;
             if (complete) headers.* = try placement.withMediaGeometry(headers.*, if (rounded) rounded_geometry else geometry);
             headers.* = try placement.withReaderWire(headers.*, json_only, batch_wire, first_wire, rounded);
-            headers.* = try placement.withReaderMime(headers.*, mime_shape.batch, mime_shape.first);
+            if (mime_shape.known) headers.* = try placement.withReaderMime(headers.*, mime_shape.batch, mime_shape.first);
             if (request.require_batch_contract and request.images.len > 1) headers.* = try placement.withReaderBatchContract(headers.*);
             if (rounded) headers.* = try placement.withRoundedMediaMarker(headers.*);
             const lease = cache.getOrDiscoverLeaseWithContext(http, endpoint, model, .read, headers.*, wait) catch |err| switch (err) {

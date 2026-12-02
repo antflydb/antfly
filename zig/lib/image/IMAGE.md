@@ -71,6 +71,10 @@ Current non-core format boundaries:
   strips use the shared CCITT decoder. Dimension and byte limits apply before
   pixel allocation. Tiled TIFF, rotated orientations and BigTIFF are outside
   this decoder's supported input set.
+  Native image embedders publish additional decoder formats in the v4 catalog's
+  `optional_image_mime_types`. Clients add locally supported entries to
+  `accepted_mime_types` for admission. Older v4 clients can continue using
+  the same model for text, PNG and JPEG.
 - WebP has a pure-Zig parser/probe boundary in the shared layer, VP8L
   still-image decode paths, and a constrained VP8 lossy still-image decoder
   for intra keyframes with VP8 loop filtering and optional `ALPH` composition.

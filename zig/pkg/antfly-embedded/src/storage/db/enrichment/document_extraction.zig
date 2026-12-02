@@ -4228,7 +4228,7 @@ fn extractPptxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
 
 fn isCsvContent(content_type: []const u8, filename: []const u8, url: []const u8) bool {
     if (contentTypeEquals(content_type, "text/csv")) return true;
-    if (!contentTypeAllowsTextSniff(content_type) and !contentTypeEquals(content_type, "text/plain")) return false;
+    if (!contentTypeIsUnspecified(content_type) and !contentTypeEquals(content_type, "text/plain")) return false;
     return hasExtension(filename, ".csv") or hasExtension(url, ".csv");
 }
 
@@ -5137,7 +5137,7 @@ fn isHtmlContent(content_type: []const u8, filename: []const u8, source_url: []c
 fn isEmailContent(content_type: []const u8, filename: []const u8, source_url: []const u8, bytes: []const u8) bool {
     if (contentTypeEquals(content_type, "message/rfc822")) return true;
     if (hasExtension(filename, ".eml") or hasExtension(source_url, ".eml")) return true;
-    return contentTypeAllowsTextSniff(content_type) and emailHeaderBodySplit(bytes) != null;
+    return contentTypeIsUnspecified(content_type) and emailHeaderBodySplit(bytes) != null;
 }
 
 fn isImageContent(content_type: []const u8, filename: []const u8, source_url: []const u8, bytes: []const u8) bool {
@@ -5153,7 +5153,8 @@ fn isImageContent(content_type: []const u8, filename: []const u8, source_url: []
     {
         return true;
     }
-    return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or
+    return @import("antfly_image").detectFormat(bytes) == .tiff or
+        std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or
         std.mem.startsWith(u8, bytes, "\xff\xd8\xff") or
         std.mem.startsWith(u8, bytes, "GIF87a") or
         std.mem.startsWith(u8, bytes, "GIF89a") or
@@ -5240,7 +5241,7 @@ fn isTextContent(content_type: []const u8, filename: []const u8, source_url: []c
     {
         return true;
     }
-    return contentTypeAllowsTextSniff(content_type) and looksLikePlainText(bytes);
+    return contentTypeIsUnspecified(content_type) and looksLikePlainText(bytes);
 }
 
 fn looksLikeHtml(bytes: []const u8) bool {
@@ -5254,7 +5255,7 @@ fn looksLikeHtml(bytes: []const u8) bool {
         startsWithIgnoreCase(trimmed, "<meta");
 }
 
-fn contentTypeAllowsTextSniff(content_type: []const u8) bool {
+pub fn contentTypeIsUnspecified(content_type: []const u8) bool {
     const base = contentTypeBase(content_type);
     return base.len == 0 or
         std.ascii.eqlIgnoreCase(base, "application/octet-stream") or

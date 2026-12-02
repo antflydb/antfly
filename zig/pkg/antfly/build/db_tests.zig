@@ -225,6 +225,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db document extraction manifest inspection and reprocess API",
         "db execution policy retains legacy local asset publications",
         "db document extraction completes image OCR with reader producer",
+        "db document extraction reads an extensionless TIFF through a raster-only reader",
         "encoded attachment execution limits apply per media",
         "PDF page embedding identity covers source",
         "db artifact manifest list",

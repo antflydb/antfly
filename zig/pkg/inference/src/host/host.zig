@@ -3264,6 +3264,9 @@ fn localModelCapabilitiesInScope(
             .image_png = modalities.image,
             .image_jpeg = modalities.image,
             .image_webp = modalities.image,
+            .image_bmp = task == .embed and modalities.image,
+            .image_gif = task == .embed and modalities.image,
+            .image_tiff = task == .embed and modalities.image,
             .audio_wav = modalities.audio,
             .audio_mpeg = modalities.audio,
         },
@@ -3323,9 +3326,6 @@ fn localModelCapabilitiesInScope(
         .borrowed_rasters = (task == .read and manifest.native_arch_hint == .florence) or
             (task == .embed and modalities.image),
     };
-    if (task == .embed and modalities.image) {
-        for ([_][]const u8{ "image/bmp", "image/gif", "image/tiff" }) |mime| try result.accepted_mime_types.add(mime);
-    }
     for (manifest.capabilities) |capability| {
         const prefix = "inference.mime_type=";
         if (std.mem.startsWith(u8, capability, prefix)) {

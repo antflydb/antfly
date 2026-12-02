@@ -21,7 +21,7 @@ const Allocator = std.mem.Allocator;
 const Endian = std.builtin.Endian;
 
 fn integer(comptime T: type, data: []const u8, offset: usize, order: Endian) !T {
-    if (offset > data.len or data.len - offset < @sizeOf(T)) return error.InvalidTiff;
+    if (offset > data.len or data.len - offset < @sizeOf(T)) return error.InvalidImageEncoding;
     return std.mem.readInt(T, data[offset..][0..@sizeOf(T)], order);
 }
 
@@ -31,7 +31,7 @@ const Field = struct {
     order: Endian,
 
     fn at(f: Field, i: usize) !u32 {
-        if (i >= f.data.len / f.size) return error.InvalidTiff;
+        if (i >= f.data.len / f.size) return error.InvalidImageEncoding;
         return if (f.size == 2) try integer(u16, f.data, i * 2, f.order) else try integer(u32, f.data, i * 4, f.order);
     }
 };
@@ -42,11 +42,11 @@ const Directory = struct {
     order: Endian,
 
     fn open(file: []const u8) !Directory {
-        const order: Endian = if (std.mem.startsWith(u8, file, "II*\x00")) .little else if (std.mem.startsWith(u8, file, "MM\x00*")) .big else return error.InvalidTiff;
+        const order: Endian = if (std.mem.startsWith(u8, file, "II*\x00")) .little else if (std.mem.startsWith(u8, file, "MM\x00*")) .big else return error.InvalidImageEncoding;
         const offset: usize = try integer(u32, file, 4, order);
         const count: usize = try integer(u16, file, offset, order);
         const rest = file[offset + 2 ..];
-        if (count * 12 > rest.len) return error.InvalidTiff;
+        if (count * 12 > rest.len) return error.InvalidImageEncoding;
         return .{ .file = file, .entries = rest[0 .. count * 12], .order = order };
     }
 
@@ -57,12 +57,12 @@ const Directory = struct {
             const size: usize = switch (try integer(u16, entries, 2, d.order)) {
                 3 => 2,
                 4 => 4,
-                else => return error.UnsupportedTiff,
+                else => return error.UnsupportedImageEncoding,
             };
-            const len = std.math.mul(usize, try integer(u32, entries, 4, d.order), size) catch return error.InvalidTiff;
+            const len = std.math.mul(usize, try integer(u32, entries, 4, d.order), size) catch return error.InvalidImageEncoding;
             const start: usize = if (len <= 4) 8 else try integer(u32, entries, 8, d.order);
             const source = if (len <= 4) entries else d.file;
-            if (start > source.len or len > source.len - start) return error.InvalidTiff;
+            if (start > source.len or len > source.len - start) return error.InvalidImageEncoding;
             return .{ .data = source[start..][0..len], .size = size, .order = d.order };
         }
         return null;
@@ -73,7 +73,7 @@ const Directory = struct {
     }
     fn dimensions(d: Directory) !values.EncodedImageInfo {
         const info = values.EncodedImageInfo{ .width = try d.scalar(256, 0), .height = try d.scalar(257, 0) };
-        if (info.width == 0 or info.height == 0) return error.InvalidTiff;
+        if (info.width == 0 or info.height == 0) return error.InvalidImageEncoding;
         return info;
     }
 };
@@ -96,7 +96,7 @@ fn unpackLzw(src: []const u8, dst: []u8) !void {
         if (bit % 8192 < width) try control.check();
         var code: usize = 0;
         for (0..width) |_| {
-            if (bit / 8 >= src.len) return error.InvalidTiff;
+            if (bit / 8 >= src.len) return error.InvalidImageEncoding;
             code = (code << 1) | (src[bit / 8] >> @intCast(7 - bit % 8) & 1);
             bit += 1;
         }
@@ -109,14 +109,14 @@ fn unpackLzw(src: []const u8, dst: []u8) !void {
         }
         const start = written;
         if (code < 256) {
-            if (written == dst.len) return error.InvalidTiff;
+            if (written == dst.len) return error.InvalidImageEncoding;
             dst[written] = @intCast(code);
             written += 1;
         } else {
-            if (code > next or previous == null) return error.InvalidTiff;
+            if (code > next or previous == null) return error.InvalidImageEncoding;
             const offset = if (code == next) previous.? else offsets[code];
             const length = if (code == next) written - offset + 1 else lengths[code];
-            if (length > dst.len - written) return error.InvalidTiff;
+            if (length > dst.len - written) return error.InvalidImageEncoding;
             for (0..length) |i| dst[written + i] = dst[offset + i];
             written += length;
         }
@@ -128,14 +128,14 @@ fn unpackLzw(src: []const u8, dst: []u8) !void {
         };
         previous = start;
     }
-    if (written != dst.len) return error.InvalidTiff;
+    if (written != dst.len) return error.InvalidImageEncoding;
 }
 
 fn unpack(src: []const u8, scratch: []u8, compression: u32) !void {
     const dst = scratch[0 .. scratch.len - 1]; // Inflate can consume its terminal block after filling dst.
     switch (compression) {
         1 => {
-            if (src.len != dst.len) return error.InvalidTiff;
+            if (src.len != dst.len) return error.InvalidImageEncoding;
             @memcpy(dst, src);
         },
         5 => try unpackLzw(src, dst),
@@ -143,32 +143,43 @@ fn unpack(src: []const u8, scratch: []u8, compression: u32) !void {
             var input: std.Io.Reader = .fixed(src);
             var output: std.Io.Writer = .fixed(scratch);
             var dec: std.compress.flate.Decompress = .init(&input, .zlib, &.{});
-            _ = dec.reader.streamRemaining(&output) catch return error.InvalidTiff;
-            if (output.end != dst.len or dec.container_metadata.zlib.adler != @import("antfly_hash").Adler32.hash(dst)) return error.InvalidTiff;
+            while (true) {
+                try control.check();
+                _ = dec.reader.stream(&output, .limited(16 * 1024)) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    else => return error.InvalidImageEncoding,
+                };
+            }
+            if (output.end != dst.len or dec.container_metadata.zlib.adler != @import("antfly_hash").Adler32.hash(dst)) return error.InvalidImageEncoding;
         },
         32773 => {
             var input = src;
             var output = dst;
+            var next_check = input.len;
             while (input.len != 0) {
+                if (input.len <= next_check) {
+                    try control.check();
+                    next_check = input.len -| 16 * 1024;
+                }
                 const op = input[0];
                 input = input[1..];
                 if (op == 128) continue;
                 const count: usize = if (op < 128) @as(usize, op) + 1 else 257 - @as(usize, op);
-                if (count > output.len) return error.InvalidTiff;
+                if (count > output.len) return error.InvalidImageEncoding;
                 if (op < 128) {
-                    if (count > input.len) return error.InvalidTiff;
+                    if (count > input.len) return error.InvalidImageEncoding;
                     @memcpy(output[0..count], input[0..count]);
                     input = input[count..];
                 } else {
-                    if (input.len == 0) return error.InvalidTiff;
+                    if (input.len == 0) return error.InvalidImageEncoding;
                     @memset(output[0..count], input[0]);
                     input = input[1..];
                 }
                 output = output[count..];
             }
-            if (output.len != 0) return error.InvalidTiff;
+            if (output.len != 0) return error.InvalidImageEncoding;
         },
-        else => return error.UnsupportedTiff,
+        else => return error.UnsupportedImageEncoding,
     }
 }
 
@@ -176,41 +187,46 @@ pub fn decodeRgbaLimited(a: Allocator, data: []const u8, limits: values.DecodeLi
     const d = try Directory.open(data);
     const info = try d.dimensions();
     try limits.validate(info.width, info.height);
+    try control.check();
     const samples = try d.scalar(277, 1);
     const photo = try d.scalar(262, 0);
     const bits = try d.scalar(258, 1);
     const predictor = try d.scalar(317, 1);
-    if (try d.field(339)) |formats| {
-        if (formats.data.len / formats.size != samples) return error.InvalidTiff;
-        for (0..samples) |i| if (try formats.at(i) != 1) return error.UnsupportedTiff;
-    }
     const extra = if (samples == 4) try d.scalar(338, 0) else 0;
-    if (extra > 2) return error.UnsupportedTiff;
-    if (try d.scalar(284, 1) != 1 or try d.scalar(274, 1) != 1) return error.UnsupportedTiff;
+    if (extra > 2) return error.UnsupportedImageEncoding;
+    if (try d.scalar(284, 1) != 1 or try d.scalar(274, 1) != 1) return error.UnsupportedImageEncoding;
     if (photo == 2) {
-        if ((samples != 3 and samples != 4) or bits != 8) return error.UnsupportedTiff;
-    } else if (photo > 1 or samples != 1 or (bits != 1 and bits != 2 and bits != 4 and bits != 8)) return error.UnsupportedTiff;
-    if (try d.field(258)) |depths| {
-        if (depths.data.len / depths.size != samples) return error.InvalidTiff;
-        for (0..samples) |i| if (try depths.at(i) != bits) return error.UnsupportedTiff;
+        if ((samples != 3 and samples != 4) or bits != 8) return error.UnsupportedImageEncoding;
+    } else if (photo > 1 or samples != 1 or (bits != 1 and bits != 2 and bits != 4 and bits != 8)) return error.UnsupportedImageEncoding;
+    if (try d.field(339)) |formats| {
+        if (formats.data.len / formats.size != samples) return error.InvalidImageEncoding;
+        for (0..samples) |i| if (try formats.at(i) != 1) return error.UnsupportedImageEncoding;
     }
-    if (predictor != 1 and (predictor != 2 or bits != 8)) return error.UnsupportedTiff;
+    if (try d.field(258)) |depths| {
+        if (depths.data.len / depths.size != samples) return error.InvalidImageEncoding;
+        for (0..samples) |i| if (try depths.at(i) != bits) return error.UnsupportedImageEncoding;
+    }
+    if (predictor != 1 and (predictor != 2 or bits != 8)) return error.UnsupportedImageEncoding;
     const compression = try d.scalar(259, 1);
-    const fax = compression == 3 or compression == 4;
+    const fax = switch (compression) {
+        3, 4 => true,
+        1, 5, 8, 32946, 32773 => false,
+        else => return error.UnsupportedImageEncoding,
+    };
     const fill = try d.scalar(266, 1);
     const fax_options = try d.scalar(if (compression == 3) @as(u16, 292) else 293, 0);
     if (fax) {
-        if (bits != 1 or samples != 1 or (fill != 1 and fill != 2)) return error.UnsupportedTiff;
-        if (if (compression == 4) fax_options != 0 else fax_options & ~@as(u32, 5) != 0) return error.UnsupportedTiff;
-    } else if (fill != 1) return error.UnsupportedTiff;
+        if (bits != 1 or samples != 1 or (fill != 1 and fill != 2)) return error.UnsupportedImageEncoding;
+        if (if (compression == 4) fax_options != 0 else fax_options & ~@as(u32, 5) != 0) return error.UnsupportedImageEncoding;
+    } else if (fill != 1) return error.UnsupportedImageEncoding;
     const rows = @min(info.height, try d.scalar(278, info.height));
-    if (rows == 0) return error.InvalidTiff;
-    const offsets = try d.field(273) orelse return error.UnsupportedTiff;
-    const counts = try d.field(279) orelse return error.InvalidTiff;
+    if (rows == 0) return error.InvalidImageEncoding;
+    const offsets = try d.field(273) orelse return error.UnsupportedImageEncoding;
+    const counts = try d.field(279) orelse return error.InvalidImageEncoding;
     const strip_count = (info.height - 1) / rows + 1;
-    if (offsets.data.len / offsets.size != strip_count or counts.data.len / counts.size != strip_count) return error.InvalidTiff;
+    if (offsets.data.len / offsets.size != strip_count or counts.data.len / counts.size != strip_count) return error.InvalidImageEncoding;
     const stride: usize = @intCast((@as(u64, info.width) * samples * bits + 7) / 8);
-    const scratch = try a.alloc(u8, stride * rows + 1);
+    const scratch = try a.alloc(u8, if (fax) 0 else stride * rows + 1);
     defer a.free(scratch);
     const rgba = try a.alloc(u8, @as(usize, info.width) * info.height * 4);
     errdefer a.free(rgba);
@@ -219,10 +235,14 @@ pub fn decodeRgbaLimited(a: Allocator, data: []const u8, limits: values.DecodeLi
         try control.check();
         const offset = try offsets.at(i);
         const size = try counts.at(i);
-        if (offset > data.len or size > data.len - offset) return error.InvalidTiff;
+        if (offset > data.len or size > data.len - offset) return error.InvalidImageEncoding;
         const nrows = @min(rows, info.height - i * rows);
         if (fax) {
-            const gray = try @import("ccitt.zig").decodeGrayAlloc(a, data[offset..][0..size], if (fill == 1) .msb else .lsb, if (compression == 4) .group4 else .group3, info.width, nrows, .{ .mixed_2d = fax_options & 1 != 0, .byte_align = fax_options & 4 != 0 });
+            const gray = @import("ccitt.zig").decodeGrayAlloc(a, data[offset..][0..size], if (fill == 1) .msb else .lsb, if (compression == 4) .group4 else .group3, info.width, nrows, .{ .mixed_2d = fax_options & 1 != 0, .byte_align = fax_options & 4 != 0, .require_final_eol = false }) catch |err| switch (err) {
+                error.EndOfStream, error.InvalidCcittCode, error.MissingCcittEol, error.CcittRunLengthTooLong, error.CcittRunLengthOverflowsWidth, error.InvalidCcittOffset => return error.InvalidImageEncoding,
+                error.UnsupportedCcittMode => return error.UnsupportedImageEncoding,
+                else => return err,
+            };
             defer a.free(gray);
             for (gray) |sample| {
                 @memset(rgba[out..][0..3], if (photo == 0) sample else 255 - sample);
@@ -260,34 +280,4 @@ pub fn decodeRgbaLimited(a: Allocator, data: []const u8, limits: values.DecodeLi
         }
     }
     return .{ .rgba = rgba, .width = info.width, .height = info.height };
-}
-
-test "TIFF strip codecs and predictors share exact RGB pixels and bounded admission" {
-    const a = std.testing.allocator;
-    for ([_][]const u8{ @embedFile("testdata/rgb-lzw.tif"), @embedFile("testdata/rgb-deflate.tif"), @embedFile("testdata/rgb-packbits.tif") }) |data| {
-        const info = try probe(data);
-        try std.testing.expectEqual(@as(u32, 31), info.width);
-        try std.testing.expectEqual(@as(u32, 17), info.height);
-        try std.testing.expectError(error.ImageTooLarge, decodeRgbaLimited(a, data, .{ .max_pixels = 526, .max_rgba_bytes = 4096 }));
-        const image = try decodeRgbaLimited(a, data, values.DecodeLimits.inference_default);
-        defer a.free(image.rgba);
-        for (0..17) |y| for (0..31) |x| {
-            const pixel = image.rgba[4 * (y * 31 + x) ..][0..4];
-            for (0..3) |c| try std.testing.expectEqual(@as(u8, @truncate(x * 31 + y * 17 + c * 53)), pixel[c]);
-            try std.testing.expectEqual(@as(u8, 255), pixel[3]);
-        };
-        try std.testing.expectError(error.InvalidTiff, decodeRgbaLimited(a, data[0..16], values.DecodeLimits.inference_default));
-    }
-}
-
-test "TIFF group four bilevel strips" {
-    const a = std.testing.allocator;
-    const img = try decodeRgbaLimited(a, @embedFile("testdata/bilevel-g4.tif"), values.DecodeLimits.inference_default);
-    defer a.free(img.rgba);
-    for (0..9) |y| for (0..16) |x| {
-        const black = ((x >= 4 and x < 12) != (y % 2 == 1));
-        const pixel = img.rgba[4 * (y * 16 + x) ..][0..4];
-        try std.testing.expectEqual(@as(u8, if (black) 0 else 255), pixel[0]);
-        try std.testing.expectEqual(@as(u8, 255), pixel[3]);
-    };
 }

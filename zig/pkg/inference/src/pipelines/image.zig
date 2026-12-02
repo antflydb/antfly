@@ -147,7 +147,7 @@ fn decodeGif(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {
 
 fn decodeTiff(allocator: std.mem.Allocator, bytes: []const u8) !antfly_image.png.DecodedImage {
     return antfly_image.tiff.decodeRgbaLimited(allocator, bytes, antfly_image.DecodeLimits.inference_default) catch |err| switch (err) {
-        error.InvalidTiff, error.UnsupportedTiff, error.ImageTooLarge => error.ImageDecodeFailed,
+        error.InvalidImageEncoding, error.UnsupportedImageEncoding, error.ImageTooLarge => error.ImageDecodeFailed,
         else => return err,
     };
 }
