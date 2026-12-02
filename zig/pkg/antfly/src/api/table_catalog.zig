@@ -737,7 +737,7 @@ pub const RoutingSession = struct {
     }
 
     pub const DocumentKeyRoutes = struct { span: RoutedSpanSnapshot, key_groups: []u64 };
-    pub const TableRoutingView = struct { table_id: u64, topology_epoch: u64, covers_keyspace: bool };
+    pub const TableRoutingView = struct { table_id: u64, topology_epoch: u64, covers_keyspace: bool, has_dag: bool = false };
 
     /// Borrow only the indexed table contract. No wire snapshot or catalog
     /// bytes are copied; the caller must retain this session through capture.
@@ -745,7 +745,7 @@ pub const RoutingSession = struct {
         try budget.checkpoint();
         const index = self.table_indexes.get(table_name) orelse return error.TableNotFound;
         const id = self.snapshot.value.tables[index].table_id;
-        return .{ .table_id = id, .topology_epoch = self.topology_epochs.get(id).?, .covers_keyspace = if (self.table_range_refs.get(id)) |entry| entry.covers_keyspace else false };
+        return .{ .table_id = id, .topology_epoch = self.topology_epochs.get(id).?, .covers_keyspace = if (self.table_range_refs.get(id)) |entry| entry.covers_keyspace else false, .has_dag = self.snapshot.value.tables[index].routing_has_dag };
     }
 
     const RepairRoutingView = struct { table_id: u64, fence: u64 };
@@ -1531,6 +1531,7 @@ test "distributed txn routes sorted boundary keys and rejects gaps" {
 pub const AuthoritativeTableRoutingSnapshot = struct {
     snapshot: OwnedRoutingSnapshot,
     table_id: u64,
+    has_dag: bool = false,
     execution: RouteExecution = .raft,
     ranges: []const *const metadata_table_manager.RangeRecord,
     topology_epoch: u64,
@@ -1544,30 +1545,27 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     pub fn resolveRouteForKey(self: *const @This(), key: []const u8) ?CatalogGroupRoute {
         for (self.ranges) |range| {
             if (!rangeContainsKey(range.*, key)) continue;
-            const range_id = metadata_table_manager.rangeDocIdentityRangeId(range.*);
-            return .{
-                .execution = self.execution,
-                .group_id = range.group_id,
-                .range_id = range_id,
-                .identity_namespace = .{
-                    .table_id = self.table_id,
-                    .shard_id = metadata_table_manager.rangeDocIdentityShardId(range.*),
-                    .range_id = range_id,
-                },
-            };
+            return self.routeForRange(range);
         }
         return null;
     }
 
+    pub fn routeForRange(self: *const @This(), range: *const metadata_table_manager.RangeRecord) CatalogGroupRoute {
+        const range_id = metadata_table_manager.rangeDocIdentityRangeId(range.*);
+        return .{
+            .execution = self.execution,
+            .group_id = range.group_id,
+            .range_id = range_id,
+            .identity_namespace = .{
+                .table_id = self.table_id,
+                .shard_id = metadata_table_manager.rangeDocIdentityShardId(range.*),
+                .range_id = range_id,
+            },
+        };
+    }
+
     pub fn coversKeyspace(self: *const @This()) bool {
-        if (self.ranges.len == 0 or self.ranges[0].start_key.len != 0) return false;
-        for (self.ranges[0 .. self.ranges.len - 1], self.ranges[1..]) |left, right| {
-            const end_key = left.end_key orelse return false;
-            if (std.mem.order(u8, left.start_key, end_key) != .lt) return false;
-            if (!std.mem.eql(u8, end_key, right.start_key)) return false;
-        }
-        const last = self.ranges[self.ranges.len - 1];
-        return last.end_key == null;
+        return rangesCoverKeyspace(self.ranges);
     }
 
     /// Materialize the complete immutable capability selected with a route.
@@ -1589,6 +1587,17 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
         };
     }
 };
+
+pub fn rangesCoverKeyspace(ranges: []const *const metadata_table_manager.RangeRecord) bool {
+    if (ranges.len == 0 or ranges[0].start_key.len != 0) return false;
+    for (ranges[0 .. ranges.len - 1], ranges[1..]) |left, right| {
+        const end_key = left.end_key orelse return false;
+        if (std.mem.order(u8, left.start_key, end_key) != .lt) return false;
+        if (!std.mem.eql(u8, end_key, right.start_key)) return false;
+    }
+    const last = ranges[ranges.len - 1];
+    return last.end_key == null;
+}
 
 fn tableRoutingSnapshotFromOwned(
     alloc: std.mem.Allocator,
@@ -1612,6 +1621,7 @@ fn tableRoutingSnapshotFromOwned(
     return .{
         .snapshot = snapshot,
         .table_id = table.table_id,
+        .has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table.*),
         .execution = RouteExecution.fromPersistence(table.sql_persistence),
         .ranges = ranges,
         .topology_epoch = topologyEpochFromSortedRanges(table.*, ranges),
@@ -4225,7 +4235,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.TopologyChanged, checkedTransactionRoute(std.testing.allocator, source, "rows", decision, true, 7));
             // Exercise both ends of the routed batch dispatch. Replace the
             // leader catalog after the caller issues its fence, before proposal.
-            const writes = @import("table_writes.zig");
+            const writes = @import("antfly_source_root").antfly_sources.table_writes;
             const types = @import("antfly_local_sources").storage_db_types;
             const Probe = struct {
                 source: *writes.ProvisionedTableWriteSource,

@@ -1029,12 +1029,25 @@ const PathGate = struct {
     /// two mutexes.
     /// Takes another owner's idle parked lease on this path. Caller holds
     /// `self.mutex`, as for `pinLocalWriterLeaseForRead`.
-    fn takePeerParkedLease(self: *PathGate, requester: *const Owner) ?WriterLane.PeerRelease {
+    fn takePeerParkedLease(self: *PathGate, requester: ?*const Owner) ?WriterLane.PeerRelease {
         for (self.owners.items) |owner| {
             if (owner == requester or !h.liteOpenModeCanWrite(owner.options.open_mode)) continue;
             if (owner.writer_lane.takeParkedForLocalPeer()) |release| return release;
         }
         return null;
+    }
+
+    /// A file replacement has no lane of its own. Like a local writer, it
+    /// can take an idle lease once the outgoing store has drained. Draining
+    /// may reenter maintenance admission, so release the gate around it.
+    fn releasePeerParkedLeases(self: *PathGate, requester: ?*const Owner) void {
+        const io = h.handleLockIo();
+        while (self.takePeerParkedLease(requester)) |taken| {
+            var release = taken;
+            self.mutex.unlock(io);
+            WriterLane.finishLocalPeerRelease(&release);
+            self.mutex.lockUncancelable(io);
+        }
     }
 
     fn pinLocalWriterLeaseForRead(self: *PathGate) ?*WriterLane {
@@ -1073,6 +1086,7 @@ pub fn acquirePathReplacement(path: []const u8) !PathReplacementGuard {
     defer alloc.free(canonical);
     const gate = try retainGate(canonical);
     gate.mutex.lockUncancelable(io);
+    gate.releasePeerParkedLeases(null);
     // Replacement takes the kernel lease itself; a lease kept for this
     // thread would otherwise block it.
     gate.mutex.dropRetained();
@@ -1319,6 +1333,8 @@ pub const WriterLane = struct {
     /// well before the call's own durability wait). Valid only while
     /// `checked_out` is true.
     held_lease: ?native.PathWriterLock = null,
+    /// A local peer owns the outgoing lease and will close it outside the gate.
+    peer_handoff: bool = false,
     /// Same-process callers currently polling in `checkout`, waiting for
     /// `checked_out` to go false. Read by `checkin` to decide whether a
     /// local writer gets the parked lease unconditionally (zero cost, no
@@ -1843,7 +1859,7 @@ pub const WriterLane = struct {
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.closing or (!self.checked_out and self.parked == null)) return false;
+        if (self.closing or self.peer_handoff or (!self.checked_out and self.parked == null)) return false;
         self.local_reader_activity.begin();
         return true;
     }
@@ -2263,6 +2279,7 @@ pub const WriterLane = struct {
         self.parked = null;
         self.foreign_release_due = false;
         self.checked_out = true;
+        self.peer_handoff = true;
         self.noteTaken(.lane_hold_peer);
         self.holder = std.Thread.getCurrentId();
         self.local_reader_activity.begin();
@@ -2283,6 +2300,7 @@ pub const WriterLane = struct {
         release.lease.close();
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
+        self.peer_handoff = false;
         self.checked_out = false;
         self.noteReleased();
         self.mutex.unlock(io);
@@ -2857,6 +2875,16 @@ pub const Owner = struct {
             // a sibling connection on their own: every fast path here must
             // also agree on this logical watermark before reusing `current`.
             const sequence_unchanged = probe.committedSequence() == file.committedSequence();
+            if (same_inode and !sequence_unchanged) {
+                // Start the quiet interval when a peer invalidates our proof.
+                // Further peer commits extend it, including commits made while
+                // a slow writer was waiting to resume its indexed write.
+                const proof_invalidated = file.free_pages_verified and !std.meta.eql(
+                    native.NativeFile.allocatorProofIdentity(file.header),
+                    native.NativeFile.allocatorProofIdentity(probe.header),
+                );
+                if (proof_invalidated or self.reuse_proof_lost_ns != null) self.noteReuseProofLost();
+            }
             // Something other than this refresh adopted newer state into the
             // root's file, so the comparisons below would see a match the
             // root's runtime does not have. Only a reopen reconciles it.
@@ -5590,19 +5618,6 @@ pub const Connection = struct {
         return true;
     }
 
-    /// Releases other owners' idle parked leases on this path before this
-    /// owner takes its own. The release runs with the path gate unlocked;
-    /// see `WriterLane.finishLocalPeerRelease`.
-    fn releasePeerParkedLeases(self: *Connection) void {
-        const io = h.handleLockIo();
-        while (self.gate.takePeerParkedLease(self.owner)) |taken| {
-            var release = taken;
-            self.gate.mutex.unlock(io);
-            WriterLane.finishLocalPeerRelease(&release);
-            self.gate.mutex.lockUncancelable(io);
-        }
-    }
-
     fn acquirePathLeaseAssumeLocked(self: *Connection, skip_lane_wait: bool) !native.PathWriterLock {
         const io = h.handleLockIo();
         const deadline = self.admissionDeadline();
@@ -5610,7 +5625,7 @@ pub const Connection = struct {
         // permits an immediate acquisition when nobody is queued.
         if (h.liteOpenModeCanWrite(self.options.open_mode)) {
             const stats = &self.owner.publication_stats.foreground_lease;
-            self.releasePeerParkedLeases();
+            self.gate.releasePeerParkedLeases(self.owner);
             // lite-writer-authority.md W2: borrow the lane's lease. Skipped
             // only for `checkout`'s own cold path (`acquireForOwnCheckout`),
             // which already holds the lane and keeps the lease itself.
@@ -7145,17 +7160,17 @@ test "capi native optional allocator proof admits append-only on a moving tip" {
                 self.owner.verification_cancel.request();
                 return;
             }
-            self.publish() catch |err| {
+            self.publish("foreign-first") catch |err| {
                 self.failure = err;
             };
         }
-        fn publish(self: *@This()) !void {
+        fn publish(self: *@This(), key: []const u8) !void {
             var lease = try native.lockWriterPathWithIo(alloc, h.handleLockIo(), self.owner.path);
             defer lease.close();
             var file = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.owner.path, .{ .externally_locked = true, .no_sync = true });
             defer file.close();
             file.defer_allocator_verification = true;
-            try file.putCatalogRecord("foreign", "move the tip while the proof is detached");
+            try file.putCatalogRecord(key, "move the tip while the proof is detached");
         }
     };
     var probe: Probe = .{ .owner = owner };
@@ -7196,10 +7211,22 @@ test "capi native optional allocator proof admits append-only on a moving tip" {
     try std.testing.expectEqual(@as(u64, 0), owner.publication_stats.allocator_proof_failures - proof_failures_before);
     try std.testing.expect(owner.publication_stats.allocator_proof_ns >= owner.publication_stats.allocator_proof_max_ns);
     try std.testing.expect(!owner.verification_cancel.requested.load(.acquire));
-    // After the backoff, a stable request can verify pages for reuse.
+    // The clock alone cannot make a moving file a good proof candidate.
+    // A new peer commit after the old deadline restarts the quiet interval.
+    connection.detach();
+    owner.writer_lane.releaseBorrowed(owner, &lease.?);
+    lease = null;
+    owner.reuse_proof_lost_ns = std.Io.Clock.awake.now(io).nanoseconds - Connection.reuse_proof_backoff_ns;
+    try probe.publish("foreign-next");
+    lease = try connection.acquirePathLeaseAssumeLocked(false);
+    const moving = try connection.refresh(&lease, .mutation, false);
+    try std.testing.expect(owner.reuseProofBackoffActive(moving));
+    try std.testing.expectEqual(@as(usize, 1), probe.captures);
+
+    // After a quiet interval, a stable request can verify pages for reuse.
     connection.detach();
     owner.test_after_allocator_capture = null;
-    owner.reuse_proof_lost_ns = null;
+    owner.reuse_proof_lost_ns = std.Io.Clock.awake.now(io).nanoseconds - Connection.reuse_proof_backoff_ns;
     const root = try connection.refresh(&lease, .mutation, false);
     try std.testing.expect(root.owned_lite_backend.?.native_docstore.?.file.free_pages_verified);
 }
@@ -10775,6 +10802,30 @@ test "capi native fresh readonly connection takes a stable snapshot after vacuum
     var snapshot_out: h.capi.Buffer = .{};
     defer api.antfly_buffer_free_zero(&snapshot_out);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_lite_copy_stable_snapshot_json(reader_id, snapshot_path, false, &snapshot_out));
+}
+
+test "capi path replacement acquires the kernel lease from a parked local writer" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    var fixture = try AdmissionFollowupFixture.init("replacement-parked-writer", 0, .batch);
+    defer fixture.deinit();
+    const connection = fixture.connection;
+    const lane = &connection.owner.writer_lane;
+    const first = try lane.checkout(connection, .mutation);
+    lane.checkin(connection, first.owned_lite_backend.?.native_docstore.?);
+    var outgoing = lane.takeParkedForLocalPeer() orelse return error.TestUnexpectedResult;
+    const pinned = lane.pinForLocalRead();
+    if (pinned) lane.unpinLocalRead();
+    WriterLane.finishLocalPeerRelease(&outgoing);
+    try std.testing.expect(!pinned);
+
+    const root = try lane.checkout(connection, .mutation);
+    lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+    try std.testing.expect(lane.parked != null);
+
+    const replacement = try acquirePathReplacement(fixture.path);
+    defer replacement.release();
+    var lease = try native.lockWriterPathWithIo(alloc, h.handleLockIo(), fixture.path);
+    defer lease.close();
 }
 
 // Regression (lite_cgo_test.go "snapshot with open transaction", flaky

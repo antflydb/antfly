@@ -29,7 +29,13 @@ pub const BatchResult = struct {
     transformed: u32 = 0,
     failure: ?BatchFailure = null,
 };
+/// Public per-transform `expected_version`, lowered to a batch version
+/// predicate when the request is promoted (`batch_internal.takePublic`).
+pub const ExpectedVersion = struct { key: []const u8, version: u64 };
+
 pub const OwnedBatchRequest = struct {
+    validate_only: bool = false,
+    expected_versions: []ExpectedVersion = &.{},
     writes: []mutation.BatchWrite = &.{},
     deletes: [][]const u8 = &.{},
     transforms: []mutation.DocumentTransform = &.{},
@@ -42,6 +48,8 @@ pub const OwnedBatchRequest = struct {
         freeTransforms(alloc, self.transforms);
         freeGraphWrites(alloc, self.graph_writes);
         freeGraphDeletes(alloc, self.graph_deletes);
+        for (self.expected_versions) |expected| alloc.free(expected.key);
+        if (self.expected_versions.len > 0) alloc.free(self.expected_versions);
         self.* = undefined;
     }
     pub fn result(self: OwnedBatchRequest) BatchResult {
@@ -49,13 +57,27 @@ pub const OwnedBatchRequest = struct {
     }
 };
 pub fn parseBatchRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
-    if (body.len == 0) return .{};
+    return parseRequest(alloc, body, false);
+}
+
+/// Decode a validation-only request for a caller that will only prepare it.
+pub fn parseSeedPlanRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
+    return parseRequest(alloc, body, true);
+}
+
+/// The entry point must dispatch validate_only to planning before executing.
+pub fn parseBatchOrPlan(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
+    return parseRequest(alloc, body, null);
+}
+
+fn parseRequest(alloc: std.mem.Allocator, body: []const u8, planning: ?bool) !OwnedBatchRequest {
+    if (body.len == 0) return if (planning orelse false) error.InvalidBatchRequest else .{};
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{ .parse_numbers = false, .allocate = .alloc_always, .max_value_len = public_limits.max_json_value_len }) catch |err| switch (err) {
         error.OutOfMemory, error.ValueTooLong => return err,
         else => return error.InvalidBatchRequest,
     };
     defer parsed.deinit();
-    return parseBatchValue(alloc, parsed.value);
+    return decodeBatchValue(alloc, parsed.value, planning);
 }
 
 test "public batch commit requirements preserve omitted versus explicit none" {
@@ -75,8 +97,17 @@ test "public batch commit requirements preserve omitted versus explicit none" {
 /// Decode an existing lossless JSON tree directly. Every retained field is
 /// copied, so neither the tree nor its allocator must survive this call.
 pub fn parseBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedBatchRequest {
+    return decodeBatchValue(alloc, value, false);
+}
+
+fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value, planning: ?bool) !OwnedBatchRequest {
     if (value != .object) return error.InvalidBatchRequest;
     const root = value.object;
+    const validate_only = if (root.get("validate_only")) |flag| switch (flag) {
+        .bool => flag.bool,
+        else => return error.InvalidBatchRequest,
+    } else false;
+    if (planning) |expected| if (expected != validate_only) return error.InvalidBatchRequest;
     for (private_fields) |field| {
         if (root.contains(field)) return error.InvalidBatchRequest;
         // Private wire names also reserve their storage-facing spelling. An
@@ -87,16 +118,24 @@ pub fn parseBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedBa
             !std.mem.eql(u8, field[1..], "graph_deletes") and root.contains(field[1..]))
             return error.InvalidBatchRequest;
     }
-    var owned: OwnedBatchRequest = .{};
+    const replace_seeds = if (root.get("seed_conflict")) |item| policy: {
+        if (item == .null) break :policy false;
+        if (item != .string) return error.InvalidBatchRequest;
+        if (std.mem.eql(u8, item.string, "replace")) break :policy true;
+        if (!std.mem.eql(u8, item.string, "keep")) return error.InvalidBatchRequest;
+        break :policy false;
+    } else false;
+    var owned: OwnedBatchRequest = .{ .validate_only = validate_only };
     errdefer owned.deinit(alloc);
     if (root.get("inserts")) |item| if (item != .null) {
-        owned.writes = try parseInserts(alloc, item, true);
+        owned.writes = try parseInserts(alloc, item, replace_seeds);
     };
     if (root.get("deletes")) |item| if (item != .null) {
         owned.deletes = try parseDeletes(alloc, item);
     };
     if (root.get("transforms")) |item| if (item != .null) {
         owned.transforms = try parseTransforms(alloc, item);
+        owned.expected_versions = try parseExpectedVersions(alloc, item);
     };
     if (root.get("graph_writes")) |item| if (item != .null) {
         owned.graph_writes = try parseGraphWrites(alloc, item);
@@ -104,6 +143,7 @@ pub fn parseBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedBa
     if (root.get("graph_deletes")) |item| if (item != .null) {
         owned.graph_deletes = try parseGraphDeletes(alloc, item);
     };
+    if (replace_seeds) try applyTransformSeedDefaults(alloc, &owned);
     const sync_level = if (root.get("sync_level")) |item| if (item == .null) mutation.SyncLevel.propose else try syncLevelFromValue(item) else mutation.SyncLevel.propose;
     owned.req = .{ .writes = owned.writes, .deletes = owned.deletes, .transforms = owned.transforms, .graph_writes = owned.graph_writes, .graph_deletes = owned.graph_deletes, .sync_level = sync_level, .commit_requires = if (root.get("commit_requires")) |item| try mutation.parseCommitRequires(item) else null };
     for (owned.writes) |write| if (isReservedControlKey(write.key)) return error.InvalidBatchRequest;
@@ -202,7 +242,7 @@ fn parseInternalU64(value: std.json.Value) !u64 {
 fn parseInserts(
     alloc: std.mem.Allocator,
     value: std.json.Value,
-    require_document_objects: bool,
+    replace_seeds: bool,
 ) ![]mutation.BatchWrite {
     if (value != .object) return error.InvalidBatchRequest;
     const inserts = value.object;
@@ -222,13 +262,19 @@ fn parseInserts(
         // that contract before storage so every admitted document can be
         // returned through QueryHit._source. Internal decoding stays opaque to
         // preserve replay and movement of durable data written by older nodes.
-        if (require_document_objects and entry.value_ptr.* != .object)
+        if (entry.value_ptr.* != .object)
             return error.InvalidBatchRequest;
         const key = try alloc.dupe(u8, entry.key_ptr.*);
         errdefer alloc.free(key);
         writes[initialized] = .{
             .key = key,
-            .value = try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{}),
+            .value = if (replace_seeds and !entry.value_ptr.object.contains("_seed_conflict")) value: {
+                // The owning table can derive a seed from an ordinary field.
+                var members = try entry.value_ptr.object.clone(alloc);
+                defer members.deinit(alloc);
+                try members.put(alloc, "_seed_conflict", .{ .string = "replace" });
+                break :value try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = members }, .{});
+            } else try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{}),
         };
         initialized += 1;
     }
@@ -363,6 +409,108 @@ fn parseGraphDeletes(alloc: std.mem.Allocator, value: std.json.Value) ![]mutatio
         initialized += 1;
     }
     return deletes;
+}
+
+/// Lowers request-level `seed_conflict: replace` into the per-document
+/// `_seed_conflict` member so the policy travels with the seeds through
+/// replication and 2PC. A document's own `_seed_conflict` wins. `keep` is the
+/// default and needs no lowering.
+fn applyTransformSeedDefaults(alloc: std.mem.Allocator, owned: *OwnedBatchRequest) !void {
+    if (owned.transforms.len == 0) return;
+    // A staged insert or earlier transform already supplied the policy when
+    // its row exists. A subsequent upsert can still create an absent row.
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(alloc);
+    for (owned.writes) |write| try seen.put(alloc, write.key, {});
+    for (owned.deletes) |key| _ = seen.remove(key);
+    for (owned.transforms) |*transform| {
+        const prior = (try seen.getOrPut(alloc, transform.key)).found_existing;
+        if (prior and !transform.upsert) continue;
+        for (transform.operations) |operation| {
+            const path = if (std.mem.startsWith(u8, operation.path, "$.")) operation.path[2..] else operation.path;
+            if (std.mem.eql(u8, path, "_seed_conflict")) break;
+        } else {
+            try appendTransformSeedDefault(alloc, transform, if (prior) .set_on_insert else .set);
+        }
+    }
+}
+
+fn appendTransformSeedDefault(alloc: std.mem.Allocator, transform: *mutation.DocumentTransform, op: mutation.TransformOpType) !void {
+    const operations = try alloc.alloc(mutation.TransformOp, transform.operations.len + 1);
+    errdefer alloc.free(operations);
+    const path = try alloc.dupe(u8, "_seed_conflict");
+    errdefer alloc.free(path);
+    const value_json = try alloc.dupe(u8, "\"replace\"");
+    @memcpy(operations[0..transform.operations.len], transform.operations);
+    operations[transform.operations.len] = .{ .op = op, .path = path, .value_json = value_json };
+    if (transform.operations.len > 0) alloc.free(@constCast(transform.operations));
+    transform.operations = operations;
+}
+
+test "public seed_conflict replace lowers into seeded documents and seed transforms" {
+    const a = std.testing.allocator;
+    var owned = try parseBatchRequest(a,
+        \\{"seed_conflict":"replace","inserts":{"a":{"t":1,"_artifacts":{"s":{"value":"x"}}},"b":{"t":2}},"transforms":[{"key":"a","expected_version":"3","operations":[{"op":"$set","path":"_chunks.c","value":[]}]}]}
+    );
+    defer owned.deinit(a);
+    var seeded: usize = 0;
+    for (owned.writes) |write| {
+        if (std.mem.indexOf(u8, write.value, "\"_seed_conflict\":\"replace\"") != null) seeded += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seeded);
+    try std.testing.expectEqual(@as(usize, 1), owned.transforms[0].operations.len);
+    try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, "{\"seed_conflict\":\"merge\"}"));
+}
+
+/// `expected_version` preconditions of already validated transforms. A
+/// transform whose every operation writes an artifact seed has no source
+/// fields of its own and must name the source version its seeds bind to.
+fn parseExpectedVersions(alloc: std.mem.Allocator, value: std.json.Value) ![]ExpectedVersion {
+    var out = std.ArrayListUnmanaged(ExpectedVersion).empty;
+    errdefer {
+        for (out.items) |expected| alloc.free(expected.key);
+        out.deinit(alloc);
+    }
+    for (value.array.items) |item| {
+        const key = item.object.get("key").?.string;
+        if (item.object.get("expected_version")) |raw| if (raw != .null) {
+            const version: u64 = switch (raw) {
+                .integer => |number| std.math.cast(u64, number) orelse return error.InvalidBatchRequest,
+                .number_string, .string => |text| std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidBatchRequest,
+                else => return error.InvalidBatchRequest,
+            };
+            // A precondition names an existing version; absence is an insert.
+            if (version == 0) return error.InvalidBatchRequest;
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(.{ .key = try alloc.dupe(u8, key), .version = version });
+            continue;
+        };
+        // A seed-only transform without one is rejected by the database
+        // (`artifact_seeds.requireSeedOnlyTransformBindings`), which knows
+        // whether its seeds are externally maintained and bind to nothing.
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+test "public transforms lower expected_version and require it for seed-only writes" {
+    const a = std.testing.allocator;
+    var bound = try parseBatchRequest(a,
+        \\{"transforms":[{"key":"doc:a","expected_version":"4182","operations":[{"op":"$set","path":"_artifacts.summary","value":{"value":"s"}}]},{"key":"doc:b","operations":[{"op":"$set","path":"title","value":"t"}]}]}
+    );
+    defer bound.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), bound.expected_versions.len);
+    try std.testing.expectEqualStrings("doc:a", bound.expected_versions[0].key);
+    try std.testing.expectEqual(@as(u64, 4182), bound.expected_versions[0].version);
+    var unbound = try parseBatchRequest(a,
+        \\{"transforms":[{"key":"doc:a","operations":[{"op":"$set","path":"_chunks.body","value":[]}]}]}
+    );
+    defer unbound.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), unbound.expected_versions.len);
+    for ([_][]const u8{
+        \\{"transforms":[{"key":"doc:a","expected_version":"0","operations":[{"op":"$set","path":"title","value":1}]}]}
+        ,
+        \\{"transforms":[{"key":"doc:a","expected_version":"v1","operations":[{"op":"$set","path":"title","value":1}]}]}
+    }) |body| try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, body));
 }
 
 fn parseTransforms(alloc: std.mem.Allocator, value: std.json.Value) ![]mutation.DocumentTransform {

@@ -864,6 +864,7 @@ const LocalStandaloneMetadata = struct {
         committed: bool = false,
 
         fn upsertTable(self: *CatalogMutation, metadata: *LocalStandaloneMetadata, table: antfly.metadata.TableRecord) !void {
+            if (try antfly.metadata.table_manager.indexSetDeclaresDag(metadata.alloc, table.indexes_json)) return error.UnsupportedCreateTableRequest;
             if (metadata.lifecycle_store) |store| {
                 if (!try store.resolverProjectionValid(metadata.alloc, group_ids.main_metadata_group_id, table)) return error.ResolverCurationConflict;
             }
@@ -4977,6 +4978,8 @@ const LocalStandaloneMetadata = struct {
         var resolved_req = req;
         resolved_req.storage = try antfly.common.table_storage.Settings.resolveStandaloneCreate(req.storage, req.num_shards orelse 1, replicated, self.storage_engine != .local);
         var table = try deriveStandaloneTableRecord(self.storage_engine, table_name, resolved_req);
+        // Raft-free metadata has no table-wide owner for DAG activation or votes.
+        if (try antfly.metadata.table_manager.indexSetDeclaresDag(self.alloc, table.indexes_json)) return error.InvalidCreateTableRequest;
         if (self.lifecycle_store) |store| {
             table.table_id = try store.resolveTableCreateIdentity(group_ids.main_metadata_group_id, table.table_id);
         }
@@ -8181,6 +8184,7 @@ pub fn runFromIterator(
     if (standaloneNativeAuthorityInitiallyPermitted(cli)) {
         data_server.provisioned_storage.setDenseNativeAuthorityPermitted(true);
     }
+    data_server.stops_borrowed_context_on_shutdown = control_only_storage_sources;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     // Control callers are joined by the later unified lifecycle defer. Release
     // borrowed resource-manager charges before DataServer destroys that owner.
@@ -8467,6 +8471,7 @@ pub fn runFromIterator(
     };
     var future_awaited = false;
     defer if (!future_awaited) {
+        data_server.stopPhysicalMaintenance();
         unified_lifecycle.stop();
         _ = unified_future.await(control_io);
     };
@@ -8514,6 +8519,7 @@ pub fn runFromIterator(
     }
 
     const process_shutdown_deadline = supervisor.deadline();
+    data_server.stopPhysicalMaintenance();
     unified_lifecycle.shutdown(process_shutdown_deadline);
     _ = unified_future.await(control_io);
     future_awaited = true;

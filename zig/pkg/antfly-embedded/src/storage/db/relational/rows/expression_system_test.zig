@@ -1211,7 +1211,7 @@ test "relational index system document schema integrity releases partial prepara
             try std.testing.expect(prepared.roots[0] != null and prepared.roots[1] != null);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Run.run, .{validator});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Run.run, .{validator});
 }
 
 test "relational index system document schema integrity retains unconstrained streaming values and cold intents" {

@@ -32,6 +32,14 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
     try std.testing.expectEqual(error.TransactionPrepareAbortedRowPolicyDenied, errorFromStatus(value));
 }
 
+test "artifact seed rejections keep their identity across runtime callbacks" {
+    for ([_]anyerror{ error.InvalidArtifactSeed, error.UnknownArtifactSeed, error.ArtifactSeedNotAccepted, error.ArtifactSeedDocumentNotFound, error.ArtifactSeedSourceBindingRequired, error.ArtifactSeedConflict, error.ArtifactSeedMissing, error.ArtifactSeedSourceMismatch }) |err| {
+        const transported = statusFromError(err);
+        try std.testing.expect(transported.code != @backingInt(Code.retryable));
+        try std.testing.expectEqual(err, errorFromStatus(transported));
+    }
+}
+
 test "OCR truncation preserves terminal identity across runtime callbacks" {
     const transported = statusFromError(error.ReadOutputTruncated);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), transported.code);
@@ -1291,6 +1299,24 @@ pub const Detail = enum(c_int) {
     generation_transaction_changed = 1207,
     stored_destination_authorization_revoked = 1208,
     inference_attribution_denied = 1209,
+    invalid_artifact_seed = 1210,
+    unknown_artifact_seed = 1211,
+    artifact_seed_not_accepted = 1212,
+    artifact_seed_document_not_found = 1213,
+    artifact_seed_source_binding_required = 1214,
+    artifact_seed_conflict = 1215,
+    artifact_seed_missing = 1216,
+    artifact_seed_source_mismatch = 1217,
+    graph_cycle = 1218,
+    graph_constraint_not_ready = 1219,
+    graph_constraint_busy = 1220,
+    graph_constraint_capacity = 1221,
+    graph_constraint_revision_changed = 1222,
+    graph_constraint_owner_changed = 1223,
+    graph_constraint_attempt_conflict = 1224,
+    graph_constraint_not_validated = 1225,
+    graph_constraint_already_exists = 1226,
+    transaction_prepare_aborted_graph_cycle = 1227,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2589,6 +2615,24 @@ pub fn statusFromError(err: anyerror) Status {
         error.PgSpoolCorrupt => status(.corrupt, .pg_spool_corrupt),
         error.InvalidPgSpool => status(.invalid_argument, .invalid_pg_spool),
         error.QueryCanceled => status(.cancelled, .query_canceled),
+        error.InvalidArtifactSeed => status(.invalid_argument, .invalid_artifact_seed),
+        error.UnknownArtifactSeed => status(.invalid_argument, .unknown_artifact_seed),
+        error.ArtifactSeedNotAccepted => status(.invalid_argument, .artifact_seed_not_accepted),
+        error.ArtifactSeedDocumentNotFound => status(.not_found, .artifact_seed_document_not_found),
+        error.ArtifactSeedSourceBindingRequired => status(.invalid_argument, .artifact_seed_source_binding_required),
+        error.ArtifactSeedConflict => status(.conflict, .artifact_seed_conflict),
+        error.ArtifactSeedMissing => status(.invalid_argument, .artifact_seed_missing),
+        error.ArtifactSeedSourceMismatch => status(.conflict, .artifact_seed_source_mismatch),
+        error.GraphCycle => status(.conflict, .graph_cycle),
+        error.GraphConstraintNotReady => status(.retryable, .graph_constraint_not_ready),
+        error.GraphConstraintBusy => status(.retryable, .graph_constraint_busy),
+        error.GraphConstraintCapacity => status(.retryable, .graph_constraint_capacity),
+        error.GraphConstraintRevisionChanged => status(.conflict, .graph_constraint_revision_changed),
+        error.GraphConstraintOwnerChanged => status(.conflict, .graph_constraint_owner_changed),
+        error.GraphConstraintAttemptConflict => status(.conflict, .graph_constraint_attempt_conflict),
+        error.GraphConstraintNotValidated => status(.retryable, .graph_constraint_not_validated),
+        error.GraphConstraintAlreadyExists => status(.conflict, .graph_constraint_already_exists),
+        error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
 
         else => blk: {
             // Private error identities cannot cross this stable ABI. Retain
@@ -3043,6 +3087,24 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .relational_rewrite_budget_exceeded => "RelationalRewriteBudgetExceeded",
         .relational_expression_overflow => "RelationalExpressionOverflow",
         .relational_expression_division_by_zero => "RelationalExpressionDivisionByZero",
+        .invalid_artifact_seed => "InvalidArtifactSeed",
+        .unknown_artifact_seed => "UnknownArtifactSeed",
+        .artifact_seed_not_accepted => "ArtifactSeedNotAccepted",
+        .artifact_seed_document_not_found => "ArtifactSeedDocumentNotFound",
+        .artifact_seed_source_binding_required => "ArtifactSeedSourceBindingRequired",
+        .artifact_seed_conflict => "ArtifactSeedConflict",
+        .artifact_seed_missing => "ArtifactSeedMissing",
+        .artifact_seed_source_mismatch => "ArtifactSeedSourceMismatch",
+        .graph_cycle => "GraphCycle",
+        .graph_constraint_not_ready => "GraphConstraintNotReady",
+        .graph_constraint_busy => "GraphConstraintBusy",
+        .graph_constraint_capacity => "GraphConstraintCapacity",
+        .graph_constraint_revision_changed => "GraphConstraintRevisionChanged",
+        .graph_constraint_owner_changed => "GraphConstraintOwnerChanged",
+        .graph_constraint_attempt_conflict => "GraphConstraintAttemptConflict",
+        .graph_constraint_not_validated => "GraphConstraintNotValidated",
+        .graph_constraint_already_exists => "GraphConstraintAlreadyExists",
+        .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
         .sql_feature_not_supported => "SqlFeatureNotSupported",

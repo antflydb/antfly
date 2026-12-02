@@ -20478,7 +20478,7 @@ fn accumulateStoreStatusBackfillProgress(
     };
     const range_start = try internal_keys.documentRangeLowerAlloc(alloc, range.start_key);
     defer alloc.free(range_start);
-    const range_end = if (range.end_key) |key| try internal_keys.documentRangeUpperAlloc(alloc, key) else null;
+    const range_end = if (range.end_key) |key| try internal_keys.documentRangeEndAlloc(alloc, key) else null;
     defer if (range_end) |key| alloc.free(key);
     progress_sum.* += backfill_state_mod.estimateProgressForKey(
         range_start,

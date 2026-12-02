@@ -100,6 +100,7 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .hbc_subgroup_compact_groups_scored = profile.hbc_subgroup_compact_groups_scored,
         .hbc_subgroup_routing_ns = profile.hbc_subgroup_routing_ns,
         .hbc_native_leaf_scan_fallbacks = profile.hbc_native_leaf_scan_fallbacks,
+        .hbc_fallback_leaf_score_ns = profile.hbc_fallback_leaf_score_ns,
         .hbc_reranked_vectors = profile.hbc_reranked_vectors,
         .hbc_approx_candidate_count = profile.hbc_approx_candidate_count,
         .hbc_rerank_candidate_count = profile.hbc_rerank_candidate_count,

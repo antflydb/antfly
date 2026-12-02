@@ -7414,6 +7414,18 @@ pub const HostedProvisionedTableReadSource = struct {
         var pinned: RoutePinnedCatalog = undefined;
         var routed: HostedProvisionedTableReadSource = undefined;
         try self.bindRouteFence(alloc, table_name, fence, &route_storage, &pinned, &routed);
+        // Activation controls use the pinned group instead of selecting a
+        // group by document key. The recipient checks the exact root namespace
+        // and durable source fence before serving the read.
+        if (@import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(opts.relational_topology_json)) {
+            if (group_id != fence.route.group_id or key.len != 0 or consistency != .read_index)
+                return error.InvalidArgument;
+            var destination = (try table_router.resolveGroupRoute(alloc, routed.catalog, routed.router.withBudget(.fromRequest(opts)), group_id, routePolicyForConsistency(.read_index))) orelse
+                return error.TopologyChanged;
+            defer destination.deinit(alloc);
+            if (destination == .remote)
+                return try lookupRemote(routed.internalExecutor(), alloc, destination.remote.base_uri, group_id, table_name, key, opts, consistency);
+        }
         if (fence.route.execution == .native_local) {
             if (group_id != fence.route.group_id) return error.SqlRelationOwnerChanged;
             var route = (try table_router.resolveCapturedGroupRoute(alloc, routed.catalog, routed.router.withBudget(.fromRequest(opts)), fence, routePolicyForConsistency(consistency))) orelse return error.StorageReadTemporarilyUnavailable;
@@ -17077,6 +17089,8 @@ fn lookupRemoteWithFence(
             .include_json_null_fields = opts.include_json_null_fields,
             .row_policy_principal_proof = opts.row_policy_principal_proof,
             .row_policy_database = opts.row_policy_database,
+            .artifact_view_seed = opts.artifact_view == .seed,
+            .seed_plan_json = opts.seed_plan_json,
         },
     ) catch |err| return if (err == error.ConcurrencyUnavailable)
         // Keep proven local scheduling pressure distinct from unavailable
@@ -17834,6 +17848,7 @@ fn encodeScanRequest(
     if (opts.include_content_hashes) {
         try appendJsonFieldBool(alloc, &out, &first, "_include_content_hashes", true);
     }
+    if (opts.artifact_view == .seed) try appendJsonFieldString(alloc, &out, &first, "artifact_view", "seed");
     if (opts.isRelational()) {
         try appendJsonFieldName(alloc, &out, &first, "_relational_query");
         if (opts.relational_query) |query| {

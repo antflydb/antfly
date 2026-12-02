@@ -246,7 +246,7 @@ pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: 
             // Resume only the immutable native query, not SQL evaluation or
             // effect allocation. Owner publication can briefly fence a read
             // immediately after the preceding lock effect was committed.
-            const operational = @import("../../table_reads.zig").normalizeDistributedQueryOperationalError(err);
+            const operational = @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
             if ((!retryOwnerAdmission(err) and operational != error.DistributedQueryUnavailable) or attempt == 8) return err;
             try pauseAdmission(server, context, attempt);
             attempt += 1;
@@ -843,7 +843,7 @@ test "SQL native lock observation retains captured group independently of shard 
 
 test "SQL relation lifetime native frozen lock delivery reaches the receiving owner before ABORT fallback" {
     const P = local.common_topology_records.RelationPersistence;
-    const writes = @import("../../table_writes.zig");
+    const writes = local.api_local_table_writes;
     const Probe = struct {
         deliveries: usize = 0,
         metadata_reads: usize = 0,

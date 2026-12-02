@@ -19,6 +19,7 @@ const std = @import("std");
 const c = @import("pdf_native_contract");
 const pdf_values = c.pdf;
 const A = std.mem.Allocator;
+pub const RenderedPageImage = pdf_values.RenderedPageImage;
 pub const RenderedPagePng = pdf_values.RenderedPagePng;
 pub const RenderedPageRaster = pdf_values.RenderedPageRaster;
 pub const PixelFormat = pdf_values.PixelFormat;
@@ -143,6 +144,9 @@ pub const reader = struct {
         }
         pub fn extractPlainTextAlloc(self: *Reader) ![]u8 {
             return c.call("plainText", .{self.handle});
+        }
+        pub fn emptyRuledGrid(self: *Reader, page: usize) !?pdf_values.EmptyRuledGrid {
+            return c.call("emptyRuledGrid", .{ self.handle, page });
         }
         pub fn extractPageTextAnalysisAlloc(self: *Reader, page: usize) !PageTextAnalysis {
             return self.extractPageTextAnalysisWithRunLimitAlloc(page, std.math.maxInt(usize));
@@ -282,7 +286,7 @@ fn batchPng(a: A, doc: *reader.Reader, plans: ?[]const c.Plan, requests: []const
     if (lease.decode(batch.failure)) |err| return err;
     const results = try a.alloc(PageRenderResult, batch.results.len);
     for (results, batch.results, 0..) |*out, *value, index| {
-        out.* = .{ .page_number = value.page_number, .rendered = value.rendered, .failure = if (local_plans != null and local_plans.?[index].failure != null) local_plans.?[index].failure else lease.decode(value.failure), .render_elapsed_ns = value.render_elapsed_ns };
+        out.* = .{ .page_number = value.page_number, .max_output_bytes = value.max_output_bytes, .rendered = value.rendered, .failure = if (local_plans != null and local_plans.?[index].failure != null) local_plans.?[index].failure else lease.decode(value.failure), .render_elapsed_ns = value.render_elapsed_ns };
         value.rendered = null;
     }
     return .{ .results = results, .requested_parallelism = batch.requested_parallelism, .peak_launched_workers = batch.peak_launched_workers, .peak_parallelism = batch.peak_parallelism, .peak_admitted_pixels = batch.peak_admitted_pixels, .peak_admitted_bytes = batch.peak_admitted_bytes, .peak_worker_scratch_bytes = batch.peak_worker_scratch_bytes, .thread_spawn_fallbacks = batch.thread_spawn_fallbacks };

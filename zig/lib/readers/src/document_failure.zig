@@ -97,27 +97,39 @@ pub fn capacityRefusal(a: A, status: u16, body: []const u8) bool {
 }
 
 pub fn captureCapacityRefusal(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u64) bool {
-    if (status != 503 or body.len > max_envelope_bytes) return false;
+    return capacityReason(a, status, body, retry_after_ms) != null;
+}
+
+pub const CapacityReason = enum { inference_starting, model_resource_busy, inference_admission };
+
+pub fn capacityReason(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u64) ?CapacityReason {
+    if (status != 503 or body.len > max_envelope_bytes) return null;
     const Envelope = struct {
         @"error": std.json.Value = .null,
         retryable: bool = false,
         reason: std.json.Value = .null,
         retry_after_ms: std.json.Value = .null,
     };
-    var parsed = std.json.parseFromSlice(Envelope, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return false;
+    var parsed = std.json.parseFromSlice(Envelope, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return null;
     defer parsed.deinit();
-    if (!parsed.value.retryable or parsed.value.@"error" != .string) return false;
+    if (!parsed.value.retryable or parsed.value.@"error" != .string) return null;
     const code = parsed.value.@"error".string;
     const reason = parsed.value.reason;
-    if (!std.mem.eql(u8, code, "INFERENCE_STARTING") and !std.mem.eql(u8, code, "MODEL_RESOURCE_BUSY") and
-        !(std.mem.eql(u8, code, "SERVICE_UNAVAILABLE") and reason == .string and std.mem.eql(u8, reason.string, "inference_admission"))) return false;
+    const admission: CapacityReason = if (std.mem.eql(u8, code, "INFERENCE_STARTING"))
+        .inference_starting
+    else if (std.mem.eql(u8, code, "MODEL_RESOURCE_BUSY"))
+        .model_resource_busy
+    else if (std.mem.eql(u8, code, "SERVICE_UNAVAILABLE") and reason == .string and std.mem.eql(u8, reason.string, "inference_admission"))
+        .inference_admission
+    else
+        return null;
     // A framed final carries the native delay in its body because its outer
     // HTTP headers have already been sent. Ignore invalid optional metadata.
     if (retry_after_ms) |out| {
         const value = parsed.value.retry_after_ms;
         if (value == .integer and value.integer >= 0) out.* = @max(out.* orelse 0, @as(u64, @intCast(value.integer)));
     }
-    return true;
+    return admission;
 }
 
 pub fn fromResponse(a: A, status: u16, body: []const u8) Failure {
@@ -153,8 +165,8 @@ test "document failure classification preserves native error identity across HTT
 test "cold start and resource refusal require bounded explicit protocol evidence" {
     const a = std.testing.allocator;
     const starting = "{\"error\":\"INFERENCE_STARTING\",\"retryable\":true,\"phase\":\"starting_gpu\",\"retry_after_ms\":30000}";
-    try std.testing.expect(capacityRefusal(a, 503, starting));
-    try std.testing.expect(capacityRefusal(a, 503, "{\"error\":\"MODEL_RESOURCE_BUSY\",\"retryable\":true}"));
+    try std.testing.expectEqual(CapacityReason.inference_starting, capacityReason(a, 503, starting, null).?);
+    try std.testing.expectEqual(CapacityReason.model_resource_busy, capacityReason(a, 503, "{\"error\":\"MODEL_RESOURCE_BUSY\",\"retryable\":true}", null).?);
     try std.testing.expectEqual(fromError(error.InferenceCapacityUnavailable), fromResponse(a, 503, starting));
     for ([_]u16{ 200, 400, 401, 403, 429, 500 }) |status| try std.testing.expect(!capacityRefusal(a, status, starting));
     for ([_][]const u8{
@@ -173,6 +185,7 @@ test "only the native weighted admission envelope exempts service unavailable fr
     const denied =
         \\{"error":"SERVICE_UNAVAILABLE","message":"server at capacity, try again later","reason":"inference_admission","retryable":true,"retry_after_ms":1000}
     ;
+    try std.testing.expectEqual(CapacityReason.inference_admission, capacityReason(a, 503, denied, null).?);
     try std.testing.expectEqual(error.InferenceCapacityUnavailable, fromResponse(a, 503, denied).cause.?);
     // Older refusal codes do not constrain provider-specific reason metadata.
     try std.testing.expect(capacityRefusal(a, 503,

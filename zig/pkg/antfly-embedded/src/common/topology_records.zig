@@ -39,6 +39,8 @@ pub const TableRecord = struct {
     /// Opaque identity on compact internal routing projections. Full durable
     /// records omit this field; raw restore locations remain outside routing.
     routing_storage_binding: ?[32]u8 = null,
+    /// Compact routing hint derived from declared graph edge types.
+    routing_has_dag: bool = false,
     /// Internal metadata lifecycle intent; never accepted as public schema.
     relational_retirement_json: []const u8 = "",
     /// Native, CAS-published generations over authorized external lake sources.
@@ -77,7 +79,8 @@ pub const TableRecord = struct {
             if (comptime std.mem.eql(u8, field_name, "query_indexes_json")) continue;
             const routing_field = comptime std.mem.eql(u8, field_name, "routing_storage_binding");
             const object_field = comptime std.mem.eql(u8, field_name, "object_storage_generation") or std.mem.eql(u8, field_name, "object_storage_identity");
-            if ((!routing_field or self.routing_storage_binding != null) and (!std.mem.eql(u8, field_name, "sql_persistence") or self.sql_persistence != null) and (!std.mem.eql(u8, field_name, "sql_native_indexes_json") or self.sql_native_indexes_json.len != 0) and (!std.mem.eql(u8, field_name, "sql_materialized_view_id") or self.sql_materialized_view_id != null) and (!reader_field or self.schema_reader_requirements != null) and (!text_field or self.full_text_read_index != null) and (!object_field or self.storage.engine == .object) and (!std.mem.eql(u8, field_name, "lake_index_catalog_json") or self.lake_index_catalog_json.len != 0)) {
+            const dag_field = comptime std.mem.eql(u8, field_name, "routing_has_dag");
+            if ((!dag_field or self.routing_has_dag) and (!routing_field or self.routing_storage_binding != null) and (!std.mem.eql(u8, field_name, "sql_persistence") or self.sql_persistence != null) and (!std.mem.eql(u8, field_name, "sql_native_indexes_json") or self.sql_native_indexes_json.len != 0) and (!std.mem.eql(u8, field_name, "sql_materialized_view_id") or self.sql_materialized_view_id != null) and (!reader_field or self.schema_reader_requirements != null) and (!text_field or self.full_text_read_index != null) and (!object_field or self.storage.engine == .object) and (!std.mem.eql(u8, field_name, "lake_index_catalog_json") or self.lake_index_catalog_json.len != 0)) {
                 try jw.objectField(field_name);
                 try jw.write(@field(self, field_name));
             }

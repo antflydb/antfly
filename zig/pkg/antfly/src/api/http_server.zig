@@ -1897,6 +1897,8 @@ pub const ApiHttpServerConfig = struct {
     /// Global external decisions belong to the metadata leader, independently
     /// of which node leads a particular table's data group.
     prepared_transaction_leadership: ?@import("group_work_ownership.zig").Source = null,
+    dag_preparation: ?@import("distributed_txn.zig").ExternalDagPreparation = null,
+    dag_source_resolver: ?@import("distributed_txn.zig").DagSourceResolver = null,
     prepared_transaction_group_id: u64 = @import("antfly_local_sources").common_group_ids.main_metadata_group_id,
     session_executor: ?http_common.RequestExecutor = null,
     /// Optional externally admitted SQL transport. Its owner is responsible
@@ -5835,7 +5837,7 @@ pub const ApiHttpServer = struct {
         attribution_scope: ?@import("antfly_local_sources").common_config.InferenceAttributionScope,
         request_id: ?[]const u8,
     ) !connections_api.InvokeResult {
-        var client = httpx.Client.initWithConfig(alloc, self.inferenceIo(), .{ .keep_alive = false });
+        var client = httpx.Client.initWithConfig(alloc, self.inferenceIo(), .{ .keep_alive = false, .equivalent_route = try common_config.provider_transport_route.configured() });
         defer client.deinit();
         return connections_api.invokeInferenceConnectionWithRequest(
             alloc,
@@ -17039,7 +17041,20 @@ pub const ApiHttpServer = struct {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         const signed = self.signRowPolicyMutationParticipants(arena_state.allocator(), tables, catalog_tables, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.sign, err);
-        return source.commitBatchWithCancellation(alloc, signed, sync_level, request.cancellation) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.commit, err);
+        return self.commitPreparedPublicBatch(alloc, source, signed, sync_level, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.commit, err);
+    }
+
+    fn commitPreparedPublicBatch(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        source: table_writes.TableWriteSource,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        request: api_operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
+        const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
+        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
+        return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
     }
 
     /// Only use at read-only preparation boundaries, never around commit.
@@ -17090,9 +17105,9 @@ pub const ApiHttpServer = struct {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
                 raw_api.finishPreparation(&raw, &retained_preparation.*.?) catch |err| return raw_api.captureFailure(.finish, err);
-                return source.commitBatchWithCancellation(alloc, retained_preparation.*.?.tables, sync_level, request.cancellation);
+                return self.commitPreparedPublicBatch(alloc, source, retained_preparation.*.?.tables, sync_level, request);
             }
-            return source.commitBatchWithCancellation(alloc, incoming, sync_level, request.cancellation);
+            return self.commitPreparedPublicBatch(alloc, source, incoming, sync_level, request);
         };
         var snapshot = selected.snapshot;
         defer self.source.freeAdminSnapshot(&snapshot);
@@ -17238,6 +17253,7 @@ pub const ApiHttpServer = struct {
         const tables = [_]distributed_txn.TableCommitRequest{.{
             .table_name = table_name,
             .source_producer = .ordinary,
+            .seed_report = req.seed_report,
             .bound_catalog_incarnation = request.bound_catalog_incarnation,
             .commit_requires = req.commit_requires,
             .writes = txn_writes,
@@ -17258,6 +17274,9 @@ pub const ApiHttpServer = struct {
         var retained_preparation: ?@import("antfly_local_sources").api_relational_integrity_commit.Prepared = null;
         defer if (retained_preparation) |*prepared| prepared.deinit();
         const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
+            error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
+            error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
+            error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return error.GraphConstraintNotReady,
             error.ChangefeedCapabilityUnsupported => return error.Unavailable,
             error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
             error.CommitRequirementUnavailable => return error.WriteUnavailable,
@@ -17284,6 +17303,14 @@ pub const ApiHttpServer = struct {
             error.InvalidGraphEdges,
             error.UnsupportedTransformOperation,
             error.TransactionTooLarge,
+            error.InvalidArtifactSeed,
+            error.UnknownArtifactSeed,
+            error.ArtifactSeedNotAccepted,
+            error.ArtifactSeedDocumentNotFound,
+            error.ArtifactSeedSourceBindingRequired,
+            error.ArtifactSeedConflict,
+            error.ArtifactSeedMissing,
+            error.ArtifactSeedSourceMismatch,
             => return error.InvalidBatchRequest,
             error.TableNotFound, error.UnknownGroup => return error.NotFound,
             error.TopologyChanged,
@@ -19529,12 +19556,20 @@ pub const ApiHttpServer = struct {
         }
         var local_statuses = self.localTableRuntimeStatusesWithSnapshot(table_name, snapshot) catch return error.InternalFailure;
         defer if (local_statuses) |*status| status.deinit(self.alloc);
-        const artifacts = (indexes_api.encodeIndexList(
+        var dag_arena = std.heap.ArenaAllocator.init(alloc);
+        defer dag_arena.deinit();
+        var dag_queries: indexes_api.DagStatusQueries = .{ .arena = dag_arena.allocator() };
+        const physical = (indexes_api.encodeIndexListWithDagStatus(
             alloc,
             snapshot,
             table_name,
             if (local_statuses) |*status| status else null,
-        ) catch return error.InternalFailure) orelse return error.NotFound;
+            &dag_queries,
+        ) catch |err| return if (err == error.GraphConstraintCapacity) error.Unavailable else error.InternalFailure) orelse return error.NotFound;
+        const artifacts = self.withDagListStatus(alloc, table.name, request, physical, dag_queries) catch |err| {
+            alloc.free(physical);
+            return mapDagStatusError(err);
+        };
         errdefer alloc.free(artifacts);
         if (table.schema_json.len == 0) return artifacts;
         var parsed = schema_mod.parseValidatedTableSchema(alloc, table.schema_json) catch return error.InternalFailure;
@@ -19678,7 +19713,7 @@ pub const ApiHttpServer = struct {
         };
         var local_statuses = self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
         defer if (local_statuses) |*status| status.deinit(self.alloc);
-        return indexes_api.encodeSingleIndexLookupForTable(
+        const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,
             table,
@@ -19687,6 +19722,83 @@ pub const ApiHttpServer = struct {
             target.identity,
             if (local_statuses) |*status| status else null,
         ) catch return error.InternalFailure;
+        if (!@import("antfly_local_sources").api_index_metadata.declaresDag(lookup.config)) return body;
+        errdefer alloc.free(body);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const config = table_index_config.extractIndexConfigJson(a, index_name, lookup.config) catch return error.InternalFailure;
+        const query = DagStatusContract.IndexStatusRequest{ .table_id = table.table_id, .name = index_name, .generation = target.identity.?.incarnation, .config = config };
+        const observations = self.readDagStatuses(a, table.name, &.{query}, request) catch |err| return mapDagStatusError(err);
+        if (observations[0] == .active) return body;
+        var resource = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return error.InternalFailure;
+        applyDagIndexStatus(a, &resource, observations[0]) catch return error.InternalFailure;
+        const updated = std.json.Stringify.valueAlloc(alloc, resource, .{}) catch return error.InternalFailure;
+        alloc.free(body);
+        return updated;
+    }
+
+    const DagStatusContract = @import("antfly_local_sources").storage_db_dag_activation_contract;
+
+    fn mapDagStatusError(err: anyerror) public_table_http.TableApi.ExecuteGetIndexError {
+        return switch (err) {
+            error.OutOfMemory => error.InternalFailure,
+            error.Canceled, error.Cancelled => error.Canceled,
+            error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
+            else => error.Unavailable,
+        };
+    }
+
+    fn readDagStatuses(self: *ApiHttpServer, a: std.mem.Allocator, table_name: []const u8, indexes: []const DagStatusContract.IndexStatusRequest, request: api_operation.RequestContext) ![]const DagStatusContract.IndexStatus {
+        const reads = self.table_reads orelse return error.GraphConstraintNotReady;
+        const control = try std.json.Stringify.valueAlloc(a, .{
+            .mode = @as(enum { dag_activation_index_status }, .dag_activation_index_status),
+            .dag_indexes = indexes,
+        }, .{});
+        if (control.len > DagStatusContract.max_lookup_control_bytes) return error.GraphConstraintCapacity;
+        var result = (try reads.lookup(a, table_name, "", .{ .relational_topology_json = control, .execution_deadline_ns = request.deadline_ns, .execution_io = request.deadline_io, .cancellation = request.cancellation }, .read_index)) orelse return error.GraphConstraintNotReady;
+        defer result.deinit(a);
+        const observations = try std.json.parseFromSliceLeaky([]const DagStatusContract.IndexStatus, a, result.json, .{});
+        if (observations.len != indexes.len) return error.GraphConstraintRevisionChanged;
+        return observations;
+    }
+
+    fn withDagListStatus(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, request: api_operation.RequestContext, body: []u8, queries: indexes_api.DagStatusQueries) ![]u8 {
+        if (queries.items.items.len == 0) return body;
+        const a = queries.arena;
+        const observations = try self.readDagStatuses(a, table_name, queries.items.items, request);
+        for (observations) |observed| {
+            if (observed != .active) break;
+        } else return body;
+        var positions: std.StringHashMapUnmanaged(usize) = .empty;
+        for (queries.items.items, 0..) |query, index| try positions.put(a, query.name, index);
+        const resources = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        if (resources != .array) return error.InvalidTableIndexMetadata;
+        for (resources.array.items) |*resource| {
+            const name = resource.object.get("config").?.object.get("name").?.string;
+            const index = positions.get(name) orelse continue;
+            if (observations[index] != .active) try applyDagIndexStatus(a, resource, observations[index]);
+        }
+        const updated = try std.json.Stringify.valueAlloc(alloc, resources, .{});
+        alloc.free(body);
+        return updated;
+    }
+
+    fn applyDagIndexStatus(a: std.mem.Allocator, resource: *std.json.Value, observed: DagStatusContract.IndexStatus) !void {
+        const status = try resource.object.getOrPut(a, "status");
+        if (!status.found_existing or status.value_ptr.* != .object) status.value_ptr.* = .{ .object = .empty };
+        const fields = &status.value_ptr.object;
+        const cyclic = observed == .graph_cycle;
+        const readiness = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{
+            .state = if (cyclic) @as([]const u8, "failed") else "pending",
+            .queryable = false,
+            .complete = false,
+            .pending_reasons = [_][]const u8{if (cyclic) "load_failure" else "publication"},
+        }, .{}), .{});
+        try fields.put(a, "readiness", readiness);
+        const milestone = .{ .reached = false, .blockers = [_][]const u8{if (cyclic) "graph_cycle" else "dag_activation"} };
+        try fields.put(a, "milestones", try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .queryable = milestone, .complete = milestone }, .{}), .{}));
+        if (cyclic) try fields.put(a, "error", .{ .string = "graph_cycle: existing relationships violate the declared DAG constraint" });
     }
 
     fn relationalIndexResource(self: *ApiHttpServer, alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, parsed: *const schema_mod.ParsedTableSchema, definition: anytype, request: api_operation.RequestContext) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
@@ -21873,7 +21985,8 @@ pub const ApiHttpServer = struct {
             }
         };
 
-        const assembled_indexes_json = indexes_api.addEnrichmentToTableIndexesJson(alloc, table_before.indexes_json, artifact_name, enrichment_json) catch |err| {
+        const binding = common_config.provider_transport_route.managedDefault(self.configuredInferenceAPIURL(), self.antfly_provider != null) catch return error.InternalFailure;
+        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=assemble_table table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             switch (err) {
                 error.EnrichmentInUse => return error.Conflict,
@@ -21881,10 +21994,11 @@ pub const ApiHttpServer = struct {
                 else => return error.InternalFailure,
             }
         };
-        defer alloc.free(assembled_indexes_json);
+        defer alloc.free(admitted.indexes_json);
+        defer alloc.free(admitted.enrichment_json);
         const expected_indexes_json = table_index_config.normalizeAdmittedManagedEmbeddingIndexDimensionsJsonWithOptions(
             alloc,
-            assembled_indexes_json,
+            admitted.indexes_json,
             .{
                 .antfly_provider = self.antfly_provider,
                 .io = self.inferenceIo(),
@@ -21988,7 +22102,7 @@ pub const ApiHttpServer = struct {
             return error.InternalFailure;
         };
         if (self.table_writes) |table_writes_source| {
-            _ = table_writes_source.putArtifactEnrichment(alloc, table_name, artifact_name, enrichment_json) catch |err| switch (err) {
+            _ = table_writes_source.putArtifactEnrichment(alloc, table_name, artifact_name, admitted.enrichment_json) catch |err| switch (err) {
                 else => {
                     std.log.err("public artifact enrichment local apply failed table={s} artifact={s} err={} request_id={s}", .{ table_name, artifact_name, err, request.request_id });
                     _ = table_writes_source.requestTableStructuralReconcile(alloc, table_name) catch |reconcile_err| {

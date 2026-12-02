@@ -186,9 +186,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const encodeDocumentTimestampValue = S.encodeDocumentTimestampValue;
         const freeOwnedKeySlice = S.freeOwnedKeySlice;
         const capturePreparedEnrichments = S.capturePreparedEnrichments;
+        const captureSeedPreparation = S.captureSeedPreparation;
         const validatePreparedEnrichments = S.validatePreparedEnrichments;
         const restorePreparedEnrichments = S.restorePreparedEnrichments;
         const restorePreparedEnrichmentsForRows = S.restorePreparedEnrichmentsForRows;
+        const restoreSeedPreparation = S.restoreSeedPreparation;
         const generatedPrecomputeMode = S.generatedPrecomputeMode;
         const graphCleanupReplayWritesAlloc = S.graphCleanupReplayWritesAlloc;
         const graphEndpointCleanupDeletesAlloc = S.graphEndpointCleanupDeletesAlloc;
@@ -399,7 +401,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (decoded_prepared) |*packet| packet.deinit();
             var req = incoming_req;
             if (decoded_prepared) |packet| {
-                if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
+                // A seeds packet replaces apply-time seed acceptance for an
+                // ordinary write; a direct packet serves only its requirement.
+                const seeds_packet = packet.value.mode == .seeds;
+                if (seeds_packet == (req.commit_requires == .direct_enrichments)) return error.InvalidBatchRequest;
+                // A transaction's seeds packet is consumed at its resolution.
+                if (seeds_packet and req.transaction != null) return error.InvalidBatchRequest;
                 if (opts.transaction_resolution == null) {
                     req.writes = packet.value.writes;
                     req.deletes = packet.value.deletes;
@@ -548,7 +555,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 req.transforms,
                 &transform_snapshot,
             );
+            // After coalescing, so a missing document reports as such.
             defer effective_ops.deinit(commit_alloc);
+            const seeds = @import("artifact_seeds.zig");
+            const BindingCatalog = struct {
+                manager: *index_manager_mod.IndexManager,
+                view: ?index_manager_mod.IndexManager.WritePlanSnapshotView = null,
+
+                fn external(ctx: *@This(), name: []const u8) !bool {
+                    if (ctx.view == null) ctx.view = try ctx.manager.acquireWritePlanSnapshot();
+                    return seeds.externallyMaintainedAsset(&ctx.view.?.plan().seed_catalog, name);
+                }
+
+                fn validate(ctx: *const @This()) !void {
+                    if (ctx.view) |view| if (view.generation() != ctx.manager.writePlanGeneration()) return error.PreparedGenerationChanged;
+                }
+            };
+            var bindings = BindingCatalog{ .manager = S.ownerField(self, "core").*.index_manager };
+            defer if (bindings.view) |*view| view.release();
+            try seeds.requireSeedOnlyTransformBindings(commit_alloc, req, &bindings, BindingCatalog.external);
             if (req.commit_requires == .direct_enrichments)
                 _ = try @import("commit_requirements.zig").sourceBudget(effective_ops.writes, effective_ops.deletes);
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.resolve_transforms_ns, resolve_transforms_start_ns);
@@ -938,6 +963,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         var extracted_rows = try preparation_alloc.alloc(mapper.ExtractedWrite, rows.len);
                         defer preparation_alloc.free(extracted_rows);
                         for (rows, 0..) |maybe_row, index| extracted_rows[index] = maybe_row.?.extracted;
+                        // The source row version stays fixed across seed-only writes.
+                        // Fence the retained inputs that off-lock asset preparation
+                        // can read, including ordinary extraction after a repair.
+                        if (decoded_prepared == null and preparation.generated_snapshot.entries.len == 0) capture: {
+                            for (preparation.generated_plan.?.rows) |row| for (row.requests) |producer| {
+                                if (producer.kind != .asset) continue;
+                                preparation.generated_snapshot = try self.captureGeneratedWriteReadSnapshot(preparation_alloc, effective_req.writes);
+                                break :capture;
+                            };
+                        }
                         preparation.generated = if (decoded_prepared) |packet| if (opts.transaction_resolution != null) try restorePreparedEnrichments(preparation_alloc, packet.value) else try restorePreparedEnrichmentsForRows(self, preparation_alloc, effective_req, extracted_rows, preparation.write_plan.?.plan(), packet.value) else try prepareGeneratedEnrichments(
                             self,
                             preparation_alloc,
@@ -1085,6 +1120,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // serialized section. These buffers are request-owned and contain no
             // mutable store state; allocating them while holding apply only extends
             // tail latency for every writer queued behind this batch.
+            var artifact_only: std.ArrayList([]const u8) = .empty;
+            defer artifact_only.deinit(preparation_alloc);
             const extracted = try preparation_alloc.alloc(mapper.ExtractedWrite, effective_req.writes.len);
             var extracted_initialized: usize = 0;
             defer {
@@ -1125,6 +1162,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     capture.alloc.free(json);
                     capture.json = null;
                 };
+                try bindings.validate();
                 try self.validateTransformReadSnapshot(transform_snapshot);
                 try self.validateGeneratedWriteReadSnapshot(preparation.generated_snapshot);
                 if (preparation.write_plan.?.generation() != S.ownerField(self, "core").*.index_manager.writePlanGeneration()) return error.PreparedGenerationChanged;
@@ -1178,7 +1216,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             var apply_mutex_held = true;
             const apply_lock_acquired_ns = monotonicTimeNs();
-            errdefer if (apply_mutex_held) unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
+            // Successful source sealing and receipt replay both return before primary commit.
+            defer if (apply_mutex_held) unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
             if (opts.transaction_resolution == null) {
                 var publication = try S.ownerField(self, "core").*.store.beginProbeTxn();
                 defer publication.abort();
@@ -1186,6 +1225,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             // A durable epoch survives active-schema publication, not replacement
             // of the entire database namespace with reused version/transaction IDs.
+            try bindings.validate();
             if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) return error.PreparedGenerationChanged;
             // A document batch has no AROW preparation to perform this fence on
             // its behalf. Check the pinned epoch again under exclusive admission.
@@ -1423,6 +1463,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     resolution.expected_intent_revision,
                 );
                 if (!intent_snapshot.has_intents) {
+                    if (opts.dag_source_preview != null) return error.IntentSnapshotChanged;
                     // Validate the requested decision while still avoiding mapper
                     // and index preparation on an idempotent resolve retry. Intent
                     // resolution does not advance the prepare revision, so another
@@ -1442,6 +1483,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .{
                             .external_decision_owner = resolution.external_decision_owner,
                             .replication_resolution = resolution.replication_resolution,
+                            .dag_source_acceptances = resolution.dag_source_acceptances,
                             .publication_ordered_position = if (opts.ordered_apply_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                             .source_purpose = resolution.source_purpose,
                             .source_scope = resolution.source_scope,
@@ -1543,6 +1585,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Validate the final post-transform rows at the storage boundary. API
             // preflight remains useful for early UX feedback, but every embedded,
             // replicated, recovery, and direct DB caller gets the same contract.
+            try bindings.validate();
             if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) return error.PreparedGenerationChanged;
             // Coalescer draining above can release/reacquire apply. Even a
             // schemaless or unconstrained document write must not bypass a newly
@@ -1636,8 +1679,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try S.ownerField(self, "core").*.checkOrdinaryWriteConflictsWithProbe(effective_ops.writes, effective_ops.deletes, try batchProbe(&batch_probe, self));
                 var graph_sources: std.ArrayList(types.BatchWrite) = .empty;
                 defer graph_sources.deinit(S.ownerField(self, "alloc").*);
-                for (effective_req.graph_writes) |edge| try graph_sources.append(S.ownerField(self, "alloc").*, .{ .key = edge.source, .value = "" });
-                for (effective_req.graph_deletes) |edge| try graph_sources.append(S.ownerField(self, "alloc").*, .{ .key = edge.source, .value = "" });
+                for (effective_req.graph_writes) |edge| try graph_sources.append(S.ownerField(self, "alloc").*, .{ .key = edge.producingDocument(), .value = "" });
+                for (effective_req.graph_deletes) |edge| try graph_sources.append(S.ownerField(self, "alloc").*, .{ .key = edge.producingDocument(), .value = "" });
                 try S.ownerField(self, "core").*.checkOrdinaryWriteConflictsWithProbe(graph_sources.items, &.{}, try batchProbe(&batch_probe, self));
             }
             var pessimistic = try @import("pessimistic_access.zig").Guard.init(preparation_alloc, S.ownerField(self, "core").*, if (opts.transaction_resolution) |resolution| resolution.txn_id else null);
@@ -1796,25 +1839,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = ranges.activation_key, .value = ranges.activation_value });
                 }
             }
-            // A graph-only mutation changes the source's adjacency domain.
-            // Touch its primary storage key so existing SQL range observations
-            // detect graph phantoms and prepared graph writers fence outsiders.
+            // The producing document owns the physical relationship rows.
+            // Touch its primary storage key so range observations and prepared
+            // writers fence mutations to the same contribution.
             var touched_graph_sources = std.StringHashMapUnmanaged(void).empty;
             defer touched_graph_sources.deinit(S.ownerField(self, "alloc").*);
             inline for (.{ effective_req.graph_writes, effective_req.graph_deletes }) |edges| for (edges) |edge| {
-                if (touched_graph_sources.contains(edge.source)) continue;
-                try touched_graph_sources.put(S.ownerField(self, "alloc").*, edge.source, {});
+                const document = edge.producingDocument();
+                if (touched_graph_sources.contains(document)) continue;
+                try touched_graph_sources.put(S.ownerField(self, "alloc").*, document, {});
                 var primary_written = false;
-                for (effective_ops.writes) |write| if (std.mem.eql(u8, write.key, edge.source)) {
+                for (effective_ops.writes) |write| if (std.mem.eql(u8, write.key, document)) {
                     primary_written = true;
                     break;
                 };
-                for (effective_ops.deletes) |key| if (std.mem.eql(u8, key, edge.source)) {
+                for (effective_ops.deletes) |key| if (std.mem.eql(u8, key, document)) {
                     primary_written = true;
                     break;
                 };
                 if (primary_written) continue;
-                const key = try encodeStoreLookupKeyAlloc(self, S.ownerField(self, "alloc").*, edge.source);
+                const key = try encodeStoreLookupKeyAlloc(self, S.ownerField(self, "alloc").*, document);
                 defer S.ownerField(self, "alloc").*.free(key);
                 const existing = S.ownerField(self, "core").*.store.get(S.ownerField(self, "alloc").*, key) catch |err| switch (err) {
                     error.NotFound => continue,
@@ -2227,6 +2271,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         }
                         if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_timestamp_ns, timestamp_start_ns);
                     }
+                } else if (opts.transaction_resolution != null and relationalColumns(self) == null) {
+                    // The mapper has materialized only artifacts. Replaying the
+                    // literal intent would overwrite the existing primary row
+                    // and invalidate the graph image sealed at prepare.
+                    try artifact_only.append(preparation_alloc, write.key);
                 }
             }
             if (profile) |active_profile| {
@@ -2272,7 +2321,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         extracted_write.sparse_embeddings.len == 0 and
                         extracted_write.deleted_embedding_indexes.len == 0 and
                         extracted_write.graph_writes.len == 0 and
-                        extracted_write.mentioned_graph_indexes.len == 0)
+                        extracted_write.mentioned_graph_indexes.len == 0 and
+                        // Seeds change outputs outside the logical row: an
+                        // externally maintained asset's consumers replay.
+                        extracted_write.artifact_seeds_json == null)
                     {
                         derived_changed_flags[entry.write_index] = false;
                     }
@@ -2290,6 +2342,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // Keeping a semantically equal but arbitrarily larger old JSON
                 // value while updating TTL would violate that durable bound.
                 if (opts.transaction_resolution != null) continue;
+                // Capacity is reserved only when elision applies (no packet).
+                if (!can_elide_primary_noops) continue;
                 if (derived_changed_flags[entry.write_index]) continue;
                 if (internal_keys.isRelationalRowKey(entry.key)) continue;
                 semantic_noop_store_keys.putAssumeCapacity(entry.key, {});
@@ -2382,7 +2436,46 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
-            try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, write_buffers.timestamp_writes.items);
+            {
+                // A document written only by seed-only transforms keeps its
+                // stored row and version (#1791): its primary value is the
+                // stored one, and neither it nor the timestamp is rewritten.
+                const computed_seed_only = if (decoded_prepared == null) try @import("artifact_seeds.zig").seedOnlyDocumentsAlloc(preparation_alloc, req) else &.{};
+                defer if (decoded_prepared == null) preparation_alloc.free(computed_seed_only);
+                const seed_only = if (decoded_prepared) |packet| packet.value.seed_only_documents else computed_seed_only;
+                if (seed_only.len == 0) {
+                    try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, write_buffers.timestamp_writes.items);
+                } else {
+                    var skipped = std.StringHashMapUnmanaged(void).empty;
+                    defer {
+                        var keys = skipped.keyIterator();
+                        while (keys.next()) |key| preparation_alloc.free(key.*);
+                        skipped.deinit(preparation_alloc);
+                    }
+                    for (seed_only) |document| {
+                        const store_key = try encodeStoreLookupKeyAlloc(self, preparation_alloc, document);
+                        skipped.put(preparation_alloc, store_key, {}) catch |err| {
+                            preparation_alloc.free(store_key);
+                            return err;
+                        };
+                        const timestamp_key = try makeTimestampKey(preparation_alloc, document);
+                        skipped.put(preparation_alloc, timestamp_key, {}) catch |err| {
+                            preparation_alloc.free(timestamp_key);
+                            return err;
+                        };
+                    }
+                    var retained: usize = 0;
+                    for (write_buffers.store_writes.items) |write| {
+                        if (skipped.contains(write.key)) continue;
+                        write_buffers.store_writes.items[retained] = write;
+                        retained += 1;
+                    }
+                    write_buffers.store_writes.shrinkRetainingCapacity(retained);
+                    for (write_buffers.timestamp_writes.items) |write| {
+                        if (!skipped.contains(write.key)) try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, write);
+                    }
+                }
+            }
             // Scoped restore artifacts share the normal presence, source-index,
             // target-cardinality and journal transaction; extra control writes are
             // appended too late in the pipeline for those derived invariants.
@@ -2650,7 +2743,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Producer admission is independent of the replay representation.
             // A write/propose gate commits prepared effects with the usual thin
             // journal instead of constructing a vector-bearing derived batch.
-            const prepare_generated = !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments;
+            // Artifact seeds are accepted in producer preparation, which needs no
+            // inference for the seeded outputs; their effects then commit with
+            // the source like any prepared producer result.
+            const carries_artifact_seeds = S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row| {
+                if (row.artifact_seeds_json != null) break true;
+            } else false;
+            const prepare_generated = !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds or opts.seed_plan != null;
 
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
             defer precomputed_generated.deinit(preparation_alloc);
@@ -2689,10 +2788,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     precomputed_generated = preparation.document_generated.?;
                     preparation.document_generated = null;
                 } else if (decoded_prepared) |packet| {
-                    // Durable transaction resolution may deliberately bypass
-                    // current-generation speculative preparation. It must still
-                    // consume the frozen effects, never invoke a producer.
-                    precomputed_generated = try restorePreparedEnrichments(preparation_alloc, packet.value);
+                    if (packet.value.mode == .seeds and opts.transaction_resolution == null) {
+                        // The leader's seed preparation: apply its accepted
+                        // output; this replica's embedder is never consulted.
+                        var plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
+                        defer plan.release();
+                        precomputed_generated = try restoreSeedPreparation(preparation_alloc, effective_req, plan.plan(), packet.value);
+                    } else {
+                        // Durable transaction resolution may deliberately bypass
+                        // current-generation speculative preparation. It must still
+                        // consume the frozen effects, never invoke a producer.
+                        precomputed_generated = try restorePreparedEnrichments(preparation_alloc, packet.value);
+                    }
                 } else {
                     precomputed_generated = try prepareGeneratedEnrichments(
                         self,
@@ -2707,6 +2814,38 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     );
                 }
 
+                if (opts.seed_preparation) |capture| {
+                    // The packet is this exact prepared write; nothing is
+                    // staged or committed here.
+                    defer {
+                        S.ownerField(self, "core").*.unlockApply();
+                        apply_mutex_held = false;
+                    }
+                    var plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
+                    defer plan.release();
+                    const seed_only = try @import("artifact_seeds.zig").seedOnlyDocumentsAlloc(preparation_alloc, req);
+                    defer preparation_alloc.free(seed_only);
+                    try captureSeedPreparation(self, capture, effective_req, plan.plan(), &precomputed_generated, seed_only);
+                    return;
+                }
+                if (opts.seed_plan) |capture| {
+                    // Planning reports outcomes for the exact prepared write
+                    // and returns before anything is staged or committed.
+                    capture.json = try std.json.Stringify.valueAlloc(capture.alloc, .{ .seeds = precomputed_generated.seed_outcomes }, .{ .emit_null_optional_fields = false });
+                    S.ownerField(self, "core").*.unlockApply();
+                    apply_mutex_held = false;
+                    return;
+                }
+                // Under `keep` a differing seed is never applied and never
+                // dropped silently: preparation kept the accepted output and
+                // the item reports `conflict` (with the existing origin) to
+                // the caller collecting outcomes; the rest of the write
+                // commits. A transaction's resolution reports to no caller.
+                if (opts.transaction_resolution == null) if (opts.seed_report) |capture| if (precomputed_generated.seed_outcomes.len > 0) {
+                    if (capture.json) |previous| capture.alloc.free(previous);
+                    capture.json = null;
+                    capture.json = try std.json.Stringify.valueAlloc(capture.alloc, precomputed_generated.seed_outcomes, .{ .emit_null_optional_fields = false });
+                };
                 if (opts.transaction_resolution != null) if (decoded_prepared) |packet| {
                     var plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
                     defer plan.release();
@@ -2921,11 +3060,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 ));
             const sequence = if (elide_semantic_noop_replay)
                 S.ownerField(self, "core").*.nextDerivedSequence()
+            else if (opts.dag_source_preview != null)
+                S.ownerField(self, "core").*.nextDerivedAppendSequence()
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;
-            if (opts.force_generated_artifact_names.len != 0) {
+            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or (decoded_prepared != null and decoded_prepared.?.value.mode == .seeds)) {
                 for (precomputed_generated.artifact_writes) |write| {
+                    const records = @import("artifact_seed_chunks.zig");
+                    if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);
                     if (!internal_keys.isAssetReprocessReceiptKey(write.key)) continue;
                     try @import("artifact_reprocess_intent.zig").stampReceipt(@constCast(write.value), sequence);
                     staged_reprocess_sequence = sequence;
@@ -3329,6 +3472,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var ordered_artifact_value: ?[]u8 = null;
             defer if (ordered_artifact_value) |value| S.ownerField(self, "alloc").*.free(value);
             if (req.artifact_catalog) |command| {
+                if (command.dag_activations != null) return error.InvalidArtifactCatalogCommand;
                 const entry = opts.ordered_apply_receipt orelse return error.InvalidArtifactCatalogCommand;
                 var read = try S.ownerField(self, "core").*.store.beginReadTxn();
                 defer read.abort();
@@ -3646,6 +3790,34 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.delete_keys.appendSlice(S.ownerField(self, "alloc").*, effects.deletes);
             }
             try write_buffers.delete_keys.appendSlice(S.ownerField(self, "alloc").*, write_buffers.identity_visibility_deletes.items);
+
+            if (opts.dag_source_preview) |preview| {
+                const resolution = opts.transaction_resolution orelse return error.InvalidBatchRequest;
+                if (resolution.status != .committed or preview.result.* != null) return error.InvalidBatchRequest;
+                if (preview.ordered_receipt) |identity| {
+                    switch (try orderedApplyDisposition(try readOrderedApplyReceipt(preview.scratch, S.ownerField(self, "core").*.store), identity)) {
+                        .already_applied => {
+                            preview.already_applied.* = true;
+                            return;
+                        },
+                        .apply => {},
+                    }
+                }
+                const source = try S.ownerField(self, "core").*.store.previewDagSourceImage(
+                    preview.scratch,
+                    resolution.txn_id,
+                    write_buffers.store_writes.items,
+                    write_buffers.delete_keys.items,
+                    preview.budget,
+                );
+                var manager = try S.ownerField(self, "core").*.initTxnManager();
+                defer manager.deinit();
+                var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+                const marker = if (preview.ordered_receipt) |identity| orderedApplyReceiptWrite(identity, &marker_bytes) else null;
+                try manager.sealDagSource(source, resolution.expected_intent_revision, marker, preview.owner);
+                preview.result.* = source;
+                return;
+            }
 
             // A synchronous hot-standby append can fail after the local transaction commit.
             // Persist the exact committed payloads in the same backend batch so an
@@ -4622,6 +4794,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .{
                         .external_decision_owner = resolution.external_decision_owner,
                         .replication_resolution = resolution.replication_resolution,
+                        .dag_source_acceptances = resolution.dag_source_acceptances,
                         .publication_ordered_position = if (opts.ordered_apply_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                         .source_purpose = resolution.source_purpose,
                         .source_scope = resolution.source_scope,
@@ -4635,6 +4808,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .prepared_graph_effects_checked = resolution.prepared_graph_effects_checked,
                         .known_intent_keys = resolution.intent_keys,
                         .skip_all_intent_application = relationalColumns(self) != null,
+                        .skip_intent_keys = artifact_only.items,
                         .completion_writes = if (ordered_apply_receipt_write) |write| if (resolution.legacy_outcome_write) |outcome| &.{ write, outcome } else &.{write} else &.{},
                         .resolved_participant = resolution.resolved_participant,
                     },
@@ -5672,6 +5846,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         pub fn isProtectedIntegrityKey(key: []const u8) bool {
+            if (transactions_mod.isDagAuthorityKey(key)) return true;
             if (@import("../source_admission.zig").isProtectedKey(key)) return true;
             if (std.mem.startsWith(u8, key, @import("../source_checkpoint.zig").prefix)) return true;
             if (@import("../artifact_footprint.zig").isKey(key)) return true;
@@ -6020,11 +6195,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             owner: transactions_mod.ExternalDecisionOwner,
             replication: ?transactions_mod.ReplicationOrderedPhase,
             completion_owner: ?@import("../transaction_completion.zig").RoutedOwner,
+            dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance,
         ) !void {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication, dag_source_acceptances, null) catch |err| return preparation.mapError(err);
         }
 
         pub fn resolveTransactionIntentsPrepared(
@@ -6057,7 +6233,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             preparation: *PreparedRowAllocator,
             source_scope: ?@import("../source_scope.zig").Reference,
         ) !void {
-            return resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, preparation, source_scope, null, null, null, null);
+            return resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, preparation, source_scope, null, null, null, null, &.{}, null);
         }
 
         pub fn resolveClosedLegacyTerminalInternal(self: anytype, proof: transactions_mod.LegacyTerminalResolution, receipt: OrderedApplyReceipt, owner: @import("../transaction_completion.zig").RoutedOwner, outcome_write: docstore_mod.KVPair) !void {
@@ -6065,7 +6241,31 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null, &.{}, null) catch |err| return preparation.mapError(err);
+        }
+
+        pub fn sealPreparedTransactionDagSource(self: anytype, txn_id: transactions_mod.TxnId, commit_version: u64, scratch: Allocator, budget: *@import("../../graph/dag_validation.zig").Budget, ordered_receipt: ?OrderedApplyReceipt, owner: ?transactions_mod.ExternalDecisionOwner) !?@import("dag_graph_effects.zig").PreparedSource {
+            if (ordered_receipt) |identity| {
+                switch (try orderedApplyDisposition(try readOrderedApplyReceipt(scratch, S.ownerField(self, "core").*.store), identity)) {
+                    .already_applied => return null,
+                    .apply => {},
+                }
+            }
+            var preparation: RequestPreparationContext = undefined;
+            preparation.init(self);
+            defer preparation.deinit();
+            var already_applied = false;
+            var packet: ?@import("dag_graph_effects.zig").PreparedSource = null;
+            try resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, .committed, commit_version, .write, .none, null, null, null, null, &preparation.guard, null, null, null, null, null, &.{}, .{
+                .owner = owner,
+                .ordered_receipt = ordered_receipt,
+                .already_applied = &already_applied,
+                .scratch = scratch,
+                .budget = budget,
+                .result = &packet,
+            });
+            if (already_applied) return null;
+            return packet orelse error.GraphConstraintNotReady;
         }
 
         fn resolveTransactionIntentsPreparedScopedWithLegacy(
@@ -6085,6 +6285,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             legacy_outcome_write: ?docstore_mod.KVPair,
             external_decision_owner: ?transactions_mod.ExternalDecisionOwner,
             replication_resolution: ?transactions_mod.ReplicationOrderedPhase,
+            dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance,
+            dag_source_preview: ?execution_resources.DagSourcePreview,
         ) !void {
             const alloc = preparation.allocator();
             // Ordered apply must never await work whose publication needs a
@@ -6101,6 +6303,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (!bypass_replication_write_gate) try self.enforceReplicationWriteGate();
             if (mirror_scoped_restore) try self.flushDurableReplicationOutboxes();
             if (status != .committed) {
+                if (dag_source_preview != null) return error.InvalidBatchRequest;
                 try self.lockApplyForPortableRuntime();
                 defer S.ownerField(self, "core").*.unlockApply();
                 var marker_value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
@@ -6118,6 +6321,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .{
                         .external_decision_owner = external_decision_owner,
                         .replication_resolution = replication_resolution,
+                        .dag_source_acceptances = dag_source_acceptances,
                         .publication_ordered_position = if (ordered_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                         .source_purpose = source_purpose,
                         .source_scope = source_scope,
@@ -6151,6 +6355,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (intents.writes, 0..) |write, i| intent_keys[i] = write.key;
                 for (intents.deletes, 0..) |key, i| intent_keys[intents.writes.len + i] = key;
                 if (intents.writes.len == 0 and intents.deletes.len == 0) {
+                    if (dag_source_preview != null) return error.GraphConstraintNotReady;
                     try self.lockApplyForPortableRuntime();
                     if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) {
                         S.ownerField(self, "core").*.unlockApply();
@@ -6181,6 +6386,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .{
                             .external_decision_owner = external_decision_owner,
                             .replication_resolution = replication_resolution,
+                            .dag_source_acceptances = dag_source_acceptances,
                             .publication_ordered_position = if (ordered_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                             .source_purpose = source_purpose,
                             .source_scope = source_scope,
@@ -6245,7 +6451,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .deletes = graph_batch.deletes,
                     .graph_writes = graph_writes.items,
                     .graph_deletes = graph_deletes.items,
-                    .commit_requires = if (intents.prepared_enrichments_json != null) .direct_enrichments else null,
+                    .commit_requires = if (intents.prepared_enrichments_json) |json| if (@import("artifact_seeds.zig").seedsPacket(json)) null else .direct_enrichments else null,
                     .prepared_enrichments_json = intents.prepared_enrichments_json,
                     .timestamp_ns = commit_version,
                     .document_version_scheme = if (intents.document_revisions) .revision_v1 else .legacy,
@@ -6260,11 +6466,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .source_producer = if (intents.ordinary_producer) .ordinary else if (intents.legacy_producer) .legacy_cdc else .unlabelled,
                     .durable_rows = &durable_rows,
                     .prepared_graph_indexes = required_graph_indexes,
+                    .dag_source_preview = dag_source_preview,
                     .transaction_resolution = .{
                         .prepared_graph_effects_checked = true,
                         .document_revision_references = intents.document_revision_references,
                         .external_decision_owner = external_decision_owner,
                         .replication_resolution = replication_resolution,
+                        .dag_source_acceptances = dag_source_acceptances,
                         .legacy_terminal = legacy_terminal,
                         .legacy_outcome_write = legacy_outcome_write,
                         .source_purpose = source_purpose,

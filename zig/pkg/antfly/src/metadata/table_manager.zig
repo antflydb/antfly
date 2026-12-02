@@ -2434,6 +2434,27 @@ fn freeOwnedOptional(alloc: std.mem.Allocator, value: ?[]const u8) void {
 
 pub const cloneTable = @import("antfly_local_sources").metadata_local_catalog.cloneTable;
 
+pub fn indexSetDeclaresDag(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {
+    // Normalized catalog JSON stores these literals unescaped. Also inspect
+    // escaped input so older catalog records can carry equivalent spellings.
+    if (std.mem.indexOf(u8, indexes_json, "\"dag\"") == null and
+        std.mem.indexOfScalar(u8, indexes_json, '\\') == null) return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    for (parsed.value.object.values()) |index| {
+        if (@import("antfly_local_sources").api_index_metadata.declaresDag(index)) return true;
+    }
+    return false;
+}
+
+pub fn tableRoutingHasDag(alloc: std.mem.Allocator, record: TableRecord) !bool {
+    return record.routing_has_dag or try indexSetDeclaresDag(alloc, if (record.query_indexes_json.len != 0) record.query_indexes_json else record.indexes_json);
+}
+
 pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRecord {
     const name = try alloc.dupe(u8, record.name);
     errdefer alloc.free(name);
@@ -2458,6 +2479,7 @@ pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRe
         .storage = record.storage,
         .object_storage_generation = record.object_storage_generation,
         .object_storage_identity = record.object_storage_identity,
+        .routing_has_dag = try tableRoutingHasDag(alloc, record),
         .routing_storage_binding = @import("antfly_local_sources").common_topology_records.tableStorageBinding(record),
         .table_id = record.table_id,
         .name = name,
@@ -2582,6 +2604,23 @@ fn rangeMatchesTransitionIdentity(
 
 pub fn freeRange(alloc: std.mem.Allocator, record: RangeRecord) void {
     @import("restore_provisioning_contract.zig").freeRange(alloc, record);
+}
+
+test "compact routing retains only the DAG declaration hint" {
+    const a = std.testing.allocator;
+    const table = try cloneRoutingTable(a, .{
+        .table_id = 7,
+        .name = "docs",
+        .indexes_json = "{\"taxonomy\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"broader\",\"topology\":\"dag\"}]}}",
+    });
+    defer freeTable(a, table);
+    try std.testing.expect(table.routing_has_dag);
+    try std.testing.expectEqualStrings("", table.indexes_json);
+    const compact = try cloneCompactRoutingTable(a, table);
+    defer freeTable(a, compact);
+    try std.testing.expect(compact.routing_has_dag);
+
+    try std.testing.expect(!try indexSetDeclaresDag(a, "{\"g\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"dag\",\"topology\":\"tree\"}]}}"));
 }
 
 test "routing clones exclude operational and schema payloads" {

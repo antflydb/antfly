@@ -124,7 +124,7 @@ Research and retrieval jobs run without a live request when Antfly can rebuild t
 - **Expiry.** Expired agent rows (records and result chunks) are deleted while the leader sweeps the due
   index, with the `remove_job_state_if_matches` metadata command. It removes only inactive `documents/`
   rows whose hash still matches, so owner quotas never change, and it is admitted only once every metadata
-  voter advertises `job_state_delete_version` (263). Until then the leader pushes the row's next
+  voter advertises `job_state_delete_version` (264). Until then the leader pushes the row's next
   maintenance check out by an hour instead of writing anything else. Retired document runs use the same
   command: after retention ends their artifacts are swept every minute, and once
   the two-hour quarantine ends the collector fences earlier uploads at the artifact store. An empty

@@ -265,19 +265,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const PageRenderExecutor = @import("antfly_pdf").PageRenderExecutor;
         pub const RenderResolutionPolicy = @import("antfly_pdf").RenderResolutionPolicy;
         pub const RenderScratchGrowth = @import("antfly_pdf").RenderScratchGrowth;
-        pub const PageRenderRequest = struct {
-            page_number: usize,
-            sampling: @import("antfly_pdf").ImageSamplingPolicy = .auto,
-            requested_dpi: u16 = 150,
-            resolution_policy: RenderResolutionPolicy = .requested_dpi,
-            max_pixels: u64 = 40_000_000,
-            max_dimension: u32 = 4096,
-            preferred_width: ?u32 = null,
-            preferred_height: ?u32 = null,
-            max_output_bytes: ?usize = null,
-            min_output_dimension: u32 = 1,
-            max_output_attempts: u8 = 8,
-        };
+        pub const PageRenderRequest = @import("antfly_pdf").PageRenderRequest;
         pub const PageRenderGeometry = struct {
             effective_dpi: u16,
             width: u32,
@@ -323,7 +311,8 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const default_render_bytes_per_pixel_reserve: usize = 12;
         pub const PageRenderResult = struct {
             page_number: usize,
-            rendered: ?RenderedPagePng = null,
+            max_output_bytes: ?usize = null,
+            rendered: ?@import("antfly_pdf").RenderedPageImage = null,
             failure: ?anyerror = null,
             render_elapsed_ns: u64 = 0,
             pub fn deinit(self: *@This(), alloc: Allocator) void {
@@ -343,7 +332,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
 
             pub fn deinit(self: *RenderedPageBatch, alloc: Allocator) void {
                 for (self.results) |result| {
-                    if (result.rendered) |rendered| alloc.free(rendered.png);
+                    if (result.rendered) |rendered| alloc.free(rendered.encoded);
                 }
                 alloc.free(self.results);
                 self.* = undefined;
@@ -1267,6 +1256,8 @@ pub const Unit = struct {
     ocr_rendered_height: ?u32 = null,
     ocr_rendered_bytes: ?u64 = null,
     ocr_failure_stage: ?[]u8 = null,
+    reader_model: ?[]u8 = null,
+    reader_revision: ?[]u8 = null,
     ocr_failure_retryable: ?bool = null,
     ocr_trigger_reasons: ?[]u8 = null,
     ocr_embedded_quality: ?[]u8 = null,
@@ -1301,6 +1292,8 @@ pub const Unit = struct {
         if (self.ocr_embedded_quality) |value| alloc.free(value);
         if (self.ocr_output_quality) |value| alloc.free(value);
         if (self.ocr_failure_stage) |value| alloc.free(value);
+        if (self.reader_model) |value| alloc.free(value);
+        if (self.reader_revision) |value| alloc.free(value);
         if (self.page_label) |value| alloc.free(value);
         if (self.text_regions.len > 0) alloc.free(self.text_regions);
         if (self.text_blocks.len > 0) alloc.free(self.text_blocks);
@@ -1390,6 +1383,7 @@ pub const Result = struct {
     retryable_incomplete_unit_count: usize = 0,
     /// Complete aggregate; diagnostics below may be bounded to a sample.
     ocr_retryable_failed_count: usize = 0,
+    retryable_unit_error: ?[]const u8 = null,
     ocr_failed_page_numbers: []const u32 = &.{},
     /// Borrowed failure summaries used while serializing the public raw
     /// manifest. The page units remain the owning source of these strings.
@@ -1525,6 +1519,8 @@ test "document extraction parses explicit render resolution policy" {
     var adaptive = try parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"model_input\"}}}");
     defer adaptive.deinit(std.testing.allocator);
     try std.testing.expectEqual(pdf.RenderResolutionPolicy.model_input, adaptive.ocr_render_resolution);
+    try std.testing.expectEqual(@as(u16, 3), renderPolicy(adaptive).version);
+    try std.testing.expectEqual(@as(u16, 3), renderPolicy(default_config).version);
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"automatic\"}}}"));
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":123}}}"));
 }
@@ -2941,14 +2937,26 @@ pub fn verifyChecksumDigestHex(config: Config, digest_hex: []const u8) !void {
     }
 }
 
+/// Version of the PNG-only pixel preparation used by page embeddings.
+pub fn pngRenderPolicyVersion(config: Config) u16 {
+    return if (config.ocr_render_resolution == .model_input) 2 else 1;
+}
+
 pub fn renderPolicy(config: Config) pdf.RenderPolicy {
-    return .{ .sampling = config.ocr_render_sampling, .resolved_profile = config.ocr_render_sampling.profile(), .resolution = config.ocr_render_resolution };
+    return .{
+        // Either codec can now rescue a previously failed fixed-DPI page or
+        // preserve a larger model-input raster under the same wire cap.
+        .version = 3,
+        .sampling = config.ocr_render_sampling,
+        .resolved_profile = config.ocr_render_sampling.profile(),
+        .resolution = config.ocr_render_resolution,
+    };
 }
 
 pub fn hashRenderPolicy(hasher: *std.crypto.hash.sha2.Sha256, config: Config) void {
     if (!config.ocr_enabled) return;
     var version: [2]u8 = undefined;
-    std.mem.writeInt(u16, &version, (RenderPolicy{}).version, .big);
+    std.mem.writeInt(u16, &version, renderPolicy(config).version, .big);
     hashField(hasher, "ocr_render_policy_version", &version);
     hashField(hasher, "ocr_render_sampling", @tagName(config.ocr_render_sampling));
     hashField(hasher, "ocr_render_resolution", @tagName(config.ocr_render_resolution));
@@ -3389,6 +3397,26 @@ const NativeTextAssessment = struct {
     }
 };
 
+// Retain the native text and publish sparse table geometry only when every
+// non-text mark has been accounted for. A forced read and damaged or
+// unpositioned text still go through the configured reader.
+fn nativeEmptyGridTables(alloc: Allocator, parsed: *pdf.reader.Reader, page_num: usize, mode: OcrMode, quality: TextQuality, diagnostics: NativeTextDiagnostics, regions: []const TextRegion) !?[]u8 {
+    if (comptime !@hasDecl(pdf.reader.Reader, "emptyRuledGrid")) return null;
+    if (mode != .auto or !quality.too_short or quality.garbled or quality.font_corrupted or quality.replacement_corrupted or
+        !diagnostics.extraction_complete or diagnostics.outline_fallback or diagnostics.has_unrendered_annotations or !diagnostics.has_nontext_visual or
+        diagnostics.actual_text_incomplete or diagnostics.source_run_count != diagnostics.emitted_run_count or diagnostics.unaligned_runs != 0 or
+        diagnostics.outside_page_runs != 0 or diagnostics.invisible_runs != 0 or diagnostics.unsupported_ordering_runs != 0 or
+        (quality.non_whitespace_chars != 0 and regions.len == 0) or (quality.non_whitespace_chars == 0 and diagnostics.source_run_count != 0)) return null;
+    const grid = (parsed.emptyRuledGrid(page_num) catch |err| return parsed.cancellationProbe().classifyError(err)) orelse return null;
+    if (quality.non_whitespace_chars != grid.text_chars) return null;
+    const plate = grid.shape.placedBounds(grid.image_box);
+    for (regions) |region| {
+        const b = region.bbox;
+        if (!(b[0] < b[2] and b[1] < b[3]) or !(b[2] <= plate.min_x or b[0] >= plate.max_x or b[3] <= plate.min_y or b[1] >= plate.max_y)) return null;
+    }
+    return try std.json.Stringify.valueAlloc(alloc, [_]documents.types.Table{.{ .id = 0, .rows = grid.shape.rows, .columns = grid.shape.columns, .cells = &.{} }}, .{});
+}
+
 fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, decode_limits: pdf.reader.DecodeLimits) !Result {
     var parsed = try pdf.reader.Reader.initWithDecodeLimits(alloc, bytes, decode_limits);
     defer parsed.deinit();
@@ -3435,7 +3463,9 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
         errdefer if (unit_type) |value| alloc.free(value);
         const quality = native_quality;
-        const scanned_page = assessment.needs_ocr;
+        const native_tables = try nativeEmptyGridTables(alloc, &parsed, page_num, ocr_mode, quality, native_diagnostics, text_regions);
+        errdefer if (native_tables) |tables| alloc.free(tables);
+        const scanned_page = assessment.needs_ocr and native_tables == null;
         var method: ?[]u8 = try alloc.dupe(u8, if (scanned_page) "pdf_ocr_pending" else "pdf_text");
         errdefer if (method) |value| alloc.free(value);
         var extraction_status: ?[]u8 = if (scanned_page) try alloc.dupe(u8, "pending_ocr") else null;
@@ -3449,6 +3479,7 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
             .unit_type = unit_type.?,
             .text = text,
             .method = method.?,
+            .tables_json = native_tables,
             .native_text_quality = native_quality,
             .native_text_diagnostics = native_diagnostics,
             .extraction_status = extraction_status,
@@ -3629,7 +3660,9 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         const assessment = NativeTextAssessment.init(text, native_text, ocr_mode);
         const native_quality = assessment.quality;
         const quality = native_quality;
-        const scanned_page = assessment.needs_ocr;
+        var native_tables = try nativeEmptyGridTables(alloc, parsed, page_num, ocr_mode, quality, page.native_text_diagnostics, text_regions);
+        errdefer if (native_tables) |tables| alloc.free(tables);
+        const scanned_page = assessment.needs_ocr and native_tables == null;
         var unit_id: ?[]u8 = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{page_num});
         errdefer if (unit_id) |value| alloc.free(value);
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
@@ -3647,6 +3680,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
             .unit_type = unit_type.?,
             .text = text,
             .method = method.?,
+            .tables_json = native_tables,
             .native_text_quality = native_quality,
             .native_text_diagnostics = page.native_text_diagnostics,
             .extraction_status = extraction_status,
@@ -3663,6 +3697,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
             .char_start = char_start,
             .char_end = char_end,
         };
+        native_tables = null;
         unit_id = null;
         unit_type = null;
         method = null;
@@ -7351,7 +7386,7 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     defer config.deinit(a);
     const before = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
     defer a.free(before);
-    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}" }) |policy| {
+    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}", "{\"max_encoded_bytes_per_attachment\":1024}", "{\"max_encoded_bytes_per_attachment\":16777216}" }) |policy| {
         try applyExecutionPolicy(a, &config, policy);
         const after = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
         defer a.free(after);

@@ -15294,10 +15294,7 @@ pub const ProvisionedTableWriteSource = struct {
             leased.deinit(release_alloc);
         }
         const maintenance_table_name = if (leased.entry) |entry| entry.table_name else null;
-        const progressed = if (primary_only)
-            try leased.db.runPrimaryLsmMaintenanceStep()
-        else
-            try leased.db.runLsmMaintenanceStep();
+        const progressed = try leased.db.runScheduledLsmMaintenanceStep(primary_only);
         if (maintenance_table_name) |table_name| {
             const should_invalidate_read_cache = progressed or blk: {
                 const stats = leased.db.trySnapshotLsmMaintenanceStats() orelse break :blk false;
@@ -22970,7 +22967,7 @@ pub const ProvisionedTableWriteSource = struct {
 
         const table_req = tables[0];
         if (table_req.sql_persistence != null) return null;
-        if (table_req.range_guards.len != 0 or table_req.trigger_receipts.len != 0 or table_req.graph_preparation != null or table_req.graph_writes.len != 0 or table_req.graph_deletes.len != 0) return null;
+        if (table_req.dag_owners.len != 0 or table_req.range_guards.len != 0 or table_req.trigger_receipts.len != 0 or table_req.graph_preparation != null or table_req.graph_writes.len != 0 or table_req.graph_deletes.len != 0) return null;
         if (table_req.integrity.len != 0 or table_req.integrity_commands.len != 0 or table_req.relational_activation != null or table_req.relational_retirement != null or table_req.relational_index_maintenance != null or table_req.relational_schema_version != null or table_req.schema_version != null) return null;
         const has_mutations = table_req.writes.len != 0 or
             table_req.deletes.len != 0 or
@@ -23041,6 +23038,14 @@ pub const ProvisionedTableWriteSource = struct {
             error.InvalidArgument,
             error.InvalidGraphEdges,
             error.UnsupportedTransformOperation,
+            error.InvalidArtifactSeed,
+            error.UnknownArtifactSeed,
+            error.ArtifactSeedNotAccepted,
+            error.ArtifactSeedDocumentNotFound,
+            error.ArtifactSeedSourceBindingRequired,
+            error.ArtifactSeedConflict,
+            error.ArtifactSeedMissing,
+            error.ArtifactSeedSourceMismatch,
             => return error.InvalidBatchRequest,
             else => return err,
         };
@@ -23059,7 +23064,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (tables.len != 1) return null;
         const table_req = tables[0];
         if (table_req.sql_persistence != null) return null;
-        if (table_req.range_guards.len != 0 or table_req.trigger_receipts.len != 0 or table_req.graph_preparation != null or table_req.graph_writes.len != 0 or table_req.graph_deletes.len != 0) return null;
+        if (table_req.dag_owners.len != 0 or table_req.range_guards.len != 0 or table_req.trigger_receipts.len != 0 or table_req.graph_preparation != null or table_req.graph_writes.len != 0 or table_req.graph_deletes.len != 0) return null;
         if (table_req.predicates.len != 0 or table_req.integrity.len != 0 or table_req.integrity_commands.len != 0 or table_req.relational_activation != null or table_req.relational_retirement != null or table_req.relational_index_maintenance != null or table_req.relational_schema_version != null or table_req.schema_version != null) return null;
         // Keep ordinary single-owner transforms (including _edges projections) in
         // the existing atomic Raft batch. A coordinated vote requires protected
@@ -23110,6 +23115,7 @@ pub const ProvisionedTableWriteSource = struct {
         const batcher = self.raft_batcher orelse return null;
         const req: db_mod.types.BatchRequest = .{
             .source_producer = table_req.source_producer,
+            .seed_report = table_req.seed_report,
             .commit_requires = table_req.commit_requires,
             .writes = transactionWritesAsBatchWrites(table_req.writes),
             .deletes = table_req.deletes,
@@ -24124,7 +24130,7 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try ensurePreDecisionContextActive(context);
         try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), context.deadline_ns);
-        if (req.range_guards.len != 0 and context.route_fence == null) return error.CatalogRouteFenceRequired;
+        if ((req.range_guards.len != 0 or req.dag_domains.len != 0) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         var guarded_admission: ?RoutedWriteAdmission = null;
         defer if (guarded_admission) |*admission| admission.deinit();
         if (context.route_fence) |fence| {
@@ -27791,7 +27797,8 @@ pub const HostedProvisionedTableWriteSource = struct {
         // Keep the catalog fence and transaction mutation inside one root
         // writer lease. Split/merge cannot snapshot this root between the
         // epoch check and making the transaction durable.
-        if (req.range_guards.len != 0 and context.route_fence == null) return error.CatalogRouteFenceRequired;
+        const dag_prepare = if (req.transaction) |mutation| mutation == .prepare and mutation.prepare.dag_domains.len != 0 else false;
+        if ((req.range_guards.len != 0 or dag_prepare) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         if (context.route_fence) |fence| {
             if (fence.route.group_id != group_id or fence.topology_epoch != topology_epoch) return error.TopologyChanged;
             try table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
@@ -28968,7 +28975,7 @@ fn sleepStatelessBatchRetry(source: anytype, attempt: u8) !void {
 
 fn statelessBatchMayRetry(tables: []const distributed_txn.TableCommitRequest) bool {
     for (tables) |table| {
-        if (table.range_guards.len != 0) return false;
+        if (table.range_guards.len != 0 or table.dag_owners.len != 0) return false;
         if (table.predicates.len != 0 or table.integrity.len != 0 or table.integrity_commands.len != 0 or table.relational_activation != null or table.relational_retirement != null or table.relational_index_maintenance != null) return false;
     }
     return true;

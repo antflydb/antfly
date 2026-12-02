@@ -79992,7 +79992,7 @@ test "table retirement manifest captures self external FK and transitive view cl
     // This implementation test does not link the independent consumer facade.
     store.deinit();
     store_open = false;
-    const provider = @import("../../capi/server_owner.zig");
+    const provider = @import("antfly_source_root").antfly_sources.server_owner;
     const abi = provider.kernel_owner_abi;
     var handle: ?*anyopaque = null;
     try std.testing.expectEqual(abi.Status.ok, provider.metadataApplyStoreOpen(&.{ .root_dir = .fromSlice(root_path) }, &handle));

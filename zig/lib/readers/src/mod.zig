@@ -35,16 +35,21 @@ fn responseCapabilityStale(response: httpx.Response) bool {
 }
 
 fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
+    if (status == 429) return error.InferenceUpstreamRateLimited;
     if (status == 409 and capability_stale) return error.InferenceCapabilitiesStale;
-    return if (status == 408 or status == 409 or status == 425 or status == 429 or status >= 500)
+    return if (status == 408 or status == 409 or status == 425 or status >= 500)
         error.ReadTransientFailure
     else
         error.ReadRequestFailed;
 }
 
 fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, capability_stale: bool, body: []const u8) anyerror {
+    return readClassifiedHttpError(alloc, status, capability_stale, body, document_failure.capacityReason(alloc, status, body, retry_after_ms));
+}
+
+fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8, capacity: ?document_failure.CapacityReason) anyerror {
     if (status == 413) return error.ReaderRequestTooLarge;
-    if (document_failure.captureCapacityRefusal(alloc, status, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
+    if (capacity != null) return error.InferenceCapacityUnavailable;
     if (status == 400) {
         if (document_failure.recognized(alloc, body)) |failure| {
             if (failure.cause) |cause| switch (cause) {
@@ -64,16 +69,45 @@ pub fn recordAdmissionRetryAfter(response: httpx.Response, io: std.Io, retry_aft
 }
 
 fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) anyerror {
-    const cause = readAntflyHttpError(alloc, retry_after_ms, response.status.code, responseCapabilityStale(response), response.body orelse "");
-    if (cause == error.InferenceCapacityUnavailable) {
-        recordAdmissionRetryAfter(response, io, retry_after_ms);
-        if (response.headers.get("X-Request-ID")) |request_id| {
-            if (request_id.len != 32) return cause;
-            for (request_id) |byte| if (!std.ascii.isHex(byte)) return cause;
-            std.log.info("remote reader capacity refusal request_id={s}", .{request_id});
-        }
+    var delay: ?u64 = null;
+    const body = response.body orelse "";
+    const capacity = document_failure.capacityReason(alloc, response.status.code, body, &delay);
+    const cause = readClassifiedHttpError(alloc, response.status.code, responseCapabilityStale(response), body, capacity);
+    return reportReaderResponseError(response, io, retry_after_ms, cause, capacity, delay);
+}
+
+fn reportReaderResponseError(response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64, cause: anyerror, capacity: ?document_failure.CapacityReason, body_delay: ?u64) anyerror {
+    var delay = body_delay;
+    recordAdmissionRetryAfter(response, io, &delay);
+    if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited) {
+        if (retry_after_ms) |out| if (delay) |ms| {
+            out.* = @max(out.* orelse 0, ms);
+        };
     }
+    // Bodies, URLs and arbitrary header values may contain private input.
+    // Restrict correlation to the two ID formats used by hosted ingress.
+    std.log.info("remote reader failure status={d} cause={s} capacity_reason={s} request_id={s} retry_after_ms={?d}", .{
+        response.status.code, @errorName(cause), if (capacity) |reason| @tagName(reason) else "-", readerRequestId(response.headers.get("X-Request-ID")), delay,
+    });
     return cause;
+}
+
+fn readerRequestId(value: ?[]const u8) []const u8 {
+    const id = value orelse return "-";
+    if (id.len != 32 and id.len != 36) return "-";
+    for (id, 0..) |byte, i| {
+        if (id.len == 36 and (i == 8 or i == 13 or i == 18 or i == 23)) {
+            if (byte != '-') return "-";
+        } else if (!std.ascii.isHex(byte)) return "-";
+    }
+    return id;
+}
+
+test "reader logs only recognized request identifiers" {
+    for ([_][]const u8{ "12345678123456789abcdef012345678", "12345678-1234-5678-9abc-def012345678" }) |id|
+        try std.testing.expectEqualStrings(id, readerRequestId(id));
+    try std.testing.expectEqualStrings("-", readerRequestId("12345678123456789abcdef01234567\n"));
+    try std.testing.expectEqualStrings("-", readerRequestId(null));
 }
 
 test "reader preserves native OCR truncation across HTTP without accepting arbitrary errors" {
@@ -90,7 +124,7 @@ test "reader preserves native OCR truncation across HTTP without accepting arbit
 }
 
 test "reader classifies retryable HTTP statuses" {
-    try std.testing.expect(readHttpStatusError(429, false) == error.ReadTransientFailure);
+    try std.testing.expect(readHttpStatusError(429, false) == error.InferenceUpstreamRateLimited);
     try std.testing.expect(readHttpStatusError(503, false) == error.ReadTransientFailure);
     try std.testing.expect(readHttpStatusError(400, false) == error.ReadRequestFailed);
     try std.testing.expect(readHttpStatusError(409, false) == error.ReadTransientFailure);
@@ -554,7 +588,7 @@ fn deinitConfigValue(alloc: Allocator, cfg: Config) void {
 }
 
 pub const RemoteOptions = struct {
-    /// Borrowed for this invocation. Receives the longest authenticated provider admission delay.
+    /// Borrowed for this invocation. Receives the longest provider admission or rate-limit delay.
     retry_after_ms: ?*?u64 = null,
     image_first: bool = false,
     json_size_hint: ?usize = null,
@@ -756,7 +790,7 @@ fn encodeReadRequestSized(alloc: Allocator, request: inference_api.ReadRequest, 
 }
 
 const AntflyReaderState = struct {
-    /// Borrowed for this invocation. Receives the longest authenticated provider admission delay.
+    /// Borrowed for this invocation. Receives the longest provider admission or rate-limit delay.
     retry_after_ms: ?*?u64 = null,
     alloc: Allocator,
     http: *httpx.Client,
@@ -1249,7 +1283,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .cookies_enabled = false,
             });
             defer resp.deinit();
-            if (!resp.ok()) return readHttpStatusError(resp.status.code, responseCapabilityStale(resp));
+            if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
             const response_body = resp.body orelse return error.EmptyResponse;
             var batch = try hosted.chat(alloc, response_body);
             batch.response_body_bytes = response_body.len;
@@ -1300,7 +1334,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .cookies_enabled = false,
             });
             defer resp.deinit();
-            if (!resp.ok()) return readHttpStatusError(resp.status.code, responseCapabilityStale(resp));
+            if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
             const response_body = resp.body orelse return error.EmptyResponse;
             var batch = try hosted.vertex(alloc, response_body);
             batch.response_body_bytes = response_body.len;
@@ -2064,7 +2098,7 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
         }
     };
     for ([_]Provider{ .cloudflare, .openai, .vertex }) |provider| {
-        for (0..4) |mode| {
+        for (0..5) |mode| {
             const body: []const u8 = if (provider == .vertex) switch (mode) {
                 0 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Receipt \"},{\"text\":\"12.50\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2,\"totalTokenCount\":9}}",
                 1 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"MAX_TOKENS\"}]}",
@@ -2081,7 +2115,7 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 .method = .POST,
                 .path = path,
                 .assert_request = if (provider == .openai) ImageOnly.inspect else null,
-                .respond = .{ .body = body },
+                .respond = .{ .status = if (mode == 4) 429 else 200, .body = body, .headers = &.{.{ .name = "Retry-After", .value = "12" }} },
             }});
             defer server.deinit();
             var group = std.Io.Group.init;
@@ -2108,6 +2142,10 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 // Hitting max_tokens alone never establishes truncation.
                 try std.testing.expectEqual(@as(usize, 2), result.items[0].completion_tokens.?);
                 try std.testing.expectEqual(@as(i64, 9), result.usage.?.total_tokens);
+            } else if (mode == 4) {
+                var delay: ?u64 = null;
+                try std.testing.expectError(error.InferenceUpstreamRateLimited, readWithConfigReported(a, &client, cfg, request, .{ .retry_after_ms = &delay }));
+                try std.testing.expectEqual(@as(?u64, 12_000), delay);
             } else {
                 const reader = try initReader(a, &client, cfg);
                 defer reader.deinit();
@@ -2240,4 +2278,7 @@ test "weighted HTTP admission preserves Retry-After only for the refused invocat
     delay = null;
     try std.testing.expectEqual(error.ReadTransientFailure, readAntflyResponseError(a, response, std.testing.io, &delay));
     try std.testing.expectEqual(@as(?u64, null), delay);
+    response.status.code = 429;
+    try std.testing.expectEqual(error.InferenceUpstreamRateLimited, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, 12000), delay);
 }

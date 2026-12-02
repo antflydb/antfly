@@ -594,11 +594,17 @@ pub const RemoteOptions = struct {
     /// Trusted caller-owned recording already resolved under the document source
     /// policy. Borrowed only for this invocation; never parsed from provider JSON.
     resolved_audio: ?[]const u8 = null,
+    /// Encoded attachment bound for routes that resolve audio for upload.
+    max_encoded_bytes_per_attachment: ?usize = null,
     /// MIME evidence for a borrowed recording, used by framed transports.
     resolved_audio_content_type: ?[]const u8 = null,
     source_table: []const u8 = "",
     timeout_ms: ?u64 = null,
     cancellation: ?httpx.CancellationToken = null,
+
+    fn checkEncodedAttachment(self: @This(), size: usize) !void {
+        if (self.max_encoded_bytes_per_attachment) |cap| if (size > cap) return error.EncodedAttachmentTooLarge;
+    }
 };
 
 fn initTranscriber(alloc: Allocator, http: *httpx.Client, cfg: Config) !Transcriber {
@@ -669,6 +675,7 @@ const AppleTranscriberState = struct {
             };
             break :blk downloaded.?.data;
         };
+        try state.options.checkEncodedAttachment(audio_bytes.len);
         const remaining_ms = if (state.options.timeout_ms) |ms| blk: {
             if (ms == 0) break :blk ms;
             const deadline = started +| (ms *| std.time.ns_per_ms);
@@ -2171,11 +2178,17 @@ fn resolveAudioContentWithContext(a: Allocator, io: std.Io, url: []const u8, max
     try control.check();
     if (options.resolved_audio) |bytes| {
         if (bytes.len > effectiveMaxDownloadBytes(max_bytes)) return error.ResponseTooLarge;
+        try options.checkEncodedAttachment(bytes.len);
         return .{ .borrowed = bytes };
     }
-    if (scraping.data_uri.hasScheme(url)) return .{ .owned = try resolveAudioContentAlloc(a, url, max_bytes) };
     const security = remoteFetchSecurity(max_bytes);
-    return .{ .owned = try scraping.downloadContentAllocWithContext(a, .{ .io = io, .timeout_ms = try control.remainingTimeoutMs(), .cancellation = if (options.cancellation) |token| scraping.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null }, url, &security, null) };
+    var content = if (scraping.data_uri.hasScheme(url))
+        try resolveAudioContentAlloc(a, url, max_bytes)
+    else
+        try scraping.downloadContentAllocWithContext(a, .{ .io = io, .timeout_ms = try control.remainingTimeoutMs(), .cancellation = if (options.cancellation) |token| scraping.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null }, url, &security, null);
+    errdefer content.deinit(a);
+    try options.checkEncodedAttachment(content.data.len);
+    return .{ .owned = content };
 }
 
 fn resolveAudioInputAlloc(alloc: Allocator, url: []const u8, max_download_bytes: ?usize) ![]u8 {
@@ -2892,6 +2905,8 @@ test "audio read resolved recording is borrowed with constant memory and keeps l
     // Caller ownership survives provider cleanup, including writable storage.
     recording[0] = 42;
     try std.testing.expectEqual(@as(u8, 42), recording[0]);
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, resolveAudioContentWithContext(bounded.allocator(), std.testing.io, "unused", null, .{ .resolved_audio = recording, .max_encoded_bytes_per_attachment = recording.len - 1 }, .{}));
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, resolveAudioContentWithContext(std.testing.allocator, std.testing.io, "data:audio/wav;base64,ZmFrZQ==", null, .{ .max_encoded_bytes_per_attachment = 3 }, .{}));
     try std.testing.expectError(error.ResponseTooLarge, resolveAudioContentWithContext(bounded.allocator(), std.testing.io, "unused", recording.len - 1, .{ .resolved_audio = recording }, .{}));
     const Cancel = struct {
         fn check(_: *const anyopaque) bool {

@@ -166,7 +166,7 @@ export default {
       const rootHint=result.__metadata_hint;delete result.__metadata_hint;
       if(args.op==="mutate"&&env.METADATA_COMMIT_HINTS==="true"&&env.LOCAL_METADATA_READS==="true"&&env.DIRECT_READS==="true"&&env.SPLIT_RUNTIME==="true"&&!env.__ANTFLY_PHYSICAL_EPOCH&&rootHint)try{enableAppReads();directReadViews.get(env)?.offerRootHint(rootHint);}catch(error){console.error("Antfly metadata hint deferred",String(error));}
       const publication=result.__publication;delete result.__publication;
-      if ((args.op === "mutate" && result.committed) || (args.op === "publish" && result.has_more) || (args.op === "enrich" && (result.wal_appends || result.yielded))) {
+      if ((args.op === "mutate" && result.committed) || (args.op === "publish" && result.has_more) || (args.op === "enrich" && (result.wal_appends || result.yielded || result.scan_has_more))) {
         if(args.op==="mutate"&&env.COORDINATOR_BACKEND==="r2"&&publication&&ctx?.waitUntil){
           // The native commit already reserved the durable outbox. Queue
           // delivery is repairable and does not belong on the mutation ACK.
@@ -228,11 +228,20 @@ export default {
           if (!await enqueue(env,"publish",publication)) throw new Error("maintenance queue is not configured");
         } else if (publication && (await takeRpcData(stub.finishPublication(publication,result.wal_end_lsn))).has_more) {
           if(!await enqueue(env,"publish",publication))throw new Error("maintenance queue is not configured");
-        } else if (env.EMBEDDING_MODEL) {
-          const enriched = await run(env, {op: "enrich"});
-          // A bounded scan may checkpoint before reaching a pending document.
-          // Continue from that checkpoint even when this scan appended nothing.
-          const pending = enriched.wal_appends || BigInt((await run(env, {op: "status"})).pending_embeddings ?? "0") > 0n;
+        } else {
+          let pending = false;
+          if (env.EMBEDDING_MODEL) {
+            const enriched = await run(env, {op: "enrich"});
+            // A bounded scan may checkpoint before reaching a pending document.
+            // Continue from that checkpoint even when this scan appended nothing.
+            pending = enriched.wal_appends || BigInt((await run(env, {op: "status"})).pending_embeddings ?? "0") > 0n;
+          }
+          // Named enrichments (#1791) run after built-in embeddings; a table
+          // without declarations reports itself idle.
+          if (!pending && env.NAMED_ENRICHMENTS === "true") {
+            const named = await run(env, {op: "enrich", named_enrichment: true});
+            pending = Boolean(named.wal_appends || named.yielded || named.scan_has_more);
+          }
           if (pending && !await enqueue(env,"publish",undefined,0,undefined,true)) throw new Error("maintenance queue is not configured");
         }
         message.ack();

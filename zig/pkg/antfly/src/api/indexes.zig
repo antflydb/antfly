@@ -181,6 +181,16 @@ fn storedIndexConfigForMutationAlloc(
         return try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(requested, .{})});
     }
     if (existing) |current| {
+        if (@import("antfly_local_sources").api_index_metadata.declaresDag(requested)) {
+            const old = try table_index_config.extractIndexConfigJson(alloc, index_name, current);
+            defer alloc.free(old);
+            const next = try table_index_config.extractIndexConfigJson(alloc, index_name, requested);
+            defer alloc.free(next);
+            if (try @import("antfly_local_sources").api_index_metadata.isDagPromotion(alloc, old, next)) {
+                const generation = coverage_policy_mod.incarnation(current) orelse internal_keys.derivedCoverageGeneration(old);
+                return coverage_policy_mod.withIncarnationAlloc(alloc, requested, generation);
+            }
+        }
         if (coverage_policy_mod.incarnation(current)) |current_incarnation| {
             const exact_match = try equivalentIndexConfigValues(alloc, index_name, current, requested);
             const output_match = if (exact_match)
@@ -368,6 +378,23 @@ pub fn addEnrichmentToTableIndexesJson(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
+    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    alloc.free(admitted.enrichment_json);
+    return admitted.indexes_json;
+}
+
+pub const AdmittedEnrichment = struct {
+    indexes_json: []u8,
+    enrichment_json: []u8,
+};
+
+pub fn addEnrichmentWithProviderBinding(
+    alloc: std.mem.Allocator,
+    current_indexes_json: []const u8,
+    enrichment_name: []const u8,
+    enrichment_json: []const u8,
+    binding: ?@import("httpx").EquivalentRoute,
+) !AdmittedEnrichment {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
     try validateEnrichmentConfigName(alloc, enrichment_name, enrichment_json);
@@ -386,8 +413,11 @@ pub fn addEnrichmentToTableIndexesJson(
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
     defer if (inherited_producer) |value| alloc.free(value);
     if (inherited_producer) |value| try config.value.object.put(config.arena.allocator(), "producer_json", .{ .string = value });
+    if (binding) |b| try @import("enrichment_catalog_update.zig").reuseProducer(config.arena.allocator(), root, enrichment_name, &config.value, .{ .logical = b.logical, .transport = b.transport });
     _ = @import("enrichment_catalog_update.zig").replaceInline(root, enrichment_name, config.value);
 
+    const admitted_json = try std.json.Stringify.valueAlloc(alloc, config.value, .{});
+    errdefer alloc.free(admitted_json);
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -403,7 +433,7 @@ pub fn addEnrichmentToTableIndexesJson(
             wrote_enrichments = true;
             try appendJsonString(alloc, &out, "enrichments");
             try out.append(alloc, ':');
-            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, config.value);
+            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, admitted_json);
             continue;
         }
 
@@ -416,12 +446,12 @@ pub fn addEnrichmentToTableIndexesJson(
         if (!first) try out.append(alloc, ',');
         try appendJsonString(alloc, &out, "enrichments");
         try out.appendSlice(alloc, ":[");
-        try appendJsonValue(alloc, &out, config.value);
+        try out.appendSlice(alloc, admitted_json);
         try out.append(alloc, ']');
     }
 
     try out.append(alloc, '}');
-    return try out.toOwnedSlice(alloc);
+    return .{ .indexes_json = try out.toOwnedSlice(alloc), .enrichment_json = admitted_json };
 }
 
 pub fn removeEnrichmentFromTableIndexesJson(
@@ -842,6 +872,33 @@ pub fn encodeIndexList(
     table_name: []const u8,
     local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
 ) !?[]u8 {
+    return encodeIndexListWithDagStatus(alloc, snapshot, table_name, local_statuses, null);
+}
+
+/// Capture the same metadata generation used to render each index. The
+/// request arena owns these copies after the parsed catalog is released.
+pub const DagStatusQueries = struct {
+    arena: std.mem.Allocator,
+    bytes: usize = 0,
+    items: std.ArrayList(@import("antfly_local_sources").storage_db_dag_activation_contract.IndexStatusRequest) = .empty,
+
+    fn collect(self: *DagStatusQueries, table_id: u64, name: []const u8, config: std.json.Value, identity: IndexRuntimeIdentity) !void {
+        const contract = @import("antfly_local_sources").storage_db_dag_activation_contract;
+        if (self.items.items.len >= contract.max_status_indexes) return error.GraphConstraintCapacity;
+        const stored = try table_index_config.extractIndexConfigJson(self.arena, name, config);
+        self.bytes +|= stored.len +| name.len;
+        if (self.bytes > contract.max_lookup_control_bytes) return error.GraphConstraintCapacity;
+        try self.items.append(self.arena, .{ .table_id = table_id, .name = try self.arena.dupe(u8, name), .generation = identity.incarnation, .config = stored });
+    }
+};
+
+pub fn encodeIndexListWithDagStatus(
+    alloc: std.mem.Allocator,
+    snapshot: *const metadata_api.AdminSnapshot,
+    table_name: []const u8,
+    local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
+    dag: ?*DagStatusQueries,
+) !?[]u8 {
     const table = tables_api.findTableByName(snapshot, table_name) orelse return null;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(table.indexes_json), .{});
     defer parsed.deinit();
@@ -863,7 +920,12 @@ pub fn encodeIndexList(
         if (isReservedIndexMetadataEntry(entry.key_ptr.*)) continue;
         if (!first) try out.append(alloc, ',');
         first = false;
-        try appendIndexStatus(alloc, &out, entry.key_ptr.*, entry.value_ptr.*, expected_group_ids, local_statuses, &status_lookup);
+        const name = entry.key_ptr.*;
+        const config = entry.value_ptr.*;
+        const identity = try indexRuntimeIdentity(alloc, name, config);
+        if (dag) |queries| if (@import("antfly_local_sources").api_index_metadata.declaresDag(config))
+            try queries.collect(table.table_id, name, config, identity.?);
+        try appendIndexStatusWithIdentity(alloc, &out, name, config, identity, expected_group_ids, local_statuses, &status_lookup);
     }
     try out.append(alloc, ']');
     return try out.toOwnedSlice(alloc);
@@ -1291,28 +1353,6 @@ const RuntimeStatusLookup = struct {
         return (self.runtime_indexes[runtime_index].get(index_name) orelse return null).*;
     }
 };
-
-fn appendIndexStatus(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    index_name: []const u8,
-    config: std.json.Value,
-    expected_group_ids: []const u64,
-    local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
-    status_lookup: *const RuntimeStatusLookup,
-) !void {
-    const runtime_identity = try indexRuntimeIdentity(alloc, index_name, config);
-    return try appendIndexStatusWithIdentity(
-        alloc,
-        out,
-        index_name,
-        config,
-        runtime_identity,
-        expected_group_ids,
-        local_statuses,
-        status_lookup,
-    );
-}
 
 fn appendIndexStatusWithIdentity(
     alloc: std.mem.Allocator,
@@ -1811,7 +1851,7 @@ fn appendEnrichmentArrayWithReplacement(
     out: *std.ArrayListUnmanaged(u8),
     value: std.json.Value,
     enrichment_name: []const u8,
-    replacement: std.json.Value,
+    replacement_json: []const u8,
 ) !void {
     if (value != .array) return error.InvalidTableIndexMetadata;
     try out.append(alloc, '[');
@@ -1823,7 +1863,7 @@ fn appendEnrichmentArrayWithReplacement(
         try appendJsonValue(alloc, out, item);
     }
     if (!first) try out.append(alloc, ',');
-    try appendJsonValue(alloc, out, replacement);
+    try out.appendSlice(alloc, replacement_json);
     try out.append(alloc, ']');
 }
 
@@ -8399,6 +8439,24 @@ fn consumerTests() type {
             try ant_json.testing.expectEqualJsonText(std.testing.allocator, expected, stored);
         }
 
+        test "graph topology promotion keeps accepted edge incarnation until a producer changes" {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const old = try addIndexToTableIndexesJson(a, "{}", "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"parents"}]}
+            );
+            const promoted = try addIndexToTableIndexesJson(a, old, "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"parents","topology":"dag"}]}
+            );
+            const replaced = try addIndexToTableIndexesJson(a, old, "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"new_parents","topology":"dag"}]}
+            );
+            const original = coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, old, "g")).?.config).?;
+            try std.testing.expectEqual(original, coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, promoted, "g")).?.config).?);
+            try std.testing.expect(original != coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, replaced, "g")).?.config).?);
+        }
+
         test "identical index mutation retries preserve coverage incarnation" {
             const alloc = std.testing.allocator;
             const requested = "{\"type\":\"embeddings\",\"external\":true,\"dimension\":384}";
@@ -8624,6 +8682,30 @@ fn consumerTests() type {
             defer std.testing.allocator.free(removed);
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"memory_embed\"") == null);
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"default\"") != null);
+        }
+
+        test "artifact replacement retains exact legacy producer bytes in the persisted catalog" {
+            const a = std.testing.allocator;
+            const pinned = "reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const old = "{ \"type\":\"document_extraction\", \"config\":{\"ocr\":{\"reader\":{\"model\":\"" ++ pinned ++ "\",\"provider\":\"antfly\",\"url\":\"https://public.test/ai/v1\"}}}}";
+            const declaration = .{ .name = "units", .kind = "asset", .field = "url", .producer_json = old };
+            const catalog = try std.json.Stringify.valueAlloc(a, .{ .text = .{ .type = "full_text", .enrichments = .{declaration} } }, .{});
+            defer a.free(catalog);
+            const new = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ pinned ++ "\"}}}}";
+            const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
+            defer a.free(replacement);
+            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
+            defer a.free(result.indexes_json);
+            defer a.free(result.enrichment_json);
+            var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});
+            defer local.deinit();
+            try std.testing.expectEqualStrings(old, local.value.object.get("producer_json").?.string);
+            var reopened = try std.json.parseFromSlice(std.json.Value, a, result.indexes_json, .{});
+            defer reopened.deinit();
+            const inline_defs = reopened.value.object.get("text").?.object.get("enrichments").?;
+            for ([_]std.json.Value{ inline_defs, reopened.value.object.get("enrichments").? }) |defs| {
+                try std.testing.expectEqualStrings(old, defs.array.items[0].object.get("producer_json").?.string);
+            }
         }
 
         test "artifact replacement repairs obsolete inline extraction without dropping its index" {
@@ -11716,7 +11798,8 @@ test "external lake native interrupted publication is pending while integrity an
 
 test "ordered artifact inventory enrichment list owns configs through allocation failures" {
     const Harness = struct {
-        fn run(a: std.mem.Allocator) !void {
+        fn run(a: std.mem.Allocator, storage: *std.heap.FixedBufferAllocator) !void {
+            storage.reset();
             const recipe =
                 \\{"enrichments":[{"name":"first","kind":"chunk","field":"body","chunk_size":10},{"name":"second","kind":"chunk","field":"body","chunk_size":10}]}
             ;
@@ -11724,7 +11807,12 @@ test "ordered artifact inventory enrichment list owns configs through allocation
             defer a.free(listed);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+    // Reuse the same addresses for each trial. Arena alignment padding can
+    // otherwise change which nested JSON allocation needs another arena block.
+    const buffer = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(buffer);
+    var storage = std.heap.FixedBufferAllocator.init(buffer);
+    try std.testing.checkAllAllocationFailures(storage.allocator(), Harness.run, .{&storage});
 }
 
 test "privacy new index migration preserves protected serving generations" {

@@ -3075,6 +3075,7 @@ test "issue-lwa-maint-cap derived worker gives up after a persistent OutcomeUnkn
     // `recoverable_retry_max_attempts`), so this never clears within the
     // test -- a permanent fault, not a transient one.
     capture.persist_fail_remaining.store(10_000, .monotonic);
+    @import("antfly_test_error_logs").expectErrorLogs(1);
     capture.persist_fail_err = error.OutcomeUnknown;
     var runtime = try DerivedRuntime.init(
         alloc,
@@ -3158,7 +3159,7 @@ test "issue1015 foreground notifications cannot defeat worker contention backoff
     var runtime = try DerivedRuntime.init(alloc, undefined, &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, null, null, null, null, null, null);
     defer runtime.deinit();
     var worker = Worker{ .runtime = &runtime, .name = @constCast("delayed"), .kind = .{ .name = "delayed", .kind = .full_text }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
-    worker.retry_not_before_ns = platform_time.monotonicNs() + std.time.ns_per_s;
+    worker.retry_not_before_ns = platform_time.awakeNs(runtime.ioContext()) + std.time.ns_per_s;
     // No replay source exists: every early wake must yield before opening it.
     for (0..100) |_| try std.testing.expect((workerStep(&worker) orelse 0) > 0);
     try std.testing.expectEqual(@as(u64, 0), capture.apply_calls.load(.monotonic));
@@ -3197,7 +3198,7 @@ test "issue1015 truncation contention recovers credit and failed claims remain r
         } else {
             try std.testing.expect(try persistIdleAppliedSequence(&runtime, worker, 10, io));
             // Notifications and other workers must not defeat runtime backoff.
-            runtime.truncate_retry_not_before_ns = platform_time.monotonicNs() + std.time.ns_per_s;
+            runtime.truncate_retry_not_before_ns = platform_time.awakeNs(runtime.ioContext()) + std.time.ns_per_s;
             for (0..100) |_| _ = try persistIdleAppliedSequence(&runtime, worker, 10, io);
             try std.testing.expectEqual(@as(usize, 1), probe.calls);
             runtime.truncate_retry_not_before_ns = 0;
@@ -3394,7 +3395,7 @@ test "issue1015 foreground visibility cleanup preserves runtime backoff" {
     const worker = try alloc.create(Worker);
     worker.* = .{ .runtime = &runtime, .name = try alloc.dupe(u8, "cleanup"), .kind = .{ .name = "cleanup", .kind = .graph }, .applied_sequence = 1, .persisted_sequence = 1, .target_sequence = 1 };
     try runtime.workers.append(alloc, worker);
-    runtime.truncate_retry_not_before_ns = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
+    runtime.truncate_retry_not_before_ns = platform_time.awakeNs(runtime.ioContext()) + 10 * std.time.ns_per_s;
     for (0..20) |_| {
         try std.testing.expectError(error.EnrichmentWaitTimeout, runtime.waitForAllWithVisibilityWait(1, .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }));
     }
@@ -3432,7 +3433,7 @@ test "issue1015 durable idle cleanup skips persistence" {
         runtime.truncate_retry_not_before_ns = 0;
         workerMain(worker);
         if (dispatch < 3) {
-            runtime.truncate_retry_not_before_ns = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
+            runtime.truncate_retry_not_before_ns = platform_time.awakeNs(runtime.ioContext()) + 10 * std.time.ns_per_s;
             workerMain(worker);
             try std.testing.expectEqual(dispatch + 1, probe.truncate_calls);
         }
@@ -3471,7 +3472,7 @@ test "issue1015 idle cleanup persists a new watermark once" {
         runtime.truncate_retry_not_before_ns = 0;
         workerMain(worker);
         if (dispatch < 3) {
-            runtime.truncate_retry_not_before_ns = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
+            runtime.truncate_retry_not_before_ns = platform_time.awakeNs(runtime.ioContext()) + 10 * std.time.ns_per_s;
             workerMain(worker);
             try std.testing.expectEqual(dispatch + 1, probe.truncate_calls);
         }
@@ -3561,7 +3562,7 @@ test "db pending producer replay bounds retries under unrelated commits without 
 
     // Model a not-yet-expired deadline without depending on host speed. Real
     // unrelated journal commits must not bypass it or advance the checkpoint.
-    const deadline = platform_time.monotonicNs() + 60 * std.time.ns_per_s;
+    const deadline = platform_time.awakeNs(runtime.ioContext()) + 60 * std.time.ns_per_s;
     worker.retry_not_before_ns = deadline;
     for (2..34) |sequence| {
         try appendTestThreadedRuntimeRecord(&journal, alloc, .{ .sequence = sequence, .changed_doc_keys = &.{"unrelated"}, .target_hints = &.{.full_text} });

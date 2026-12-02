@@ -7737,7 +7737,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureEmbedded(b, tables_test_module, true);
     const tabular_tests = b.addTest(.{
         .root_module = tables_test_module,
-        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5" },
+        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5", "page repair" },
     });
     b.step("antfly-document-tables-test", "Verify native structured tables and authenticated unit publication")
         .dependOn(&b.addRunArtifact(tabular_tests).step);
@@ -8646,6 +8646,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "enrichment runtime graph stage recovery",
         "change journal graph indexed record",
         "ordered artifact inventory graph publication",
+        "db DAG staged publication",
+        "db DAG catalog activation",
+        "db ordered DAG source fence persists",
+        "DAG source packet retains and authenticates authority bindings",
         "db graph projected endpoint retirement",
         "graph replay node clears",
 
@@ -9098,6 +9102,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.artifact_activation_boundary.",
             "storage.db.artifact_asset_publication.",
             "storage.db.artifact_authored_acceptance.",
+            "storage.db.artifact_catalog_activation.",
             "storage.db.artifact_catalog_view.",
             "storage.db.artifact_chunk_cursor.",
             "storage.db.artifact_chunk_generation.",
@@ -9106,12 +9111,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.artifact_chunk_publication.",
             "storage.db.artifact_chunk_scan_position.",
             "storage.db.artifact_chunk_staging.",
+            "storage.db.artifact_chunk_vector_cursor.",
             "storage.db.artifact_chunk_vector_publication.",
             "storage.db.artifact_completion_plan.",
             "storage.db.artifact_completion_progress.",
             "storage.db.artifact_extraction_generation.",
             "storage.db.artifact_generation_scope.",
             "storage.db.artifact_graph_publication.",
+            "storage.db.dag_activation_contract.",
+            "storage.db.dag_graph_effects.",
             "storage.db.artifact_inventory.",
             "storage.db.artifact_native_stream.",
             "storage.db.prepared_producer_acceptance.",
@@ -9192,6 +9200,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.artifact_unit_jobs.",
             "storage.db.artifact_unit_progress.",
             "storage.db.artifact_unit_scope_cursor.",
+            "storage.db.artifact_seed_chunks.",
+            "storage.db.artifact_seed_plan.",
+            "storage.db.artifact_seeds.",
             "storage.db.artifact_vector_set.",
             "storage.db.graph_mutation_scopes.",
             "storage.db.merge_artifact_catalog.",

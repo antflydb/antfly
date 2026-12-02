@@ -73,6 +73,7 @@ COUNT_PROFILE_FIELDS = (
     "hbc_leaf_payload_missing",
     "hbc_native_leaf_scan_hits",
     "hbc_native_leaf_scan_fallbacks",
+    "hbc_fallback_leaf_score_ns",
     "hbc_subgroup_leaves_scored",
     "hbc_subgroup_vectors_skipped",
     "hbc_subgroup_compact_groups_scored",

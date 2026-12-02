@@ -6304,6 +6304,12 @@ paths:
             schema:
               $ref: '#/components/schemas/BatchRequest'
       responses:
+        '200':
+          description: Validation-only seed plan (`validate_only` set); nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeedPlanResponse'
         '201':
           description: Batch operation successful
           content:
@@ -6323,18 +6329,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: >
-            The atomic batch conflicted, the serving replica is fenced, or the
-
-            server could not determine whether a single-group Raft command
-
-            committed. An ambiguous outcome is not safe to replay blindly when
-
-            the request contains non-idempotent transforms.
-          content:
-            text/plain:
-              schema:
-                type: string
+          $ref: '#/components/responses/BatchWriteConflict'
         '429':
           $ref: '#/components/responses/DenseRepairBackpressure'
         '503':
@@ -6900,6 +6895,23 @@ paths:
           schema:
             type: string
           example: title,author,metadata.tags
+        - name: artifact_view
+          in: query
+          required: false
+          description: >
+            How selected `_artifacts` and `_chunks` render. `descriptive` (the
+
+            default) returns artifact metadata. `seed` returns exactly the
+
+            artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+
+            included, so the response can be written into another table to
+
+            publish the same outputs without invoking producers. Example:
+
+            `fields=*,_artifacts,_chunks&artifact_view=seed`.
+          schema:
+            $ref: '#/components/schemas/ArtifactView'
         - name: consistency
           in: query
           required: false
@@ -7041,6 +7053,54 @@ paths:
                 $ref: '#/components/schemas/TableArtifactEnrichmentList'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+        - BasicAuth: []
+        - ApiKeyAuth: []
+        - BearerAuth: []
+  /db/v1/tables/{tableName}/enrichments/counts:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        description: Name of the table
+        schema:
+          type: string
+    post:
+      summary: Count enrichment outputs by origin
+      description: >
+        Counts each enrichment's outputs by origin (seeded, generated,
+
+        external, pending) over one page of documents in key order, for
+
+        migration and readiness tracking (#1791). Page with `next`. Range
+
+        owners count their own documents; counts are exact per page rather
+
+        than maintained counters. Relational tables are not supported.
+      tags:
+        - index_management
+      operationId: countEnrichmentOutputs
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnrichmentCountsRequest'
+      responses:
+        '200':
+          description: Enrichment output counts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnrichmentCounts'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
       security:
@@ -8017,6 +8077,17 @@ paths:
         text field. The route is shard-aware; hosted deployments route the
 
         request to the data group that owns the source document key.
+
+
+        A graph index with a rejected generated contribution returns a
+
+        graph_publication_inspection manifest. Its last_error_code is graph_cycle
+
+        while the failure is outstanding. Raw detail includes the latest rejected
+
+        candidate digest, source and configuration versions, and output status
+
+        (missing, stale, or repaired) for this document and index incarnation.
 
 
         On a privacy-protected table, a dense index name without a same-named
@@ -9921,6 +9992,12 @@ paths:
             schema:
               $ref: '#/components/schemas/BatchRequest'
       responses:
+        '200':
+          description: Validation-only seed plan (`validate_only` set); nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeedPlanResponse'
         '201':
           description: Batch operation successful
           content:
@@ -9933,6 +10010,8 @@ paths:
           $ref: '#/components/responses/WriteForbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/BatchWriteConflict'
         '503':
           $ref: '#/components/responses/WriteTemporarilyUnavailable'
         '500':
@@ -10233,6 +10312,23 @@ paths:
           description: Comma-separated list of fields to include in the response.
           schema:
             type: string
+        - name: artifact_view
+          in: query
+          required: false
+          description: >
+            How selected `_artifacts` and `_chunks` render. `descriptive` (the
+
+            default) returns artifact metadata. `seed` returns exactly the
+
+            artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+
+            included, so the response can be written into another table to
+
+            publish the same outputs without invoking producers. Example:
+
+            `fields=*,_artifacts,_chunks&artifact_view=seed`.
+          schema:
+            $ref: '#/components/schemas/ArtifactView'
         - name: consistency
           in: query
           required: false
@@ -29719,6 +29815,92 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DocumentArtifactManifest'
+    EnrichmentCountsRequest:
+      type: object
+      additionalProperties: false
+      description: One page of an enrichment output count walk.
+      properties:
+        from:
+          type: string
+          description: Document key to resume from (a previous response's `next`); empty starts at the
+            first key.
+          default: ''
+        limit:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 100000
+          default: 1000
+          description: Documents to count in this page.
+    EnrichmentOriginCount:
+      type: object
+      required:
+        - name
+        - kind
+        - seeded
+        - generated
+        - external
+        - pending
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          description: '`asset`, `chunk` or `embedding`.'
+        seeded:
+          type: integer
+          format: uint64
+          description: Outputs accepted from artifact seeds for their current input.
+        generated:
+          type: integer
+          format: uint64
+          description: Outputs Antfly's producers generated.
+        external:
+          type: integer
+          format: uint64
+          description: Externally maintained assets and authored vectors.
+        pending:
+          type: integer
+          format: uint64
+          description: 'Outputs held waiting for a seed (`on_missing: pending`), or, on serverless tables,
+            awaiting generation.'
+        failed:
+          type: integer
+          format: uint64
+          description: Serverless only. Outputs whose generation failed its bounded retries for the current
+            input.
+    EnrichmentCounts:
+      type: object
+      required:
+        - documents
+        - enrichments
+      description: >
+        Enrichment output counts by origin over one page of documents, for
+
+        migration and readiness. Counts are exact for the page; page with
+
+        `next` and sum. They are not a snapshot across ranges.
+      properties:
+        documents:
+          type: integer
+          format: uint64
+          description: Documents counted in this page.
+        next:
+          type: string
+          nullable: true
+          description: Key to resume from, or null when the walk is complete.
+        enrichments:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnrichmentOriginCount'
+        head_version:
+          type: integer
+          format: uint64
+          description: Serverless only. The published version counted.
+        pending_documents:
+          type: integer
+          format: uint64
+          description: Serverless only. Documents awaiting named enrichment generation (table-wide).
     TableArtifactEnrichmentList:
       type: object
       description: Table-level generated artifact enrichments configured for a table.
@@ -32592,12 +32774,519 @@ components:
           $ref: '#/components/schemas/TransformOpType'
         path:
           type: string
-          description: JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name")
+          description: >
+            JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name").
+
+
+            Reserved DB-owned paths take exactly two segments and accept only
+
+            `$set` and `$unset` (`$unset` deletes, like a `null` value in an
+
+            insert); every other operator is rejected:
+
+            - `_embeddings.<index>`: explicit vectors for an external index.
+
+            - `_artifacts.<name>`: an artifact seed for an asset or embedding
+              enrichment (see `ArtifactSeed`).
+            - `_chunks.<name>`: an artifact seed for a chunk enrichment.
+
+
+            `_edges.<index>.<type>` accepts `$push`, `$pull` and `$addToSet`.
           example: $.views
         value:
           description: Value for operation (not required for $unset). Type depends on the supported operator.
             `$pull` removes every array element exactly equal to this JSON value; projected graph-edge
             values identify the relationship by `target`.
+    ArtifactView:
+      type: string
+      enum:
+        - descriptive
+        - seed
+      default: descriptive
+      description: >
+        Rendering of selected `_artifacts` and `_chunks`. `seed` emits exactly
+
+        the artifact seed write shapes, vectors included, and omits descriptive
+
+        and internal fields. Document extraction assets export their extracted
+
+        text. Outputs without a seed write shape (explicit external vectors,
+
+        unit-scoped extraction children) are omitted.
+    SeedConflictPolicy:
+      type: string
+      enum:
+        - keep
+        - replace
+      default: keep
+      description: >
+        What a seed does when the enrichment already has accepted output for
+
+        the same input (same source version, producer and configuration)
+
+        that differs from the seed. `keep` leaves the accepted output in
+
+        place and the rest of the write commits; the item is reported as
+
+        `conflict` with the existing output's origin. Identical output is
+
+        reported `unchanged`. `replace` publishes the seed. Embedded and Lite
+
+        batches return these outcomes in the batch response (`seeds`); on a
+
+        server, plan the batch with `validate_only` to see them before
+
+        writing. A document or transform may set its own
+
+        policy with the reserved `_seed_conflict` member, which wins over the
+
+        request. During distributed transaction resolution a conflict never
+
+        fails: the existing output is kept.
+    SeedOutcome:
+      type: object
+      required:
+        - key
+        - outcome
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+          description: Enrichment name. Absent for items rejected as a whole.
+        outcome:
+          type: string
+          enum:
+            - accepted
+            - unchanged
+            - conflict
+            - replaced
+            - deleted
+            - missing
+            - pending
+            - rejected
+          description: >
+            - `accepted`: the seed becomes the output.
+
+            - `unchanged`: identical output is already accepted for this input.
+
+            - `conflict`: different output is already accepted (kept).
+
+            - `replaced`: different output is replaced by the seed.
+
+            - `deleted`: a `null` seed drops the accepted output.
+
+            - `missing`: no seed was supplied; the producer will run.
+
+            - `pending`: no seed was supplied and the field mapping waits for
+              one (`on_missing: pending`); nothing generates it.
+            - `rejected`: the write would fail with `error`.
+        existing_origin:
+          type: string
+          enum:
+            - generated
+            - seeded
+            - external
+        via:
+          type: string
+          enum:
+            - explicit
+            - mapping
+          description: >
+            Where the seed came from: an explicit `_artifacts`/`_chunks` seed
+
+            in the write, which wins, or the enrichment's field mapping.
+
+            Absent for `missing` and `rejected`.
+        error:
+          type: string
+    SeedPlanResponse:
+      type: object
+      required:
+        - seeds
+      properties:
+        seeds:
+          type: array
+          items:
+            $ref: '#/components/schemas/SeedOutcome'
+    ArtifactSeed:
+      type: object
+      description: >
+        An already computed result for a named enrichment, written as
+
+        `_artifacts.<name>` in a document or transform. The enrichment defines
+
+        the output contract (content type, dimensions, vector space); the seed
+
+        does not repeat it. `"<name>": null` drops the accepted output so its
+
+        producer regenerates it; omitting a name leaves it unchanged.
+
+
+        `value` by enrichment kind:
+
+        - Text asset: a string (`""` is a valid, complete empty result), or
+          `{ "text": "..." }`.
+        - JSON asset: any JSON value.
+
+        - Document extraction asset: `{ "text": "..." }`, the already
+          extracted plain text, or `{ "units": [ExtractionUnitSeed] }`, the
+          extracted units themselves with their pages, layout and transcript
+          phrases. No fetch, OCR or transcription runs; `source` identifies
+          the remote object it was extracted from. With `"partial": true`
+          the units are some pages of the document (each with its
+          `page_number`, once): the producer extracts the document after the
+          write and uses these pages in place of its own, so only the other
+          pages are extracted, OCRed or transcribed. Unit-scoped chunks and
+          vectors cannot be seeded in that write.
+          For an already published PDF, use `{"repair": {"generation": N,
+          "source_fingerprint": "..."}, "units": [...]}` with the values from
+          its raw manifest. Each listed page requires nonempty text, its local
+          one-based page number, and the caller-asserted `reader_model` and
+          `reader_revision`. Optional text_regions identify the accepted region
+          outputs in source page points. Receipt of this write queues replay.
+          The native local and Lite engines retain the other published pages
+          and their coverage when publishing the repair.
+        - Document embedding: an array of finite numbers.
+
+        - Chunk-derived embedding: an array of `ChunkVectorSeed`.
+
+        - Sparse embedding: `{ "indices": [...], "values": [...] }` with
+          unique indices.
+        - Chunk-derived sparse embedding: an array of `SparseChunkVectorSeed`.
+
+
+        For chunk-derived vectors (dense or sparse, including those of a
+
+        document extraction's unit chunks), `null` embeds the chunks again in
+
+        the same write; an embedder must be configured.
+
+
+        Descriptive read fields (`artifact_id`, `artifact_ref`, `kind`,
+
+        `status`, `dims`, `items`, `content_type`) and internal routing
+
+        fields are rejected.
+      required:
+        - value
+      properties:
+        value:
+          description: The seeded result; its shape follows the enrichment kind.
+        source:
+          type: object
+          description: Optional identity of the remote content the result was computed from.
+          additionalProperties: false
+          properties:
+            generation:
+              type: string
+              description: Immutable object generation or version.
+            sha256:
+              type: string
+              description: Hex SHA-256 of the fetched bytes.
+            source_hash:
+              type: string
+              description: The `source_hash` of an Antfly artifact read, `xxh64:<hex>`.
+        provenance:
+          type: object
+          description: Optional caller assertion about the producer; never proof that Antfly ran it.
+          additionalProperties: false
+          properties:
+            producer:
+              type: string
+            model:
+              type: string
+            revision:
+              type: string
+      example:
+        value:
+          - 0.12
+          - 0.34
+          - 0.56
+    ChunkVectorSeed:
+      type: object
+      description: >
+        One seeded vector of a chunk-derived embedding. An entry without
+
+        `window_index` is the chunk's only vector, stored unsplit (window 0).
+
+        If any entry for a chunk has a `window_index`, that chunk's windows
+
+        must be supplied contiguously from 0. Chunks without a seeded vector
+
+        are embedded as usual.
+
+
+        Vectors of a document extraction's unit chunks name their unit with
+
+        `unit_id` or its alias `parent_unit_id` (every entry, no
+
+        `window_index`: unit chunks are embedded whole) and are accepted with the extraction seed in the
+
+        same write; each must name a text chunk of an extracted unit.
+      required:
+        - chunk_id
+        - vector
+      properties:
+        unit_id:
+          type: string
+          description: The extraction unit of the chunk, e.g. `page:000003`.
+        parent_unit_id:
+          type: string
+          description: Alias of `unit_id`; both may appear only when equal.
+        chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+        window_index:
+          type: integer
+          format: int64
+          minimum: 0
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+    SparseChunkVectorSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - chunk_id
+        - indices
+        - values
+      description: >
+        One seeded sparse vector of a chunk. Sparse chunk vectors are never
+
+        windowed. Vectors of a document extraction's unit chunks name their
+
+        unit with `unit_id` or its alias `parent_unit_id` (every entry) and
+
+        are accepted with the extraction seed in the same write; plain chunk
+
+        vectors must not name one. Every entry must name a chunk of this revision; chunks without a
+
+        seeded vector are embedded as usual.
+      properties:
+        chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+        unit_id:
+          type: string
+        parent_unit_id:
+          type: string
+          description: Alias of `unit_id`; both may appear only when equal.
+        indices:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+        values:
+          type: array
+          items:
+            type: number
+    ChunkSeed:
+      type: object
+      description: >
+        One chunk of a seeded chunk collection (`_chunks.<name>`), the plain
+
+        shape a `_chunks` read returns minus internal fields. Chunk ids must be
+
+        unique and ascending; character spans must lie within the source text.
+
+
+        Chunks of a document extraction's chunk consumer are unit-scoped: each
+
+        names its unit with `_parent_unit_id` (ids ascend within a unit) and
+
+        may carry its `_speaker`. They are accepted together with the
+
+        extraction seed in the same write and must name one of its units.
+
+        A collection is either entirely unit-scoped or not at all.
+
+
+        The accepted collection is kept for its input: later edits and replays
+
+        that leave the source text (or unit text) and the chunker
+
+        configuration unchanged keep it; a changed input is chunked again.
+      required:
+        - _content
+      properties:
+        _chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Chunk ordinal. `_id` is accepted as an alias and must agree.
+        _content:
+          type: string
+        _start_char:
+          type: integer
+          format: int64
+          minimum: 0
+        _end_char:
+          type: integer
+          format: int64
+          minimum: 0
+        _start_time_ms:
+          type: number
+          minimum: 0
+        _end_time_ms:
+          type: number
+          minimum: 0
+        _parent_unit_id:
+          type: string
+          description: The extraction unit this chunk belongs to, e.g. `page:000003`.
+        _speaker:
+          description: Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
+          oneOf:
+            - type: string
+              pattern: ^SPEAKER_[0-9]{1,3}$
+            - type: integer
+              minimum: 0
+              maximum: 254
+    ExtractionUnitSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - text
+      description: >
+        One unit of a rich document extraction seed. Only data the caller has
+
+        is recorded; nothing absent (coordinates, timing) is fabricated. Unit
+
+        ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+
+        A page repair retains the published unit id and original page geometry.
+
+        Its additional string fields `reader_model` and `reader_revision` name
+
+        the reader that produced the replacement text.
+      properties:
+        text:
+          type: string
+        unit_type:
+          type: string
+          pattern: ^[a-z0-9_]{1,64}$
+          description: Defaults to `page` with a page number, `transcript` with spans, else `document`
+            (the plain text route's unit).
+        page_number:
+          type: integer
+          minimum: 1
+        page_label:
+          type: string
+        page_bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+        page_rotation:
+          type: integer
+          enum:
+            - 0
+            - 90
+            - 180
+            - 270
+        spans:
+          type: array
+          description: Ordered, disjoint transcript phrases in unit text coordinates.
+          items:
+            $ref: '#/components/schemas/TranscriptSpanSeed'
+        text_regions:
+          type: array
+          description: Grounded text regions (citations, highlights), ordered by span start. Requires
+            `page_bbox`.
+          items:
+            $ref: '#/components/schemas/TextBoxSeed'
+        text_blocks:
+          type: array
+          description: Reading-order text blocks, listed in reading order (an explicit `reading_order`
+            must equal the position). Requires `page_bbox`.
+          items:
+            $ref: '#/components/schemas/TextBoxSeed'
+        reader_model:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted reader model.
+        reader_revision:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted immutable reader revision.
+    TextBoxSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - span
+        - bbox
+      description: >
+        Geometry of a span of unit text on its page. `span` holds UTF-8 byte
+
+        offsets into the unit text on character boundaries. `bbox` is
+
+        `[x0, y0, x1, y1]` in the page's own coordinate space, the space of
+
+        `page_bbox` (source page points, as native extraction records them),
+
+        and lies within the page box.
+      properties:
+        span:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: integer
+            minimum: 0
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+        font_size:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+        bold:
+          type: boolean
+        italic:
+          type: boolean
+        reading_order:
+          type: integer
+          minimum: 0
+          description: Blocks only; must equal the block's position.
+    TranscriptSpanSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - char_start
+        - char_end
+        - start_ms
+        - end_ms
+      properties:
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 0
+        start_ms:
+          type: integer
+          minimum: 0
+        end_ms:
+          type: integer
+          minimum: 0
+        speaker:
+          description: '`SPEAKER_NN` or a speaker index.'
+          oneOf:
+            - type: string
+              pattern: ^SPEAKER_[0-9]{1,3}$
+            - type: integer
+              minimum: 0
+              maximum: 254
     Transform:
       type: object
       required:
@@ -32627,7 +33316,29 @@ components:
         upsert:
           type: boolean
           default: false
-          description: If true, create document if it doesn't exist (like MongoDB upsert)
+          description: >
+            If true, create document if it doesn't exist (like MongoDB upsert).
+
+            A transform that only writes artifact seeds never creates a
+
+            document: it is rejected for a missing key with or without
+
+            `upsert`.
+        expected_version:
+          type: string
+          description: >
+            Optional precondition: the document's current version, as returned
+
+            in the `X-Antfly-Version` header of a lookup. The whole batch is
+
+            rejected when the stored version differs. Required for a transform
+
+            whose operations only write artifact seeds (`_artifacts.<name>`,
+
+            `_chunks.<name>`), which binds those seeds to the source version
+
+            they were computed from.
+          example: '4182'
       example:
         key: article:123
         operations:
@@ -32698,6 +33409,8 @@ components:
             - title
             - author
             - metadata.tags
+        artifact_view:
+          $ref: '#/components/schemas/ArtifactView'
         filter_query:
           $ref: '#/components/schemas/RawQuery'
           description: >
@@ -32988,6 +33701,38 @@ components:
             - Key length affects storage and performance - keep them reasonably short
 
             - Keys are sorted lexicographically, so choose prefixes that support range scans
+
+
+            Artifact seeds: a document may carry existing results for its named
+
+            enrichments beside its source fields, under `_artifacts.<name>`
+
+            (assets and embeddings, see `ArtifactSeed`) and `_chunks.<name>`
+
+            (chunk collections, an array of `ChunkSeed`). Seeds are stripped
+
+            from the stored document, bound atomically to this source version,
+
+            and published as that enrichment's accepted output without invoking
+
+            its producer. Unseeded outputs are generated as usual. Invalid
+
+            seeds, names that match no enrichment of the document, and seeds a
+
+            producer cannot accept reject the batch; they never fall back to
+
+            inference silently. A document carrying only seeds is rejected; use
+
+            a transform with `expected_version` to seed an existing document.
+
+
+            Chains seed in one write: an asset, the chunks of that asset (bound
+
+            to the seeded output) and the vectors of those chunks are all
+
+            accepted together, as are a document extraction and the
+
+            unit-scoped chunks of its units.
           additionalProperties:
             type: object
             description: Document object with arbitrary fields matching your table schema.
@@ -33063,6 +33808,22 @@ components:
                 - op: $addToSet
                   path: $.tags
                   value: vip
+        seed_conflict:
+          $ref: '#/components/schemas/SeedConflictPolicy'
+        validate_only:
+          type: boolean
+          description: >
+            Plan the batch's artifact seeds without writing anything. Each
+
+            seeded insert or transform is planned by its owning shard with the
+
+            write's exact producer preparation; the response (200,
+
+            `SeedPlanResponse`) reports one outcome per seeded output, and
+
+            items the write would reject are reported as `rejected` with the
+
+            error instead of failing the request.
         commit_requires:
           $ref: '#/components/schemas/CommitRequires'
         sync_level:
@@ -33115,6 +33876,26 @@ components:
           description: Number of documents successfully transformed
         failure:
           $ref: '#/components/schemas/BatchCommittedFailure'
+        seeds:
+          type: array
+          description: >
+            Per-item outcomes of the artifact seeds the batch carried, when any
+
+            did. Serverless tables and embedded databases report them. A
+
+            distributed table reports them for a single-shard write whose
+
+            seeds the Raft leader prepared (all replicas decode seed
+
+            preparation). Multi-shard transactions, `sync_level: propose`,
+
+            standalone servers, and writes whose preparation kept losing
+
+            races accept seeds at apply and omit `seeds` (plan those with
+
+            `validate_only`).
+          items:
+            $ref: '#/components/schemas/SeedOutcome'
     BatchCommittedFailure:
       type: object
       description: >
@@ -33527,6 +34308,27 @@ components:
           description: Version observed while validating the transaction predicate.
         participant:
           $ref: '#/components/schemas/TransactionConflictParticipant'
+    GraphConstraintWriteError:
+      type: object
+      description: >
+        The graph authority rejected the proposed relationship changes.
+
+        A graph_cycle fails the atomic mutation. Capacity and readiness
+
+        failures allow the caller to retry. The response omits node identifiers.
+      required:
+        - code
+        - retryable
+      properties:
+        code:
+          type: string
+          enum:
+            - graph_cycle
+            - graph_constraint_capacity
+            - graph_constraint_not_ready
+        retryable:
+          type: boolean
+          description: False for a semantic cycle violation and true for a temporary validation failure.
     TransactionWriteError:
       type: object
       description: A classified write failure. An aborted status confirms that the transaction did not
@@ -45471,6 +46273,67 @@ components:
           type: string
           pattern: ^[0-9]+(ms|s|m|h)$
           description: 'Snapshot sources only: rebuild interval (at least 1s).'
+    EnrichmentSeedMapping:
+      type: object
+      additionalProperties: false
+      required:
+        - field
+      description: >
+        Accepts an existing result for this enrichment from an ordinary field
+
+        of the written record instead of invoking its producer (artifact
+
+        seeding). The mapped field stays an ordinary document field; its value
+
+        is decoded like an explicit `_artifacts.<name>` or `_chunks.<name>`
+
+        seed and bound to the same source version. An explicit seed in the
+
+        write wins over the mapping. The mapping is not part of the
+
+        enrichment's artifact identity: adding or changing it never rebuilds
+
+        existing output.
+      properties:
+        field:
+          type: string
+          minLength: 1
+          description: Dotted path of the record field holding the existing result.
+        format:
+          type: string
+          enum:
+            - auto
+            - text
+            - json
+            - vector
+            - chunk_vectors
+            - chunks
+          default: auto
+          description: >
+            How the field value is read. `text` and `json` are asset values,
+
+            `vector` is a dense document embedding, `chunk_vectors` is an array
+
+            of per-chunk vectors in chunk order, and `chunks` is an array of
+
+            `ChunkSeed`. `auto` infers the format from the enrichment kind.
+        on_missing:
+          type: string
+          enum:
+            - generate
+            - fail
+            - pending
+          default: generate
+          description: >
+            When the field is absent: `generate` runs the producer as usual;
+
+            `fail` rejects the write (`ArtifactSeedMissing`); `pending` runs no
+
+            producer, now or on later edits and replays, and the output stays
+
+            absent (reported `pending`) until a write supplies a seed,
+
+            explicitly or through this field.
     EnrichmentRefreshConfig:
       type: object
       additionalProperties: false
@@ -45523,6 +46386,15 @@ components:
           minimum: 1
           format: uint32
           description: Maximum PDF pages admitted for one request-atomic document operation.
+        max_encoded_bytes_per_attachment:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+          minimum: 1
+          description: Maximum encoded bytes in one inline media attachment before wire framing or base64.
+            Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
+            adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
+            retain their own budgets. Changing this setting preserves accepted artifacts.
     TranscriberEnrichmentConfig:
       description: >-
         Speech-to-text provider for the `transcriber` enrichment shorthand.
@@ -45618,8 +46490,15 @@ components:
             on-device Speech assets.
     EnrichmentConfig:
       type: object
-      description: Inline managed enrichment definition. Enrichments materialize generated artifacts before
-        indexing and may target source rows or previously generated artifact streams.
+      description: 'Inline managed enrichment definition. Enrichments materialize generated artifacts
+        before indexing and may target source rows or previously generated artifact streams. An asset
+        enrichment with no producer and no input (no field, template or source artifact) is maintained
+        outside Antfly: only artifact seeds write it (`_artifacts.<name>` or its `seed` field mapping).
+        Its seeds bind to no input, so they are accepted unconditionally, a differing value always replaces
+        the stored one, a seed-only transform needs no `expected_version`, and source rewrites keep it.
+        Reads report it with `origin: external`. Chunk collections and asset producers may consume it:
+        they bind to its seeded bytes and are regenerated when a seed changes them. Full-text projection
+        of the asset itself may not.'
       required:
         - name
         - kind
@@ -45752,6 +46631,8 @@ components:
             traversals, and ranked queries) at declaration (document sources, ranked graph operations,
             and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the
             enrichment to re-capture changed policies.'
+        seed:
+          $ref: '#/components/schemas/EnrichmentSeedMapping'
         refresh:
           $ref: '#/components/schemas/EnrichmentRefreshConfig'
         execution:
@@ -46454,18 +47335,22 @@ components:
 
             Supports string (single target) or array of strings (multiple targets).
 
-            When omitted, edges must be provided explicitly via _edges.
+            Explicit writes and configured artifact sources can also contribute edges.
         topology:
           x-go-type-skip-optional-pointer: true
           type: string
           enum:
             - tree
+            - dag
             - graph
           default: graph
           description: >
             Topology constraint for this edge type:
 
             - tree: Single parent per node, no cycles
+
+            - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges
+            of this type must be acyclic across the index.
 
             - graph: No constraints (default)
       required:
@@ -76913,6 +77798,26 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/InferenceCapacityError'
+    BatchWriteConflict:
+      description: >
+        The atomic batch conflicted, the serving replica is fenced, or the
+
+        server could not determine whether a single-group Raft command
+
+        committed. An ambiguous outcome is not safe to replay blindly when
+
+        the request contains non-idempotent transforms. A graph_cycle response
+
+        confirms the authority rejected a cycle in the final batch state.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/GraphConstraintWriteError'
+              - $ref: '#/components/schemas/TransactionWriteError'
+        text/plain:
+          schema:
+            type: string
     WriteForbidden:
       description: Write permission was denied, or a row policy rejected the transaction.
       content:
@@ -76931,6 +77836,7 @@ components:
         application/json:
           schema:
             anyOf:
+              - $ref: '#/components/schemas/GraphConstraintWriteError'
               - $ref: '#/components/schemas/TransactionWriteError'
               - $ref: '#/components/schemas/Error'
         text/plain:
