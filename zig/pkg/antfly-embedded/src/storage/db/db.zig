@@ -27268,7 +27268,12 @@ pub const DB = struct {
             errdefer std.Io.Dir.cwd().deleteTree(io, stage) catch {};
             const image = try std.fs.path.join(a, &.{ stage, "snapshot.aflite" });
             const sequence = try lite.copy(lite.handle, image, limits.max_bytes);
-            try cut.finish(a, io, stage, request, self.core.identity_namespace, sequence, token);
+            try token.check();
+            // Keep the initialized sidecars with the image: readonly opens
+            // register readers there. Only the database file is immutable.
+            const stat = try @import("native_backup.zig").statRegularFile(io, image);
+            const files = [_]@import("native_backup_seal.zig").File{.{ .path = "snapshot.aflite", .size = stat.size, .inode = stat.inode, .mtime_ns = stat.mtime.toNanoseconds() }};
+            try cut.writeManifest(a, io, stage, .{ .request = request, .namespace = self.core.identity_namespace, .sequence = sequence, .files = &files });
             try std.Io.Dir.rename(.cwd(), stage, .cwd(), root, io);
             errdefer std.Io.Dir.cwd().deleteTree(io, root) catch {};
             try fs_paths.syncDirPortable(io, std.fs.path.dirname(root).?);

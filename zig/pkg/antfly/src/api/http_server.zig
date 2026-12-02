@@ -18758,6 +18758,10 @@ pub const ApiHttpServer = struct {
             // normalization. A later InvalidArgument can originate from any
             // execution lane, so do not guess based on which optional fields
             // happen to be present.
+            error.CatalogGenerationChanged => {
+                if (query_req.req.native_query_cut) |cut| if (!cut.create) return error.RetainedQuerySnapshotUnavailable;
+                return err;
+            },
             error.InvalidArgument => return error.InvalidQueryRequest,
             else => return err,
         }) orelse return error.TableNotFound;

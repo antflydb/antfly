@@ -128,30 +128,51 @@ def test_ordered_first_page_on_every_engine(storage_engine, tmp_path):
             assert fresh["hits"]["hits"][0]["_source"]["title"] == "replacement"
 
             if storage_engine == "lite":
+                # Loss of the retained image must never switch the cursor to
+                # the replacement row or signal a retryable live storage read.
+                (image,) = server.root.glob("**/*.query-pins/*/snapshot.aflite")
+                hidden = image.with_suffix(".unavailable")
+                image.rename(hidden)
+                try:
+                    lost = post(
+                        "/tables/docs/query",
+                        dict(
+                            ordered,
+                            search_after=first["hits"]["hits"][0]["_sort"],
+                            remote_snapshot=first["remote_snapshot"],
+                        ),
+                    )
+                    assert lost.status_code == 409, lost.text
+                    assert lost.json()["error"] == "retained_query_snapshot_unavailable"
+                finally:
+                    hidden.rename(image)
+
                 from types import SimpleNamespace
                 from test_grep_indexed import document, forwarded_scan
 
                 assert post("/tables/grep_files", {"num_shards": 1}).ok
 
-                def publish(b_text):
+                def publish(b_text, revision):
+                    replacement = document("b.txt", b_text)
+                    replacement["grep"]["revision"] = revision
                     batch = post(
                         "/tables/grep_files/batch",
                         {
                             "inserts": {
                                 "a": document("a.txt", "needle first"),
-                                "b": document("b.txt", b_text),
+                                "b": replacement,
                             },
                             "sync_level": "full_index",
                         },
                     )
                     assert batch.ok, batch.text
 
-                publish("needle original")
+                publish("needle original", "first-revision")
                 result, pages = forwarded_scan(
                     tmp_path,
                     SimpleNamespace(url=server.api_url),
                     "grep_files",
-                    lambda: publish("needle replacement"),
+                    lambda: publish("needle replacement", "second-revision"),
                 )
                 assert result.returncode == 0, result.stderr.decode()
                 assert (

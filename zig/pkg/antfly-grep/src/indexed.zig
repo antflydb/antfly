@@ -1642,7 +1642,7 @@ const Fetch = struct {
                 if (result_status == 503) return error.IndexTemporarilyUnavailable;
                 if (result_status < 200 or result_status >= 300 or (failure != null and failure.? != .null)) return error.IndexQueryFailed;
                 if (document.field(result, "live_read")) |live| {
-                    if (live == .bool and live.bool and document.field(result, "remote_snapshot") == null)
+                    if (live == .bool and live.bool)
                         return error.RetainedSnapshotUnavailable;
                 }
                 if (request.snapshot == null and self.options.sourced()) {
