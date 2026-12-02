@@ -140,6 +140,12 @@ func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
 // EnsureProcessingTable installs the declared field mappings when creating a table.
 // Existing tables are checked before processing indexes can be reconciled.
 func (p *Publisher) EnsureProcessingTable(ctx context.Context, table string, plan *ProcessingDeclaration) error {
+	return p.EnsureProfileTable(ctx, table, []Source{{Table: table, Processing: plan}})
+}
+
+// EnsureProfileTable collects all known owners' field requirements before the
+// first source creates a shared table. Existing tables require explicit migration.
+func (p *Publisher) EnsureProfileTable(ctx context.Context, table string, sources []Source) error {
 	_, err := p.call(ctx, "GET", tablePath(table), nil)
 	if err == nil {
 		return nil
@@ -147,12 +153,19 @@ func (p *Publisher) EnsureProcessingTable(ctx context.Context, table string, pla
 	if status, ok := err.(*PublishHTTPError); !ok || status.Status != 404 {
 		return err
 	}
-	if err := ValidateProcessing(plan); err != nil {
-		return err
+	var fields []string
+	for _, source := range sources {
+		if source.Table != table || source.Processing == nil {
+			continue
+		}
+		if err := ValidateProcessing(source.Processing); err != nil {
+			return err
+		}
+		fields = append(fields, source.Processing.SubstringFields...)
 	}
 	config := SourceTableConfig()
-	if plan != nil && len(plan.SubstringFields) > 0 {
-		schema, err := PlanSubstringSchema(config["schema"].(map[string]any), plan.SubstringFields)
+	if len(fields) > 0 {
+		schema, err := planSubstringSchema(config["schema"].(map[string]any), fields)
 		if err != nil {
 			return err
 		}

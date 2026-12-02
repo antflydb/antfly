@@ -147,7 +147,7 @@ func processingCommand(args []string) error {
 			return json.NewEncoder(os.Stdout).Encode(plan)
 		}
 		if *apply {
-			if err = publisher.EnsureProcessingTable(ctx, source.Table, source.Processing); err != nil {
+			if err = publisher.EnsureProfileTable(ctx, source.Table, profile.Sources); err != nil {
 				return err
 			}
 			if err = sources.ReconcileSourceSearch(ctx, publisher, source, *audience); err != nil {

@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import requests
@@ -191,14 +192,21 @@ if __name__ == "__main__":
         or not all(isinstance(t, str) and t for t in texts)
     ):
         parser.error("supply 1–100 nonempty published strings")
-    words = re.findall(r"[A-Za-z0-9]{3,}", " ".join(texts))
-    if not words:
+    # Rank tokens by member frequency in one pass. The independent snapshot
+    # oracle below measures actual substring matches for the selected probes.
+    counts = Counter(
+        word for text in texts for word in set(re.findall(r"[A-Za-z0-9]{3,}", text))
+    )
+    if not counts:
         parser.error("sample needs an indexable ASCII literal")
-    counts = {w: sum(w in t for t in texts) for w in set(words)}
     rare = min(counts, key=lambda w: (counts[w], not any(c.isdigit() for c in w), w))
     common = max(counts, key=lambda w: (counts[w], w))
-    literals = {"rare": rare, "common": common, "miss": "AbsentMarkerQzx5558113"}
-    assert not any(literals["miss"] in t for t in texts)
+    miss = "AbsentMarkerQzx5558113"
+    suffix = 0
+    while any(miss in text for text in texts):
+        miss = f"AbsentMarkerQzx5558113_{suffix}"
+        suffix += 1
+    literals = {"rare": rare, "common": common, "miss": miss}
     for substring in (False, True, True, False):
         print(
             json.dumps(trial(args.binary.resolve(), texts, literals, substring)),

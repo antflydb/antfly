@@ -35,10 +35,15 @@ type SubstringSchemaPlan struct {
 // PlanSubstringSchema preserves existing lexical analyzers and unrelated
 // declarations. Work on a deep copy so preview and failed plans are read-only.
 func PlanSubstringSchema(schema map[string]any, fields []string) (SubstringSchemaPlan, error) {
-	plan := SubstringSchemaPlan{ChangedFields: []string{}}
 	if err := ValidateProcessing(&ProcessingDeclaration{SubstringFields: fields}); err != nil {
-		return plan, err
+		return SubstringSchemaPlan{}, err
 	}
+	return planSubstringSchema(schema, fields)
+}
+
+// Field lists are validated per source before planning a shared table.
+func planSubstringSchema(schema map[string]any, fields []string) (SubstringSchemaPlan, error) {
+	plan := SubstringSchemaPlan{ChangedFields: []string{}}
 	if len(fields) == 0 {
 		return plan, nil
 	}
@@ -52,16 +57,28 @@ func PlanSubstringSchema(schema map[string]any, fields []string) (SubstringSchem
 	if err = dec.Decode(&next); err != nil {
 		return plan, err
 	}
+	return applySubstringFields(next, fields)
+}
+
+// applySubstringFields owns the decoded schema. Preview reuses the table GET's
+// decoded tree so reconciliation takes a single pass through the response.
+func applySubstringFields(next map[string]any, fields []string) (SubstringSchemaPlan, error) {
+	plan := SubstringSchemaPlan{ChangedFields: []string{}}
+	if len(fields) == 0 {
+		return plan, nil
+	}
 	docs, _ := next["document_schemas"].(map[string]any)
 	if len(docs) == 0 {
 		return plan, fmt.Errorf("substring indexing requires a declared document schema")
 	}
+	templates, _ := next["dynamic_templates"].([]any)
 	for _, field := range fields {
 		changed := false
+		path := strings.Split(field, ".")
 		for name, d := range docs {
 			doc, _ := d.(map[string]any)
 			root, _ := doc["schema"].(map[string]any)
-			mod, err := addSubstringMapping(root, strings.Split(field, "."))
+			mod, err := addSubstringMapping(root, path, len(templates) > 0)
 			if err != nil {
 				return SubstringSchemaPlan{}, fmt.Errorf("document type %s field %s: %w", name, field, err)
 			}
@@ -73,6 +90,8 @@ func PlanSubstringSchema(schema map[string]any, fields []string) (SubstringSchem
 	}
 	if len(plan.ChangedFields) > 0 {
 		slices.Sort(plan.ChangedFields)
+		// The public schema update endpoint assigns the next version.
+		delete(next, "version")
 		plan.Schema = next
 	}
 	return plan, nil
@@ -90,9 +109,30 @@ func checkProjectionSchema(node map[string]any) error {
 	return nil
 }
 
-func addSubstringMapping(root map[string]any, path []string) (bool, error) {
+// The server accepts a single concrete type plus null in either order.
+func projectionType(node map[string]any) string {
+	if name, ok := node["type"].(string); ok {
+		return name
+	}
+	names, _ := node["type"].([]any)
+	var kind string
+	for _, name := range names {
+		if name == "null" {
+			continue
+		}
+		value, ok := name.(string)
+		if !ok || kind != "" {
+			return ""
+		}
+		kind = value
+	}
+	return kind
+}
+
+func addSubstringMapping(root map[string]any, path []string, hasTemplates bool) (bool, error) {
+	dynamic := false
 	for i, key := range path {
-		if root == nil || key == "" || root["type"] != "object" {
+		if root == nil || key == "" || projectionType(root) != "object" {
 			return false, fmt.Errorf("expected an object with a named property")
 		}
 		if err := checkProjectionSchema(root); err != nil {
@@ -106,11 +146,17 @@ func addSubstringMapping(root map[string]any, path []string) (bool, error) {
 			props = map[string]any{}
 			root["properties"] = props
 		}
+		dynamic = dynamic || root["additionalProperties"] == true
 		prop, exists := props[key]
 		m, ok := prop.(map[string]any)
 		if !exists {
-			if root["additionalProperties"] != nil && root["additionalProperties"] != true {
-				return false, fmt.Errorf("cannot extend restricted object")
+			if hasTemplates {
+				return false, fmt.Errorf("explicit mapping required for an undeclared field with dynamic templates")
+			}
+			for _, rule := range []string{"additionalProperties", "unevaluatedProperties"} {
+				if root[rule] != nil && root[rule] != true {
+					return false, fmt.Errorf("cannot extend object restricted by %s", rule)
+				}
 			}
 			kind := "string"
 			if i < len(path)-1 {
@@ -118,6 +164,17 @@ func addSubstringMapping(root map[string]any, path []string) (bool, error) {
 			}
 			m = map[string]any{"type": kind}
 			props[key] = m
+			if kind == "string" && dynamic {
+				// Open objects index dynamic strings in _all and emit a
+				// keyword sibling for short values. Keep both query paths.
+				if len(path) == 1 || key != "keyword" {
+					m["x-antfly-types"] = []any{"text", "keyword"}
+				}
+				include, _ := root["x-antfly-include-in-all"].([]any)
+				if !slices.Contains(include, any(key)) {
+					root["x-antfly-include-in-all"] = append(include, key)
+				}
+			}
 		} else if !ok {
 			return false, fmt.Errorf("expected a property declaration")
 		}
@@ -125,91 +182,102 @@ func addSubstringMapping(root map[string]any, path []string) (bool, error) {
 			root = m
 			continue
 		}
-		if err := checkProjectionSchema(m); err != nil {
-			return false, err
-		}
-		if m["type"] != "string" {
-			return false, fmt.Errorf("expected an indexable string")
-		}
-		if detail, ok := m["x-antfly-field"]; ok {
-			cfg, ok := detail.(map[string]any)
-			if !ok || cfg["type"] != "text" || m["x-antfly-types"] != nil {
-				return false, fmt.Errorf("existing detailed mapping needs explicit migration")
-			}
-			for opt := range cfg {
-				if opt != "type" && opt != "analyzer" {
-					return false, fmt.Errorf("preserve detailed mapping option %s in an explicit migration", opt)
-				}
-			}
-			if analyzer, ok := cfg["analyzer"]; ok {
-				m["x-antfly-analyzer"] = analyzer
-			}
-			delete(m, "x-antfly-field")
-		}
-		types := []any{"text"}
-		if existing, ok := m["x-antfly-types"]; ok {
-			types, ok = existing.([]any)
-			if !ok {
-				return false, fmt.Errorf("invalid x-antfly-types")
-			}
-			if !slices.Contains(types, any("text")) {
-				return false, fmt.Errorf("explicit lexical mapping required")
-			}
-			if slices.Contains(types, any("substring")) {
-				return false, nil
-			}
-		}
-		m["x-antfly-types"] = append(types, "substring")
-		return true, nil
+		return addSubstringRepresentation(m)
 	}
 	return false, fmt.Errorf("empty field path")
 }
 
-// FullTextRebuildCandidates lists existing full-text indexes to budget for
-// when a table schema changes, including the server-managed default index.
-// Antfly decides which physical generations it can reuse.
-func FullTextRebuildCandidates(indexes []map[string]any) []string {
-	names := []string{}
-	for _, index := range indexes {
-		cfg, _ := index["config"].(map[string]any)
-		if cfg["type"] == "full_text" {
-			if name, ok := cfg["name"].(string); ok {
-				names = append(names, name)
+func addSubstringRepresentation(m map[string]any) (bool, error) {
+	if err := checkProjectionSchema(m); err != nil {
+		return false, err
+	}
+	// The native mapper takes the physical options and analyzer from the
+	// detailed mapping and the companion list from x-antfly-types.
+	kind := projectionType(m)
+	switch kind {
+	case "string", "text", "html", "search_as_you_type", "substring":
+	default:
+		return false, fmt.Errorf("expected an indexable string")
+	}
+	if kind == "string" {
+		kind = "text"
+	}
+	analyzer := m["x-antfly-analyzer"]
+	if detail := m["x-antfly-field"]; detail != nil {
+		cfg, ok := detail.(map[string]any)
+		if !ok || cfg["index"] == false {
+			return false, fmt.Errorf("expected an indexed field mapping")
+		}
+		kind, _ = cfg["type"].(string)
+		if cfg["analyzer"] != nil {
+			analyzer = cfg["analyzer"]
+		}
+		if subfields, ok := cfg["fields"].(map[string]any); ok {
+			if _, exists := subfields["_substring"]; exists {
+				return false, fmt.Errorf("substring companion conflicts with a named subfield")
 			}
 		}
 	}
-	slices.Sort(names)
-	return names
+	types := []any{kind}
+	if existing := m["x-antfly-types"]; existing != nil {
+		var ok bool
+		types, ok = existing.([]any)
+		if !ok {
+			return false, fmt.Errorf("invalid x-antfly-types")
+		}
+		if len(types) == 0 {
+			types = []any{kind}
+		}
+	}
+	if slices.Contains(types, any("text")) && slices.Contains(types, any("html")) {
+		return false, fmt.Errorf("text and html together do not emit a lexical field")
+	}
+	// Native candidate resolution needs the same emitted name in every
+	// document type. A substring root cannot also own the lexical slot.
+	if analyzer == "substring" {
+		return false, fmt.Errorf("substring root analyzer requires explicit migration to a lexical root and companion")
+	}
+	if slices.Contains(types, any("substring")) {
+		return false, nil
+	}
+	if !slices.Contains(types, any("text")) && !slices.Contains(types, any("html")) && !slices.Contains(types, any("search_as_you_type")) {
+		return false, fmt.Errorf("explicit lexical mapping required")
+	}
+	m["x-antfly-types"] = append(types, "substring")
+	return true, nil
 }
 
 func (p *Publisher) PreviewSubstringSchema(ctx context.Context, table string, fields []string) (SubstringSchemaPlan, error) {
+	if err := ValidateProcessing(&ProcessingDeclaration{SubstringFields: fields}); err != nil {
+		return SubstringSchemaPlan{}, err
+	}
 	raw, err := p.call(ctx, "GET", tablePath(table), nil)
 	if err != nil {
 		return SubstringSchemaPlan{}, err
 	}
 	var tableInfo struct {
-		Schema map[string]any `json:"schema"`
+		Schema  map[string]any `json:"schema"`
+		Indexes map[string]struct {
+			Type string `json:"type"`
+		} `json:"indexes"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err = dec.Decode(&tableInfo); err != nil {
 		return SubstringSchemaPlan{}, err
 	}
-	plan, err := PlanSubstringSchema(tableInfo.Schema, fields)
+	plan, err := applySubstringFields(tableInfo.Schema, fields)
 	if err != nil {
 		return SubstringSchemaPlan{}, err
 	}
 	if plan.Schema == nil {
 		return plan, nil
 	}
-	raw, err = p.call(ctx, "GET", tablePath(table)+"/indexes", nil)
-	if err != nil {
-		return SubstringSchemaPlan{}, err
+	for name, index := range tableInfo.Indexes {
+		if index.Type == "full_text" {
+			plan.FullTextRebuildCandidates = append(plan.FullTextRebuildCandidates, name)
+		}
 	}
-	var indexes []map[string]any
-	if err = json.Unmarshal(raw, &indexes); err != nil {
-		return SubstringSchemaPlan{}, err
-	}
-	plan.FullTextRebuildCandidates = FullTextRebuildCandidates(indexes)
+	slices.Sort(plan.FullTextRebuildCandidates)
 	return plan, nil
 }

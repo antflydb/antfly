@@ -162,7 +162,8 @@ func (b localManagement) PutSource(ctx context.Context, input management.Source)
 	// Omitted processing preserves the current private declaration atomically
 	// in the legacy mutation. Reconcile the persisted result, not the request.
 	b.s.mu.Lock()
-	for _, configured := range cloneProfile(b.s.profile).Sources {
+	profile := cloneProfile(b.s.profile)
+	for _, configured := range profile.Sources {
 		if configured.ID == input.Id {
 			source = configured
 			break
@@ -171,7 +172,7 @@ func (b localManagement) PutSource(ctx context.Context, input management.Source)
 	b.s.mu.Unlock()
 	if source.Processing != nil {
 		publisher := b.searchPublisher()
-		if err := publisher.EnsureProcessingTable(ctx, source.Table, source.Processing); err != nil {
+		if err := publisher.EnsureProfileTable(ctx, source.Table, profile.Sources); err != nil {
 			return management.Source{}, err
 		}
 		if err := ReconcileSourceSearch(ctx, publisher, source, b.s.knowledgeAudience); err != nil {
@@ -179,7 +180,7 @@ func (b localManagement) PutSource(ctx context.Context, input management.Source)
 		}
 	}
 	b.s.mu.Lock()
-	profile := cloneProfile(b.s.profile)
+	profile = cloneProfile(b.s.profile)
 	b.s.mu.Unlock()
 	runner := Runner{KnowledgeAudience: b.s.knowledgeAudience, Profile: profile, StateDir: b.s.runnerPath(), Publisher: b.searchPublisher()}
 	if !mutation.Rekeys {

@@ -849,9 +849,14 @@ indexing policy: changing it preserves artifact names, producer recipes,
 timestamps and access predicates. Use a server containing Antfly #1942 or its
 v0.3.x backport before enabling field-selected substring search.
 
-When the source creates a table, it includes these field mappings. For an
-existing shared table, use the following read-only command with the desired
-processing declaration in the source profile:
+Table creation combines the substring fields of all sources in the profile
+that share the destination. When promoting an undeclared string under open
+dynamic indexing, the proposed mapping retains cross-field search and the
+keyword representation. An explicit keyword representation also indexes long
+values that dynamic indexing would omit, so include it in storage estimates.
+
+For an existing shared table, preview the fields declared by a source with
+this read-only command:
 
 ```sh
 antfly-source processing --config profile.json --source "$SOURCE_ID" --plan-schema

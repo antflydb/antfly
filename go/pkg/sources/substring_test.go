@@ -41,7 +41,8 @@ func TestSubstringPresetLeavesRecipesAndStreamsStable(t *testing.T) {
 func TestSubstringSchemaPreviewPreservesDeclarations(t *testing.T) {
 	schema := SourceTableConfig()["schema"].(map[string]any)
 	props := schema["document_schemas"].(map[string]any)["doc"].(map[string]any)["schema"].(map[string]any)["properties"].(map[string]any)
-	props["text"] = map[string]any{"type": "string", "description": "public OCR", "x-antfly-field": map[string]any{"type": "text", "analyzer": "simple"}}
+	schema["version"] = 7
+	props["text"] = map[string]any{"type": "string", "description": "public OCR", "x-antfly-field": map[string]any{"type": "text", "analyzer": "simple", "fields": map[string]any{"raw": map[string]any{"type": "keyword", "sortable": true}}}}
 	original, err := json.Marshal(schema)
 	require.NoError(t, err)
 	plan, err := PlanSubstringSchema(schema, []string{"text", "caption.body"})
@@ -49,8 +50,14 @@ func TestSubstringSchemaPreviewPreservesDeclarations(t *testing.T) {
 	require.Equal(t, []string{"caption.body", "text"}, plan.ChangedFields)
 	out, err := json.Marshal(plan.Schema)
 	require.NoError(t, err)
-	require.Contains(t, string(out), `"x-antfly-analyzer":"simple"`)
+	require.NotContains(t, plan.Schema, "version")
+	plannedProps := plan.Schema["document_schemas"].(map[string]any)["doc"].(map[string]any)["schema"].(map[string]any)["properties"].(map[string]any)
+	require.Equal(t, props["text"].(map[string]any)["x-antfly-field"], plannedProps["text"].(map[string]any)["x-antfly-field"])
 	require.Contains(t, string(out), "public OCR")
+	caption := plannedProps["caption"].(map[string]any)
+	require.Equal(t, []any{"body"}, caption["x-antfly-include-in-all"])
+	body := caption["properties"].(map[string]any)["body"].(map[string]any)
+	require.Equal(t, []any{"text", "keyword", "substring"}, body["x-antfly-types"])
 	unchanged, err := json.Marshal(schema)
 	require.NoError(t, err)
 	require.Equal(t, original, unchanged)
@@ -63,7 +70,17 @@ func TestSubstringSchemaPreviewPreservesDeclarations(t *testing.T) {
 	require.Error(t, err)
 	props["only_substrings"] = map[string]any{"type": "string", "x-antfly-types": []string{"substring"}}
 	_, err = PlanSubstringSchema(schema, []string{"only_substrings"})
-	require.ErrorContains(t, err, "lexical mapping required")
+	require.NoError(t, err)
+	props["nullable"] = map[string]any{"type": []string{"null", "string"}, "x-antfly-types": []string{"html"}}
+	updated, err := PlanSubstringSchema(schema, []string{"nullable"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"nullable"}, updated.ChangedFields)
+	props["ambiguous"] = map[string]any{"type": "string", "x-antfly-analyzer": "substring", "x-antfly-types": []string{"text", "substring"}}
+	_, err = PlanSubstringSchema(schema, []string{"ambiguous"})
+	require.ErrorContains(t, err, "substring root analyzer")
+	props["closed"] = map[string]any{"type": "object", "unevaluatedProperties": false}
+	_, err = PlanSubstringSchema(schema, []string{"closed.new"})
+	require.ErrorContains(t, err, "unevaluatedProperties")
 	props["text"].(map[string]any)["x-antfly-index"] = false
 	_, err = PlanSubstringSchema(schema, []string{"text"})
 	require.Error(t, err)
@@ -78,21 +95,25 @@ func TestSubstringReconcilePreviewsExistingTableBeforeWrites(t *testing.T) {
 			w.WriteHeader(404)
 			return
 		}
-		json.NewEncoder(w).Encode(config)
+		json.NewEncoder(w).Encode(map[string]any{"schema": config["schema"], "indexes": map[string]any{"chunks": map[string]any{"type": "full_text"}, "pages": map[string]any{"type": "full_text"}, "dense": map[string]any{"type": "embeddings"}}})
 	})
 	mux.HandleFunc("POST /tables/docs", func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&config))
 		created = true
-	})
-	mux.HandleFunc("GET /tables/docs/indexes", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`[{"config":{"name":"chunks","type":"full_text"}},{"config":{"name":"dense","type":"embeddings"}},{"config":{"name":"pages","type":"full_text"}}]`))
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	p := Publisher{Endpoint: server.URL}
 	ctx := context.Background()
 	plan := ProcessingDeclaration{SubstringFields: []string{"text"}}
-	require.NoError(t, p.EnsureProcessingTable(ctx, "docs", &plan))
+	owners := []Source{
+		{Table: "docs"}, {Table: "unrelated", Processing: &ProcessingDeclaration{SubstringFields: []string{"source_id"}}},
+		{Table: "docs", Processing: &plan}, {Table: "docs", Processing: &ProcessingDeclaration{SubstringFields: []string{"body", "text"}}},
+	}
+	require.NoError(t, p.EnsureProfileTable(ctx, "docs", owners))
+	check, err := p.PreviewSubstringSchema(ctx, "docs", []string{"body", "text"})
+	require.NoError(t, err)
+	require.Empty(t, check.ChangedFields)
 	require.NoError(t, ReconcileProcessing(ctx, &p, "docs", &plan))
 	config = SourceTableConfig()
 	preview, err := p.PreviewSubstringSchema(ctx, "docs", plan.SubstringFields)
