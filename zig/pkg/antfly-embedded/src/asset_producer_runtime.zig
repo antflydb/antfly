@@ -4407,7 +4407,7 @@ pub const Runtime = struct {
 
         fn add(self: *ReaderMimeShape, mime: []const u8, index: usize) void {
             const essence = std.mem.trim(u8, mime[0 .. std.mem.indexOfScalar(u8, mime, ';') orelse mime.len], " \t");
-            const names = [_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp" };
+            const names = [_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp", "image/tiff" };
             var mask: u8 = 0;
             for (names, 0..) |name, bit| {
                 if (std.ascii.eqlIgnoreCase(essence, name)) mask = @as(u8, 1) << @intCast(bit);

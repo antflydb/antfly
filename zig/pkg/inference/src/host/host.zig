@@ -3323,6 +3323,9 @@ fn localModelCapabilitiesInScope(
         .borrowed_rasters = (task == .read and manifest.native_arch_hint == .florence) or
             (task == .embed and modalities.image),
     };
+    if (task == .embed and modalities.image) {
+        for ([_][]const u8{ "image/bmp", "image/gif", "image/tiff" }) |mime| try result.accepted_mime_types.add(mime);
+    }
     for (manifest.capabilities) |capability| {
         const prefix = "inference.mime_type=";
         if (std.mem.startsWith(u8, capability, prefix)) {

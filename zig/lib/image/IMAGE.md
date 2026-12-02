@@ -65,6 +65,12 @@ Current non-core format boundaries:
   including inference preprocessing and DB `remoteMedia` embeddings. It covers
   uncompressed indexed/truecolor BMPs and rejects bitfields/RLE as typed
   unsupported inputs.
+- TIFF still-image decode uses the first directory of a classic, strip-based
+  TIFF in either byte order. It reads 1/2/4/8-bit grayscale and 8-bit RGB
+  or RGBA, with uncompressed, PackBits, LZW and Deflate strips. Bilevel fax
+  strips use the shared CCITT decoder. Dimension and byte limits apply before
+  pixel allocation. Tiled TIFF, rotated orientations and BigTIFF are outside
+  this decoder's supported input set.
 - WebP has a pure-Zig parser/probe boundary in the shared layer, VP8L
   still-image decode paths, and a constrained VP8 lossy still-image decoder
   for intra keyframes with VP8 loop filtering and optional `ALPH` composition.
@@ -338,7 +344,7 @@ bucket plus an optional larger external bucket for periodic validation.
 
 ## Out Of Scope
 
-APNG decode, TIFF decode, PDF `JPXDecode` alpha/CMYK variants (see JPEG 2000
+APNG decode, PDF `JPXDecode` alpha/CMYK variants (see JPEG 2000
 above), and PDF `JBIG2Decode` were not required for the original `stb_image`
 migration and are not implemented.
 

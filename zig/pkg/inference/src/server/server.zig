@@ -32776,6 +32776,7 @@ fn appendResolvedInferenceCapabilities(
         modality_index += 1;
     }
     try buf.appendSlice(allocator, "],\"accepted_mime_types\":[");
+    const native_image_embedding = accepts_image and std.mem.eql(u8, resolved_task, "embed");
     var mime_index: usize = 0;
     for ([_]struct { bool, []const u8 }{
         .{ accepts_text, "text/plain" },
@@ -32783,6 +32784,9 @@ fn appendResolvedInferenceCapabilities(
         .{ accepts_image, "image/png" },
         .{ accepts_image, "image/jpeg" },
         .{ accepts_image, "image/webp" },
+        .{ native_image_embedding, "image/bmp" },
+        .{ native_image_embedding, "image/gif" },
+        .{ native_image_embedding, "image/tiff" },
         .{ accepts_audio and audio_mod.canDecodeMime("audio/wav"), "audio/wav" },
         .{ accepts_audio and audio_mod.canDecodeMime("audio/mpeg"), "audio/mpeg" },
         .{ accepts_audio and audio_mod.canDecodeMime("audio/aac"), "audio/aac" },
@@ -32817,7 +32821,8 @@ fn appendResolvedInferenceCapabilities(
             accepts_document,
             accepts_video,
         );
-        var duplicate = false;
+        var duplicate = native_image_embedding and
+            (std.mem.eql(u8, value, "image/bmp") or std.mem.eql(u8, value, "image/gif") or std.mem.eql(u8, value, "image/tiff"));
         for (manifest_capabilities[0..capability_index]) |prior| {
             if (std.mem.eql(u8, prior, capability)) duplicate = true;
         }
@@ -34474,7 +34479,7 @@ test "standalone inference catalog validates extensible MIME against executor co
             &invalid,
             alloc,
             "embedders",
-            &.{"inference.mime_type=image/tiff"},
+            &.{"inference.mime_type=image/heic"},
             .native_dense_embedding,
             null,
             1024,
