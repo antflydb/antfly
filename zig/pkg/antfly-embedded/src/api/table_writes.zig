@@ -963,6 +963,7 @@ pub const BoundTableWriteSource = struct {
         // validation. New validation failures still enter the existing ABORT path.
         if (table.source_producer != .unlabelled) try validateTransactionAgainstLocalSchema(alloc, db, txn_id, table.writes, table.deletes, table.transforms);
         try db.writeTransaction(txn_id, .{
+            .commit_requires = table.commit_requires,
             .completion_ordinary_producer = table.source_producer == .ordinary,
             .completion_legacy_producer = table.source_producer == .legacy_cdc,
 

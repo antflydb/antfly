@@ -106,3 +106,56 @@ pub const SeededPagesSink = struct {
         try self.inner.on_end(self.inner.ptr);
     }
 };
+
+/// Applies reviewed OCR output to a borrowed published or freshly extracted
+/// page. In particular, a retained page may belong to a decoder-owned arena.
+pub const RepairPagesSink = struct {
+    alloc: Allocator,
+    pages: std.AutoHashMapUnmanaged(u32, *const artifact_seeds.ExtractionUnit) = .empty,
+    inner: document_extraction.UnitSink,
+
+    pub fn sink(self: *@This()) document_extraction.UnitSink {
+        return .{ .ptr = self, .on_begin = begin, .on_unit = accept, .on_end = end };
+    }
+
+    fn begin(ptr: *anyopaque, info: document_extraction.StreamInfo) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try self.inner.on_begin(self.inner.ptr, info);
+    }
+
+    fn accept(ptr: *anyopaque, unit: *document_extraction.Unit) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const page = if (unit.page_number) |number| self.pages.fetchRemove(number) else null;
+        const seed = page orelse return self.inner.on_unit(self.inner.ptr, unit);
+        var fixed = try repairedUnitAlloc(self.alloc, seed.value.*, unit.*);
+        defer fixed.deinit(self.alloc);
+        try self.inner.on_unit(self.inner.ptr, &fixed);
+    }
+
+    fn end(ptr: *anyopaque) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (self.pages.count() != 0) return error.InvalidDocumentExtractionState;
+        try self.inner.on_end(self.inner.ptr);
+    }
+};
+
+pub fn repairedUnitAlloc(alloc: Allocator, seed: artifact_seeds.ExtractionUnit, unit: document_extraction.Unit) !document_extraction.Unit {
+    var facts = seed;
+    facts.page_label = unit.page_label;
+    facts.page_bbox = unit.page_bbox;
+    facts.page_rotation = unit.page_rotation;
+    var fixed = try unitAlloc(alloc, facts, unit.unit_id);
+    errdefer fixed.deinit(alloc);
+    const method = try alloc.dupe(u8, "ocr_repair");
+    alloc.free(fixed.method);
+    fixed.method = method;
+    if (unit.source_path) |path| fixed.source_path = try alloc.dupe(u8, path);
+    if (unit.source_sha256) |sha| fixed.source_sha256 = try alloc.dupe(u8, sha);
+    fixed.byte_length = unit.byte_length;
+    fixed.ocr_used = true;
+    fixed.ocr_attempted = true;
+    fixed.extraction_status = try alloc.dupe(u8, "completed_ocr");
+    fixed.reader_model = try alloc.dupe(u8, seed.reader_model.?);
+    fixed.reader_revision = try alloc.dupe(u8, seed.reader_revision.?);
+    return fixed;
+}

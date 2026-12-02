@@ -7389,6 +7389,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     preparation_memo,
                     extraction_seed,
                 );
+                // Replay owns the new generation and its coverage. Crediting
+                // the previous manifest here would misreport the repair.
+                if (extraction_seed) |seed| if (seed.deferred) |deferred| if (deferred.*) return;
                 var selected_manifest: ?[]const u8 = null;
                 var i = artifact_writes.items.len;
                 while (i > 0) {
@@ -8598,6 +8601,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             /// extracts the document on replay, using them in place of its
             /// own (`deferred` is set so the caller plans that replay).
             partial: bool = false,
+            repair: ?artifact_seeds.ExtractionRepair = null,
             deferred: ?*bool = null,
         };
 
@@ -8888,6 +8892,38 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config);
             defer if (metadata_fingerprint) |fingerprint| alloc.free(fingerprint);
+            if (extraction_seed) |seed| if (seed.repair) |repair| {
+                if (has_unit_chunk_seeds or from_generation != repair.generation or
+                    (metadata_fingerprint != null and !std.mem.eql(u8, metadata_fingerprint.?, repair.source_fingerprint))) return error.ArtifactSeedNotAccepted;
+                const completion = @import("enrichment/document_extraction_completion.zig");
+                const page_count = (try completion.repairPageCount(alloc, existing_manifest, source_url, repair.source_fingerprint)) orelse return error.ArtifactSeedNotAccepted;
+                if (!try completion.repairStateMatches(alloc, existing_state, repair.source_fingerprint, page_count)) return error.ArtifactSeedNotAccepted;
+                for (seed.units) |page| {
+                    const number = page.page_number.?;
+                    if (number > page_count) return error.ArtifactSeedNotAccepted;
+                    if (page.page_bbox) |expected| {
+                        const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
+                        defer alloc.free(id);
+                        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
+                        defer alloc.free(unit_key);
+                        const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
+                        defer alloc.free(bytes);
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        defer page_header.deinit();
+                        if (!std.mem.eql(f64, &expected, &(page_header.value.provenance.page_bbox orelse return error.ArtifactSeedNotAccepted))) return error.ArtifactSeedNotAccepted;
+                    }
+                }
+                const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                const previous = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
+                defer if (previous) |bytes| alloc.free(bytes);
+                const record = try artifact_seed_chunks.mergeRepairAlloc(alloc, previous, source_url, config_json, seed.text);
+                defer alloc.free(record);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, key, record);
+                seed.result.* = .{ .outcome = .accepted };
+                if (seed.deferred) |flag| flag.* = true;
+                return;
+            };
             // As in async replay, checksum opt-in requires verified bytes;
             // metadata-only legacy fingerprints cannot prove that provenance.
             if (!must_force) {
@@ -8907,6 +8943,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             if (extraction_seed) |seed| {
+                // A newly supplied seed supersedes any outstanding extraction
+                // target. Otherwise its old receipt can force replay over the
+                // replacement, or repeatedly chase a deleted generation.
+                const intent = @import("artifact_reprocess_intent.zig");
+                inline for (.{ artifact_seed_chunks.repairKeyAlloc, intent.keyAlloc, intent.receiptKeyAlloc }) |make_key|
+                    try appendPreparedOwnedDelete(alloc, artifact_delete_keys, try make_key(alloc, request.doc_key, artifact_name));
                 const partial_key = try artifact_seed_chunks.partialExtractionKeyAlloc(alloc, request.doc_key, artifact_name);
                 var partial_key_owned = true;
                 defer if (partial_key_owned) alloc.free(partial_key);
@@ -9126,6 +9168,30 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             defer extraction.deinit(document_extraction_alloc);
             extraction.execution_json = request.execution_json;
+            if (extraction_seed == null and source_is_pdf) {
+                const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                const record = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
+                defer if (record) |bytes| alloc.free(bytes);
+                if (try artifact_seed_chunks.repairSeed(record, source_url, config_json)) |json| {
+                    var parsed = try std.json.parseFromSlice(std.json.Value, document_extraction_alloc, json, .{ .parse_numbers = false });
+                    defer parsed.deinit();
+                    const guard = (try artifact_seeds.extractionRepair(parsed.value)) orelse return error.InvalidArtifactSeed;
+                    if (std.mem.eql(u8, guard.source_fingerprint, source_fingerprint)) {
+                        const pages = try artifact_seeds.decodeExtractionUnitsAlloc(document_extraction_alloc, parsed.value);
+                        defer artifact_seeds.freeExtractionUnits(document_extraction_alloc, pages);
+                        var by_number: std.AutoHashMapUnmanaged(u32, *const artifact_seeds.ExtractionUnit) = .empty;
+                        defer by_number.deinit(document_extraction_alloc);
+                        for (pages) |*page| try by_number.put(document_extraction_alloc, page.page_number.?, page);
+                        for (extraction.units) |*unit| {
+                            const page = by_number.get(unit.page_number orelse continue) orelse continue;
+                            const fixed = try @import("enrichment/seeded_extraction_units.zig").repairedUnitAlloc(document_extraction_alloc, page.*, unit.*);
+                            unit.deinit(document_extraction_alloc);
+                            unit.* = fixed;
+                        }
+                    }
+                }
+            }
             if (extraction_seed != null) {
                 // Seeded text is the complete extraction: nothing to generate.
             } else if (S.ownerField(db, "enrichment_runtime").*) |runtime| {

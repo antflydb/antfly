@@ -2827,7 +2827,7 @@ pub const ArtifactRepairReason = enum {
     }
 };
 
-/// An already computed result for a named enrichment, written as `_artifacts.<name>` in a document or transform. The enrichment defines the output contract (content type, dimensions, vector space); the seed does not repeat it. `"<name>": null` drops the accepted output so its producer regenerates it; omitting a name leaves it unchanged. `value` by enrichment kind: - Text asset: a string (`""` is a valid, complete empty result), or `{ "text": "..." }`. - JSON asset: any JSON value. - Document extraction asset: `{ "text": "..." }`, the already extracted plain text, or `{ "units": [ExtractionUnitSeed] }`, the extracted units themselves with their pages, layout and transcript phrases. No fetch, OCR or transcription runs; `source` identifies the remote object it was extracted from. With `"partial": true` the units are some pages of the document (each with its `page_number`, once): the producer extracts the document after the write and uses these pages in place of its own, so only the other pages are extracted, OCRed or transcribed. Unit-scoped chunks and vectors cannot be seeded in that write. - Document embedding: an array of finite numbers. - Chunk-derived embedding: an array of `ChunkVectorSeed`. - Sparse embedding: `{ "indices": [...], "values": [...] }` with unique indices. - Chunk-derived sparse embedding: an array of `SparseChunkVectorSeed`. For chunk-derived vectors (dense or sparse, including those of a document extraction's unit chunks), `null` embeds the chunks again in the same write; an embedder must be configured. Descriptive read fields (`artifact_id`, `artifact_ref`, `kind`, `status`, `dims`, `items`, `content_type`) and internal routing fields are rejected.
+/// An already computed result for a named enrichment, written as `_artifacts.<name>` in a document or transform. The enrichment defines the output contract (content type, dimensions, vector space); the seed does not repeat it. `"<name>": null` drops the accepted output so its producer regenerates it; omitting a name leaves it unchanged. `value` by enrichment kind: - Text asset: a string (`""` is a valid, complete empty result), or `{ "text": "..." }`. - JSON asset: any JSON value. - Document extraction asset: `{ "text": "..." }`, the already extracted plain text, or `{ "units": [ExtractionUnitSeed] }`, the extracted units themselves with their pages, layout and transcript phrases. No fetch, OCR or transcription runs; `source` identifies the remote object it was extracted from. With `"partial": true` the units are some pages of the document (each with its `page_number`, once): the producer extracts the document after the write and uses these pages in place of its own, so only the other pages are extracted, OCRed or transcribed. Unit-scoped chunks and vectors cannot be seeded in that write. For an already published PDF, use `{"repair": {"generation": N, "source_fingerprint": "..."}, "units": [...]}` with the values from its raw manifest. Each listed page requires nonempty text, its local one-based page number, and the caller-asserted `reader_model` and `reader_revision`. Optional text_regions identify the accepted region outputs in source page points. Receipt of this write queues replay. The native local and Lite engines retain the other published pages and their coverage when publishing the repair. - Document embedding: an array of finite numbers. - Chunk-derived embedding: an array of `ChunkVectorSeed`. - Sparse embedding: `{ "indices": [...], "values": [...] }` with unique indices. - Chunk-derived sparse embedding: an array of `SparseChunkVectorSeed`. For chunk-derived vectors (dense or sparse, including those of a document extraction's unit chunks), `null` embeds the chunks again in the same write; an embedder must be configured. Descriptive read fields (`artifact_id`, `artifact_ref`, `kind`, `status`, `dims`, `items`, `content_type`) and internal routing fields are rejected.
 pub const ArtifactSeed = struct {
     /// The seeded result; its shape follows the enrichment kind.
     value: std.json.Value,
@@ -21509,7 +21509,7 @@ pub const ExtractionToken = struct {
     }
 };
 
-/// One unit of a rich document extraction seed. Only data the caller has is recorded; nothing absent (coordinates, timing) is fabricated. Unit ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+/// One unit of a rich document extraction seed. Only data the caller has is recorded; nothing absent (coordinates, timing) is fabricated. Unit ids are `<unit_type>:<ordinal>`, numbered from 000001 in order. A page repair retains the published unit id and original page geometry. Its additional string fields `reader_model` and `reader_revision` name the reader that produced the replacement text.
 pub const ExtractionUnitSeed = struct {
     text: []const u8,
     /// Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit).
@@ -21524,6 +21524,10 @@ pub const ExtractionUnitSeed = struct {
     text_regions: ?[]const TextBoxSeed = null,
     /// Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`.
     text_blocks: ?[]const TextBoxSeed = null,
+    /// Required only for page repair. Caller-asserted reader model.
+    reader_model: ?[]const u8 = null,
+    /// Required only for page repair. Caller-asserted immutable reader revision.
+    reader_revision: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -21536,6 +21540,8 @@ pub const ExtractionUnitSeed = struct {
         .{ "spans", "spans", true },
         .{ "text_regions", "text_regions", true },
         .{ "text_blocks", "text_blocks", true },
+        .{ "reader_model", "reader_model", true },
+        .{ "reader_revision", "reader_revision", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -21580,6 +21586,14 @@ pub const ExtractionUnitSeed = struct {
         }
         if (self.text_blocks) |value| {
             try jw.objectField("text_blocks");
+            try jw.write(value);
+        }
+        if (self.reader_model) |value| {
+            try jw.objectField("reader_model");
+            try jw.write(value);
+        }
+        if (self.reader_revision) |value| {
+            try jw.objectField("reader_revision");
             try jw.write(value);
         }
         try jw.endObject();

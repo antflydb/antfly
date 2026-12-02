@@ -38,6 +38,14 @@ class ArtifactSeed:
       write and uses these pages in place of its own, so only the other
       pages are extracted, OCRed or transcribed. Unit-scoped chunks and
       vectors cannot be seeded in that write.
+      For an already published PDF, use `{"repair": {"generation": N,
+      "source_fingerprint": "..."}, "units": [...]}` with the values from
+      its raw manifest. Each listed page requires nonempty text, its local
+      one-based page number, and the caller-asserted `reader_model` and
+      `reader_revision`. Optional text_regions identify the accepted region
+      outputs in source page points. Receipt of this write queues replay.
+      The native local and Lite engines retain the other published pages
+      and their coverage when publishing the repair.
     - Document embedding: an array of finite numbers.
     - Chunk-derived embedding: an array of `ChunkVectorSeed`.
     - Sparse embedding: `{ "indices": [...], "values": [...] }` with
