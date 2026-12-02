@@ -46,6 +46,7 @@ const AdmissionWindow = struct {
     const outside: u64 = @as(u64, 1) << 62;
     const closing: u64 = @as(u64, 1) << 61;
     const count_mask: u64 = closing - 1;
+    transactions: execution_control_mod.ExecutionLane = .{},
     state: std.atomic.Value(u64) = .init(0),
     const Borrow = struct {
         window: *AdmissionWindow,
@@ -54,8 +55,17 @@ const AdmissionWindow = struct {
             std.debug.assert((old & count_mask) != 0 and (old & busy) != 0);
         }
     };
-    fn reserve(self: *AdmissionWindow) bool {
-        return self.state.cmpxchgStrong(0, busy, .acq_rel, .acquire) == null;
+    const Policy = enum { required_page, opportunistic, owned_step };
+    fn reserve(self: *AdmissionWindow, control: InferenceExecutionControl, comptime policy: Policy) !execution_control_mod.ExecutionLane.Lease {
+        // Only a joining PAGE can queue here: it holds no numerical lane.
+        // Hooks already inside the step must decline without waiting for it.
+        const lease = if (policy == .required_page)
+            try self.transactions.acquire(control)
+        else
+            self.transactions.tryAcquireIdle() orelse return error.ResourceTemporarilyUnavailable;
+        const old = self.state.swap(busy, .acq_rel);
+        std.debug.assert(old == 0);
+        return lease;
     }
     fn abandonUnpublished(self: *AdmissionWindow) void {
         std.debug.assert(self.state.swap(0, .acq_rel) == busy);
@@ -86,6 +96,42 @@ const AdmissionWindow = struct {
         std.debug.assert(self.state.swap(0, .acq_rel) == (busy | closing));
     }
 };
+
+test "reader admission queues cold peers on the transaction and keeps owned steps nonblocking" {
+    const WaitingPage = struct {
+        window: *AdmissionWindow,
+        owner: execution_control_mod.ExecutionLane.Lease,
+        cancel: bool,
+
+        fn check(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            // The control callback and both actors run on the same thread.
+            if (self.window.transactions.head == null) return;
+            if (self.cancel) return error.Cancelled;
+            self.window.closeOutside();
+            self.window.finishRestored();
+            self.owner.release();
+        }
+    };
+
+    var window: AdmissionWindow = .{};
+    var page = WaitingPage{ .window = &window, .owner = try window.reserve(.{}, .required_page), .cancel = true };
+    window.publishOutside();
+    const control = InferenceExecutionControl{ .ptr = &page, .check_fn = WaitingPage.check };
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, window.reserve(.{}, .owned_step));
+    try std.testing.expectError(error.Cancelled, window.reserve(control, .required_page));
+    // Cancellation removed only the waiter. The old provider is still outside.
+    const borrow = (try window.borrowOutside()).?;
+    borrow.finish();
+    page.cancel = false;
+    const joined = try window.reserve(control, .required_page);
+    try std.testing.expect((try window.borrowOutside()) == null);
+    window.abandonUnpublished();
+    joined.release();
+    const next = try window.reserve(.{}, .opportunistic);
+    window.abandonUnpublished();
+    next.release();
+}
 
 /// Owns a reader epoch, its worker, page controls and all shared leases.
 pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
@@ -140,6 +186,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         controls: [reader_execution_pool.Pool.max_capacity]?InferenceExecutionControl = @splat(null),
         registered_pages: usize = 0,
         admitted_pages: usize = 0,
+        projected_pages: std.atomic.Value(u64) = .init(0),
         admitted_plans: [reader_execution_pool.Pool.max_capacity]?PagePlan = @splat(null),
         // The pool publishes the cold context before its creator registers.
         // Its already funded plan participates from publication through handoff.
@@ -978,6 +1025,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         }
         pub const AdmissionPark = struct {
             ctx: *LightOnStreamContext,
+            transaction: execution_control_mod.ExecutionLane.Lease,
             return_with_step: bool = false,
             cuda: if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute.ReaderEpochPark else void = if (build_options.enable_cuda) .{} else {},
             active: bool = false,
@@ -1042,6 +1090,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     ctx.execution_pause.resumeWithStepLocked();
                     self.active = false;
                     ctx.admission_window.finishRestored();
+                    self.transaction.release();
                     if (!self.return_with_step) ctx.unlockStep();
                     return;
                 }
@@ -1065,20 +1114,24 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         /// entry, then release provider→Session→native→reader→step exclusion.
         /// Supplier callbacks run only after this function returns successfully.
         fn parkForAdmission(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !AdmissionPark {
-            return ctx.parkPolicy(control, false);
+            return ctx.parkPolicy(control, .opportunistic);
         }
         /// ONLY the synchronous Executor pre-graph hook may call this: its
         /// actual ExecutionAccess already owns step/FIFO. A busy outside owner
         /// returns BEFORE pause/custody changes; caller keeps its original step
         /// and may precommit-decline graph instead of waiting while holding it.
         pub fn parkWithOwnedStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !AdmissionPark {
-            return ctx.parkPolicy(control, true);
+            return ctx.parkPolicy(control, .owned_step);
         }
-        fn parkPolicy(ctx: *LightOnStreamContext, control: InferenceExecutionControl, comptime already_owned_step: bool) !AdmissionPark {
+        fn parkPolicy(ctx: *LightOnStreamContext, control: InferenceExecutionControl, comptime policy: AdmissionWindow.Policy) !AdmissionPark {
+            const already_owned_step = policy == .owned_step;
             try control.check();
-            if (!ctx.admission_window.reserve()) return error.ResourceTemporarilyUnavailable;
+            const transaction = try ctx.admission_window.reserve(control, policy);
             var serial_owned = true;
-            errdefer if (serial_owned) ctx.admission_window.abandonUnpublished();
+            errdefer if (serial_owned) {
+                ctx.admission_window.abandonUnpublished();
+                transaction.release();
+            };
             if (!already_owned_step) try ctx.lockAdmissionRaw(control);
             var step_owned = true;
             // Before transfer, failures preserve the hook caller's original
@@ -1087,7 +1140,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             try ctx.execution_pause.pauseWithStepLocked();
             var pause_owned = true;
             errdefer if (pause_owned) ctx.execution_pause.resumeWithStepLocked();
-            var parked = AdmissionPark{ .ctx = ctx, .return_with_step = already_owned_step };
+            var parked = AdmissionPark{ .ctx = ctx, .transaction = transaction, .return_with_step = already_owned_step };
             if (ctx.cb) |*cb| switch (cb.kind()) {
                 .cuda => if (comptime build_options.enable_cuda) {
                     const norms = ctx.norm_preparation orelse return error.UnsupportedReaderEpochBackend;
@@ -1395,7 +1448,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         fn admitPageInternal(ctx: *LightOnStreamContext, factory: *Factory, index: ?usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !PageFunding {
             factory.denied_refill = .none;
             if (unpublished) std.debug.assert(ctx.cb == null and ctx.worker == null and ctx.registered_pages == 0);
-            var parked: ?AdmissionPark = if (!unpublished) try ctx.parkForAdmission(factory.control) else null;
+            var parked: ?AdmissionPark = if (!unpublished) try ctx.parkPolicy(factory.control, .required_page) else null;
             defer if (parked) |*owner| owner.restore() catch platform.inference_process_supervisor.restartWorker();
             // Resource-bearing choices are immutable for a shared backend.
             if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
@@ -1566,6 +1619,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             std.debug.assert(ctx.controls[slot] != null and ctx.admitted_plans[slot] == null);
             ctx.admitted_plans[slot] = plan;
             ctx.admitted_pages += 1;
+        }
+
+        pub fn admissionProgress(ctx: *LightOnStreamContext) u64 {
+            // Both counters belong to this epoch. Admission retries and
+            // rolled-back reservations cannot masquerade as numerical work.
+            return ctx.coordinator.schedulerStats().step_batches_total +% ctx.projected_pages.load(.monotonic);
         }
 
         pub fn finishVision(ctx: *LightOnStreamContext, slot: usize) void {

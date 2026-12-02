@@ -37,7 +37,7 @@ pub const Refill = union(enum) {
 /// the same denied lease is not progress. Cold creators have no running cohort.
 pub const AdmissionWait = struct {
     last_progress_ns: u64,
-    observed_steps: u64 = 0,
+    observed_progress: u64 = 0,
     retry_delay_ns: u64 = std.time.ns_per_ms,
     retried_changed_epoch: bool = false,
 
@@ -50,8 +50,8 @@ pub const AdmissionWait = struct {
     /// External pressure and progress can change without a ledger refund.
     const watchdog_ns = 100 * std.time.ns_per_ms;
 
-    pub fn canRetry(self: *AdmissionWait, now: u64, steps: ?u64, deadline: ?u64) bool {
-        if (self.expired(now, steps)) return false;
+    pub fn canRetry(self: *AdmissionWait, now: u64, progress: ?u64, deadline: ?u64) bool {
+        if (self.expired(now, progress)) return false;
         return if (deadline) |end| end -| now > watchdog_ns else true;
     }
 
@@ -101,10 +101,10 @@ pub const AdmissionWait = struct {
         platform.time.sleepNs(self.nextRetryDelayNs());
     }
 
-    pub fn expired(self: *AdmissionWait, now: u64, steps: ?u64) bool {
-        if (steps) |current| {
-            if (current != self.observed_steps) {
-                self.observed_steps = current;
+    pub fn expired(self: *AdmissionWait, now: u64, progress: ?u64) bool {
+        if (progress) |current| {
+            if (current != self.observed_progress) {
+                self.observed_progress = current;
                 self.last_progress_ns = now;
             }
         }

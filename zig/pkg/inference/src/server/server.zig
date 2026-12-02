@@ -9974,9 +9974,14 @@ pub const Node = struct {
         fn project(raw: *anyopaque, allocator: std.mem.Allocator, images: []const []const u8, limits: qwen3vl_projector.Limits) !qwen3vl_projector.ProjectedImages {
             const request: *@This() = @ptrCast(@alignCast(raw));
             defer if (request.cuda_group != null) request.ctx.finishVision(request.page_index);
-            if (request.ctx.features.cpu_preprocess) return encodeCpuPrepared(raw, allocator, images, limits);
-            if (request.ctx.features.vision_batch_items > 1) return encode(raw, allocator, images, limits);
-            return encodeSerial(raw, allocator, images, limits);
+            const projected = if (request.ctx.features.cpu_preprocess)
+                try encodeCpuPrepared(raw, allocator, images, limits)
+            else if (request.ctx.features.vision_batch_items > 1)
+                try encode(raw, allocator, images, limits)
+            else
+                try encodeSerial(raw, allocator, images, limits);
+            _ = request.ctx.projected_pages.fetchAdd(1, .monotonic);
+            return projected;
         }
 
         /// Borrow the Set only while this exact PAGE step/B is actually owned.
@@ -10566,7 +10571,7 @@ pub const Node = struct {
         const admission_wait_started = platform.time.monotonicNs();
         // A long page can legitimately retain KV beyond the stall interval
         // even in a small cohort. The request deadline still bounds total wait.
-        var admission_wait = LightOnAdmissionWait{ .last_progress_ns = admission_wait_started, .observed_steps = ctx.coordinator.schedulerStats().step_batches_total };
+        var admission_wait = LightOnAdmissionWait{ .last_progress_ns = admission_wait_started, .observed_progress = ctx.admissionProgress() };
         const capacity = if (model.session.run_admission) |admission| admission.controller else null;
         var admission_progress_poll_ns = admission_wait_started;
         var logged_wait = false;
@@ -10592,7 +10597,7 @@ pub const Node = struct {
                 const now = platform.time.monotonicNs();
                 const progress: ?u64 = if (now -| admission_progress_poll_ns >= 100 * std.time.ns_per_ms) blk: {
                     admission_progress_poll_ns = now;
-                    break :blk ctx.coordinator.schedulerStats().step_batches_total;
+                    break :blk ctx.admissionProgress();
                 } else null;
                 // A known capacity refusal should reach the caller before
                 // the outer request turns it into an untyped timeout.
@@ -33908,7 +33913,7 @@ test "LightOnOCR3 solo denial names the combined budget rather than scratch" {
 
 test "LightOnOCR3 wide admission waits for progressing cohorts and bounds stalled capacity" {
     const second = std.time.ns_per_s;
-    var active = LightOnAdmissionWait{ .last_progress_ns = 0, .observed_steps = 7 };
+    var active = LightOnAdmissionWait{ .last_progress_ns = 0, .observed_progress = 7 };
     try std.testing.expect(!active.expired(20 * second, 8));
     try std.testing.expect(!active.expired(40 * second, 9));
     try std.testing.expect(!active.expired(60 * second, 10));
