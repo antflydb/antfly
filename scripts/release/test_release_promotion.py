@@ -57,14 +57,16 @@ class ReleasePromotionTests(unittest.TestCase):
 
         def invocation(name):
             text = (root / ".github/workflows" / name).read_text()
-            return (
-                text.split("      - name: Build source-declared runtime archives\n", 1)[
-                    1
-                ]
-                .split("        run: |\n", 1)[1]
-                .split("\n      - ", 1)[0]
-                .strip()
+            step = text.split(
+                "      - name: Build source-declared runtime archives\n", 1
+            )[1].split("\n      - ", 1)[0]
+            env, command = step.split("        run: |\n", 1)
+            self.assertIn(
+                "ANTFLY_REQUIRE_ARM64_RELEASE_PROFILE: "
+                "${{ matrix.artifact_name == 'antfly-zig-linux-arm64-gnu' }}",
+                env,
             )
+            return command.strip()
 
         self.assertEqual(
             invocation("antfly-artifact-build.yml"),

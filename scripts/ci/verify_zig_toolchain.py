@@ -30,6 +30,7 @@ TOOLCHAIN_PATH = ROOT / "zig" / "toolchain.env"
 REQUIRED_KEYS = {
     "ZIG_VERSION",
     "ZIG_MINIMUM_VERSION",
+    "ZIG_MEASURED_AARCH64_LINUX_NIX_ZIG",
     "ZIG_X86_64_LINUX_SHA256",
     "ZIG_AARCH64_LINUX_SHA256",
 }
@@ -72,6 +73,7 @@ def load_toolchain() -> dict[str, str]:
     expected = {
         "ZIG_VERSION": policy["version"],
         "ZIG_MINIMUM_VERSION": policy["version"],
+        "ZIG_MEASURED_AARCH64_LINUX_NIX_ZIG": policy["measuredAarch64LinuxNixZig"],
         "ZIG_X86_64_LINUX_SHA256": policy["x86_64LinuxSha256"],
         "ZIG_AARCH64_LINUX_SHA256": policy["aarch64LinuxSha256"],
     }

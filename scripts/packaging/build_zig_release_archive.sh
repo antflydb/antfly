@@ -240,6 +240,9 @@ zig_build_options=(
   -Dsystem-blas="$system_blas"
 )
 zig_build_options+=(-Dapple-providers="$apple_providers")
+if [ "${ANTFLY_REQUIRE_ARM64_RELEASE_PROFILE:-false}" = true ]; then
+  zig_build_options+=(-Drequire-arm64-release-profile=true)
+fi
 if [ "$product" = server ]; then zig_build_options+=(-Dantfly-bin-name=antfly); fi
 if [ -n "$apple_bridge_dir" ]; then
   apple_bridge_dir="$(cd "$apple_bridge_dir" && pwd -P)"

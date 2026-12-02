@@ -1384,14 +1384,25 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const baseline_cpu = std.Target.Cpu.baseline(target.result.cpu.arch, target.result.os);
     // This immutable Nix output peaked at 13.67 GiB for inference across
     // two native hosts. Other compiler builds have exceeded 30 GiB.
-    const nix_arm64_release_memory = std.mem.eql(u8, b.graph.zig_exe, "/nix/store/ms802lv410k52rd15fxpg4qllfw57baw-zig-0.17.0/bin/zig") and
+    const release_owners: @import("../embedded/shared_library.zig").ReleaseOwners = .{
+        .shared_lake_execution = shared_lake_execution,
+        .shared_image_operations = shared_image_operations,
+        .shared_pdf_sessions = shared_pdf_sessions,
+        .shared_pdf_templates = shared_pdf_templates,
+    };
+    const nix_arm64_release_memory = release_owners.matchesArm64Measurement(b.graph.zig_exe) and
         b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
         target.result.os.tag == .linux and target.result.cpu.arch == .aarch64 and target.result.abi == .gnu and
         target.query.glibc_version != null and target.query.glibc_version.?.order(.{ .major = 2, .minor = 28, .patch = 0 }) == .eq and
         target.result.cpu.model == baseline_cpu.model and target.result.cpu.features.eql(baseline_cpu.features) and
         optimize == .fast and inference_optimize == .fast and strip and link_libc and !sanitize_thread and
         inference_enable_cuda and inference_enable_pjrt and !inference_enable_metal and !inference_enable_system_blas and
+        inference_blas.runtime and std.mem.eql(u8, inference_cuda_artifacts, "fatbin") and
         lmdb_backend == .zig and !lmdb_evented_async_io and !with_tla;
+    const require_arm64_profile = b.option(bool, "require-arm64-release-profile", "Require the measured native ARM64 GNU release compiler and build options") orelse false;
+    if (require_arm64_profile and !nix_arm64_release_memory) {
+        std.process.fatal("ARM64 GNU archive requires the measured release profile. Check the archive options and toolchain-policy.json. Expected compiler {s}, running {s}", .{ @import("../embedded/shared_library.zig").measured_arm64_zig, b.graph.zig_exe });
+    }
     const darwin_release_profile = optimize == .fast and strip and !sanitize_thread and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and

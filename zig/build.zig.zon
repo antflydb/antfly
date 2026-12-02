@@ -45,6 +45,7 @@
         "embedded.build.zig",
         "build.zig.zon",
         "build_support",
+        "toolchain.env",
         "build_test_filters.zig",
         "lib",
         "pkg",

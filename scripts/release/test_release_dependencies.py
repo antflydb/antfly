@@ -16,6 +16,7 @@
 """Exercise the dependency preparation/archive cache handoff."""
 
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -141,29 +142,38 @@ class ReleaseDependencyTests(unittest.TestCase):
                 "assert 'ANTFLY_ZIG_MIRROR_TOKEN' not in os.environ\n"
                 "cache = pathlib.Path(os.environ['ZIG_GLOBAL_CACHE_DIR'])\n"
                 "assert (cache / 'p/fixture-package.tar.gz').is_file(), str(cache)\n"
+                "native_release = '-Dtarget=aarch64-linux-gnu.2.28' in sys.argv\n"
+                "assert ('-Drequire-arm64-release-profile=true' in sys.argv) == native_release\n"
                 "print('prepared package reached compiler', flush=True)\n"
                 "sys.exit(42)\n"
             )
             env.pop("ANTFLY_ZIG_MIRROR_TOKEN", None)
-            for product in ("server", "embedded"):
-                with self.subTest(product=product):
+            for runtime, target in product(
+                ("server", "embedded"), ("aarch64-linux-musl", "aarch64-linux-gnu.2.28")
+            ):
+                with self.subTest(product=runtime, target=target):
                     result = subprocess.run(
                         [
                             "bash",
                             str(packaging),
                             "--product",
-                            product,
+                            runtime,
                             "--version",
                             "test",
                             "--target",
-                            "aarch64-linux-musl",
+                            target,
                             "--archive-name",
                             "test.tar.gz",
                             "--out-dir",
                             str(root / "out"),
                         ],
                         cwd=root,
-                        env=env,
+                        env={
+                            **env,
+                            "ANTFLY_REQUIRE_ARM64_RELEASE_PROFILE": str(
+                                target == "aarch64-linux-gnu.2.28"
+                            ).lower(),
+                        },
                         capture_output=True,
                         text=True,
                     )
