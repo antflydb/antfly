@@ -143,9 +143,9 @@ pub fn build(b: *std.Build) void {
     app.root_module.linkLibrary(core);
     b.getInstallStep().dependOn(&app.step);
     b.step("also-consumer", "Reach the same compiler twice").dependOn(&app.step);
-    for ([_][]const u8{ "routing", "chaos" }) |filter| {
-        const tests = b.addTest(.{ .root_module = module, .filters = &.{filter} });
-        b.step(filter, filter).dependOn(&tests.step);
+    for ([_][]const []const u8{ &.{ "routing", "cold" }, &.{"chaos"}, &.{ "routing", "warm" } }) |filters| {
+        const tests = b.addTest(.{ .root_module = module, .filters = filters });
+        b.getInstallStep().dependOn(&tests.step);
     }
     @import("compile_memory.zig").applyMemoryOverrides(b);
 }
@@ -202,11 +202,15 @@ pub fn build(b: *std.Build) void {
             result = configure("-Dmemory-overrides=test=3GiB")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(
-                "ambiguous -Dmemory-overrides name 'test' matches 2 compiler steps",
+                "ambiguous -Dmemory-overrides name 'test' matches 3 compiler steps",
                 result.stderr,
             )
-            for name in ("routing", "chaos"):
-                self.assertIn(f"[lib.zig] (filter: {name})", result.stderr)
+            rows = [
+                line.split("[lib.zig] ", 1)[1]
+                for line in result.stderr.splitlines()
+                if line.startswith("  compile ") and "[lib.zig] " in line
+            ]
+            self.assertEqual(rows, ["(filter: chaos)", "(filter: routing) (2 steps)"])
 
     def test_ci_unit_watchdog_leaves_runtime_after_cold_compilation(self):
         workflow = (SCRIPT.parents[2] / ".github/workflows/zig-tests.yml").read_text(

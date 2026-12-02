@@ -117,15 +117,33 @@ pub fn applyMemoryOverrides(b: *std.Build) void {
         switch (claim.matches.items.len) {
             0 => std.process.fatal("no compiler artifact named '{s}' for -Dmemory-overrides", .{name}),
             1 => claim.matches.items[0].step.max_rss = claim.bytes,
-            else => {
-                std.log.err("ambiguous -Dmemory-overrides name '{s}' matches {d} compiler steps:", .{ name, claim.matches.items.len });
-                for (claim.matches.items) |artifact| {
-                    const root = if (artifact.root_module.root_source_file) |path| b.fmt("{f}", .{path}) else "link";
-                    const filter = if (artifact.filters.len > 0) b.fmt(" (filter: {s})", .{artifact.filters[0]}) else "";
-                    std.debug.print("  {s} [{s}]{s}\n", .{ artifact.step.name, root, filter });
-                }
-                std.process.fatal("use a unique compiler artifact name for -Dmemory-overrides", .{});
-            },
+            else => reportAmbiguousOverride(b, name, claim.matches.items),
         }
     }
+}
+
+fn reportAmbiguousOverride(b: *std.Build, name: []const u8, matches: []const *std.Build.Step.Compile) noreturn {
+    const descriptions = b.allocator.alloc([]const u8, matches.len) catch @panic("OOM");
+    for (matches, descriptions) |artifact, *description| {
+        const root = if (artifact.root_module.root_source_file) |path| b.fmt("{f}", .{path}) else "link";
+        const filter = if (artifact.filters.len > 0) b.fmt(" (filter: {s})", .{artifact.filters[0]}) else "";
+        description.* = b.fmt("{s} [{s}]{s}", .{ artifact.step.name, root, filter });
+    }
+    std.mem.sortUnstable([]const u8, descriptions, {}, descriptionLessThan);
+
+    std.log.err("ambiguous -Dmemory-overrides name '{s}' matches {d} compiler steps:", .{ name, matches.len });
+    var remaining = descriptions;
+    while (remaining.len > 0) {
+        const description = remaining[0];
+        var count: usize = 1;
+        while (count < remaining.len and std.mem.eql(u8, remaining[count], description)) count += 1;
+        const suffix = if (count > 1) b.fmt(" ({d} steps)", .{count}) else "";
+        std.debug.print("  {s}{s}\n", .{ description, suffix });
+        remaining = remaining[count..];
+    }
+    std.process.fatal("use a unique compiler artifact name for -Dmemory-overrides", .{});
+}
+
+fn descriptionLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }

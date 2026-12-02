@@ -424,11 +424,14 @@ with different memory needs, pass `-Dmemory-overrides=inference=36GiB,antfly-sto
 The names come from `--summary all`, with `inference` as shorthand for
 `antfly-inference-core`. The archive script accepts the same list through
 `--memory-overrides`. Each name must identify one compiler. If a name is
-ambiguous, configuration lists the matching steps and exits.
+ambiguous, configuration lists the matching steps, groups identical descriptions
+with a count, and exits.
 `--maxrss` sets the aggregate compiler budget.
 
-On native ARM64 GNU/Linux, stripped fast inference reserves 16 GiB for the
-release build and keeps the 36 GiB fallback when ThreadSanitizer is enabled.
+On native ARM64 GNU/Linux, a stripped fast product build reserves 16 GiB for
+inference when the inference modules also use fast optimization and
+ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the
+36 GiB fallback for that product build.
 
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
