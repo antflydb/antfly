@@ -1121,9 +1121,13 @@ const PagedPrefillProgram = @import("embedded_module.zig").EmbeddedPrograms(stru
 });
 
 fn tiledCausalPrefillEligible(r: *const GqaAttentionRequest) bool {
-    if (r.batch != 1 or r.q_seq_len < 2049 or r.q_seq_len > 4096 or
-        r.kv_seq_len != r.q_seq_len or r.total_sequence_len != r.q_seq_len or
-        r.query_position_offset != 0 or r.kv_position_offset != 0 or r.sliding_window != 0 or
+    // A packet owns its query/output rows and can read the complete logical prefix.
+    // Subtract only after checking the bounds so malformed offsets cannot wrap.
+    if (r.kv_seq_len > 4096 or r.q_seq_len > r.kv_seq_len or
+        r.query_position_offset != r.kv_seq_len - r.q_seq_len or r.total_sequence_len != r.kv_seq_len) return false;
+    const full = r.q_seq_len >= 2049 and r.query_position_offset == 0;
+    const chunk = r.num_heads == 16 and r.q_seq_len >= 64 and r.q_seq_len <= 256 and r.query_position_offset % 256 == 0;
+    if ((!full and !chunk) or r.batch != 1 or r.kv_position_offset != 0 or r.sliding_window != 0 or
         r.head_dim != 256 or (r.num_heads != 8 and r.num_heads != 16) or
         r.num_kv_heads != r.num_heads / 4 or r.format != 2 or r.value_format != 2 or
         r.mask_len != 0 or r.bias_mode != 0 or r.decode_scalars.ptr != 0 or
@@ -1153,6 +1157,21 @@ test "paged causal prefill selects only the qualified independent page and preci
         @field(other, field) = 1;
         try std.testing.expect(!tiledCausalPrefillEligible(&other));
     }
+    var chunk = r;
+    chunk.num_heads = 16;
+    chunk.num_kv_heads = 4;
+    chunk.key_row_bytes = 2048;
+    chunk.base_key_row_bytes = 2048;
+    chunk.value_row_bytes = 2048;
+    chunk.query_position_offset = 3840;
+    chunk.q_seq_len = 189;
+    chunk.kv_seq_len = 4029;
+    chunk.total_sequence_len = 4029;
+    try std.testing.expect(tiledCausalPrefillEligible(&chunk));
+    chunk.query_position_offset -= 1;
+    try std.testing.expect(!tiledCausalPrefillEligible(&chunk));
+    chunk.query_position_offset = std.math.maxInt(usize);
+    try std.testing.expect(!tiledCausalPrefillEligible(&chunk));
     r.q.ptr += 4;
     try std.testing.expect(!tiledCausalPrefillEligible(&r));
     r.q = data;
@@ -9962,7 +9981,7 @@ pub const KernelModule = struct {
             self.paged_prefill_state = .ready;
         }
         var scratch: u64 = 0;
-        var args = launch_abi.addresses(.{ &wire.dst, &wire.q, &wire.k, &wire.v, &wire.block_table, &wire.q_seq_len, &wire.num_heads, &wire.physical_token_capacity, &wire.block_count, &scratch, &scratch });
+        var args = launch_abi.addresses(.{ &wire.dst, &wire.q, &wire.k, &wire.v, &wire.block_table, &wire.q_seq_len, &wire.num_heads, &wire.physical_token_capacity, &wire.block_count, &wire.query_position_offset, &scratch, &scratch });
         try ctx.launchKernel(self.paged_prefill_program.function(.causal), (wire.q_seq_len + 63) / 64, wire.num_heads, 1, paged_prefill.threads, 1, 1, paged_prefill.shared, ctx.stream, &args, null);
         ctx.noteKernelLaunch();
         self.noteGqaPrefillRouteActive(.prefill_paged_f16_d256, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);

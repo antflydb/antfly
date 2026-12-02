@@ -21,7 +21,7 @@ import triton.language as tl
 
 @triton.jit
 def antfly_paged_causal_prefill_f16_d256(
-    output, query, key, value, block_table, rows, heads, capacity, block_count,
+    output, query, key, value, block_table, rows, heads, capacity, block_count, query_start,
     M: tl.constexpr, N: tl.constexpr,
 ):
     block = tl.program_id(0)
@@ -35,19 +35,20 @@ def antfly_paged_causal_prefill_f16_d256(
     maximum = tl.full((M,), -3.402823466e38, tl.float32)
     denominator = tl.full((M,), 0., tl.float32)
     accumulator = tl.full((M, 256), 0., tl.float32)
-    for start in range(0, tl.minimum((block + 1) * M, rows), N):
+    visible = query_start + rows
+    for start in range(0, query_start + tl.minimum((block + 1) * M, rows), N):
         token = start + keys
         if block_count != 0:
             page = tl.load(block_table + token // 16,
-                           (token < rows) & (token // 16 < block_count), 0xffffffff)
+                           (token < visible) & (token // 16 < block_count), 0xffffffff)
             physical = page.to(tl.int64) * 16 + token % 16
         else:
             physical = token.to(tl.int64)
-        valid = (token < rows) & (physical < capacity)
+        valid = (token < visible) & (physical < capacity)
         offsets = ((physical * (heads // 4) + head // 4) * 256)[:, None] + dim[None, :]
         k = tl.load(key + offsets, valid[:, None], 0.)
         scores = tl.dot(q, tl.trans(k)) * 0.0625
-        scores = tl.where(valid[None, :] & (token[None, :] <= queries[:, None]), scores, -float("inf"))
+        scores = tl.where(valid[None, :] & (token[None, :] <= query_start + queries[:, None]), scores, -float("inf"))
         updated = tl.maximum(maximum, tl.max(scores, 1))
         scale = tl.exp(maximum - updated)
         weights = tl.exp(scores - updated[:, None])
@@ -63,7 +64,7 @@ def generate(output):
     from producer_support import compile_program, emit, profiles, write_manifest
     spec, = profiles("paged_causal_prefill_f16")
     signature = dict(output="*fp32", query="*fp32", key="*fp16", value="*fp16",
-                     block_table="*u32", rows="i32", heads="i32", capacity="u32", block_count="u32")
+                     block_table="*u32", rows="i32", heads="i32", capacity="u32", block_count="u32", query_start="i32")
     data = compile_program(antfly_paged_causal_prefill_f16_d256, signature,
                            dict(M=64, N=64), range(4), spec, dict(num_stages=1))
     write_manifest(output, [emit(output, spec, data)])
