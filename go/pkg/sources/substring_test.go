@@ -41,6 +41,7 @@ func TestSubstringPresetLeavesRecipesAndStreamsStable(t *testing.T) {
 func TestSubstringSchemaPreviewPreservesDeclarations(t *testing.T) {
 	schema := SourceTableConfig()["schema"].(map[string]any)
 	props := schema["document_schemas"].(map[string]any)["doc"].(map[string]any)["schema"].(map[string]any)["properties"].(map[string]any)
+	delete(schema["document_schemas"].(map[string]any)["doc"].(map[string]any)["schema"].(map[string]any), "type")
 	schema["version"] = 7
 	props["text"] = map[string]any{"type": "string", "description": "public OCR", "x-antfly-field": map[string]any{"type": "text", "analyzer": "simple", "fields": map[string]any{"raw": map[string]any{"type": "keyword", "sortable": true}}}}
 	original, err := json.Marshal(schema)
@@ -51,6 +52,7 @@ func TestSubstringSchemaPreviewPreservesDeclarations(t *testing.T) {
 	out, err := json.Marshal(plan.Schema)
 	require.NoError(t, err)
 	require.NotContains(t, plan.Schema, "version")
+	require.Equal(t, `"schema-7"`, plan.IfMatch)
 	plannedProps := plan.Schema["document_schemas"].(map[string]any)["doc"].(map[string]any)["schema"].(map[string]any)["properties"].(map[string]any)
 	require.Equal(t, props["text"].(map[string]any)["x-antfly-field"], plannedProps["text"].(map[string]any)["x-antfly-field"])
 	require.Contains(t, string(out), "public OCR")
@@ -84,6 +86,19 @@ func TestSubstringSchemaPreviewPreservesDeclarations(t *testing.T) {
 	props["text"].(map[string]any)["x-antfly-index"] = false
 	_, err = PlanSubstringSchema(schema, []string{"text"})
 	require.Error(t, err)
+}
+
+func TestSubstringSchemaExpansionBudgetSpansDocumentTypes(t *testing.T) {
+	extension := schemaExtension{remaining: len(`"text":{"type":"string"}`)}
+	for i := 0; i < 2; i++ {
+		root := map[string]any{"type": "object"}
+		_, err := extension.addSubstringMapping(root, []string{"text"})
+		if i == 0 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "readback budget")
+		}
+	}
 }
 
 func TestSubstringReconcilePreviewsExistingTableBeforeWrites(t *testing.T) {

@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -38,6 +39,8 @@ func (e *ResponseBudgetError) Error() string {
 	return fmt.Sprintf("Antfly response exceeds budget (%d bytes)", e.LimitBytes)
 }
 func (*ResponseBudgetError) AntflyResponseBudgetExceeded() bool { return true }
+
+const maxPublisherResponseBytes = 8 << 20
 
 type responseLimitKey struct{}
 
@@ -105,7 +108,7 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
 	}
-	limit := 8 << 20
+	limit := maxPublisherResponseBytes
 	if requested, ok := ctx.Value(responseLimitKey{}).(int); ok && requested > 0 && requested < limit {
 		limit = requested
 	}
@@ -165,6 +168,8 @@ func (p *Publisher) EnsureProfileTable(ctx context.Context, table string, source
 	}
 	config := SourceTableConfig()
 	if len(fields) > 0 {
+		slices.Sort(fields)
+		fields = slices.Compact(fields)
 		schema, err := planSubstringSchema(config["schema"].(map[string]any), fields)
 		if err != nil {
 			return err

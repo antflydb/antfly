@@ -863,7 +863,9 @@ antfly-source processing --config profile.json --source "$SOURCE_ID" --plan-sche
 ```
 
 Review the proposed schema and existing full-text rebuild candidates before
-performing a table schema migration. Reconciliation reports missing mappings
+performing a table schema migration. Use the preview’s `if_match` value as the
+`If-Match` header when submitting its `schema`. A 409 means the schema has
+changed and needs a fresh preview. Reconciliation reports missing mappings
 before submitting any indexes. A single table field can feed several indexes.
 Budget for build time, temporary disk usage, and persistent postings on each
 consumer. Plain lexical indexing stays the default.

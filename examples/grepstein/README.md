@@ -434,7 +434,8 @@ full-text indexes using the same instance credentials as `load`:
 
 An empty `changed_fields` means the table already declares the requested
 mapping. Otherwise review the schema through your normal table migration
-workflow. The listed indexes are a conservative rebuild inventory. Both
+workflow. Submit the `schema` with the preview’s `if_match` value as the
+`If-Match` header so a concurrent schema change returns 409. The listed indexes are a conservative rebuild inventory. Both
 `document_units_text` and `document_text` select `text`, so overlapping chunks
 can add postings for words already indexed in pages or segments. Allow disk
 space for the old and new generations during migration. Existing published

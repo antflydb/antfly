@@ -29,6 +29,7 @@ import (
 type SubstringSchemaPlan struct {
 	ChangedFields             []string       `json:"changed_fields"`
 	FullTextRebuildCandidates []string       `json:"full_text_rebuild_candidates,omitempty"`
+	IfMatch                   string         `json:"if_match,omitempty"`
 	Schema                    map[string]any `json:"schema,omitempty"`
 }
 
@@ -72,13 +73,14 @@ func applySubstringFields(next map[string]any, fields []string) (SubstringSchema
 		return plan, fmt.Errorf("substring indexing requires a declared document schema")
 	}
 	templates, _ := next["dynamic_templates"].([]any)
+	extension := schemaExtension{hasTemplates: len(templates) > 0, remaining: maxPublisherResponseBytes}
 	for _, field := range fields {
 		changed := false
 		path := strings.Split(field, ".")
 		for name, d := range docs {
 			doc, _ := d.(map[string]any)
 			root, _ := doc["schema"].(map[string]any)
-			mod, err := addSubstringMapping(root, path, len(templates) > 0)
+			mod, err := extension.addSubstringMapping(root, path)
 			if err != nil {
 				return SubstringSchemaPlan{}, fmt.Errorf("document type %s field %s: %w", name, field, err)
 			}
@@ -91,6 +93,9 @@ func applySubstringFields(next map[string]any, fields []string) (SubstringSchema
 	if len(plan.ChangedFields) > 0 {
 		slices.Sort(plan.ChangedFields)
 		// The public schema update endpoint assigns the next version.
+		if version, ok := next["version"].(json.Number); ok {
+			plan.IfMatch = fmt.Sprintf(`"schema-%s"`, version)
+		}
 		delete(next, "version")
 		plan.Schema = next
 	}
@@ -129,10 +134,21 @@ func projectionType(node map[string]any) string {
 	return kind
 }
 
-func addSubstringMapping(root map[string]any, path []string, hasTemplates bool) (bool, error) {
+// One path can introduce several properties in every document type. Charge a
+// lower bound on their serialized size before allocating them. A table schema
+// larger than the publisher response budget cannot be read back for reconciliation.
+type schemaExtension struct {
+	hasTemplates bool
+	remaining    int
+}
+
+func (e *schemaExtension) addSubstringMapping(root map[string]any, path []string) (bool, error) {
 	dynamic := false
 	for i, key := range path {
-		if root == nil || key == "" || projectionType(root) != "object" {
+		// Document roots are objects. A nested schema may also declare its
+		// children directly with properties, omitting the optional type.
+		impliedObject := root["type"] == nil && (i == 0 || root["properties"] != nil)
+		if root == nil || key == "" || !impliedObject && projectionType(root) != "object" {
 			return false, fmt.Errorf("expected an object with a named property")
 		}
 		if err := checkProjectionSchema(root); err != nil {
@@ -150,13 +166,17 @@ func addSubstringMapping(root map[string]any, path []string, hasTemplates bool) 
 		prop, exists := props[key]
 		m, ok := prop.(map[string]any)
 		if !exists {
-			if hasTemplates {
+			if e.hasTemplates {
 				return false, fmt.Errorf("explicit mapping required for an undeclared field with dynamic templates")
 			}
 			for _, rule := range []string{"additionalProperties", "unevaluatedProperties"} {
 				if root[rule] != nil && root[rule] != true {
 					return false, fmt.Errorf("cannot extend object restricted by %s", rule)
 				}
+			}
+			e.remaining -= len(key) + len(`"":{"type":"object"}`)
+			if e.remaining < 0 {
+				return false, fmt.Errorf("new schema properties exceed the table readback budget")
 			}
 			kind := "string"
 			if i < len(path)-1 {
