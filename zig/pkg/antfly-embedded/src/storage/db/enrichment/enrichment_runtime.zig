@@ -1249,6 +1249,7 @@ fn pdfPlanningMime(policy: PdfCodecPolicy) []const u8 {
 
 const GeneratedTextBatchPolicy = struct {
     pdf_codecs: PdfCodecPolicy = .png,
+    min_pdf_output_dimension: u32 = minimum_pdf_page_render_dimension,
     max_encoded_bytes_per_attachment: ?usize = null,
     retry_fingerprint: u64 = 0,
     max_items: usize,
@@ -25554,6 +25555,9 @@ fn recoverTruncatedPdfPage(
     policy.max_items = 1;
     policy.render_items = 1;
     policy.pdf_codecs = .png;
+    // The planning raster stays local. Keep small pages at their natural
+    // size even when they are below the full-page reader transport floor.
+    policy.min_pdf_output_dimension = 1;
     var req = asset_producer_mod.Request{
         .producer_type = .reader,
         .config_json = recipe,
@@ -27335,7 +27339,7 @@ fn renderRuntimePdfWindow(
                 raw_page_bytes_cap
             else
                 batch_policy.pdfAttachmentLimit(),
-            .min_output_dimension = minimum_pdf_page_render_dimension,
+            .min_output_dimension = batch_policy.min_pdf_output_dimension,
             .max_output_attempts = if (config.ocr_render_resolution == .requested_dpi) 1 else maximum_pdf_page_render_attempts,
         });
         try unit_indices.append(alloc, idx);
