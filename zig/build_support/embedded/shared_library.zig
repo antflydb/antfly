@@ -59,6 +59,8 @@ test "ARM64 release reservations require the measured compiler and archive owner
     };
     try std.testing.expect(release.matchesArm64Measurement(measured_arm64_zig));
     try std.testing.expect(!release.matchesArm64Measurement("/opt/zig/bin/zig"));
+    const other_nix_zig = "/nix/store/00000000000000000000000000000000-zig-" ++ @import("builtin").zig_version_string ++ "/bin/zig";
+    try std.testing.expect(!release.matchesArm64Measurement(other_nix_zig));
     inline for (@typeInfo(ReleaseOwners).@"struct".field_names) |name| {
         var other = release;
         @field(other, name) = !@field(release, name);
