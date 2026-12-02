@@ -920,7 +920,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_document_producer_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const reader_discovery_tests = b.addTest(.{
         .root_module = index_document_producer_mod,
-        .filters = &.{ "asset producer runtime preserves remote reader", "asset producer runtime preserves framed remote reader" },
+        .filters = &.{ "asset producer runtime preserves remote reader", "asset producer runtime preserves framed remote reader", "reader split windows share" },
         .max_rss = 4 * 1024 * 1024 * 1024,
     });
     b.step("antfly-reader-discovery-test", "Verify reader discovery, transport, identity and native batching").dependOn(&b.addRunArtifact(reader_discovery_tests).step);

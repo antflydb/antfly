@@ -5168,7 +5168,7 @@ fn isHtmlContent(content_type: []const u8, filename: []const u8, source_url: []c
 fn isEmailContent(content_type: []const u8, filename: []const u8, source_url: []const u8, bytes: []const u8) bool {
     if (contentTypeEquals(content_type, "message/rfc822")) return true;
     if (hasExtension(filename, ".eml") or hasExtension(source_url, ".eml")) return true;
-    return contentTypeAllowsTextSniff(content_type) and emailHeaderBodySplit(bytes) != null;
+    return contentTypeIsUnspecified(content_type) and emailHeaderBodySplit(bytes) != null;
 }
 
 fn isImageContent(content_type: []const u8, filename: []const u8, source_url: []const u8, bytes: []const u8) bool {
@@ -5184,11 +5184,13 @@ fn isImageContent(content_type: []const u8, filename: []const u8, source_url: []
     {
         return true;
     }
-    return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or
-        std.mem.startsWith(u8, bytes, "\xff\xd8\xff") or
-        std.mem.startsWith(u8, bytes, "GIF87a") or
-        std.mem.startsWith(u8, bytes, "GIF89a") or
-        (std.mem.startsWith(u8, bytes, "RIFF") and bytes.len >= 12 and std.mem.eql(u8, bytes[8..12], "WEBP"));
+    const image = @import("antfly_image");
+    return switch (image.detectFormat(bytes)) {
+        .png, .jpeg, .gif, .webp, .tiff => true,
+        // BMP's two ASCII signature bytes also occur at the start of plain text.
+        .bmp => if (image.inspectEncoded(bytes)) |_| true else |_| false,
+        else => false,
+    };
 }
 
 /// Whether a source is something the transcription route can decode.
@@ -5271,7 +5273,7 @@ fn isTextContent(content_type: []const u8, filename: []const u8, source_url: []c
     {
         return true;
     }
-    return contentTypeAllowsTextSniff(content_type) and looksLikePlainText(bytes);
+    return contentTypeIsUnspecified(content_type) and looksLikePlainText(bytes);
 }
 
 fn looksLikeHtml(bytes: []const u8) bool {
@@ -5285,7 +5287,7 @@ fn looksLikeHtml(bytes: []const u8) bool {
         startsWithIgnoreCase(trimmed, "<meta");
 }
 
-fn contentTypeAllowsTextSniff(content_type: []const u8) bool {
+pub fn contentTypeIsUnspecified(content_type: []const u8) bool {
     const base = contentTypeBase(content_type);
     return base.len == 0 or
         std.ascii.eqlIgnoreCase(base, "application/octet-stream") or

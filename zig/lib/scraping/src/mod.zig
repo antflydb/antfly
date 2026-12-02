@@ -1852,6 +1852,8 @@ fn guessMimeType(path: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
     if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
     if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(ext, ".tiff") or std.ascii.eqlIgnoreCase(ext, ".tif")) return "image/tiff";
+    if (std.ascii.eqlIgnoreCase(ext, ".bmp")) return "image/bmp";
     if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
     if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
     if (std.ascii.eqlIgnoreCase(ext, ".txt")) return "text/plain";
