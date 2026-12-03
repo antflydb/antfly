@@ -162,7 +162,7 @@ pub fn plan(alloc: std.mem.Allocator, rgba: []const u8, width: u32, height: u32,
             if (p[3] != 255 or p[0] != p[1] or p[1] != p[2]) return null;
         }
         const s = r.longestRun(y);
-        if (s.len() < @max(32, width / 5)) continue;
+        if (s.len() < 32) continue;
         if (votes == 0) grid = s;
         if (std.meta.eql(s, grid)) votes += 1 else votes -= 1;
     }
@@ -204,19 +204,17 @@ pub fn plan(alloc: std.mem.Allocator, rgba: []const u8, width: u32, height: u32,
     @memset(prev, .{});
     var evidence = Evidence{ .limit = limit, .gap = @max(8, height / 32) };
     if (!try scan(r, .{ .hi = rules.items[0].lo }, .{}, &.{}, &.{}, false, &evidence, owner)) return null;
-    var partitioned = false;
     for (rules.items, 0..) |rule, i| {
         if (i + 1 < rules.items.len) {
             const gap = Span{ .lo = rule.hi, .hi = rules.items[i + 1].lo };
             const n = try columns(r, grid, gap, support, next, owner);
             if (n < 2) return null;
-            partitioned = partitioned or n >= 3;
         } else @memset(next, .{});
         if (!try scan(r, rule, grid, prev, next, true, &evidence, owner)) return null;
         if (i + 1 < rules.items.len and !try scan(r, .{ .lo = rule.hi, .hi = rules.items[i + 1].lo }, grid, next, next, false, &evidence, owner)) return null;
         std.mem.swap([]Column, &prev, &next);
     }
-    if (!partitioned or !try scan(r, .{ .lo = rules.getLast().hi, .hi = height }, .{}, &.{}, &.{}, false, &evidence, owner)) return null;
+    if (!try scan(r, .{ .lo = rules.getLast().hi, .hi = height }, .{}, &.{}, &.{}, false, &evidence, owner)) return null;
     if (evidence.result.count == 0) return null;
     const pad: u32 = @intCast(@min(16, evidence.gap / 2));
     var pixels: u64 = 0;
@@ -265,4 +263,23 @@ test "ruled recovery retains faint text, merged cells, footer and marks across a
     try std.testing.expect(try plan(std.testing.allocator, &rgba, w, h, w * 4, 2, Guard{}) == null);
     rgba[(w * 21 + 28) * 4 + 2] = 1;
     try std.testing.expect(try plan(std.testing.allocator, &rgba, w, h, w * 4, 5, Guard{}) == null);
+}
+
+test "narrow single-column ruled forms keep all non-rule marks" {
+    const Guard = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    const w = 512;
+    const h = 192;
+    var rgba: [w * h * 4]u8 = @splat(255);
+    for (16..90) |x| for (12..144) |y| {
+        if (x == 16 or x == 89 or y == 12 or y == 48 or y == 96 or y == 143)
+            @memset(rgba[(y * w + x) * 4 ..][0..3], 96);
+    };
+    @memset(rgba[(64 * w + 30) * 4 ..][0..3], 254);
+    @memset(rgba[(177 * w + 470) * 4 ..][0..3], 22);
+    const boxes = (try plan(std.testing.allocator, &rgba, w, h, w * 4, 2, Guard{})).?;
+    try std.testing.expectEqual(@as(usize, 2), boxes.count);
+    try std.testing.expect(boxes.boxes[0].left <= 30 and boxes.boxes[0].right > 30);
+    try std.testing.expect(boxes.boxes[1].left <= 470 and boxes.boxes[1].right > 470);
 }

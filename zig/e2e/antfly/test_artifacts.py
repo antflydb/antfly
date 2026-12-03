@@ -441,7 +441,7 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
-def _region_window_pdf(pages, inline_image=False):
+def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -456,6 +456,8 @@ def _region_window_pdf(pages, inline_image=False):
         if pages == 1:
             # A dense color plate, a genuinely blank gutter, and one native footer.
             grid = "q 0.1 0.6 0.2 rg 0 80 201 100 re f Q "
+            if labeled_plate:
+                grid += "BT /F1 18 Tf 20 140 Td (FOOTER) Tj ET "
             text = "FOOTER"
         if n in (9, 17):
             # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
@@ -504,6 +506,7 @@ def _region_window_pdf(pages, inline_image=False):
     ("pages", "limit", "crop_text", "failed", "inline_image"),
     [
         (1, 5, "FOOTER", [1], False),
+        (1, 5, "FOOTER", [], False),
         (2, None, "FIRST PAGE", [1], False),
         (2, 2, "FIRST PAGE", [], False),
         (2, 2, "FIRST", [1], False),
@@ -529,7 +532,9 @@ def test_pdf_region_recovery_after_reader_truncation(
     if pages in (1, 25):
         # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
         server.truncating_widths = {201} if pages == 1 else {209, 217}
-        pdf = _region_window_pdf(pages, inline_image)
+        pdf = _region_window_pdf(
+            pages, inline_image, labeled_plate=pages == 1 and not failed
+        )
         source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
     table = f"pdf_region_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
@@ -595,13 +600,20 @@ def test_pdf_region_recovery_after_reader_truncation(
             hit["_source"]["provenance"]
             for hit in response["responses"][0]["hits"]["hits"]
         ]
-        recovered, ordinary = (units[8], units[0]) if pages == 25 else units
+        recovered = units[8] if pages == 25 else units[0]
         assert recovered["method"] == "ocr_text_regions"
         assert recovered["ocr_render_policy"]["sampling"] == "pdf"
         assert recovered["ocr_rendered_bytes"] == (
             recovered["ocr_rendered_width"] * recovered["ocr_rendered_height"] * 4
         )
-        [region] = recovered["text_regions"]
+        regions = recovered["text_regions"]
+        if pages == 1:
+            # Both bands contain the same stamp. Publishing only one loses a
+            # source occurrence even though the text strings are identical.
+            assert [r["span"] for r in regions] == [[0, 6], [7, 13]]
+        else:
+            assert len(regions) == 1
+        region = regions[0]
         assert region["span"] == [0, len(crop_text.encode())]
         x0, y0, x1, y1 = region["bbox"]
         left, bottom, right, top = recovered["page_bbox"]
@@ -613,7 +625,9 @@ def test_pdf_region_recovery_after_reader_truncation(
             assert (
                 "pdf_render_quality:compatibility_backend:" in warning
             ) == inline_image
-        assert ordinary["ocr_render_policy"]["sampling"] == "auto"
+        if pages > 1:
+            ordinary = units[0] if pages == 25 else units[1]
+            assert ordinary["ocr_render_policy"]["sampling"] == "auto"
     if pages == 2:
         assert manifest["ocr_selected_count"] == pages - len(failed)
     if failed:
@@ -634,7 +648,9 @@ def test_pdf_region_recovery_after_reader_truncation(
             )
     images = [img for call in server.stats()["requests"] for img in call["images"]]
     assert sum(bool(img.get("crop")) for img in images) == (
-        2 if pages == 25 else int(pages == 2 and limit is not None)
+        2
+        if pages == 25 or (pages == 1 and not failed)
+        else int(pages == 2 and limit is not None)
     )
     # The ordinary reader may isolate a truncated batch into singleton reads.
     assert len({img["sha256"] for img in images if not img.get("crop")}) == pages
