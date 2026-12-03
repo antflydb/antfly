@@ -532,7 +532,11 @@
       for (const [label, value] of entries) {
         const el = document.createElement('div');
         el.className = 'metric';
-        el.innerHTML = `<strong>${label}</strong><div>${value}</div>`;
+        const metricLabel = document.createElement('strong');
+        metricLabel.textContent = label;
+        const metricValue = document.createElement('div');
+        metricValue.textContent = value;
+        el.append(metricLabel, metricValue);
         modelMetricsEl.appendChild(el);
       }
     }
