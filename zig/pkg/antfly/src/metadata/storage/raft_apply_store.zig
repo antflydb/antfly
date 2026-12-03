@@ -4137,7 +4137,11 @@ test "system catalog relation namespace transaction publication verifies replica
             try std.testing.expect(!try RaftApplyStore.relationWriterEnabledTxn(&read, group));
         }
         const next = try r.State.init(group, try r.nextJobId(&first), try T.epoch(&store));
+        const before_scan = try store.standaloneRevisionState();
         try T.control(&store, .{ .start = .{ .next = next, .prior = first } });
+        const scanning = try store.standaloneRevisionState();
+        try std.testing.expect(scanning.revision > before_scan.revision);
+        try std.testing.expectEqual(before_scan.projection_revision, scanning.projection_revision);
         const second = try reconcileRestoreNamesForTest(&store, a, next);
         const second_wire = try T.wire(.{ .publish = .{ .state = second, .activation = activated } });
         defer a.free(second_wire);
@@ -20194,6 +20198,13 @@ pub const RaftApplyStore = struct {
             // invalidate if the accepted receiver emitted a structural change.
             .apply_sql_relation_boot => |bytes| !self.standaloneSqlRelationProjectionNeutral(bytes) or outcomeChangesCatalog(outcome.projection_signals.items),
             .apply_sql_prepared_transaction => |bytes| @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(bytes) and outcomeChangesCatalog(outcome.projection_signals.items),
+            // Reconciliation builds a derived name index against a pinned
+            // source catalog. Scanning candidates and reclaiming old pages
+            // cannot change a table route observed by a concurrent SQL writer.
+            .apply_relation_reconciliation => |bytes| switch (try relation_control.Command.decode(bytes)) {
+                .start, .advance, .garbage => false,
+                .publish, .adopt, .foreign_keys => true,
+            },
             .apply_changefeed_control => false,
             .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .update_sql_selinux_authority => false,
             else => true,
