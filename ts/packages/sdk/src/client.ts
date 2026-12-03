@@ -9,6 +9,7 @@ import {
   seriesQuery,
   seriesRead,
   seriesResults,
+  seriesTimestampNanoseconds,
 } from "./time-series.js";
 /**
  * Antfly SDK Client
@@ -705,6 +706,27 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /** A literal table name uses default.public; scoped names are explicit. */
 export type PrivacyTableTarget = string | components["schemas"]["CatalogTableTarget"];
 
+const diagnosticSourceID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function validDiagnosticSourceID(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    id.length === 36 &&
+    diagnosticSourceID.test(id) &&
+    id !== "00000000-0000-0000-0000-000000000000"
+  );
+}
+
+function validDiagnosticTime(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    seriesTimestampNanoseconds(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Current Cloud source diagnostics; advisory and never content authority. */
 export interface SourceDiagnostic {
   source_id: string;
@@ -735,30 +757,64 @@ export class AntflyClient {
     this.client = this.buildClient();
   }
 
+  private async readSourceDiagnosticJSON<T>(
+    table: string,
+    suffix: string,
+    options?: WriteOptions
+  ): Promise<T> {
+    if (!table || table === "." || table === "..") throw new Error("Invalid diagnostic table");
+    const path = `/db/v1/tables/${encodeURIComponent(table)}/source-status${suffix}`;
+    // A slow source or discovery page must not consume the next request's budget.
+    const controller = new AbortController();
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const abort = () => controller.abort(signal?.reason);
+    signal?.addEventListener("abort", abort, { once: true });
+    const timeout = setTimeout(
+      () => controller.abort(new DOMException("Source diagnostic timed out", "TimeoutError")),
+      5000
+    );
+    try {
+      const response = await fetch(this.url(path), {
+        method: "GET",
+        headers: this.requestHeaders(),
+        credentials: "same-origin",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        throw new AntflyHTTPError(
+          `Source diagnostic failed: ${response.status}`,
+          response.status,
+          undefined,
+          response.headers
+        );
+      }
+      const limit = Math.min(16 * 1024, normalizedWriteOptions(options).maxResponseBytes);
+      const { text, truncated } = await readLimitedResponseText(response, limit, controller.signal);
+      if (truncated) throw new Error("Source diagnostic exceeded the response limit");
+      return parseJSON<T>(text);
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
   /** Discover currently visible Microsoft sources, including withdrawn publications. */
   async sourceDiagnosticIDs(table: string, options?: WriteOptions): Promise<string[]> {
     const ids: string[] = [];
     let after = "";
-    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     while (true) {
-      const result = await this.requestBoundedJSON<{ source_ids: string[]; next_after?: string }>(
-        `/db/v1/tables/${encodeURIComponent(table)}/source-status${after ? `?after=${encodeURIComponent(after)}` : ""}`,
-        undefined,
-        { ...options, maxResponseBytes: 16384 },
-        "Source discovery failed",
-        "Source discovery request failed",
-        false,
-        undefined,
-        "error",
-        "GET",
-        "same-origin"
-      );
-      const page = result.data;
+      const page = await this.readSourceDiagnosticJSON<{
+        source_ids: string[];
+        next_after?: string;
+      }>(table, after ? `?after=${after}` : "", options);
       if (!page || !Array.isArray(page.source_ids) || page.source_ids.length > 50)
         throw new Error("Source discovery response is invalid");
       let previous = after;
       for (const id of page.source_ids) {
-        if (typeof id !== "string" || !uuid.test(id) || id <= previous)
+        if (!validDiagnosticSourceID(id) || id <= previous)
           throw new Error("Source discovery response is invalid");
         previous = id;
       }
@@ -780,19 +836,12 @@ export class AntflyClient {
     sourceId: string,
     options?: WriteOptions
   ): Promise<SourceDiagnostic> {
-    const result = await this.requestBoundedJSON<SourceDiagnostic>(
-      `/db/v1/tables/${encodeURIComponent(table)}/source-status/${encodeURIComponent(sourceId)}`,
-      undefined,
-      { ...options, maxResponseBytes: 16384 },
-      "Source status read failed",
-      "Source status request failed",
-      false,
-      undefined,
-      "error",
-      "GET",
-      "same-origin"
+    if (!validDiagnosticSourceID(sourceId)) throw new Error("Source diagnostic ID is invalid");
+    const data = await this.readSourceDiagnosticJSON<SourceDiagnostic>(
+      table,
+      `/${sourceId}`,
+      options
     );
-    const data = result.data;
     if (
       !data ||
       data.source_id !== sourceId ||
@@ -801,16 +850,15 @@ export class AntflyClient {
       !data.status ||
       typeof data.status.state !== "string" ||
       typeof data.status.reason !== "string" ||
-      typeof data.status.observed_at !== "string" ||
-      !Number.isFinite(Date.parse(data.status.observed_at)) ||
+      !validDiagnosticTime(data.status.observed_at) ||
       typeof data.status.syncing !== "boolean" ||
+      (data.status.partial !== undefined && typeof data.status.partial !== "boolean") ||
       (data.status.connection_owner !== undefined &&
         typeof data.status.connection_owner !== "string") ||
       (data.status.incident_cause !== undefined &&
         typeof data.status.incident_cause !== "string") ||
       (data.status.access_valid_until !== undefined &&
-        (typeof data.status.access_valid_until !== "string" ||
-          !Number.isFinite(Date.parse(data.status.access_valid_until))))
+        !validDiagnosticTime(data.status.access_valid_until))
     ) {
       throw new Error("Source status response is invalid");
     }

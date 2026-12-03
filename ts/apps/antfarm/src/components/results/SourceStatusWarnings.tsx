@@ -31,9 +31,24 @@ function warning(diagnostic: SourceDiagnostic): string | undefined {
         action = "The first sync is still preparing searchable content.";
       else action = "Ask the connection owner to check its connection and sync status.";
   }
-  let message = `${name || "This Microsoft source"} ${status.state === "not_searchable" ? "is unavailable for search" : "isn't updating"}. ${action}`;
-  if (status.state !== "not_searchable" && status.access_valid_until) {
-    message += ` Search will be withdrawn at ${new Date(status.access_valid_until).toLocaleString()} unless access checks succeed.`;
+  const description =
+    status.state === "not_searchable"
+      ? "is unavailable for search"
+      : status.state === "setting_up"
+        ? "is being set up"
+        : status.state === "searchable_not_updating"
+          ? "isn't updating"
+          : "needs attention";
+  let message = `${name || "This Microsoft source"} ${description}. ${action}`;
+  if (status.connection_owner && status.incident_cause !== "reconnect_required") {
+    message += ` Connection owner: ${status.connection_owner}.`;
+  }
+  if (
+    (status.state === "searchable" || status.state === "searchable_not_updating") &&
+    (status.incident_cause || status.reason === "sync_needs_attention") &&
+    status.access_valid_until
+  ) {
+    message += ` Search access requires renewed checks by ${new Date(status.access_valid_until).toLocaleString()}. Access changes can withdraw results sooner.`;
   }
   return message;
 }
@@ -44,38 +59,58 @@ export default function SourceStatusWarnings({ table }: { table: string }) {
   const scope = useMemo(() => ({ client, table }), [client, table]);
   const [state, setState] = useState<{
     scope: object;
-    values: Record<string, SourceDiagnostic | null>;
+    messages: string[];
   }>();
-  const observations = state?.scope === scope ? state.values : {};
+  const messages = state?.scope === scope ? state.messages : [];
   useEffect(() => {
     if (!supported) return;
     const controller = new AbortController();
+    const { signal } = controller;
+    const warnings = new Map<string, string>();
+    const unavailable =
+      "Current Microsoft source status could not be checked. These results do not confirm that the source is still updating.";
     let timer: ReturnType<typeof setTimeout>;
-    setState(undefined);
+    let update: ReturnType<typeof setTimeout> | undefined;
+    const publish = () => {
+      clearTimeout(update);
+      update = undefined;
+      if (!signal.aborted) setState({ scope, messages: [...new Set(warnings.values())] });
+    };
     const refresh = async () => {
-      const next: Record<string, SourceDiagnostic | null> = {};
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
       try {
         const ids = await client.sourceDiagnosticIDs(table, { signal });
-        for (const id of ids) next[id] = null;
+        if (signal.aborted) return;
+        const visible = new Set(ids);
+        // Remove revoked metadata as soon as discovery completes, even if other reads stall.
+        for (const id of warnings.keys()) {
+          if (!visible.has(id)) warnings.delete(id);
+        }
+        publish();
         let cursor = 0;
         await Promise.all(
           Array.from({ length: Math.min(4, ids.length) }, async () => {
-            while (cursor < ids.length && !signal.aborted) {
+            while (!signal.aborted && cursor < ids.length) {
               const id = ids[cursor++];
+              let message: string | undefined;
               try {
-                next[id] = await client.sourceDiagnostic(table, id, { signal });
+                message = warning(await client.sourceDiagnostic(table, id, { signal }));
               } catch {
-                next[id] = null;
+                message = unavailable;
               }
+              if (signal.aborted || message === warnings.get(id)) continue;
+              if (message) warnings.set(id, message);
+              else warnings.delete(id);
+              // Coalesce fast responses while showing completed reads during longer refreshes.
+              update ??= setTimeout(publish, 100);
             }
           })
         );
       } catch {
-        next.unavailable = null;
+        warnings.clear();
+        warnings.set("unavailable", unavailable);
       }
-      if (!controller.signal.aborted) {
-        setState({ scope, values: next });
+      if (!signal.aborted) {
+        publish();
         timer = setTimeout(refresh, 30_000);
       }
     };
@@ -83,21 +118,14 @@ export default function SourceStatusWarnings({ table }: { table: string }) {
     return () => {
       controller.abort();
       clearTimeout(timer);
+      clearTimeout(update);
     };
   }, [client, table, scope, supported]);
-  const messages = Object.values(observations).flatMap((observation) => {
-    if (observation === null)
-      return [
-        "Current Microsoft source status could not be checked. These results do not confirm that the source is still updating.",
-      ];
-    const message = warning(observation);
-    return message ? [message] : [];
-  });
   if (!supported || !messages.length) return null;
   return (
     <Alert variant="warning" role="status" className="mb-4">
       <AlertDescription>
-        {[...new Set(messages)].map((message) => (
+        {messages.map((message) => (
           <p key={message}>{message}</p>
         ))}
       </AlertDescription>

@@ -1,4 +1,4 @@
-import type { QueryResult, SourceDiagnostic } from "@antfly/sdk";
+import { AntflyClient, type QueryResult, type SourceDiagnostic } from "@antfly/sdk";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import QueryResultsList from "./QueryResultsList";
@@ -33,16 +33,15 @@ afterEach(() => {
   cleanup();
   vi.resetAllMocks();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
-function useDeterministicTimeouts() {
+function useRealDiagnosticClient() {
+  const sdk = new AntflyClient({ baseUrl: "/db/v1" });
+  sourceDiagnosticIDs.mockImplementation(sdk.sourceDiagnosticIDs.bind(sdk));
+  sourceDiagnostic.mockImplementation(sdk.sourceDiagnostic.bind(sdk));
   vi.useFakeTimers();
-  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
-    return controller.signal;
-  });
 }
 
 function waitForAbort(signal: AbortSignal): Promise<never> {
@@ -53,42 +52,50 @@ function waitForAbort(signal: AbortSignal): Promise<never> {
 
 describe("live source warnings", () => {
   it("bounds a hung point read, shows completed warnings, and retries with a fresh deadline", async () => {
-    useDeterministicTimeouts();
-    const withdrawn = "22222222-2222-4222-8222-222222222222";
-    sourceDiagnosticIDs.mockResolvedValue([id, withdrawn]);
-    let stalledSignal: AbortSignal | undefined;
-    sourceDiagnostic
-      .mockImplementationOnce((_table, _id, { signal }) => {
-        stalledSignal = signal;
-        return waitForAbort(signal);
-      })
-      .mockResolvedValueOnce({
-        ...healthy,
-        source_id: withdrawn,
-        status: { ...healthy.status, state: "not_searchable", reason: "root_not_found" },
-      })
-      .mockResolvedValue(healthy);
+    useRealDiagnosticClient();
+    const ids = Array.from({ length: 5 }, (_, i) => `11111111-1111-4111-8111-00000000000${i}`);
+    let pointReads = 0;
+    vi.stubGlobal("fetch", (url: string, { signal }: { signal: AbortSignal }) => {
+      if (url.endsWith("/source-status")) return Response.json({ source_ids: ids });
+      const source_id = url.slice(-36);
+      pointReads++;
+      if (pointReads <= 4) return waitForAbort(signal);
+      if (pointReads === 5)
+        return Response.json({
+          ...healthy,
+          source_id,
+          status: { ...healthy.status, state: "not_searchable", reason: "root_not_found" },
+        });
+      return Response.json({ ...healthy, source_id });
+    });
     render(<SourceStatusWarnings table="docs" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pointReads).toBe(4);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
-    expect(stalledSignal?.aborted).toBe(true);
+    expect(pointReads).toBe(5);
     expect(screen.getByRole("status").textContent).toContain("could not be checked");
     expect(screen.getByRole("status").textContent).toContain("Marketing Docs is unavailable");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30000);
     });
     expect(sourceDiagnosticIDs).toHaveBeenCalledTimes(2);
-    expect(sourceDiagnostic).toHaveBeenCalledTimes(4);
-    expect(sourceDiagnosticIDs.mock.calls[1][1].signal.aborted).toBe(false);
+    expect(pointReads).toBe(10);
     expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("bounds hung discovery and resumes polling after an unavailable observation", async () => {
-    useDeterministicTimeouts();
-    sourceDiagnosticIDs
-      .mockImplementationOnce((_table, { signal }) => waitForAbort(signal))
-      .mockResolvedValue([]);
+    useRealDiagnosticClient();
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockImplementationOnce((_url, { signal }) => waitForAbort(signal))
+        .mockImplementation(() => Response.json({ source_ids: [] }))
+    );
     render(<SourceStatusWarnings table="docs" />);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
@@ -132,7 +139,38 @@ describe("live source warnings", () => {
     expect((await screen.findByRole("status")).textContent).toContain(
       "Marketing Docs isn't updating. Jane needs to reconnect."
     );
-    expect(screen.getByRole("status").textContent).toContain("Search will be withdrawn at");
+    expect(screen.getByRole("status").textContent).toContain(
+      "Search access requires renewed checks by"
+    );
+  });
+  it.each([
+    "consent_required",
+    "policy_blocked",
+  ])("names the owner for a %s incident", async (incident_cause) => {
+    sourceDiagnostic.mockResolvedValue({
+      ...healthy,
+      status: { ...healthy.status, incident_cause, connection_owner: "Jane" },
+    });
+    render(<SourceStatusWarnings table="docs" />);
+    const text = (await screen.findByRole("status")).textContent;
+    expect(text).toContain("Jane");
+    expect(text).toContain("administrator");
+  });
+
+  it("does not announce withdrawal when scheduled updates are merely paused", async () => {
+    sourceDiagnostic.mockResolvedValue({
+      ...healthy,
+      status: {
+        ...healthy.status,
+        state: "searchable_not_updating",
+        reason: "paused",
+        access_valid_until: "2026-12-04T12:30:00Z",
+      },
+    });
+    render(<SourceStatusWarnings table="docs" />);
+    const text = (await screen.findByRole("status")).textContent;
+    expect(text).toContain("paused");
+    expect(text).not.toContain("renewed checks by");
   });
   it("distinguishes a failed read from a healthy source without showing provider prose", async () => {
     sourceDiagnostic.mockRejectedValue(new Error("secret provider content"));
@@ -212,8 +250,8 @@ describe("live source warnings", () => {
   });
   it("refreshes warnings and removes metadata for a source no longer visible", async () => {
     vi.useFakeTimers();
-    sourceDiagnosticIDs.mockResolvedValueOnce([id]).mockResolvedValue([]);
-    sourceDiagnostic.mockResolvedValue({
+    sourceDiagnosticIDs.mockResolvedValueOnce([id]).mockResolvedValue(["other"]);
+    sourceDiagnostic.mockResolvedValueOnce({
       ...healthy,
       status: {
         ...healthy.status,
@@ -222,6 +260,7 @@ describe("live source warnings", () => {
         connection_owner: "Jane",
       },
     });
+    sourceDiagnostic.mockImplementation((_table, _id, { signal }) => waitForAbort(signal));
     render(<SourceStatusWarnings table="docs" />);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);

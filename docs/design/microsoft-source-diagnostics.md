@@ -23,7 +23,8 @@ intentionally archived sources are excluded.
 
 `AntflyClient.sourceDiagnosticIDs` follows all pages, validates canonical sorted
 IDs and monotonic cursors, and treats a failed/malformed page as unavailable rather
-than an empty healthy result. Each page is bounded to 16 KiB.
+than an empty healthy result. Each page and point read has its own five-second
+deadline and 16 KiB success-body limit. Failed reads discard the response body.
 
 Cloud advertises `sourceDiagnostics: true` through the existing Antfarm runtime
 configuration. Unadvertised native endpoints do not trigger unsupported reads or
@@ -32,8 +33,9 @@ sources for the table, independent of query hits, then fetches their current
 status with at most four reads in flight without truncating the source set.
 Warnings render above card, table, JSON and zero-hit results. They show current
 source/owner/action/deadline information, poll every 30 seconds after the previous
-refresh finishes, discard late old-scope responses and clear metadata when a
-source is no longer visible. Failed discovery/status reads produce an explicit
+refresh finishes, discard late old-scope responses and clear metadata as soon as
+discovery removes a source. Completed warnings appear while slower reads continue.
+An ordinary pause keeps access checks running and does not announce withdrawal. Failed discovery/status reads produce an explicit
 status-unavailable message, never provider error prose or a healthy result.
 
 Validation: 832 SDK tests pass (one existing skip), 22 focused result/UI tests
