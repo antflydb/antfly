@@ -125,6 +125,7 @@ const Options = struct {
     scratch_budget_mb: usize = 0,
     a4b_residency_mode: ops.A4bResidencyMode = .auto,
     a4b_memory_budget_mb: u32 = 0,
+    a4b_kv_budget_mb: u32 = 0,
     a4b_load_strategy: ops.A4bLoadStrategy = .auto,
     a4b_load_workers: u8 = 0,
     a4b_load_staging_mb: u32 = 0,
@@ -7770,6 +7771,11 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingA4bMemoryBudget;
             opts.a4b_memory_budget_mb = try std.fmt.parseInt(u32, args[i], 10);
             opts.a4b_options_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--a4b-kv-budget-mb")) {
+            i += 1;
+            if (i >= args.len) return error.MissingA4bKvBudget;
+            opts.a4b_kv_budget_mb = try std.fmt.parseInt(u32, args[i], 10);
+            opts.a4b_options_explicit = true;
         } else if (std.mem.eql(u8, arg, "--a4b-load-strategy")) {
             i += 1;
             if (i >= args.len) return error.MissingA4bLoadStrategy;
@@ -8073,6 +8079,7 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
     return .{
         .residency_mode = opts.a4b_residency_mode,
         .memory_budget_mb = opts.a4b_memory_budget_mb,
+        .kv_budget_mb = opts.a4b_kv_budget_mb,
         .load_strategy = opts.a4b_load_strategy,
         .load_workers = opts.a4b_load_workers,
         .load_staging_mb = opts.a4b_load_staging_mb,
@@ -8393,7 +8400,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--a4b-pipeline-stage BEGIN:END] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-kv-budget-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--a4b-pipeline-stage BEGIN:END] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  With --server or ANTFLY_INFERENCE_SERVER_URL, sends the request to an already-running inference server.
         \\  --prompt-file reads up to 16 MiB of text, supporting prompts beyond process argument limits.
@@ -8873,6 +8880,8 @@ test "parseArgs builds the explicit A4B residency request" {
         "streamed",
         "--a4b-memory-budget-mb",
         "4096",
+        "--a4b-kv-budget-mb",
+        "768",
         "--a4b-load-strategy",
         "pipeline",
         "--a4b-load-workers",
@@ -8886,6 +8895,7 @@ test "parseArgs builds the explicit A4B residency request" {
     const request = a4bInferenceRequest(opts).?;
     try std.testing.expectEqual(ops.A4bResidencyMode.streamed, request.residency_mode);
     try std.testing.expectEqual(@as(u32, 4096), request.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 768), request.kv_budget_mb);
     try std.testing.expectEqual(ops.A4bLoadStrategy.pipeline, request.load_strategy);
     try std.testing.expectEqual(@as(u8, 6), request.load_workers);
     try std.testing.expectEqual(@as(u32, 384), request.load_staging_mb);
