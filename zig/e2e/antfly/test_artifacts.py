@@ -453,6 +453,10 @@ def _region_window_pdf(pages, inline_image=False):
         resources = "/Font << /F1 3 0 R >>"
         text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
         grid = ""
+        if pages == 1:
+            # A dense color plate, a genuinely blank gutter, and one native footer.
+            grid = "q 0.1 0.6 0.2 rg 0 80 201 100 re f Q "
+            text = "FOOTER"
         if n in (9, 17):
             # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
             # line ends square and aligned at the outer grid intersections.
@@ -499,6 +503,7 @@ def _region_window_pdf(pages, inline_image=False):
 @pytest.mark.parametrize(
     ("pages", "limit", "crop_text", "failed", "inline_image"),
     [
+        (1, 5, "FOOTER", [1], False),
         (2, None, "FIRST PAGE", [1], False),
         (2, 2, "FIRST PAGE", [], False),
         (2, 2, "FIRST", [1], False),
@@ -521,9 +526,9 @@ def test_pdf_region_recovery_after_reader_truncation(
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
     source = server.pdf_url
-    if pages == 25:
+    if pages in (1, 25):
         # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
-        server.truncating_widths = {209, 217}
+        server.truncating_widths = {201} if pages == 1 else {209, 217}
         pdf = _region_window_pdf(pages, inline_image)
         source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
     table = f"pdf_region_recovery_{time.time_ns()}"
@@ -531,7 +536,7 @@ def test_pdf_region_recovery_after_reader_truncation(
     artifact = _document_units_asset_enrichment()
     artifact["producer_json"]["config"]["ocr"] = {
         "mode": "always",
-        "render": {"dpi": 72 if pages == 25 else 150},
+        "render": {"dpi": 150 if pages == 2 else 72},
         "reader": {
             "provider": "antfly",
             "model": "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -614,10 +619,22 @@ def test_pdf_region_recovery_after_reader_truncation(
     if failed:
         [detail] = json.loads(manifest["manifest_json"])["ocr_failure_details"]
         assert detail["page_number"] == failed[0]
-        assert "ReadOutputTruncated" in detail["error_message"]
+        assert detail["error_code"] == "ReadOutputTruncated"
+        if limit is None:
+            assert "region_recovery=" not in detail["error_message"]
+        elif pages == 1:
+            assert (
+                "region_recovery=insufficient_band_reference; region_calls=0"
+                in detail["error_message"]
+            )
+        else:
+            assert (
+                "region_recovery=reference_mismatch; region_calls=1"
+                in detail["error_message"]
+            )
     images = [img for call in server.stats()["requests"] for img in call["images"]]
     assert sum(bool(img.get("crop")) for img in images) == (
-        2 if pages == 25 else int(limit is not None)
+        2 if pages == 25 else int(pages == 2 and limit is not None)
     )
     # The ordinary reader may isolate a truncated batch into singleton reads.
     assert len({img["sha256"] for img in images if not img.get("crop")}) == pages

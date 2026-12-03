@@ -29,7 +29,40 @@ pub const Box = struct {
     }
 };
 
-pub const Plan = struct { boxes: [max_regions]Box = undefined, count: usize = 0 };
+pub const Plan = struct {
+    boxes: [max_regions]Box = undefined,
+    count: usize = 0,
+    require_text_per_band: bool = false,
+
+    pub fn hasReferenceForBands(self: Plan, reference: []const u8) bool {
+        if (!self.require_text_per_band) return true;
+        var tokens = std.mem.tokenizeAny(u8, reference, &std.ascii.whitespace);
+        for (0..self.count) |_| _ = tokens.next() orelse return false;
+        return true;
+    }
+};
+
+/// Keep the outline of each band without retaining any page-sized scratch.
+fn addRow(bands: *Plan, left: u32, right: u32, y: u32, gap: u32, limit: u8) bool {
+    if (bands.count == 0 or y - bands.boxes[bands.count - 1].bottom >= gap) {
+        if (bands.count == limit) return false;
+        bands.boxes[bands.count] = .{ .left = left, .right = right, .top = y, .bottom = y + 1 };
+        bands.count += 1;
+    } else {
+        const box = &bands.boxes[bands.count - 1];
+        box.left = @min(box.left, left);
+        box.right = @max(box.right, right);
+        box.bottom = y + 1;
+    }
+    return true;
+}
+
+fn padBox(box: *Box, width: u32, height: u32, pad: u32) void {
+    box.left -|= pad;
+    box.top -|= pad;
+    box.right = @min(width, box.right +| pad);
+    box.bottom = @min(height, box.bottom +| pad);
+}
 
 /// Scan a validated RGBA raster a row at a time. Exact white and fully
 /// transparent pixels are the only pixels eligible for omission. Noise,
@@ -41,6 +74,9 @@ pub fn plan(rgba: []const u8, width: u32, height: u32, stride: usize, limit: u8,
     var result = Plan{};
     var marks: u64 = 0;
     const gap = @max(8, height / 32);
+    const dense_gap = @max(8, height / 64);
+    var separated = Plan{ .require_text_per_band = true };
+    var fits = true;
     for (0..height) |y| {
         if (y % 32 == 0) try owner.check();
         const row = rgba[y * stride ..][0..row_bytes];
@@ -54,20 +90,19 @@ pub fn plan(rgba: []const u8, width: u32, height: u32, stride: usize, limit: u8,
             right = @intCast(x + 1);
         }
         if (right == 0) continue;
-        if (result.count == 0 or y - result.boxes[result.count - 1].bottom >= gap) {
-            if (result.count == limit) return null;
-            result.boxes[result.count] = .{ .left = left, .right = right, .top = @intCast(y), .bottom = @intCast(y + 1) };
-            result.count += 1;
-        } else {
-            const box = &result.boxes[result.count - 1];
-            box.left = @min(box.left, left);
-            box.right = @max(box.right, right);
-            box.bottom = @intCast(y + 1);
-        }
+        if (!addRow(&result, left, right, @intCast(y), gap, limit)) return null;
+        if (fits) fits = addRow(&separated, left, right, @intCast(y), dense_gap, limit);
     }
     if (result.count == 0) return null;
     const page_area = @as(u64, width) * height;
-    if (marks > page_area / 3) return null;
+    if (marks > page_area / 3) {
+        // A photograph and a footer can be independent reader inputs. Only
+        // separate at fully blank rows. Keep the whole photograph, including
+        // writing inside it. Disjoint padded bands bound total input to one page.
+        if (!fits or separated.count < 2) return null;
+        for (separated.boxes[0..separated.count]) |*box| padBox(box, width, height, @min(16, dense_gap / 2));
+        return separated;
+    }
     // A ruled form can connect many text lines into one tall band. Partition
     // it at low-ink seams. Overlap protects glyphs at each seam. The final
     // transcript still has to match in order, including across overlaps.
@@ -106,10 +141,7 @@ pub fn plan(rgba: []const u8, width: u32, height: u32, stride: usize, limit: u8,
     const pad = @min(16, gap / 2);
     var pixels: u64 = 0;
     for (strips.boxes[0..strips.count]) |*box| {
-        box.left -|= pad;
-        box.top -|= pad;
-        box.right = @min(width, box.right +| pad);
-        box.bottom = @min(height, box.bottom +| pad);
+        padBox(box, width, height, pad);
         const area = @as(u64, box.right - box.left) * (box.bottom - box.top);
         if (area > page_area / 2) return null;
         pixels += area;
@@ -202,4 +234,28 @@ test "sparse ruled forms use bounded overlapping crops and require every referen
     try std.testing.expect(!reference.complete());
     try std.testing.expect(reference.accept("12") and reference.complete());
     try std.testing.expect(!reference.accept("extra"));
+}
+
+test "dense photograph and footer require separate complete bands within the reader budget" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    const width = 192;
+    const height = 512;
+    var rgba: [width * height * 4]u8 = @splat(255);
+    for (4..480) |y| for (0..width) |x| {
+        rgba[(y * width + x) * 4 + 1] = 32;
+    };
+    rgba[(489 * width + 178) * 4] = 0;
+    const p = (try plan(&rgba, width, height, width * 4, 2, Owner{})).?;
+    try std.testing.expectEqual(@as(usize, 2), p.count);
+    try std.testing.expect(!p.hasReferenceForBands("FOOTER"));
+    try std.testing.expect(p.hasReferenceForBands("LABEL FOOTER"));
+    try std.testing.expect(p.boxes[0].right == width and p.boxes[0].top <= 4 and p.boxes[0].bottom >= 480);
+    try std.testing.expect(p.boxes[1].left <= 178 and p.boxes[1].right > 178 and p.boxes[1].top <= 489 and p.boxes[1].bottom > 489);
+    try std.testing.expect(p.boxes[0].bottom <= p.boxes[1].top);
+    try std.testing.expect((try plan(&rgba, width, height, width * 4, 1, Owner{})) == null);
+    // A faint line across the gutter joins the two bands.
+    for (480..489) |y| rgba[(y * width + 12) * 4] = 254;
+    try std.testing.expect((try plan(&rgba, width, height, width * 4, 5, Owner{})) == null);
 }
