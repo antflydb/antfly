@@ -590,7 +590,7 @@ pub const Executor = struct {
         const cfg = self.context.gpt_config.*;
         if (!self.gpu_token_burst_lighton_decode or self.access.mutex == null or
             self.claimed_execution_scope == null or self.lighton_cuda_execution_id == 0 or
-            claimed.len < 2 or claimed.len > capacity or greedyDecodeSteps(claimed, 2) != 2) return null;
+            claimed.len == 0 or claimed.len > capacity or greedyDecodeSteps(claimed, 2) != 2) return null;
         const cb = self.context.cb;
         const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         const storage = items[0].state.kv_storage orelse return null;

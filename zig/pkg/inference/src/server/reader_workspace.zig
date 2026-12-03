@@ -80,7 +80,7 @@ pub const Decoder = struct {
             break :blk EagerGemmRows.physical(decode_rows);
         } else decode_rows;
         const ordinary = try std.math.add(usize, working, try std.math.mul(usize, self.head, head_rows));
-        if (self.verified_attention_per_page == 0 or decode_rows < 2) return ordinary;
+        if (self.verified_attention_per_page == 0) return ordinary;
         // Both positions are live together. Wider epochs can still form a
         // claim of at most max_pages and must preserve that peak.
         const pages: usize = @min(decode_rows, @import("../ops/cuda/paged_attention_bf16.zig").max_verified_pair_pages);
@@ -217,7 +217,10 @@ test "eager decoder admission covers bucketed heads and partial packed projectio
 
 test "verified pair admission covers both positions and retained cohorts" {
     const plan = Decoder{ .per_item = 12, .head = 1000, .decode_row_bytes = 8, .max_decode_rows = 64, .verified_attention_per_page = 16 };
-    try std.testing.expectEqual(@as(usize, 1012), try plan.requiredBytes(1));
+    try std.testing.expectEqual(@as(usize, 2016), try plan.requiredBytes(1));
+    var ordinary = plan;
+    ordinary.verified_attention_per_page = 0;
+    try std.testing.expectEqual(@as(usize, 1012), try ordinary.requiredBytes(1));
     try std.testing.expectEqual(@as(usize, 2 * 5 * 1008), try plan.requiredBytes(5));
     for ([_]usize{ 16, 17, 31, 32 }) |pages| {
         try std.testing.expectEqual(@as(usize, 32 * 1008), try plan.requiredBytes(pages));

@@ -6175,7 +6175,7 @@ pub const CudaCompute = struct {
 
     pub fn beginVerifiedPair(cb: *const ops.ComputeBackend, rows: usize, recurrent_layers: usize, value_heads: usize) !?VerifiedPair {
         if (comptime !cuda_enabled) return null;
-        if (!raggedRecurrentItemsSupported(cb, rows) or recurrent_layers == 0 or
+        if (!supportsRaggedCoreRows(cb, rows) or recurrent_layers == 0 or
             !@import("gated_delta.zig").packetGeometrySupported(16, value_heads, 128, 128, 4)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or !self.lighton_fused_gdn_decode_enabled or
@@ -6208,13 +6208,18 @@ pub const CudaCompute = struct {
     /// SAME actual ragged packet owner/count eligibility used by the cold
     /// optional-library planner. No math, SDK allocation or supplier call.
     pub fn raggedRecurrentItemsSupported(cb: *const ops.ComputeBackend, items: usize) bool {
-        if (!acceptsPhysicalImplementation(cb.vtable) or !lightOnRaggedCoreEnabled(cb) or items < 2 or items > 128) return false;
+        return items >= 2 and supportsRaggedCoreRows(cb, items);
+    }
+
+    fn supportsRaggedCoreRows(cb: *const ops.ComputeBackend, items: usize) bool {
+        if (!acceptsPhysicalImplementation(cb.vtable) or !lightOnRaggedCoreEnabled(cb) or items == 0 or items > 128) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         return items <= 64 or self.lighton_physical128_enabled;
     }
     pub fn qwen35LinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, lengths: []const usize, request: anytype) !?CT {
         if (comptime !cuda_enabled) return null;
-        if (!raggedRecurrentItemsSupported(cb, states.len)) return null;
+        const verified: ?*VerifiedPair = if (@hasField(@TypeOf(request), "verified_transaction")) request.verified_transaction else null;
+        if (!supportsRaggedCoreRows(cb, states.len) or (states.len == 1 and verified == null)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return error.CudaGraphCaptureUnsafeTempAlloc;
         if (lengths.len != states.len) return error.InvalidTensorShape;
@@ -6235,7 +6240,6 @@ pub const CudaCompute = struct {
             current_packet_rows += n;
             largest_packet_rows = @max(largest_packet_rows, current_packet_rows);
         }
-        const verified: ?*VerifiedPair = if (@hasField(@TypeOf(request), "verified_transaction")) request.verified_transaction else null;
         if (verified) |pair| {
             if (pair.owner != self or pair.rows != states.len or pair.value_heads != vh or pair.phase != .encoding or
                 pair.bound >= pair.states.len or self.bounded_decode_graph.active) return error.InvalidExecutionPlan;
@@ -35638,7 +35642,7 @@ pub const VerifiedPairPages = struct {
     scratch: buffer_mod.DeviceBuffer,
 
     fn prepare(self: *VerifiedPairPages, cb: *const ops.ComputeBackend, views: []const ops.KvBatchView) bool {
-        if (views.len < 2 or views.len > max_lanes) return false;
+        if (views.len == 0 or views.len > max_lanes) return false;
         const storage = views[0].kv_storage orelse return false;
         if (!CudaCompute.verifiedPairAttentionAvailable(cb, storage)) return false;
         self.device = @ptrCast(@alignCast(storage.device_write_hook.?.ctx));
@@ -35663,7 +35667,7 @@ pub const VerifiedPairPages = struct {
             ends[i] = tokens;
             sequences[i] = seq;
         }
-        const plan = program.graphPackets(ends[0..views.len], page_size, counts[0..views.len]) orelse return false;
+        const plan = program.verifiedPairPackets(ends[0..views.len], page_size, counts[0..views.len]) orelse return false;
         self.count = plan.count();
         self.max_tokens = 0;
         self.scratch_bytes = 0;

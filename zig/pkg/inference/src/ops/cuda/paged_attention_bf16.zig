@@ -128,15 +128,38 @@ pub const PacketRows = struct {
 
 /// Counts name only the exact logical prefix through the agreed replay end.
 pub fn graphPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
-    if (page_size == 0 or ends.len < 2 or ends.len > 2 * max_packet_rows or counts.len != ends.len) return null;
+    if (ends.len < 2) return null;
+    return planPackets(ends, page_size, counts);
+}
+
+/// A single verified page still supplies two causal query positions.
+pub fn verifiedPairPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
+    if (ends.len > max_verified_pair_pages) return null;
+    return planPackets(ends, page_size, counts);
+}
+
+fn planPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
+    if (page_size == 0 or ends.len == 0 or ends.len > 2 * max_packet_rows or counts.len != ends.len) return null;
     for (ends, counts) |end, *count| {
         if (end == 0 or end > max_native_context_tokens) return null;
         count.* = (end - 1) / page_size + 1;
         if (count.* > max_blocks) return null;
     }
+    if (ends.len == 1) return .{ .first = 1, .tail = 0 };
     const plan = PacketRows.init(ends.len, livePacketRows(counts)) catch return null;
     if (plan.tail != 0 and livePacketRows(counts[plan.first..]) != plan.tail) return null;
     return plan;
+}
+
+test "verified pair packet admits one page through its declared KV extent" {
+    var counts: [1]usize = undefined;
+    const one = verifiedPairPackets(&.{4033}, 16, &counts).?;
+    try std.testing.expectEqual(@as(usize, 1), one.count());
+    try std.testing.expectEqual(@as(usize, 1), one.at(0));
+    try std.testing.expectEqual(@as(usize, 253), counts[0]);
+    try std.testing.expect(verifiedPairPackets(&.{0}, 16, &counts) == null);
+    try std.testing.expect(verifiedPairPackets(&.{max_native_context_tokens + 1}, 16, &counts) == null);
+    try std.testing.expect(graphPackets(&.{4033}, 16, &counts) == null);
 }
 
 test "captured packet checks a bounded prefix without enlarging its fixed block table" {
