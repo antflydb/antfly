@@ -22080,7 +22080,7 @@ pub const DB = struct {
             .index_name = entry.intent.index_name,
             .limit = 1,
             .force = true,
-        }, run_options, .already_held) catch |err| {
+        }, run_options, .{ .already_held = &result.snapshot_cursor_advanced }) catch |err| {
             // Fault-injection hooks model process loss, not an ordinary
             // returned repair failure. Let the test harness observe the
             // injected stop without persisting retry/backoff state that a
@@ -22175,7 +22175,6 @@ pub const DB = struct {
             return result;
         };
         result.documents_reprocessed = repair.reprocessed;
-        result.snapshot_cursor_advanced = repair.snapshot_cursor_advanced;
         applyCommittedRepairOutcomeToAdvance(&result, repair);
 
         // A committed replacement wins a cancellation observed after the
@@ -22471,9 +22470,11 @@ pub const DB = struct {
         );
     }
 
-    const IndexRepairLeaseAuthority = enum {
+    const IndexRepairLeaseAuthority = union(enum) {
         acquire,
-        already_held,
+        /// The lease owner can observe a durable cursor advance even when the page
+        /// emitted no documents. This scheduling fact stays out of public repair replies.
+        already_held: ?*bool,
     };
 
     /// Private recursion boundary. Public callers always enter with
@@ -23302,7 +23303,9 @@ pub const DB = struct {
             else => return err,
         };
         result.reprocessed += rebuilt.reprocessed;
-        result.snapshot_cursor_advanced = rebuilt.snapshot_cursor_advanced;
+        if (lease_authority == .already_held) {
+            if (lease_authority.already_held) |advanced| advanced.* = rebuilt.snapshot_cursor_advanced;
+        }
         if (rebuilt.yielded) {
             result.unresolved += rebuilt.unresolved_artifacts;
             result.in_progress += 1;
@@ -129929,7 +129932,7 @@ test "db progressive managed admission serves a checkpointed partial generation"
             .target = .index,
             .index_name = cfg.name,
             .force = true,
-        }, .{}, .already_held);
+        }, .{}, .{ .already_held = null });
     };
     try std.testing.expectEqual(@as(u64, 0), late_partial.indexes_rebuilt);
     try std.testing.expect(late_partial.debt_remaining);
@@ -130533,7 +130536,7 @@ fn testManagedGenerationRepairAdmission(mode: enum { quarantine, shadow_handoff,
             .target = .index,
             .index_name = cfg.name,
             .force = true,
-        }, .{}, .already_held);
+        }, .{}, .{ .already_held = null });
         try std.testing.expectEqual(@as(u64, 0), repair.indexes_rebuilt);
         try std.testing.expectEqual(@as(u64, 1), repair.repaired);
         try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
