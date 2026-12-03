@@ -78,6 +78,8 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    // Native Linux shared-owner CI peaked at 10,896,760,832 bytes.
+    if (unit == .serverless and profile.host.os.tag == .linux and !profile.strip and baselineLinuxDebug(profile)) return 12 * 1024 * 1024 * 1024;
     if (profile.linux_cpu_debug_archives and baselineLinuxDebug(profile)) {
         // The stripped adapter peaked at 10.80 GiB across both CI graphs.
         if (unit == .storage_kernel) {
@@ -350,11 +352,13 @@ pub fn linkedTestCompileMaxRss(name: []const u8, host: std.Target, target: std.T
         return testCompileMaxRss(name, host, target, optimize, authored);
     const gib = 1024 * 1024 * 1024;
     const baseline = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    var baseline_cx16 = baseline.features;
+    if (target.cpu.arch == .x86_64) baseline_cx16.addFeature(@backingInt(std.Target.x86.Feature.cx16));
     if (stripped_default_selection and optimize == .debug and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         host.os.tag == .linux and host.cpu.arch == .x86_64 and host.abi == .gnu and
         target.os.tag == .linux and target.cpu.arch == .x86_64 and target.abi == .gnu and
-        target.cpu.model == baseline.model and target.cpu.features.eql(baseline.features))
+        target.cpu.model == baseline.model and (target.cpu.features.eql(baseline.features) or target.cpu.features.eql(baseline_cx16)))
     {
         // Native Nix glibc Zig, run 43621672224: 11,473,981,440 and
         // 11,961,499,648 bytes. Peak + 10%, rounded up to whole GiB.
@@ -1074,10 +1078,12 @@ test "public API test claims distinguish measured symbol profiles and retain sma
     const macos = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
     const gib = 1024 * 1024 * 1024;
     const names = [_][]const u8{ "public-api-parity", "public-api-integration" };
+    const production = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu, .cpu_features_add = std.Target.x86.featureSet(&.{.cx16}) });
     const stripped_peaks = [_]usize{ 11_473_981_440, 11_961_499_648 };
     const unstripped_peaks = [_]usize{ 21_511_946_240, 21_357_522_944 };
     for (names, stripped_peaks, unstripped_peaks) |name, stripped_peak, unstripped_peak| {
         const stripped = linkedTestCompileMaxRss(name, linux, linux, .debug, true, 0);
+        try std.testing.expectEqual(stripped, linkedTestCompileMaxRss(name, linux, production, .debug, true, 0));
         const unstripped = linkedTestCompileMaxRss(name, linux, linux, .debug, false, 0);
         const required = stripped_peak + (stripped_peak + 9) / 10;
         try std.testing.expect(stripped >= required and stripped < required + gib);
