@@ -43,8 +43,20 @@ class TrainingMathArtifactsTest(unittest.TestCase):
             )
         row_ptx = (regen.ARTIFACTS / "reduce_contiguous_rows_f32.ptx").read_bytes()
         row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
-        regen.publish(regen.ARTIFACTS, regen.artifacts(row_source, row_ptx, "reduce_contiguous_rows_f32", "vec4_descending_cuda128_v1"), False)
-        self.assertIn(b".visible .entry antfly_reduce_contiguous_rows_vec4_descending_f32(", row_ptx)
+        regen.publish(
+            regen.ARTIFACTS,
+            regen.artifacts(
+                row_source,
+                row_ptx,
+                "reduce_contiguous_rows_f32",
+                "vec4_descending_cuda128_v1",
+            ),
+            False,
+        )
+        self.assertIn(
+            b".visible .entry antfly_reduce_contiguous_rows_vec4_descending_f32(",
+            row_ptx,
+        )
         self.assertNotIn(b"antfly_reduce_contiguous_rows_vec4_descending_f32", ptx)
         self.assertIn(b".visible .entry termite_gliner25_gelu_f32_cuda128(", ptx)
         self.assertIn(b".visible .entry termite_gliner25_silu_f32_cuda128(", ptx)

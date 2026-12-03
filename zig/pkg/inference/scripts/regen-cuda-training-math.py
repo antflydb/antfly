@@ -89,7 +89,12 @@ def source_bytes():
     )
 
 
-def artifacts(source, ptx, stem="gliner25_training_math", profile="gliner25_training_norm_cuda128_v15"):
+def artifacts(
+    source,
+    ptx,
+    stem="gliner25_training_math",
+    profile="gliner25_training_norm_cuda128_v15",
+):
     metadata = {
         "profile": profile,
         "compiler": COMPILER.decode(),
@@ -143,7 +148,14 @@ def main():
     # Compile the new schedule separately and load it only when selected.
     row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
     row_ptx = compile_ptx(args.nvrtc, row_source)
-    outputs.update(artifacts(row_source, row_ptx, "reduce_contiguous_rows_f32", "vec4_descending_cuda128_v1"))
+    outputs.update(
+        artifacts(
+            row_source,
+            row_ptx,
+            "reduce_contiguous_rows_f32",
+            "vec4_descending_cuda128_v1",
+        )
+    )
     publish(ARTIFACTS, outputs, args.write)
     print("CUDA 12.8 training math artifacts " + ("written" if args.write else "match"))
 
