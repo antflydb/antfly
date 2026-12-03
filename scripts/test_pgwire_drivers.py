@@ -51,7 +51,6 @@ def exercise_cached_setting_plans(server, password):
         )
         response.raise_for_status()
 
-    define_setting("before")
     url = f"postgres://admin:{password}@127.0.0.1:{server.pgwire_port}/default"
     query = "SELECT current_setting('app.cached_driver')"
     with (
@@ -59,6 +58,9 @@ def exercise_cached_setting_plans(server, password):
         psycopg.connect(url, autocommit=True, prepare_threshold=None) as migrator,
         psycopg.ClientCursor(conn) as cursor,
     ):
+        # Login pins the identities of settings that already exist. Register
+        # the fixture afterward to isolate prepared-plan epoch rebinding.
+        define_setting("before")
         cursor.execute("PREPARE cached_setting AS " + query)
 
         def assert_cached(value, expected_name=None):

@@ -2663,6 +2663,10 @@ const OwnedRead = struct {
         const policies = try arena.alloc(Policy, if (binding.relation) |relation| relation.scans.len else if (binding.table != null) 1 else 0);
         for (policies, 0..) |*policy, i| {
             const table = if (binding.relation) |relation| relation.scans[i].table else binding.table.?;
+            if (table.graph != null) {
+                policy.* = try Policy.capture(arena, self.identity, table);
+                continue;
+            }
             policy.* = .{ .resource = try arena.dupe(u8, table.physical_name), .filter = try @import("../execution/read_authority.zig").filter(arena, table, self.identity), .sql_authorization = try @import("../execution/authorization_runtime.zig").transactionIntent(&self.native_adapter, table) };
             if (@import("../execution/read_authority.zig").context(table)) |value| {
                 var capsule = table;
