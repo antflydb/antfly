@@ -1667,7 +1667,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
                     error.CatalogAlreadyExists, error.TableAlreadyExists => if (create.if_not_exists) return .{} else return err,
                     else => return err,
                 };
-                if (bound) |objects| try objects.validateCreatePlan(a, plan);
+                if (bound) |objects| try objects.validateCreatePlan(a, plan, generated);
                 var receipt = try newReceipt(alloc, target, plan.child.table_id, 0);
                 errdefer {
                     alloc.free(receipt.database);
