@@ -45,3 +45,22 @@ used in this browser qualification.
 
 Native standalone diagnostic transport, matching hosted releases/deployment and
 the live incident/reliability matrix remain open. This is not an M2 milestone exit.
+
+## Portable resync observation
+
+The trusted runtime can set `CollaborationConnector.OnMicrosoftResync` to a cheap,
+non-blocking, concurrency-safe observer. It receives the bounded `MicrosoftResyncReason` values
+`cursor_expired` or `topology_limit` when an accepted incremental graph falls back
+to the trusted full-root baseline. The callback survives per-acquisition cloning.
+It runs before the replacement request, so it measures attempts even if that
+baseline fails. Initial baselines, forced restarts and ordinary incremental
+success do not generate an event. No cursor, path, file identity or provider
+error prose is passed to the observer.
+
+Runner regressions cover ordinary sync suppression, cursor-expiry fallback,
+cloning, and a failed replacement baseline that leaves the committed graph and
+receipt unchanged. This callback does not publish a cursor or change authority.
+Colony's eventual counter integration requires publishing the reviewed sources
+module and updating its independent `go.mod` and Antfly gitlink first. The current
+published Colony dependency does not expose this new field; no active hosted
+resync counter or deployment is established by the local callback implementation.
