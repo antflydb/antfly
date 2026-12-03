@@ -27325,13 +27325,13 @@ test "A4B Metal Q4_0 expert-id linear and routed scatter match host reference" {
         try std.testing.expectApproxEqAbs(want_second, second_value, 2e-3);
     }
 
-    const base_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const base_data = [_]f32{ 1, 2, 3, 10, 20, 30, 4, 5, 6 };
     const update_data = [_]f32{ 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4 };
-    var base = try testDeviceTensorFromSlice(runtime, &base_data, &[_]i32{ 2, 3 });
+    var base = try testDeviceTensorFromSlice(runtime, &base_data, &[_]i32{ 3, 3 });
     defer base.deinit();
     var updates = try testDeviceTensorFromSlice(runtime, &update_data, &[_]i32{ 4, 3 });
     defer updates.deinit();
-    const row_ids = [_]u32{ 0, 1, 0, 1 };
+    const row_ids = [_]u32{ 0, 2, 0, 2 };
     const route_weights = [_]f32{ 0.25, 0.5, 0.75, 1.0 };
     var scattered = (try decoderRuntimeMoeScatterAdd(
         &provider,
@@ -27343,7 +27343,7 @@ test "A4B Metal Q4_0 expert-id linear and routed scatter match host reference" {
     )) orelse return error.UnexpectedNull;
     defer scattered.deinit();
     const scattered_host = try tensorHostSlice(&scattered);
-    try std.testing.expectEqualSlices(f32, &.{ 3.5, 4.5, 5.5, 9.0, 10.0, 11.0 }, scattered_host);
+    try std.testing.expectEqualSlices(f32, &.{ 3.5, 4.5, 5.5, 10, 20, 30, 9.0, 10.0, 11.0 }, scattered_host);
 }
 
 /// GLiNER2.5's reduced encoder route has no host tail, debug reference branch,

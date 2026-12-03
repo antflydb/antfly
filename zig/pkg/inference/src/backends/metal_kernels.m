@@ -8795,8 +8795,11 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end expert.projection.direct.0 family
            // tile-codegen:begin expert.projection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void termite_moe_scatter_add(device const float *base [[buffer(0)]], device const float *updates [[buffer(1)]], device const uint *row_ids [[buffer(2)]], device const float *route_weights [[buffer(3)]], device float *output [[buffer(4)]], constant termite_metal_moe_scatter_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    uint total = p.base_rows * p.dim; if (gid >= total) return; uint row = gid / p.dim; uint col = gid % p.dim; float value = base[gid]; for (uint route = 0u; route < p.route_rows; ++route) { if (row_ids[route] == row) value += route_weights[route] * updates[route * p.dim + col]; } output[gid] = value;\n"
+           "kernel void termite_moe_scatter_add(device const float *base [[buffer(0)]], device const float *updates [[buffer(1)]], device const uint *route_table [[buffer(2)]], device const float *route_weights [[buffer(3)]], device float *output [[buffer(4)]], constant termite_metal_moe_scatter_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    uint total = p.base_rows * p.dim; if (gid >= total) return; uint row = gid / p.dim; uint col = gid % p.dim; float value = base[gid];\n"
+           "    device const uint *routes = route_table + p.base_rows + 1u;\n"
+           "    for (uint i = route_table[row]; i < route_table[row + 1u]; ++i) { uint route = routes[i]; value += route_weights[route] * updates[route * p.dim + col]; }\n"
+           "    output[gid] = value;\n"
            "}\n"
            // tile-codegen:end expert.projection.direct.1 family
            // tile-codegen:begin projection.direct.abi.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -47082,6 +47085,38 @@ int termite_metal_decode_runtime_prewarm_mapped_moe_layer0(
     }
 }
 
+// A short prefill routes only a few inputs to each expert. A resident model
+// can dispatch all those inputs together without publishing per-expert views.
+static bool termite_metal_batch_resident_experts(
+    const termite_metal_decode_runtime *runtime, size_t routes, size_t in_dim, size_t out_dim
+) {
+    const bool a4b_projection = (in_dim == 2816u && out_dim == 704u) ||
+        (in_dim == 704u && out_dim == 2816u);
+    return runtime->mapped_model_buffer != nil && a4b_projection && routes >= 128u && routes <= 256u &&
+        termite_metal_a4b_high_memory_feature_enabled(
+            "TERMITE_METAL_ENABLE_A4B_BATCH_RESIDENT_EXPERTS", "TERMITE_METAL_DISABLE_A4B_BATCH_RESIDENT_EXPERTS");
+}
+
+static int termite_metal_encode_expert_q4_0_matmul(
+    termite_metal_decode_runtime *runtime, id<MTLComputeCommandEncoder> encoder,
+    id<MTLBuffer> input, size_t input_offset, id<MTLBuffer> weight, size_t weight_offset,
+    id<MTLBuffer> output, size_t output_offset, size_t slot, size_t rows, size_t in_dim, size_t out_dim
+) {
+    termite_metal_quant_matmul_descriptor descriptor = {
+        .slot = slot, .format = TERMITE_METAL_QUANT_FORMAT_Q4_0,
+        .activation_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
+        .input_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
+        .output_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
+        .epilogue = TERMITE_METAL_QUANT_MATMUL_EPILOGUE_NONE,
+        .input_buffer = input, .input_offset = input_offset,
+        .weight_buffer = weight, .weight_offset = weight_offset,
+        .output_buffer = output, .output_offset = output_offset,
+        .rows = rows, .in_dim = in_dim, .out_dim = out_dim,
+        .values_per_block = 32u, .bytes_per_block = 18u, .failure_code = -15,
+    };
+    return termite_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &descriptor);
+}
+
 int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
     termite_metal_decode_runtime *runtime,
     uint32_t format,
@@ -47131,7 +47166,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
         // the shader addresses only the routed rows. The route list is grouped
         // by expert, so publish one page-aligned no-copy sub-buffer per run and
         // encode all runs into the same command buffer.
-        if (weight_buffer.contents != NULL) {
+        const bool batch_resident_experts = termite_metal_batch_resident_experts(runtime, rows, in_dim, out_dim);
+        if (!batch_resident_experts && weight_buffer.contents != NULL) {
             const size_t row_stride = runtime->quant_linear_row_stride_bytes[slot];
             if (row_stride == 0 || source_out_dim > SIZE_MAX / row_stride) return -12;
             const size_t expert_bytes = source_out_dim * row_stride;
@@ -47149,7 +47185,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             }
             if (encoder == nil) return -14;
-            antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
+            const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
+                termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL"));
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -47179,6 +47216,13 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 };
                 const size_t run_input_offset = input_offset + run_start * in_dim * sizeof(float);
                 const size_t run_output_offset = output_offset + run_start * out_dim * sizeof(float);
+                if (expert_matmul && run_rows >= 9u) {
+                    if (termite_metal_encode_expert_q4_0_matmul(runtime, encoder, input_buffer, run_input_offset,
+                        expert_buffer, expert_buffer_offset + row_offset * row_stride, output_buffer, run_output_offset, slot, run_rows, in_dim, out_dim) != 0) return -15;
+                    run_start = run_end;
+                    continue;
+                }
+                antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
                 termite_metal_planned_encoder_range accesses[4];
                 if (termite_metal_planned_range_make(input_buffer, run_input_offset, run_rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) != 0 ||
                     termite_metal_planned_range_make(expert_buffer, expert_buffer_offset, expert_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
@@ -47293,7 +47337,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             output_a_offset > output_a_buffer.length || output_bytes > output_a_buffer.length - output_a_offset ||
             output_b_offset > output_b_buffer.length || output_bytes > output_b_buffer.length - output_b_offset) return -11;
 
-        if (weight_a_buffer.contents != NULL && weight_b_buffer.contents != NULL) {
+        const bool batch_resident_experts = termite_metal_batch_resident_experts(runtime, rows, in_dim, out_dim);
+        if (!batch_resident_experts && weight_a_buffer.contents != NULL && weight_b_buffer.contents != NULL) {
             const size_t row_stride_a = runtime->quant_linear_row_stride_bytes[slot_a];
             const size_t row_stride_b = runtime->quant_linear_row_stride_bytes[slot_b];
             if (row_stride_a == 0 || row_stride_b == 0 ||
@@ -47313,7 +47358,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             const BOOL planned_encoder = encoder != nil;
             if (!planned_encoder) encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             if (encoder == nil) return -14;
-            antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_pair_id_pipeline));
+            const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
+                termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL"));
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -47354,6 +47400,15 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                 const size_t run_input_offset = input_offset + run_start * in_dim * sizeof(float);
                 const size_t run_output_a_offset = output_a_offset + run_start * out_dim * sizeof(float);
                 const size_t run_output_b_offset = output_b_offset + run_start * out_dim * sizeof(float);
+                if (expert_matmul && run_rows >= 9u) {
+                    if (termite_metal_encode_expert_q4_0_matmul(runtime, encoder, input_buffer, run_input_offset,
+                        expert_buffer_a, expert_offset_a + row_offset_a * row_stride_a, output_a_buffer, run_output_a_offset, slot_a, run_rows, in_dim, out_dim) != 0) return -15;
+                    if (termite_metal_encode_expert_q4_0_matmul(runtime, encoder, input_buffer, run_input_offset,
+                        expert_buffer_b, expert_offset_b + row_offset_b * row_stride_b, output_b_buffer, run_output_b_offset, slot_b, run_rows, in_dim, out_dim) != 0) return -15;
+                    run_start = run_end;
+                    continue;
+                }
+                antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_pair_id_pipeline));
                 termite_metal_planned_encoder_range accesses[6];
                 if (termite_metal_planned_range_make(input_buffer, run_input_offset, run_rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) != 0 ||
                     termite_metal_planned_range_make(expert_buffer_a, expert_offset_a, expert_bytes_a, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
@@ -47451,9 +47506,24 @@ int termite_metal_decode_runtime_moe_scatter_add_device(
         if (base_offset > base_buffer.length || base_bytes > base_buffer.length - base_offset ||
             updates_offset > updates_buffer.length || updates_bytes > updates_buffer.length - updates_offset ||
             output_offset > output_buffer.length || base_bytes > output_buffer.length - output_offset) return -5;
-        id<MTLBuffer> row_id_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:row_ids length:route_rows * sizeof(uint32_t) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+        // Index each output row's routes once, retaining their original addition order.
+        const size_t table_bytes = (base_rows + 1 + route_rows) * sizeof(uint32_t);
+        id<MTLBuffer> route_table = antfly_observe_metal_buffer([runtime->device newBufferWithLength:table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+        if (route_table == nil || route_table.contents == NULL) return -6;
+        uint32_t *offsets = route_table.contents;
+        uint32_t *routes = offsets + base_rows + 1;
+        memset(offsets, 0, (base_rows + 1) * sizeof(*offsets));
+        for (size_t route = 0; route < route_rows; ++route) {
+            if (row_ids[route] >= base_rows) return -3;
+            ++offsets[row_ids[route]];
+        }
+        for (size_t row = 1; row < base_rows; ++row) offsets[row] += offsets[row - 1];
+        offsets[base_rows] = (uint32_t)route_rows;
+        for (size_t i = route_rows; i > 0; --i) {
+            routes[--offsets[row_ids[i - 1]]] = (uint32_t)(i - 1);
+        }
         id<MTLBuffer> route_weight_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:route_weights length:route_rows * sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (row_id_buffer == nil || route_weight_buffer == nil) return -6;
+        if (route_weight_buffer == nil) return -6;
         termite_metal_moe_scatter_params params = {
             .base_rows = (uint32_t)base_rows,
             .route_rows = (uint32_t)route_rows,
@@ -47469,12 +47539,12 @@ int termite_metal_decode_runtime_moe_scatter_add_device(
         termite_metal_planned_encoder_range accesses[5];
         if (termite_metal_planned_range_make(base_buffer, base_offset, base_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -9) != 0 ||
             termite_metal_planned_range_make(updates_buffer, updates_offset, updates_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -9) != 0 ||
-            termite_metal_planned_range_make(row_id_buffer, 0, route_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -9) != 0 ||
+            termite_metal_planned_range_make(route_table, 0, table_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -9) != 0 ||
             termite_metal_planned_range_make(route_weight_buffer, 0, route_rows * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -9) != 0 ||
             termite_metal_planned_range_make(output_buffer, output_offset, base_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[4], -9) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 5, -9) != 0) return -9;
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_scatter_add_pipeline));
-        termite_metal_bind_five_buffers(encoder, base_buffer, base_offset, updates_buffer, updates_offset, row_id_buffer, 0, route_weight_buffer, 0, output_buffer, output_offset, &params, sizeof(params));
+        termite_metal_bind_five_buffers(encoder, base_buffer, base_offset, updates_buffer, updates_offset, route_table, 0, route_weight_buffer, 0, output_buffer, output_offset, &params, sizeof(params));
         const size_t total = base_rows * dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_scatter_add_pipeline, total), 1, 1));
         if (!planned_encoder) [encoder endEncoding];
