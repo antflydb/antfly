@@ -555,6 +555,12 @@ Inspect the published units and the manifest together:
   `reference_mismatch` means the crop text did not corroborate the embedded
   text. Inspect the source before repeating that repair.
 
+An edit to unrelated document fields can reuse a published PDF generation when
+all recorded failures are terminal output truncations and the source, recipe
+and execution policy still match. Coverage continues to show the failed pages.
+A transient error, incomplete diagnostic inventory, or pending publication is
+ineligible for this reuse. Explicit reprocessing still runs the extraction.
+
 To retry only missing or incomplete document-extraction artifacts, submit a
 bounded job with an explicit selection:
 

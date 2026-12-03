@@ -14207,7 +14207,7 @@ const SharedPdfWindowScheduler = struct {
         defer alloc.free(fingerprint);
         const published = try @import("document_extraction_completion.zig").snapshot(alloc, manifest);
         if ((try runtimeDocumentExtractionReprocess(self.runtime, request.doc_key, artifact, request.producer_json, published)).pending) return false;
-        return skipRuntimeDocumentExtractionByFingerprint(self.runtime, request.doc_key, artifact, fingerprint, state, manifest, published.generation);
+        return skipRuntimeDocumentExtractionByFingerprint(self.runtime, request.doc_key, artifact, fingerprint, state, manifest, published.generation, null);
     }
 
     fn ensureSpool(self: *@This()) !void {
@@ -21669,13 +21669,14 @@ fn skipRuntimeDocumentExtractionByFingerprint(
     existing_state: ?[]const u8,
     existing_manifest: ?[]const u8,
     generation: u64,
+    terminal_execution: ?[]const u8,
 ) !bool {
     const state = existing_state orelse return false;
     if (!documentExtractionStateFingerprintMatches(runtime.alloc, state, fingerprint) or
         !documentExtractionStateHasChunkUnitFingerprints(runtime.alloc, state)) return false;
     const manifest = existing_manifest orelse return false;
     if (try documentExtractionManifestHasLastError(runtime.alloc, manifest)) return false;
-    if ((try @import("document_extraction_completion.zig").inspect(runtime.alloc, manifest)).failed) return false;
+    if (!try @import("document_extraction_completion.zig").reusableForUnchangedSource(runtime.alloc, manifest, fingerprint, terminal_execution)) return false;
     const navigation_ready = ensureRuntimeDocumentExtractionNavigationIndex(
         runtime,
         doc_key,
@@ -21755,6 +21756,7 @@ fn processDocumentExtractionAsset(
             existing_state,
             existing_manifest,
             from_generation,
+            request.execution_json,
         )) return;
     }
 
@@ -21916,6 +21918,7 @@ fn processDocumentExtractionAsset(
         existing_state,
         existing_manifest,
         from_generation,
+        request.execution_json,
     )) return;
     // Retained collection state grows independently from the fixed PDF
     // invocation peak. Keeping separate ledgers prevents completed OCR text
@@ -56684,7 +56687,7 @@ test "OCR sampling reuse gate requires current state before skipping extraction"
     for (0..2) |_| {
         const state = try storeGetAllocWithRetry(&runtime, state_key);
         defer a.free(state);
-        if (try skipRuntimeDocumentExtractionByFingerprint(&runtime, "doc", "units", "source-version", state, "{}", 1)) continue;
+        if (try skipRuntimeDocumentExtractionByFingerprint(&runtime, "doc", "units", "source-version", state, "{}", 1, null)) continue;
         extractions += 1;
         var extracted = try document_extraction_mod.extractDownloadedAlloc(a, .{ .data = source, .content_type = "text/plain" }, "source.txt", .{});
         defer extracted.deinit(a);
