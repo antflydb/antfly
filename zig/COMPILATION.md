@@ -87,6 +87,39 @@ not a separate `-Dstrip=true` compilation qualification. No release or functiona
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
 
+On baseline x86_64 GNU/Linux with CX16, the unstripped Debug API and the
+production physical storage engine and server adapter each emit LLVM bitcode
+and then package machine code and native C inputs in a second process. The
+archive audit uses shared image and lake operations. Stripped functional CI
+uses ordinary single-pass compilation. Local unstripped inline-lake API builds
+retain their existing 17 GiB bitcode and 19.5 GiB machine-code reservations.
+
+The storage comparison used the pinned x86_64 Linux Zig 0.17.0 compiler under
+local emulation, four CPUs and disabled swap. Each owner started with cold
+compiler outputs and the same generated inputs. Single-pass compiles had a
+22 GiB container limit, and each staged compile had a 19 GiB limit. Times
+below sum serial compiler processes for one archive.
+
+| Unstripped shared owner | Single-pass compiler peak | Bitcode peak | Machine-code peak | Single-pass time | Staged time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Physical storage engine | 18.97 GiB | 12.63 GiB | 15.90 GiB | 4m 56s | 6m 07s |
+| Server storage adapter | 18.75 GiB | 12.48 GiB | 15.17 GiB | 3m 56s | 4m 33s |
+
+Both archives preserved their external symbol inventories, function-section
+counts and DWARF, and linked and ran their C consumers. The shared-lake API
+previously peaked at 17.02 GiB for machine code and the inline API at 17.63 GiB.
+The shared build reserves 14 GiB for each storage bitcode step, 18 GiB for
+engine machine code, 17.5 GiB for adapter machine code and 19 GiB for API
+machine code. The serial production archive job admits 19 GiB. This job
+qualifies the unstripped Debug archives. The release packager builds the
+server and embedded downloads with `-Doptimize=fast -Dstrip=true`.
+
+On the same shared-lake inputs, the stripped adapter took 2m 01s, peaked at
+10.76 GiB and passed the same C consumer check. In the stripped functional
+CI configuration, compiler RSS peaked at 11.01 GiB for the physical engine,
+10.80 GiB for the adapter and 12.28 GiB for the API. That build reserves
+13 GiB for the adapter and uses an 18 GiB CI compiler budget.
+
 Local equivalents, run from the repository/worktree root:
 
 ```sh
@@ -360,6 +393,19 @@ Explicit side effects force test execution on every invocation; inventories
 remain cacheable and server-protocol runners retain Zig's execution policy.
 Existing memory reservations still bound concurrent tests. A two-process
 barrier regression verifies overlap, repeated execution, and retained output.
+Functional E2E CI builds the API and storage with `-Doptimize=debug -Dstrip=true`.
+Debug assertions remain enabled. For file and line information in a local panic,
+run `ANTFLY_CI_ZIG_STRIP=false ANTFLY_CI_BUILD_CAPI=true scripts/ci/zig-build-e2e-binaries.sh`
+on the same revision and target. The production archive ownership audit uses `-Dstrip=false` to read
+private codec, PDF, and lake implementation names from every archive.
+
+The Lite model gate strips both reader libraries and the resolver tests. Run
+`python3 scripts/ci/prepare_lite_previous_reader.py` without `--strip` for
+a local build of the pinned reader with debug information. The compile-only
+storage and graph benchmarks and the full integration, scale, recall, and
+chaos gates also use `-Dstrip=true` in CI. Use `-Dstrip=false` with the
+same build targets to reproduce failures with source locations.
+
 CI requests `--summary all` for unit and E2E builds to report each compilation
 and run step's duration and available peak-memory measurements.
 
@@ -370,6 +416,22 @@ admission policy separately from runtime construction. Its lightweight tests
 check that measured storage/inference compilations fit together and that
 unmeasured hosts, CPU features, targets, modes, backend settings, and sanitizer
 settings retain conservative reservations.
+
+Release reservations use measurements from the pinned Nix compiler, including
+the Darwin archive cross-compiled on Linux with SDK 26.1. The same build uses
+the same reservations regardless of where Zig is installed. For a local build
+with different memory needs, pass `-Dmemory-overrides=inference=36GiB,antfly-storage-engine=24GiB`.
+The names come from `--summary all`, with `inference` as shorthand for
+`antfly-inference-core`. The archive script accepts the same list through
+`--memory-overrides`. Each name must identify one compiler. If a name is
+ambiguous, configuration lists the matching steps, groups identical descriptions
+with a count, and exits.
+`--maxrss` sets the aggregate compiler budget.
+
+On native ARM64 GNU/Linux, a stripped fast product build reserves 16 GiB for
+inference when the inference modules also use fast optimization and
+ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the
+36 GiB fallback for that product build.
 
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
@@ -396,35 +458,17 @@ warm builds, then verifies these source changes:
 This expensive check runs with `zig-full / build-cache`. The lightweight
 configuration fixtures remain useful for option and generator dependencies.
 
-The native Linux audit has a separate scheduling envelope from production
-builds. [Run 40380791678](https://github.com/antflydb/antfly/actions/runs/40380791678)
-completed its cold build in 1,364.871 seconds (1,637.813 CPU seconds), with a
-7,656,402,944-byte peak summed process RSS. The preceding run timed out at
-1,800 seconds with a similar 7.47 GB peak. Both used the immutable Nix
-`3swwykg6la02jblm03z3s4fxhiqdmpsm-zig-0.17.0` compiler, linked to glibc.
+The cold build exports the largest memory reservation in the actual audit
+graph. The audit clones both warmed caches into a new workspace and verifies
+cache hits there before it mutates any source, including in single-worker CI.
+The audit explicitly selects a baseline CPU and stripped Debug CPU inference.
+The x86_64 GNU target adds CX16. All compilers use the production reservations.
 
-For that exact compiler on native x86_64 Linux, the audit tool explicitly
-selects baseline GNU Debug, stripped symbols, CPU inference, and Debug inference
-dependencies. Its overlay caps larger reservations at **9 GiB per compile**,
-retains smaller authored claims, and keeps the **20 GiB** aggregate admission
-budget and **two-job** limit. The cap is over 25% above the largest sampled
-whole-build process RSS. Two large claims leave **2 GiB** for ready auxiliary
-work, whose reservation can precede its actual execution. They also fit the
-host-aware fallback budget (80% of a 24 GiB pod).
-
-[Run 40395513767](https://github.com/antflydb/antfly/actions/runs/40395513767)
-qualified the compiler/profile selection and diagnostics but timed out at
-1,800 seconds. Its previous 10 GiB caps still spent most samples on one
-compiler; the final API archive completed just before the timeout, and the
-source-owner fixture had only started. Peak summed process RSS was
-7,477,886,976 bytes; sampled anonymous memory peaked at 6,827,483,136 bytes,
-file cache at 8,177,479,680 bytes, and total cgroup memory at 14.01 GiB.
-This was active compilation, not an OOM. The tighter 9 GiB envelope retains
-measured headroom while reserving space for auxiliary work; its paired timing
-and memory qualification is pending CI. It affects only the audit's transitive
-compilation graph, not production reservations. Other compiler derivations
-retain existing claims until measured. No runner capacity or timeout was
-increased.
+By default one workspace uses both compiler slots. With `--case-workers 2`
+the audit divides both the compiler slots and the total memory budget between
+two independent Zig schedulers. If either share cannot admit the production
+graph, it runs the mutations in one relocated workspace using the full budget.
+The former 9 GiB per-step override was measured before Lite required CX16.
 
 Audit reports retain periodic active-process CPU time, state, RSS, artifact
 name and source root (including Zig response files). A timeout captures this

@@ -29,3 +29,4 @@ pub const local_write = @import("antfly_local_sources").storage_local_write;
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
 
 pub const storage_engine = @import("antfly_local_sources").storage_engine;
+pub const storage_test_provider = if (@import("builtin").is_test) @import("capi/server_owner.zig") else struct {};

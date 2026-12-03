@@ -1337,7 +1337,11 @@ test "capi Lite models_dir loads a real extractor for graph enrichment" {
         defer a.free(original);
         const destination = try std.fmt.allocPrint(a, "{s}/{s}", .{ link, file });
         defer a.free(destination);
-        try std.Io.Dir.cwd().hardLink(original, .cwd(), destination, std.testing.io, .{});
+        const cwd = std.Io.Dir.cwd();
+        cwd.hardLink(original, cwd, destination, std.testing.io, .{}) catch |err| switch (err) {
+            error.CrossDevice => try cwd.copyFile(original, cwd, destination, std.testing.io, .{}),
+            else => return err,
+        };
     }
     const path = try std.fmt.allocPrintSentinel(a, "{s}/graph.aflite", .{tmp.path()}, 0);
     defer a.free(path);

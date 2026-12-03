@@ -16,23 +16,6 @@
 //! Inspect production module profiles before fixtures substitute entry bodies.
 const std = @import("std");
 
-// Native Nix glibc Zig 0.17.0, stripped GNU Debug ownership audit,
-// run 40380791678: whole-build peak 7,656,402,944 bytes. Only the audit
-// wrapper applies this envelope after identifying the immutable compiler.
-pub const native_linux_audit_compile_cap: u64 = 9 * 1024 * 1024 * 1024;
-
-test "ownership audit claims cover measured peak and retain two job overlap" {
-    const peak: u64 = 7_656_402_944;
-    try std.testing.expect(native_linux_audit_compile_cap >= peak + peak / 4);
-    // Claims are admitted before an async build task runs. Leave space for
-    // ready generated-source/host-tool work as well as both large compilers;
-    // two claims consuming the entire budget do not establish useful overlap.
-    const auxiliary: u64 = 2 * 1024 * 1024 * 1024;
-    try std.testing.expect(2 * native_linux_audit_compile_cap + auxiliary <= 20 * 1024 * 1024 * 1024);
-    // The host-aware fallback budget is 80% of the same 24 GiB pod.
-    try std.testing.expect(2 * native_linux_audit_compile_cap < 24 * 1024 * 1024 * 1024 * 4 / 5);
-}
-
 /// Tiny entry bodies still consume the production owner's observability inputs.
 pub fn addObservabilityProbe(root: *std.Build.Module, owner: *std.Build.Module) void {
     root.addImport("cache_prometheus", owner.import_table.get("prometheus") orelse
@@ -329,15 +312,32 @@ pub fn collectSteps(step: *std.Build.Step, steps: *std.AutoHashMap(*std.Build.St
 
 fn collectModules(module: *std.Build.Module, steps: *std.AutoHashMap(*std.Build.Step, void), modules: *std.AutoHashMap(*std.Build.Module, void)) void {
     if ((modules.getOrPut(module) catch @panic("OOM")).found_existing) return;
-    if (module.root_source_file) |source| switch (source) {
-        .generated => |generated| collectSteps(module.owner.graph.generated_files.items[@backingInt(generated.index)], steps, modules),
-        else => {},
-    };
+    // Zig adds these implicit edges when serializing a configured graph. The
+    // audit inspects it earlier, while generated inputs are still lazy paths.
+    if (module.root_source_file) |source| collectGeneratedInput(module, source, steps, modules);
     for (module.link_objects.items) |object| switch (object) {
         .other_step => |artifact| collectSteps(&artifact.step, steps, modules),
-        else => {},
+        .static_path, .assembly_file => |path| collectGeneratedInput(module, path, steps, modules),
+        .c_source_file => |source| collectGeneratedInput(module, source.file, steps, modules),
+        .c_source_files => |sources| collectGeneratedInput(module, sources.root, steps, modules),
+        .win32_resource_file => |source| {
+            collectGeneratedInput(module, source.file, steps, modules);
+            for (source.include_paths) |path| collectGeneratedInput(module, path, steps, modules);
+        },
+        .system_lib => {},
     };
+    for (module.include_dirs.items) |dir| switch (dir) {
+        .other_step => |artifact| collectSteps(&artifact.step, steps, modules),
+        .config_header_step => |header| collectSteps(&header.step, steps, modules),
+        inline else => |path| collectGeneratedInput(module, path, steps, modules),
+    };
+    for (module.lib_paths.items) |path| collectGeneratedInput(module, path, steps, modules);
+    for (module.rpaths.items) |rpath| if (rpath == .lazy_path) collectGeneratedInput(module, rpath.lazy_path, steps, modules);
     for (module.import_table.values()) |dependency| collectModules(dependency, steps, modules);
+}
+
+fn collectGeneratedInput(module: *std.Build.Module, path: std.Build.LazyPath, steps: *std.AutoHashMap(*std.Build.Step, void), modules: *std.AutoHashMap(*std.Build.Module, void)) void {
+    if (path == .generated) collectSteps(module.owner.graph.generated_files.items[@backingInt(path.generated.index)], steps, modules);
 }
 
 /// Check the actual parser test run remains reachable from normal entrypoints.

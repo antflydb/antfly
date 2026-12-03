@@ -1414,6 +1414,16 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         target.result.os.tag == .macos and target.result.cpu.arch == .aarch64 and
         target.result.cpu.model == baseline_cpu.model and target.result.cpu.features.eql(baseline_cpu.features) and
         @import("antfly_platform").macosSdkMatchesVersion(b, target, "27.0");
+    // The archive audit uses shared media/lake owners. Functional E2E uses
+    // inline owners and optimized inference with the Debug API and storage.
+    const shared_debug = shared_image_operations and shared_lake_execution and inference_optimize == .debug;
+    const stripped_e2e = strip and !shared_image_operations and !shared_lake_execution and inference_optimize == .fast;
+    const linux_cpu_debug_archives = (shared_debug or stripped_e2e) and optimize == .debug and !sanitize_thread and link_libc and
+        lmdb_backend == .zig and !lmdb_evented_async_io and !with_tla and
+        !inference_enable_metal and !inference_enable_cuda and !inference_enable_system_blas and
+        inference_blas.runtime and !inference_enable_pjrt and shared_pdf_templates and !shared_pdf_sessions_requested and
+        std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
+        @import("../embedded/shared_library.zig").linuxBaselineCx16(target.result);
     const engine_options = b.addOptions();
     engine_options.addOption(bool, "shared_inference_core", shared_inference_core);
     const inference_engine_mod = b.createModule(.{ .root_source_file = b.path("pkg/inference/src/host/engine.zig"), .target = target, .optimize = optimize });
@@ -1476,6 +1486,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .inference_engine = inference_engine_mod,
         .shared_inference_core = shared_inference_core,
         .darwin_release_memory = darwin_release_memory,
+        .linux_cpu_debug_archives = linux_cpu_debug_archives,
         .darwin_shared_storage_sdk27 = darwin_shared_storage_sdk27,
         .darwin_cross_release_memory = darwin_cross_release_memory,
         .sanitize_thread = sanitize_thread,

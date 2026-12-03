@@ -200,7 +200,8 @@ fn needsStorageProvider(b: *std.Build, module: *std.Build.Module, provider: *std
     if (isStorageIndependent(module)) return false;
     // One module can feed both a test object and a production archive. Its
     // builtin.is_test selection differs, so visit each compilation context.
-    if (module == provider.root_module or (seen.getOrPut(.{ .module = module, .testing = testing }) catch @panic("OOM")).found_existing) return false;
+    if (module == provider.root_module or module == provider.root_module.import_table.get("antfly_archive_source")) return false;
+    if ((seen.getOrPut(.{ .module = module, .testing = testing }) catch @panic("OOM")).found_existing) return false;
     if (!testing) if (module.root_source_file) |root| {
         if (@import("../antfly/source_paths.zig").authored(b, root)) |path| {
             if (usesSharedStorageEngine(module) and

@@ -18,6 +18,7 @@ Guidance for coding agents (Claude Code, Codex, and others) working in this repo
 
 Zig and Cargo never evict build output; one throwaway Zig cache reached 150 GB.
 
+- Use Nix Zig from `scripts/ci/toolchain-policy.json` for release archives (including Darwin) and Linux benchmarks.
 - Use the worktree's own caches: `.zig-cache/` and `zig-out/` for Zig, `rs/target/` for Rust. Never point `--cache-dir`, `ZIG_LOCAL_CACHE_DIR`, or `CARGO_TARGET_DIR` outside the worktree.
 - Never create a temporary cache directory (`mktemp`, `~/.cache/antfly-*`, `/tmp/...`) for builds or tests. If a task needs an isolated cache, put it inside the worktree and delete it before finishing.
 - Reuse one `zig-out` prefix instead of accumulating `zig-out-<variant>` directories.

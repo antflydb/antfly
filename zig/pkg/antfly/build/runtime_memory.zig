@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const Arm64GnuRelease = @import("../../../build_support/compile_memory.zig").Arm64GnuRelease;
 const test_owner_names = @import("test_owner_names.zig");
 
 pub const RuntimeLibraryUnit = enum {
@@ -40,18 +41,59 @@ pub const CompileMemoryProfile = struct {
     strip: bool,
     cpu_inference: bool,
     sanitize_thread: bool = false,
-    // Opt-in only after the builder verifies SDK and all backend settings.
+    // The builder verifies target, backend settings and any required SDK.
+    linux_cpu_debug_archives: bool = false,
     macos_metal_blas_release: bool = false,
     macos_shared_storage_sdk27: bool = false,
     linux_macos_sdk26_release: bool = false,
 };
 
+pub const api_bitcode_max_rss: usize = 17 * 1024 * 1024 * 1024;
+
+/// Emit the unstripped ELF API in two compiler processes on this production target.
+pub fn separateApiCodegen(profile: CompileMemoryProfile) bool {
+    return !profile.strip and baselineLinuxDebug(profile);
+}
+
+fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
+    const target = profile.target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or
+        profile.optimize != .debug or !profile.cpu_inference or profile.sanitize_thread or
+        !std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return false;
+    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
+    var features = baseline.features;
+    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+}
+
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
+    if (Arm64GnuRelease.matches(profile.host, profile.target, profile.optimize, profile.strip)) {
+        // The cold Spark builds peaked at 20.44 GiB for API and
+        // 13,106,491,392 bytes for the distributed runtime.
+        if (unit == .api_kernel) return Arm64GnuRelease.api;
+        if (unit == .distributed) return Arm64GnuRelease.distributed;
+    }
     // New operation owner: retain conservative admission until matched profiles
     // measure it. Historical seven-unit samples do not qualify this archive.
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    if (profile.linux_cpu_debug_archives and baselineLinuxDebug(profile)) {
+        // The stripped adapter peaked at 10.80 GiB across both CI graphs.
+        if (unit == .storage_kernel) {
+            if (profile.strip) return 13 * 1024 * 1024 * 1024;
+            return (17 * 1024 + 512) * 1024 * 1024;
+        }
+        // Shared-lake unstripped API machine code peaked at 17.02 GiB.
+        if (unit == .api_kernel and !profile.strip) return 19 * 1024 * 1024 * 1024;
+    }
+    if (separateApiCodegen(profile)) {
+        if (unit == .api_kernel) return (19 * 1024 + 512) * 1024 * 1024;
+        // Zig reported 19G (below 20 billion bytes) for the adapter in run 46516018421.
+        if (unit == .storage_kernel) return (19 * 1024 + 768) * 1024 * 1024;
+        if (unit == .distributed and profile.host.cpu.arch == .x86_64 and profile.host.os.tag == .linux)
+            return 15 * 1024 * 1024 * 1024;
+    }
     if (profile.linux_macos_sdk26_release and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and profile.host.abi == .gnu and
@@ -682,6 +724,62 @@ test "native Linux LLVM Debug claims cover measured peaks and account for overla
     try std.testing.expectEqual(15 * gib, runtimeCompileMaxRss(.api_kernel, fallback));
 }
 
+test "production x86_64 baseline with cx16 stages unstripped API codegen below 20 GiB" {
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{
+        .cpu_arch = .x86_64,
+        .cpu_model = .baseline,
+        .cpu_features_add = std.Target.x86.featureSet(&.{.cx16}),
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    var profile: CompileMemoryProfile = .{ .host = target, .target = target, .optimize = .debug, .strip = false, .cpu_inference = true };
+    const gib = 1024 * 1024 * 1024;
+    try std.testing.expect(separateApiCodegen(profile));
+    const api = runtimeCompileMaxRss(.api_kernel, profile);
+    // Higher of the shared-lake production and default inline-lake CI samples.
+    const bitcode_peak: usize = 15_614_926_848;
+    const api_peak: usize = 18_935_136_256;
+    try std.testing.expect(api_bitcode_max_rss >= bitcode_peak + bitcode_peak / 10);
+    try std.testing.expect(api_bitcode_max_rss < api);
+    try std.testing.expect(api >= api_peak + api_peak / 10);
+    try std.testing.expect(api < 20 * gib);
+    const adapter = runtimeCompileMaxRss(.storage_kernel, profile);
+    try std.testing.expect(adapter >= 20_000_000_000 + gib);
+    try std.testing.expect(adapter < 20 * gib);
+    try std.testing.expect(runtimeCompileMaxRss(.distributed, profile) >= 14_297_915_392 + gib);
+    var shared = profile;
+    shared.linux_cpu_debug_archives = true;
+    const shared_api_peak: usize = 17 * gib + 32 * 1024 * 1024; // Upper bound for 17.02 GiB.
+    const shared_adapter_peak: usize = 16_293_109_760;
+    const shared_api = runtimeCompileMaxRss(.api_kernel, shared);
+    const shared_adapter = runtimeCompileMaxRss(.storage_kernel, shared);
+    try std.testing.expect(shared_api >= shared_api_peak + shared_api_peak / 10);
+    try std.testing.expect(shared_adapter >= shared_adapter_peak + shared_adapter_peak / 10);
+    try std.testing.expect(shared_api <= 19 * gib);
+    try std.testing.expect(shared_adapter <= 18 * gib);
+    shared.strip = true;
+    const stripped_adapter = runtimeCompileMaxRss(.storage_kernel, shared);
+    const stripped_adapter_peak: usize = 11_592_916_992;
+    try std.testing.expect(stripped_adapter >= stripped_adapter_peak + stripped_adapter_peak / 5);
+    try std.testing.expect(stripped_adapter < shared_adapter);
+    shared.linux_cpu_debug_archives = false;
+    try std.testing.expectEqual(20 * gib, runtimeCompileMaxRss(.storage_kernel, shared));
+    profile.strip = true;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.strip = false;
+    profile.sanitize_thread = true;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.sanitize_thread = false;
+    profile.cpu_inference = false;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.cpu_inference = true;
+    profile.optimize = .fast;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.optimize = .debug;
+    profile.target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
+    try std.testing.expectEqual(15 * gib, runtimeCompileMaxRss(.api_kernel, profile));
+}
+
 test "native aarch64 Linux Debug API claim covers the measured CUDA build peak" {
     if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .linux, .abi = .gnu });
@@ -778,6 +876,16 @@ test "native Darwin Debug test reservations cover measured peaks without unsafe 
         const linux_floor: usize = if (std.mem.eql(u8, name, "data-runtime-implementation-tests")) 18 else if (std.mem.eql(u8, name, "antfly-hosted-initial-fk-recovery")) 14 else if (std.mem.eql(u8, name, "api-auth-tests")) 17 else 7;
         try std.testing.expectEqual(linux_floor * gib, testCompileMaxRss(name, linux, linux, .debug, 7 * gib));
     }
+}
+
+test "native ARM64 GNU release reservations cover compiler peaks" {
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    const profile: CompileMemoryProfile = .{ .host = linux, .target = linux, .optimize = .fast, .strip = true, .cpu_inference = false };
+    const peak: usize = 13_106_491_392;
+    const measured = runtimeCompileMaxRss(.distributed, profile);
+    try std.testing.expect(measured >= peak + peak / 10);
+    try std.testing.expect(measured + runtimeCompileMaxRss(.serverless, profile) < 25 * 1024 * 1024 * 1024);
+    try std.testing.expectEqual(22 * 1024 * 1024 * 1024, runtimeCompileMaxRss(.api_kernel, profile));
 }
 
 test "Linux release API reservations cover ARM64 GNU and musl peaks within the release budget" {
@@ -976,7 +1084,7 @@ test "public API test claims distinguish measured symbol profiles and retain sma
         try std.testing.expect(unstripped >= unstripped_peak + (unstripped_peak + 9) / 10);
         try std.testing.expect(stripped + 7 * gib <= 20 * gib);
         try std.testing.expect(linkedTestCompileMaxRss(name, macos, macos, .debug, false, 0) >=
-            testCompileMaxRss("public-api-parity", macos, macos, .debug, 15 * gib));
+            testCompileMaxRss(name, macos, macos, .debug, 15 * gib));
         try std.testing.expectEqual(24 * gib, linkedTestCompileMaxRss(name, linux, linux, .debug, true, 24 * gib));
         try std.testing.expectEqual(15 * gib, linkedTestCompileMaxRss(name, macos, linux, .debug, true, 0));
         try std.testing.expectEqual(15 * gib, linkedTestCompileMaxRss(name, linux, linux, .safe, true, 0));

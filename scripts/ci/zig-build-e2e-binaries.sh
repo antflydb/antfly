@@ -26,7 +26,7 @@ if [[ -z "${HOME:-}" || ! -w "${HOME:-/}" ]]; then
   export HOME=/tmp/antfly-ci-home
 fi
 export ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$repo_root/zig/.zig-cache}"
-export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-/tmp/antfly-ci-zig-global}"
+export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$ZIG_LOCAL_CACHE_DIR/global}"
 mkdir -p "$HOME" "$ZIG_LOCAL_CACHE_DIR" "$ZIG_GLOBAL_CACHE_DIR"
 
 cpu="${ANTFLY_CI_ZIG_CPU:-baseline}"
@@ -35,7 +35,11 @@ build_args=(build)
 if [[ -n "${ANTFLY_CI_ZIG_TARGET:-}" ]]; then
   build_args+=("-Dtarget=$ANTFLY_CI_ZIG_TARGET")
 fi
-strip="${ANTFLY_CI_ZIG_STRIP:-false}"
+# A local reproduction keeps source locations. CI can fit the same Debug
+# safety checks in a smaller compiler budget by omitting debug symbols.
+default_strip=false
+if [[ "${CI:-false}" == true ]]; then default_strip=true; fi
+strip="${ANTFLY_CI_ZIG_STRIP:-$default_strip}"
 build_capi="${ANTFLY_CI_BUILD_CAPI:-false}"
 enable_cuda="${ANTFLY_CI_ZIG_CUDA:-false}"
 cuda_artifacts="${ANTFLY_CI_ZIG_CUDA_ARTIFACTS:-fatbin}"
@@ -48,15 +52,6 @@ case "$strip" in
     ;;
 esac
 
-# Functional Debug artifacts must retain actionable panic traces. This policy
-# also applies when approved PR CI uses main's older workflow environment.
-# Optimized release, scale, and GPU builds retain their explicit strip policy.
-if [[ "$optimize" == debug || "$optimize" == Debug ]]; then
-  if [[ "$strip" == true ]]; then
-    echo "Retaining E2E Debug symbols so runtime panics include stack traces"
-  fi
-  strip=false
-fi
 case "$build_capi" in
   true|false) ;;
   *)

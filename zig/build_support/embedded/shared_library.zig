@@ -15,6 +15,7 @@
 
 //! Final shared-library exports belong to the public header, never to linked archives.
 const std = @import("std");
+const Arm64GnuRelease = @import("../compile_memory.zig").Arm64GnuRelease;
 
 /// Executor owners and provider archives must share the internal Zig callback ABI.
 pub const llvmBackend = @import("source_owner.zig").llvmBackend;
@@ -29,18 +30,39 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
-pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, fallback: u64) u64 {
+pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profile: struct {
+    optimize: std.lang.Optimize,
+    inference_optimize: std.lang.Optimize,
+    strip: bool,
+    sanitize_thread: bool = false,
+}, fallback: u64) u64 {
+    if (profile.inference_optimize == .fast and !profile.sanitize_thread and
+        Arm64GnuRelease.matches(host, target, profile.optimize, profile.strip))
+        return @max(fallback, Arm64GnuRelease.inference);
+    // Native x86_64 unstripped Debug peaked at 15,781,371,904 bytes.
+    if (!profile.strip and nativeLinuxX86Debug(host, target, profile.optimize)) return @max(fallback, 17 * 1024 * 1024 * 1024);
     if (host.os.tag != .linux or host.cpu.arch != .aarch64 or
         target.os.tag != .linux or target.cpu.arch != .aarch64 or target.abi != .gnu)
         return fallback;
-    // Zig 0.17 on DGX Spark measured 15,156,547,584 bytes in Debug
-    // and 33,131,999,232 bytes in ReleaseFast.
-    const measured_gib: u64 = switch (optimize) {
+    // Other native Debug/fast profiles retain their existing reservations.
+    const measured_gib: u64 = switch (profile.optimize) {
         .debug => 17,
         .fast => 36,
         else => return fallback,
     };
     return @max(fallback, measured_gib * 1024 * 1024 * 1024);
+}
+
+test "native ARM64 GNU release archives use the same defaults for both products" {
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    const gib = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(16 * gib, nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 12 * gib));
+    try std.testing.expectEqual(36 * gib, nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true, .sanitize_thread = true }, 12 * gib));
+    for ([_]std.lang.Optimize{ .debug, .safe, .small }) |mode|
+        try std.testing.expectEqual(36 * gib, nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .fast, .inference_optimize = mode, .strip = true }, 12 * gib));
+    try std.testing.expectEqual(20 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, true, 16 * gib));
+    try std.testing.expect(!Arm64GnuRelease.matches(linux, linux, .debug, true));
+    try std.testing.expect(!Arm64GnuRelease.matches(linux, linux, .fast, false));
 }
 
 test "qualified inference core keeps peak margin and fits beside API compilation" {
@@ -59,30 +81,64 @@ pub fn storageCompileMaxRss(os: std.Target.Os.Tag, measured_sdk27: bool, measure
     return @as(u64, if (os == .macos and measured_cross) 16 else if (measured_sdk27) 14 else if (os == .macos and !measured_darwin) 24 else 16) * gib;
 }
 
-/// Physical storage has a separate compiler owner from the runtime adapter.
-/// Apply native measurements only to their qualified host/target/profile.
-pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, fallback: u64) u64 {
-    if (std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
+fn nativeLinuxX86Debug(host: std.Target, target: std.Target, optimize: std.lang.Optimize) bool {
+    return std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         host.os.tag == .linux and host.cpu.arch == .x86_64 and
         target.os.tag == .linux and target.cpu.arch == .x86_64 and target.abi == .gnu and
-        optimize == .debug)
-    {
-        // Main run 42491033320: 17,237,008,384 bytes. 18 GiB provides
-        // >=10% headroom while admitting a 2 GiB compile in a 20 GiB lane.
-        return @max(fallback, 18 * 1024 * 1024 * 1024);
-    }
-    return fallback;
+        optimize == .debug;
 }
 
-test "native Debug storage covers its peak and retains small compiler overlap" {
+pub const linux_storage_bitcode_rss: u64 = 14 * 1024 * 1024 * 1024;
+pub const linux_engine_archive_rss: u64 = 18 * 1024 * 1024 * 1024;
+
+test "staged Linux storage owners reserve headroom for bitcode and physical codegen" {
+    const bitcode_peaks = [_]u64{ 13_560_905_728, 13_395_902_464 };
+    const archive_peak: u64 = 17_075_957_760;
+    for (bitcode_peaks) |peak| try std.testing.expect(linux_storage_bitcode_rss >= peak + peak / 10);
+    try std.testing.expect(linux_engine_archive_rss >= archive_peak + archive_peak / 10);
+    try std.testing.expect(linux_engine_archive_rss < 19 * 1024 * 1024 * 1024);
+}
+
+pub fn linuxBaselineCx16(target: std.Target) bool {
+    if (target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu) return false;
+    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
+    var features = baseline.features;
+    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+}
+
+pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    if (Arm64GnuRelease.matches(host, target, optimize, strip)) return @max(fallback, Arm64GnuRelease.storage);
+    if (!nativeLinuxX86Debug(host, target, optimize)) return fallback;
+    const gib: u64 = 1024 * 1024 * 1024;
+    if (strip) return @max(fallback, 18 * gib);
+    // Production baseline + CX16 peaked at 19,831,230,464 bytes.
+    const claim = if (linuxBaselineCx16(target))
+        19 * gib + 768 * 1024 * 1024
+    else
+        20 * gib;
+    return @max(fallback, claim);
+}
+
+test "native Linux Debug provider claims cover archive peaks and fit the heavy runner" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     const gib: u64 = 1024 * 1024 * 1024;
-    const peak: u64 = 17_237_008_384;
-    const claim = nativeStorageCompileMaxRss(linux, linux, .debug, 16 * gib);
-    try std.testing.expect(claim >= peak + peak / 10);
-    try std.testing.expect(claim + 2 * gib <= 20 * gib);
-    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, 16 * gib));
-    try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, 24 * gib));
+    const peak: u64 = 19_831_230_464;
+    var production = linux;
+    production.cpu = std.Target.Cpu.baseline(.x86_64, linux.os);
+    production.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    const claim = nativeStorageCompileMaxRss(linux, production, .debug, false, 16 * gib);
+    try std.testing.expect(claim >= peak + gib);
+    try std.testing.expect(claim < 20 * gib);
+    production.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
+    try std.testing.expectEqual(20 * gib, nativeStorageCompileMaxRss(linux, production, .debug, false, 16 * gib));
+    const inference = nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .debug, .inference_optimize = .debug, .strip = false }, 12 * gib);
+    try std.testing.expect(inference >= 15_781_371_904 + gib);
+    try std.testing.expect(inference <= 20 * gib);
+    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .debug, .inference_optimize = .debug, .strip = true }, 12 * gib));
+    try std.testing.expectEqual(18 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, true, 16 * gib));
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, false, 24 * gib));
 }
 
 test "cross Darwin provider claims retain peak margins and admit storage with inference" {
@@ -99,6 +155,36 @@ test "cross Darwin provider claims retain peak margins and admit storage with in
     try std.testing.expect(native_inference <= 28 * gib);
     try std.testing.expectEqual(12 * gib, inferenceCompileMaxRss(.linux, true, false, true));
     try std.testing.expectEqual(16 * gib, storageCompileMaxRss(.linux, false, false, true));
+}
+
+/// Finish semantic analysis in one process and emit native code in another.
+/// Consumers still link the same archive, including its transitive C inputs.
+pub fn stageArchive(b: *std.Build, archive: *std.Build.Step.Compile, bitcode_name: []const u8, bitcode_max_rss: u64) *std.Build.Step.Compile {
+    const source = archive.root_module;
+    const bitcode = b.addLibrary(.{
+        .name = bitcode_name,
+        .root_module = source,
+        .linkage = .static,
+        .use_llvm = true,
+        .max_rss = bitcode_max_rss,
+    });
+    bitcode.link_function_sections = archive.link_function_sections;
+    bitcode.link_data_sections = archive.link_data_sections;
+    archive.root_module = b.createModule(.{
+        // With no explicit root Zig would compile the first imported provider again.
+        .root_source_file = b.addWriteFiles().add("archive.zig", ""),
+        .target = source.resolved_target,
+        .optimize = source.optimize,
+        .pic = source.pic,
+        .link_libc = source.link_libc,
+    });
+    archive.root_module.addImport("antfly_archive_source", source);
+    archive.root_module.addObjectFile(bitcode.getEmittedLlvmBc());
+    // Read-session binding walks compiler steps before Zig materializes lazy
+    // object-file edges. The frontend owns the real storage module graph.
+    archive.step.dependOn(&bitcode.step);
+    archive.use_llvm = true;
+    return bitcode;
 }
 
 /// Provider archives borrow std.Io executors from the C API and Lite CLI. Internal Zig
@@ -507,6 +593,23 @@ pub fn setStripRecursively(module: *std.Build.Module, visited: *std.AutoHashMap(
     }
 }
 
+pub fn isStrippedArm64LinuxDebug(target: std.Target, optimize: ?std.lang.Optimize, strip: bool) bool {
+    return target.cpu.arch == .aarch64 and target.os.tag == .linux and target.abi == .gnu and optimize == .debug and strip;
+}
+
+test "stripped ARM64 Linux Debug settings apply only to the GNU Debug target" {
+    const arm = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    try std.testing.expect(isStrippedArm64LinuxDebug(arm, .debug, true));
+    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .fast, true));
+    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .debug, false));
+    var other = arm;
+    other.abi = .musl;
+    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
+    other = arm;
+    other.cpu.arch = .x86_64;
+    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
+}
+
 /// Shared imports must use the same debug-information profile as every
 /// consumer. LLVM can crash when an unstripped test references declarations
 /// from a module stripped by a production archive in the same build graph.
@@ -522,6 +625,12 @@ fn stripStep(step: *std.Build.Step, steps: *std.AutoHashMap(*std.Build.Step, voi
     if ((steps.getOrPut(step) catch @panic("OOM")).found_existing) return;
     if (step.cast(std.Build.Step.Compile)) |artifact| {
         setStripRecursively(artifact.root_module, modules);
+        // Public API and CAPI test objects exceed AArch64 branch range in a
+        // single text section. The final ELF link can thunk between sections.
+        if (artifact.kind == .test_obj) {
+            const target = (artifact.root_module.resolved_target orelse step.owner.graph.host).result;
+            if (isStrippedArm64LinuxDebug(target, artifact.root_module.optimize, true)) artifact.link_function_sections = true;
+        }
         // Library dependencies are added by Build.Serialize after build()
         // returns. Follow the authored links now so their roots receive the
         // same profile as the consumer rather than retaining debug tracing.
