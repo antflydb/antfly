@@ -1074,3 +1074,195 @@ Antfly inference commands or long-running Metal executions.
 > [docs/design/inference/history/metal/slice-plans.md](../../../docs/design/inference/history/metal/slice-plans.md).
 > Durable decisions from them are in Command Plan Abstraction near the top of
 > this document.
+
+## Inkling 2 Mini adapter training
+
+**Experimental on Apple Silicon.** Both measured workloads passed the warm
+step-time gate on M4 Pro. Gradient, token-loss and adapter-update errors
+exceeded the numerical release thresholds. [Qualification results](#pytorch-mps-qualification)
+
+The native vocabulary trainer accepts the released ModelOpt SafeTensors directory
+and a JSONL dataset of text conversations. Each line has a `messages` array
+ending with the assistant reply to supervise. Metal maps the frozen expert
+values and scales directly from the shard. The trainer caches the normalized
+BF16 features for reply tokens, releases the decoder layers, and updates FP32
+LoRA factors on the unpadded vocabulary projection. Metal computes the frozen
+projection, softcapped cross-entropy, LoRA derivatives, and AdamW updates.
+The output directory contains a PEFT adapter and a JSON report with token-weighted
+training and optional evaluation losses before and after training.
+
+Run these commands from `zig/pkg/inference`.
+
+```sh
+zig build -Dmetal=true -Doptimize=ReleaseFast inkling2-train-metal
+zig-out/bin/antfly-inference-inkling2-train-metal "$MODEL_DIR" train.jsonl head-adapter \
+  --eval-dataset eval.jsonl --rank 8 --steps 8
+zig build -Dmetal=true -Doptimize=ReleaseFast test-inkling2-train-metal
+```
+
+The same executable accepts `--targets attention` for Q, K, V, and output
+adapters in all 24 physical layers, or `--targets all` to include the vocabulary
+head. Each physical layer owns one set of factors across its decoder visits.
+Zig schedules forward and reverse Metal kernels for the relative attention,
+sinks, temporal convolutions, routed NVFP4/MXFP8 experts, residual stack, and
+loop controllers. Backpropagation replays one visit at a time and accumulates
+gradients into the shared FP32 factors before applying AdamW.
+
+```sh
+zig-out/bin/antfly-inference-inkling2-train-metal "$MODEL_DIR" train.jsonl step-one \
+  --targets all --rank 8 --steps 1 --eval-dataset eval.jsonl --save-state
+zig-out/bin/antfly-inference-inkling2-train-metal "$MODEL_DIR" train.jsonl continued \
+  --targets all --rank 8 --steps 4 --eval-dataset eval.jsonl \
+  --resume-state step-one/training_state.safetensors --save-state
+```
+
+Use a fresh output directory for each run. Attention and all-target training
+support periodic checkpoints and resume. `--steps` is the cumulative optimizer
+step count. With `--save-state`, the output includes the FP32 factors, both Adam
+moments and the completed step. Resumption checks the model, tokenized training
+examples, targets, seed, rank, and learning rate. The first checkpoint scan reads
+the complete base shard. The adapter is verified by reloading the saved tensors
+and rerunning training and held-out evaluation.
+
+For periodic recovery, add `--checkpoint-every N`. After each interval the
+trainer publishes a standalone state file under `OUTPUT.checkpoints/`. The file
+is usable as soon as the step completes.
+
+To deploy the FP32 adapter, package it alongside the original checkpoint. The
+ordinary Metal session loader reads the PEFT factors from `adapters/inkling2`.
+APFS can clone the base files when the output resides on the same volume.
+The package contains model and inference files only. The optimizer state stays
+in the training directory.
+
+```sh
+trainer=zig-out/bin/antfly-inference-inkling2-train-metal
+"$trainer" package-adapter "$MODEL_DIR" continued deployed-model
+"$trainer" score deployed-model eval.jsonl deployment-nll.json
+```
+
+The score file includes per-token native training NLL and an independent FP64
+log-sum-exp over the ordinary request's logits. `--adapter DIR` evaluates a
+standalone PEFT bundle. `merge-adapter MODEL ADAPTER NEW_MODEL` remains available
+for consumers that require a single BF16 shard. Folding a small update into the
+frozen BF16 weights can change the resulting logits.
+
+### PyTorch MPS qualification
+
+The shipped trainer, optimizer, checkpoint packager and serving runtime use Zig
+and native Metal programs. The following comparison uses PyTorch and
+Transformers in a separate process on the same Mac. The reference loads the
+release checkpoint through Hugging Face. It uses CPU-mapped packed weights,
+bounded BF16 expert decoding on MPS, PyTorch batched matrix multiplication,
+autograd and AdamW. It checks sampled decoded weights against independent Torch
+CPU operations before starting the timer.
+
+The qualification used PyTorch 2.14.1, Transformers 5.24.0, Accelerate
+1.16.0 and SafeTensors 0.8.0 in a separate Python environment. From
+`zig/pkg/inference`, run both workloads with the checked-in fixtures.
+Each invocation of `--require-parity` reports a failure until all gates pass.
+
+```sh
+trainer=zig-out/bin/antfly-inference-inkling2-train-metal
+fixtures=testdata/finetune/inkling2
+qualify() {
+  tokens=$1 rank=$2 steps=$3
+  "$trainer" "$MODEL_DIR" "$fixtures/train-$tokens.jsonl" "native-$tokens" \
+    --eval-dataset "$fixtures/eval.jsonl" --targets all --rank "$rank" \
+    --steps "$steps" --seed 7 --learning-rate 0.0002 --save-state \
+    --capture-trajectory "trajectory-$tokens" || return
+  python scripts/inkling2/qualify_metal_training.py "$MODEL_DIR" "trajectory-$tokens" \
+    "mps-$tokens.json" --steps "$steps" --learning-rate 0.0002 \
+    --native-result "native-$tokens/result.json" --require-parity
+}
+qualify 21 2 4
+qualify 128 8 3
+```
+
+Both runs start with the same token IDs, supervised suffix and FP32 factors.
+The independent comparison reports every optimizer step, the worst token NLL
+difference, gradient errors and the relative difference between the final
+adapter updates. Timings include the synchronized training forward, backward
+and optimizer update. The warm median excludes step one. Readout evaluation,
+model loading and reporting happen outside the timed steps.
+
+The release gate requires at most 1% relative L2 for the aggregate attention
+and vocabulary gradients and final adapter update, at most 2% for any attention
+projection, at most 0.01 nat absolute error on each supervised token, and a
+native warm median at or below the PyTorch MPS warm median. The default
+reference uses Hugging Face eager attention. An optional residual replay
+diagnoses individual operators and cannot satisfy the release gate.
+
+The December 3 qualification, based on commit `f63c7242a2`, used the released Inkling-2-Mini checkpoint at revision
+`7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6` on a 24 GB M4 Pro, macOS
+27.2.1, PyTorch 2.14.1 and Transformers 5.24.0. Both fixtures supervise
+three reply tokens and update all 97 adapter pairs. The 128-token fixture
+contains a repeated prompt token. The independent training trajectories
+failed the gradient, token NLL and parameter-update gates on both fixtures.
+
+| Input tokens | Rank | Updates | Native warm median | MPS warm median | First attention gradient relative L2 | Worst token NLL error (nats) | Final update relative L2 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 21 | 2 | 4 | 4.32 s | 8.43 s | 14.95% | 0.493 | 24.42% |
+| 128 | 8 | 3 | 9.03 s | 13.05 s | 70.04% | 2.232 | 83.41% |
+
+The trainer fingerprints this numerical schedule as `metal-paged-routed-lora-v8`. Resuming training
+requires an optimizer state with the same fingerprint. The base checkpoint
+retains its original batch-invariant inference schedule. Training and exported
+adapters select the eager-compatible schedules below. Paged decode
+selects dense projection reductions using the causal prefix length. The
+training tape uses the same reduction during checkpoint recomputation. On the
+21-token fixture, the first-layer raw key and value projections, attention
+output and post-attention convolution all agreed bit for bit with eager MPS.
+
+For packed E4M3 and NVFP4 expert dots at Inkling Mini geometry, small
+expert groups accumulate four adjacent products per lane. On seven tested
+row counts from one to nine, this schedule reproduced all 2,036,736 BF16
+outputs from independent random expert matrices. On fixed real operands it
+reduced gate/up differences from 47 to 10 and down differences from 55 to 8.
+Those residual differences were confined to the reference's largest padded
+expert batch on that example. The native kernel consumes the packed weights.
+
+At width 2304, the two-source residual kernel computes each normalization
+before the query dot and publishes the FP32 weighted sum before the final
+RMS normalization. It uses the tested schedule for up to 128 input rows.
+Both FP32 and BF16 outputs matched the independent captured operands across
+48,384 values and the random controls across 294,912 values. These checks
+cover this residual operator; later expert and adapter gradients are measured
+by the independent training trajectories above. At the first expert layer
+all 48,384 BF16 inputs matched. The expert output differed at 97 values,
+compared with 1,255 in the earlier v4 run. Replaying each packed projection
+on these corrected operands left nine gate/up and ten down values different,
+all in the four-expert reference batch padded to 19 rows.
+
+On the 21-token fixture, supplying the 48 captured native visit outputs to eager
+MPS reduced first-step attention-gradient relative L2 from 14.95% to 1.49%. The
+worst individual projection remained at 3.69%. This controlled comparison
+isolates the remaining backward discrepancy when both runs share visit outputs.
+
+The final binary reproduced every captured native token loss, gradient, adapter
+and optimizer tensor from both training workloads byte for byte. It also
+reproduced every serving-panel score exactly. The real-checkpoint regression
+compares the unadapted model’s full vocabulary logits across serial and batched
+prefill.
+
+The `--reference-shapes` diagnostic runs the initial adapter entirely in
+PyTorch MPS. Repeating the same input reproduced each NLL exactly. Appending
+one causally invisible future token shifted earlier reply NLLs by up to
+0.455 nat at 21 tokens and 0.577 nat at 128. Scoring the unchanged prefix
+with PyTorch's cache shifted them by up to 0.182 and 0.851 nat. The release
+gate continues to compare against the original full-sequence reference.
+
+To inspect local gradients, run the native scorer on one fixture using
+`--adapter INITIAL_ADAPTER --trace-routing DIRECTORY`. Pass that directory
+to the reference as `--replay-visits DIRECTORY --replay-routing --steps 1`
+with the normal trajectory, native result and learning-rate arguments. The
+report includes expert-set differences before and after supplying identical
+MoE inputs. The release gate uses independent forward passes.
+
+Loading the exported rank-2 adapter through the production session produced a
+maximum native train/serve difference of 1.01e-06 nat over 40 reply tokens in
+eight chats in `testdata/finetune/inkling2/serving-panel.jsonl`. This panel includes
+the short training chat, the evaluation chat and six additional chats. Eager MPS
+scoring the same exported weights differed by up to
+0.460 nat. The [qualification receipt](scripts/inkling2/qualification-metal-m4-pro.json)
+contains the fixtures, per-step gradients and timings, numerical controls,
+checkpoint hashes and the identifier of the raw qualification archive.
