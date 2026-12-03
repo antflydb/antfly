@@ -153,15 +153,18 @@ pub const encoder_decoder_f16_entries = .{
 };
 pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_fused.ptx", "vision_f16_programs.cu", 80, encoder_decoder_f16_entries, &.{});
 
-// Legacy exported names adapt the existing shared RowReduce source ABI.
-pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32" };
+pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32", .add_strided = "antfly_stream_gated_add_strided_f32" };
 pub const stream_gates = nativeProfile("gated_residual_streams_f32", "gated_residual_streams_f32.ptx", "gated_residual_streams_f32.cu", 75, stream_gates_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
 pub const pooled_selection_entries = .{
     .mean = "antfly_indexed_block_mean_f32",
     .score = "antfly_pooled_relu_dot_f32_warp32",
     .mask = "antfly_top_block_tail_mask_f16_block128",
+    .histogram = "antfly_pool_score_histogram_radix256",
+    .cutoff = "antfly_pool_score_cutoff_radix256",
+    .scatter = "antfly_top_block_tail_scatter_f16_block128",
 };
 pub const pooled_selection = nativeProfile("pooled_key_selection", "pooled_key_selection.ptx", "pooled_key_selection.cu", 75, pooled_selection_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
+// Legacy exported names adapt the existing shared RowReduce source ABI.
 pub const row_selection_stats_f32_entries = .{ .partials = "antfly_tile_whisper_logits_partials", .combine = "antfly_tile_whisper_logits_partials_combine", .wide_partials = "antfly_argmax_rows_f32_partials" };
 pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "row_selection_stats_f32.ptx", "row_selection_f32.cu", 75, row_selection_stats_f32_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const routed_block_scaled_projection_entries = .{

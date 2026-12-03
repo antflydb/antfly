@@ -98,13 +98,15 @@ variants share these operations. Checkpoint loading and the decoder graph are
 separate integration work. [Upstream graph](https://github.com/ggml-org/llama.cpp/blob/c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06/src/models/qwen4exp.cpp)
 
 Launch each kernel with a 1D block of **128 threads** and zero dynamic shared
-memory. Pass the input pointers in table order, the output pointer, then the
-Zig `extern struct` shape by value. All shape fields and cell IDs are U32.
+memory. For the single-launch operators below, pass the input pointers in table
+order, the output pointer, then the Zig `extern struct` shape by value. All
+shape fields and cell IDs are U32.
 
 | CUDA symbol | Inputs | Output | Grid in blocks |
 | --- | --- | --- | --- |
 | `antfly_stream_gated_mean_f32` | Normalized streams and projected gate logits, both F32 `[row,stream,width]` | F32 `[row,width]` | `(rows, ceil(width/128), 1)` |
 | `antfly_stream_gated_add_f32` | Residual streams, F32 update `[row,width]`, F32 injection logits `[row,stream]` | F32 `[row,stream,width]` | `(rows, ceil(width/128), streams)` |
+| `antfly_stream_gated_add_strided_f32` | Residual streams, update, injection logits with an explicit row stride | F32 `[row,stream,width]` | `(rows, ceil(width/128), streams)` |
 | `antfly_indexed_block_mean_f32` | Raw F32 key rows and U32 member cells `[block,member]` | F32 `[block,dim]` | `(blocks, ceil(dim/128), 1)` |
 | `antfly_pooled_relu_dot_f32_warp32` | F32 queries `[query,head,dim]`, F32 pooled key rows, U32 representative cells, F16 visibility `[query,pool]` | F32 `[query,pool]` | `(ceil(queries*pools/4), 1, 1)` |
 | `antfly_top_block_tail_mask_f16_block128` | Scores, U32 members `[pool,member]`, U32 tail cells `[query,members-1]` | F16 additive attention mask `[query,cell]` | `(queries, 1, 1)` |
@@ -116,20 +118,41 @@ The Zig standalone catalog exposes the PTX as `stream_gates` and
 `pooled_selection`. Each profile supplies the image and exported entry names
 for the CUDA driver. The PTX targets compute capability 7.5.
 
-Stream count, width, head count and head dimension are positive. Raw and pooled
-key strides count F32 elements. Offset each input pointer to its plane when
-both share a cache row. Apply learned RMS normalization and first-member RoPE
-to a block mean before storing it in the representative cell. Supply queries
-after indexer normalization and RoPE. The visibility mask holds zero for eligible
-blocks and negative infinity elsewhere.
+Stream count, width, head count and head dimension are positive. The injection
+logits include the upstream projection scale `1/streams`. For a merged
+`[down | inject]` projection, point at the first injection value and set
+`StridedAddShape.inject_row_stride` to the full row width in F32 elements.
+The compact add takes the original three-field `Shape`.
+
+Raw and pooled key strides count F32 elements. Offset each input pointer to
+its plane when both share a cache row. Apply learned RMS normalization and
+first-member RoPE to a block mean, then store it at the **last** member's
+global cache index. Mean member IDs and score representatives index the full
+physical cache across streams. The mask takes stream-local member and tail
+IDs, with the local cell count as padding. A padded score representative can
+point at a valid dummy cell. Its query visibility must be negative infinity.
+Pass normalized, rotated queries and zero visibility for eligible pools.
 
 Use a member count greater than one and pass the token budget divided by that
-count as `keep_blocks`. Live pools and the incomplete tail reference disjoint
-physical cells within the query's sequence. Use the cell count as the padding
-sentinel. Equal scores retain lower pool IDs first. The F16 mask contains zero
-for retained cells and negative infinity elsewhere, including during tail-only
-decode before the first block completes. With zero pools, skip the empty mean
-and score launches and run the mask kernel with `pools = 0` to publish the tail.
+count as `keep_blocks`. Eligible pools and the incomplete tail reference
+disjoint cells per query. Equal scores retain lower pool IDs first. The F16
+mask contains zero for retained cells and negative infinity elsewhere. With
+zero pools, skip the mean and score launches and run the mask to publish the tail.
+
+[The Zig mask dispatcher](../ops/cuda/pooled_key_mask.zig) selects the schedule
+and exposes `workspaceBytes(major, minor, shape)` for caller-owned scratch.
+On SM121, single-query decode uses parallel selection from 8,192 pools for a
+ranked budget, from 4,096 pools for a keep-all budget, and from 262,144 mask
+cells for tail-only output. Other shapes and architectures use the single-block
+kernel. Keep the buffers live through stream completion.
+
+Parallel selection uses at most 128 contiguous pool tiles. For each radix shift
+(24, 16, 8, 0), enqueue histogram then cutoff on the same stream. The first
+histogram also clears the mask. The last cutoff assigns ties in pool-ID order
+across tiles before scatter writes the selected cells and tail. Each scratch
+row holds `2 + 256 * tiles` U32 values (at most 131,080 bytes for decode).
+Zero and keep-all budgets use only the first histogram to clear and the scatter
+to publish, with zero scratch.
 
 From `zig/pkg/inference`, the following commands regenerate the sources and
 PTX and exercise the shipped images on the selected CUDA device. The Python
@@ -138,14 +161,27 @@ checker uses PyTorch on CPU for reference values.
 ```sh
 zig build tile-kernel-codegen -- --write
 python3 -B scripts/regen_cuda_standalone.py --write --family gated_residual_streams_f32 --family pooled_key_selection
-python3 -B scripts/check_cuda_qwen4.py
+python3 -B scripts/check_cuda_qwen4.py --benchmark-mask
 ```
 
-On NVIDIA GB10 (SM 12.1), all 59 numerical and guard checks passed, including
-the complete score-to-mask path and ties spanning multiple 128-pool tiles.
-Compute Sanitizer Memcheck reported zero errors and Racecheck reported zero
-hazards. Both PTX images reproduced byte-for-byte with NVCC 13.0.88.
-Offline assembly for SM75, SM80, SM89, SM90 and SM121 reported zero spills.
+On GB10 (SM 12.1), 121 numerical and guard checks cover both selectors, merged
+projection views with nonzero offsets, and separate global and stream-local
+cache indices. Memcheck reported zero errors and Racecheck reported zero
+hazards. The pinned NVCC 13.0.88 reproduced both images. All nine exports
+assembled without spills for SM75, SM80, SM89, SM90 and SM121.
+
+The benchmark measures one query, four members per pool, and a budget of 128
+pools. It uses resident buffers and CUDA events for 32 full selections per
+sample, alternating launch order over six samples per schedule. Times are
+medians in microseconds and include every selection kernel launch.
+
+| Pools | Single block | Parallel |
+| ---: | ---: | ---: |
+| 1,024 | 16.6 | 54.2 |
+| 4,096 | 45.2 | 56.8 |
+| 8,192 | 119.3 | 65.2 |
+| 16,384 | 272.2 | 69.8 |
+| 65,536 | 978.4 | 92.3 |
 
 ## Whisper end to end
 

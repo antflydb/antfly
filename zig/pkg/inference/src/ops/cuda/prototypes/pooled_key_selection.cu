@@ -23,6 +23,17 @@ constexpr unsigned mask_block_threads = 128;
 struct PoolMeanShape { unsigned int blocks; unsigned int members; unsigned int cells; unsigned int dim; unsigned int row_stride; };
 struct PoolScoreShape { unsigned int queries; unsigned int pools; unsigned int heads; unsigned int dim; unsigned int cells; unsigned int row_stride; };
 struct PoolMaskShape { unsigned int queries; unsigned int pools; unsigned int members; unsigned int cells; unsigned int keep_blocks; };
+struct PoolRadixShape { unsigned int queries; unsigned int pools; unsigned int members; unsigned int cells; unsigned int keep_blocks; unsigned int tiles; unsigned int shift; };
+// One state row holds the selected prefix, its remaining one-based rank,
+// then a tile-major array of 256 digit counts. The last pass reuses bin 0
+// for the number of cutoff ties to admit from that tile.
+static __device__ __forceinline__ uint64_t radix_row(unsigned row, unsigned tiles) {
+    return uint64_t(row) * (2 + 256 * tiles);
+}
+static __device__ __forceinline__ unsigned score_key(float s) {
+    // Zero is reserved for ineligible pools. Both signs of zero tie.
+    return s >= 0.0f ? (__float_as_uint(s) & 0x7fffffffu) + 1u : 0u;
+}
 extern "C" __global__ void __launch_bounds__(128) antfly_indexed_block_mean_f32(const float *raw, const unsigned int *members, float *means, const PoolMeanShape p) {
     const unsigned block = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
     if (block >= p.blocks || col >= p.dim) return;
@@ -121,6 +132,98 @@ extern "C" __global__ void __launch_bounds__(128) antfly_top_block_tail_mask_f16
     const unsigned n_tail = p.members - 1;
     for (uint64_t m = tid; m < n_tail; m += blockDim.x) {
         const unsigned cell = tail[uint64_t(row) * n_tail + m];
+        if (cell < p.cells) out[cell] = __float2half(0.0f);
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) antfly_pool_score_histogram_radix256(const float *scores, unsigned int *scratch, __half *mask, const PoolRadixShape p) {
+    const unsigned tile = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    if (tile >= p.tiles || row >= p.queries) return;
+    if (p.shift == 24) {
+        for (uint64_t c = uint64_t(tile) * blockDim.x + tid; c < p.cells; c += p.tiles * blockDim.x)
+            mask[uint64_t(row) * p.cells + c] = __float2half(-CUDART_INF_F);
+    }
+    if (!p.keep_blocks || p.keep_blocks >= p.pools) return;
+    unsigned *state = scratch + radix_row(row, p.tiles);
+    const unsigned prefix = p.shift == 24 ? 0 : state[0];
+    __shared__ unsigned bins[256];
+    for (unsigned d = tid; d < 256; d += blockDim.x) bins[d] = 0;
+    __syncthreads();
+    const uint64_t begin = uint64_t(p.pools) * tile / p.tiles;
+    const uint64_t end = uint64_t(p.pools) * (tile + 1) / p.tiles;
+    for (uint64_t i = begin + tid; i < end; i += blockDim.x) {
+        const unsigned digits = score_key(scores[uint64_t(row) * p.pools + i]) >> p.shift;
+        if ((digits >> 8) == prefix) atomicAdd(&bins[digits & 255u], 1u);
+    }
+    __syncthreads();
+    for (unsigned d = tid; d < 256; d += blockDim.x) state[2 + tile * 256 + d] = bins[d];
+}
+extern "C" __global__ void __launch_bounds__(128) antfly_pool_score_cutoff_radix256(unsigned int *scratch, const PoolRadixShape p) {
+    const unsigned row = blockIdx.x, tid = threadIdx.x;
+    if (row >= p.queries) return;
+    unsigned *state = scratch + radix_row(row, p.tiles);
+    __shared__ unsigned bins[256], digit, quota;
+    for (unsigned d = tid; d < 256; d += blockDim.x) {
+        unsigned count = 0;
+        for (unsigned t = 0; t < p.tiles; ++t) count += state[2 + t * 256 + d];
+        bins[d] = count;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned remaining = p.shift == 24 ? p.keep_blocks : state[1];
+        unsigned d = 255;
+        while (remaining > bins[d]) remaining -= bins[d--];
+        const unsigned prefix = p.shift == 24 ? 0 : state[0];
+        state[0] = (prefix << 8) | d;
+        state[1] = remaining;
+        digit = d;
+        quota = remaining;
+    }
+    if (p.shift != 0) return;
+    __syncthreads();
+    // Tiles partition increasing pool IDs. Allocate ties in that order.
+    using Scan = cub::BlockScan<unsigned, mask_block_threads>;
+    __shared__ Scan::TempStorage storage;
+    const unsigned count = tid < p.tiles ? state[2 + tid * 256 + digit] : 0;
+    unsigned before;
+    Scan(storage).ExclusiveSum(count, before);
+    if (tid < p.tiles) state[2 + tid * 256] = min(count, quota - min(quota, before));
+}
+extern "C" __global__ void __launch_bounds__(128) antfly_top_block_tail_scatter_f16_block128(const float *scores, const unsigned int *members, const unsigned int *tail, const unsigned int *scratch, __half *mask, const PoolRadixShape p) {
+    const unsigned tile = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    if (tile >= p.tiles || row >= p.queries) return;
+    __half *out = mask + uint64_t(row) * p.cells;
+    const bool prune = p.keep_blocks > 0 && p.keep_blocks < p.pools;
+    unsigned cutoff = 0, ties_left = 0;
+    if (prune) {
+        const unsigned *state = scratch + radix_row(row, p.tiles);
+        cutoff = state[0];
+        ties_left = state[2 + tile * 256];
+    }
+    const uint64_t begin = uint64_t(p.pools) * tile / p.tiles;
+    const uint64_t end = uint64_t(p.pools) * (tile + 1) / p.tiles;
+    using Scan = cub::BlockScan<unsigned, mask_block_threads>;
+    __shared__ Scan::TempStorage storage;
+    for (uint64_t base = begin; p.keep_blocks && base < end; base += blockDim.x) {
+        const uint64_t pool = base + tid;
+        const unsigned key = pool < end ? score_key(scores[uint64_t(row) * p.pools + pool]) : 0;
+        bool keep = key > cutoff;
+        if (ties_left) {
+            const bool tie = key != 0 && key == cutoff;
+            unsigned prior, total;
+            Scan(storage).ExclusiveSum(unsigned(tie), prior, total);
+            keep |= tie && prior < ties_left;
+            ties_left -= min(ties_left, total);
+            __syncthreads();
+        }
+        if (keep) {
+            for (unsigned m = 0; m < p.members; ++m) {
+                const unsigned cell = members[pool * p.members + m];
+                if (cell < p.cells) out[cell] = __float2half(0.0f);
+            }
+        }
+    }
+    for (uint64_t m = uint64_t(tile) * blockDim.x + tid; m < p.members - 1; m += p.tiles * blockDim.x) {
+        const unsigned cell = tail[uint64_t(row) * (p.members - 1) + m];
         if (cell < p.cells) out[cell] = __float2half(0.0f);
     }
 }

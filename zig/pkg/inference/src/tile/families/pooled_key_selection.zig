@@ -22,6 +22,7 @@ const entries = catalog.pooled_selection_entries;
 pub const MeanShape = extern struct { blocks: u32, members: u32, cells: u32, dim: u32, row_stride: u32 };
 pub const ScoreShape = extern struct { queries: u32, pools: u32, heads: u32, dim: u32, cells: u32, row_stride: u32 };
 pub const MaskShape = extern struct { queries: u32, pools: u32, members: u32, cells: u32, keep_blocks: u32 };
+pub const RadixShape = extern struct { queries: u32, pools: u32, members: u32, cells: u32, keep_blocks: u32, tiles: u32, shift: u32 };
 const threads = catalog.pooled_selection.threads;
 
 pub const source =
@@ -32,6 +33,8 @@ pub const source =
     gpu.cudaShape("PoolMeanShape", MeanShape) ++
     gpu.cudaShape("PoolScoreShape", ScoreShape) ++
     gpu.cudaShape("PoolMaskShape", MaskShape) ++
+    gpu.cudaShape("PoolRadixShape", RadixShape) ++
+    radixHelpers ++
     gpu.nativeCudaExport(entries.mean, threads, &.{
         .{ .name = "raw" }, .{ .name = "members", .element = "uint" }, .{ .name = "means", .writable = true },
     }, "PoolMeanShape",
@@ -141,4 +144,122 @@ pub const source =
         \\        if (cell < p.cells) out[cell] = __float2half(0.0f);
         \\    }
         \\
+    ) ++ gpu.nativeCudaExport(entries.histogram, threads, &.{
+        .{ .name = "scores" },
+        .{ .name = "scratch", .element = "uint", .writable = true },
+        .{ .name = "mask", .element = "__half", .writable = true },
+    }, "PoolRadixShape",
+        \\    const unsigned tile = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+        \\    if (tile >= p.tiles || row >= p.queries) return;
+        \\    if (p.shift == 24) {
+        \\        for (uint64_t c = uint64_t(tile) * blockDim.x + tid; c < p.cells; c += p.tiles * blockDim.x)
+        \\            mask[uint64_t(row) * p.cells + c] = __float2half(-CUDART_INF_F);
+        \\    }
+        \\    if (!p.keep_blocks || p.keep_blocks >= p.pools) return;
+        \\    unsigned *state = scratch + radix_row(row, p.tiles);
+        \\    const unsigned prefix = p.shift == 24 ? 0 : state[0];
+        \\    __shared__ unsigned bins[256];
+        \\    for (unsigned d = tid; d < 256; d += blockDim.x) bins[d] = 0;
+        \\    __syncthreads();
+        \\    const uint64_t begin = uint64_t(p.pools) * tile / p.tiles;
+        \\    const uint64_t end = uint64_t(p.pools) * (tile + 1) / p.tiles;
+        \\    for (uint64_t i = begin + tid; i < end; i += blockDim.x) {
+        \\        const unsigned digits = score_key(scores[uint64_t(row) * p.pools + i]) >> p.shift;
+        \\        if ((digits >> 8) == prefix) atomicAdd(&bins[digits & 255u], 1u);
+        \\    }
+        \\    __syncthreads();
+        \\    for (unsigned d = tid; d < 256; d += blockDim.x) state[2 + tile * 256 + d] = bins[d];
+        \\
+    ) ++ gpu.nativeCudaExport(entries.cutoff, threads, &.{
+        .{ .name = "scratch", .element = "uint", .writable = true },
+    }, "PoolRadixShape",
+        \\    const unsigned row = blockIdx.x, tid = threadIdx.x;
+        \\    if (row >= p.queries) return;
+        \\    unsigned *state = scratch + radix_row(row, p.tiles);
+        \\    __shared__ unsigned bins[256], digit, quota;
+        \\    for (unsigned d = tid; d < 256; d += blockDim.x) {
+        \\        unsigned count = 0;
+        \\        for (unsigned t = 0; t < p.tiles; ++t) count += state[2 + t * 256 + d];
+        \\        bins[d] = count;
+        \\    }
+        \\    __syncthreads();
+        \\    if (tid == 0) {
+        \\        unsigned remaining = p.shift == 24 ? p.keep_blocks : state[1];
+        \\        unsigned d = 255;
+        \\        while (remaining > bins[d]) remaining -= bins[d--];
+        \\        const unsigned prefix = p.shift == 24 ? 0 : state[0];
+        \\        state[0] = (prefix << 8) | d;
+        \\        state[1] = remaining;
+        \\        digit = d;
+        \\        quota = remaining;
+        \\    }
+        \\    if (p.shift != 0) return;
+        \\    __syncthreads();
+        \\    // Tiles partition increasing pool IDs. Allocate ties in that order.
+        \\    using Scan = cub::BlockScan<unsigned, mask_block_threads>;
+        \\    __shared__ Scan::TempStorage storage;
+        \\    const unsigned count = tid < p.tiles ? state[2 + tid * 256 + digit] : 0;
+        \\    unsigned before;
+        \\    Scan(storage).ExclusiveSum(count, before);
+        \\    if (tid < p.tiles) state[2 + tid * 256] = min(count, quota - min(quota, before));
+        \\
+    ) ++ gpu.nativeCudaExport(entries.scatter, threads, &.{
+        .{ .name = "scores" },
+        .{ .name = "members", .element = "uint" },
+        .{ .name = "tail", .element = "uint" },
+        .{ .name = "scratch", .element = "uint" },
+        .{ .name = "mask", .element = "__half", .writable = true },
+    }, "PoolRadixShape",
+        \\    const unsigned tile = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+        \\    if (tile >= p.tiles || row >= p.queries) return;
+        \\    __half *out = mask + uint64_t(row) * p.cells;
+        \\    const bool prune = p.keep_blocks > 0 && p.keep_blocks < p.pools;
+        \\    unsigned cutoff = 0, ties_left = 0;
+        \\    if (prune) {
+        \\        const unsigned *state = scratch + radix_row(row, p.tiles);
+        \\        cutoff = state[0];
+        \\        ties_left = state[2 + tile * 256];
+        \\    }
+        \\    const uint64_t begin = uint64_t(p.pools) * tile / p.tiles;
+        \\    const uint64_t end = uint64_t(p.pools) * (tile + 1) / p.tiles;
+        \\    using Scan = cub::BlockScan<unsigned, mask_block_threads>;
+        \\    __shared__ Scan::TempStorage storage;
+        \\    for (uint64_t base = begin; p.keep_blocks && base < end; base += blockDim.x) {
+        \\        const uint64_t pool = base + tid;
+        \\        const unsigned key = pool < end ? score_key(scores[uint64_t(row) * p.pools + pool]) : 0;
+        \\        bool keep = key > cutoff;
+        \\        if (ties_left) {
+        \\            const bool tie = key != 0 && key == cutoff;
+        \\            unsigned prior, total;
+        \\            Scan(storage).ExclusiveSum(unsigned(tie), prior, total);
+        \\            keep |= tie && prior < ties_left;
+        \\            ties_left -= min(ties_left, total);
+        \\            __syncthreads();
+        \\        }
+        \\        if (keep) {
+        \\            for (unsigned m = 0; m < p.members; ++m) {
+        \\                const unsigned cell = members[pool * p.members + m];
+        \\                if (cell < p.cells) out[cell] = __float2half(0.0f);
+        \\            }
+        \\        }
+        \\    }
+        \\    for (uint64_t m = uint64_t(tile) * blockDim.x + tid; m < p.members - 1; m += p.tiles * blockDim.x) {
+        \\        const unsigned cell = tail[uint64_t(row) * (p.members - 1) + m];
+        \\        if (cell < p.cells) out[cell] = __float2half(0.0f);
+        \\    }
+        \\
     );
+
+const radixHelpers =
+    \\// One state row holds the selected prefix, its remaining one-based rank,
+    \\// then a tile-major array of 256 digit counts. The last pass reuses bin 0
+    \\// for the number of cutoff ties to admit from that tile.
+    \\static __device__ __forceinline__ uint64_t radix_row(unsigned row, unsigned tiles) {
+    \\    return uint64_t(row) * (2 + 256 * tiles);
+    \\}
+    \\static __device__ __forceinline__ unsigned score_key(float s) {
+    \\    // Zero is reserved for ineligible pools. Both signs of zero tie.
+    \\    return s >= 0.0f ? (__float_as_uint(s) & 0x7fffffffu) + 1u : 0u;
+    \\}
+    \\
+;

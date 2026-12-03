@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <math.h>
 struct StreamShape { unsigned int rows; unsigned int streams; unsigned int width; };
+struct StridedAddShape { unsigned int rows; unsigned int streams; unsigned int width; unsigned int inject_row_stride; };
 static __device__ __forceinline__ float stream_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 extern "C" __global__ void __launch_bounds__(128) antfly_stream_gated_mean_f32(const float *normalized, const float *gate, float *mixed, const StreamShape p) {
     const unsigned row = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
@@ -30,10 +31,20 @@ extern "C" __global__ void __launch_bounds__(128) antfly_stream_gated_mean_f32(c
     mixed[uint64_t(row) * p.width + col] = sum * (1.0f / float(p.streams));
 }
 extern "C" __global__ void __launch_bounds__(128) antfly_stream_gated_add_f32(const float *residual, const float *update, const float *inject, float *out, const StreamShape p) {
+    const unsigned inject_stride = p.streams;
     const unsigned row = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x, stream = blockIdx.z;
     if (row >= p.rows || col >= p.width || stream >= p.streams) return;
     const uint64_t stream_row = uint64_t(row) * p.streams + stream;
     const uint64_t i = stream_row * p.width + col;
-    const float scale = 2.0f * stream_sigmoid(inject[stream_row]);
+    const float scale = 2.0f * stream_sigmoid(inject[uint64_t(row) * inject_stride + stream]);
+    out[i] = residual[i] + update[uint64_t(row) * p.width + col] * scale;
+}
+extern "C" __global__ void __launch_bounds__(128) antfly_stream_gated_add_strided_f32(const float *residual, const float *update, const float *inject, float *out, const StridedAddShape p) {
+    const unsigned inject_stride = p.inject_row_stride;
+    const unsigned row = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x, stream = blockIdx.z;
+    if (row >= p.rows || col >= p.width || stream >= p.streams) return;
+    const uint64_t stream_row = uint64_t(row) * p.streams + stream;
+    const uint64_t i = stream_row * p.width + col;
+    const float scale = 2.0f * stream_sigmoid(inject[uint64_t(row) * inject_stride + stream]);
     out[i] = residual[i] + update[uint64_t(row) * p.width + col] * scale;
 }

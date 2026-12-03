@@ -403,7 +403,8 @@
     "producer": "gated_residual_streams_f32.cu",
     "exports": [
       "antfly_stream_gated_mean_f32",
-      "antfly_stream_gated_add_f32"
+      "antfly_stream_gated_add_f32",
+      "antfly_stream_gated_add_strided_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -424,7 +425,10 @@
     "exports": [
       "antfly_indexed_block_mean_f32",
       "antfly_pooled_relu_dot_f32_warp32",
-      "antfly_top_block_tail_mask_f16_block128"
+      "antfly_top_block_tail_mask_f16_block128",
+      "antfly_pool_score_histogram_radix256",
+      "antfly_pool_score_cutoff_radix256",
+      "antfly_top_block_tail_scatter_f16_block128"
     ],
     "nvcc_flags": [
       "--fmad=false",
