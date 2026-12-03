@@ -26,7 +26,7 @@ const MediaField = struct { field: []const u8, mode: ?enum { identity } = null, 
 const MediaSelection = struct { fields: []const MediaField };
 const Seen = std.AutoHashMap([32]u8, void);
 pub const CandidateIndex = struct { version: u32, field: []const u8, version_field: []const u8 = "grep_trigrams_version" };
-pub const Table = struct { scan_only: bool = false, acquisition_id: ?[]const u8 = null, knowledge: ?std.json.Value = null, search_version: u32 = 1, artifacts: []const std.json.Value = &.{}, fields: ?record_view.Fields = null, streams: []const record_view.Stream = &.{}, selected_stream: ?record_view.Stream = null, published_revision: ?[]const u8 = null, table: ?[]const u8 = null, source_id: ?[]const u8 = null, row_source_id: ?[]const u8 = null, source_filter: ?std.json.Value = null, valid_until: ?i64 = null, access_id: ?[]const u8 = null, status: ?[]const u8 = null, name: []const u8, alias: ?[]const u8 = null, document_field: []const u8 = "grep", candidate_index: ?CandidateIndex = null };
+pub const Table = struct { expected_source_revision: ?[]const u8 = null, scan_only: bool = false, acquisition_id: ?[]const u8 = null, knowledge: ?std.json.Value = null, search_version: u32 = 1, artifacts: []const std.json.Value = &.{}, fields: ?record_view.Fields = null, streams: []const record_view.Stream = &.{}, selected_stream: ?record_view.Stream = null, published_revision: ?[]const u8 = null, table: ?[]const u8 = null, source_id: ?[]const u8 = null, row_source_id: ?[]const u8 = null, source_filter: ?std.json.Value = null, valid_until: ?i64 = null, access_id: ?[]const u8 = null, status: ?[]const u8 = null, name: []const u8, alias: ?[]const u8 = null, document_field: []const u8 = "grep", candidate_index: ?CandidateIndex = null };
 pub const ValueVerification = struct {
     allow_scan: bool = true,
     max_documents: u64 = 100_000,
@@ -67,6 +67,10 @@ pub fn run(search: anytype) !void {
         if (!std.ascii.eqlIgnoreCase(tables.scheme, inference.scheme) or !std.ascii.eqlIgnoreCase(table_host.percent_encoded, inference_host.percent_encoded) or table_port != inference_port) return error.ConflictingMediaOptions;
     }
     for (config.tables, 0..) |table, i| {
+        if (table.expected_source_revision) |revision| {
+            if (revision.len == 0 or table.fields == null or table.streams.len == 0) return error.InvalidTableConfig;
+            for (table.streams) |stream| if (stream.artifact != null) return error.InvalidTableConfig;
+        }
         if (table.search_version > 2) return error.UnsupportedSearchVersion;
         if (table.search_version < 2) for (table.streams) |stream| {
             if (stream.retrieval != null or stream.resource_field != null) return error.UnsupportedSearchVersion;
@@ -644,8 +648,10 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
     // Candidate certificates describe indexed terms, while user filters may
     // contain storage-only predicates. Compose acceleration with the text
     // query so it uses the indexed-term executor without rewriting ACL filters.
-    const content_query = if (table.scan_only) null else try contentQuery(filter_arena, search, table);
-    const candidates = if (table.scan_only) null else try candidateQuery(filter_arena, search, table);
+    // A stale source must be visible even if postings for the old text no longer match.
+    const verify_all = table.scan_only or table.expected_source_revision != null;
+    const content_query = if (verify_all) null else try contentQuery(filter_arena, search, table);
+    const candidates = if (verify_all) null else try candidateQuery(filter_arena, search, table);
     const text_query = if (content_query) |content| (if (candidates) |candidate| try std.json.parseFromSliceLeaky(std.json.Value, filter_arena, try std.json.Stringify.valueAlloc(filter_arena, .{ .conjuncts = .{ content, candidate } }, .{}), .{}) else content) else candidates;
     const filter = user_filter;
     var fetcher = Fetch{ .table = table, .a = search.a, .io = search.io, .options = search.options, .limits = &search.limits, .config = config, .url = url, .access_id = table.access_id, .source_id = table.source_id, .valid_until = table.valid_until, .document_field = table.document_field, .filter = filter, .text_query = text_query, .http = http, .fields = try tableProjectionFields(filter_arena, search.options, table) };
@@ -885,6 +891,12 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
             count.* += 1;
             const id = try document.string(hit, "_id");
             const source = document.field(hit, "_source") orelse return error.InvalidIndexResponse;
+            // Compare the revision projected in the same snapshot as the reviewed text.
+            // A changed source invalidates the evidence, including during file listing.
+            const stale_source = if (table.expected_source_revision) |expected| stale: {
+                const revision = document.at(source, table.fields.?.revision) orelse break :stale true;
+                break :stale revision != .string or !std.mem.eql(u8, revision.string, expected);
+            } else false;
             const binary_inline = if (table.selected_stream) |stream| stream.artifact == null and document.at(source, stream.field) == null and document.at(source, "content.resource") != null else false;
             if (table.selected_stream) |stream| if (stream.artifact) |expected| {
                 const actual = document.at(hit, "hierarchy.artifact.name") orelse return error.MissingArtifactIdentity;
@@ -896,7 +908,7 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
                 if (table.selected_stream) |stream| if (stream.artifact != null) {
                     parent = document.at(hit, "hierarchy.ancestors.source.document") orelse return error.MissingArtifactSource;
                 };
-                const content = if (metadataListing(search.options) or binary_inline) "" else if (table.selected_stream) |stream| try record_view.text(source, stream.field) else "";
+                const content = if (metadataListing(search.options) or binary_inline or stale_source) "" else if (table.selected_stream) |stream| try record_view.text(source, stream.field) else "";
                 break :mapped try record_view.view(a, parent, fields, content);
             } else document.at(source, table.document_field) orelse return error.MissingGrepDocument;
             var doc = if (metadataListing(search.options))
@@ -908,6 +920,9 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
                 doc.provenance.generated = stream.generated;
                 doc.provenance.text_field = stream.field;
                 doc.provenance.boundary = stream.boundary;
+                if (stream.artifact == null) if (stream.location_field) |field| {
+                    doc.provenance.location = document.at(source, field);
+                };
                 if (stream.artifact != null) {
                     const hierarchy = document.field(hit, "hierarchy") orelse return error.MissingArtifactSource;
                     doc.provenance.artifact_key = id;
@@ -930,6 +945,7 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
                 search.skipped();
                 continue;
             }
+            if (stale_source) return error.SourceRevisionChanged;
             if (binary_inline) {
                 if (requiresNativeStreamCheck(search.options, table)) return error.NativeArtifactStreamRequired;
                 continue;
@@ -1792,6 +1808,7 @@ fn tableProjectionFields(a: A, o: *const @import("options.zig").Options, table: 
     try result.appendSlice(a, try record_view.parentFields(a, fields));
     if (!metadataListing(o)) if (table.selected_stream) |stream| {
         try result.append(a, stream.field);
+        if (stream.location_field) |field| try result.append(a, field);
         try result.append(a, "content.resource.type");
     };
     return result.toOwnedSlice(a);
