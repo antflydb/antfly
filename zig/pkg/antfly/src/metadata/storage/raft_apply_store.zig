@@ -25119,6 +25119,13 @@ pub const RaftApplyStore = struct {
             const plan = command.plan.?;
             if (!try metadataIncarnationMatchesTxn(txn, group_id, plan.expected_incarnation)) return error.GenerationPublicationChanged;
             if (prior != null) return error.GenerationPublicationChanged;
+            if (plan.command_fence) |fence| {
+                _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_initial_create_version);
+                @import("../../system_catalog/command_fence.zig").check(a, txn, group_id, try catalogIncarnationTxn(txn, group_id), fence) catch |err| switch (err) {
+                    error.CatalogGenerationChanged, error.CatalogPublicationProofPending => if (committed) return error.StaleInitialFkCreateCommand else return err,
+                    else => return err,
+                };
+            }
             try self.requireNativeTablePlacementTxn(a, txn, group_id, plan.child);
             if (plan.child.sql_persistence) |descriptor| if (descriptor.data_generation != 1) return error.InvalidSqlRelationPersistence;
 
@@ -31769,6 +31776,22 @@ pub const RaftApplyStore = struct {
             else => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
         };
         defer delta.deinit(a);
+        // Reserve a definite name rejection in the command journal before
+        // topology or catalog writes can make the result ambiguous.
+        if (command.topology) |topology| if (topology == .create) {
+            const upgraded = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_initial_create_version) catch |err| switch (err) {
+                error.TableTopologyProtocolUpgradeRequired => null,
+                else => return err,
+            };
+            if (upgraded != null) {
+                const namespace = try reader.view.namespaceFor(command.mutation.database, command.mutation.namespace);
+                const empty: metadata.TableRecord = .{ .table_id = topology.create.table.table_id, .name = topology.create.table.name, .schema_json = "{}" };
+                self.validateAddedIndexNamesTxn(txn, group_id, namespace.id, empty, topology.create.table) catch |err| switch (err) {
+                    error.SqlIndexAlreadyExists, error.CatalogOccupancyNotReady, error.InvalidCatalogMutation => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
+                    else => return err,
+                };
+            }
+        };
         @import("../../system_catalog/trigger_restore_leases.zig").requireUnleasedDelta(txn, group_id, delta) catch |failure| return sql_catalog_mutations.Outcome.fromError(failure) orelse return failure;
         const temporary_source = self.prepareTemporaryNamespaceSourceTxn(a, txn, group_id, command, delta) catch |err| switch (err) {
             // Validation is complete before any namespace or binding effect.
@@ -62355,10 +62378,11 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     var table_buf: [128]u8 = undefined;
     const tables_prefix = try tablePrefixForGroup(&table_buf, group_id);
     var plan_buffers: [4][160]u8 = undefined;
+    const initial_prefix = try fk_generation_publication.initialPrefixForGroup(&plan_buffers[2], group_id);
     const plan_prefixes = [_][]const u8{
         try index_publication.planPrefix(&plan_buffers[0], group_id),
         try fk_generation_publication.prefixForGroup(&plan_buffers[1], group_id),
-        try fk_generation_publication.initialPrefixForGroup(&plan_buffers[2], group_id),
+        initial_prefix,
         try restore_staging.jobPrefix(&plan_buffers[3], group_id),
     };
     var head_prefix_buf: [160]u8 = undefined;
@@ -62480,6 +62504,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.sql_partition_membership_version);
             }
         } else {
+            if (std.mem.startsWith(u8, row.key, initial_prefix) and @import("../schema_reader_wire.zig").requiresSqlCommandFence(row.value))
+                required_version = @max(required_version, topology_protocol.fenced_initial_create_version);
             for (plan_prefixes) |prefix| {
                 if (std.mem.startsWith(u8, row.key, prefix)) {
                     if (@import("../schema_reader_wire.zig").requiresTruncatePreparation(row.value))
@@ -81019,7 +81045,7 @@ test "SQL command fence guards native catalog and counter effects through cold r
                     try adoptRelationWriterForTest(&store, a, T.group);
                     _ = try publishLiveRelationRootWithCoverageForTest(&store, a, T.group, .constraint_names);
                     create = .{ .admission = .{ .nonce = @splat(50), .head = try store.sqlSequenceAdmissionHead(T.group), .command_fence = fence }, .target = .{ .table = "scoped_counter" }, .namespace_id = system_catalog.default_namespace_id, .incarnation = backend.incarnation, .operation = .{ .create = .{ .options = .{} } } };
-                    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.sqlSequencePreflight(a, T.group, create));
+                    try std.testing.expectEqual(.TableTopologyProtocolUpgradeRequired, (try store.sqlSequencePreflight(a, T.group, create)).rejected);
                     try Helper.activation(&store, a, topology_protocol.current_version);
                     try Helper.scope(&store, a, backend, standalone, 40, .{ .register = .{ .lease = .{ .backend = backend, .database = 1, .node = if (standalone) 0 else 9, .principal = fence.principal, .expires_at_ms = 1000 }, .connection = @splat('2'), .nonce = @splat(5), .standalone = standalone } });
                     try Helper.scope(&store, a, backend, standalone, 41, .{ .begin = frame });
