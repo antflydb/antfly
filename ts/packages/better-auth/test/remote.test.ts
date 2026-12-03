@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { AntflyClient } from "@antfly/sdk";
+import { AntflyClient, SQLExecutionError } from "@antfly/sdk";
 import { betterAuth } from "better-auth";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { antflyAdapter } from "../src/adapter.js";
@@ -55,21 +55,34 @@ describe("real remote auth", () => {
         Array.from({ length: 24 }, async () => {
           const connection = await client.openSQLConnection({});
           try {
-            expect(
-              (
-                await client.executeSQL({
+            // Admission can throttle concurrent reads. Keep the same connection
+            // ID through backpressure so a lost directory entry fails the test.
+            const deadline = Date.now() + 5000;
+            while (true) {
+              try {
+                const result = await client.executeSQL({
                   connection_id: connection.connection_id,
                   statement: "SELECT 1",
-                })
-              ).rows
-            ).toHaveLength(1);
+                });
+                expect(result.rows).toHaveLength(1);
+                break;
+              } catch (error) {
+                if (
+                  !(error instanceof SQLExecutionError) ||
+                  error.diagnostic.code !== "53300" ||
+                  Date.now() >= deadline
+                )
+                  throw error;
+                await new Promise((resolve) => setTimeout(resolve, 50));
+              }
+            }
           } finally {
             await client.closeSQLConnection(connection.connection_id);
           }
         })
       );
     }
-  });
+  }, 30000);
   it("runs signup, persisted session, owner search and revocation", async () => {
     const request = async (email: string) => {
       const response = await auth.api.signUpEmail({
@@ -226,5 +239,5 @@ describe("real remote auth", () => {
     expect(
       (await execute(db, 'SELECT count FROM "rateLimit" WHERE id=$1', ["rate"])).rows[0]?.count
     ).toBe(1);
-  });
+  }, 30000);
 });

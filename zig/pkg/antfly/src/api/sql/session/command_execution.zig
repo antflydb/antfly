@@ -132,7 +132,12 @@ pub const Controller = struct {
             try self.check();
             var owned = try self.load(a);
             defer owned.deinit();
-            if (owned.value.recovery or owned.value.phase == .retired) return error.SqlConnectionNotFound;
+            if (owned.value.recovery or owned.value.phase == .retired) {
+                if (owned.value.failure) |failure| return switch (failure) {
+                    inline else => |tag| @field(anyerror, @tagName(tag)),
+                };
+                return error.SqlConnectionNotFound;
+            }
             if (owned.value.phase == .idle and owned.value.pending == null) return;
             if (owned.value.phase != .registering and !(owned.value.body_skipped and (owned.value.phase == .beginning or owned.value.phase == .finishing)) and !(owned.value.phase == .idle and owned.value.pending != null and owned.value.pending.?.operation == .renew)) return error.SqlConnectionBusy;
             try self.advance(a, owned.value);

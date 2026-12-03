@@ -151,15 +151,24 @@ def exercise_ddl(conn):
     admit(f"DROP INDEX {index}", simple=True)
     admit(f"CREATE INDEX {index} ON {parent}(n)")
 
-    # Generated backing indexes must avoid existing namespace objects and
-    # explicit names later in the declaration. Exercise the FK plan path too.
+    # The primary key takes the first available relation name. PostgreSQL
+    # rejects a later explicit constraint requesting the same backing index.
     collision = prefix + "_collision"
     for suffix in ("_pkey", "_pkey1"):
         admit(f"CREATE INDEX {collision + suffix} ON {parent}(n)")
-    admit(
+    declaration = (
         f"CREATE TABLE {collision} (id TEXT PRIMARY KEY, p TEXT REFERENCES {parent}(id), "
-        f"n BIGINT, CONSTRAINT {collision}_pkey2 UNIQUE(n))"
+        f"n BIGINT, CONSTRAINT {collision}_pkey"
     )
+    try:
+        admit(declaration + "2 UNIQUE(n))")
+    except psycopg.errors.DuplicateTable:
+        pass
+    else:
+        raise AssertionError(
+            "a later explicit constraint took the primary-key index name"
+        )
+    admit(declaration + "3 UNIQUE(n))")
     visible(collision)
     execute_autocommit_write(
         conn, f"INSERT INTO {collision} (id, p, n) VALUES ('c', 'p', 1)"
@@ -168,7 +177,7 @@ def exercise_ddl(conn):
     conn.execute(f"DELETE FROM {collision} WHERE id = 'c'")
     admit(f"CREATE TABLE IF NOT EXISTS {collision} (id TEXT PRIMARY KEY)")
     try:
-        admit(f"CREATE INDEX {collision}_pkey3 ON {parent}(n)")
+        admit(f"CREATE INDEX {collision}_pkey2 ON {parent}(n)")
     except psycopg.Error as exc:
         assert exc.sqlstate == "42P07", exc
     else:
