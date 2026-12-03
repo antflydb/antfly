@@ -14489,29 +14489,7 @@ pub const ProvisionedTableWriteSource = struct {
                     };
                 }
             }
-            const result = observation.result;
-            const progressed = result.indexes_added != 0 or
-                result.indexes_removed != 0 or
-                result.repair_attempted != 0 or
-                result.repair_repaired != 0 or
-                result.restore_repair_progressed != 0;
-            return .{
-                .had_debt = result.state != .complete or progressed,
-                .cleared_debt = result.state == .complete and progressed,
-                .repair_health = if (result.state == .degraded) .terminal_degraded else .non_terminal,
-                .busy = result.state == .busy,
-                .made_progress = progressed,
-                .restore_repair_pending = result.restore_repair_pending != 0,
-                .restore_repair_attempted = result.restore_repair_attempted != 0,
-                .restore_repair_progressed = result.restore_repair_progressed != 0,
-                .index_repair_pending = result.state == .repair_pending or result.repair_remaining != 0,
-                .index_repair_attempted = result.repair_attempted != 0,
-                .index_repair_paused = result.repair_paused != 0,
-                .index_repair_repaired = result.repair_repaired != 0,
-                .index_repair_degraded = result.state == .degraded or result.repair_terminal != 0,
-                .index_repair_disk_wait = result.repair_disk_waits != 0,
-                .index_repair_retry_at_ms = result.next_retry_at_ms,
-            };
+            return startupCatchUpFromReconcile(observation.result);
         }
         if (self.local_write_owner) |owner| {
             return try owner.catchUpTableGroupBestEffortWithMetadata(alloc, group_id, table_name, metadata);
@@ -32091,6 +32069,44 @@ const ManagedCatchUpCancellation = struct {
     }
 };
 
+fn startupCatchUpFromReconcile(result: table_write_source.LocalStructuralReconcileResult) ProvisionedTableWriteSource.StartupCatchUpResult {
+    const progressed = result.repair_continuation or result.indexes_added != 0 or
+        result.indexes_removed != 0 or
+        result.repair_attempted != 0 or
+        result.repair_repaired != 0 or
+        result.restore_repair_progressed != 0;
+    return .{
+        .had_debt = result.state != .complete or progressed,
+        .cleared_debt = result.state == .complete and progressed,
+        .repair_health = if (result.state == .degraded) .terminal_degraded else .non_terminal,
+        .busy = result.state == .busy,
+        .made_progress = progressed,
+        .restore_repair_pending = result.restore_repair_pending != 0,
+        .restore_repair_attempted = result.restore_repair_attempted != 0,
+        .restore_repair_progressed = result.restore_repair_progressed != 0,
+        .index_repair_pending = result.state == .repair_pending or result.repair_remaining != 0,
+        .index_repair_attempted = result.repair_attempted != 0,
+        .index_repair_paused = result.repair_paused != 0,
+        .index_repair_repaired = result.repair_repaired != 0,
+        .index_repair_degraded = result.state == .degraded or result.repair_terminal != 0,
+        .index_repair_disk_wait = result.repair_disk_waits != 0,
+        .index_repair_retry_at_ms = result.next_retry_at_ms,
+        .index_repair_wake = if (result.repair_continuation) .immediate else .empty,
+    };
+}
+
+test "compiled owner preserves runnable repair progress without waking on contention" {
+    const continued = startupCatchUpFromReconcile(.{ .state = .repair_pending, .repair_remaining = 1, .repair_continuation = true });
+    try std.testing.expect(continued.made_progress and continued.index_repair_pending and !continued.busy);
+    try std.testing.expect(continued.index_repair_wake == .immediate);
+    const mixed = startupCatchUpFromReconcile(.{ .state = .degraded, .repair_remaining = 2, .repair_terminal = 1, .repair_continuation = true });
+    try std.testing.expect(mixed.index_repair_degraded and mixed.index_repair_pending);
+    try std.testing.expect(mixed.index_repair_wake == .immediate);
+    const waiting = startupCatchUpFromReconcile(.{ .state = .repair_pending, .repair_attempted = 1, .next_retry_at_ms = 2300 });
+    try std.testing.expect(waiting.index_repair_wake == .empty);
+    try std.testing.expectEqual(@as(u64, 2300), waiting.index_repair_retry_at_ms);
+}
+
 fn mergeLiveIndexRepairResult(
     result: *ProvisionedTableWriteSource.StartupCatchUpResult,
     repair: ProvisionedTableWriteSource.StartupCatchUpResult,
@@ -32660,13 +32676,13 @@ fn catchUpManagedDb(
         attempted_index_repairs = repair.attempted;
         repaired_indexes = repair.repaired;
         degraded_indexes = repair.degraded;
-        made_progress = made_progress or repair.attempted != 0 or repair.repaired != 0 or repair.discovered != 0;
+        made_progress = made_progress or repair.runnableContinuation() or repair.attempted != 0 or repair.repaired != 0 or repair.discovered != 0;
         repair_summary = try db.indexRepairIntentSummary(alloc);
         if (repair_summary.runnable != 0) {
             return .{
                 .had_debt = true,
                 .made_progress = made_progress,
-                .busy = repair.busy != 0,
+                .busy = repair.busy != 0 and !repair.runnableContinuation(),
                 .index_repair_pending = true,
                 .automatic_index_repair_discovery_pending = automatic_discovery_pending,
                 .index_repair_attempted = repair.attempted != 0,

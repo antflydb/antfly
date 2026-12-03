@@ -2150,6 +2150,7 @@ pub fn reconcileStorageKernelOwnerDb(
     result.repair_terminal = repair.repair_terminal;
     result.repair_paused = repair.repair_paused;
     result.repair_busy = repair.repair_busy;
+    result.repair_continuation = repair.repair_continuation;
     result.repair_disk_waits = repair.repair_disk_waits;
     result.next_retry_at_ms = repair.next_retry_at_ms;
     result.state = if (repair.state != .complete) repair.state else if (result.restore_repair_pending != 0) .restore_repair_pending else if (provisioned.indexes_pending != 0) .busy else .complete;
@@ -2189,7 +2190,8 @@ pub fn repairStorageKernelOwnerDb(
         repair_summary = try db.indexRepairIntentSummaryForIndex(alloc, target_index_name);
         result.repair_remaining = repair_summary.runnable + repair_summary.paused + repair_summary.terminal;
         result.repair_terminal = repair_summary.terminal;
-        result.next_retry_at_ms = repair_summary.earliest_retry_at_ms;
+        result.repair_continuation = repair.runnableContinuation() and repair_summary.wake == .immediate;
+        result.next_retry_at_ms = if (result.repair_continuation) 0 else repair_summary.earliest_retry_at_ms;
     } else {
         result.repair_remaining = repair_summary.runnable + repair_summary.paused + repair_summary.terminal;
         result.repair_terminal = repair_summary.terminal;
@@ -2201,13 +2203,44 @@ pub fn repairStorageKernelOwnerDb(
     result.repair_paused = repair_summary.paused;
     result.state = if (repair_summary.terminal != 0)
         .degraded
-    else if (result.repair_busy != 0)
+    else if (result.repair_busy != 0 and !result.repair_continuation)
         .busy
     else if (repair_summary.runnable != 0 or repair_summary.paused != 0 or automatic_pending)
         .repair_pending
     else
         .complete;
     return result;
+}
+
+test "storage owner reports a resumable full text repair page as pending work" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repair-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"text\":\"first page\"}" },
+        .{ .key = "b", .value = "{\"text\":\"second page\"}" },
+    }, .sync_level = .write });
+    const name = "page_text";
+    _ = try db.admitManagedFullTextIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    const manager = @import("db/catalog/index_manager.zig");
+    manager.test_text_backfill_batch_size = 1;
+    defer manager.test_text_backfill_batch_size = null;
+    var context: u8 = 0;
+    const result = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{ .yield_check = .{
+        .ptr = &context,
+        .is_requested = struct {
+            fn requested(_: *anyopaque) bool {
+                return true;
+            }
+        }.requested,
+    } });
+    try std.testing.expectEqual(StorageKernelReconcileState.repair_pending, result.state);
+    try std.testing.expect(result.repair_continuation);
+    try std.testing.expectEqual(@as(u64, 0), result.next_retry_at_ms);
 }
 
 pub fn validateProvisionedDbIdentityNamespaceWithPolicy(

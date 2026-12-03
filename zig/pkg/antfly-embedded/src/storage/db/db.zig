@@ -21205,6 +21205,7 @@ pub const DB = struct {
     }
 
     pub const IndexRepairAdvanceResult = struct {
+        checkpoint_advanced: bool = false,
         repair_id: u128,
         attempted: bool = false,
         repaired: bool = false,
@@ -21719,6 +21720,7 @@ pub const DB = struct {
             });
             result.attempted = true;
             result.documents_reprocessed = @intCast(page.documents_scanned);
+            result.checkpoint_advanced = page.documents_scanned != 0 or page.complete;
             result.deferred = true;
             return result;
         }
@@ -22079,7 +22081,7 @@ pub const DB = struct {
             .index_name = entry.intent.index_name,
             .limit = 1,
             .force = true,
-        }, run_options, .already_held) catch |err| {
+        }, run_options, .{ .already_held = &result.checkpoint_advanced }) catch |err| {
             // Fault-injection hooks model process loss, not an ordinary
             // returned repair failure. Let the test harness observe the
             // injected stop without persisting retry/backoff state that a
@@ -22174,6 +22176,7 @@ pub const DB = struct {
             return result;
         };
         result.documents_reprocessed = repair.reprocessed;
+        result.checkpoint_advanced = result.checkpoint_advanced or repair.indexes_rebuilt != 0 or repair.repaired != 0;
         applyCommittedRepairOutcomeToAdvance(&result, repair);
 
         // A committed replacement wins a cancellation observed after the
@@ -22211,6 +22214,7 @@ pub const DB = struct {
     }
 
     pub const StartupIndexRepairResult = struct {
+        checkpoint_advanced: bool = false,
         discovered: usize = 0,
         attempted: usize = 0,
         repaired: usize = 0,
@@ -22225,6 +22229,12 @@ pub const DB = struct {
         wake: IndexRepairWake = .empty,
         inspected: usize = 0,
         automatic_discovery_pending: bool = false,
+
+        /// A cooperative yield can checkpoint rows and leave the intent immediately
+        /// runnable. Contention, timed backoff, and parked debt do not prove progress.
+        pub fn runnableContinuation(self: @This()) bool {
+            return self.checkpoint_advanced and self.wake == .immediate;
+        }
     };
 
     /// Advances one durable projection-repair intent created while validating
@@ -22413,6 +22423,7 @@ pub const DB = struct {
             result.disk_waits += @intFromBool(advanced.disk_wait);
             result.busy += @intFromBool(advanced.busy);
             result.documents_reprocessed += advanced.documents_reprocessed;
+            result.checkpoint_advanced = result.checkpoint_advanced or advanced.checkpoint_advanced;
             // Material execution and inspection are independently bounded.
             // Deferred progressive generations do not consume a repair slot,
             // while the rotating cursor prevents them from pinning every
@@ -22461,9 +22472,11 @@ pub const DB = struct {
         );
     }
 
-    const IndexRepairLeaseAuthority = enum {
+    const IndexRepairLeaseAuthority = union(enum) {
         acquire,
-        already_held,
+        /// The lease owner can observe a durable cursor advance even when the page
+        /// emitted no documents. This scheduling fact stays out of public repair replies.
+        already_held: ?*bool,
     };
 
     /// Private recursion boundary. Public callers always enter with
@@ -23292,6 +23305,9 @@ pub const DB = struct {
             else => return err,
         };
         result.reprocessed += rebuilt.reprocessed;
+        if (lease_authority == .already_held) {
+            if (lease_authority.already_held) |advanced| advanced.* = rebuilt.checkpoint_advanced;
+        }
         if (rebuilt.yielded) {
             result.unresolved += rebuilt.unresolved_artifacts;
             result.in_progress += 1;
@@ -23305,10 +23321,19 @@ pub const DB = struct {
     }
 
     pub const ShadowIndexReplacementResult = struct {
+        checkpoint_advanced: bool = false,
         reprocessed: u64 = 0,
         applied_sequence: u64 = 0,
         unresolved_artifacts: u64 = 0,
         yielded: bool = false,
+
+        fn snapshotYield(reprocessed: u64, repair_id: ?u128, previous: ?[]const u8, next: []const u8) @This() {
+            return .{
+                .yielded = true,
+                .reprocessed = reprocessed,
+                .checkpoint_advanced = repair_id != null and (previous == null or !std.mem.eql(u8, previous.?, next)),
+            };
+        }
     };
 
     fn rebuildIndexWithShadowReplacement(
@@ -23326,6 +23351,7 @@ pub const DB = struct {
                 // The owned builder has released all physical handles here.
                 const repair_id = durable_repair_id orelse return err;
                 try self.discardInactiveIndexRepairCandidate(alloc, repair_id);
+                yield_progress.checkpoint_advanced = false;
                 yield_progress.yielded = true;
                 break :blk yield_progress;
             },
@@ -23405,6 +23431,7 @@ pub const DB = struct {
         var resume_requires_ready_manifest = false;
         var persisted_build_floor_sequence: u64 = 0;
         var persisted_build_cut_moved = false;
+        var persisted_candidate_sequence: u64 = 0;
         var build_source_guard: ?@import("artifact_source_gap.zig").Guard = null;
         var persisted_build_reprocessed: u64 = 0;
         var build_resume_key: ?[]u8 = null;
@@ -23443,6 +23470,7 @@ pub const DB = struct {
                 resume_building = entry.intent.phase == .building;
                 resume_requires_ready_manifest = entry.intent.phase == .ready or entry.intent.phase == .waiting_for_convergence;
                 persisted_build_floor_sequence = entry.intent.build_floor_sequence;
+                persisted_candidate_sequence = entry.intent.candidate_applied_sequence;
                 persisted_build_cut_moved = if (entry.pin) |pin| pin.retain_after_sequence != entry.intent.build_floor_sequence else true;
                 persisted_build_reprocessed = entry.intent.build_reprocessed;
                 build_resume_key = if (entry.intent.build_resume_key) |key| try alloc.dupe(u8, key) else null;
@@ -23665,7 +23693,7 @@ pub const DB = struct {
                             .replace_last_error = true,
                         });
                         candidate_reopenable = durable_repair_id != null;
-                        if (build_floor_sequence < cut) return .{ .reprocessed = 0, .yielded = true };
+                        if (build_floor_sequence < cut) return .{ .checkpoint_advanced = durable_repair_id != null and build_floor_sequence > persisted_build_floor_sequence, .yielded = true };
                     }
                 }
                 shadow_ctx.repair_sequence = build_floor_sequence;
@@ -23697,7 +23725,7 @@ pub const DB = struct {
                                 });
                             }
                             candidate_reopenable = durable_repair_id != null;
-                            return .{ .reprocessed = @intCast(slice.rebuilt), .yielded = true };
+                            return ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt), durable_repair_id, build_resume_key, slice.resume_key.?);
                         }
                         const completed_dense = shadow_manager.denseIndex(cfg.name) orelse return error.IndexNotFound;
                         if (completed_dense.managed_direct_field) {
@@ -23740,7 +23768,7 @@ pub const DB = struct {
                                 .replace_last_error = true,
                             });
                             candidate_reopenable = durable_repair_id != null;
-                            return .{ .reprocessed = @intCast(slice.rebuilt), .yielded = true };
+                            return ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt), durable_repair_id, build_resume_key, slice.resume_key.?);
                         }
                         const built = shadow_manager.sparseIndex(cfg.name) orelse return error.IndexNotFound;
                         if (built.managed_direct_field and built.index.stats().doc_count != count) return error.RepairSourceCoverageIncomplete;
@@ -23765,7 +23793,7 @@ pub const DB = struct {
                                 .replace_last_error = true,
                             });
                             candidate_reopenable = durable_repair_id != null;
-                            return .{ .reprocessed = @intCast(slice.rebuilt -| persisted_build_reprocessed), .yielded = true };
+                            return ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt -| persisted_build_reprocessed), durable_repair_id, build_resume_key, slice.resume_key.?);
                         }
                         break :count_blk slice.rebuilt;
                     },
@@ -23794,7 +23822,7 @@ pub const DB = struct {
                                 });
                             }
                             candidate_reopenable = durable_repair_id != null;
-                            return .{ .reprocessed = @intCast(slice.rebuilt), .yielded = true };
+                            return ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt), durable_repair_id, build_resume_key, slice.resume_key.?);
                         }
                         break :count_blk count;
                     },
@@ -23845,6 +23873,7 @@ pub const DB = struct {
                 .next_retry_at_ms = 0,
                 .replace_last_error = true,
             });
+            yield_progress.checkpoint_advanced = durable_repair_id != null;
             // From this transition onward the candidate and its applied
             // checkpoint are independently reopenable. Cancellation, owner
             // loss, or restart preserves it for bounded catch-up resumption.
@@ -23886,7 +23915,7 @@ pub const DB = struct {
                 .replace_last_error = true,
             });
             candidate_reopenable = durable_repair_id != null;
-            return .{ .reprocessed = reprocessed_this_pass, .yielded = true };
+            return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
         }
         // A generation manifest is a promise that the candidate is
         // independently recoverable. Snapshot construction can legitimately
@@ -23916,6 +23945,7 @@ pub const DB = struct {
             .candidate_applied_sequence = converged_sequence,
             .target_sequence = self.core.nextDerivedSequence(),
         });
+        if (durable_repair_id != null and converged_sequence > persisted_candidate_sequence) yield_progress.checkpoint_advanced = true;
 
         if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
             .phase = .waiting_for_convergence,
@@ -23975,7 +24005,7 @@ pub const DB = struct {
                     .replace_last_error = true,
                 });
                 candidate_reopenable = durable_repair_id != null;
-                return .{ .reprocessed = reprocessed_this_pass, .yielded = true };
+                return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
             }
             try finalizeShadowNativePostingGeneration(
                 &shadow_manager,
@@ -23999,6 +24029,7 @@ pub const DB = struct {
                 .candidate_applied_sequence = converged_sequence,
                 .target_sequence = convergence_target,
             });
+            if (durable_repair_id != null and converged_sequence > persisted_candidate_sequence) yield_progress.checkpoint_advanced = true;
             if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
                 .phase = .waiting_for_convergence,
                 .candidate_applied_sequence = converged_sequence,
@@ -127350,6 +127381,11 @@ test "db repair activation budget yields without failure backoff and resumes its
     var pending = try db.loadIndexRepairEntryById(alloc, repair_id);
     defer pending.deinit(alloc);
     try std.testing.expect(pending.intent.candidate_relative_path != null);
+    const contended = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 1 });
+    try std.testing.expect(contended.busy and !contended.checkpoint_advanced);
+    try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = .write });
+    const caught_up = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 1 });
+    try std.testing.expect(caught_up.busy and caught_up.checkpoint_advanced);
     const resumed = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 5_000 });
     try std.testing.expect(resumed.attempted and resumed.repaired);
     try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
@@ -128760,6 +128796,7 @@ test "db dense repair durably yields and resumes a reopenable building candidate
             defer state.deinit(alloc);
             try std.testing.expect(std.mem.endsWith(u8, candidate_path, state.intent.candidate_relative_path.?));
             try std.testing.expect(state.intent.build_floor_sequence >= floor);
+            if (state.intent.build_floor_sequence > floor) try std.testing.expect(replayed.checkpoint_advanced);
             floor = state.intent.build_floor_sequence;
             if (floor == reopened.core.nextDerivedSequence()) break;
         } else return error.TestUnexpectedResult;
@@ -128791,6 +128828,7 @@ test "db dense repair durably yields and resumes a reopenable building candidate
             defer state.deinit(alloc);
             if (state.intent.phase == .catching_up) {
                 try std.testing.expect(state.intent.candidate_applied_sequence > state.intent.build_floor_sequence);
+                try std.testing.expect(step.checkpoint_advanced);
                 observed_catch_up_yield = true;
                 break;
             }
@@ -129909,7 +129947,7 @@ test "db progressive managed admission serves a checkpointed partial generation"
             .target = .index,
             .index_name = cfg.name,
             .force = true,
-        }, .{}, .already_held);
+        }, .{}, .{ .already_held = null });
     };
     try std.testing.expectEqual(@as(u64, 0), late_partial.indexes_rebuilt);
     try std.testing.expect(late_partial.debt_remaining);
@@ -130513,7 +130551,7 @@ fn testManagedGenerationRepairAdmission(mode: enum { quarantine, shadow_handoff,
             .target = .index,
             .index_name = cfg.name,
             .force = true,
-        }, .{}, .already_held);
+        }, .{}, .{ .already_held = null });
         try std.testing.expectEqual(@as(u64, 0), repair.indexes_rebuilt);
         try std.testing.expectEqual(@as(u64, 1), repair.repaired);
         try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
@@ -131579,6 +131617,16 @@ test "db full text repair page replay is idempotent without compaction" {
     try std.testing.expectEqual(@as(u32, 3), all.total_hits);
 }
 
+test "index repair resumes promptly only for runnable material progress" {
+    const Result = DB.StartupIndexRepairResult;
+    try std.testing.expect(!(Result{ .attempted = 1, .busy = 1, .wake = .immediate }).runnableContinuation());
+    try std.testing.expect((Result{ .checkpoint_advanced = true, .wake = .immediate }).runnableContinuation());
+    try std.testing.expect(!(Result{ .documents_reprocessed = 1, .wake = .immediate }).runnableContinuation());
+    for ([_]DB.IndexRepairWake{ .parked, .empty, .{ .at_realtime_ms = 2300 } }) |wake| {
+        try std.testing.expect(!(Result{ .checkpoint_advanced = true, .wake = wake }).runnableContinuation());
+    }
+}
+
 test "db full text repair yields resumes after reopen and catches writes behind its cursor" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("full-text-repair-slices");
@@ -131608,9 +131656,12 @@ test "db full text repair yields resumes after reopen and catches writes behind 
             .{ .key = "c", .value = "{\"body\":\"original\"}" },
         }, .sync_level = .write });
         repair_id = (try db.admitManagedFullTextIndex(cfg)).?;
-        const first = try db.advanceIndexRepairIntent(alloc, repair_id, options);
-        try std.testing.expect(first.attempted and first.busy and !first.repaired);
+        // Exercise the scheduler-facing result, including the cooperative yield.
+        const first = try db.repairRecoverableStartupIndexFailures(alloc, 1, options);
+        try std.testing.expectEqual(@as(usize, 1), first.attempted);
+        try std.testing.expectEqual(@as(usize, 0), first.repaired);
         try std.testing.expectEqual(@as(u64, 1), first.documents_reprocessed);
+        try std.testing.expect(first.runnableContinuation());
         var entry = try db.loadIndexRepairEntryById(alloc, repair_id);
         defer entry.deinit(alloc);
         try std.testing.expectEqual(index_repair_state.Phase.building, entry.intent.phase);

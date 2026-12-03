@@ -3848,6 +3848,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .repair_terminal = result.repair_terminal,
             .repair_paused = result.repair_paused,
             .repair_busy = result.repair_busy,
+            .repair_continuation = result.repair_continuation != 0,
             .repair_disk_waits = result.repair_disk_waits,
             .next_retry_at_ms = result.next_retry_at_ms,
             .restore_repair_attempted = result.restore_repair_attempted,
