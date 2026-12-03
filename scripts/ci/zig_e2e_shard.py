@@ -124,6 +124,8 @@ def balance_records(records):
     for node, group, family, seconds in records:
         if node in nodes:
             raise ValueError(f"duplicate E2E identity: {node}")
+        if family not in ("ordinary", "recovery"):
+            raise ValueError(f"unknown E2E family: {family}")
         nodes.add(node)
         entry = groups.setdefault(
             group, {"nodes": [], "families": set(), "seconds": 0.0}
@@ -139,9 +141,12 @@ def balance_records(records):
         totals[family] = [0.0] * 3
         selected = []
         for group, entry in groups.items():
-            if len(entry["families"]) != 1:
-                raise ValueError(f"isolation group crosses E2E families: {group}")
-            if family in entry["families"]:
+            # A recovery fixture requires the recovery lane for its whole
+            # isolation group, including ordinary tests sharing that fixture scope.
+            required_family = (
+                "recovery" if "recovery" in entry["families"] else "ordinary"
+            )
+            if family == required_family:
                 selected.append((group, entry))
         for group, entry in sorted(
             selected, key=lambda pair: (-pair[1]["seconds"], pair[0])

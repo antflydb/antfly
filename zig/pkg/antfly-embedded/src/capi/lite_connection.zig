@@ -1999,7 +1999,7 @@ pub const WriterLane = struct {
     /// other processes out, such as the detached allocator proof walk.
     /// A lease this lane did not lend is just closed.
     pub fn releaseBorrowed(self: *WriterLane, owner: *Owner, lease: *native.PathWriterLock) void {
-        const lent = if (lease.return_to) |to| to.ptr == @as(*anyopaque, self) else false;
+        const lent = if (lease.return_to) |to| to.ptr == @as(*anyopaque, self) and to.give_back == returnLease else false;
         if (!lent) return lease.close();
         // A same-process synthetic reader needs this lease held: return it
         // to the lane (parked) instead of giving it up.
@@ -5775,7 +5775,7 @@ pub const Connection = struct {
             // unbounded owners skip this lane entirely.
             const waited = !self.owner.allocator_proof_mutex.tryLock();
             if (waited) {
-                lease.*.?.close();
+                self.owner.writer_lane.releaseBorrowed(self.owner, &lease.*.?);
                 lease.* = null;
                 self.gate.mutex.unlock(io);
                 if (comptime h.builtin.is_test) if (self.owner.test_allocator_wait) |hook| hook.notify(hook.ptr);
@@ -5833,7 +5833,7 @@ pub const Connection = struct {
     /// A lane checkout cannot wait here (see `refreshAfterMaintenanceTurn`):
     /// it gets `error.MaintenanceTurnBusy` and retries with the turn held.
     fn waitProofMaintenanceTurn(self: *Connection, lease: *?native.PathWriterLock, skip_lane_wait: bool) !bool {
-        if (lease.*) |*held| held.close();
+        if (lease.*) |*held| self.owner.writer_lane.releaseBorrowed(self.owner, held);
         lease.* = null;
         if (skip_lane_wait) return error.MaintenanceTurnBusy;
         const io = h.handleLockIo();
@@ -5861,7 +5861,7 @@ pub const Connection = struct {
         // the lane this checkout holds. `WriterLane.checkout` checks the
         // lane back in and retries instead.
         if (skip_lane_wait) {
-            if (lease.*) |*held| held.close();
+            if (lease.*) |*held| self.owner.writer_lane.releaseBorrowed(self.owner, held);
             lease.* = null;
             return error.MaintenanceTurnBusy;
         }
@@ -5870,7 +5870,7 @@ pub const Connection = struct {
         const unconditional = self.admission_deadline_ns == null and self.options.busy_timeout_ms == 0;
         var backoff_ns: i96 = 100 * std.time.ns_per_us;
         while (true) {
-            if (lease.*) |*held| held.close();
+            if (lease.*) |*held| self.owner.writer_lane.releaseBorrowed(self.owner, held);
             lease.* = null;
             self.gate.mutex.unlock(io);
             const retained = self.owner.waitRetainMaintenanceTurn(deadline, unconditional) catch |err| {

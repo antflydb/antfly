@@ -89,6 +89,17 @@ export function remoteDatabase(client: AntflyClient): AuthDatabase {
         },
       };
     },
+    async executeSchemaStatement(statement) {
+      // Initial FK publication owns its own durable admission and receipt.
+      // Submit this standalone DDL without a session command fence.
+      const result = await client.executeSQL({ statement });
+      return {
+        rows: [],
+        rowsAffected: BigInt(result.rows_affected),
+        mutationOutcome: result.mutation_outcome,
+        ddlReceipt: result.ddl_receipt,
+      };
+    },
     listTables: async () => (await client.tables.list()).map((table) => table.name),
     schema: async (name) => (await client.tables.get(name))?.schema,
     assertConstraints: async (name) => {

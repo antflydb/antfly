@@ -27,6 +27,7 @@ export interface Session {
 /** Server-only capability. Never expose this interface to browser clients. */
 export interface AuthDatabase {
   connect(): Promise<Session>;
+  executeSchemaStatement?(statement: string): Promise<Result>;
   listTables(): Promise<string[]>;
   schema(table: string): Promise<unknown>;
   assertConstraints?(table: string): Promise<void>;
