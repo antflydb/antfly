@@ -12,10 +12,11 @@ docker build -t antfly-debezium-qualification:3.3.0 .
 ```
 
 Copy `connector.properties.example` into `.local/connector.properties`, configure
-the target and credentials, and create `.local/state`. Mount both into the runner:
+the target, export `QUALIFICATION_DATABASE_PASSWORD`, and create `.local/state`. Mount both into the runner:
 
 ```sh
 docker run --rm --init --stop-timeout 30 \
+  -e QUALIFICATION_DATABASE_PASSWORD \
   -v "$PWD/.local/connector.properties:/connector.properties:ro" \
   -v "$PWD/.local/state:/state" \
   antfly-debezium-qualification:3.3.0 /connector.properties
@@ -55,8 +56,8 @@ source table, publication, and slot and reports any cleanup failures. Pass
 both tables under the same publication and slot.
 
 `--artifacts DIRECTORY` retains JSONL event logs, diagnostics, connector offsets,
-and the credential-bearing properties file in a mode-0700 directory (properties
-are mode 0600). Without this flag the driver removes its local temporary state.
+and connector settings in a mode-0700 directory. The driver passes the database
+password through the container environment. Without this flag the driver removes its local temporary state.
 The final JSON summary distinguishes a PostgreSQL baseline from an external run;
 it does not infer which product serves an arbitrary external endpoint.
 

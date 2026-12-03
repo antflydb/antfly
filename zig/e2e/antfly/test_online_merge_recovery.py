@@ -1121,6 +1121,13 @@ def owner_link_fault(request, monkeypatch):
                                 "content-encoding",
                                 "transfer-encoding",
                             }:
+                                if (
+                                    "\r" in key
+                                    or "\n" in key
+                                    or "\r" in value
+                                    or "\n" in value
+                                ):
+                                    continue
                                 self.send_header(key, value)
                         self.send_header("Content-Length", str(len(response.content)))
                         if index < 3:

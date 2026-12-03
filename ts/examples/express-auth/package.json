@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild client.ts --bundle --format=esm --outfile=public/client.js",
+    "test": "node --test auth.config.test.mjs",
     "start": "node --env-file-if-exists=.env server.ts"
   },
   "dependencies": {

@@ -37,14 +37,23 @@ export function assertSameSource(before,after){
  if(before.revision!==after.revision||after.status!=='')throw Error('QualificationSourceChanged');
 }
 export function executedNativeBinaries(log,cacheDir,cwd){
- const backslash=String.fromCharCode(92);
- const escape=value=>[...value].map(char=>'.*+?^${}()|[]'.includes(char)||char===backslash?backslash+char:char).join('');
  const absolute=resolve(cacheDir),local=relative(cwd,absolute).split(sep).join('/');
  const prefixes=[absolute,local,'./'+local];
  const found=new Map();
- for(const prefix of new Set(prefixes)){
-  const pattern=new RegExp('^failed command: ("?)('+escape(prefix)+'/o/[a-f0-9]+/test(?:-local)?)\\1(?=\\s|$)','gm');
-  for(const match of log.matchAll(pattern)){const path=resolve(cwd,match[2]);found.set(path,{path,command_path:match[2]});}
+ for(const line of log.split('\n')){
+  if(!line.startsWith('failed command: '))continue;
+  const command=line.slice('failed command: '.length);
+  for(const prefix of prefixes){
+   const quoted=command.startsWith('"');
+   const start=(quoted?'"':'')+prefix+'/o/';
+   if(!command.startsWith(start))continue;
+   const match=/^[a-f0-9]+\/test(?:-local)?/.exec(command.slice(start.length));
+   if(!match)continue;
+   const rest=command.slice(start.length+match[0].length);
+   if(!(quoted?/^"(?:\s|$)/:/^(?:\s|$)/).test(rest))continue;
+   const command_path=prefix+'/o/'+match[0],path=resolve(cwd,command_path);
+   found.set(path,{path,command_path});
+  }
  }
  return [...found.values()];
 }

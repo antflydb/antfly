@@ -476,6 +476,11 @@ func (s *corpusStore) trimPDF(loc sourceLocator, output io.Writer) error {
 	if loc.First < 1 || loc.Last < loc.First || loc.Last > s.pdfContext.PageCount {
 		return fmt.Errorf("invalid PDF page range")
 	}
+	// Bound the page-selection array independently of the PDF metadata.
+	const maxWindowPages = 1 << 20
+	if loc.Last-loc.First >= maxWindowPages {
+		return fmt.Errorf("PDF page window exceeds %d pages", maxWindowPages)
+	}
 	pages := make([]int, loc.Last-loc.First+1)
 	for i := range pages {
 		pages[i] = loc.First + i
