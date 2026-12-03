@@ -4539,7 +4539,6 @@ pub const ApiHttpServer = struct {
         query_embedding_cache: query_embedding_cache.Stats = .{},
         lake_range_cache: @import("antfly_local_sources").serverless_query_lake_serving_cache.Cache.Stats = .{},
         lake_disk_cache: ?@import("antfly_local_sources").serverless_query_lake_parquet_rowgroup.PersistentObjectRangeCacheStats = null,
-        pgwire: ?@import("../pgwire/server.zig").Server.Stats = null,
         lake_query: @import("lake_query_metrics.zig").Stats = .{},
         lake_navigation_warming: @import("lake_index_navigation_warming.zig").Stats = .{},
         incoming_graph_routes: distributed_graph.IncomingSourceGroupCache.Stats = .{},
@@ -4845,7 +4844,9 @@ pub const ApiHttpServer = struct {
         return configuredApiNetworkIo(self.cfg) orelse fallback;
     }
 
-    fn pgwireStats(self: *ApiHttpServer) ?@import("../pgwire/server.zig").Server.Stats {
+    pub const PgwireStats = @import("../pgwire/server.zig").Server.Stats;
+
+    pub fn pgwireStats(self: *ApiHttpServer) ?PgwireStats {
         self.pgwire_mutex.lockUncancelable(self.embedding_provider_runtime.io);
         defer self.pgwire_mutex.unlock(self.embedding_provider_runtime.io);
         return if (self.pgwire_listener) |listener| listener.server.stats() else null;
@@ -4864,7 +4865,6 @@ pub const ApiHttpServer = struct {
             .query_embedding_cache = self.query_embedding_cache.stats(self.inferenceCacheBudget()),
             .lake_range_cache = self.lake_read_cache.snapshot(),
             .lake_disk_cache = self.lake_read_cache.persistentStats(),
-            .pgwire = self.pgwireStats(),
             .lake_query = self.lake_query_metrics.snapshot(),
             .lake_navigation_warming = self.lake_navigation_warming.snapshot(),
             .incoming_graph_routes = self.incoming_graph_routes.stats(),

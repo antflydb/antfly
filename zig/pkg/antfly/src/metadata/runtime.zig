@@ -327,7 +327,7 @@ pub const HealthSource = struct {
         }
 
         if (self.server.server.owned_public_http_server) |public_api| {
-            if (public_api.requestStats().pgwire) |pool| try pool.writePrometheus(writer);
+            if (public_api.pgwireStats()) |pool| try pool.writePrometheus(writer);
             const query = public_api.queryAdmissionStats();
             const write = public_api.writeAdmissionStats();
             const inference = public_api.inferenceAdmissionStats();

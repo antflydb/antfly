@@ -210,19 +210,6 @@ pub const Context = struct {
         return try system_store_client.open(allocator, self.handle, namespace);
     }
 
-    /// Open a system namespace whose writer serializes the entire transaction,
-    /// including reads made before a conditional mutation.
-    pub fn serializedSystemStore(
-        self: *Context,
-        allocator: std.mem.Allocator,
-        namespace: []const u8,
-    ) !@import("antfly_local_sources").storage_backend_erased.Store {
-        var store = try self.systemStore(allocator, namespace);
-        errdefer store.deinit();
-        try system_store_client.enableSerializedWrites(&store);
-        return store;
-    }
-
     pub fn liteAdoptionProbe(self: *Context) !abi.LiteAdoptionProbeResult {
         var result: abi.LiteAdoptionProbeResult = .{};
         try statusToError(abi.antfly_storage_context_lite_adoption_probe(self.handle, &result));

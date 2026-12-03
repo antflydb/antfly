@@ -939,7 +939,13 @@ def _write_remote_content_e2e_config(
 
 class AntflyServer:
     def __init__(
-        self, binary: str, host: str, port: int, *, config_path: Path | None = None
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        config_path: Path | None = None,
+        sql_worker: bool = False,
     ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
@@ -952,6 +958,8 @@ class AntflyServer:
             self.log_path = root / "server.log"
             self.log_file = setup.enter_context(self.log_path.open("w"))
             env = os.environ.copy()
+            if sql_worker:
+                env["ANTFLY_SQL_QUERY_WORKERS"] = json.dumps([self.url])
             env["ANTFLY_SERVERLESS_QUERY_CACHE_DIR"] = str(root / "cache")
             command = _serverless_combined_command(
                 binary, host=host, port=port, root=root
@@ -1293,8 +1301,16 @@ class StatefulAntflyServer:
                 self.metadata_config_path.write_text(
                     json.dumps(metadata_config), encoding="utf-8"
                 )
+            self.pgwire_port = None
             self.data_config_path = None
             if data_config is not None:
+                listener = data_config.get("pgwire", {})
+                if listener.get("enabled") and listener.get("bind_port") == 0:
+                    self.pgwire_port = self.port_reservations.reserve()
+                    data_config = {
+                        **data_config,
+                        "pgwire": {**listener, "bind_port": self.pgwire_port},
+                    }
                 self.data_config_path = self.root / "data-config.json"
                 self.data_config_path.write_text(
                     json.dumps(data_config), encoding="utf-8"
@@ -1311,6 +1327,9 @@ class StatefulAntflyServer:
                 self.metadata_admin_port,
                 self.data_raft_port,
             ) = self.port_reservations.reserve_many(3)
+            self.data_ports = (self.port, self.data_raft_port)
+            if self.pgwire_port is not None:
+                self.data_ports += (self.pgwire_port,)
             self.metadata_admin_url = f"http://{host}:{self.metadata_admin_port}"
             setup.pop_all()
 
@@ -1370,7 +1389,7 @@ class StatefulAntflyServer:
         if self.data_config_path is not None:
             data_command.extend(["--config", str(self.data_config_path)])
         self.data_proc = self.port_reservations.handoff_to(
-            (self.port, self.data_raft_port),
+            self.data_ports,
             lambda: subprocess.Popen(
                 data_command,
                 env=(
@@ -1443,8 +1462,7 @@ class StatefulAntflyServer:
         self.port_reservations.ensure_reserved(
             self.metadata_port,
             self.metadata_admin_port,
-            self.port,
-            self.data_raft_port,
+            *self.data_ports,
         )
 
     def resume(self) -> None:

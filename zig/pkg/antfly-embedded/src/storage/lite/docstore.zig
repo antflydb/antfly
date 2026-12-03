@@ -3389,9 +3389,7 @@ pub const Store = struct {
     metadata_pool: @import("metadata_pool.zig").MetadataPool = .{},
     metadata_ready: std.atomic.Value(bool) = .init(false),
     workspace_mutex: std.atomic.Mutex = .unlocked,
-    // Shared by facades that require serialized read/modify/write through
-    // commit. Ordinary Lite writers can still group their staged commits.
-    serialized_write_mutex: std.atomic.Mutex = .unlocked,
+    session_write_mutex: std.atomic.Mutex = .unlocked,
     workspace_pending: [2]bool = .{ false, false },
     workspaces: [2]?*ReadWorkspace = .{ null, null },
     file: native.NativeFile,
@@ -8120,10 +8118,6 @@ const AuthorityProbe = struct {
 const RuntimeStore = struct {
     store: *Store,
     prefix: []const u8 = "",
-
-    pub fn writeSerialization(self: *RuntimeStore) backend_erased.WriteSerialization {
-        return .{ .gate = &self.store.serialized_write_mutex };
-    }
 
     pub fn capabilities(self: *RuntimeStore) backend_types.Capabilities {
         return Store.capabilities(self.store);

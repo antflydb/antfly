@@ -3302,6 +3302,29 @@ fn waitForPoolWaiter(listener: @import("server.zig").Server) !void {
     }
 }
 
+test "pgwire transaction pool retires suspended readers on simple query error" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try parse(&input.writer, "plan", "SELECT n FROM t", false);
+    try bind(&input.writer, "suspended", "plan", null);
+    try execute(&input.writer, "suspended", 1);
+    try frame(&input.writer, 'H', "");
+    try frame(&input.writer, 'Q', "EXECUTE missing_plan\x00");
+    try execute(&input.writer, "suspended", 1);
+    try frame(&input.writer, 'S', "");
+    try frame(&input.writer, 'X', "");
+    var mock: Mock = .{ .stream_rows = 3 };
+    var output = try run(&mock, input.written(), .{});
+    defer output.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "26000\x00") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "34000\x00") != null);
+    const messages = try tags(std.testing.allocator, output.written());
+    defer std.testing.allocator.free(messages);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, messages, "s"));
+    try std.testing.expectEqual(@as(usize, 1), mock.stream_closes);
+}
+
 test "pgwire transaction pool retains extended cycles and transfers after commit rollback and disconnect" {
     const io = std.testing.io;
     var mock: Mock = .{};

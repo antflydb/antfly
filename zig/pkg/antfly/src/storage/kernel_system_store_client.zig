@@ -36,18 +36,13 @@ pub fn open(
     try statusToError(abi.antfly_storage_context_system_store_open(context, &.{
         .namespace = .fromSlice(namespace),
     }, &handle));
+    const opened = handle orelse return error.StorageKernelFailure;
     return .{
         .allocator = allocator,
-        .ptr = handle orelse return error.StorageKernelFailure,
+        .ptr = opened,
+        .write_serialization = if (abi.antfly_storage_system_store_writes_serialized(opened) != 0) .intrinsic else .unsupported,
         .vtable = &store_vtable,
     };
-}
-
-/// Negotiate before sharing this handle. The storage owner acquires and
-/// releases its backend's gate across beginWrite and commit/abort.
-pub fn enableSerializedWrites(store: *backend.Store) !void {
-    try statusToError(abi.antfly_storage_system_store_enable_serialized_writes(try nativeHandle(store)));
-    store.write_serialization = .intrinsic;
 }
 
 const store_vtable = backend.Store.VTable{

@@ -366,13 +366,10 @@ def _check_no_queue_handoff(psycopg, port):
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_pgwire_transaction_pool_data_node():
-    from port_reservations import find_free_port
-
     psycopg = pytest.importorskip("psycopg")
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
-    port = find_free_port()
     server = harness.StatefulAntflyServer(
         binary,
         "127.0.0.1",
@@ -381,14 +378,14 @@ def test_pgwire_transaction_pool_data_node():
         data_config={
             "pgwire": {
                 "enabled": True,
-                "bind_port": port,
+                "bind_port": 0,
                 "max_transactions": 1,
                 "max_transaction_waiters": 0,
             }
         },
     )
     try:
-        _check_no_queue_handoff(psycopg, port)
+        _check_no_queue_handoff(psycopg, server.pgwire_port)
     finally:
         server.stop()
 
@@ -437,16 +434,11 @@ def test_pgwire_transaction_pool_defaults():
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_pgwire_transaction_pool_serverless_gateway(monkeypatch, tmp_path):
-    from port_reservations import find_free_port
     from test_secrets import TableObjectStorage
 
     psycopg = pytest.importorskip("psycopg")
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
-    )
-    worker_port = find_free_port()
-    monkeypatch.setenv(
-        "ANTFLY_SQL_QUERY_WORKERS", json.dumps([f"http://127.0.0.1:{worker_port}"])
     )
     monkeypatch.setenv("ANTFLY_SQL_STATE_URI", (tmp_path / "state").as_uri())
     monkeypatch.setenv("ANTFLY_SQL_EXCHANGE_URI", (tmp_path / "exchange").as_uri())
@@ -489,9 +481,10 @@ def test_pgwire_transaction_pool_serverless_gateway(monkeypatch, tmp_path):
             )
         )
         worker = harness.AntflyServer(
-            binary, "127.0.0.1", worker_port, config_path=config
+            binary, "127.0.0.1", 0, config_path=config, sql_worker=True
         )
         stack.callback(worker.stop)
+        monkeypatch.setenv("ANTFLY_SQL_QUERY_WORKERS", json.dumps([worker.url]))
         requests.get(f"{worker.url}/readyz/sql", timeout=5).raise_for_status()
         gateway = harness.StandaloneAntflyServer(
             binary,

@@ -53,6 +53,10 @@ pub const Pool = struct {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         if (canceled.load(.acquire)) return error.QueryCanceled;
+        if (deadline.raw.nanoseconds <= std.Io.Clock.awake.now(io).nanoseconds) {
+            self.timed_out += 1;
+            return error.TransactionPoolTimeout;
+        }
         if (self.takeAvailable(slot)) return;
         if (self.waiting == self.max_waiters) {
             self.rejected += 1;

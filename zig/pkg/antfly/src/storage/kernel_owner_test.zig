@@ -2042,10 +2042,16 @@ test "opaque storage context owns Lite system namespaces auth and table owners" 
     {
         const Store = @import("antfly_local_sources").storage_backend_erased.Store;
         const namespace = "system/api-transaction-sessions";
-        var first = try context.serializedSystemStore(std.testing.allocator, namespace);
+        var first = try context.systemStore(std.testing.allocator, namespace);
         defer first.deinit();
-        var second = try context.serializedSystemStore(std.testing.allocator, namespace);
+        var second = try context.systemStore(std.testing.allocator, namespace);
         defer second.deinit();
+
+        try std.testing.expect(first.writeSerialization() == .intrinsic);
+        try std.testing.expect(second.writeSerialization() == .intrinsic);
+        var table = try context.systemStore(std.testing.allocator, "group-7002/table-db");
+        defer table.deinit();
+        try std.testing.expect(table.writeSerialization() == .unsupported);
 
         var seed = try first.beginWrite();
         try seed.put("counter", &.{0});

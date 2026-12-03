@@ -127,6 +127,13 @@ const OpaqueApiHttpServer = struct {
         return out;
     }
 
+    pub fn pgwireStats(self: *const OpaqueApiHttpServer) ?server_mod.ApiHttpServer.PgwireStats {
+        if (!abi.validFunctionTable(self.functions, abi.Capability.pgwire_stats)) return null;
+        var out: ?server_mod.ApiHttpServer.PgwireStats = null;
+        callInfallible(void, @TypeOf(out), self.functions.pgwire_stats, self.opaque_handle, null, &out);
+        return out;
+    }
+
     pub fn queryAdmissionStats(self: *const OpaqueApiHttpServer) AdmissionStats {
         var out: AdmissionStats = undefined;
         callInfallible(void, AdmissionStats, self.functions.query_admission_stats, self.opaque_handle, null, &out);

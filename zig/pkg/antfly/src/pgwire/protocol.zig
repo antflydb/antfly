@@ -314,20 +314,6 @@ pub const Session = struct {
             self.mutation_ack_pending = false;
             self.replication_administration = false;
             const status_before_frame = self.status;
-            // The portal executing COMMIT or ROLLBACK owns its response.
-            // Release it and its siblings before reading the next frame.
-            defer {
-                if (status_before_frame != .idle and self.status == .idle) {
-                    self.clearPortals();
-                } else if (self.rollback_portal_epoch) |epoch| {
-                    var i = self.portals.count();
-                    while (i != 0) {
-                        i -= 1;
-                        if (self.portals.values()[i].creation_epoch > epoch) self.removePortalAt(i);
-                    }
-                }
-                self.rollback_portal_epoch = null;
-            }
             self.dispatch(tag, payload) catch |err| {
                 if (self.replication_failed) return err;
                 if (self.replication_copy_active) {
@@ -375,14 +361,22 @@ pub const Session = struct {
                 if (self.status == .idle) self.finishSqlCursors(false);
                 if (self.mutation_ack_pending) self.diagnostic.set("40003", if (self.replication_administration) "replication command committed but acknowledgement failed; inspect slot state" else "mutation committed but its acknowledgement failed; do not replay this statement", self.diagnostic.transaction_id, false);
                 if (self.diagnostic.code != null) try self.sendDiagnostic('E', self.diagnostic, null) else try self.sendError(sqlstate(err), sqlMessage(err));
-                if (copied_sync and self.status == .idle) self.clearPortals();
                 if (tag == 'Q' or copied_sync) try self.ready();
             };
+            // An extended Execute can finish a transaction before Sync. Its
+            // portal owns the response until dispatch returns.
+            if (status_before_frame != .idle and self.status == .idle) {
+                self.finishIdleCycle();
+            } else if (self.rollback_portal_epoch) |epoch| {
+                var i = self.portals.count();
+                while (i != 0) {
+                    i -= 1;
+                    if (self.portals.values()[i].creation_epoch > epoch) self.removePortalAt(i);
+                }
+            }
+            self.rollback_portal_epoch = null;
             if (self.pool) |pool| if (self.slot.held) {
-                if (self.status == .idle and status_before_frame != .idle) {
-                    // Execute may finish an explicit transaction before Sync.
-                    pool.release(self.io, &self.slot);
-                } else pool.observeTransaction(self.io, &self.slot, self.status != .idle);
+                pool.observeTransaction(self.io, &self.slot, self.status != .idle);
             };
             try self.writer.flush();
             self.setDeadline(self.limits.idle_timeout_ms);
@@ -1562,9 +1556,10 @@ pub const Session = struct {
         if (try pool.tryAcquire(self.io, &self.slot)) return;
         const deadline = self.deadline_ns.load(.acquire);
         const queue_deadline = @min(deadline, std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, pool.wait_timeout_ms) * std.time.ns_per_ms);
-        // Give admission time to return a recoverable timeout on the wire.
-        // Restore the original statement deadline before executing any SQL.
-        self.setDeadline(pool.wait_timeout_ms +| self.limits.statement_timeout_ms);
+        // Bound the watchdog by the effective wait and one output deadline.
+        // A large configured queue timeout must not pin a failed response.
+        self.deadline_ns.store(@as(i64, @intCast(queue_deadline)) +| @as(i64, self.limits.statement_timeout_ms) * std.time.ns_per_ms, .release);
+        self.deadline_changed.set(self.io);
         try pool.wait(self.io, &self.slot, &self.cancel_requested, .{ .clock = .awake, .raw = .{ .nanoseconds = queue_deadline } });
         if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) {
             pool.release(self.io, &self.slot);
@@ -1648,7 +1643,6 @@ pub const Session = struct {
                     try self.acquireTransactionSlot();
                     if (try self.sessionCommand(arena.allocator(), statement)) {
                         if (self.status == .idle) {
-                            self.clearPortals();
                             self.finishSqlCursors(false);
                         }
                         try self.ready();
@@ -1659,13 +1653,11 @@ pub const Session = struct {
                         if (description.copy_in != null) {
                             try self.copyIn(arena.allocator(), description, &.{}, null);
                             self.copy_sync_received = false;
-                            if (self.status == .idle) self.clearPortals();
                             try self.ready();
                             return;
                         }
                     }
                     if (try self.simpleStream(statement)) {
-                        if (self.status == .idle) self.clearPortals();
                         try self.ready();
                         return;
                     }
@@ -1675,7 +1667,6 @@ pub const Session = struct {
                     self.finishDiscardAll();
                 }
                 if (self.status == .idle) {
-                    self.clearPortals();
                     self.finishSqlCursors(false);
                 }
                 try self.ready();
@@ -1936,7 +1927,6 @@ pub const Session = struct {
                         portal.failed = false;
                         if (self.copy_sync_received) {
                             self.copy_sync_received = false;
-                            if (self.status == .idle) self.clearPortals();
                             try self.ready();
                         }
                         return;
@@ -1997,7 +1987,6 @@ pub const Session = struct {
             'S' => {
                 try cursor.finish();
                 self.skip_until_sync = false;
-                if (self.status == .idle) self.clearPortals();
                 try self.ready();
             },
             'H' => {
@@ -3071,13 +3060,16 @@ pub const Session = struct {
         try self.message(tag, bytes);
     }
 
+    fn finishIdleCycle(self: *Session) void {
+        self.clearPortals();
+        if (self.pool) |pool| pool.release(self.io, &self.slot);
+    }
+
     fn ready(self: *Session) !void {
-        // ReadyForQuery covers simple queries, extended Sync, and Sync
-        // consumed inside COPY. Flush and PortalSuspended keep their slot.
-        if (self.status == .idle) {
-            if (self.pool) |pool| pool.release(self.io, &self.slot);
-        }
         try self.message('Z', &.{@backingInt(self.status)});
+        // Simple queries (including errors), Sync, and Sync consumed by COPY
+        // end an implicit transaction. Flush and PortalSuspended do not.
+        if (self.status == .idle) self.finishIdleCycle();
     }
 
     fn command(self: *Session, tag: []const u8) !void {
@@ -3297,6 +3289,37 @@ test "pgwire typed parameter failures retain actionable PostgreSQL SQLSTATEs" {
     try std.testing.expect(std.mem.indexOf(u8, sqlMessage(error.InvalidParameter), "InvalidParameter") == null);
     try std.testing.expectEqualStrings("42P08", sqlstate(error.ConflictingSqlParameterTypes));
     try std.testing.expectEqualStrings("40001", sqlstate(error.RowPolicyCatalogChanged));
+}
+
+test "pgwire transaction pool bounds error delivery after a full queue" {
+    const io = std.testing.io;
+    var pool: Pool = .{ .capacity = 1, .max_waiters = 0, .wait_timeout_ms = std.math.maxInt(u32) };
+    var owner: Pool.Slot = .{};
+    try std.testing.expect(try pool.tryAcquire(io, &owner));
+    defer pool.release(io, &owner);
+
+    var session: Session = .{
+        .alloc = std.testing.allocator,
+        .io = io,
+        .source = undefined,
+        .reader = undefined,
+        .writer = undefined,
+        .limits = .{ .statement_timeout_ms = 5000 },
+        .pool = &pool,
+    };
+    session.setDeadline(1000);
+    const original = session.deadline_ns.load(.acquire);
+    try std.testing.expectError(error.TransactionPoolFull, session.acquireTransactionSlot());
+    try std.testing.expect(session.deadline_ns.load(.acquire) <= original + 5000 * std.time.ns_per_ms);
+
+    // Capacity can become available between the initial check and enqueue.
+    // An expired request still receives the timeout and never owns the slot.
+    pool.release(io, &owner);
+    try std.testing.expectError(error.TransactionPoolTimeout, pool.wait(io, &session.slot, &session.cancel_requested, .{
+        .raw = .{ .nanoseconds = 0 },
+        .clock = .awake,
+    }));
+    try std.testing.expectEqual(@as(u16, 0), pool.used);
 }
 
 fn sqlstate(err: anyerror) []const u8 {
