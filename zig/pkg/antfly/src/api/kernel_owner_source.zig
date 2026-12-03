@@ -549,6 +549,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
+    /// True only when ordinary tables are served by a single local owner.
+    standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
     online_source_authority: @import("antfly_local_sources").storage_db_online_source_contract.Authority = .raft,
     /// Actual local data-process admission. The SQL connection issuer may be
@@ -9765,12 +9767,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .ptr = retained, .vtable = &.{ .invoke = RoutedGraphRead.invoke, .invoke_typed = RoutedGraphRead.invokeTyped, .release = RoutedGraphRead.close, .open_sql = RoutedGraphRead.openSql } };
         }
 
+        fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
+            if (self.frozen_proof) |proof| return .{ .certified = proof };
+            if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local)
+                return .standalone;
+            return error.SqlStatementSnapshotRequired;
+        }
+
         fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             return captureSnapshotWithGraphs(ptr, alloc, &.{});
         }
         fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const frozen_proof = self.frozen_proof orelse return error.SqlStatementSnapshotRequired;
+            const authority = try self.snapshotAuthority();
             try validate(self);
             const native = try self.native.captureSnapshotWithGraphs(alloc, indexes);
             errdefer native.deinit();
@@ -9787,7 +9796,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained_route.admission_deadline_ns = null;
             retained_route.admission_deadline_io = null;
             const snapshot = try alloc.create(RoutedStatementSnapshot);
-            snapshot.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = retained_route, .group = self.group, .table = name, .cancellation = null, .deadline_ns = null, .frozen_proof = frozen_proof };
+            snapshot.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = retained_route, .group = self.group, .table = name, .cancellation = null, .deadline_ns = null, .authority = authority };
             return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.openNative, .graph_page = RoutedStatementSnapshot.graphPage, .release = RoutedStatementSnapshot.close } };
         }
     };
@@ -9885,7 +9894,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         table: []u8,
         cancellation: ?@import("antfly_cancellation").CancellationToken,
         deadline_ns: ?u64,
-        frozen_proof: read_gate.ReadSafetyBarrier.FrozenProof,
+        authority: Authority,
+
+        const Authority = union(enum) { standalone, certified: read_gate.ReadSafetyBarrier.FrozenProof };
 
         fn check(self: *@This(), request: db_types.ScanOptions) !void {
             if (self.cancellation) |token| try token.check();
@@ -9896,10 +9907,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             var route = self.route;
             route.admission_deadline_ns = deadline;
             route.admission_cancellation = request.cancellation orelse .none;
+            // The owner lease pins the immutable local root. Recheck the
+            // catalog fence before each use so replacement invalidates it.
+            const proof = switch (self.authority) {
+                .standalone => return self.source.validateRoutedRead(self.alloc, route, self.group, self.table),
+                .certified => |proof| proof,
+            };
             if (route.route.execution == .native_local) {
                 try self.source.validateRoutedRead(self.alloc, route, self.group, self.table);
                 try self.source.validateNativeRoute(route);
-                try self.frozen_proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
+                try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
                 return;
             }
             const certify = self.source.read_safety_barrier.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
@@ -9919,12 +9936,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                const completed = certify(self.source.read_safety_barrier.ptr, self.group, self.frozen_proof.term, self.frozen_proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
+                const completed = certify(self.source.read_safety_barrier.ptr, self.group, proof.term, proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                try self.frozen_proof.validateRetained(completed);
+                try proof.validateRetained(completed);
                 return;
             }
         }
@@ -9988,7 +10005,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const fence = (try tryStatementReadFenceRouted(ptr, alloc, scoped, group, table, opts, consistency)) orelse return error.Backpressured;
         defer fence.deinit();
         const held: *RetainedStatementFence = @ptrCast(@alignCast(fence.ptr));
-        const frozen_proof = held.frozen_proof orelse return error.SqlStatementSnapshotRequired;
+        const authority = try held.snapshotAuthority();
         const native = try held.native.captureSnapshot(alloc);
         errdefer native.deinit();
         try RetainedStatementFence.validate(held);
@@ -9997,7 +10014,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const name = try alloc.dupe(u8, table);
         errdefer alloc.free(name);
         const snapshot = try alloc.create(RoutedStatementSnapshot);
-        snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .frozen_proof = frozen_proof };
+        snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .authority = authority };
         return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.open, .open_guarded = RoutedStatementSnapshot.openGuarded, .close = RoutedStatementSnapshot.close } };
     }
 

@@ -120,6 +120,22 @@ try {
     .execute(async (tx) => {
       assert.equal((await tx.selectFrom("kysely_people").select("id").execute()).length, 2);
     });
+  // A retained cut must survive a different connection publishing a new row.
+  const endSnapshot = new Error("roll back the snapshot reader");
+  await assert.rejects(
+    db.transaction().setIsolationLevel("serializable").execute(async (tx) => {
+      const rows = () => tx.selectFrom("kysely_people").select("id").orderBy("id").execute();
+      const before = await rows();
+      await second.insertInto("kysely_people").values({ id: "after_snapshot" }).execute();
+      assert.deepEqual(await rows(), before);
+      throw endSnapshot;
+    }),
+    (error) => error === endSnapshot
+  );
+  assert.equal(
+    (await db.deleteFrom("kysely_people").where("id", "=", "after_snapshot").executeTakeFirst()).numDeletedRows,
+    1n
+  );
   await assert.rejects(
     db
       .transaction()
