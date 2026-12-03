@@ -6507,6 +6507,8 @@ fn tryRunLiveWholeModelExecutorGenerate(
     encoded_prompt_at: std.Io.Timestamp,
 ) !bool {
     if (!liveWholeModelExecutorRequested(opts, gpt_config)) return false;
+    // Formatted streaming uses the generation pipeline's public-channel projection.
+    if (opts.stream and !opts.raw_prompt) return false;
     if (generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) return false;
     if (config.draft_model != null or config.speculation_requested) return false;
     if (opts.image_count > 0 or opts.audio_count > 0 or opts.video_path != null) return false;
@@ -6643,6 +6645,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const finished_prefill_at = std.Io.Timestamp.now(io, .awake);
     defer output.deinit(allocator);
 
+    var streamed_bytes: usize = 0;
     var generated: usize = 0;
     var first_token_at: ?std.Io.Timestamp = null;
     while (generated < max_tokens) {
@@ -6689,6 +6692,17 @@ fn tryRunLiveWholeModelExecutorGenerate(
         try all_token_ids.append(allocator, next_token_i64);
         generated += 1;
         if (generated == 1) first_token_at = std.Io.Timestamp.now(io, .awake);
+        if (opts.stream) {
+            const decoded = try tokenizer.decode(allocator, generated_token_ids.items);
+            defer allocator.free(decoded);
+            // Byte-fallback tokens can complete a UTF-8 character on the next
+            // step. Keep the undecided suffix until the tokenizer resolves it.
+            const end = stableRawStreamEnd(decoded, streamed_bytes);
+            if (end > streamed_bytes) {
+                try std.Io.File.stdout().writeStreamingAll(io, decoded[streamed_bytes..end]);
+                streamed_bytes = end;
+            }
+        }
 
         if (liveWholeModelShouldStopOnEos(gpt_config, config.ignore_eos, next_token_i32)) {
             finish_reason = "stop";
@@ -6723,7 +6737,12 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const total_ms = durationMillis(started_at, finished_generate_at);
     const decode_ms = durationMillis(finished_prefill_at, finished_generate_at);
     const first_token_value_at = first_token_at orelse finished_generate_at;
-    print("{s}\n", .{result_text});
+    if (opts.stream) {
+        try std.Io.File.stdout().writeStreamingAll(io, result_text[@min(streamed_bytes, result_text.len)..]);
+        try std.Io.File.stdout().writeStreamingAll(io, "\n");
+    } else {
+        print("{s}\n", .{result_text});
+    }
     if (opts.print_token_ids) {
         print("token_ids:", .{});
         for (result_token_ids) |id| print(" {d}", .{id});
@@ -7056,6 +7075,27 @@ fn tryRunLiveWholeModelExecutorGenerate(
         );
     }
     return true;
+}
+
+fn stableRawStreamEnd(decoded: []const u8, emitted: usize) usize {
+    var at = @min(emitted, decoded.len);
+    while (at < decoded.len) {
+        const len = std.unicode.utf8ByteSequenceLength(decoded[at]) catch break;
+        if (len > decoded.len - at or !std.unicode.utf8ValidateSlice(decoded[at..][0..len])) break;
+        at += len;
+    }
+    // SentencePiece represents an incomplete byte run with U+FFFD. Adjacent
+    // replacement characters can all belong to that unfinished run.
+    while (at >= emitted + 3 and std.mem.eql(u8, decoded[at - 3 .. at], "�")) at -= 3;
+    return at;
+}
+
+test "raw streaming retains incomplete tokenizer bytes and emits their completed character once" {
+    try std.testing.expectEqual(@as(usize, 3), stableRawStreamEnd("LSM", 0));
+    try std.testing.expectEqual(@as(usize, 3), stableRawStreamEnd("LSM��", 3));
+    try std.testing.expectEqual(@as(usize, 3), stableRawStreamEnd("LSM\xe2\x82", 3));
+    try std.testing.expectEqual(@as(usize, 6), stableRawStreamEnd("LSM€", 3));
+    try std.testing.expectEqual(@as(usize, 7), stableRawStreamEnd("LSM�!", 3));
 }
 
 const CliStreamPrinter = struct {
