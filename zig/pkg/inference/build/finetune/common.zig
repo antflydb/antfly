@@ -201,6 +201,7 @@ pub fn addCommand(ctx: Context, spec: CommandSpec) Command {
 
 fn configureCommand(ctx: Context, spec: CommandSpec, exe: *std.Build.Step.Compile) void {
     const b = ctx.b;
+    if (spec.assets == null) addExecutionImports(ctx, exe.root_module);
     addImports(ctx, exe.root_module, spec.imports, ctx.pjrt_mod);
     if (spec.assets) |owner| exe.root_module.addImport("inference_finetune_assets", @import("assets.zig").create(.{
         .b = b,
@@ -212,7 +213,6 @@ fn configureCommand(ctx: Context, spec: CommandSpec, exe: *std.Build.Step.Compil
         .jinja = ctx.jinja_mod,
         .platform = ctx.antfly_platform_mod,
         .runtime_abi = ctx.runtime_abi_mod,
-        .document_runs = ctx.document_runs_mod,
     }));
     configureNative(ctx, exe, spec.native_link, spec.imports);
     if (spec.release_metadata) {
@@ -279,9 +279,7 @@ pub fn addCommandChecks(ctx: Context, specs: []const CommandSpec) *std.Build.Ste
             // Commands keep their declared imports even when their link-compatible
             // checks share an executable. A union of imports would mask missing
             // dependency declarations in standalone commands.
-            module.addImport("antfly_tile", ctx.tile_mod);
-            module.addImport("antfly_runtime_abi", ctx.runtime_abi_mod);
-            module.addImport("antfly_document_runs", ctx.document_runs_mod);
+            if (command.assets == null) addExecutionImports(ctx, module);
             for (command.imports) |dependency| {
                 const name = @tagName(dependency);
                 if (!check.root_module.import_table.contains(name))
@@ -319,6 +317,7 @@ pub fn sharedTests(ctx: Context, specs: []const TestSpec) *std.Build.Step.Compil
         .root_module = root,
         .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
     });
+    addExecutionImports(ctx, root);
     root.addImport("antfly_platform", ctx.antfly_platform_mod);
     for (specs) |spec| {
         if (spec.covered_by_inference or spec.isolated) continue;
@@ -352,6 +351,7 @@ pub fn addTest(ctx: Context, spec: TestSpec) *std.Build.Step {
             .mode = .simple,
         },
     });
+    addExecutionImports(ctx, test_exe.root_module);
     addImports(ctx, test_exe.root_module, spec.imports, ctx.qualification_pjrt_mod);
     if (!containsImport(spec.imports, .antfly_platform))
         test_exe.root_module.addImport("antfly_platform", ctx.antfly_platform_mod);
@@ -365,10 +365,13 @@ pub fn addTest(ctx: Context, spec: TestSpec) *std.Build.Step {
     return step;
 }
 
-fn addImports(ctx: Context, module: *std.Build.Module, imports: []const Import, pjrt: ?*std.Build.Module) void {
+fn addExecutionImports(ctx: Context, module: *std.Build.Module) void {
     module.addImport("antfly_tile", ctx.tile_mod);
     module.addImport("antfly_runtime_abi", ctx.runtime_abi_mod);
     module.addImport("antfly_document_runs", ctx.document_runs_mod);
+}
+
+fn addImports(ctx: Context, module: *std.Build.Module, imports: []const Import, pjrt: ?*std.Build.Module) void {
     for (imports) |import| {
         const dependency = if (import == .pjrt) (pjrt orelse continue) else ctx.moduleFor(import);
         module.addImport(@tagName(import), dependency);

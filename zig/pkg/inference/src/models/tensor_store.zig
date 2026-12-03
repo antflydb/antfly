@@ -207,7 +207,7 @@ pub const TensorStore = struct {
                 break :alias try owner.source.reader.mappedF32Bytes(name);
             } else if (self.vtable == &ShardedSafetensorsStore.vtable) alias: {
                 const owner: *ShardedSafetensorsStore = @ptrCast(@alignCast(self.ptr));
-                const resolved = try owner.source.findTensorMeta(name);
+                const resolved = try owner.source.reader.findTensorMeta(name);
                 break :alias try resolved.reader.mappedF32Bytes(name);
             } else 0;
             result.mapped_f32_alias_bytes = std.math.add(usize, result.mapped_f32_alias_bytes, aliased) catch return error.ResourceLimitExceeded;
@@ -411,8 +411,8 @@ pub const TensorStore = struct {
             break :blk &store.source.reader;
         } else if (self.vtable == &ShardedSafetensorsStore.vtable) blk: {
             const store: *const ShardedSafetensorsStore = @ptrCast(@alignCast(self.ptr));
-            const shard = store.source.index.weight_map.get(ref.name) orelse return error.TensorNotFound;
-            break :blk store.source.readers.get(shard) orelse return error.NativeTypedShardNotOpened;
+            const shard = store.source.reader.index.weight_map.get(ref.name) orelse return error.TensorNotFound;
+            break :blk store.source.reader.readers.get(shard) orelse return error.NativeTypedShardNotOpened;
         } else return null;
         const meta = reader.header.tensors.get(ref.name) orelse return error.TensorNotFound;
         if (meta.encoding != .dense or (meta.dtype != .f32 and meta.dtype != .bf16 and meta.dtype != .f16)) return null;
@@ -606,7 +606,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn visitStorageSpansImpl(self: *ShardedSafetensorsStore, visitor: StorageVisitor) !void {
-        var readers = self.source.readers.valueIterator();
+        var readers = self.source.reader.readers.valueIterator();
         while (readers.next()) |reader| try visitSafetensorsStorage(reader.*, visitor);
     }
 
@@ -619,7 +619,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn describeTensorImpl(self: *ShardedSafetensorsStore, allocator: std.mem.Allocator, name: []const u8) !LazyTensorRef {
-        const resolved = try self.source.findTensorMeta(name);
+        const resolved = try self.source.reader.findTensorMeta(name);
         return .{
             .name = try allocator.dupe(u8, name),
             .byte_len = @intCast(resolved.meta.data_end - resolved.meta.data_start),
@@ -628,8 +628,8 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn describeTensorRangeImpl(self: *ShardedSafetensorsStore, allocator: std.mem.Allocator, name: []const u8) !?TensorRangeRef {
-        const resolved = try self.source.findTensorMetaWithShard(name);
-        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.source.model_dir, resolved.shard_name });
+        const resolved = try self.source.reader.findTensorMetaWithShard(name);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.source.reader.model_dir, resolved.shard_name });
         errdefer allocator.free(path);
         return .{
             .name = name,
@@ -643,7 +643,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn loadTensorRefImpl(self: *ShardedSafetensorsStore, tensor_ref: *const LazyTensorRef) !weight_source_mod.LoadedWeight {
-        const resolved = try self.source.findTensorMeta(tensor_ref.name);
+        const resolved = try self.source.reader.findTensorMeta(tensor_ref.name);
         return .{
             .tensor = try resolved.reader.readTensor(tensor_ref.name),
             .quantized = false,
@@ -659,7 +659,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn deinitSelf(self: *ShardedSafetensorsStore) void {
-        const allocator = self.source.allocator;
+        const allocator = self.source.reader.allocator;
         self.source.weightSource().deinit();
         allocator.destroy(self);
     }
@@ -687,27 +687,18 @@ pub const GgufStore = struct {
     };
 
     pub fn initAbsolute(allocator: std.mem.Allocator, path: []const u8) !*GgufStore {
+        if (comptime builtin.os.tag == .freestanding) return error.UnsupportedOnFreestanding;
         const self = try allocator.create(GgufStore);
         errdefer allocator.destroy(self);
 
-        var mmap_region = try c_file.MmapRegion.init(allocator, path);
-        errdefer mmap_region.deinit();
-
-        var parsed = try gguf_mod.format.parse(allocator, mmap_region.data);
-        errdefer parsed.deinit(allocator);
-        try gguf_mod.format.validateTensorDataRanges(&parsed, mmap_region.data.len);
-
-        // Mark the tensor data region as random-access to prevent kernel
-        // readahead from faulting the entire file into RAM. Header/metadata
-        // was already read sequentially by parse().
-        mmap_region.adviseSequentialPrefix(parsed.data_region_offset);
-
+        var mapped = try @import("mapped_gguf.zig").MappedGguf.open(allocator, path);
+        errdefer mapped.deinit(allocator);
         self.* = .{
             .allocator = allocator,
             .path = try allocator.dupe(u8, path),
-            .mmap_region = mmap_region,
+            .mmap_region = mapped.region,
             .owned_bytes = null,
-            .parsed = parsed,
+            .parsed = mapped.parsed,
         };
         return self;
     }
