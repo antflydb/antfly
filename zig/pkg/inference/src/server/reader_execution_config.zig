@@ -216,10 +216,11 @@ pub fn Features(comptime Hooks: type) type {
         }
 
         pub fn resolve(cfg: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind) @This() {
-            return resolveWithPolicy(cfg, backend, Hooks.cudaLightOnBatchProfileEnabled(), Hooks.effectiveLightOnReadRows());
+            // Device-specific workspace needs a capability from the loaded session.
+            return resolveWithPolicy(cfg, backend, Hooks.cudaLightOnBatchProfileEnabled(), Hooks.effectiveLightOnReadRows(), false);
         }
 
-        pub fn resolveWithPolicy(cfg: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind, cuda_requested: bool, rows: usize) @This() {
+        pub fn resolveWithPolicy(cfg: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind, cuda_requested: bool, rows: usize, device_verifies_pairs: bool) @This() {
             const profile = selectProfile(cfg, backend, cuda_requested, metal_runtime.appleSimdgroupDeviceDefault(), metal_runtime.lightOnThroughputProfileEnabled());
             // Profiling and concurrent planned dispatch do not share the
             // selected frame/lifetime contract. Fall back as one complete mode.
@@ -238,7 +239,7 @@ pub fn Features(comptime Hooks: type) type {
                 // batches remain an explicit, separately qualified override.
                 result.vision_batch_items = 1;
                 result = result.withCudaTokenBurstOverride(platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_GPU_TOKEN_BURST", result.gpu_token_burst), platform.env.getenv("ANTFLY_LIGHTONOCR3_GPU_TOKEN_BURST_WIDTH"));
-                result.verify_greedy_pair = result.gpu_token_burst and result.shared_decoder_scratch and result.scheduling_rows >= 2 and
+                result.verify_greedy_pair = device_verifies_pairs and result.gpu_token_burst and result.shared_decoder_scratch and result.scheduling_rows >= 2 and
                     platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR") and
                     @import("../execution/decoder_routes.zig").supportsCudaVerifiedGreedyPair(&cfg);
                 result = result.withDecodeStreakOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_PREFILL_DECODE_STREAK"));
@@ -542,12 +543,13 @@ test "LightOnOCR3 configured execution selects CUDA reader profile without envir
     for ([_][]const u8{ @embedFile("../models/testdata/lightonocr3/config.json"), @embedFile("../models/testdata/lightonocr3/config-4b.json") }) |json| {
         var cfg = try gpt_model_mod.parseConfig(std.testing.allocator, json);
         cfg.qwen35_device_only_state = true;
-        const enabled = F.resolveWithPolicy(cfg, .cuda, true, 2);
+        const enabled = F.resolveWithPolicy(cfg, .cuda, true, 2, false);
+        try std.testing.expect(!enabled.verify_greedy_pair);
         try std.testing.expect(enabled.prepared);
         try std.testing.expectEqual(@as(u16, 2), enabled.scheduling_rows);
         try std.testing.expectEqual(@as(u8, 1), enabled.vision_batch_items);
-        try std.testing.expect(!F.resolveWithPolicy(cfg, .cuda, false, 2).prepared);
+        try std.testing.expect(!F.resolveWithPolicy(cfg, .cuda, false, 2, false).prepared);
         cfg.qwen35_device_only_state = false;
-        try std.testing.expect(!F.resolveWithPolicy(cfg, .cuda, true, 2).prepared);
+        try std.testing.expect(!F.resolveWithPolicy(cfg, .cuda, true, 2, false).prepared);
     }
 }

@@ -4926,14 +4926,20 @@ pub const CudaCompute = struct {
         return self;
     }
 
+    pub fn supportsVerifiedGreedyPair(self: *const CudaCompute) bool {
+        if (comptime !cuda_enabled) return false;
+        return self.supportsRaggedRecurrent() and self.lighton_attention_enabled and
+            self.lighton_batched_kv_write_enabled and self.lighton_fused_gdn_decode_enabled and
+            self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+            @import("paged_attention_bf16.zig").packetSupported(self.ctx.info.compute_major, self.ctx.info.driver_version) and !cudaForceHostGqaAttention();
+    }
+
     pub fn verifiedPairAttentionAvailable(cb: *const ops.ComputeBackend, storage: *kv_storage_runtime.KvStorageRuntime) bool {
         if (comptime !cuda_enabled) return false;
         const self = denseDecoderCompute(cb) orelse return false;
         const config = storage.storage.config;
-        if (!self.lighton_attention_enabled or !self.lighton_batched_kv_write_enabled or self.bounded_decode_graph.active or
-            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or cudaForceHostGqaAttention() or
-            self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
-            !@import("paged_attention_bf16.zig").packetSupported(self.ctx.info.compute_major, self.ctx.info.driver_version) or
+        if (!self.supportsVerifiedGreedyPair() or self.bounded_decode_graph.active or
+            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
             config.page_size_tokens != 16 or config.num_kv_heads != 2 or config.head_dim != 256 or
             !config.usesDefaultValueWidths()) return false;
         const owner = lightOnGraphKvBacking(cb, storage) orelse return false;
@@ -6199,8 +6205,12 @@ pub const CudaCompute = struct {
         if (comptime !cuda_enabled) return false;
         if (cb.kind() != .cuda) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.lighton_ragged_recurrent_enabled and self.lighton_recurrent_batch_enabled and
-            self.capability_profile == .lightonocr3 and self.lazy_host_store == null and !self.resident_training_cache;
+        return self.supportsRaggedRecurrent();
+    }
+
+    fn supportsRaggedRecurrent(self: *const CudaCompute) bool {
+        return self.capability_profile == .lightonocr3 and self.lazy_host_store == null and !self.resident_training_cache and
+            self.lighton_ragged_recurrent_enabled and self.lighton_recurrent_batch_enabled;
     }
 
     /// Compact query rows and independent per-page initialization. A declined
@@ -26411,6 +26421,30 @@ test "GLiNER BF16 optional fused kernels decline unsupported precision" {
     try std.testing.expect((try linearGelu(&compute, ct, ct, ct, 128, 64, 64)) == null);
     try std.testing.expect((try linearAdd(&compute, ct, ct, ct, ct, 128, 64, 64)) == null);
     try std.testing.expect((try linearRelu(&compute, ct, ct, ct, 128, 64, 64)) == null);
+}
+
+test "verified pair capability declines before reader admission on unqualified devices" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute: CudaCompute = undefined;
+    compute.capability_profile = .lightonocr3;
+    compute.lazy_host_store = null;
+    compute.resident_training_cache = false;
+    compute.lighton_attention_enabled = true;
+    compute.lighton_batched_kv_write_enabled = true;
+    compute.lighton_ragged_recurrent_enabled = true;
+    compute.lighton_recurrent_batch_enabled = true;
+    compute.lighton_fused_gdn_decode_enabled = true;
+    compute.ctx.info.driver_version = 13000;
+    for ([_][2]i32{ .{ 8, 0 }, .{ 8, 9 }, .{ 12, 0 }, .{ 12, 1 } }) |sm| {
+        compute.ctx.info.compute_major = sm[0];
+        compute.ctx.info.compute_minor = sm[1];
+        try std.testing.expectEqual(sm[0] == 12 and sm[1] == 1 and !cudaForceHostGqaAttention(), compute.supportsVerifiedGreedyPair());
+    }
+    compute.ctx.info.driver_version = 12090;
+    try std.testing.expect(!compute.supportsVerifiedGreedyPair());
+    compute.ctx.info.driver_version = 13000;
+    compute.lighton_fused_gdn_decode_enabled = false;
+    try std.testing.expect(!compute.supportsVerifiedGreedyPair());
 }
 
 test "CUDA biased dense linear dtype gate accepts resident BF16 weights" {

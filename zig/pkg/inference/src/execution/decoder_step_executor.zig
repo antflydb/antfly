@@ -596,7 +596,7 @@ pub const Executor = struct {
         const storage = items[0].state.kv_storage orelse return null;
         const manager = items[0].state.kv_manager orelse return null;
         const kv_lock = items[0].state.kv_lock orelse return null;
-        if (!C.verifiedPairAttentionAvailable(cb, storage) or !C.lightOnRaggedCoreEnabled(cb)) return null;
+        if (!C.verifiedPairAttentionAvailable(cb, storage)) return null;
         var proposals: [capacity]?u32 = undefined;
         var proposal_count: usize = 0;
         var ids: [capacity * 2]i64 = undefined;

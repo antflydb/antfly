@@ -10445,7 +10445,7 @@ pub const Node = struct {
         // Compressed layouts use the ordinary paged decoder on the same device.
         const Features = LightOnStreamContext.ExecutionFeatures;
         var features = if (kv_dtype == .f16)
-            Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows())
+            Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows(), backend == .cuda and model.session.executionCapabilities().verified_greedy_pair)
         else
             Features.forProfile(.conservative, cfg, self.lightOnReaderRows());
         const prepared_decode = features.prepared;
@@ -58792,7 +58792,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             const estimate = try runtime.tier.memory.estimateGptGeneration(.cuda, dtype, cfg, prefix_tokens, tokens_per_page, prefix_tokens);
             const amounts = try runtime.tier.memory.AdmissionAmounts.fromEstimate(estimate);
             // Use the actual resolved production cadence for both profiles.
-            const features = Context.ExecutionFeatures.resolveWithPolicy(cfg, .cuda, true, 2);
+            const features = Context.ExecutionFeatures.resolveWithPolicy(cfg, .cuda, true, 2, model.session.executionCapabilities().verified_greedy_pair);
             var factory = Context.Factory{ .node = &node, .model = &model, .cfg = cfg, .limits = limits, .physical_rows_limit = 2, .cuda_batch_enabled = true, .features = features, .control = .{ .native_call_policy = .in_process, .deadline_ns = platform.time.monotonicNs() + 60 * std.time.ns_per_s }, .creator_page = .{ .amounts = amounts, .peak = null, .host_peak = 0 } };
             // Two actual sequences; room for one joining, not-yet-executed PAGE.
             try factory.describeKv(prefix_tokens, tokens_per_page, 4, dtype);
