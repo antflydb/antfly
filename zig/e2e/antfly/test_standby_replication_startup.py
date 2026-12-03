@@ -96,9 +96,9 @@ def _exercise_delayed_replication(ha_cluster, monkeypatch, *, withhold_write_ack
                 timeout=10,
             )
             self.send_response(response.status_code)
-            self.send_header(
-                "Content-Type", response.headers.get("Content-Type", "application/json")
-            )
+            content_type = response.headers.get("Content-Type", "application/json")
+            if "\r" not in content_type and "\n" not in content_type:
+                self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(response.content)))
             self.send_header("Connection", "close")
             self.end_headers()

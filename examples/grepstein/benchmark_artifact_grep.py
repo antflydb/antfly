@@ -84,10 +84,9 @@ class TrafficMeter:
                     meter.sent += len(data)
                     meter.received += len(body)
                 self.send_response(response.status_code)
-                self.send_header(
-                    "Content-Type",
-                    response.headers.get("Content-Type", "application/json"),
-                )
+                content_type = response.headers.get("Content-Type", "application/json")
+                if "\r" not in content_type and "\n" not in content_type:
+                    self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

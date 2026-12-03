@@ -236,7 +236,9 @@ def privacy_provider(request):
                             "end": len(text[: match.end()].encode()),
                             "score": 1.0,
                         }
-                        for match in re.finditer(r"[\w.+-]+@[\w.-]+\.[A-Za-z]+", text)
+                        for match in re.finditer(
+                            r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]+", text
+                        )
                     ],
                 }
                 if "id" in item:

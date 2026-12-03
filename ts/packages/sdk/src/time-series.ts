@@ -74,13 +74,15 @@ export function fixedDurationNanoseconds(text: string): bigint {
   };
   let total = 0n;
   let end = 0;
-  for (const match of text.matchAll(/(\d+)(ns|us|ms|s|m|h|d|w)/g)) {
+  for (const match of text.matchAll(/(\d+)(ns|us|ms|s|m|h|d|w)/gy)) {
     if (match.index !== end) throw new TypeError("Invalid fixed duration");
     const amount = match[1],
       suffix = match[2];
     if (amount === undefined || suffix === undefined || units[suffix] === undefined)
       throw new TypeError("Invalid fixed duration");
-    total += BigInt(amount) * units[suffix];
+    const digits = amount.replace(/^0+/, "");
+    if (digits.length > 20) throw new TypeError("Fixed duration exceeds uint64 range");
+    total += BigInt(digits) * units[suffix];
     end += match[0].length;
   }
   if (end !== text.length || total <= 0n || total > 18_446_744_073_709_551_615n)
