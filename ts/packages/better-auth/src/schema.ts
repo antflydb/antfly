@@ -139,8 +139,8 @@ export async function checkAuthSchema(
   return issues;
 }
 async function executeSchema(db: AuthDatabase, sql: string) {
-  const result = db.executeSchemaStatement
-    ? await db.executeSchemaStatement(sql)
+  const result = db.executeStatement
+    ? await db.executeStatement(sql)
     : await executeSessionStatement(db, sql);
   if (
     result.mutationOutcome === "committed_pending" &&
