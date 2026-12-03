@@ -2039,6 +2039,41 @@ test "opaque storage context owns Lite system namespaces auth and table owners" 
     try std.testing.expectEqualStrings("{\"epoch\":2}", try read.get("catalog"));
     read.abort();
 
+    {
+        const Store = @import("antfly_local_sources").storage_backend_erased.Store;
+        const namespace = "system/api-transaction-sessions";
+        var first = try context.serializedSystemStore(std.testing.allocator, namespace);
+        defer first.deinit();
+        var second = try context.serializedSystemStore(std.testing.allocator, namespace);
+        defer second.deinit();
+
+        var seed = try first.beginWrite();
+        try seed.put("counter", &.{0});
+        try seed.commit();
+        var discarded = try second.beginWrite();
+        try discarded.put("counter", &.{100});
+        discarded.abort();
+
+        const Increment = struct {
+            fn run(store: *Store) !void {
+                for (0..8) |_| {
+                    var txn = try store.beginWrite();
+                    errdefer txn.abort();
+                    const value = (try txn.get("counter"))[0];
+                    try txn.put("counter", &.{value + 1});
+                    try txn.commit();
+                }
+            }
+        };
+        var writer = try std.testing.io.concurrent(Increment.run, .{&first});
+        defer _ = writer.cancel(std.testing.io) catch {};
+        try Increment.run(&second);
+        try writer.await(std.testing.io);
+        var observed = try first.beginRead();
+        defer observed.abort();
+        try std.testing.expectEqualSlices(u8, &.{16}, try observed.get("counter"));
+    }
+
     var auth_users = try context.systemStore(std.testing.allocator, "system/auth-users");
     var users = try client.singleNamespaceStore(
         std.testing.allocator,

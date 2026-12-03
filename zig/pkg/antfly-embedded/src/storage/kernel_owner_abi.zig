@@ -2195,6 +2195,7 @@ pub extern fn antfly_storage_system_store_close(store: ?*anyopaque) callconv(.c)
 pub extern fn antfly_storage_system_store_sync(store: ?*anyopaque, force: u8) callconv(.c) Status;
 pub extern fn antfly_storage_system_store_begin_read(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_system_store_begin_current_scan(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_storage_system_store_enable_serialized_writes(store: ?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_system_store_begin_write(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_system_read_get(txn: ?*anyopaque, key: BorrowedBytes, out_value: *BorrowedBytes) callconv(.c) Status;
 pub extern fn antfly_storage_system_read_open_cursor(txn: ?*anyopaque, out_cursor: *?*anyopaque) callconv(.c) Status;

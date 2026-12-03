@@ -7847,7 +7847,7 @@ pub fn runFromIterator(
     var kernel_restore_job_backend: ?antfly.storage_backend_erased.Store = null;
     if (comptime control_only_storage_sources) {
         if (lite_path != null) {
-            kernel_session_backend = try storage_kernel_context.systemStore(alloc, "system/api-transaction-sessions");
+            kernel_session_backend = try storage_kernel_context.serializedSystemStore(alloc, "system/api-transaction-sessions");
             kernel_restore_job_backend = try storage_kernel_context.systemStore(alloc, "system/api-restore-jobs");
         }
     }

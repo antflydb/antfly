@@ -278,6 +278,7 @@ pub const StorageOwnerContext = struct {
 };
 
 pub const SystemStoreHandle = struct {
+    serialized_write_gate: ?*std.atomic.Mutex = null,
     store: *antfly.storage_backend_erased.Store,
     context: *StorageOwnerContext,
     refs: std.atomic.Value(usize) = .init(1),
@@ -1496,13 +1497,25 @@ pub fn storageSystemStoreBeginCurrentScan(
     return .ok;
 }
 
+pub fn storageSystemStoreEnableSerializedWrites(store_ptr: ?*anyopaque) callconv(.c) kernel_owner_abi.Status {
+    const handle = asSystemStore(store_ptr) orelse return .invalid_argument;
+    switch (handle.store.writeSerialization()) {
+        .intrinsic => {},
+        .gate => |gate| handle.serialized_write_gate = gate,
+        .unsupported => return storageOwnerStatusFromError(error.UnsupportedOperation),
+    }
+    return .ok;
+}
+
 pub fn storageSystemStoreBeginWrite(
     store_ptr: ?*anyopaque,
     out_txn: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
     out_txn.* = null;
     const handle = asSystemStore(store_ptr) orelse return .invalid_argument;
-    const txn = handle.store.beginWrite() catch |err| return storageOwnerStatusFromError(err);
+    var view = handle.store.*;
+    if (handle.serialized_write_gate) |gate| view.write_gate = gate;
+    const txn = view.beginWrite() catch |err| return storageOwnerStatusFromError(err);
     const wrapper = handle.context.alloc.create(SystemWriteTxnHandle) catch {
         var owned = txn;
         owned.abort();

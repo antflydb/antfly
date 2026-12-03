@@ -43,6 +43,13 @@ pub fn open(
     };
 }
 
+/// Negotiate before sharing this handle. The storage owner acquires and
+/// releases its backend's gate across beginWrite and commit/abort.
+pub fn enableSerializedWrites(store: *backend.Store) !void {
+    try statusToError(abi.antfly_storage_system_store_enable_serialized_writes(try nativeHandle(store)));
+    store.write_serialization = .intrinsic;
+}
+
 const store_vtable = backend.Store.VTable{
     .deinit = storeDeinit,
     .capabilities = storeCapabilities,
