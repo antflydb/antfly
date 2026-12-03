@@ -26,7 +26,8 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 92 requires native batch decoders to preserve commit prerequisites.
 // Version 93 adds capture-only direct preparation and immutable effect replay.
 // The high bit distinguishes the v0.3.x owner layout from main.
-pub const abi_version: u32 = 0x8000_0061;
+/// A repair owner reports when another bounded slice is runnable.
+pub const abi_version: u32 = 0x8000_0062;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1341,6 +1342,7 @@ pub const ReconcileResult = extern struct {
     repair_paused: u64 = 0,
     repair_busy: u64 = 0,
     repair_disk_waits: u64 = 0,
+    repair_continuation: u64 = 0,
     next_retry_at_ms: u64 = 0,
     restore_repair_attempted: u64 = 0,
     restore_repair_progressed: u64 = 0,

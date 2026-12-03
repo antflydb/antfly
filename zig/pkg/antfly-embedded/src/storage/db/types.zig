@@ -4553,6 +4553,8 @@ pub const OrderedApplyReceipt = struct {
 };
 
 pub const ArtifactRepairResult = struct {
+    /// Owner-local scheduling evidence. A filtered scan can advance without emitting a row.
+    snapshot_cursor_advanced: bool = false,
     scanned: u64 = 0,
     groups_scanned: u64 = 0,
     reprocessed: u64 = 0,
