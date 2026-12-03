@@ -1249,6 +1249,68 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
     unsigned int q_base = (b * q_seq_len + qi) * q_hidden + head * head_dim;
     bool cache_scores = kv_seq_len <= score_cache_limit;
     float scale = rsqrtf((float)head_dim);
+    // A warp owns one key. Fold the high dimensions in the same order as the
+    // original block-wide tree, then retain key order for the value and denominator.
+    extern __shared__ float parallel_scores[];
+    unsigned int parallel_score_bytes;
+    asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(parallel_score_bytes));
+    if (parallel_score_bytes != 0u) {
+        unsigned int key_start = 0u, key_end = 0u;
+{{visible_key_window}}
+        const unsigned int warp_lane = lane & 31u;
+        for (unsigned int ki = key_start + (lane >> 5u); ki < key_end; ki += blockDim.x >> 5u) {
+            const unsigned int physical = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            float score = neg_inf;
+            if (physical != 0xffffffffu) {
+                const half* key = reinterpret_cast<const half*>(k + tq_row_offset(physical, key_row_bytes)) + kv_head * head_dim;
+                float part[8];
+#pragma unroll
+                for (unsigned int i = 0u; i < 8u; ++i) {
+                    const unsigned int d = warp_lane + 32u * i;
+                    part[i] = __fmul_rn(q[q_base + d], __half2float(key[d]));
+                    if (head_dim == 512u) {
+                        part[i] += __fmul_rn(q[q_base + d + 256u], __half2float(key[d + 256u]));
+                    }
+                }
+#pragma unroll
+                for (unsigned int i = 0u; i < 4u; ++i) part[i] += part[i + 4u];
+                part[0] += part[2];
+                part[1] += part[3];
+                float sum = part[0] + part[1];
+#pragma unroll
+                for (unsigned int offset = 16u; offset > 0u; offset >>= 1u)
+                    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+                score = sum * scale;
+            }
+            if (warp_lane == 0u) parallel_scores[ki] = score;
+        }
+        __syncthreads();
+        if (lane == 0u) {
+            float maximum = neg_inf;
+            for (unsigned int ki = key_start; ki < key_end; ++ki) maximum = fmaxf(maximum, parallel_scores[ki]);
+            shared_max_score = maximum;
+        }
+        __syncthreads();
+        for (unsigned int ki = key_start + lane; ki < key_end; ki += blockDim.x) {
+            float score = parallel_scores[ki];
+            parallel_scores[ki] = score > neg_inf * 0.5f ? expf(score - shared_max_score) : 0.0f;
+        }
+        __syncthreads();
+        float acc = 0.0f, denom = 0.0f;
+        for (unsigned int ki = key_start; ki < key_end; ++ki) {
+            const unsigned int physical = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            const float weight = parallel_scores[ki];
+            if (lane == 0u) denom += weight;
+            if (physical != 0xffffffffu) {
+                const half* value = reinterpret_cast<const half*>(v + tq_row_offset(physical, value_row_bytes)) + kv_head * head_dim;
+                acc += weight * __half2float(value[lane]);
+            }
+        }
+        if (lane == 0u) shared_denom = denom;
+        __syncthreads();
+        dst[q_base + lane] = shared_denom > 0.0f ? acc / shared_denom : 0.0f;
+        return;
+    }
     if (format == 1u && lane < 32u) {
         float projected_query = 0.0f;
         for (unsigned int d = 0u; d < head_dim; ++d) {
