@@ -77,6 +77,14 @@ assert.equal(
 
 assert.equal(
     renderer({
+        templateSource: "{{scrubHtml body}}",
+        jsonDoc: { body: 'A < B <span title="x > y">and C</span><!-- omitted --><STYLE>p {}</STYLE>' },
+    }),
+    "A < B and C",
+);
+
+assert.equal(
+    renderer({
         templateSource: "{{remoteText url=this credentials=\"primary\"}}",
         jsonDoc: "\"https://example.com/doc.txt\"",
     }),

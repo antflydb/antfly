@@ -42,7 +42,7 @@ export function microsoftSourceResult(hit: QueryHit, searchText = "") {
       openUrl = url.href;
       const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
       if (viewer) parts.splice(-3, 3, ...path.split("/").filter(Boolean));
-      if (url.hostname.endsWith("-my.sharepoint.com")) {
+      if (url.hostname.split(".").at(-3)?.endsWith("-my")) {
         openLabel = "Open in OneDrive";
         location = ["OneDrive", ...(parts[0] === "personal" ? parts.slice(2) : parts)].join(" › ");
       } else {
