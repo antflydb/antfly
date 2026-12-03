@@ -4843,6 +4843,7 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
         cfg.effectiveKVHeads() == 2 and cfg.headDim() == 256 and cfg.global_head_dim == 512;
     return .{
         .cooperative_steps = cooperative,
+        .verified_greedy_pair = compute.supportsVerifiedGreedyPair(),
         .cooperative_prompt_cache = cooperative,
         .max_active_requests = if (cooperative) 2 else 1,
         .max_batch_rows = if (cooperative) compute.cooperativeDecodeBatchRows(cfg.weight_tying) else 1,

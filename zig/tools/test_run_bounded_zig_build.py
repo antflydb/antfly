@@ -74,6 +74,9 @@ class BoundedZigBuildTest(unittest.TestCase):
             binaries = root / "bin"
             binaries.mkdir()
             trace = root / "commands"
+            # This preflight fails before any test links or loads Wasmtime.
+            wasmtime = root / "libwasmtime.so"
+            wasmtime.touch()
             taskset = binaries / "taskset"
             taskset.write_text(
                 '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PREFLIGHT_TRACE"\n'
@@ -93,6 +96,7 @@ class BoundedZigBuildTest(unittest.TestCase):
                     "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
                     "RUNNER_TEMP": str(root),
                     "PREFLIGHT_TRACE": str(trace),
+                    "ANTFLY_WASMTIME_LIB": str(wasmtime),
                 },
                 capture_output=True,
                 text=True,
@@ -117,6 +121,96 @@ class BoundedZigBuildTest(unittest.TestCase):
             cwd=SCRIPT.parents[1],
             check=True,
         )
+
+    def test_memory_override_changes_only_the_named_compiler(self):
+        root = SCRIPT.parents[1]
+        cache = root / ".zig-cache"
+        cache.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as temp:
+            fixture = Path(temp)
+            (fixture / "compile_memory.zig").write_bytes(
+                (root / "build_support/compile_memory.zig").read_bytes()
+            )
+            (fixture / "lib.zig").write_text("")
+            (fixture / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const module = b.createModule(.{ .root_source_file = b.path("lib.zig"), .target = b.graph.host });
+    const core = b.addLibrary(.{ .name = "antfly-inference-core", .root_module = module, .max_rss = 1024 });
+    const app = b.addLibrary(.{ .name = "consumer", .root_module = b.createModule(.{
+        .root_source_file = b.path("lib.zig"), .target = b.graph.host,
+    }), .max_rss = 4096 });
+    app.root_module.linkLibrary(core);
+    b.getInstallStep().dependOn(&app.step);
+    b.step("also-consumer", "Reach the same compiler twice").dependOn(&app.step);
+    for ([_][]const []const u8{ &.{ "routing", "cold" }, &.{"chaos"}, &.{ "routing", "warm" } }) |filters| {
+        const tests = b.addTest(.{ .root_module = module, .filters = filters });
+        b.getInstallStep().dependOn(&tests.step);
+    }
+    @import("compile_memory.zig").applyMemoryOverrides(b);
+}
+""")
+
+            def configure(*options):
+                return subprocess.run(
+                    [
+                        os.environ.get("ZIG", "zig"),
+                        "build",
+                        "--print-configuration",
+                        *options,
+                    ],
+                    cwd=fixture,
+                    text=True,
+                    capture_output=True,
+                )
+
+            for options, inference, consumer in (
+                ([], 1024, 4096),
+                (["-Dmemory-overrides=inference=36GiB"], 36 << 30, 4096),
+                (["-Dmemory-overrides=inference=513B"], 768, 4096),
+                (
+                    ["-Dmemory-overrides=antfly-inference-core=2MiB,consumer=8GiB"],
+                    2 << 20,
+                    8 << 30,
+                ),
+            ):
+                result = configure(*options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                claims = re.findall(
+                    r'\.name = "compile lib (\S+) [^"]+",.*?\.max_rss = (\d+),',
+                    result.stdout,
+                    re.DOTALL,
+                )
+                self.assertEqual(
+                    {name: int(size) for name, size in claims},
+                    {"antfly-inference-core": inference, "consumer": consumer},
+                )
+            for value, diagnostic in (
+                ("absent=1GiB", "no compiler artifact named"),
+                ("inference=0", "positive size"),
+                ("inference=1TiB", "scheduler limit"),
+                ("inference=oops", "invalid memory reservation"),
+                (
+                    "inference=1GiB,antfly-inference-core=2GiB",
+                    "duplicate memory override",
+                ),
+            ):
+                result = configure(f"-Dmemory-overrides={value}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+
+            result = configure("-Dmemory-overrides=test=3GiB")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(
+                "ambiguous -Dmemory-overrides name 'test' matches 3 compiler steps",
+                result.stderr,
+            )
+            rows = [
+                line.split("[lib.zig] ", 1)[1]
+                for line in result.stderr.splitlines()
+                if line.startswith("  compile ") and "[lib.zig] " in line
+            ]
+            self.assertEqual(rows, ["(filter: chaos)", "(filter: routing) (2 steps)"])
 
     def test_ci_unit_watchdog_leaves_runtime_after_cold_compilation(self):
         workflow = (SCRIPT.parents[2] / ".github/workflows/zig-tests.yml").read_text(
@@ -168,13 +262,11 @@ class BoundedZigBuildTest(unittest.TestCase):
         self.assertIn("--build-file ./build.zig", benchmark)
         self.assertIn("antfly-storage-bench antfly-graph-bench", benchmark)
         self.assertIn("-Doptimize=debug -Dcpu=baseline", benchmark)
+        self.assertIn("-Dstrip=true", benchmark)
         self.assertNotIn("-j1", benchmark)
 
     def test_ci_scheduler_caps_admit_the_storage_compile_claim(self):
-        # Production runtime construction owns the reservation. The root build
-        # only composes owners; testing it would couple this contract to file
-        # layout instead of the scheduler claim used by the storage artifact.
-        runtime_build = SCRIPT.parents[1] / "pkg/antfly/build/runtime_memory.zig"
+        # Check the reservations used by the physical engine and runtime adapter.
         workflow = (SCRIPT.parents[2] / ".github/workflows/zig-tests.yml").read_text(
             encoding="utf-8"
         )
@@ -183,9 +275,9 @@ class BoundedZigBuildTest(unittest.TestCase):
                 os.environ.get("ZIG", "zig"),
                 "run",
                 "--dep",
-                "runtime_memory",
+                "profiles",
                 "-Mroot=tools/runtime_storage_compile_claim.zig",
-                f"-Mruntime_memory={runtime_build}",
+                "-Mprofiles=build_memory_profile_test.zig",
             ],
             cwd=SCRIPT.parents[1],
             check=True,
@@ -196,17 +288,17 @@ class BoundedZigBuildTest(unittest.TestCase):
         # checked by the runtime profile tests above.
         # Physical storage is its own archive. The distributed reservation no
         # longer includes DB codegen and cannot establish this admission check.
-        required = int(claim.stderr.strip())
-        self.assertGreater(required, 0)
+        unit_required, e2e_required = map(int, claim.stderr.split())
+        self.assertGreater(unit_required, 0)
+        self.assertGreater(e2e_required, 0)
         caps = re.findall(r"--max-rss-cap (\d+)", workflow)
         self.assertTrue(caps)
         for cap in caps:
-            self.assertGreaterEqual(int(cap), required)
+            self.assertGreaterEqual(int(cap), unit_required)
 
         # Check the effective job budget, not just the command-line cap. Match
-        # ARC's 20 GiB budget and retain 4 GiB inside the 24 GiB pod. The former
-        # 22 GiB override allowed the unit build to OOM-kill the whole runner.
-        # Include E2E builders that do not pass --max-rss-cap at all.
+        # each job's profile inside the 24 GiB pod. Include E2E builders that
+        # do not pass --max-rss-cap at all.
         jobs = dict(
             re.findall(
                 r"^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)",
@@ -224,7 +316,9 @@ class BoundedZigBuildTest(unittest.TestCase):
         for job, runner in expected_runners.items():
             with self.subTest(job=job):
                 self.assertIn(f"    runs-on: {runner}\n", jobs[job])
-                if job in ("e2e-base-build", "e2e-full-build"):
+                e2e = job in ("e2e-base-build", "e2e-full-build")
+                required = e2e_required if e2e else unit_required
+                if e2e:
                     # Compilation needs job-owned scratch on the heavy PVC,
                     # not the runtime runner's 10 GiB ephemeral filesystem.
                     self.assertIn("mountpoint -q /mnt/cache", jobs[job])
@@ -237,11 +331,11 @@ class BoundedZigBuildTest(unittest.TestCase):
                     jobs[job],
                     re.MULTILINE,
                 )
-                self.assertIsNotNone(budget, "declare ARC's 20 GiB compiler budget")
+                self.assertIsNotNone(budget, "declare the ARC compiler budget")
                 configured = budget.group(1)
                 # Keep driver, fixture pages and runtime tests inside the pod
                 # envelope while admitting two 8 GiB compiler steps together.
-                self.assertEqual(int(configured), 20 * 1024**3)
+                self.assertEqual(int(configured), (18 if e2e else 20) * 1024**3)
                 self.assertGreaterEqual(int(configured), 2 * 8 * 1024**3)
                 # The observed OOM overlapped three default 7 GiB compiles,
                 # whose combined physical RSS exceeded the 24 GiB pod limit.

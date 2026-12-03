@@ -22621,7 +22621,7 @@ test "graph metric status marks algorithm config drift stale" {
 
     var store = try docstore.DocStore.open(alloc, store_path, .{});
     defer store.close();
-    const metrics = [_]GraphMetricConfig{.{
+    var metrics = [_]GraphMetricConfig{.{
         .name = "pagerank",
         .kind = .pagerank,
         .damping = 0.85,
@@ -22638,7 +22638,7 @@ test "graph metric status marks algorithm config drift stale" {
     defer published.deinit(alloc);
     try std.testing.expectEqual(GraphIndex.GraphMetricState.fresh, published.state);
 
-    @constCast(graph.metric_configs)[0].damping = 0.90;
+    metrics[0].damping = 0.90;
     var stale = try graph.graphMetricStatus("pagerank");
     defer stale.deinit(alloc);
     try std.testing.expectEqual(GraphIndex.GraphMetricState.stale, stale.state);
@@ -22723,7 +22723,7 @@ test "graph metric failed rebuild preserves published generation and records eve
     try std.testing.expectEqual(GraphIndex.GraphMetricState.fresh, published.state);
     const published_generation = published.published_generation;
 
-    @constCast(graph.metric_configs)[0].damping = std.math.nan(f64);
+    metrics[0].damping = std.math.nan(f64);
     try std.testing.expectError(error.InvalidGraphMetricOptions, graph.runGraphMetric("pagerank"));
 
     var failed = try graph.graphMetricStatus("pagerank");
@@ -22755,7 +22755,7 @@ test "graph metric failed rebuild preserves published generation and records eve
     }
     try std.testing.expectEqual(@as(usize, 1), top.len);
 
-    @constCast(graph.metric_configs)[0].damping = 0.85;
+    metrics[0].damping = 0.85;
     var recovered = try graph.runGraphMetric("pagerank");
     defer recovered.deinit(alloc);
     try std.testing.expectEqual(GraphIndex.GraphMetricState.fresh, recovered.state);
@@ -22860,7 +22860,7 @@ test "graph metric failed rebuild preserves published generation across reopen" 
         expected_top_node = try alloc.dupe(u8, before_failure_top[0].node);
         expected_top_score = before_failure_top[0].score;
 
-        @constCast(graph.metric_configs)[0].damping = std.math.nan(f64);
+        metrics[0].damping = std.math.nan(f64);
         try std.testing.expectError(error.InvalidGraphMetricOptions, graph.runGraphMetric("pagerank"));
         var job_txn = try graph.beginReadReverseTxn();
         defer job_txn.abort();
@@ -34051,7 +34051,7 @@ test "graph degree metric edge filter limits typed score graph" {
     var store = try docstore.DocStore.open(alloc, store_path, .{});
     defer store.close();
     const filter_types = [_][]const u8{"cites"};
-    const metrics = [_]GraphMetricConfig{.{
+    var metrics = [_]GraphMetricConfig{.{
         .name = "degree",
         .kind = .degree,
         .refresh = .manual,
@@ -34069,7 +34069,7 @@ test "graph degree metric edge filter limits typed score graph" {
     try std.testing.expectEqualStrings("cites", published.edge_filter.types[0]);
     try std.testing.expectEqual(@as(u32, GraphIndex.graph_metric_meta_schema_version), published.metadata_version);
 
-    @constCast(graph.metric_configs)[0].edge_filter = .{};
+    metrics[0].edge_filter = .{};
     var published_scope_status = try graph.graphMetricStatus("degree");
     defer published_scope_status.deinit(alloc);
     try std.testing.expectEqual(GraphIndex.GraphMetricState.stale, published_scope_status.state);

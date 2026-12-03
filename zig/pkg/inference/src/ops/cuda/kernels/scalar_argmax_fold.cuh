@@ -3,7 +3,10 @@
 // Original scalar scan and value/index tree; exact NaN/tie/sentinel policy. No include guard: native-scope phase.
     float best_value = -3.402823466e+38f;
     unsigned int best_index = 0u;
-    for (unsigned int i = tid; i < dim; i += blockDim.x) {
+#ifndef TERMITE_ARGMAX_SCAN_START
+#define TERMITE_ARGMAX_SCAN_START tid
+#endif
+    for (unsigned int i = TERMITE_ARGMAX_SCAN_START; i < dim; i += blockDim.x) {
 #ifdef TERMITE_ARGMAX_SUPPRESS
         bool suppressed = false;
         for (unsigned int j = 0; j < suppress_count; ++j) {
@@ -39,3 +42,4 @@
 // tile-codegen:end selection.indexed_maximum family
 
 #undef TERMITE_ARGMAX_SUPPRESS
+#undef TERMITE_ARGMAX_SCAN_START

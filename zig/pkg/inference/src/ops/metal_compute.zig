@@ -27203,6 +27203,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(output);
     }
 
+    fn splitRotaryQkvOp(ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) !?ops.SplitLastDim3Result {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (toBuf(input).integer_storage) return null;
+        const source = denseDeviceF32(input) orelse return null;
+        const planes = (try metal_runtime.decoderRuntimeSplitRotaryQkv(self.provider_impl, .{
+            .input = source,
+            .token_count = rows,
+            .hidden = hidden,
+            .head_dim = head_dim,
+            .theta = theta,
+            .positions = positions,
+        })) orelse return null;
+        return try self.takeTensorResults(ops.SplitLastDim3Result, planes);
+    }
+
     fn visionRopeOp(
         ctx: *anyopaque,
         input: CT,
@@ -43698,6 +43713,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.segmentAttentionGrouped = segmentAttentionGroupedOp;
         vt.maskedMeanRows = maskedMeanRowsOp;
         vt.maskedMeanNormalizedRows = maskedMeanNormalizedRowsOp;
+        vt.regions.vision.splitRotaryQkv = splitRotaryQkvOp;
         vt.regions.vision.unmaskedTensorCore = scaledDotProductAttentionQwen3VlVisionOp;
         vt.regions.vision.setWorkspace = setVisionWorkspaceOp;
         vt.regions.vision.requireWorkspace = requireVisionWorkspaceOp;

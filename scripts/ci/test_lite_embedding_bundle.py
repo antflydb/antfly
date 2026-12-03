@@ -49,11 +49,14 @@ class PreviousReaderBuildTests(unittest.TestCase):
             root / "scripts/testdata/lite_previous_reader/embedded.build.zig"
         ).read_bytes()
         self.build.write_bytes(self.original)
-        self.fixed = self.original.replace(
+        self.metadata_fixed = self.original.replace(
             b"    shared.build_info.link(embedded.libantfly_link_mod);\n", b"", 1
         )
+        previous_reader.prepare_previous_reader_build(self.previous)
+        self.fixed = self.build.read_bytes()
+        self.build.write_bytes(self.original)
 
-    def test_fixture_matches_pinned_original_and_official_one_line_fix(self):
+    def test_fixture_matches_pinned_builds(self):
         self.assertEqual(
             previous_reader.REVISION, "e8666a5b758e1e588a6b2b74b260212e984b40a9"
         )
@@ -64,9 +67,23 @@ class PreviousReaderBuildTests(unittest.TestCase):
             hashlib.sha256(self.fixed).hexdigest(), previous_reader.FIXED_BUILD_SHA256
         )
         self.assertEqual(
-            len(self.original.splitlines()) - len(self.fixed.splitlines()), 1
+            hashlib.sha256(self.metadata_fixed).hexdigest(),
+            previous_reader.METADATA_FIX_SHA256,
         )
         self.assertIn(b"shared.build_info.link(lite_module);", self.fixed)
+        self.assertNotIn(
+            b"shared.build_info.link(embedded.libantfly_link_mod);", self.fixed
+        )
+        self.assertIn(
+            b"source_owner.finalize(b);\n"
+            b'        if (shared.strip) @import("pkg/antfly/build/runtime.zig").stripBuildGraph(b);',
+            self.fixed,
+        )
+
+    def test_upgrades_a_previously_repaired_worktree(self):
+        self.build.write_bytes(self.metadata_fixed)
+        previous_reader.prepare_previous_reader_build(self.previous)
+        self.assertEqual(self.build.read_bytes(), self.fixed)
 
     def test_repairs_only_build_composition(self):
         storage = self.previous / "zig/pkg/antfly-embedded/src/storage/reader.zig"
@@ -108,7 +125,7 @@ class PreviousReaderBuildTests(unittest.TestCase):
             previous_reader.prepare_previous_reader_build(self.previous)
         self.assertFalse(self.build.exists())
 
-    def test_main_repairs_pinned_reader_before_build_without_changing_flags(self):
+    def test_main_repairs_pinned_reader_and_forwards_the_selected_strip_mode(self):
         root = self.previous / "repo"
         baseline = root / ".worktrees/reader-baseline-e8666a5b75"
         build = baseline / "zig/embedded.build.zig"
@@ -134,7 +151,7 @@ class PreviousReaderBuildTests(unittest.TestCase):
                     ".dylib" if previous_reader.sys.platform == "darwin" else ".so"
                 )
                 library = baseline / "zig/zig-out/lib" / f"libantfly{extension}"
-                library.parent.mkdir(parents=True)
+                library.parent.mkdir(parents=True, exist_ok=True)
                 library.write_bytes(b"historical library fixture")
             return subprocess.CompletedProcess(args, 0)
 
@@ -154,7 +171,8 @@ class PreviousReaderBuildTests(unittest.TestCase):
             patch("builtins.print"),
         ):
             previous_reader.main()
-        dependencies.assert_called_once()
+            previous_reader.main(strip=True)
+        self.assertEqual(dependencies.call_count, 2)
         self.assertEqual(dependencies.call_args.args[:2], (root, baseline))
         self.assertEqual(
             dependencies.call_args.args[2]["ZIG_LOCAL_CACHE_DIR"],
@@ -170,10 +188,12 @@ class PreviousReaderBuildTests(unittest.TestCase):
                     "capi",
                     "-Dembedded-only=true",
                     "-Dlite-local-inference-runtime=false",
+                    f"-Dstrip={strip}",
                     "-Dmetal=false",
                     "-Dcuda=false",
                     "-j1",
                 ]
+                for strip in ("false", "true")
             ],
         )
 

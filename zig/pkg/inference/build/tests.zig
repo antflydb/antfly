@@ -272,6 +272,7 @@ pub fn create(ctx: Context) Suite {
         .root_source_file = ctx.path("src/pipelines/grammar.zig"),
         .target = ctx.target,
         .optimize = ctx.optimize,
+        .strip = ctx.strip,
     });
     evidence_module.addImport("inference_tokenizer", ctx.graph.inference_tokenizer_mod);
     const evidence_tests = b.addTest(.{ .root_module = evidence_module, .filters = &.{ "canonical evidence", "gbnf", "json schema grammar" } });
@@ -287,7 +288,7 @@ pub fn create(ctx: Context) Suite {
     const token_bytes_step = ctx.step("test-token-bytes", "Check additive tokenizer bytes without sequence cleanup");
     for ([_]*std.Build.Module{ ctx.graph.inference_tokenizer_mod, ctx.graph.inference_hf_tokenizer_mod }, 0..) |source, i| {
         const root = if (i == 0) b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/tokenizer/src/sentencepiece.zig" })) else source.root_source_file;
-        const module = b.createModule(.{ .root_source_file = root, .target = ctx.target, .optimize = ctx.optimize });
+        const module = b.createModule(.{ .root_source_file = root, .target = ctx.target, .optimize = ctx.optimize, .strip = ctx.strip });
         for (source.import_table.keys(), source.import_table.values()) |name, dependency| module.addImport(name, dependency);
         const token_tests = b.addTest(.{ .root_module = module, .filters = &.{"raw token bytes"} });
         const run = ctx.addRunArtifact(token_tests);
@@ -307,6 +308,7 @@ pub fn create(ctx: Context) Suite {
         .root_source_file = ctx.path("src/ops/cuda/artifact.zig"),
         .target = ctx.target,
         .optimize = ctx.optimize,
+        .strip = ctx.strip,
     });
     artifact_module.addImport("build_options", ctx.graph.qualification_build_options_mod);
     const artifact_tests = b.addTest(.{ .root_module = artifact_module });

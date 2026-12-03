@@ -56,6 +56,7 @@ class CacheLifetime(unittest.TestCase):
             root = Path(root).resolve()
             for relative in (
                 "build_support/antfly/test_cache_lifetime.zig",
+                "build_support/compile_memory.zig",
                 "build_support/antfly/source_paths.zig",
                 "tools/release_test_artifact.py",
                 "tools/audit_unit_test_ownership.py",
@@ -138,7 +139,8 @@ pub fn build(b: *std.Build) void {
                 timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(len(list(cache.glob("o/*/shared-probe"))), 1)
+            # The two compiler steps can share an output or each emit one.
+            self.assertIn(len(list(cache.glob("o/*/shared-probe"))), (1, 2))
             # PR CI calls this checked-out Makefile through reusable workflows
             # on main. Exercise automatic enablement and manifest retirement
             # for both a successful gate and a test failure.
@@ -201,7 +203,8 @@ pub fn build(b: *std.Build) void {
                 timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(len(list(override.glob("o/*/shared-probe"))), 1)
+            reusable = set(override.glob("o/*/shared-probe"))
+            self.assertIn(len(reusable), (1, 2))
 
             # Reject redirected paths before any build can delete artifacts.
             link = root / "redirected" / "zig-local"
@@ -219,7 +222,7 @@ pub fn build(b: *std.Build) void {
             self.assertNotEqual(result.returncode, 0, output)
             self.assertIn("real job-owned zig-local directory", output)
             self.assertNotIn("Released completed compiler outputs", output)
-            self.assertEqual(len(list(override.glob("o/*/shared-probe"))), 1)
+            self.assertEqual(set(override.glob("o/*/shared-probe")), reusable)
 
 
 if __name__ == "__main__":

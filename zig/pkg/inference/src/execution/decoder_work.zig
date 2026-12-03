@@ -39,10 +39,89 @@ pub const Decode = struct {
     greedy_token: ?u32 = null,
     /// Immutable while queued/claimed. The task updates this before requeue.
     remaining_tokens: usize = 1,
+    /// Borrowed from this request while queued. Contains only generated,
+    /// published IDs, starting with the token chosen by prefill.
+    published_tail: []const i64 = &.{},
     /// Opaque task publication association; execution never dereferences it.
     continuation_context: ?*anyopaque = null,
     failure: ?anyerror = null,
     ready: std.atomic.Value(bool) = .init(false),
+
+    pub const history_limit = 1024;
+
+    pub fn suffixProposal(self: *const Decode) ?u32 {
+        if (!self.wants_greedy or self.remaining_tokens < 2 or self.continuation_context == null) return null;
+        if (self.published_tail.len == 0 or self.published_tail[self.published_tail.len - 1] != self.token_id) return null;
+        return unanimousSuffixContinuation(self.published_tail);
+    }
+};
+
+/// Prefer the longest 3..8-token suffix with at least two agreeing historical
+/// continuations. A match may overlap the current suffix, but its successor
+/// must already have been published. Scan once for the last token and extend
+/// backwards, collecting agreement for every suffix length at the same time.
+fn unanimousSuffixContinuation(published: []const i64) ?u32 {
+    const min_len = 3;
+    const max_len = 8;
+    const history = published[published.len -| Decode.history_limit..];
+    if (history.len < min_len + 2) return null;
+    const last = history.len - 1;
+    const Matches = enum { unseen, once, agreed, conflicted };
+    var matches: [max_len + 1]Matches = @splat(.unseen);
+    var choices: [max_len + 1]i64 = undefined;
+    var start: usize = min_len - 1;
+    while (std.mem.indexOfScalarPos(i64, history[0..last], start, history[last])) |end| {
+        start = end + 1;
+        var len: usize = 2;
+        while (len <= @min(max_len, end + 1) and history[end + 1 - len] == history[last + 1 - len]) : (len += 1) {
+            if (len < min_len) continue;
+            switch (matches[len]) {
+                .unseen => {
+                    choices[len] = history[end + 1];
+                    matches[len] = .once;
+                },
+                .once, .agreed => matches[len] = if (choices[len] == history[end + 1]) .agreed else .conflicted,
+                .conflicted => {},
+            }
+        }
+    }
+    var len: usize = max_len;
+    while (len >= min_len) : (len -= 1) {
+        if (matches[len] == .agreed) return std.math.cast(u32, choices[len]);
+    }
+    return null;
+}
+
+test "bounded suffix continuation requires unanimous published successors" {
+    const guess = unanimousSuffixContinuation;
+    try std.testing.expectEqual(null, guess(&.{ 1, 2, 3, 7, 1, 2, 3 }));
+    try std.testing.expectEqual(@as(?u32, 7), guess(&.{ 1, 2, 3, 7, 1, 2, 3, 7, 1, 2, 3 }));
+    try std.testing.expectEqual(null, guess(&.{ 1, 2, 3, 7, 1, 2, 3, 9, 1, 2, 3 }));
+    // The last three tokens conflict, but the last four agree twice.
+    try std.testing.expectEqual(@as(?u32, 7), guess(&.{ 4, 1, 2, 3, 7, 5, 1, 2, 3, 9, 4, 1, 2, 3, 7, 4, 1, 2, 3 }));
+    try std.testing.expectEqual(@as(?u32, 5), guess(&.{ 5, 5, 5, 5, 5 }));
+    var long: [Decode.history_limit + 4]i64 = @splat(99);
+    @memcpy(long[0..8], &[_]i64{ 1, 2, 3, 7, 1, 2, 3, 7 });
+    @memcpy(long[long.len - 3 ..], &[_]i64{ 1, 2, 3 });
+    try std.testing.expectEqual(null, guess(&long));
+}
+
+/// Host results after the target evaluates a trusted input and optionally a
+/// proposed successor. The second output is public only when the first target
+/// choice verified the proposal. A two-position forward also reserved one KV
+/// slot even if the proposal was rejected.
+pub const VerifiedGreedy = struct {
+    first: u32,
+    second: ?u32,
+    reserved_positions: u1,
+
+    pub fn ordinary(first: u32) VerifiedGreedy {
+        return .{ .first = first, .second = null, .reserved_positions = 0 };
+    }
+
+    pub fn pair(proposal: ?u32, first: u32, second: u32) VerifiedGreedy {
+        return .{ .first = first, .second = if (proposal == first) second else null, .reserved_positions = 1 };
+    }
 };
 
 pub const Prefill = struct {

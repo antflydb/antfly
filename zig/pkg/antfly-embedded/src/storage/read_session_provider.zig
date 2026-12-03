@@ -72,7 +72,7 @@ pub fn captureWithGraphs(db: anytype, names: []const []const u8) !contract.State
     retained.* = .{ .alloc = db.alloc, .db = db, .value = try db.captureRelationalStatementSnapshotWithGraphs(names) };
     return .{ .handle = issue(.statement, retained), .schema_version = retained.value.schema_version, .document = retained.value.document };
 }
-pub fn graphSnapshotPage(db: anytype, handle: contract.Handle, a: A, request: @import("graph_read_snapshot.zig").Request) !@import("graph_read_snapshot.zig").Page {
+pub fn graphSnapshotPage(db: anytype, handle: contract.Handle, a: A, request: Types.graph_snapshot.Request) !Types.graph_snapshot.Page {
     const owner = try handle.resolve(.statement, StatementOwner);
     if (owner.db != @as(*const anyopaque, db)) return error.InvalidArgument;
     return db.relationalGraphSnapshotPage(&owner.value, a, request);

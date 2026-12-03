@@ -19,46 +19,6 @@
 const std = @import("std");
 const paths = @import("source_paths.zig");
 
-// Match the dependencies std.Build.Serialize creates after build() returns.
-// Materialize them before taking the lifetime snapshot: generated roots,
-// include files, and static-path objects can also retain compiler outputs.
-fn moduleDependencies(artifact: *std.Build.Step.Compile) void {
-    const step = &artifact.step;
-    for (artifact.root_module.getGraph().modules) |module| {
-        if (module.root_source_file) |path| path.addStepDependencies(step);
-        for (module.include_dirs.items) |include| switch (include) {
-            .path, .path_system, .path_after, .framework_path, .framework_path_system, .embed_path => |path| path.addStepDependencies(step),
-            .other_step => |other| {
-                other.getEmittedIncludeTree().addStepDependencies(step);
-                step.dependOn(&other.step);
-            },
-            .config_header_step => |other| step.dependOn(&other.step),
-        };
-        for (module.lib_paths.items) |path| path.addStepDependencies(step);
-        for (module.rpaths.items) |rpath| switch (rpath) {
-            .lazy_path => |path| path.addStepDependencies(step),
-            .special => {},
-        };
-        for (module.link_objects.items) |link| switch (link) {
-            .static_path, .assembly_file => |path| path.addStepDependencies(step),
-            .other_step => |other| step.dependOn(&other.step),
-            .system_lib => {},
-            .c_source_file => |source| source.file.addStepDependencies(step),
-            .c_source_files => |sources| sources.root.addStepDependencies(step),
-            .win32_resource_file => |source| {
-                source.file.addStepDependencies(step);
-                for (source.include_paths) |path| path.addStepDependencies(step);
-            },
-        };
-    }
-}
-
-fn collect(step: *std.Build.Step, steps: *std.AutoHashMap(*std.Build.Step, void)) void {
-    if ((steps.getOrPut(step) catch @panic("OOM")).found_existing) return;
-    if (step.cast(std.Build.Step.Compile)) |artifact| moduleDependencies(artifact);
-    for (step.dependencies.items) |dependency| collect(dependency, steps);
-}
-
 fn disposable(artifact: *std.Build.Step.Compile) bool {
     return switch (artifact.kind) {
         .@"test", .test_obj, .obj => true,
@@ -79,7 +39,7 @@ pub fn add(b: *std.Build, gate: *std.Build.Step) void {
         else => @panic("unit-test-cache-release requires a Unix host"),
     }
     var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
-    collect(gate, &steps);
+    @import("../compile_memory.zig").collectSteps(gate, &steps, true);
     var groups = std.StringHashMap(*std.Build.Step.Run).init(b.allocator);
     var releases = std.AutoHashMap(*std.Build.Step.Compile, *std.Build.Step.Run).init(b.allocator);
     var iterator = steps.keyIterator();

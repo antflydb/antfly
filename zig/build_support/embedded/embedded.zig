@@ -275,16 +275,22 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     antfly_imports.configureInference(b, native_inference_mod, link_libc);
     const shared_library = @import("shared_library.zig");
     const inference_compile_rss = shared_library.inferenceCompileMaxRss(target.result.os.tag, antfly_imports.shared_inference_core, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
+    // Both release entry points emit identical inference and storage compiler commands on this profile.
+    // Darwin-to-Linux ARM64 Debug peaked at 13.02 GB.
     const native_inference = shared_library.addProviderArchive(
         b,
         native_inference_mod,
         "antfly-inference-core",
-        // Darwin -> Linux ARM64 Debug peaked at 13.02 GB.
         if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .linux and
             target.result.cpu.arch == .aarch64 and optimize == .debug)
             14 * 1024 * 1024 * 1024
         else
-            shared_library.nativeInferenceCompileMaxRss(b.graph.host.result, target.result, optimize, inference_compile_rss),
+            shared_library.nativeInferenceCompileMaxRss(b.graph.host.result, target.result, .{
+                .optimize = optimize,
+                .inference_optimize = antfly_imports.inference_server.optimize orelse optimize,
+                .strip = strip,
+                .sanitize_thread = antfly_imports.sanitize_thread,
+            }, inference_compile_rss),
     );
     native_inference.link_function_sections = true;
     native_inference.link_data_sections = true;
@@ -316,9 +322,17 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         owner_options.addOption(bool, "shared_storage_core", true);
         owner_options.addOption(bool, "storage_engine_owner", true);
         capi_mod.addOptions("storage_engine_options", owner_options);
-        const owner = @import("shared_library.zig").addProviderArchive(b, capi_mod, "antfly-storage-engine", @import("shared_library.zig").nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, @import("shared_library.zig").storageCompileMaxRss(target.result.os.tag, antfly_imports.darwin_shared_storage_sdk27, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory)));
+        const storage_compile_rss = shared_library.storageCompileMaxRss(target.result.os.tag, antfly_imports.darwin_shared_storage_sdk27, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
+        const stage_storage = options.server_integration_tests and antfly_imports.linux_cpu_debug_archives and !strip;
+        const archive_rss = if (stage_storage)
+            shared_library.linux_engine_archive_rss
+        else
+            shared_library.nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, strip, storage_compile_rss);
+        const owner = shared_library.addProviderArchive(b, capi_mod, "antfly-storage-engine", archive_rss);
         owner.link_function_sections = true;
         owner.link_data_sections = true;
+        if (stage_storage)
+            _ = shared_library.stageArchive(b, owner, "antfly-storage-engine-bitcode", shared_library.linux_storage_bitcode_rss);
         @import("source_owner.zig").registerStorageProvider(owner, b.allocator.dupe(*std.Build.Step.Compile, &.{ native_inference, native_enrichment }) catch @panic("OOM"));
         break :blk owner;
     } else null;
@@ -558,6 +572,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     capi_package_test_step.dependOn(&run_cabi_packaging_tests.step);
 
     const capi_model_filters = [_][]const u8{"capi local model "};
+    const extractor_contract_filter = "capi Lite models_dir loads a real extractor";
     const capi_default_filters = [_][]const u8{
         "lite write amplification",
         "capi lite standalone snapshots",
@@ -632,7 +647,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi native idle redo fold",
         "capi native refresh during a lane-pinned write does not mark that generation read-only",
         "SQL overlay native pages retain typed cells",
-        "capi Lite models_dir loads a real extractor",
+        extractor_contract_filter,
         "capi Lite promotion resolves ANN",
         "capi Lite promotion retains writer admission",
         "capi inline resolver ownership",
@@ -655,13 +670,30 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     const memory_capi_tests = linked_tests.add(b, .{ .root_module = capi_root_mod, .filters = &.{"capi native memory"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("memory-capi-test", "Verify native memory persistence through the public C ABI").dependOn(&capiTestRun(b, memory_capi_tests, &.{"capi native memory"}, false).step);
     const capi_compile_filters = capi_default_filters ++ capi_model_filters;
+    const capi_contract_name = @import("../../pkg/antfly/build/test_owner_names.zig").capi_contract;
+    var capi_contract_gib: usize = switch (target.result.os.tag) {
+        .macos => if (optimize == .debug) 20 else 14,
+        else => 7,
+    };
+    const requested_capi_filters = selectTestFilters(b, &.{});
+    if (!options.server_integration_tests and b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
+        shared_library.isStrippedArm64LinuxDebug(target.result, optimize, strip))
+    {
+        // Peak + 10% rounded up for the full contracts (19,463,667,712
+        // bytes) and the real extractor contract alone (16,858,439,680).
+        if (requested_capi_filters.len == 0) {
+            capi_contract_gib = 20;
+        } else if (requested_capi_filters.len == 1 and std.mem.eql(u8, requested_capi_filters[0], extractor_contract_filter)) {
+            capi_contract_gib = 18;
+        }
+    }
     const capi_tests = linked_tests.add(b, .{
-        .name = @import("../../pkg/antfly/build/test_owner_names.zig").capi_contract,
+        .name = capi_contract_name,
         .root_module = capi_root_mod,
         // Keep this consumer's measured native floor separate from its
         // implementation partition; retain authored claims on other profiles.
-        .max_rss = @import("../../pkg/antfly/build/runtime_memory.zig").testCompileMaxRss(@import("../../pkg/antfly/build/test_owner_names.zig").capi_contract, b.graph.host.result, target.result, optimize, @as(usize, if (target.result.os.tag == .macos and optimize == .debug) 20 else if (target.result.os.tag == .macos) 14 else 7) * 1024 * 1024 * 1024),
-        .filters = selectTestFilters(b, &capi_compile_filters),
+        .max_rss = @import("../../pkg/antfly/build/runtime_memory.zig").testCompileMaxRss(capi_contract_name, b.graph.host.result, target.result, optimize, capi_contract_gib * 1024 * 1024 * 1024),
+        .filters = if (requested_capi_filters.len == 0) &capi_compile_filters else requested_capi_filters,
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,

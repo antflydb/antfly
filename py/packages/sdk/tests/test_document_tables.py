@@ -18,16 +18,22 @@ def test_position_and_label_mapping_preserves_identity_and_sparse_source():
             }
         ],
     }
-    options = dict(
-        source_table="accounts",
-        document="invoice",
-        artifact="units",
-        header_row=0,
-        columns={"sku": (0, str), "quantity": ("Qty", int)},
-    )
-    records = dict(project_table_rows(unit, **options))
+
+    def project():
+        return dict(
+            project_table_rows(
+                unit,
+                source_table="accounts",
+                document="invoice",
+                artifact="units",
+                header_row=0,
+                columns={"sku": (0, str), "quantity": ("Qty", int)},
+            )
+        )
+
+    records = project()
     assert len(records) == 2
-    assert records == dict(project_table_rows(unit, **options))
+    assert records == project()
     for row, record in zip((6, 200), records.values(), strict=True):
         assert record == {
             "sku": "0012",
@@ -44,7 +50,7 @@ def test_position_and_label_mapping_preserves_identity_and_sparse_source():
         }
     unit["tables"][0]["cells"][1]["text"] = "Qty"
     with pytest.raises(ValueError, match="ambiguous"):
-        list(project_table_rows(unit, **options))
+        project()
 
 
 def test_project_native_false_percentage_and_missing_formula_cache():

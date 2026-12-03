@@ -1940,6 +1940,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .packed_shared_frame = ctx.features.packed_shared_frame,
                 .single_frame_lighton_decode = ctx.features.single_frame,
                 .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
+                .verify_greedy_pair = ctx.features.verify_greedy_pair,
                 .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
                 .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
                 .lighton_cuda_execution_id = ctx.execution_id,

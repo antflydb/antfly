@@ -18,6 +18,7 @@ const context = @import("context.zig");
 const driver = @import("driver.zig");
 
 pub const max_packet_rows = @import("../kernel_geometry.zig").cuda_paged_decode_packet_rows;
+pub const max_verified_pair_pages = 16;
 pub const max_blocks = 4096;
 // Native decoder KV pages contain 16 tokens. The packet bounds aggregate
 // table ownership; individual request/context ceilings remain independent.
@@ -48,18 +49,27 @@ pub const ScratchLayout = struct {
     bytes: usize,
 
     pub fn init(rows: usize, heads: usize, kv_heads: usize, dim: usize, tokens: usize, chunk128: bool) !ScratchLayout {
-        if (rows < 2 or rows > max_packet_rows or !geometrySupported(heads, kv_heads, dim) or tokens == 0 or tokens > std.math.maxInt(u32))
+        return initPositions(rows, heads, kv_heads, dim, tokens, chunk128, 1);
+    }
+
+    pub fn initPair(rows: usize, heads: usize, kv_heads: usize, dim: usize, tokens: usize) !ScratchLayout {
+        return initPositions(rows, heads, kv_heads, dim, tokens, false, 2);
+    }
+
+    fn initPositions(rows: usize, heads: usize, kv_heads: usize, dim: usize, tokens: usize, chunk128: bool, comptime positions: usize) !ScratchLayout {
+        const min_rows: usize = if (positions == 1) 2 else 1;
+        if (rows < min_rows or rows > max_packet_rows or !geometrySupported(heads, kv_heads, dim) or tokens < positions or tokens > std.math.maxInt(u32))
             return error.InvalidShape;
         const chunk_size: usize = if (chunk128) 128 else 32;
         const chunks = (tokens - 1) / chunk_size + 1;
         // The split kernel maps packet rows and context chunks to grid.y.
         if (chunks > 65535 / rows) return error.InvalidShape;
-        const partial_rows = try std.math.mul(usize, rows * heads, chunks);
+        const partial_rows = try std.math.mul(usize, rows * positions * heads, chunks);
         const bytes = try std.math.mul(usize, partial_rows, (dim + 2) * @sizeOf(f32));
         return .{
             .chunk128 = chunk128,
             .chunks = @intCast(chunks),
-            .output_elements = rows * heads * dim,
+            .output_elements = rows * positions * heads * dim,
             .statistics_offset = partial_rows * dim * @sizeOf(f32),
             .bytes = bytes,
         };
@@ -118,15 +128,38 @@ pub const PacketRows = struct {
 
 /// Counts name only the exact logical prefix through the agreed replay end.
 pub fn graphPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
-    if (page_size == 0 or ends.len < 2 or ends.len > 2 * max_packet_rows or counts.len != ends.len) return null;
+    if (ends.len < 2) return null;
+    return planPackets(ends, page_size, counts);
+}
+
+/// A single verified page still supplies two causal query positions.
+pub fn verifiedPairPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
+    if (ends.len > max_verified_pair_pages) return null;
+    return planPackets(ends, page_size, counts);
+}
+
+fn planPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
+    if (page_size == 0 or ends.len == 0 or ends.len > 2 * max_packet_rows or counts.len != ends.len) return null;
     for (ends, counts) |end, *count| {
         if (end == 0 or end > max_native_context_tokens) return null;
         count.* = (end - 1) / page_size + 1;
         if (count.* > max_blocks) return null;
     }
+    if (ends.len == 1) return .{ .first = 1, .tail = 0 };
     const plan = PacketRows.init(ends.len, livePacketRows(counts)) catch return null;
     if (plan.tail != 0 and livePacketRows(counts[plan.first..]) != plan.tail) return null;
     return plan;
+}
+
+test "verified pair packet admits one page through its declared KV extent" {
+    var counts: [1]usize = undefined;
+    const one = verifiedPairPackets(&.{4033}, 16, &counts).?;
+    try std.testing.expectEqual(@as(usize, 1), one.count());
+    try std.testing.expectEqual(@as(usize, 1), one.at(0));
+    try std.testing.expectEqual(@as(usize, 253), counts[0]);
+    try std.testing.expect(verifiedPairPackets(&.{0}, 16, &counts) == null);
+    try std.testing.expect(verifiedPairPackets(&.{max_native_context_tokens + 1}, 16, &counts) == null);
+    try std.testing.expect(graphPackets(&.{4033}, 16, &counts) == null);
 }
 
 test "captured packet checks a bounded prefix without enlarging its fixed block table" {
@@ -283,55 +316,68 @@ pub const Params = extern struct {
     /// written suffix block must be absent from every other page table,
     /// including the slots reserved for graph replay.
     pub fn suffixWritesDisjoint(self: *const Params, capacity_tokens: usize) bool {
-        if (self.items < 2 or self.items > self.pages.len or self.page_size == 0) return false;
-        const pages = self.pages[0..self.items];
-        const capacity_blocks = capacity_tokens / self.page_size;
-        var tails: SuffixBlockIndex = .{};
-        for (pages, 1..) |page, owner| {
-            const blocks = self.blockIds(page);
-            if (page.tokens == 0) return false;
-            const tail = (page.tokens - 1) / self.page_size;
-            if (tail >= blocks.len or !tails.insert(blocks[tail], @intCast(owner))) return false;
-        }
-        for (pages, 1..) |page, owner| {
-            for (self.blockIds(page)) |id| {
-                if (id >= capacity_blocks) return false;
-                const writer = tails.writer(id);
-                if (writer != 0 and writer != owner) return false;
-            }
-        }
-        return true;
+        return suffixesDisjoint(1, 1, @as(*const [1]Params, @ptrCast(self)), capacity_tokens);
     }
 
     pub fn blockIds(self: *const Params, page: Page) []const u32 {
         return self.blocks[page.block_offset..][0..page.block_count];
     }
 };
-const SuffixBlockIndex = struct {
-    const slots = std.math.ceilPowerOfTwoAssert(usize, 2 * max_packet_rows);
-    const shift: u5 = 32 - std.math.log2_int(usize, slots);
-    ids: [slots]u32 = undefined,
-    owners: [slots]u8 = @splat(0),
 
-    fn slot(self: *const SuffixBlockIndex, id: u32) usize {
-        var index: usize = (id *% @as(u32, 0x9e3779b9)) >> shift;
-        while (self.owners[index] != 0 and self.ids[index] != id)
-            index = (index + 1) & (slots - 1);
-        return index;
-    }
+/// Check all packets together before the first write. Each writable logical
+/// block must be the sole occurrence of its physical ID, including within its
+/// own table. A two-token suffix can straddle two independently owned blocks.
+pub fn pairSuffixesDisjoint(packets: []const Params, capacity_tokens: usize) bool {
+    return suffixesDisjoint(2, 2, packets, capacity_tokens);
+}
 
-    fn insert(self: *SuffixBlockIndex, id: u32, owner: u8) bool {
-        const index = self.slot(id);
-        if (self.owners[index] != 0) return false;
-        self.ids[index] = id;
-        self.owners[index] = owner;
-        return true;
-    }
+fn suffixesDisjoint(comptime positions: usize, comptime max_packets: usize, packets: []const Params, capacity_tokens: usize) bool {
+    if (packets.len == 0 or packets.len > max_packets) return false;
+    const Index = struct {
+        const slots = std.math.ceilPowerOfTwoAssert(usize, 2 * positions * max_packets * max_packet_rows);
+        const shift: u5 = @intCast(32 - @as(usize, std.math.log2_int(usize, slots)));
+        ids: [slots]u32 = undefined,
+        // Packet ordinal and entry offset uniquely identify one logical block.
+        owners: [slots]u16 = @splat(0),
 
-    fn writer(self: *const SuffixBlockIndex, id: u32) u8 {
-        return self.owners[self.slot(id)];
+        fn slot(self: *const @This(), id: u32) usize {
+            var index: usize = (id *% @as(u32, 0x9e3779b9)) >> shift;
+            while (self.owners[index] != 0 and self.ids[index] != id)
+                index = (index + 1) & (slots - 1);
+            return index;
+        }
+    };
+    var tails: Index = .{};
+    for (packets, 0..) |*packet, i| {
+        if (packet.items < (if (positions == 1) @as(u32, 2) else 1) or packet.items > max_packet_rows or packet.page_size == 0) return false;
+        var end: usize = 0;
+        for (packet.pages[0..packet.items]) |page| {
+            if (page.tokens < positions or page.block_offset != end or page.block_count > max_blocks - end) return false;
+            end += page.block_count;
+            const first = (page.tokens - positions) / packet.page_size;
+            const last = (page.tokens - 1) / packet.page_size;
+            if (last >= page.block_count) return false;
+            for (first..last + 1) |block| {
+                const offset = page.block_offset + block;
+                const id = packet.blocks[offset];
+                const slot = tails.slot(id);
+                if (tails.owners[slot] != 0) return false;
+                tails.ids[slot] = id;
+                tails.owners[slot] = @intCast(1 + i * max_blocks + offset);
+            }
+        }
     }
-};
+    for (packets, 0..) |*packet, i| {
+        const capacity_blocks = capacity_tokens / packet.page_size;
+        const last = packet.pages[packet.items - 1];
+        for (packet.blocks[0 .. last.block_offset + last.block_count], 0..) |id, offset| {
+            if (id >= capacity_blocks) return false;
+            const writer = tails.owners[tails.slot(id)];
+            if (writer != 0 and writer != 1 + i * max_blocks + offset) return false;
+        }
+    }
+    return true;
+}
 
 test "CUDA attention suffix validation allows shared reads and rejects aliased writes" {
     var packet: Params = .{ .items = 2, .page_size = 16 };
@@ -346,7 +392,7 @@ test "CUDA attention suffix validation allows shared reads and rejects aliased w
 }
 
 comptime {
-    if (max_packet_rows > std.math.maxInt(u8)) @compileError("CUDA suffix owner index overflow");
+    if (2 * max_blocks > std.math.maxInt(u16)) @compileError("CUDA suffix owner index overflow");
     if (@sizeOf(Page) != 16 or @sizeOf(Params) != 17520 or @offsetOf(Params, "pages") != 92)
         @compileError("LightOn CUDA attention packet ABI changed");
 }
@@ -356,6 +402,18 @@ const catalog = @import("../../tile/cuda_standalone.zig");
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = @import("embedded_module.zig").profile(catalog.paged_attention_bf16).image;
 }, catalog.paged_attention_bf16_entries);
+
+test "verified pair attention protects both writable blocks across packet boundaries" {
+    var packets: [2]Params = @splat(.{ .items = 1, .page_size = 16 });
+    try std.testing.expect(packets[0].appendPage(0, 17, 16, &.{ 1, 2 }));
+    try std.testing.expect(packets[1].appendPage(0, 33, 32, &.{ 0, 3, 4 }));
+    try std.testing.expect(pairSuffixesDisjoint(&packets, 80));
+    try std.testing.expect(!pairSuffixesDisjoint(&packets, 79));
+    for ([_]u32{ 1, 2 }) |shared| {
+        try std.testing.expect(packets[1].appendPage(0, 33, 32, &.{ shared, 3, 4 }));
+        try std.testing.expect(!pairSuffixesDisjoint(&packets, 80));
+    }
+}
 
 pub const Module = struct {
     program: Program = .{},
@@ -384,6 +442,28 @@ pub const Module = struct {
         try self.program.launch(ctx, .write_suffix, (params.row_values + 127) / 128, params.items, 128, &args);
         self.suffix_write_calls += 1;
     }
+    /// Inputs and outputs are [item][2 consecutive positions][head][256].
+    /// Page metadata names the second position of each independently owned row.
+    pub fn writePairSuffix(self: *Module, ctx: *context.CudaContext, params: *Params) !void {
+        var args = [_]?*anyopaque{@ptrCast(params)};
+        try self.program.launch(ctx, .write_pair_suffix, (params.row_values + 127) / 128, params.items * 2, 128, &args);
+        self.suffix_write_calls += 1;
+    }
+
+    pub fn runPair(self: *Module, ctx: *context.CudaContext, params: *Params) !void {
+        var args = [_]?*anyopaque{@ptrCast(params)};
+        try self.program.launch(ctx, .grouped_pair_chunks32_d256, params.kv_heads, params.items * params.chunks, 256, &args);
+        try self.combine(ctx, params, 2 * params.items * params.heads);
+        self.calls += 1;
+        self.items += params.items;
+    }
+
+    fn combine(self: *Module, ctx: *context.CudaContext, params: *const Params, rows: u32) !void {
+        var merge = CombineParams{ .out = params.out, .partials = params.partials, .statistics = params.statistics, .rows = rows, .chunks = params.chunks };
+        var args = [_]?*anyopaque{@ptrCast(&merge)};
+        try self.program.launch(ctx, .combine_partials, rows, 1, 128, &args);
+    }
+
     pub fn run(self: *Module, ctx: *context.CudaContext, params: *Params, chunk128: bool) !void {
         var args = [_]?*anyopaque{@ptrCast(params)};
         // Long packets expose enough independent chunks to share each K/V read
@@ -397,9 +477,7 @@ pub const Module = struct {
             (if (chunk128) .grouped_chunks128_d128 else .grouped_chunks32_d128)
         else if (chunk128) .chunks128_d128 else .chunks_d128;
         try self.program.launch(ctx, entry, if (grouped) params.kv_heads else params.heads, params.items * params.chunks, 128, &args);
-        var merge = CombineParams{ .out = params.out, .partials = params.partials, .statistics = params.statistics, .rows = params.items * params.heads, .chunks = params.chunks };
-        var merge_args = [_]?*anyopaque{@ptrCast(&merge)};
-        try self.program.launch(ctx, .combine_partials, merge.rows, 1, 128, &merge_args);
+        try self.combine(ctx, params, params.items * params.heads);
         self.calls += 1;
         self.chunk128_calls += @intFromBool(chunk128);
         self.items += params.items;

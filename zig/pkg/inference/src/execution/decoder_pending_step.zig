@@ -57,7 +57,9 @@ pub const AcceptedTokens = struct {
     current: Cleanup = .{},
 
     pub fn init(state: *state_mod.NativeDecodeState, count: usize, reserved: usize) !AcceptedTokens {
-        if (count == 0 or count > max_count or (reserved != 0 and reserved != count - 1)) return error.InvalidBatchDecodeState;
+        // A rejected second position leaves one reservation for its verified replacement.
+        if (count == 0 or count > max_count) return error.InvalidBatchDecodeState;
+        if (reserved != 0 and reserved != count - 1 and !(reserved == 1 and count == 1)) return error.InvalidBatchDecodeState;
         return .{ .state = state, .count = count, .reserved = reserved };
     }
 

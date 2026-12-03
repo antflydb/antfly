@@ -119,27 +119,37 @@ jobs:
           ref: ${{ github.workflow_sha }}
           path: .ci-dependency-policy
           persist-credentials: false
-          sparse-checkout: scripts/ci/install_ubuntu_packages.sh
+          sparse-checkout: |
+            scripts/ci/install_ubuntu_packages.sh
+            scripts/ci/build_grep_oracle.sh
           sparse-checkout-cone-mode: false
 
-      - name: Install compression oracles
-        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh bzip2 xz-utils time
+      - name: Install grep qualification dependencies
+        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh bzip2 xz-utils time cmake pkg-config binutils
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.toolchain.outputs.zig_version }}
+      # ripgrep 16 requires Rust 1.96 to build its PCRE2-enabled CLI.
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.96.0
       - name: Verify native Linux and pinned oracle
         shell: bash
         run: |
           test "$(uname -m)" = x86_64
-          curl --fail --location --retry 3 https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/rg.tar.gz"
-          tar -xzf "$RUNNER_TEMP/rg.tar.gz" -C "$RUNNER_TEMP"
-          echo 'e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849  '"$RUNNER_TEMP/ripgrep-15.2.0-x86_64-unknown-linux-musl/rg" | sha256sum --check
-          echo "$RUNNER_TEMP/ripgrep-15.2.0-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+          oracle="$GITHUB_WORKSPACE/zig/.zig-cache/grep-oracle"
+          bash .ci-dependency-policy/scripts/ci/build_grep_oracle.sh "$oracle"
+          echo "$oracle/bin" >> "$GITHUB_PATH"
       - name: Native tests and generated differential campaign
         env:
           DIFFERENTIAL_CASES: ${{ matrix.cases }}
         run: |
-          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=ReleaseFast -Dstrip=true grep grep-test
+          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=fast -Dstrip=true --prefix "$GITHUB_WORKSPACE/zig/zig-out" grep grep-test grep-fixture-build
+          sections=$(readelf -SW zig/zig-out/lib/libantfly-grep-inference-fixture.so)
+          if grep -qF '.debug_info ' <<< "$sections"; then
+            echo "Grep test fixture retained debug information with -Dstrip=true" >&2
+            exit 1
+          fi
           mkdir -p zig/zig-out/grep-qualification
           python3 zig/pkg/antfly-grep/tests/differential.py zig/zig-out/bin/antfly-grep "$(command -v rg)" --seed 116417 --cases "$DIFFERENTIAL_CASES" --output zig/zig-out/grep-qualification/differential.json
       - name: Benchmark native CPU and cache configurations
@@ -328,6 +338,7 @@ jobs:
             scripts/ci/zig_e2e_shard.py \
             scripts/ci/test_zig_e2e_shard.py scripts/ci/merge_e2e_durations.py scripts/ci/summarize_e2e_timings.py scripts/ci/antfly_e2e_durations.json \
             ':(glob)scripts/ci/*vopr*.py' \
+            scripts/ci/build_grep_oracle.sh \
             .github/workflows/zig-vopr-soak.yml \
             scripts/ci/check_zig_checksum_usage.py \
             scripts/ci/test_check_zig_checksum_usage.py \
@@ -767,7 +778,7 @@ jobs:
         working-directory: zig
         run: >-
           python3 tools/run_bounded_zig_build.py -- build --build-file ./build.zig
-          antfly-storage-bench antfly-graph-bench -Doptimize=debug -Dcpu=baseline
+          antfly-storage-bench antfly-graph-bench -Doptimize=debug -Dcpu=baseline -Dstrip=true
 
       # Keep inexpensive tooling checks beside the normal unit gate. The
       # isolated compilation/cache matrix runs in zig-full / build-cache.
@@ -1201,9 +1212,9 @@ jobs:
           # The following test step retains its 25-minute execution bound.
           cd zig
           python3 tools/run_bounded_zig_build.py build capi \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dmetal=false -Dcuda=false -j1
+            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false -j1
           cd ..
-          python3 scripts/ci/prepare_lite_previous_reader.py
+          python3 scripts/ci/prepare_lite_previous_reader.py --strip
 
       - name: Compile and run Lite model unit contracts
         if: needs.changes.outputs.zig_tests == 'true'
@@ -1215,11 +1226,11 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
-          python3 ../../tools/run_bounded_zig_build.py build test \
-            '-Dtest-filter=capi resolver model identity' -Dmetal=false -Dcuda=false -j1 \
+          python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
+            '-Dtest-filter=capi resolver model identity' -Dstrip=true -Dmetal=false -Dcuda=false -j1 \
             --cache-dir "$ZIG_LOCAL_CACHE_DIR" --prefix ../../zig-out
       - name: Exercise real Lite extraction through public graph APIs
         if: needs.changes.outputs.zig_tests == 'true'
@@ -1471,14 +1482,14 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
-          python3 ../../tools/run_bounded_zig_build.py build test \
-            '-Dtest-filter=capi resolver model identity' -Dmetal=false -Dcuda=false -j1 \
+          python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
+            '-Dtest-filter=capi resolver model identity' -Dstrip=true -Dmetal=false -Dcuda=false -j1 \
             --cache-dir "$ZIG_LOCAL_CACHE_DIR" --prefix ../../zig-out
           cd ../../..
-          python3 scripts/ci/prepare_lite_previous_reader.py
+          python3 scripts/ci/prepare_lite_previous_reader.py --strip
           ANTFLY_LIBRARY="$GITHUB_WORKSPACE/zig/zig-out/lib/libantfly.so" \
           ANTFLY_LITE_PREVIOUS_LIBRARY="$GITHUB_WORKSPACE/.worktrees/reader-baseline-e8666a5b75/zig/zig-out/lib/libantfly.so" \
           ANTFLY_LITE_REQUIRE_PREVIOUS_READER=1 \
@@ -1548,7 +1559,7 @@ jobs:
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
           release-scale-test
-          recall-harness
+          recall-harness -Dstrip=true
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
       - name: Set up Java for TLA+
@@ -1632,7 +1643,7 @@ jobs:
         run: >-
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
-          antfly-integration-test
+          antfly-integration-test -Dstrip=true
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
       # Recall datasets are hash-pinned in zig/testdata/vectorsets.manifest.json
@@ -1642,7 +1653,7 @@ jobs:
         run: >-
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
-          antfly-recall-conformance
+          antfly-recall-conformance -Dstrip=true
           -Dconformance-fixtures=/mnt/cache/antfly/conformance-fixtures
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
@@ -1664,7 +1675,7 @@ jobs:
         run: >-
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
-          antfly-chaos-test
+          antfly-chaos-test -Dstrip=true
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
       - name: Remove job compiler cache
@@ -1899,9 +1910,8 @@ jobs:
     runs-on: arc-antfly-heavy
     timeout-minutes: 90
     env:
-      # Match ARC's 20 GiB compiler budget and leave 4 GiB in the 24 GiB pod
-      # for the runner, build driver and runtime fixture pages.
-      ANTFLY_ZIG_MAX_RSS: "21474836480"
+      # The stripped physical storage engine reserves 18 GiB on native Linux.
+      ANTFLY_ZIG_MAX_RSS: "19327352832"
       ANTFLY_CI_TRACE: "1"
       # The PR E2E artifact is also the release-packaging smoke artifact. Build
       # the partitioned graph once, test that exact binary, and reuse its
@@ -1911,8 +1921,8 @@ jobs:
       # this artifact bounded; release, scale, and GPU workflows qualify their
       # optimized artifacts separately.
       ANTFLY_CI_ZIG_OPTIMIZE: debug
-      # Retain source locations for runtime panics in functional qualification.
-      ANTFLY_CI_ZIG_STRIP: "false"
+      # Stripped Debug preserves assertions and reduces compiler peak memory.
+      ANTFLY_CI_ZIG_STRIP: "true"
       ANTFLY_CI_BUILD_CAPI: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2147,6 +2157,12 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Verify source SDK ingestion and durable recipe restart
         run: python scripts/ci/check_source_native.py --no-build --binary zig/zig-out/bin/antfly
+      - name: Publish and grep Sources v3 rows on Lite
+        env:
+          ANTFLY_SOURCE_SMOKE_ENGINE: lite
+          ANTFLY_SOURCES_E2E_RECORDS: "8"
+          ANTFLY_SOURCE_SMOKE_TESTS: '^TestLocalAntflySourcePipeline$'
+        run: bash scripts/smoke_native_sources.sh
 
   better-auth:
     if: >-
@@ -2741,14 +2757,13 @@ jobs:
     runs-on: arc-antfly-heavy
     timeout-minutes: 90
     env:
-      ANTFLY_ZIG_MAX_RSS: "21474836480"
+      # The stripped physical storage engine reserves 18 GiB on native Linux.
+      ANTFLY_ZIG_MAX_RSS: "19327352832"
       # Match the PR functional artifact: preserve runtime safety and assertions
       # without recompiling every storage/SQL owner through LLVM optimization.
       # Release, scale, and GPU workflows qualify their optimized builds.
       ANTFLY_CI_ZIG_OPTIMIZE: debug
-      # Runtime failures must retain actionable stack traces. Optimized
-      # release workflows qualify stripped release artifacts separately.
-      ANTFLY_CI_ZIG_STRIP: "false"
+      ANTFLY_CI_ZIG_STRIP: "true"
       ANTFLY_CI_BUILD_CAPI: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

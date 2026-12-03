@@ -41,6 +41,7 @@ class LocalTestPartitions(unittest.TestCase):
             "pkg/inference/build/decision_modules.zig",
             "pkg/inference/build/module_rewrite.zig",
             "build_support/module_rewrite.zig",
+            "build_support/compile_memory.zig",
             "build_support/antfly/test_partitions.zig",
             "build_support/antfly/source_paths.zig",
             "build_support/embedded/source_owner.zig",

@@ -134,5 +134,7 @@ func TestSubstringReconcilePreviewsExistingTableBeforeWrites(t *testing.T) {
 	preview, err := p.PreviewSubstringSchema(ctx, "docs", plan.SubstringFields)
 	require.NoError(t, err)
 	require.Equal(t, []string{"chunks", "pages"}, preview.FullTextRebuildCandidates)
+	require.Equal(t, `"schema-0"`, preview.IfMatch)
+	require.NotContains(t, preview.Schema, "version")
 	require.ErrorContains(t, ReconcileProcessing(ctx, &p, "docs", &plan), "needs a substring schema migration")
 }

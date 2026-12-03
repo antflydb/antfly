@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N]
+usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N] [--memory-overrides NAME=SIZE,...]
 
 Builds the native Antfly Zig runtime and writes a release archive whose root
 contains:
@@ -43,6 +43,7 @@ system_blas=false
 optimize=fast
 strip=true
 jobs=
+memory_overrides=
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -88,6 +89,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --strip)
       strip="${2:?missing --strip value}"
+      shift 2
+      ;;
+    --memory-overrides)
+      memory_overrides="${2:?missing --memory-overrides value}"
       shift 2
       ;;
     --jobs)
@@ -240,6 +245,9 @@ zig_build_options=(
   -Dsystem-blas="$system_blas"
 )
 zig_build_options+=(-Dapple-providers="$apple_providers")
+if [ -n "$memory_overrides" ]; then
+  zig_build_options+=("-Dmemory-overrides=$memory_overrides")
+fi
 if [ "$product" = server ]; then zig_build_options+=(-Dantfly-bin-name=antfly); fi
 if [ -n "$apple_bridge_dir" ]; then
   apple_bridge_dir="$(cd "$apple_bridge_dir" && pwd -P)"
@@ -326,7 +334,7 @@ run_zig_build_steps_with_retry() {
   if [ "$product" = embedded ]; then
     run_zig_build_steps_with_retry archive libantfly
   else
-    run_zig_build_steps_with_retry archive antfly libantfly
+    run_zig_build_steps_with_retry archive antfly libantfly grep
   fi
 )
 
@@ -338,6 +346,8 @@ fi
 if [ "$product" = server ]; then
   test -x "$prefix/bin/antfly"
   cp "$prefix/bin/antfly" "$stage/antfly"
+  test -x "$prefix/bin/antfly-grep"
+  cp "$prefix/bin/antfly-grep" "$stage/antfly-grep"
 fi
 if [ "$apple_providers" = true ] && [ ! -f "$prefix/lib/libantfly-apple.dylib" ]; then
   echo "missing native Apple bridge: $prefix/lib/libantfly-apple.dylib" >&2
@@ -379,6 +389,7 @@ python3 "$repo_root/scripts/packaging/create_reproducible_tar.py" \
   --mtime "$source_date_epoch"
 tar -tzf "$out_dir/$archive_name" > "$work_root/archive-contents.txt"
 if [ "$product" = server ]; then
+  grep -Fx "./antfly-grep" "$work_root/archive-contents.txt" >/dev/null
   grep -Fx "./antfly" "$work_root/archive-contents.txt" >/dev/null
 fi
 
@@ -386,8 +397,8 @@ if [ "$product" = embedded ] && grep -Eq '^\./(antfly|antfly-lite|antfly-inferen
   echo "Library archive unexpectedly contains a CLI executable" >&2
   exit 1
 fi
-if grep -Eq '^\./(antfly-grep|completions/antfly-grep[^/]*|share/antfly-grep(/|$)|share/man/man1/antfly-grep\.1)' "$work_root/archive-contents.txt"; then
-  echo "Grep belongs to its independent release, not a runtime archive" >&2
+if [ "$product" = embedded ] && grep -Eq '^\./(antfly-grep|completions/antfly-grep[^/]*|share/antfly-grep(/|$)|share/man/man1/antfly-grep\.1)' "$work_root/archive-contents.txt"; then
+  echo "Library archive unexpectedly contains grep" >&2
   exit 1
 fi
 grep -Fx "./include/antfly.h" "$work_root/archive-contents.txt" >/dev/null

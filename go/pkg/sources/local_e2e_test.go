@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -35,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,7 +102,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	config, catalog := filepath.Join(root, "profile.json"), filepath.Join(root, "catalog.json")
 	require.NoError(t, writeJSON(config, profile, 1<<20))
 	cliEnv := append(os.Environ(), "SOURCE_E2E_DATABASE_TOKEN=local-e2e-token", "SOURCE_E2E_ACCESS=local-access", "SOURCE_E2E_SECRET=local-secret", "ANTFLY_GREP_TABLE_TOKEN=local-e2e-token", "ANTFLY_GREP_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=")
-	run := func(expectSuccess bool) {
+	run := func(t *testing.T, expectSuccess bool) {
 		t.Helper()
 		command := exec.CommandContext(ctx, sourceCLI, "sync", "--config", config, "--state-dir", filepath.Join(root, "state"), "--catalog-out", catalog)
 		command.Env = cliEnv
@@ -113,7 +115,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	}
 	publisher := &Publisher{Endpoint: profile.Endpoint, Token: "local-e2e-token", Client: gateway.Client()}
 	t.Logf("real native source pipeline: %d records, table %s", count, table)
-	run(true)
+	run(t, true)
 	initial := proxy.counts()
 	require.Equal(t, count+1, initial.content)
 	proof, err := publisher.Query(ctx, table, []byte(`{"limit":1,"order_by":[{"field":"_id","desc":false}]}`))
@@ -139,7 +141,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	}
 	// Foreign application rows and another source share the destination table.
 	require.NoError(t, publisher.Batch(ctx, table, map[string]any{"foreign-application": map[string]any{"content": "application_guard"}}, nil))
-	run(true)
+	run(t, true)
 	unchanged := proxy.counts()
 	require.Equal(t, initial.content, unchanged.content)
 	require.Equal(t, initial.cleanup+cleanupPerRun, unchanged.cleanup)
@@ -162,11 +164,11 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	upstream.objects["docs/event-0000.txt"] = "native_e2e_budget revised_content\n"
 	upstream.mu.Unlock()
 	proxy.arm(sourceID, false)
-	run(false)
+	run(t, false)
 	failedContent := proxy.counts()
 	require.Equal(t, unchanged.content+1, failedContent.content)
 	require.Equal(t, 1, failedContent.contentDrops)
-	run(true)
+	run(t, true)
 	recovered := proxy.counts()
 	require.Equal(t, failedContent.content, recovered.content)
 	require.Equal(t, failedContent.cleanup+cleanupPerRun, recovered.cleanup)
@@ -177,10 +179,10 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	delete(upstream.objects, fmt.Sprintf("docs/event-%04d.txt", count-1))
 	upstream.mu.Unlock()
 	proxy.arm(sourceID, true)
-	run(false)
+	run(t, false)
 	failedCleanup := proxy.counts()
 	require.Equal(t, 1, failedCleanup.cleanupDrops)
-	run(true)
+	run(t, true)
 	cleaned := proxy.counts()
 	require.Equal(t, failedCleanup.content, cleaned.content)
 	require.Equal(t, failedCleanup.cleanup+cleanupPerRun, cleaned.cleanup)
@@ -193,14 +195,14 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	upstream.mu.Lock()
 	upstream.denied = "docs/event-0000.txt"
 	upstream.mu.Unlock()
-	run(false)
+	run(t, false)
 	denied := proxy.counts()
 	require.Equal(t, cleaned.content, denied.content)
 	require.Equal(t, cleaned.cleanup, denied.cleanup)
 	upstream.mu.Lock()
 	upstream.denied = ""
 	upstream.mu.Unlock()
-	run(true)
+	run(t, true)
 	// Verify mixed pages against the real destination as well as the one-row CLI.
 	docs := map[string]Document{}
 	providers := []string{}
@@ -247,6 +249,93 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 		require.NoError(t, err, "foreign row must survive source cleanup")
 	}
 	t.Log("mixed page changed one record; foreign source and application records survived")
+	if grep := os.Getenv("ANTFLY_GREP_TEST_BINARY"); grep != "" {
+		t.Run("replace publication between grep pages", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			firstPage := make(chan struct{})
+			resume := make(chan struct{})
+			var once sync.Once
+			forward := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: target.Scheme, Host: target.Host})
+			forward.ModifyResponse = func(response *http.Response) error {
+				if response.Request.URL.Path != target.Path+tablePath(table)+"/query" || response.StatusCode != 200 {
+					return nil
+				}
+				once.Do(func() {
+					close(firstPage)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+					}
+				})
+				return nil
+			}
+			// The catalog defaults to 128 rows. For small fixtures, negotiate a
+			// two-row page through grep's normal HTTP 413 handling.
+			var continuations atomic.Int32
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == target.Path+tablePath(table)+"/query" {
+					body, err := io.ReadAll(r.Body)
+					var page struct {
+						Limit    int    `json:"limit"`
+						After    []any  `json:"search_after"`
+						Snapshot string `json:"remote_snapshot"`
+					}
+					if err != nil || json.Unmarshal(body, &page) != nil {
+						http.Error(w, "invalid grep page", http.StatusBadRequest)
+						return
+					}
+					if count < 130 && page.Limit > 2 {
+						http.Error(w, "page exceeds fixture limit", http.StatusRequestEntityTooLarge)
+						return
+					}
+					if len(page.After) > 0 && page.Snapshot != "" {
+						continuations.Add(1)
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
+				}
+				forward.ServeHTTP(w, r)
+			}))
+			defer gateway.Close()
+			defer cancel() // Release a parked page before closing its server.
+			raw, err := os.ReadFile(catalog)
+			require.NoError(t, err)
+			var view Catalog
+			require.NoError(t, json.Unmarshal(raw, &view))
+			view.Endpoint = gateway.URL + target.Path
+			pageCatalog := filepath.Join(t.TempDir(), "catalog.json")
+			require.NoError(t, writeJSON(pageCatalog, view, 1<<20))
+			cmd := exec.CommandContext(ctx, grep, "--source-catalog", pageCatalog, "--source", alias, "native_e2e_budget")
+			cmd.Env = cliEnv
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
+			require.NoError(t, cmd.Start())
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case <-firstPage:
+			case err := <-done:
+				t.Fatalf("grep exited before its first page: %v: %s", err, output.Bytes())
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			upstream.mu.Lock()
+			for path := range upstream.objects {
+				if strings.HasPrefix(path, "docs/") {
+					delete(upstream.objects, path)
+				}
+			}
+			upstream.objects["docs/new-publication.txt"] = "native_e2e_budget NEW_PUBLICATION"
+			upstream.mu.Unlock()
+			run(t, true)
+			close(resume)
+			err = <-done
+			require.NoError(t, err, "grep: %s", output.String())
+			require.Equal(t, count-1, bytes.Count(output.Bytes(), []byte("native_e2e_budget")), "every original row must survive the source replacement")
+			require.NotContains(t, output.String(), "NEW_PUBLICATION")
+			require.Positive(t, continuations.Load(), "grep must continue with the retained snapshot")
+		})
+	}
+
 }
 
 func localSourceUUID(t *testing.T) string {

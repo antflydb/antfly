@@ -3697,6 +3697,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     maintenance_worker_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     maintenance_worker_test_mod.addImport("antfly-zig", antfly_mod);
     maintenance_worker_test_mod.addImport("antfly-client", antfly_client_pkg_mod);
+    // Stripped Debug on native ARM64 Linux peaked at 8,695,791,616 bytes for
+    // maintenance and 8,168,898,560 for the graph tests. Round peak + 10% up.
+    const stripped_native_arm64_linux_debug = b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
+        @import("../../../build_support/embedded/shared_library.zig").isStrippedArm64LinuxDebug(target.result, optimize, options.strip);
+    const linux_graph_test_gib: usize = if (stripped_native_arm64_linux_debug) 9 else 7;
     const maintenance_worker_tests = b.addTest(.{
         .root_module = maintenance_worker_test_mod,
         .filters = &.{"testing.maintenance_worker.test.graph metric maintenance"},
@@ -3706,8 +3711,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
         // This root includes the in-process HTTP service and storage runtime.
         // Mach-O optimized codegen measured 8.4 GiB; allow the same debug
-        // headroom as the broad command root without raising Linux admission.
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) 13 else 7) * 1024 * 1024 * 1024,
+        // headroom as the broad command root.
+        .max_rss = @as(usize, if (target.result.os.tag == .macos) 13 else linux_graph_test_gib) * 1024 * 1024 * 1024,
     });
     const run_maintenance_worker_tests = addFilteredTestRunArtifact(b, maintenance_worker_tests);
 
@@ -4517,6 +4522,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_lib_db_result_shape_tests = db_tests_addTests_result.run_lib_db_result_shape_tests;
 
     const metadata_tests_addTests_result = metadata_tests.addTests(b, .{
+        .stripped_native_arm64_linux_debug = stripped_native_arm64_linux_debug,
         .target = target,
         .antfly_test_mod = antfly_test_mod,
         .metadata_storage_test_mod = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
@@ -7306,16 +7312,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lmdb_vopr_test_step.dependOn(&run_lmdb_vopr_tests.step);
 
     const storage_vopr_runtime_test_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/storage_sim_runtime_root.zig"),
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage_sim_runtime_root.zig"),
         .target = target,
         .optimize = optimize,
     });
     antfly_imports.configureRuntimeContracts(storage_vopr_runtime_test_mod);
+    storage_vopr_runtime_test_mod.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
     storage_vopr_runtime_test_mod.addImport("antfly_platform", platform_mod);
     storage_vopr_runtime_test_mod.addImport("antfly_hash", hash_mod);
     storage_vopr_runtime_test_mod.addImport("antfly_pdf", pdf_mod);
     const storage_vopr_runtime_tests = b.addTest(.{
         .root_module = storage_vopr_runtime_test_mod,
+        .filters = &.{ "storage.sim_runtime.", "storage.background_runtime." },
     });
     const run_storage_vopr_runtime_tests = b.addRunArtifact(storage_vopr_runtime_tests);
     const storage_vopr_runtime_test_step = b.step("storage-vopr-runtime-test", "Run storage VOPR runtime and modeled-device tests");
@@ -7840,6 +7848,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     db_split_workload_step.dependOn(&run_db_split_workload_tests.step);
 
     const db_split_vopr_tests = b.addTest(.{
+        // Measured 7,966,248,960 bytes on ARM64 Linux, including 10% headroom at 9 GiB.
+        .max_rss = if (stripped_native_arm64_linux_debug) 9 * 1024 * 1024 * 1024 else 0,
         .root_module = db_test_mod,
         .filters = &.{
             "db split modeled replay fixtures stay green",
@@ -7964,7 +7974,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     };
     const graph_metric_unit_tests = b.addTest(.{
         // The expanded storage-root suite exceeded 8 GiB on macOS ReleaseFast.
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) 10 else 7) * 1024 * 1024 * 1024,
+        .max_rss = @as(usize, if (target.result.os.tag == .macos) 10 else linux_graph_test_gib) * 1024 * 1024 * 1024,
         .root_module = db_test_mod,
         .filters = compileFiltersWithAnchors(
             b,
@@ -8171,7 +8181,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const graph_metric_boundary_tests = b.addTest(.{
         .root_module = graph_metric_boundary_mod,
-        .filters = &.{"boundary dispatcher preserves graph metric readiness across runtime units"},
+        .filters = &.{"boundary dispatcher preserves readiness and storage contention across runtime units"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_graph_metric_boundary_tests = b.addRunArtifact(graph_metric_boundary_tests);

@@ -18558,10 +18558,11 @@ static NSString *termite_metal_shader_source(void) {
            // tile-codegen:end normalization.direct.7 family
            // tile-codegen:begin normalization.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_apply_mrope(device const float *input [[buffer(0)]], device const uint *positions [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_mrope_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    uint total = p.total_chunks * p.head_dim;\n"
-           "    if (gid >= total) return;\n"
-           "    uint chunk = gid / p.head_dim;\n"
-           "    uint d = gid - chunk * p.head_dim;\n"
+           "    bool packed_qkv = p.mode == 3u;\n"
+           "    uint components = packed_qkv ? p.head_dim / 2u : p.head_dim;\n"
+           "    uint chunk = gid / components;\n"
+           "    if (chunk >= p.total_chunks) return;\n"
+           "    uint d = gid - chunk * components;\n"
            "    uint rotary_dim = p.mode == 2u ? 2u * (p.section_t + p.section_h + p.section_w) : p.head_dim;\n"
            "    if (d >= rotary_dim) { output[gid] = input[gid]; return; }\n"
            "    uint half_dim = rotary_dim / 2u;\n"
@@ -18569,7 +18570,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint axis = 0u;\n"
            "    uint local_pair = pair;\n"
            "    uint exponent_dim = rotary_dim;\n"
-           "    if (p.mode == 1u) {\n"
+           "    if (p.mode == 1u || packed_qkv) {\n"
            "        uint pairs_per_axis = half_dim / 2u;\n"
            "        uint4 rotary_pair=antfly_rotary_pair_indices<false,true>(pair,pairs_per_axis);\n"
            "        axis=rotary_pair.x;local_pair=rotary_pair.y;\n"
@@ -18585,6 +18586,21 @@ static NSString *termite_metal_shader_source(void) {
            "    float cos_val = cos(angle);\n"
            "    float sin_val = sin(angle);\n"
            "    uint base = chunk * p.head_dim;\n"
+           "    if (packed_qkv) {\n"
+           "        uint hidden = p.heads_per_token * p.head_dim;\n"
+           "        uint plane = p.total_chunks * p.head_dim;\n"
+           "        uint dst = base + pair;\n"
+           "        uint src = dst + 2u * token * hidden;\n"
+           "        float q0 = input[src], q1 = input[src + half_dim];\n"
+           "        float k0 = input[src + hidden], k1 = input[src + hidden + half_dim];\n"
+           "        output[dst] = antfly_rotary_component<false>(q0,q1,cos_val,sin_val);\n"
+           "        output[dst + half_dim] = antfly_rotary_component<true>(q0,q1,cos_val,sin_val);\n"
+           "        output[plane + dst] = antfly_rotary_component<false>(k0,k1,cos_val,sin_val);\n"
+           "        output[plane + dst + half_dim] = antfly_rotary_component<true>(k0,k1,cos_val,sin_val);\n"
+           "        output[2u * plane + dst] = input[src + 2u * hidden];\n"
+           "        output[2u * plane + dst + half_dim] = input[src + 2u * hidden + half_dim];\n"
+           "        return;\n"
+           "    }\n"
            "    float x0 = input[base + pair];\n"
            "    float x1 = input[base + half_dim + pair];\n"
            "    output[gid] = d < half_dim ? antfly_rotary_component<false>(x0,x1,cos_val,sin_val) : antfly_rotary_component<true>(x0,x1,cos_val,sin_val);\n"
@@ -39027,7 +39043,7 @@ int termite_metal_decode_runtime_vision_norm_rope(termite_metal_decode_runtime *
     }
 }
 
-int termite_metal_decode_runtime_apply_vision_rope_device(
+int antfly_metal_apply_two_axis_rotary_f32(
     termite_metal_decode_runtime *runtime,
     void *input_handle,
     size_t input_offset,
@@ -39037,23 +39053,28 @@ int termite_metal_decode_runtime_apply_vision_rope_device(
     size_t head_dim,
     float theta,
     void *output_handle,
-    size_t output_offset
+    size_t output_offset,
+    uint32_t planes
 ) {
     if (runtime == NULL || input_handle == NULL || positions == NULL || output_handle == NULL) return -1;
     if (runtime->mrope_pipeline == nil) return -2;
     if (total_chunks == 0 || token_count == 0 || head_dim == 0 || (head_dim & 3u) != 0u || theta <= 0.0f) return -3;
-    if (total_chunks % token_count != 0) return -4;
+    if ((planes != 1 && planes != 3) || total_chunks % token_count != 0) return -4;
     if (total_chunks > UINT32_MAX || token_count > UINT32_MAX || head_dim > UINT32_MAX ||
         total_chunks / token_count > UINT32_MAX) return -5;
     if (token_count > SIZE_MAX / 2u || 2u * token_count > SIZE_MAX / sizeof(uint32_t) ||
-        total_chunks > SIZE_MAX / head_dim || total_chunks * head_dim > SIZE_MAX / sizeof(float)) return -6;
+        total_chunks > SIZE_MAX / head_dim || total_chunks * head_dim > UINT32_MAX / planes ||
+        total_chunks * head_dim > SIZE_MAX / sizeof(float) / planes) return -6;
     @autoreleasepool {
         bool frame_owned = (runtime->active_frame_cb == nil);
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        const size_t input_bytes = total_chunks * head_dim * sizeof(float);
+        const size_t input_bytes = total_chunks * head_dim * sizeof(float) * planes;
         if (input_offset > input_buffer.length || input_bytes > input_buffer.length - input_offset ||
             output_offset > output_buffer.length || input_bytes > output_buffer.length - output_offset) return -7;
+        if (planes == 3 && ((input_offset | output_offset) % sizeof(float) != 0 ||
+            (input_buffer == output_buffer && input_offset < output_offset + input_bytes &&
+             output_offset < input_offset + input_bytes))) return -7;
         const size_t positions_bytes = 2u * token_count * sizeof(uint32_t);
         termite_metal_host_staging_slice positions_slice = { nil, 0 };
         if (termite_metal_decode_runtime_stage_host_bytes(runtime, positions, positions_bytes, frame_owned, &positions_slice) != 0) return -8;
@@ -39065,12 +39086,16 @@ int termite_metal_decode_runtime_apply_vision_rope_device(
             .section_t = 0,
             .section_h = 0,
             .section_w = 0,
-            .mode = 1,
+            .mode = planes,
             .theta = theta,
             .freq_scale = 1.0f,
         };
         id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -9;
+        if (!frame_owned && !command_buffer.retainedReferences &&
+            (termite_metal_decode_runtime_retain_frame_resource(runtime, input_buffer) != 0 ||
+             termite_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0 ||
+             termite_metal_decode_runtime_retain_frame_resource(runtime, positions_slice.buffer) != 0)) return -9;
         BOOL encoder_owned = YES;
         id<MTLComputeCommandEncoder> encoder = termite_metal_scoped_compute_encoder_for(
             runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_HEAD_ROPE, &encoder_owned);
@@ -39083,11 +39108,28 @@ int termite_metal_decode_runtime_apply_vision_rope_device(
         }
         antfly_metal_set_compute_pipeline(encoder, (runtime->mrope_pipeline));
         termite_metal_bind_three_buffers(encoder, input_buffer, input_offset, positions_slice.buffer, positions_slice.offset, output_buffer, output_offset, &params, sizeof(params));
-        const size_t total_values = total_chunks * head_dim;
+        const size_t total_values = total_chunks * head_dim / (planes == 3 ? 2 : 1);
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total_values, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->mrope_pipeline, total_values), 1, 1));
         termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
         return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
     }
+}
+
+// Existing single-plane ABI for native runtime clients.
+int termite_metal_decode_runtime_apply_vision_rope_device(
+    termite_metal_decode_runtime *runtime,
+    void *input_handle,
+    size_t input_offset,
+    const uint32_t *positions,
+    size_t total_chunks,
+    size_t token_count,
+    size_t head_dim,
+    float theta,
+    void *output_handle,
+    size_t output_offset
+) {
+    return antfly_metal_apply_two_axis_rotary_f32(runtime, input_handle, input_offset, positions,
+        total_chunks, token_count, head_dim, theta, output_handle, output_offset, 1);
 }
 
 // NomicBERT always rotates Q and K with the same positions and parameters.

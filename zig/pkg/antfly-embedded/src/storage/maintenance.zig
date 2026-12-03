@@ -24,6 +24,7 @@ pub const Operation = enum { check, compact, vacuum };
 pub const State = enum { queued, running, succeeded, failed, canceled };
 
 pub const CancelToken = struct {
+    parent: @import("antfly_cancellation").CancellationToken = .none,
     requested: std.atomic.Value(bool) = .init(false),
 
     pub fn request(self: *CancelToken) void {
@@ -32,6 +33,7 @@ pub const CancelToken = struct {
 
     pub fn check(self: *const CancelToken) !void {
         if (self.requested.load(.acquire)) return error.MaintenanceCanceled;
+        try self.parent.check();
     }
 };
 

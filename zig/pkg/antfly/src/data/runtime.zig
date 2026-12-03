@@ -339,16 +339,15 @@ fn indexRepairFallbackAdvance(
     );
 }
 
-fn indexRepairScanDue(immediate_wake: bool, dirty: bool, last_run_at_ms: u64, now_ms: u64, discovery_interval_ms: u64) bool {
+fn indexRepairScanDue(immediate_wake: bool, dirty: bool, last_run_at_ms: u64, first_discovery_at_ms: u64, now_ms: u64, discovery_interval_ms: u64) bool {
     // Exact durable notifications are edge-triggered work, not polling. They
     // bypass the periodic cadence; per-group and scheduler backoff are checked
     // separately before this decision.
     if (immediate_wake) return true;
-    // Startup catch-up and explicit repair requests provide the initial wake.
-    // Do not turn every fresh runtime round into an unsolicited cluster-wide
-    // repair discovery scan. Once the executor has run, periodic discovery
-    // still recovers a subsequently lost dirty wake.
-    if (last_run_at_ms == 0) return dirty;
+    // A clean startup pass can precede discovery of a quarantined index.
+    // Wait one discovery interval before the first bounded fallback sweep.
+    // Explicit work keeps its immediate admission during that interval.
+    if (last_run_at_ms == 0) return dirty or (first_discovery_at_ms != 0 and now_ms >= first_discovery_at_ms);
     const interval_ms = if (dirty)
         provisioned_index_repair_interval_ms
     else
@@ -6357,6 +6356,7 @@ pub const DataServer = struct {
     provisioned_index_repair_dirty: std.atomic.Value(bool) = .init(false),
     provisioned_index_repair_immediate_wake_count: std.atomic.Value(u64) = .init(0),
     provisioned_index_repair_last_run_at_ms: std.atomic.Value(u64) = .init(0),
+    provisioned_index_repair_first_discovery_at_ms: std.atomic.Value(u64) = .init(0),
     provisioned_index_repair_discovery_interval_ms: u64 = default_provisioned_index_repair_discovery_interval_ms,
     provisioned_index_repair_max_activation_gap_sequences: u64 = 200,
     provisioned_index_repair_max_convergence_rounds: u32 = 32,
@@ -30967,7 +30967,16 @@ pub const DataServer = struct {
         if (dirty and not_before_ms != 0 and now_ms < not_before_ms) return;
         const last_run_at_ms = self.provisioned_index_repair_last_run_at_ms.load(.monotonic);
         const immediate_wake = self.provisioned_index_repair_immediate_wake_count.load(.acquire) != 0;
-        if (!indexRepairScanDue(immediate_wake, dirty, last_run_at_ms, now_ms, self.provisioned_index_repair_discovery_interval_ms)) return;
+        var first_discovery_at_ms: u64 = 0;
+        if (last_run_at_ms == 0 and !dirty and !immediate_wake) {
+            if (self.store_registration == null) return;
+            first_discovery_at_ms = self.provisioned_index_repair_first_discovery_at_ms.load(.monotonic);
+            if (first_discovery_at_ms == 0) {
+                const deadline = now_ms +| @max(1, self.provisioned_index_repair_discovery_interval_ms);
+                first_discovery_at_ms = self.provisioned_index_repair_first_discovery_at_ms.cmpxchgStrong(0, deadline, .monotonic, .monotonic) orelse deadline;
+            }
+        }
+        if (!indexRepairScanDue(immediate_wake, dirty, last_run_at_ms, first_discovery_at_ms, now_ms, self.provisioned_index_repair_discovery_interval_ms)) return;
         try self.requestProvisionedIndexRepair();
     }
 
@@ -45981,12 +45990,14 @@ fn consumerTests() type {
         }
 
         test "index repair scan periodically rediscovers debt after a lost wake" {
-            try std.testing.expect(!indexRepairScanDue(false, false, 0, 20_000, 30_000));
-            try std.testing.expect(indexRepairScanDue(false, true, 0, 20_000, 30_000));
-            try std.testing.expect(!indexRepairScanDue(false, false, 100, 20_000, 30_000));
-            try std.testing.expect(indexRepairScanDue(false, false, 100, 30_100, 30_000));
-            try std.testing.expect(indexRepairScanDue(false, true, 100, 5_100, 30_000));
-            try std.testing.expect(indexRepairScanDue(true, true, 100, 101, 30_000));
+            try std.testing.expect(!indexRepairScanDue(false, false, 0, 30_100, 20_000, 30_000));
+            try std.testing.expect(indexRepairScanDue(false, true, 0, 30_100, 20_000, 30_000));
+            try std.testing.expect(indexRepairScanDue(false, false, 0, 30_100, 30_100, 30_000));
+            try std.testing.expect(!indexRepairScanDue(false, false, 0, 0, 80_000, 30_000));
+            try std.testing.expect(!indexRepairScanDue(false, false, 100, 30_100, 20_000, 30_000));
+            try std.testing.expect(indexRepairScanDue(false, false, 100, 30_100, 30_100, 30_000));
+            try std.testing.expect(indexRepairScanDue(false, true, 100, 30_100, 5_100, 30_000));
+            try std.testing.expect(indexRepairScanDue(true, true, 100, 30_100, 101, 30_000));
         }
 
         test "index repair fallback backoff never blocks an exact durable wake" {

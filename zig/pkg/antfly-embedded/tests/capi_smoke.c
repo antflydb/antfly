@@ -223,8 +223,7 @@ static int run_signal_lifetime_smoke(void) {
                 remove(identity_path);
                 rmdir(namespace_path);
             } else if (strncmp(entry->d_name, ".aflite-maintenance-", 20) == 0) {
-                snprintf(first_path, sizeof(first_path), "%s/%s", directory, entry->d_name);
-                remove(first_path);
+                unlinkat(dirfd(entries), entry->d_name, 0);
             }
         }
         closedir(entries);

@@ -159,7 +159,10 @@ def forwarded_scan(
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests_seen.append(body)
                 response = requests.post(
-                    api.url + f"/tables/{table}/query", json=body, timeout=60
+                    api.url + f"/tables/{table}/query",
+                    json=body,
+                    headers={"Prefer": self.headers.get("Prefer", "")},
+                    timeout=60,
                 )
                 if len(requests_seen) == 1:
                     assert response.status_code == 200, (response.text, body)

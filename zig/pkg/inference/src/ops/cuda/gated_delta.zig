@@ -176,6 +176,61 @@ pub fn packetGeometrySupported(key_heads: usize, value_heads: usize, dim: usize,
     return dim == 128 and value_dim == 128 and conv_kernel == 4 and key_heads == 16 and (value_heads == 16 or value_heads == 32);
 }
 
+/// Per page and value head, retain a normalized 128-element key, the 128
+/// value-column updates and one decay. These factors use the same F32
+/// multiplication and addition order as the ordinary P2 decode.
+pub fn verifiedRecordBytes(items: usize, value_heads: usize) !usize {
+    if (items == 0 or (value_heads != 16 and value_heads != 32)) return error.InvalidShape;
+    return std.math.mul(usize, try std.math.mul(usize, items, value_heads), 257 * @sizeOf(f32));
+}
+
+pub const CommitBinding = extern struct {
+    state: driver.CUdeviceptr = 0,
+    updates: driver.CUdeviceptr = 0,
+};
+const CommitPacket = extern struct {
+    pages: [192]CommitBinding = @splat(.{}),
+};
+pub const max_commit_bindings = @typeInfo(@FieldType(CommitPacket, "pages")).array.len;
+pub const PairSelection = extern struct {
+    winners: driver.CUdeviceptr = 0,
+    rows: u32 = 0,
+    proposed: u32 = 0,
+    tokens: [16]u32 = @splat(0),
+
+    pub fn init(bank: buffer.DeviceBuffer, proposals: []const ?u32) !PairSelection {
+        var result = PairSelection{};
+        if (bank.ptr == 0 or proposals.len == 0 or proposals.len > result.tokens.len or
+            bank.len < proposals.len * 2 * @sizeOf(u32)) return error.InvalidExecutionPlan;
+        result.winners = bank.ptr;
+        result.rows = @intCast(proposals.len);
+        for (proposals, 0..) |proposal, row| if (proposal) |token| {
+            result.proposed |= @as(u32, 1) << @intCast(row);
+            result.tokens[row] = token;
+        };
+        return result;
+    }
+
+    pub fn matches(self: *const PairSelection, row: usize, first: u32) bool {
+        return self.proposed & (@as(u32, 1) << @intCast(row)) != 0 and first == self.tokens[row];
+    }
+};
+comptime {
+    if (@sizeOf(CommitBinding) != 16 or @sizeOf(CommitPacket) != 3072 or @sizeOf(PairSelection) != 80)
+        @compileError("GDN verified commit ABI changed");
+}
+
+test "verified pair selection distinguishes token zero from an absent proposal" {
+    const inputs = [_]?u32{ 0, null, 31 };
+    const bytes = 2 * inputs.len * @sizeOf(u32);
+    const choice = try PairSelection.init(.{ .ptr = 8, .len = bytes }, &inputs);
+    try std.testing.expect(choice.matches(0, 0));
+    try std.testing.expect(!choice.matches(1, 0));
+    try std.testing.expect(choice.matches(2, 31));
+    try std.testing.expect(!choice.matches(2, 30));
+    try std.testing.expectError(error.InvalidExecutionPlan, PairSelection.init(.{ .ptr = 8, .len = bytes - 1 }, &inputs));
+}
+
 /// The convolution and recurrent intermediates are private to the packet
 /// and retire together after submission.
 pub const PacketScratch = struct {
@@ -272,6 +327,55 @@ pub const Module = struct {
         self.fused_decode_calls += 1;
         self.fused_decode_pages += params.base.items;
         self.cached_batch_calls += 1;
+    }
+
+    /// First commit the trusted input for each page. Its history is now in
+    /// next_history. A second projected input, when present, writes tentative
+    /// history into the original history buffer and emits compact state factors.
+    /// Separate launches order the shared convolution key-head histories across CTAs.
+    pub fn runVerifiedPair(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, records: buffer.DeviceBuffer) !void {
+        const items = params.base.items;
+        if (items == 0 or items > max_packet_rows or !packetGeometrySupported(params.base.key_heads, params.base.value_heads, 128, 128, 4))
+            return error.InvalidExecutionPlan;
+        const record_bytes = try verifiedRecordBytes(items, params.base.value_heads);
+        _ = try buffer.validateRegion(records, record_bytes, @alignOf(f32));
+        var rows: u32 = 0;
+        for (params.lengths[0..items], params.offsets[0..items], params.base.pages[0..items]) |length, offset, page| {
+            if (length != 2 or offset != rows or page.state == 0 or page.history == 0 or
+                page.next_history == 0 or page.history == page.next_history) return error.InvalidExecutionPlan;
+            rows += length;
+        }
+        var record_ptr = records.ptr;
+        // The normal decode kernel uses each page's packed offset. Present
+        // only its first position without moving activations or kernel code.
+        var first = params.*;
+        @memset(first.lengths[0..items], 1);
+        var trusted = [_]?*anyopaque{@ptrCast(&first)};
+        const heads = items * params.base.value_heads;
+        try self.launchFusedDecode(ctx, &first, &trusted, items);
+        // CUDA copies launch parameters on submission. Reuse the same
+        // one-position packet for the proposed input and its next history.
+        for (first.offsets[0..items], first.initialized[0..items], first.base.pages[0..items]) |*offset, *initialized, *page| {
+            offset.* += 1;
+            initialized.* = 1;
+            std.mem.swap(driver.CUdeviceptr, &page.history, &page.next_history);
+        }
+        var proposal = [_]?*anyopaque{ @ptrCast(&first), &record_ptr };
+        try self.program.launch(ctx, .verify_proposal_p2, 1, heads, 256, &proposal);
+    }
+
+    /// Bindings contain complete layers in the same page order as the target
+    /// head. The device tests that head before writing each private matrix.
+    pub fn commitMatching(self: *Module, ctx: *context.CudaContext, bindings: []const CommitBinding, value_heads: u32, selection: PairSelection) !void {
+        if (bindings.len == 0 or bindings.len > max_commit_bindings or selection.rows == 0 or
+            selection.rows > selection.tokens.len or bindings.len % selection.rows != 0 or (value_heads != 16 and value_heads != 32))
+            return error.InvalidExecutionPlan;
+        var packet: CommitPacket = .{};
+        @memcpy(packet.pages[0..bindings.len], bindings);
+        var heads = value_heads;
+        var gate = selection;
+        var args = [_]?*anyopaque{ &packet, &heads, &gate };
+        try self.program.launch(ctx, .commit_matching_p2, 128 * 128 / 256, @as(u32, @intCast(bindings.len)) * heads, 256, &args);
     }
 
     fn launchFusedDecode(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, packet: []?*anyopaque, pages: usize) !void {
