@@ -16,6 +16,7 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 const runtime = @import("../runtime/root.zig");
+const decoder_routes = @import("../execution/decoder_routes.zig");
 const gpt_model_mod = @import("../models/gpt.zig");
 const qwen3vl_projector = @import("../architectures/qwen3vl_projector.zig");
 
