@@ -246,7 +246,9 @@ export function persistentMigrationLock(
       // Kysely calls release even when acquire fails. Never remove an
       // unconfirmed claim, including one whose INSERT might still commit.
       if (!claim) return;
-      const deadline = performance.now() + wait;
+      // A zero acquisition timeout means fail fast on an occupied lock.
+      // Releasing a claim we already own still needs a reconciliation window.
+      const deadline = performance.now() + 30_000;
       for (;;) {
         try {
           if (!(await storage.remove(db, claim.ownerToken))) {

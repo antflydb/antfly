@@ -152,7 +152,7 @@ it.each([
     if (attempts++ === 0) throw { code };
     return remove(...args);
   });
-  const lock = persistentMigrationLock(store, { waitTimeoutMs: 1000 });
+  const lock = persistentMigrationLock(store, { waitTimeoutMs: 0 });
   await lock.acquire(db);
   await lock.release(db);
   expect(store.remove).toHaveBeenCalledTimes(2);
@@ -160,13 +160,21 @@ it.each([
 });
 
 it("stops release retries at its deadline and preserves recoverable ownership", async () => {
-  const { store, db, claim } = fixture();
-  const lock = persistentMigrationLock(store, { waitTimeoutMs: 0 });
-  await lock.acquire(db);
-  store.remove = vi.fn(async () => {
-    throw { code: "40001" };
-  });
-  await expect(lock.release(db)).rejects.toMatchObject({ code: "ANTFLY_MIGRATION_LOCK_UNKNOWN" });
-  expect(store.remove).toHaveBeenCalledTimes(1);
-  expect(claim()).not.toBeNull();
+  vi.useFakeTimers();
+  try {
+    const { store, db, claim } = fixture();
+    const lock = persistentMigrationLock(store, { waitTimeoutMs: 0 });
+    await lock.acquire(db);
+    store.remove = vi.fn(async () => {
+      throw { code: "40001" };
+    });
+    const result = expect(lock.release(db)).rejects.toMatchObject({
+      code: "ANTFLY_MIGRATION_LOCK_UNKNOWN",
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await result;
+    expect(claim()).not.toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
