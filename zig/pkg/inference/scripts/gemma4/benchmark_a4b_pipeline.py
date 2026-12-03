@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Time one greedy A4B request through contiguous Metal stages over SSH stdio."""
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+import shlex
+import struct
+import sys
+import time
+
+
+def on_host(host, command):
+    if host == "local":
+        return command
+    return ["ssh", "-T", "-o", "BatchMode=yes", "--", host, shlex.join(command)]
+
+
+async def verify_model(host, path, expected):
+    proc = await asyncio.create_subprocess_exec(
+        *on_host(host, ["/usr/bin/openssl", "dgst", "-sha256", "-r", path]),
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, _ = await proc.communicate()
+        if proc.returncode or output.split()[:1] != [expected.encode()]:
+            raise ValueError(f"checkpoint verification failed on {host}")
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def send(proc, data):
+    proc.stdin.write(data)
+    await proc.stdin.drain()
+
+
+async def benchmark(args):
+    workers = []
+    logs = []
+    started = time.monotonic()
+    try:
+        await asyncio.gather(
+            *(
+                verify_model(host, model, args.sha256)
+                for host, _, model, _ in args.worker
+            )
+        )
+        verified = time.monotonic()
+        begin = 0
+        for idx, (host, binary, model, end) in enumerate(args.worker):
+            command = [
+                "env",
+                "-u",
+                "ANTFLY_INFERENCE_SERVER_URL",
+                "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH=1",
+                "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE=1",
+                binary,
+                "generate",
+                model,
+                args.prompt,
+                "--backend",
+                "metal",
+                "--mode",
+                "eager",
+                "--cache-dtype",
+                "f16",
+                "--raw-prompt",
+                "--ignore-eos",
+                "--temperature",
+                "0",
+                "--a4b-residency-mode",
+                "resident",
+                "--a4b-memory-budget-mb",
+                str(args.budget_mb),
+                "--max-tokens",
+                str(args.tokens),
+                "--a4b-pipeline-stage",
+                f"{begin}:{end}",
+            ]
+            log = (args.out_dir / f"stage-{idx}.log").open("xb")
+            logs.append(log)
+            proc = await asyncio.create_subprocess_exec(
+                *on_host(host, command),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=log,
+            )
+            workers.append(proc)
+            begin = int(end)
+        headers = await asyncio.gather(*(p.stdout.readexactly(64) for p in workers))
+        begin = 0
+        for header, spec in zip(headers, args.worker):
+            magic, lower, upper, layers, width, prompt_len, chunk, tokens, _ = (
+                struct.unpack("<4s7I32s", header)
+            )
+            if (magic, lower, upper) != (b"AFS1", begin, int(spec[-1])) or header[
+                12:
+            ] != headers[0][12:]:
+                raise ValueError(
+                    "stage geometry or tokenized prompt differs across workers"
+                )
+            begin = upper
+        if (
+            begin != layers
+            or width != 2816
+            or not 0 < chunk <= prompt_len
+            or tokens != args.tokens
+        ):
+            raise ValueError("invalid stage contract")
+        ready = time.monotonic()
+        await asyncio.gather(*(send(p, b"RUN1") for p in workers))
+        generated = []
+        position = 0
+        first_token = None
+        while len(generated) < tokens:
+            rows = min(chunk, prompt_len - position) if position < prompt_len else 1
+            position += rows
+            frame = struct.pack("<2I", position, rows)
+            for idx, proc in enumerate(workers):
+                if await proc.stdout.readexactly(8) != frame:
+                    raise ValueError(f"stage {idx} returned an invalid KV position")
+                if idx + 1 < len(workers):
+                    data = await proc.stdout.readexactly(rows * width * 4)
+                    await send(workers[idx + 1], frame + data)
+            if position >= prompt_len:
+                token = await workers[-1].stdout.readexactly(4)
+                generated.append(struct.unpack("<I", token)[0])
+                if first_token is None:
+                    first_token = time.monotonic()
+                if len(generated) < tokens and len(workers) > 1:
+                    await send(workers[0], token)
+        finished = time.monotonic()
+        for proc in workers:
+            proc.stdin.close()
+        if any(await asyncio.gather(*(p.wait() for p in workers))):
+            raise RuntimeError("a worker failed during shutdown")
+        return {
+            "workers": args.worker,
+            "model_sha256": args.sha256,
+            "prompt": args.prompt,
+            "prompt_tokens": prompt_len,
+            "prefill_chunk": chunk,
+            "token_ids": generated,
+            "verify_seconds": verified - started,
+            "startup_seconds": ready - verified,
+            "prefill_seconds": first_token - ready,
+            "decode_seconds": finished - first_token,
+            "decode_tok_s": (tokens - 1) / (finished - first_token),
+        }
+    finally:
+        for proc in workers:
+            if proc.returncode is None:
+                proc.stdin.close()
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+        for proc in workers:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+        for log in logs:
+            log.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--worker",
+        nargs=4,
+        action="append",
+        required=True,
+        metavar=("HOST_OR_LOCAL", "BINARY", "GGUF", "END_LAYER"),
+    )
+    parser.add_argument(
+        "--sha256",
+        default="3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    )
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--budget-mb", type=int, default=14500)
+    parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--prompt", required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+    ends = [int(worker[-1]) for worker in args.worker]
+    if (
+        ends[-1] != 30
+        or any(a >= b for a, b in zip([0] + ends, ends))
+        or args.tokens < 2
+    ):
+        parser.error(
+            "workers must cover layers 0 through 30 in order and generate at least two tokens"
+        )
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=args.timeout))
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        asyncio.IncompleteReadError,
+        asyncio.TimeoutError,
+    ) as exc:
+        sys.exit(
+            f"pipeline failed ({type(exc).__name__}): {exc}. See {args.out_dir}/stage-*.log"
+        )
+    (args.out_dir / "timing.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(
+        f"{result['decode_tok_s']:.2f} tok/s, {result['prefill_seconds']:.3f} s prefill"
+    )
+
+
+if __name__ == "__main__":
+    main()

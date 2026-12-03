@@ -1,0 +1,106 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One request, contiguous A4B layers, and one paged KV state per process.
+//! The benchmark coordinator connects the workers' stdio over SSH. Log output
+//! remains on stderr. Framing checks the logical KV position before each stage.
+const std = @import("std");
+const gpt = @import("architectures/gpt.zig");
+const model = @import("models/gpt.zig");
+const ops = @import("ops/ops.zig");
+const generation = @import("pipelines/generation.zig");
+
+pub fn run(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cb: *const ops.ComputeBackend,
+    cfg: model.Config,
+    layers: [2]u16,
+    prompt: []const i32,
+    tokens: usize,
+    prefill_chunk: usize,
+    state: *generation.NativeDecodeState,
+) !void {
+    if (@import("builtin").target.cpu.arch.endian() != .little or
+        !@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(cfg) or
+        cfg.ple_hidden_size != 0 or cfg.num_kv_shared_layers != 0 or layers[0] >= layers[1] or
+        layers[1] > cfg.num_hidden_layers or prompt.len == 0 or tokens == 0) return error.UnsupportedShape;
+    const chunk = if (prefill_chunk == 0) prompt.len else @min(prompt.len, prefill_chunk);
+    const first = layers[0] == 0;
+    const last = layers[1] == cfg.num_hidden_layers;
+    const ids = try allocator.alloc(i64, prompt.len);
+    defer allocator.free(ids);
+    for (prompt, ids) |token, *id| id.* = token;
+    const incoming = try allocator.alloc(f32, if (first) 0 else try std.math.mul(usize, chunk, cfg.hidden_size));
+    defer allocator.free(incoming);
+    const embedding = if (first) try gpt.getEmbeddingWeight(cb, cfg) else null;
+    defer if (embedding) |weight| cb.free(weight);
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [8192]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(io, &in_buf);
+    var output = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const r = &input.interface;
+    const w = &output.interface;
+    try w.writeAll("AFS1");
+    for ([_]usize{ layers[0], layers[1], cfg.num_hidden_layers, cfg.hidden_size, prompt.len, chunk, tokens }) |n|
+        try w.writeInt(u32, std.math.cast(u32, n) orelse return error.UnsupportedShape, .little);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(prompt), &digest, .{});
+    try w.writeAll(&digest);
+    try w.flush();
+    if (!std.mem.eql(u8, try r.take(4), "RUN1")) return error.InvalidArguments;
+
+    var generated: usize = 0;
+    var consumed: usize = 0;
+    var previous: i64 = 0;
+    while (generated < tokens) {
+        const prefill = consumed < ids.len;
+        const rows = if (prefill) @min(chunk, ids.len - consumed) else 1;
+        if (prefill) try state.appendPrefillChunk(rows) else try state.appendGeneratedToken();
+        const seq = state.total_tokens;
+        var context = state.gptDecodeContext(seq, rows);
+        const hidden = if (embedding) |weight| blk: {
+            if (!prefill and !last) previous = try r.takeInt(u32, .little);
+            if (!prefill and previous >= cfg.vocab_size) return error.InvalidTokenId;
+            const step_ids: []const i64 = if (prefill) ids[consumed..][0..rows] else &.{previous};
+            break :blk try gpt.lookupScaledTokenEmbeddings(cb, allocator, cfg, weight, step_ids, rows, cfg.hidden_size);
+        } else blk: {
+            if (try r.takeInt(u32, .little) != seq or try r.takeInt(u32, .little) != rows) return error.InvalidArguments;
+            const values = incoming[0 .. rows * cfg.hidden_size];
+            try r.readSliceAll(std.mem.sliceAsBytes(values));
+            break :blk try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(cfg.hidden_size) });
+        };
+        const result = try gpt.forwardA4bStage(cb, allocator, cfg, hidden, layers[0], layers[1], &context);
+        defer cb.free(result);
+        if (prefill) consumed += rows;
+        try w.writeInt(u32, @intCast(seq), .little);
+        try w.writeInt(u32, @intCast(rows), .little);
+        if (!last) {
+            const output_rows = try cb.toFloat32(result, allocator);
+            defer allocator.free(output_rows);
+            if (output_rows.len != rows * cfg.hidden_size) return error.InvalidShape;
+            try w.writeAll(std.mem.sliceAsBytes(output_rows));
+        } else if (consumed == ids.len) {
+            const normalized = try gpt.applyFinalNorm(cb, allocator, cfg, result);
+            defer if (normalized != result) cb.free(normalized);
+            const token = try gpt.greedyLastTokenTensorFromFinalHiddenRetain(cb, allocator, cfg, .{ .hidden = normalized, .total_rows = rows });
+            defer if (token.token_tensor) |t| cb.free(t);
+            previous = @intCast(token.token_id);
+            try w.writeInt(u32, @intCast(token.token_id), .little);
+        }
+        try w.flush();
+        if (consumed == ids.len) generated += 1;
+    }
+}

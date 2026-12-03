@@ -1,6 +1,24 @@
 # Multi-Device Inference
 
-Antfly inference supports splitting model execution across multiple compute devices (CPU+GPU, multiple GPUs, or networked machines). This builds on the graph partitioning system described in [GRAPH.md](GRAPH.md).
+Antfly’s graph executor can split a graph across compute backends supplied by the caller in the same process. The experimental Gemma 4 A4B Metal benchmark also runs contiguous layer ranges on separate hosts over SSH. The executor builds on the partitioning system described in [GRAPH.md](GRAPH.md).
+
+## A4B over SSH
+
+The [A4B pipeline benchmark](scripts/gemma4/benchmark_a4b_pipeline.py) launches a native generation process on each Mac. The first stage embeds the prompt and subsequent token IDs. Each stage executes its assigned layers and retains its own paged KV state. The last stage applies the final norm and language-model head and returns the greedy token. Each boundary carries FP32 hidden rows in binary over stdio. The coordinator verifies the checkpoint digest, tokenized prompt, stage boundaries and frame positions.
+
+Each worker currently loads the complete resident Q4_0 checkpoint. This benchmark measures distributed execution latency. Its per-host memory requirement still includes full-model load admission. It supports text-only, batch-one, fixed-length greedy generation with F16 KV. Stage execution is eager. The regular single-GPU Metal comparison uses the prepared decoder.
+
+For a two-Mac 15/15 split, supply absolute paths valid on each named host. Use a fresh output directory for each run.
+
+```sh
+python3 scripts/gemma4/benchmark_a4b_pipeline.py \
+  --worker local "$LOCAL_ANTFLY" "$LOCAL_GGUF" 15 \
+  --worker stinkbug "$REMOTE_ANTFLY" "$REMOTE_GGUF" 30 \
+  --prompt 'Explain in two concise sentences why LSM trees are useful for write-heavy databases.' \
+  --tokens 128 --out-dir results/a4b-two-mac
+```
+
+A single worker ending at layer 30 supplies the unpartitioned eager control. The JSON result records token IDs, checkpoint verification, startup, prefill and decode wall time. Compare token IDs across placements before interpreting throughput.
 
 ## Architecture
 

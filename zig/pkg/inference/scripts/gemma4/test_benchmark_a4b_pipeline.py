@@ -1,0 +1,76 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise stage framing over real pipes, including a short final prefill chunk."""
+
+import asyncio
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+from benchmark_a4b_pipeline import benchmark
+
+
+class PipelineTest(unittest.TestCase):
+    def test_two_stages_return_tokens_only_after_prefill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "fixture"
+            model.write_bytes(b"stage protocol fixture")
+            worker = root / "stage"
+            worker.write_text("""#!/usr/bin/env python3
+import struct
+import sys
+
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
+writer.write(struct.pack('<4s7I32s', b'AFS1', begin, end, 30, 2816, 3, 2, 3, bytes(32)))
+writer.flush()
+assert reader.read(4) == b'RUN1'
+for step, (position, rows) in enumerate([(2, 2), (3, 1), (4, 1), (5, 1)]):
+    frame = struct.pack('<2I', position, rows)
+    activations = bytes([step]) * (rows * 2816 * 4)
+    if begin:
+        assert reader.read(8) == frame
+        assert reader.read(len(activations)) == activations
+    elif step > 1:
+        assert struct.unpack('<I', reader.read(4))[0] == step - 1
+    writer.write(frame)
+    if end < 30:
+        writer.write(activations)
+    elif position >= 3:
+        writer.write(struct.pack('<I', step))
+    writer.flush()
+""")
+            worker.chmod(0o755)
+            args = SimpleNamespace(
+                worker=[
+                    ("local", str(worker), str(model), str(end)) for end in (15, 30)
+                ],
+                out_dir=root,
+                sha256=hashlib.sha256(model.read_bytes()).hexdigest(),
+                prompt="test",
+                budget_mb=14500,
+                tokens=3,
+            )
+            result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
+            self.assertEqual(result["token_ids"], [1, 2, 3])
+            self.assertEqual(result["prefill_chunk"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

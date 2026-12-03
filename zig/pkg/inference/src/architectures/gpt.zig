@@ -6713,6 +6713,30 @@ fn finishGemmaDenseNoPleFfnTail(
     return scaled;
 }
 
+/// Takes ownership of the incoming hidden rows. Each layer owns its KV on
+/// this backend. The stage protocol currently admits only independent A4B
+/// layers without per-layer inputs or shared KV donors.
+pub fn forwardA4bStage(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input: CT,
+    begin: usize,
+    end: usize,
+    context: *const DecodeContext,
+) !CT {
+    var hidden = input;
+    errdefer cb.free(hidden);
+    if (!gemma4_runtime.isQualifiedA4bArchitecture(config) or config.num_kv_shared_layers != 0 or
+        config.ple_hidden_size != 0 or begin >= end or end > config.num_hidden_layers) return error.UnsupportedShape;
+    for (begin..end) |layer| {
+        const next = try decoderBlock(cb, allocator, config, hidden, 1, context.total_sequence_len, config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer), layer, context, null, .{}, null, null, null, null, null, null);
+        if (next != hidden) cb.free(hidden);
+        hidden = next;
+    }
+    return hidden;
+}
+
 fn decoderBlock(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
