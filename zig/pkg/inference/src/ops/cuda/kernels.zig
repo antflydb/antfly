@@ -500,6 +500,18 @@ fn generatedGqaScorePreworkSelectionFor(
         request.format == 2 and request.value_format == 2 and
         request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes;
 
+    // A4B has 25 local 8-KV-head layers and five global 2-KV-head layers.
+    if (compute_major == 12 and compute_minor == 1 and request.num_heads == 16 and
+        request.format == 2 and request.value_format == 2 and
+        request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes and
+        (mode == .explicit or request.kv_seq_len >= 29))
+    {
+        if (request.num_kv_heads == 8 and request.head_dim == 256 and request.sliding_window == 1024)
+            return .{ .route = .gemma4_f16_local, .score_capacity = 1024 };
+        if (request.num_kv_heads == 2 and request.head_dim == 512 and request.sliding_window == 0)
+            return .{ .route = .gemma4_f16_global, .score_capacity = cuda_kernel_renderer.generated_attention_score_prework_max_kv_tokens };
+    }
+
     if (f16_gemma4) {
         const selection: ?GeneratedGqaScorePreworkSelection = if (request.head_dim == 256 and request.sliding_window == 512)
             .{ .route = .gemma4_f16_local, .score_capacity = 512 }
@@ -10660,6 +10672,13 @@ pub const KernelModule = struct {
             null,
         );
         ctx.noteKernelLaunch();
+        // Reserve room for one physical-row index per visible key and a warp
+        // of prefix maxima. The kernel checks the live count on graph replay.
+        const parallel_coefficients = consumer == .serial and ctx.info.compute_major == 12 and
+            ctx.info.compute_minor == 1 and r.num_heads == 16 and r.format == 2 and r.value_format == 2 and
+            ((r.head_dim == 256 and r.num_kv_heads == 8 and r.sliding_window == 1024) or
+                (r.head_dim == 512 and r.num_kv_heads == 2 and r.sliding_window == 0));
+        const consumer_shared_bytes = if (parallel_coefficients) (1024 + 32) * @sizeOf(u32) else consume_launch.dynamic_shared_memory_bytes;
         try ctx.launchKernel(
             consume,
             consume_grid_x,
@@ -10668,7 +10687,7 @@ pub const KernelModule = struct {
             consume_launch.threads_per_block,
             1,
             1,
-            consume_launch.dynamic_shared_memory_bytes,
+            consumer_shared_bytes,
             ctx.stream,
             &consume_params,
             null,
@@ -21646,6 +21665,46 @@ test "generated CUDA paged score prework selects exact Gemma 4 F16 boundaries" {
     try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.gemma4_f16_global, global.route);
     try std.testing.expectEqual(@as(u16, 4096), global.score_capacity);
     try std.testing.expectEqual(@as(?usize, 128 * 1024), global.workspaceBytes(8));
+}
+
+test "GB10 A4B paged score prework selects measured local and global F16 layouts" {
+    var request = GeneratedGqaScorePreworkRequest{
+        .batch = 1,
+        .q_seq_len = 1,
+        .kv_seq_len = 29,
+        .num_heads = 16,
+        .num_kv_heads = 8,
+        .head_dim = 256,
+        .sliding_window = 1024,
+        .mask_len = 0,
+        .bias_mode = 0,
+        .key_row_bytes = 4096,
+        .base_key_row_bytes = 4096,
+        .value_row_bytes = 4096,
+        .block_count = 1,
+        .page_size_tokens = 32,
+        .format = 2,
+        .value_format = 2,
+        .physical_token_capacity = 32,
+    };
+    const local = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse return error.MissingScorePreworkSelection;
+    try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.gemma4_f16_local, local.route);
+    try std.testing.expectEqual(@as(usize, 1024), local.score_capacity);
+    try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .disabled, 12, 1) == null);
+    try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 8, 9) == null);
+    request.kv_seq_len = 28;
+    try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
+    request.kv_seq_len = 29;
+    request.num_kv_heads = 2;
+    request.head_dim = 512;
+    request.sliding_window = 0;
+    request.key_row_bytes = 2048;
+    request.base_key_row_bytes = 2048;
+    request.value_row_bytes = 2048;
+    const global = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse return error.MissingScorePreworkSelection;
+    try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.gemma4_f16_global, global.route);
+    request.mask_len = 1;
+    try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
 }
 
 test "generated CUDA paged score prework selects exact Gemma 4 one-KV-head boundaries" {
