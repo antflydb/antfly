@@ -231,6 +231,18 @@ def test_pgwire_rejections_preserve_feature_cause():
         server.stop()
 
 
+def _pool_client(psycopg, port):
+    return psycopg.connect(
+        host="127.0.0.1",
+        port=port,
+        dbname="default",
+        user="admin",
+        password=harness.AUTH_BOOTSTRAP_PASSWORD,
+        sslmode="disable",
+        autocommit=True,
+    )
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_engine", ["local", "lite"])
 def test_pgwire_transaction_pool(storage_engine):
@@ -249,17 +261,6 @@ def test_pgwire_transaction_pool(storage_engine):
             "transaction_wait_timeout_ms": 3000,
         },
     )
-
-    def connect():
-        return psycopg.connect(
-            host="127.0.0.1",
-            port=server.pgwire_port,
-            dbname="default",
-            user="admin",
-            password=harness.AUTH_BOOTSTRAP_PASSWORD,
-            sslmode="disable",
-            autocommit=True,
-        )
 
     def wait_for(**expected):
         deadline = time.monotonic() + 5
@@ -281,9 +282,9 @@ def test_pgwire_transaction_pool(storage_engine):
 
     try:
         with (
-            connect() as owner,
-            connect() as next_client,
-            connect() as extra,
+            _pool_client(psycopg, server.pgwire_port) as owner,
+            _pool_client(psycopg, server.pgwire_port) as next_client,
+            _pool_client(psycopg, server.pgwire_port) as extra,
             ThreadPoolExecutor(1) as worker,
         ):
             wait_for(
@@ -336,5 +337,41 @@ def test_pgwire_transaction_pool(storage_engine):
                 transaction_rejections_total=2,
                 transaction_wait_timeouts_total=1,
             )
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_transaction_pool_data_node():
+    from port_reservations import find_free_port
+
+    psycopg = pytest.importorskip("psycopg")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    port = find_free_port()
+    server = harness.StatefulAntflyServer(
+        binary,
+        "127.0.0.1",
+        0,
+        auth_enabled=True,
+        data_config={
+            "pgwire": {
+                "enabled": True,
+                "bind_port": port,
+                "max_transactions": 1,
+                "max_transaction_waiters": 0,
+            }
+        },
+    )
+    try:
+        with _pool_client(psycopg, port) as owner, _pool_client(psycopg, port) as peer:
+            owner.execute("BEGIN")
+            with pytest.raises(psycopg.Error, match="wait queue is full") as full:
+                peer.execute("BEGIN")
+            assert full.value.sqlstate == "53300"
+            owner.execute("ROLLBACK")
+            peer.execute("BEGIN")
+            peer.execute("COMMIT")
     finally:
         server.stop()
