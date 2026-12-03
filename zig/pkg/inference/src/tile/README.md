@@ -90,6 +90,63 @@ TMPDIR=/private/tmp clang -O3 -fobjc-arc -framework Foundation -framework Metal 
 # .cu and .cl extensions select CUDA and OpenCL conformance programs.
 ```
 
+## Qwen4 CUDA operators
+
+The standalone CUDA images implement the Qwen4 hyper-connection mixer and
+the pooled-key indexer used by its sparse attention layers. The dense and MoE
+variants share these operations. Checkpoint loading and the decoder graph are
+separate integration work. [Upstream graph](https://github.com/ggml-org/llama.cpp/blob/c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06/src/models/qwen4exp.cpp)
+
+Launch each kernel with a 1D block of **128 threads** and zero dynamic shared
+memory. Pass the input pointers in table order, the output pointer, then the
+Zig `extern struct` shape by value. All shape fields and cell IDs are U32.
+
+| CUDA symbol | Inputs | Output | Grid in blocks |
+| --- | --- | --- | --- |
+| `antfly_stream_gated_mean_f32` | Normalized streams and projected gate logits, both F32 `[row,stream,width]` | F32 `[row,width]` | `(rows, ceil(width/128), 1)` |
+| `antfly_stream_gated_add_f32` | Residual streams, F32 update `[row,width]`, F32 injection logits `[row,stream]` | F32 `[row,stream,width]` | `(rows, ceil(width/128), streams)` |
+| `antfly_indexed_block_mean_f32` | Raw F32 key rows and U32 member cells `[block,member]` | F32 `[block,dim]` | `(blocks, ceil(dim/128), 1)` |
+| `antfly_pooled_relu_dot_f32_warp32` | F32 queries `[query,head,dim]`, F32 pooled key rows, U32 representative cells, F16 visibility `[query,pool]` | F32 `[query,pool]` | `(ceil(queries*pools/4), 1, 1)` |
+| `antfly_top_block_tail_mask_f16_block128` | Scores, U32 members `[pool,member]`, U32 tail cells `[query,members-1]` | F16 additive attention mask `[query,cell]` | `(queries, 1, 1)` |
+
+The shape records live in
+[gated_residual_streams_f32.zig](families/gated_residual_streams_f32.zig)
+and [pooled_key_selection.zig](families/pooled_key_selection.zig).
+The Zig standalone catalog exposes the PTX as `stream_gates` and
+`pooled_selection`. Each profile supplies the image and exported entry names
+for the CUDA driver. The PTX targets compute capability 7.5.
+
+Stream count, width, head count and head dimension are positive. Raw and pooled
+key strides count F32 elements. Offset each input pointer to its plane when
+both share a cache row. Apply learned RMS normalization and first-member RoPE
+to a block mean before storing it in the representative cell. Supply queries
+after indexer normalization and RoPE. The visibility mask holds zero for eligible
+blocks and negative infinity elsewhere.
+
+Use a member count greater than one and pass the token budget divided by that
+count as `keep_blocks`. Live pools and the incomplete tail reference disjoint
+physical cells within the query's sequence. Use the cell count as the padding
+sentinel. Equal scores retain lower pool IDs first. The F16 mask contains zero
+for retained cells and negative infinity elsewhere, including during tail-only
+decode before the first block completes. With zero pools, skip the empty mean
+and score launches and run the mask kernel with `pools = 0` to publish the tail.
+
+From `zig/pkg/inference`, the following commands regenerate the sources and
+PTX and exercise the shipped images on the selected CUDA device. The Python
+checker uses PyTorch on CPU for reference values.
+
+```sh
+zig build tile-kernel-codegen -- --write
+python3 -B scripts/regen_cuda_standalone.py --write --family gated_residual_streams_f32 --family pooled_key_selection
+python3 -B scripts/check_cuda_qwen4.py
+```
+
+On NVIDIA GB10 (SM 12.1), all 59 numerical and guard checks passed, including
+the complete score-to-mask path and ties spanning multiple 128-pool tiles.
+Compute Sanitizer Memcheck reported zero errors and Racecheck reported zero
+hazards. Both PTX images reproduced byte-for-byte with NVCC 13.0.88.
+Offline assembly for SM75, SM80, SM89, SM90 and SM121 reported zero spills.
+
 ## Whisper end to end
 
 `whisper_model.zig` is the full Whisper encoder-decoder (conv stem,
