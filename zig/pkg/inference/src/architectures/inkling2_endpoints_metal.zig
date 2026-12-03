@@ -22,6 +22,8 @@ const Tensor = tensors.MetalTensor;
 
 pub const Endpoints = struct {
     weights: [5]Tensor,
+    adapter_numerics: bool = false,
+    adapter: ?@import("inkling2_adapter_metal.zig").Factors = null,
     width: u32,
     vocab: u32,
     epsilon: f32,
@@ -71,6 +73,7 @@ pub const Endpoints = struct {
     }
 
     pub fn deinit(self: *Endpoints) void {
+        if (self.adapter) |*f| f.deinit();
         for (&self.weights) |*weight| weight.deinit();
     }
 
@@ -90,10 +93,10 @@ pub const Endpoints = struct {
         try metal.indexedRowRmsBf16(runtime, ids, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output);
     }
 
-    pub fn logits(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor, output: *Tensor) !void {
-        if (output.dtype != .f32) return error.UnsupportedTensorType;
+    pub fn features(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, rows: u32, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor) !void {
         const mix: metal.ResidualMixBf16 = .{
-            .rows = 1,
+            .ordered_pair = self.adapter_numerics,
+            .rows = rows,
             .width = self.width,
             .sources = sources,
             .block_stride_rows = block_stride_rows,
@@ -102,6 +105,12 @@ pub const Endpoints = struct {
             .norm_epsilon = self.epsilon,
         };
         try mix.encode(runtime, .{ .blocks = blocks, .last = last, .query = &self.weights[2], .gamma = &self.weights[3] }, normalized);
+    }
+
+    pub fn logits(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor, output: *Tensor) !void {
+        if (output.dtype != .f32) return error.UnsupportedTensorType;
+        try self.features(runtime, 1, blocks, last, sources, block_stride_rows, block_indices, normalized);
+        if (self.adapter) |*f| return f.apply(runtime, normalized, &self.weights[4], output, 1, 1, self.softcap);
         const head: metal.DenseBf16Projection = .{
             .rows = 1,
             .input_width = self.width,

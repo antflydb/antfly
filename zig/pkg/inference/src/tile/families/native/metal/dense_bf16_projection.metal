@@ -17,7 +17,7 @@
 struct DenseBf16ProjectionParams {
     uint rows, input_width, output_width, f32_output, has_bias, plane_width;
     float softcap;
-    uint plane_count, plane_ends[6];
+    uint plane_count, plane_ends[6], reduction_chunk;
 };
 
 inline void antfly_dense_bf16_store(
@@ -40,7 +40,7 @@ inline void antfly_dense_bf16_store(
     }
     const float value = p.has_bias ? dot + float(bias[column]) : dot;
     if (p.f32_output)
-        reinterpret_cast<device float *>(output)[index] = p.softcap > 0.0f ? tanh(value / p.softcap) * p.softcap : value;
+        reinterpret_cast<device float *>(output)[index] = p.softcap > 0.0f ? precise::tanh(value / p.softcap) * p.softcap : value;
     else
         reinterpret_cast<device bfloat *>(output)[index] = bfloat(value);
 }
@@ -60,6 +60,16 @@ kernel void antfly_dense_bf16_projection_simd4(
     const ulong a = ulong(group.y) * p.input_width;
     const ulong b = ulong(column) * p.input_width;
     float product = 0.0f;
+    if (p.reduction_chunk == 1u) {
+        for (uint k = lane * 4u; k < p.input_width; k += 128u) {
+            float block = 0.0f;
+            for (uint j = 0u; j < 4u; ++j) block = fma(float(input[a+k+j]), float(weight[b+k+j]), block);
+            product += block;
+        }
+        for (uint step = 1u; step < 32u; step *= 2u) product += simd_shuffle_down(product, step);
+        if (!lane) antfly_dense_bf16_store(output, bias, p, group.y, column, product);
+        return;
+    }
     for (uint k = lane; k < p.input_width; k += 32u)
         product = fma(float(input[a + k]), float(weight[b + k]), product);
     const float dot = simd_sum(product);
@@ -134,7 +144,7 @@ kernel void antfly_dense_bf16_projection_reuse4_full(
     antfly_dense_bf16_projection_four_rows<true>(input, weight, output, bias, p, group, warp, lane);
 }
 
-template<uint depth, uint rows>
+template<uint depth, uint rows, bool split_k = false>
 inline void antfly_dense_bf16_matrix_tile(
     device const bfloat *input, device const bfloat *weight,
     device uchar *output, device const bfloat *bias,
@@ -149,6 +159,9 @@ inline void antfly_dense_bf16_matrix_tile(
     #pragma unroll
     for (uint m = 0; m < row_tiles; ++m)
         accumulators[m] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    simdgroup_float8x8 totals[row_tiles];
+    if (split_k) for (uint m = 0; m < row_tiles; ++m) totals[m] = make_filled_simdgroup_matrix<float, 8>(0);
+    uint chunk_end = p.reduction_chunk;
     for (uint start = 0; start < p.input_width; start += depth) {
         #pragma unroll
         for (uint index = tid * 4u; index < rows * depth; index += 128u * 4u) {
@@ -176,8 +189,17 @@ inline void antfly_dense_bf16_matrix_tile(
                 simdgroup_multiply_accumulate(accumulators[m], left, right, accumulators[m]);
             }
         }
+        if (split_k && (start + depth == chunk_end || start + depth == p.input_width)) {
+            for (uint m = 0; m < row_tiles; ++m) {
+                totals[m].thread_elements()[0] += accumulators[m].thread_elements()[0];
+                totals[m].thread_elements()[1] += accumulators[m].thread_elements()[1];
+                accumulators[m] = make_filled_simdgroup_matrix<float, 8>(0);
+            }
+            chunk_end += p.reduction_chunk;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (split_k) for (uint m = 0; m < row_tiles; ++m) accumulators[m] = totals[m];
     #pragma unroll
     for (uint m = 0; m < row_tiles; ++m)
         simdgroup_store(accumulators[m], results + m * 8u * columns + warp * 8u, columns);
@@ -220,6 +242,8 @@ kernel void antfly_dense_bf16_projection_matrix32x32(
     threadgroup float results[32 * 32];
     if (p.input_width == 16u)
         antfly_dense_bf16_matrix_tile<16u, 32u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);
+    else if (p.reduction_chunk > 1u)
+        antfly_dense_bf16_matrix_tile<32u, 32u, true>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);
     else
         antfly_dense_bf16_matrix_tile<32u, 32u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);
 }

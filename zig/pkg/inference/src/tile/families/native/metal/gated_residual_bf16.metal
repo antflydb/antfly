@@ -41,7 +41,7 @@ kernel void antfly_normalize_pair_f32_to_bf16(
 
 // native-program:entry antfly_gated_residual_rms_f32_to_bf16
 inline float antfly_gated_residual(float destination, float message, float gain, float forget) {
-    return (1.0f - tanh(forget)) * destination + tanh(gain) * message;
+    return (1.0f - precise::tanh(forget)) * destination + precise::tanh(gain) * message;
 }
 
 kernel void antfly_gated_residual_rms_f32_to_bf16(

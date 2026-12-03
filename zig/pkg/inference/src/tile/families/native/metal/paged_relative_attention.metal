@@ -18,6 +18,7 @@ struct PagedRelativeGqaParams {
     uint start, visible_start, page_tokens, first_page, page_count, physical_pages;
     uint q_heads, kv_heads, window, relative_extent, splits, q4, query_rows;
     float score_scale;
+    uint round_probabilities;
 };
 
 template <bool compressed>
@@ -40,7 +41,7 @@ inline void antfly_store_relative_attention(
     const ulong base = row_head * 128u + lane;
     for (uint i = 0; i < 4; ++i) {
         const ulong index = base + i * 32u;
-        output[index] = bfloat((numerator[i] / denominator) / (1.0f + exp(-float(gates[index]))));
+        output[index] = bfloat((numerator[i] / denominator) / (1.0f + precise::exp(-float(gates[index]))));
     }
 }
 
@@ -224,11 +225,21 @@ kernel void antfly_paged_relative_gqa_d128_bf16_reduce(
     device const bfloat *sinks [[buffer(1)]],
     device const bfloat *gates [[buffer(2)]],
     device bfloat *output [[buffer(3)]],
-    constant uint &splits [[buffer(4)]],
+    constant uint2 &reduction [[buffer(4)]],
     uint row_head [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    const uint splits = reduction.x;
     const ulong partial = ulong(row_head) * splits * 130u;
+    if (reduction.y) {
+        float4 context = 0;
+        for (uint split = 0; split < splits; ++split) {
+            for (uint i = 0; i < 4; ++i) context[i] += partials[partial + split * 130u + i * 32u + lane];
+        }
+        for (uint i = 0; i < 4; ++i) context[i] = float(bfloat(context[i]));
+        antfly_store_relative_attention(gates, output, row_head, lane, context, 1.0f);
+        return;
+    }
     const float sink = float(sinks[row_head]);
     float maximum = sink;
     for (uint split = 0; split < splits; ++split)
@@ -323,6 +334,87 @@ kernel void antfly_paged_relative_gqa_d128_q4_partial_reuse3_rows2(
 
 
 // native-program:entry antfly_paged_relative_gqa_d128_direct
+// Preserve the BF16 multiply boundary before the bias add. In fast math,
+// bfloat(float(bfloat(x * scale)) + bias) can contract to one BF16 FMA.
+inline float antfly_relative_scaled_bf16(float product, float scale) {
+    const uint bits = as_type<uint>(product * scale);
+    const uint rounded = (bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u;
+    return as_type<float>(rounded);
+}
+
+// BF16 eager attention normalizes scores in FP32, then rounds each
+// probability before the value contraction. Normalization includes the sink.
+template <bool compressed>
+inline void antfly_paged_relative_gqa_rounded(
+    device const bfloat *query, device const ushort *keys, device const ushort *values,
+    device const bfloat *relative, device const uint *pages, device const bfloat *sinks,
+    device const bfloat *gates, device bfloat *output, constant PagedRelativeGqaParams &p,
+    uint2 group, uint lane, device float *partials
+) {
+    const uint head = group.x;
+    const uint end = p.start + head / p.q_heads + 1;
+    const uint begin = max(p.visible_start, p.window && end > p.window ? end - p.window : 0u);
+    const uint keys_per_split = (end - begin + p.splits - 1u) / p.splits;
+    const uint first = min(end, begin + group.y * keys_per_split);
+    const uint limit = min(end, first + keys_per_split);
+    const ulong partial = ulong(head) * p.splits * 130u;
+    const ulong local_offset = partial + group.y * 130u;
+    const uint kv_head = head % p.q_heads / (p.q_heads / p.kv_heads);
+    const ulong index = ulong(head) * 128u + lane;
+    float4 q;
+    for (uint i = 0; i < 4; ++i) q[i] = float(query[index + i * 32u]);
+    float maximum = float(sinks[head]), denominator = 1.0f;
+    float4 context = 0;
+    // Phase 2 writes independent split statistics. Phase 3 reads all
+    // statistics but only replaces this split's disjoint context values.
+    if (p.round_probabilities == 2u) {
+        maximum = -INFINITY;
+        denominator = 0;
+    } else if (p.round_probabilities == 3u) {
+        for (uint s = 0; s < p.splits; ++s) maximum = max(maximum, partials[partial + s * 130u + 128u]);
+        denominator = exp(float(sinks[head]) - maximum);
+        for (uint s = 0; s < p.splits; ++s) {
+            const ulong base = partial + s * 130u;
+            denominator += exp(partials[base + 128u] - maximum) * partials[base + 129u];
+        }
+    }
+    for (uint pass = p.round_probabilities == 3u ? 1u : 0u; pass < (p.round_probabilities == 2u ? 1u : 2u); ++pass) {
+        for (uint pos = first; pos < limit; ++pos) {
+            const uint page_idx = pos / p.page_tokens - p.first_page;
+            if (page_idx >= p.page_count) continue;
+            const uint page = pages[page_idx];
+            if (page >= p.physical_pages) continue;
+            const ulong stored = (ulong(page) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;
+            const float4 k = antfly_relative_kv_head<compressed>(keys, stored, lane);
+            const float product = float(bfloat(simd_sum(dot(q, k))));
+            const uint distance = end - 1u - pos;
+            const float bias = distance < p.relative_extent ? float(relative[ulong(head) * p.relative_extent + distance]) : 0.0f;
+            const float score = float(bfloat(antfly_relative_scaled_bf16(product, p.score_scale) + bias));
+            if (!pass) {
+                const float next = max(maximum, score);
+                denominator = denominator * exp(maximum - next) + exp(score - next);
+                maximum = next;
+            } else {
+                const float probability = float(bfloat(exp(score - maximum) / denominator));
+                context = fma(float4(probability), antfly_relative_kv_head<compressed>(values, stored, lane), context);
+            }
+        }
+    }
+    if (p.round_probabilities == 2u) {
+        if (lane == 0u) {
+            partials[local_offset + 128u] = maximum;
+            partials[local_offset + 129u] = denominator;
+        }
+        return;
+    }
+    if (p.round_probabilities == 3u) {
+        for (uint i = 0; i < 4; ++i) partials[local_offset + i * 32u + lane] = context[i];
+        return;
+    }
+    for (uint i = 0; i < 4; ++i) context[i] = float(bfloat(context[i]));
+    antfly_store_relative_attention(gates, output, head, lane, context, 1.0f);
+}
+
 kernel void antfly_paged_relative_gqa_d128_direct(
     device const bfloat *query [[buffer(0)]],
     device const ushort *keys [[buffer(1)]],
@@ -336,6 +428,12 @@ kernel void antfly_paged_relative_gqa_d128_direct(
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    if (p.round_probabilities) {
+        device float *parts = reinterpret_cast<device float *>(output);
+        if (p.q4) antfly_paged_relative_gqa_rounded<true>(query, keys, values, relative, page_ids, sinks, gates, output, p, group, lane, parts);
+        else antfly_paged_relative_gqa_rounded<false>(query, keys, values, relative, page_ids, sinks, gates, output, p, group, lane, parts);
+        return;
+    }
     if (p.q4)
         antfly_paged_relative_gqa_d128_partial<true, 1, 1, true>(query, keys, values, relative, page_ids, nullptr, p, group, lane, sinks, gates, output);
     else

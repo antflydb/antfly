@@ -825,6 +825,16 @@ pub const BoundDirectoryManifest = struct {
             defer self.allocator.free(shard);
             result.manifest.inkling2_shard_path = try result.own(try proof.artifacts().constructionPath(shard));
             const root = self.manifest.source_root orelse return error.NoModelFileFound;
+            inline for (.{ .{ "inkling2_adapter_config_path", "adapter_config.json" }, .{ "inkling2_adapter_weights_path", "adapter_model.safetensors" } }) |entry| {
+                const requested = try std.fs.path.join(self.allocator, &.{ root, "adapters", "inkling2", entry[1] });
+                defer self.allocator.free(requested);
+                if (try proof.artifacts().optionalConstructionPath(requested)) |selected| {
+                    @field(result.manifest, entry[0]) = try result.own(selected);
+                    try proof.artifacts().verifyPath(selected);
+                }
+            }
+            if ((result.manifest.inkling2_adapter_config_path == null) != (result.manifest.inkling2_adapter_weights_path == null))
+                return error.IncompleteInkling2Adapter;
             const draft = try std.fs.path.join(self.allocator, &.{ root, inkling.draft_name });
             defer self.allocator.free(draft);
             if (try proof.artifacts().optionalConstructionPath(draft)) |path| {

@@ -196,3 +196,47 @@ kernel void antfly_add_interpolated_grid_f32(device const float *input [[buffer(
     const float bottom = values.z * (1.0f - wx) + values.w * wx;
     output[gid] = input[gid] + (0.0f + (top * (1.0f - wy) + bottom * wy));
 }
+
+// native-program:entry antfly_softcapped_sparse_nll_vjp_f32
+struct SoftcappedNllParams {
+    uint rows, width;
+    float cap;
+};
+
+// A threadgroup owns one supervised vocabulary row. Store tanh once so
+// the stable log-sum-exp and its adjoint use the same softcap rounding.
+kernel void antfly_softcapped_sparse_nll_vjp_f32(
+    device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]],
+    device float *gradient [[buffer(2)]], device float *loss [[buffer(3)]],
+    constant SoftcappedNllParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partials[8];
+    const ulong start = ulong(row) * p.width;
+    float high = -INFINITY;
+    for (uint i = tid; i < p.width; i += 256u) {
+        float t = precise::tanh(logits[start + i] / p.cap);
+        gradient[start + i] = t;
+        high = max(high, p.cap * t);
+    }
+    high = simd_max(high);
+    if (!lane) partials[warp] = high;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    high = simd_max(lane < 8 ? partials[lane] : -INFINITY);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0;
+    for (uint i = tid; i < p.width; i += 256u)
+        sum += exp(p.cap * gradient[start + i] - high);
+    sum = simd_sum(sum);
+    if (!lane) partials[warp] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    sum = simd_sum(lane < 8 ? partials[lane] : 0.0f);
+    const uint target = targets[row];
+    if (!tid) loss[row] = target < p.width ? log(sum) + (high - p.cap * gradient[start + target]) : NAN;
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < p.width; i += 256u) {
+        const float t = gradient[start + i];
+        gradient[start + i] = (exp(p.cap * t - high) / sum - float(i == target)) * (1.0f - t*t) / float(p.rows);
+    }
+}

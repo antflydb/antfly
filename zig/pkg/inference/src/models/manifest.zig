@@ -328,6 +328,8 @@ pub const ModelManifest = struct {
     // Borrowed from the native construction snapshot's authenticated paths.
     inkling2_shard_path: ?[]const u8 = null,
     inkling2_draft_path: ?[]const u8 = null,
+    inkling2_adapter_config_path: ?[]const u8 = null,
+    inkling2_adapter_weights_path: ?[]const u8 = null,
     gguf_path: ?[]const u8 = null,
     gguf_projector_path: ?[]const u8 = null,
     gliner_head_gguf_path: ?[]const u8 = null,

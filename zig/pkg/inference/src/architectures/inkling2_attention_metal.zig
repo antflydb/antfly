@@ -28,6 +28,8 @@ const dynamic_projection_weights = layout.query_weights ++ key_weights ++ value_
 pub const Layer = struct {
     local: bool,
     projections: Tensor,
+    adapter_numerics: bool = false,
+    adapters: [4]?@import("inkling2_adapter_metal.zig").Factors = @splat(null),
     kv_groups: ?[2]Tensor = null,
     weights: [@typeInfo(Weight).@"enum".field_names.len]?Tensor = @splat(null),
 
@@ -87,7 +89,7 @@ pub const Layer = struct {
         return source.layerTensor(layer, layout.tensorName(key, local));
     }
 
-    pub const Inputs = struct { query: *const Tensor, key: *const Tensor, value: *const Tensor };
+    pub const Inputs = struct { logical_rows: u32 = 0, query: *const Tensor, key: *const Tensor, value: *const Tensor };
     pub const Projections = struct {
         query: *Tensor,
         relative: *Tensor,
@@ -108,29 +110,33 @@ pub const Layer = struct {
         const destinations = [_]*Tensor{ outputs.query, outputs.relative, outputs.gate, outputs.sink, outputs.key, outputs.value };
         const sources = [_]*const Tensor{ inputs.query, inputs.query, inputs.query, inputs.query, inputs.key, inputs.value };
         var projected: usize = 0;
-        if (outputs.packed_projection) |packed_output| {
+        const adapted = self.adapters[0] != null or self.adapters[1] != null or self.adapters[2] != null;
+        const split_planes = for (layout.projection_weights) |key| {
+            if (metal.DenseBf16Projection.reductionChunk(@max(rows, inputs.logical_rows), text.hidden_size, layout.projectionWidth(text, key)) != 0) break true;
+        } else false;
+        if (if (adapted or (self.adapter_numerics and split_planes)) null else outputs.packed_projection) |packed_output| {
             const shared_input = inputs.query == inputs.key and inputs.query == inputs.value;
             projected = if (self.local and shared_input) layout.projection_weights.len else layout.query_weights.len;
-            try projectGroup(runtime, text, rows, layout.projection_weights[0..projected], inputs.query, &self.projections, packed_output);
+            try self.projectGroup(runtime, text, rows, layout.projection_weights[0..projected], inputs.query, &self.projections, packed_output);
             if (!self.local) {
                 const destinations_kv = outputs.packed_kv orelse return error.InvalidShape;
                 const groups = if (self.kv_groups) |*groups| groups else return error.MissingWeight;
-                try projectGroup(runtime, text, rows, &key_weights, inputs.key, &groups[0], destinations_kv[0]);
-                try projectGroup(runtime, text, rows, &value_weights, inputs.value, &groups[1], destinations_kv[1]);
+                try self.projectGroup(runtime, text, rows, &key_weights, inputs.key, &groups[0], destinations_kv[0]);
+                try self.projectGroup(runtime, text, rows, &value_weights, inputs.value, &groups[1], destinations_kv[1]);
                 return;
             }
         }
         for (layout.projection_weights[projected..], sources[projected..], destinations[projected..]) |key, input, output| {
-            try self.project(runtime, key, rows, text.hidden_size, layout.projectionWidth(text, key), input, output);
+            try self.project(runtime, key, rows, inputs.logical_rows, text.hidden_size, layout.projectionWidth(text, key), input, output);
         }
         if (!self.local) {
             const width = @as(u32, text.num_key_value_heads) * text.sconv_kernel_size;
-            try self.project(runtime, .k_dynamic, rows, text.hidden_size, width, inputs.key, outputs.key_taps.?);
-            try self.project(runtime, .v_dynamic, rows, text.hidden_size, width, inputs.value, outputs.value_taps.?);
+            try self.project(runtime, .k_dynamic, rows, inputs.logical_rows, text.hidden_size, width, inputs.key, outputs.key_taps.?);
+            try self.project(runtime, .v_dynamic, rows, inputs.logical_rows, text.hidden_size, width, inputs.value, outputs.value_taps.?);
         }
     }
 
-    fn projectGroup(runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, keys: []const Weight, input: *const Tensor, weights: *const Tensor, output: *Tensor) !void {
+    fn projectGroup(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, keys: []const Weight, input: *const Tensor, weights: *const Tensor, output: *Tensor) !void {
         var ends: [layout.projection_weights.len]u32 = undefined;
         var width: u32 = 0;
         for (keys, ends[0..keys.len]) |key, *end| {
@@ -138,6 +144,7 @@ pub const Layer = struct {
             end.* = width;
         }
         const projection: metal.DenseBf16Projection = .{
+            .ordered_dot = self.adapter_numerics,
             .rows = rows,
             .input_width = text.hidden_size,
             .output_width = width,
@@ -165,11 +172,11 @@ pub const Layer = struct {
 
     pub fn projectRelative(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, input: *const Tensor, output: *Tensor) !void {
         const head_rows = try std.math.mul(u32, rows, text.num_attention_heads);
-        try self.project(runtime, .relative_basis, head_rows, text.d_rel, text.rel_extent, input, output);
+        try self.project(runtime, .relative_basis, head_rows, head_rows, text.d_rel, text.rel_extent, input, output);
     }
 
     pub fn projectOutput(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, input: *const Tensor, output: *Tensor) !void {
-        try self.project(runtime, .out, rows, layout.projectionWidth(text, .q), text.hidden_size, input, output);
+        try self.project(runtime, .out, rows, rows, layout.projectionWidth(text, .q), text.hidden_size, input, output);
     }
 
     const kv = @import("../runtime/kv/hybrid_paged.zig");
@@ -210,7 +217,9 @@ pub const Layer = struct {
         const start = std.math.cast(u32, append.sequence.committed_tokens) orelse return error.InvalidShape;
         const rows = std.math.cast(u32, range.visible_end - start) orelse return error.InvalidShape;
         const q = workspace.projected;
-        try self.projectInputs(runtime, text, rows, inputs, q);
+        var next_inputs = inputs;
+        next_inputs.logical_rows = start + rows;
+        try self.projectInputs(runtime, text, rows, next_inputs, q);
         try self.normalizeHeads(runtime, text, rows, start, q.query, q.relative, workspace.normalized_query, workspace.normalized_relative);
         try self.projectRelative(runtime, text, rows, workspace.normalized_relative, workspace.relative_logits);
         try metal.CausalPagedRelativeBf16.encode(runtime, append, group, .{
@@ -220,6 +229,7 @@ pub const Layer = struct {
             .kv_heads = text.num_key_value_heads,
             .window = if (self.local) text.sliding_window_size else 0,
             .relative_extent = text.rel_extent,
+            .round_probabilities = self.adapter_numerics and planes.format == .bf16,
             .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(text.head_dim))),
         }, .{
             .query = workspace.normalized_query,
@@ -241,12 +251,15 @@ pub const Layer = struct {
             .clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
         }, workspace.attention_scratch, workspace.heads);
-        try self.projectOutput(runtime, text, rows, workspace.heads, output);
+        try self.project(runtime, .out, rows, start + rows, layout.projectionWidth(text, .q), text.hidden_size, workspace.heads, output);
     }
 
-    fn project(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, key: Weight, rows: u32, in: u32, out: u32, input: *const Tensor, output: *Tensor) !void {
+    fn project(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, key: Weight, rows: u32, logical_rows: u32, in: u32, out: u32, input: *const Tensor, output: *Tensor) !void {
         if (output.dtype != .i16) return error.UnsupportedTensorType;
-        const projection: metal.DenseBf16Projection = .{ .rows = rows, .input_width = in, .output_width = out };
+        for (layout.lora_projection_weights, &self.adapters) |kind, *slot| {
+            if (kind == key) if (slot.*) |*f| return f.apply(runtime, input, self.get(key) orelse return error.MissingWeight, output, rows, logical_rows, 0);
+        }
+        const projection: metal.DenseBf16Projection = .{ .ordered_dot = self.adapter_numerics, .rows = rows, .logical_rows = logical_rows, .input_width = in, .output_width = out };
         try projection.encode(runtime, input, self.get(key) orelse return error.MissingWeight, output);
     }
 
@@ -255,10 +268,16 @@ pub const Layer = struct {
         for ([_]Weight{ .out, .q_scale, .r_scale, .k_taps, .v_taps, .relative_basis }) |key| {
             if (self.get(key)) |weight| bytes += weight.allocatedDeviceBytes() orelse weight.deviceByteLen();
         }
+        for (&self.adapters) |*slot| if (slot.*) |*f| {
+            bytes += f.bytes();
+        };
         return bytes;
     }
 
     pub fn deinit(self: *Layer) void {
+        for (&self.adapters) |*slot| if (slot.*) |*f| {
+            f.deinit();
+        };
         if (self.kv_groups) |*groups| for (groups) |*group| group.deinit();
         for (&self.weights) |*entry| {
             if (entry.*) |*weight| weight.deinit();
