@@ -2329,6 +2329,10 @@ pub fn prewarmSharedDecoderRuntime(
     session: backends.Session,
     gpt_config: gpt_mod.Config,
 ) !bool {
+    // The standalone CLI already constructed the shared provider at load
+    // time. Prepared A4B installs its slots after multi-row prefill.
+    if (gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and
+        !a4bMappedLayer0PrewarmEnabled(gpt_config)) return false;
     return prewarmSharedDecoderRuntimeWithControl(allocator, session, gpt_config, null);
 }
 
