@@ -1140,6 +1140,11 @@ mapping for `ocr_reviews` as for `metadata` before storing annotations; the
 review binding reads specific document IDs directly. To withdraw a review,
 unset its page field in a version-guarded transaction and remove its binding.
 
+Keep the review JSON with the private source records. A full-row replacement
+can remove application annotations. For the same PDF generation, a fresh
+lookup and the saved review can restore the page field. A different source
+version requires inspecting the new bytes.
+
 ```sh
 antfly-grep --table-config grep-with-review.json --artifact reviewed --json 'LEGIBLE'
 ```
