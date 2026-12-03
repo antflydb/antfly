@@ -3271,6 +3271,126 @@ fn sendCancel(address: std.Io.net.IpAddress, pid: i32, secret: i32) !void {
     try writer.interface.flush();
 }
 
+fn expectPoolReady(reader: *std.Io.Reader, status: u8, sql_state: ?[]const u8) !void {
+    var saw_error = false;
+    while (true) {
+        var response = try replicationRead(reader);
+        defer response.deinit();
+        switch (response.tag) {
+            'E' => {
+                try std.testing.expect(!saw_error);
+                const code = sql_state orelse return error.UnexpectedSqlError;
+                try std.testing.expect(std.mem.indexOf(u8, response.bytes, code) != null);
+                saw_error = true;
+            },
+            'Z' => {
+                try std.testing.expectEqual(sql_state != null, saw_error);
+                try std.testing.expectEqualSlices(u8, &.{status}, response.bytes);
+                return;
+            },
+            else => {},
+        }
+    }
+}
+
+fn waitForPoolWaiter(listener: @import("server.zig").Server) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
+    while (listener.stats().waiting != 1) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.MissingPoolWaiter;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "pgwire transaction pool retires suspended readers on simple query error" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try parse(&input.writer, "plan", "SELECT n FROM t", false);
+    try bind(&input.writer, "suspended", "plan", null);
+    try execute(&input.writer, "suspended", 1);
+    try frame(&input.writer, 'H', "");
+    try frame(&input.writer, 'Q', "EXECUTE missing_plan\x00");
+    try execute(&input.writer, "suspended", 1);
+    try frame(&input.writer, 'S', "");
+    try frame(&input.writer, 'X', "");
+    var mock: Mock = .{ .stream_rows = 3 };
+    var output = try run(&mock, input.written(), .{});
+    defer output.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "26000\x00") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "34000\x00") != null);
+    const messages = try tags(std.testing.allocator, output.written());
+    defer std.testing.allocator.free(messages);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, messages, "s"));
+    try std.testing.expectEqual(@as(usize, 1), mock.stream_closes);
+}
+
+test "pgwire transaction pool retains extended cycles and transfers after commit rollback and disconnect" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_transactions = 1,
+        .max_transaction_waiters = 1,
+    });
+    defer listener.deinit();
+    const owner = try listener.address().connect(io, .{ .mode = .stream });
+    var owner_closed = false;
+    defer if (!owner_closed) owner.close(io);
+    const second = try listener.address().connect(io, .{ .mode = .stream });
+    defer second.close(io);
+    var owner_buffer: [1024]u8 = undefined;
+    var owner_reader = owner.reader(io, &owner_buffer);
+    var ow = owner.writer(io, &.{});
+    var second_buffer: [1024]u8 = undefined;
+    var second_reader = second.reader(io, &second_buffer);
+    var sw = second.writer(io, &.{});
+    _ = try clientStartup(owner, &owner_reader.interface);
+    const key = try clientStartup(second, &second_reader.interface);
+    try std.testing.expectEqual(@as(u32, 2), listener.stats().connected);
+    try std.testing.expectEqual(@as(u16, 0), listener.stats().in_use);
+    // A Flush lets the client inspect the prepared statement before Sync.
+    try parse(&ow.interface, "plan", "SELECT n FROM t", false);
+    try frame(&ow.interface, 'H', "");
+    try ow.interface.flush();
+    var parsed = try replicationRead(&owner_reader.interface);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u8, '1'), parsed.tag);
+    try frame(&sw.interface, 'Q', "BEGIN\x00");
+    try sw.interface.flush();
+    try waitForPoolWaiter(listener);
+    try sendCancel(listener.address(), key.pid, key.key);
+    try expectPoolReady(&second_reader.interface, 'I', "57014");
+    try std.testing.expectEqual(@as(u16, 1), listener.stats().in_use);
+    try frame(&ow.interface, 'S', "");
+    try ow.interface.flush();
+    try expectPoolReady(&owner_reader.interface, 'I', null);
+    for ([_][]const u8{ "COMMIT\x00", "ROLLBACK\x00", "" }) |boundary| {
+        try frame(&ow.interface, 'Q', "BEGIN\x00");
+        try ow.interface.flush();
+        try expectPoolReady(&owner_reader.interface, 'T', null);
+        try frame(&sw.interface, 'Q', "BEGIN\x00");
+        try sw.interface.flush();
+        try waitForPoolWaiter(listener);
+        try std.testing.expectEqual(@as(u16, 1), listener.stats().open_transactions);
+        if (boundary.len != 0) {
+            try frame(&ow.interface, 'Q', boundary);
+            try ow.interface.flush();
+            try expectPoolReady(&owner_reader.interface, 'I', null);
+        } else {
+            owner.close(io);
+            owner_closed = true;
+        }
+        try expectPoolReady(&second_reader.interface, 'T', null);
+        try frame(&sw.interface, 'Q', "ROLLBACK\x00");
+        try sw.interface.flush();
+        try expectPoolReady(&second_reader.interface, 'I', null);
+    }
+    try std.testing.expectEqual(@as(u16, 0), listener.stats().in_use);
+}
+
 test "pgwire separate cancel authenticates secret and works at connection capacity" {
     const server = @import("server.zig");
     var entered: std.Io.Event = .unset;

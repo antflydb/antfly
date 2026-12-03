@@ -131,6 +131,9 @@ pub const Config = struct {
         bind_host: ?[]const u8 = null,
         bind_port: u16 = 5432,
         max_connections: u16 = 32,
+        max_transactions: u16 = 8,
+        max_transaction_waiters: u16 = 32,
+        transaction_wait_timeout_ms: u32 = 5000,
         externally_protected_transport: bool = false,
         /// Publication selected at slot creation for native no-snapshot mode.
         /// START_REPLICATION must request the same bound publication.
@@ -1015,13 +1018,18 @@ pub const Config = struct {
         errdefer kernel_jit.deinit(alloc);
         var pgwire: ?PgwireConfig = null;
         if (root.get("pgwire")) |value| {
-            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "externally_protected_transport", "replication_publication", "replication_spool" });
+            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "max_transactions", "max_transaction_waiters", "transaction_wait_timeout_ms", "externally_protected_transport", "replication_publication", "replication_spool" });
             const object = switch (value) {
                 .object => |object| object,
                 else => return error.InvalidConfig,
             };
             const port = try optionalU32Field(object, "bind_port") orelse 5432;
             const connections_count = try optionalU32Field(object, "max_connections") orelse 32;
+            const defaults = PgwireConfig{};
+            const transactions = try optionalU32Field(object, "max_transactions") orelse defaults.max_transactions;
+            const waiters = try optionalU32Field(object, "max_transaction_waiters") orelse defaults.max_transaction_waiters;
+            const wait_ms = try optionalU32Field(object, "transaction_wait_timeout_ms") orelse defaults.transaction_wait_timeout_ms;
+            if (transactions == 0 or transactions > 65535 or waiters > 65535 or wait_ms == 0) return error.InvalidConfig;
             if (port == 0 or port > 65535 or connections_count == 0 or connections_count > 65535) return error.InvalidConfig;
             const host = if (object.get("bind_host")) |host| switch (host) {
                 .string => |string| string,
@@ -1057,6 +1065,9 @@ pub const Config = struct {
                 .enabled = try optionalBoolField(object, "enabled") orelse false,
                 .bind_port = @intCast(port),
                 .max_connections = @intCast(connections_count),
+                .max_transactions = @intCast(transactions),
+                .max_transaction_waiters = @intCast(waiters),
+                .transaction_wait_timeout_ms = wait_ms,
                 .externally_protected_transport = try optionalBoolField(object, "externally_protected_transport") orelse false,
                 .bind_host = if (host) |name| try alloc.dupe(u8, name) else null,
                 .replication_publication = owned_publication,
@@ -4430,17 +4441,26 @@ test "common config parses the hot_standby section and the deprecated ha alias" 
 
 test "common config parses bounded pgwire listener policy" {
     var config = try Config.parseFromSlice(std.testing.allocator,
-        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
+        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"max_transactions":2,"max_transaction_waiters":0,"transaction_wait_timeout_ms":450,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
     );
     defer config.deinit();
     try std.testing.expect(config.pgwire.?.enabled);
     try std.testing.expectEqualStrings("127.0.0.1", config.pgwire.?.bind_host.?);
     try std.testing.expectEqual(@as(u16, 15432), config.pgwire.?.bind_port);
+    try std.testing.expectEqual(@as(u16, 2), config.pgwire.?.max_transactions);
+    try std.testing.expectEqual(@as(u16, 0), config.pgwire.?.max_transaction_waiters);
+    try std.testing.expectEqual(@as(u32, 450), config.pgwire.?.transaction_wait_timeout_ms);
     try std.testing.expect(!config.pgwire.?.externally_protected_transport);
     try std.testing.expectEqualStrings("changes", config.pgwire.?.replication_publication.?);
     try std.testing.expectEqualStrings("/mnt/cdc", config.pgwire.?.replication_spool.?.directory);
     try std.testing.expectEqual(@as([32]u8, @splat(0x42)), config.pgwire.?.replication_spool.?.namespace);
     for ([_][]const u8{
+        \\{"pgwire":{"max_transactions":0}}
+        ,
+        \\{"pgwire":{"max_transaction_waiters":65536}}
+        ,
+        \\{"pgwire":{"transaction_wait_timeout_ms":0}}
+        ,
         \\{"pgwire":{"max_connections":0}}
         ,
         \\{"pgwire":{"bind_port":65536}}
