@@ -4935,7 +4935,7 @@ pub const CudaCompute = struct {
             self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
             !@import("paged_attention_bf16.zig").packetSupported(self.ctx.info.compute_major, self.ctx.info.driver_version) or
             config.page_size_tokens != 16 or config.num_kv_heads != 2 or config.head_dim != 256 or
-            !config.usesDefaultValueWidths() or config.sliding_window_size != null) return false;
+            !config.usesDefaultValueWidths()) return false;
         const owner = lightOnGraphKvBacking(cb, storage) orelse return false;
         return owner.match_binding == null and
             owner.prepared_storage_ptr == storage.storage.ptr and owner.prepared_storage_vtable == @as(*const anyopaque, @ptrCast(storage.storage.vtable));
@@ -35652,7 +35652,8 @@ pub const VerifiedPairPages = struct {
             if (view.kv_storage != storage or (kv.kv_storage != null and kv.kv_storage != storage) or
                 kv.pool_id != storage.poolId() or kv.position_offset != 0 or kv.allow_swa_ring or
                 view.per_item_query_len != 2 or view.per_item_mode != .paged_prefill or
-                view.per_item_kv_position_offset != 0 or tokens < 2 or view.per_item_total_len != tokens) return false;
+                view.per_item_kv_position_offset != 0 or tokens < 2 or view.per_item_total_len != tokens or
+                !storage.storage.config.retainsFullPrefix(tokens)) return false;
             for (views[0..i]) |prior| if (prior.kv_cache.sequence_id == kv.sequence_id) return false;
             const seq = storage.sequenceMut(kv.sequence_id) catch return false;
             if (!seq.active or seq.compacted or seq.block_table.tokenCount(page_size) != tokens or

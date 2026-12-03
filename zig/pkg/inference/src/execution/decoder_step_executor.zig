@@ -178,6 +178,7 @@ pub const Executor = struct {
     prepared_lighton_decode: bool = false,
     single_frame_lighton_decode: bool = false,
     gpu_token_burst_lighton_decode: bool = false,
+    verify_greedy_pair: bool = false,
     gpu_token_burst_width: u8 = 2,
     gpu_greedy_stream_lighton_decode: bool = false,
     lighton_cuda_execution_id: u64 = 0,
@@ -587,7 +588,7 @@ pub const Executor = struct {
         if (comptime !build_options.enable_cuda) return null;
         const capacity = @import("../ops/cuda/paged_attention_bf16.zig").max_verified_pair_pages;
         const cfg = self.context.gpt_config.*;
-        if (!@import("decoder_routes.zig").cudaVerifiedGreedyPairEnabled(cfg) or !self.gpu_token_burst_lighton_decode or self.access.mutex == null or
+        if (!self.gpu_token_burst_lighton_decode or self.access.mutex == null or
             self.claimed_execution_scope == null or self.lighton_cuda_execution_id == 0 or
             claimed.len < 2 or claimed.len > capacity or greedyDecodeSteps(claimed, 2) != 2) return null;
         const cb = self.context.cb;
@@ -595,8 +596,7 @@ pub const Executor = struct {
         const storage = items[0].state.kv_storage orelse return null;
         const manager = items[0].state.kv_manager orelse return null;
         const kv_lock = items[0].state.kv_lock orelse return null;
-        if (!C.verifiedPairAttentionAvailable(cb, storage) or !C.lightOnRaggedCoreEnabled(cb) or
-            storage.storage.config.page_size_tokens != 16 or storage.storage.config.sliding_window_size != null) return null;
+        if (!C.verifiedPairAttentionAvailable(cb, storage) or !C.lightOnRaggedCoreEnabled(cb)) return null;
         var proposals: [capacity]?u32 = undefined;
         var proposal_count: usize = 0;
         var ids: [capacity * 2]i64 = undefined;
@@ -628,6 +628,19 @@ pub const Executor = struct {
             rows[i] = .{ .state = state, .attention_mode = .paged_prefill, .query_sequence_len = 2, .total_sequence_len = item.total_sequence_len + 1, .kv_sequence_len = item.kv_sequence_len + 1, .kv_position_offset = 0 };
         }
         if (proposal_count == 0) return null;
+        // A speculative append must be reversible. Both KV owners must retain
+        // the entire prefix through the proposed position, even on rejection.
+        {
+            platform.sync.lockYielding(kv_lock);
+            defer kv_lock.unlock();
+            for (rows[0..claimed.len]) |row| {
+                const sequence = manager.sequenceMut(row.state.sequence_id.?) catch return null;
+                const pool = manager.getPool(sequence.pool_id) orelse return null;
+                if (pool.config.page_size_tokens != storage.storage.config.page_size_tokens or
+                    !pool.config.retainsFullPrefix(row.kv_sequence_len) or
+                    !storage.storage.config.retainsFullPrefix(row.kv_sequence_len)) return null;
+            }
+        }
         var recurrent_layers: usize = 0;
         var attention_layers: [64]usize = undefined;
         var attention_count: usize = 0;
@@ -1089,8 +1102,7 @@ pub const Executor = struct {
                 if (packets == null) return decline(decline_code, .context_or_page_capacity);
             }
             for (items, 0..) |mixed, i| {
-                if (storage.storage.config.sliding_window_size) |window|
-                    if (future[i] > window) return decline(decline_code, .context_or_page_capacity);
+                if (!storage.storage.config.retainsFullPrefix(future[i])) return decline(decline_code, .context_or_page_capacity);
                 const sequence = mixed.state.sequence_id.?;
                 const owned = pageBindings(manager, storage, sequence, decline_code) orelse return null;
                 if (owned.device_capacity_limit_tokens != 0 and future[i] > owned.device_capacity_limit_tokens)
@@ -1973,7 +1985,7 @@ pub const Executor = struct {
         // A declined verification may have grown or truncated the page tables.
         // Borrow ordinary decode views only after all tentative slots retire.
         if (comptime build_options.enable_cuda) {
-            if (cuda_lighton and max_query_seq_len == 1)
+            if (self.verify_greedy_pair and cuda_lighton and max_query_seq_len == 1)
                 if (try self.tryVerifiedGreedyPair(claimed, items, input_ids)) |result| return result;
         }
         const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.Qwen35LinearCache) + 3 * @sizeOf(u32)) + 128;

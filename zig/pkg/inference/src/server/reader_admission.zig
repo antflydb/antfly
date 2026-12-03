@@ -16,7 +16,6 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 const runtime = @import("../runtime/root.zig");
-const decoder_routes = @import("../execution/decoder_routes.zig");
 const gpt_model_mod = @import("../models/gpt.zig");
 const qwen3vl_projector = @import("../architectures/qwen3vl_projector.zig");
 
@@ -84,6 +83,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
         vision_backend_peak: usize = 0,
         vision_host_peak: usize = 0,
         share_decoder_scratch: bool = false,
+        verify_greedy_pair: bool = false,
         decoder_rows: usize = 1,
         max_prefill_batch_items: usize = 1,
         packed_mixed: bool = false,
@@ -155,8 +155,6 @@ pub fn CohortMemory(comptime Hooks: type) type {
                 (try runtime.tier.memory.estimateGptGeneration(self.backend, .f16, cfg, prompt_tokens, output_tokens, working_rows)).scratch_bytes - recurrent_bytes
             else
                 transient_decoder.backend_scratch_bytes;
-            const verify_pair = self.backend == .cuda and self.decoder_rows >= 2 and
-                decoder_routes.cudaVerifiedGreedyPairEnabled(cfg);
             var retained_decoder = transient_decoder;
             if (self.share_decoder_scratch) {
                 // A single GPU gate owns prefill and decode. Their frame
@@ -193,7 +191,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
                     self.packed_mixed,
                     self.backend == .cuda and @import("../ops/cuda/recurrent_device_policy.zig").EagerGemmRows.enabled(),
                 );
-                if (verify_pair) {
+                if (self.verify_greedy_pair) {
                     const attention = @import("../ops/cuda/paged_attention_bf16.zig");
                     const horizon = @max(2, @min(prompt_tokens +| output_tokens, attention.max_blocks * 16));
                     plan.verified_attention_per_page = (try attention.ScratchLayout.initPair(1, cfg.num_attention_heads, cfg.effectiveKVHeads(), cfg.headDim(), horizon)).bytes;
@@ -232,7 +230,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
             }
             for (0..cfg.num_hidden_layers) |layer| if (cfg.layerUsesQwen35LinearAttention(layer)) {
                 // Each page retains its own proposal factors across an unlocked readback.
-                if (verify_pair) {
+                if (self.verify_greedy_pair) {
                     const bytes = try @import("../ops/cuda/gated_delta.zig").verifiedRecordBytes(1, cfg.qwen35_linear_num_value_heads);
                     persistent = try persistent.merge(.{ .backend_scratch_bytes = bytes, .host_scratch_bytes = @sizeOf(usize) });
                 }

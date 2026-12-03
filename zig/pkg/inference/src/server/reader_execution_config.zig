@@ -38,6 +38,7 @@ pub fn Features(comptime Hooks: type) type {
         epoch_auxiliary: bool = false,
         single_frame: bool = false,
         gpu_token_burst: bool = false,
+        verify_greedy_pair: bool = false,
         // An epoch-owned executor can retain a pure greedy continuation even
         // when its backend does not select multi-token device bursts.
         executor_tail: bool = false,
@@ -237,6 +238,9 @@ pub fn Features(comptime Hooks: type) type {
                 // batches remain an explicit, separately qualified override.
                 result.vision_batch_items = 1;
                 result = result.withCudaTokenBurstOverride(platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_GPU_TOKEN_BURST", result.gpu_token_burst), platform.env.getenv("ANTFLY_LIGHTONOCR3_GPU_TOKEN_BURST_WIDTH"));
+                result.verify_greedy_pair = result.gpu_token_burst and result.shared_decoder_scratch and result.scheduling_rows >= 2 and
+                    platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR") and
+                    @import("../execution/decoder_routes.zig").supportsCudaVerifiedGreedyPair(&cfg);
                 result = result.withDecodeStreakOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_PREFILL_DECODE_STREAK"));
                 result = result.withQueuedPhasePriorityOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_QUEUED_PHASE_PRIORITY"));
                 result = result.withPreparedPrefillChunkOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_PREFILL_QUERY_CHUNK_ROWS"));
