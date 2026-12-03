@@ -69,6 +69,11 @@ type CollaborationConnector struct {
 	// The trusted host must checkpoint and reauthorize before making it visible.
 	// Preview, selection-capped and subset-retry requests never invoke this sink.
 	OnAcquired func(context.Context, Inventory) error
+	// OnMicrosoftResync observes an attempted incremental-to-full fallback before
+	// the trusted baseline request. This is not publication success or authority.
+	// The trusted observer must be cheap, non-blocking and concurrency-safe
+	// (for example a counter shared by multiple acquisitions).
+	OnMicrosoftResync func(MicrosoftResyncReason)
 	// MicrosoftExtractionReuse is a trusted host-only private-store transfer.
 	// It must reauthorize current access and never borrow a former account grant.
 	MicrosoftExtractionReuse func(context.Context, Request, Item) (Item, bool, error)
@@ -108,6 +113,7 @@ type CollaborationConnector struct {
 func (c *CollaborationConnector) newAcquisition() *CollaborationConnector {
 	return &CollaborationConnector{
 		OnQuarantine: c.OnQuarantine, OnAcquired: c.OnAcquired, MicrosoftExtractionReuse: c.MicrosoftExtractionReuse,
+		OnMicrosoftResync: c.OnMicrosoftResync,
 		MicrosoftResolver: c.MicrosoftResolver, MicrosoftTenantID: c.MicrosoftTenantID, MicrosoftObjectID: c.MicrosoftObjectID, AccessTokenSnapshot: c.AccessTokenSnapshot,
 		ProviderName: c.ProviderName, HTTPClient: c.HTTPClient, AccessToken: c.AccessToken,
 		Services: c.Services, APIBase: c.APIBase, GmailBase: c.GmailBase, CalendarBase: c.CalendarBase,
