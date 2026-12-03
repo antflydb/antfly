@@ -666,7 +666,9 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
     const native_plan = @import("../execution/gemma4_native_plan.zig");
     if (backend == .cuda and man.gguf_path != null and native_plan.selected() == .bf16_donors) {
         const explicit = native_plan.explicitSelection() == .bf16_donors;
-        const root = man.source_root orelse return error.UnsupportedModelLoadPlan;
+        // A standalone GGUF has no directory manifest. Use its selected
+        // file path just as the native loader does for architecture lookup.
+        const root = man.source_root orelse man.gguf_path.?;
         const store = try @import("tensor_store.zig").openFromManifest(man.allocator, man);
         defer {
             store.preserveFileCacheOnDeinit();
@@ -976,6 +978,10 @@ test "automatic native load admission uses parsed inventory independent of gener
     const plan = try estimateModelLoadAdmission(path, manifest, .{ .backend = .cuda }, null, false);
     try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_peak_weight_bytes);
     try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_resident_weight_bytes);
+    const direct = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .gguf_path = manifest.gguf_path.? };
+    const direct_plan = try withNativeAuxiliaryAdmissionForPolicy(direct, .cuda, .{ .peak = .{}, .resident = .{} }, false);
+    try std.testing.expectEqual(plan.optional_cuda_peak_weight_bytes, direct_plan.optional_cuda_peak_weight_bytes);
+    try std.testing.expectEqual(plan.optional_cuda_resident_weight_bytes, direct_plan.optional_cuda_resident_weight_bytes);
     var loaded = try @import("../architectures/model_definition.zig").LoadedModel.fromOwnedManifest(std.testing.allocator, path, try manifest.clone(std.testing.allocator));
     defer loaded.deinit();
     var prepared = try @import("host_weights.zig").prepare(std.testing.allocator, path, &loaded, .{ .intent = .device_upload });
