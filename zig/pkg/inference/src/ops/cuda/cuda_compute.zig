@@ -11877,7 +11877,7 @@ pub const CudaCompute = struct {
         }
         const flag_offset = std.mem.alignBackward(usize, try std.math.add(usize, total, 3), 4);
         var backing = allocRetainedDeviceBuffer(self, try std.math.add(usize, flag_offset, @sizeOf(u32))) catch |err| switch (err) {
-            error.CudaMemoryLimitExceeded => return false,
+            error.CudaMemoryLimitExceeded, error.ResourceLimitExceeded => return false,
             else => return err,
         };
         errdefer backing.free(&self.ctx);
@@ -68583,6 +68583,23 @@ test "source bias workspace policy isolates audio warm and arena plan identities
     try std.testing.expectEqual(@as(usize, 1024), new_arena.arena.sizes[1]);
     compute.audio_plans.entries[0] = .{ .key = candidate.key, .stamp = 1, .warmed = true, .owner = &updated };
     try std.testing.expectEqualDeep(new_arena, CudaCompute.audioArenaRequest(compute.audioPlanFor(candidate).?.executableFor(candidate).?));
+}
+
+test "GLiDE CUDA packed allocation declines when only the individual weight fits" {
+    var compute = metadataOnlyTestCompute();
+    compute.ctx.ctx = @ptrFromInt(1);
+    compute.ctx.driver.fns.cuCtxSetCurrent = struct {
+        fn current(_: driver_mod.CUcontext) callconv(.c) driver_mod.CUresult {
+            return driver_mod.CUDA_SUCCESS;
+        }
+    }.current;
+    compute.kernels.bf16_to_f16_in_place = @ptrFromInt(1);
+    var bytes = [_]u8{ 0x80, 0x3f };
+    const tensor = tensor_mod.Tensor{ .data = &bytes, .dtype = .bf16, .shape = &.{1}, .name = "projection", .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false };
+    try compute.ctx.device_allocations.setLimit(bytes.len);
+    try std.testing.expect(!try compute.tryUploadPackedBf16Weights(&.{.{ .key = tensor.name, .tensor = &tensor, .dtype = .f16 }}));
+    try std.testing.expectEqual(@as(usize, 0), compute.ctx.device_allocations.snapshot().live);
+    try std.testing.expectEqual(@as(usize, 0), compute.resident_weights.count());
 }
 
 test "GLiDE CUDA packed BF16 weights roll back errors and preserve each storage dtype" {
