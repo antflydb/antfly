@@ -10445,13 +10445,13 @@ pub const Node = struct {
         // Compressed layouts use the ordinary paged decoder on the same device.
         const Features = LightOnStreamContext.ExecutionFeatures;
         var features = if (kv_dtype == .f16)
-            Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows())
+            Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows(), backend == .cuda and model.session.executionCapabilities().verified_greedy_pair)
         else
             Features.forProfile(.conservative, cfg, self.lightOnReaderRows());
         const prepared_decode = features.prepared;
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
-        var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
+        var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .verify_greedy_pair = features.verify_greedy_pair, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
         const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission);
         const frame = estimate.media_admission.frame_workspace;
         try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, frame, 1);
@@ -10738,6 +10738,7 @@ pub const Node = struct {
             .packed_shared_frame = ctx.features.packed_shared_frame,
             .single_frame_lighton_decode = ctx.features.single_frame,
             .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
+            .verify_greedy_pair = ctx.features.verify_greedy_pair,
             .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
             .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
             .executor_sequence_control = if (platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_EXECUTOR_TAIL", ctx.features.executor_tail)) control else null,
@@ -58791,7 +58792,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             const estimate = try runtime.tier.memory.estimateGptGeneration(.cuda, dtype, cfg, prefix_tokens, tokens_per_page, prefix_tokens);
             const amounts = try runtime.tier.memory.AdmissionAmounts.fromEstimate(estimate);
             // Use the actual resolved production cadence for both profiles.
-            const features = Context.ExecutionFeatures.resolveWithPolicy(cfg, .cuda, true, 2);
+            const features = Context.ExecutionFeatures.resolveWithPolicy(cfg, .cuda, true, 2, model.session.executionCapabilities().verified_greedy_pair);
             var factory = Context.Factory{ .node = &node, .model = &model, .cfg = cfg, .limits = limits, .physical_rows_limit = 2, .cuda_batch_enabled = true, .features = features, .control = .{ .native_call_policy = .in_process, .deadline_ns = platform.time.monotonicNs() + 60 * std.time.ns_per_s }, .creator_page = .{ .amounts = amounts, .peak = null, .host_peak = 0 } };
             // Two actual sequences; room for one joining, not-yet-executed PAGE.
             try factory.describeKv(prefix_tokens, tokens_per_page, 4, dtype);
@@ -58891,7 +58892,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 state_count += 1;
                 state[row].ensureQwen35LinearCache(cfg) catch |err| return failure(err, graph_enabled, "cold_state");
             }
-            var executor = Executor{ .context = .{ .allocator = allocator, .cb = cb, .gpt_config = &cfg, .session = session, .kv_dtype = dtype, .execution_control = factory.control }, .pad_token = 0, .continuation = factory.control, .access = .{ .mutex = &actual.step_mutex, .pause = &actual.execution_pause, .gate = if (actual.gate_events) &actual.step_gate else null, .io = std.testing.io, .control = factory.control, .contention_wait_ns = actual.execution_gate_wait_ns }, .prepared_lighton_decode = features.prepared, .packed_prefill_items = features.packed_prefill_items, .prepared_qwen_prefill_chunk_rows = features.prepared_prefill_chunk_rows, .packed_shared_frame = features.packed_shared_frame, .single_frame_lighton_decode = features.single_frame, .gpu_token_burst_lighton_decode = features.gpu_token_burst, .gpu_token_burst_width = features.gpu_token_burst_width, .gpu_greedy_stream_lighton_decode = features.gpu_greedy_stream, .lighton_cuda_execution_id = actual.execution_id };
+            var executor = Executor{ .context = .{ .allocator = allocator, .cb = cb, .gpt_config = &cfg, .session = session, .kv_dtype = dtype, .execution_control = factory.control }, .pad_token = 0, .continuation = factory.control, .access = .{ .mutex = &actual.step_mutex, .pause = &actual.execution_pause, .gate = if (actual.gate_events) &actual.step_gate else null, .io = std.testing.io, .control = factory.control, .contention_wait_ns = actual.execution_gate_wait_ns }, .prepared_lighton_decode = features.prepared, .packed_prefill_items = features.packed_prefill_items, .prepared_qwen_prefill_chunk_rows = features.prepared_prefill_chunk_rows, .packed_shared_frame = features.packed_shared_frame, .single_frame_lighton_decode = features.single_frame, .gpu_token_burst_lighton_decode = features.gpu_token_burst, .verify_greedy_pair = features.verify_greedy_pair, .gpu_token_burst_width = features.gpu_token_burst_width, .gpu_greedy_stream_lighton_decode = features.gpu_greedy_stream, .lighton_cuda_execution_id = actual.execution_id };
             actual.configureGraphAdmission(&executor);
             try std.testing.expect(executor.context.cleanup_owner == &actual.cleanup_owner);
             try std.testing.expect(executor.context.cleanupEpoch() != null);

@@ -2609,6 +2609,7 @@ pub const NativeGenerationPipeline = struct {
     prepared_lighton_decode: bool = false,
     single_frame_lighton_decode: bool = false,
     gpu_token_burst_lighton_decode: bool = false,
+    verify_greedy_pair: bool = false,
     lighton_cuda_execution_id: u64 = 0,
     lighton_graph_attempts: u64 = 0,
     lighton_graph_declines: @import("../execution/runtime_observation.zig").CudaDecoderDeclines.Counts = @splat(0),
@@ -2909,7 +2910,7 @@ pub const NativeGenerationPipeline = struct {
 
     fn bindPendingSequence(work: *PendingDecodeBatchWork, sequence: *PendingGreedySequence) void {
         work.continuation_context = sequence;
-        work.remaining_tokens = sequence.remainingTokens();
+        sequence.refreshPendingGeometry();
     }
 
     pub fn generate(self: *NativeGenerationPipeline, messages: []const Message, config: GenerationConfig) !GenerationResult {
@@ -7670,6 +7671,18 @@ pub const NativeGenerationPipeline = struct {
             return @min(self.max_tokens - self.generated, self.token_ids.len - self.seq_len.*);
         }
 
+        /// Refresh only while the executor owns the continuation. The published
+        /// range cannot change again until this work has been claimed.
+        fn refreshPendingGeometry(self: *@This()) void {
+            self.work.remaining_tokens = self.remainingTokens();
+            // Stopping sequences never publish EOS. Leave ignore-EOS callers
+            // on ordinary greedy execution, even if EOS recurs in their text.
+            self.work.published_tail = if (self.ignore_eos or self.generated > self.seq_len.* or self.seq_len.* > self.token_ids.len)
+                &.{}
+            else
+                self.token_ids[self.seq_len.* - @min(self.generated, decoder_work.Decode.history_limit) .. self.seq_len.*];
+        }
+
         fn acceptTokens(self: *@This(), tokens: []const u32, reserved: usize, current: @import("../execution/cleanup_context.zig").Context) !void {
             var accepted = try pending_step.AcceptedTokens.init(self.work.decode_state, tokens.len, reserved);
             accepted.current = current;
@@ -7704,7 +7717,7 @@ pub const NativeGenerationPipeline = struct {
             const context = decode_runtime.makeDecodeContext(self.seq_len.*, 1);
             self.work.token_id = @intCast(tokens[tokens.len - 1]);
             self.work.seq_len = self.seq_len.*;
-            self.work.remaining_tokens = self.remainingTokens();
+            self.refreshPendingGeometry();
             // Enqueue transfers the borrow back to the coordinator. On
             // success an idle canceller may immediately free this stack work:
             // do not touch self after enqueue returns successfully.
@@ -7911,6 +7924,7 @@ pub const NativeGenerationPipeline = struct {
             .prepared_lighton_decode = self.prepared_lighton_decode,
             .single_frame_lighton_decode = self.single_frame_lighton_decode,
             .gpu_token_burst_lighton_decode = self.gpu_token_burst_lighton_decode,
+            .verify_greedy_pair = self.verify_greedy_pair,
             .gpu_token_burst_width = self.gpu_token_burst_width,
             .gpu_greedy_stream_lighton_decode = self.gpu_greedy_stream_lighton_decode,
             .lighton_cuda_execution_id = self.lighton_cuda_execution_id,
@@ -7963,6 +7977,7 @@ pub const NativeGenerationPipeline = struct {
         packed_greedy_tokens: ?[]const u32 = null,
         prefix_logits_layout: PrefixLogitsLayout = .all_host_rows,
         second_greedy_tokens: ?[]const u32 = null,
+        verified_greedy: ?[]const decoder_work.VerifiedGreedy = null,
         logits: ?[]f32,
         max_query_seq_len: usize,
 
@@ -7975,6 +7990,23 @@ pub const NativeGenerationPipeline = struct {
                     work.decode_state.max_native_step_items = @max(work.decode_state.max_native_step_items, claimed.len);
                     if (claimed.len > 1) work.decode_state.batched_decode_steps += 1;
                 }
+            }
+            if (self.verified_greedy) |choices| {
+                for (claimed, choices) |item, choice| {
+                    const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
+                    const sequence = pendingSequence(work) orelse {
+                        std.debug.assert(choice.reserved_positions == 0 and choice.second == null);
+                        publishGreedyToken(work, choice.first, self.current);
+                        continue;
+                    };
+                    const tokens = [2]u32{ choice.first, choice.second orelse 0 };
+                    const count: usize = if (choice.second != null) 2 else 1;
+                    sequence.acceptTokens(tokens[0..count], choice.reserved_positions, self.current) catch |err| {
+                        work.failure = err;
+                        work.ready.store(true, .release);
+                    };
+                }
+                return;
             }
             if (self.packed_greedy_tokens) |tokens| {
                 dispatchPackedGreedyResultsWithLayout(self.vocab_size, claimed, self.logits, tokens, self.prefix_logits_layout, self.current);
@@ -8033,6 +8065,7 @@ pub const NativeGenerationPipeline = struct {
                 .greedy_tokens = result.greedy_tokens,
                 .packed_greedy_tokens = result.packed_greedy_tokens,
                 .second_greedy_tokens = result.second_greedy_tokens,
+                .verified_greedy = result.verified_greedy,
                 .max_query_seq_len = result.max_query_seq_len,
                 .last_rows_only = result.last_rows_only,
                 .prefix_logits_layout = result.prefix_logits_layout,
@@ -13848,6 +13881,87 @@ test "LightOnOCR3 GPU token burst publishes widths two through eight with EOS le
             }
             try std.testing.expect(scheduler.claimNextStep(scheduler.defaultStepBudget(), &storage, &step) == null);
         }
+    }
+}
+
+test "verified greedy decode publishes accepted and rejected lanes independently" {
+    const Coordinator = runtime.scheduler.native_generate.NativeGenerateCoordinator;
+    const StepItem = runtime.scheduler.native_generate.StepItem;
+    var scheduler = Coordinator.init(std.testing.allocator);
+    defer scheduler.deinit();
+    scheduler.setPolicy(.{ .max_step_items = 2, .allow_mixed_sequence_lengths = true });
+    var states: [2]NativeDecodeState = undefined;
+    var leases: [2]runtime.scheduler.native_generate.Lease = undefined;
+    var sequences: [2]NativeGenerationPipeline.PendingGreedySequence = undefined;
+    var initialized: usize = 0;
+    defer for (0..initialized) |i| {
+        scheduler.release(leases[i]);
+        states[i].deinit();
+    };
+    // The matching prompt is outside the request's published output range.
+    var buffers = [2][16]i64{ @splat(-1), @splat(-1) };
+    var lengths = [2]usize{ 5, 5 };
+    for (0..2) |i| {
+        states[i] = NativeDecodeState.initContiguous(std.testing.allocator);
+        try states[i].notePrefill(4);
+        try states[i].appendGeneratedToken();
+        leases[i] = try scheduler.acquire(.{ .requested_units = 1, .prompt_bytes = 1, .prompt_tokens = 4, .max_tokens = 6 });
+        initialized += 1;
+        scheduler.beginDecode(&leases[i], 4);
+        @memcpy(buffers[i][0..5], &[_]i64{ 8, 8, 8, 8, 8 });
+        sequences[i] = .{
+            .work = .{ .allocator = std.testing.allocator, .decode_state = &states[i], .token_id = 8, .seq_len = 5, .wants_greedy = true },
+            .scheduler = &scheduler,
+            .lease = &leases[i],
+            .control = .{},
+            .model_config = .{ .eos_token_id = 99 },
+            .ignore_eos = false,
+            .token_ids = &buffers[i],
+            .seq_len = &lengths[i],
+            .generated = 1,
+            .max_tokens = 6,
+        };
+        NativeGenerationPipeline.bindPendingSequence(&sequences[i].work, &sequences[i]);
+        try std.testing.expectEqualSlices(i64, &.{8}, sequences[i].work.published_tail);
+        try std.testing.expectEqual(null, sequences[i].work.suffixProposal());
+        try scheduler.enqueueDecodeWork(leases[i], &sequences[i].work, 5, 5, 0, .{});
+    }
+    var storage: [2]StepItem = undefined;
+    var step: std.ArrayListUnmanaged(StepItem) = .empty;
+    var turn = scheduler.claimNextStep(scheduler.defaultStepBudget(), &storage, &step).?;
+    try std.testing.expectEqual(@as(usize, 2), step.items.len);
+    var choices: [2]decoder_work.VerifiedGreedy = undefined;
+    for (step.items, 0..) |item, row| {
+        const i: usize = @intFromBool(item.work_ptr == @as(*anyopaque, @ptrCast(&sequences[1].work)));
+        try states[i].appendGeneratedToken();
+        choices[row] = decoder_work.VerifiedGreedy.pair(11, if (i == 0) 11 else 13, 12);
+    }
+    NativeGenerationPipeline.completeClaimedStepBeforePublish(&scheduler, &turn, step.items, NativeGenerationPipeline.SuccessfulStepPublisher{
+        .vocab_size = 128,
+        .logits = null,
+        .verified_greedy = &choices,
+        .max_query_seq_len = 1,
+    });
+    try std.testing.expectEqualSlices(i64, &.{ 8, 11, 12 }, sequences[0].work.published_tail);
+    try std.testing.expectEqualSlices(i64, &.{ 8, 13 }, sequences[1].work.published_tail);
+    try std.testing.expectEqual(@as(usize, 7), states[0].total_tokens);
+    try std.testing.expectEqual(@as(usize, 6), states[1].total_tokens);
+    // Stop both requests on the trusted position and discard their reservations.
+    turn = scheduler.claimNextStep(scheduler.defaultStepBudget(), &storage, &step).?;
+    try std.testing.expectEqual(@as(usize, 2), step.items.len);
+    for (&states) |*state| try state.appendGeneratedToken();
+    choices = @splat(decoder_work.VerifiedGreedy.pair(null, 99, 14));
+    NativeGenerationPipeline.completeClaimedStepBeforePublish(&scheduler, &turn, step.items, NativeGenerationPipeline.SuccessfulStepPublisher{
+        .vocab_size = 128,
+        .logits = null,
+        .verified_greedy = &choices,
+        .max_query_seq_len = 1,
+    });
+    for (0..2) |i| {
+        try std.testing.expect(sequences[i].work.ready.load(.acquire));
+        try std.testing.expectEqualStrings("stop", sequences[i].finish_reason);
+        try std.testing.expectEqual(lengths[i], states[i].total_tokens);
+        try std.testing.expectEqual(@as(i64, -1), buffers[i][lengths[i]]);
     }
 }
 

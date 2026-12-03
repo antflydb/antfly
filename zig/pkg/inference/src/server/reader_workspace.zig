@@ -23,6 +23,7 @@ pub const Decoder = struct {
     per_item: usize = 0,
     decode_row_bytes: usize = 0,
     packed_mixed: bool = false,
+    verified_attention_per_page: usize = 0,
     scheduled_query_rows: usize = std.math.maxInt(usize),
     // Nonzero only for the optional eager CUDA padded BF16 GEMM. A partially
     // consumed prefix can reach a bucket even if its original prompt was long.
@@ -78,7 +79,17 @@ pub const Decoder = struct {
             working = try std.math.add(usize, working, try std.math.mul(usize, self.decode_row_bytes, pad));
             break :blk EagerGemmRows.physical(decode_rows);
         } else decode_rows;
-        return std.math.add(usize, working, try std.math.mul(usize, self.head, head_rows));
+        const ordinary = try std.math.add(usize, working, try std.math.mul(usize, self.head, head_rows));
+        if (self.verified_attention_per_page == 0) return ordinary;
+        // Both positions are live together. Wider epochs can still form a
+        // claim of at most max_pages and must preserve that peak.
+        const pages: usize = @min(decode_rows, @import("../ops/cuda/paged_attention_bf16.zig").max_verified_pair_pages);
+        const pair_rows = 2 * pages;
+        const physical_rows = if (self.bucket_query_rows != 0) EagerGemmRows.physical(pair_rows) else pair_rows;
+        const head_bytes = try std.math.mul(usize, self.head, physical_rows);
+        const attention_bytes = try std.math.mul(usize, self.verified_attention_per_page, pages);
+        const pair_working = try std.math.add(usize, try std.math.mul(usize, self.decode_row_bytes, physical_rows), @max(head_bytes, attention_bytes));
+        return @max(ordinary, pair_working);
     }
 
     pub fn peak(self: Decoder, active_pages: usize) !usize {
@@ -94,6 +105,7 @@ pub const Decoder = struct {
             .per_item = @max(self.per_item, next.per_item),
             .decode_row_bytes = @max(self.decode_row_bytes, next.decode_row_bytes),
             .packed_mixed = self.packed_mixed or next.packed_mixed,
+            .verified_attention_per_page = @max(self.verified_attention_per_page, next.verified_attention_per_page),
             .scheduled_query_rows = @max(self.scheduled_query_rows, next.scheduled_query_rows),
             .bucket_query_rows = @max(self.bucket_query_rows, next.bucket_query_rows),
             .head = @max(self.head, next.head),
@@ -201,4 +213,22 @@ test "eager decoder admission covers bucketed heads and partial packed projectio
     // Neither physical allocation is capped at the 17 logical decode lanes.
     // Packed commands can have 21 query rows, with up to 15 rows' padding.
     try std.testing.expectEqual(@as(usize, 480 + 1200 + 1200 + 32000), try plan.requiredBytes(17));
+}
+
+test "verified pair admission covers both positions and retained cohorts" {
+    const plan = Decoder{ .per_item = 12, .head = 1000, .decode_row_bytes = 8, .max_decode_rows = 64, .verified_attention_per_page = 16 };
+    try std.testing.expectEqual(@as(usize, 2016), try plan.requiredBytes(1));
+    var ordinary = plan;
+    ordinary.verified_attention_per_page = 0;
+    try std.testing.expectEqual(@as(usize, 1012), try ordinary.requiredBytes(1));
+    try std.testing.expectEqual(@as(usize, 2 * 5 * 1008), try plan.requiredBytes(5));
+    for ([_]usize{ 16, 17, 31, 32 }) |pages| {
+        try std.testing.expectEqual(@as(usize, 32 * 1008), try plan.requiredBytes(pages));
+    }
+    var padded = plan;
+    var long = plan;
+    long.verified_attention_per_page = 3000;
+    try std.testing.expectEqual(@as(usize, 5 * 3000 + 10 * 8), try (try plan.merge(long)).requiredBytes(5));
+    padded.bucket_query_rows = 4;
+    try std.testing.expectEqual(@as(usize, 16 * 1008), try padded.requiredBytes(5));
 }

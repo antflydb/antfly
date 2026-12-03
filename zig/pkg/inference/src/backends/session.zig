@@ -1889,6 +1889,9 @@ pub const ExecutionCapabilities = struct {
     boundary_batch_padded_tokens: usize = 0,
     boundary_batch_collection_wait_us: u64 = 0,
     cooperative_steps: bool = false,
+    /// The loaded device can verify a two-position greedy decoder step.
+    /// The reader still admits the model geometry and the private KV suffix.
+    verified_greedy_pair: bool = false,
     /// F16 shared prefix storage is protected by the model execution scope and KV lock.
     cooperative_prompt_cache: bool = false,
     max_active_requests: usize = 1,

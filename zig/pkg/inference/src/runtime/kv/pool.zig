@@ -233,6 +233,11 @@ pub const KvPoolConfig = struct {
         return self.keyValuesPerToken() == self.valueValuesPerToken();
     }
 
+    /// A bounded pool retains the entire prefix until an append exceeds its window.
+    pub fn retainsFullPrefix(self: *const KvPoolConfig, token_count: usize) bool {
+        return token_count <= (self.sliding_window_size orelse return true);
+    }
+
     pub fn usesDefaultValueWidths(self: KvPoolConfig) bool {
         const default_width = self.defaultValuesPerToken();
         return self.keyValuesPerToken() == default_width and self.valueValuesPerToken() == default_width;

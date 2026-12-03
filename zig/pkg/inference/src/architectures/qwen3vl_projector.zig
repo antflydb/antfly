@@ -2642,27 +2642,36 @@ fn visionAttention(
                 break :attended fused;
             }
         }
-        const split = if (cb.kind() == .cuda and cb.vtable.splitLastDim3 != null)
-            try cb.splitLastDim3(allocator, qkv, token_count, cfg.vision_hidden)
-        else sliced: {
-            // Preserve resident slices on providers whose generic split can
-            // use host storage. CUDA's three-plane dispatch writes them once.
-            const first = try cb.sliceLastDim(qkv, 0, cfg.vision_hidden);
-            errdefer cb.free(first);
-            const second = try cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2);
-            errdefer cb.free(second);
-            const third = try cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3);
-            break :sliced ops.SplitLastDim3Result{ .first = first, .second = second, .third = third };
+        const planes = prepare: {
+            if (try cb.splitRotaryQkv(qkv, token_count, cfg.vision_hidden, cfg.headDim(), cfg.rope_theta, positions)) |rotated| {
+                if (profile or (layer == 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))) std.debug.print("qwen3vl-vision-packed-rotary: layer={d} rows={d} heads={d}\n", .{ layer, token_count, cfg.head_count });
+                break :prepare rotated;
+            }
+            const split = if (cb.kind() == .cuda and cb.vtable.splitLastDim3 != null)
+                try cb.splitLastDim3(allocator, qkv, token_count, cfg.vision_hidden)
+            else sliced: {
+                // Preserve resident slices on providers whose generic split can
+                // use host storage. CUDA's three-plane dispatch writes them once.
+                const first = try cb.sliceLastDim(qkv, 0, cfg.vision_hidden);
+                errdefer cb.free(first);
+                const second = try cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2);
+                errdefer cb.free(second);
+                const third = try cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3);
+                break :sliced ops.SplitLastDim3Result{ .first = first, .second = second, .third = third };
+            };
+            defer cb.free(split.first);
+            defer cb.free(split.second);
+            errdefer cb.free(split.third);
+            const q = (try cb.visionRope(split.first, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+            errdefer cb.free(q);
+            const k = (try cb.visionRope(split.second, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+            break :prepare ops.SplitLastDim3Result{ .first = q, .second = k, .third = split.third };
         };
-        defer cb.free(split.first);
-        defer cb.free(split.second);
-        defer cb.free(split.third);
-        const q = (try cb.visionRope(split.first, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
-        defer cb.free(q);
-        const k = (try cb.visionRope(split.second, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
-        defer cb.free(k);
+        defer cb.free(planes.first);
+        defer cb.free(planes.second);
+        defer cb.free(planes.third);
         split_rope_ns = profileLap(profile, &stage_started_at);
-        break :attended try cb.scaledDotProductAttentionQwen3VlVision(q, k, split.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
+        break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
     };
     defer cb.free(attended);
     const sdpa_ns = profileLap(profile, &stage_started_at);

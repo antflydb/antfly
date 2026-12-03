@@ -159,6 +159,7 @@ physical-128 reader mode is enabled. Eligibility and available memory determine
 whether a claim replays a graph. It retains the precision of the selected profile
 and independently admits graph metadata and scratch under operator limits.
 Benchmark with `--require-lighton-model-graph` to require actual replay.
+
 Omitting the profile wrapper's graph option preserves runtime selection; use
 `--decode-graph` or `--no-decode-graph` for an explicit comparison. The concurrency
 benchmark likewise leaves token-burst selection and width unset unless requested;
@@ -171,6 +172,22 @@ widths 2–8 remain bounded by each page's original generation budget. Prepared
 vision features stay on GPU through prompt assembly.
 `ANTFLY_LIGHTONOCR3_DISABLE_DEVICE_VISION=1` restores the host feature handoff
 without changing shared-pool admission.
+
+The Spark GB10 `lighton08` preset enables two-position greedy verification
+when the loaded CUDA device supports the attention and recurrent kernels.
+For 1–16 eligible pages, the reader proposes a continuation from the last
+1,024 published tokens of each page. The target model selects both greedy
+tokens in one forward. A page publishes the second token only when the first
+selection matches its proposal. Claims without proposals use ordinary decode.
+Each page must retain its full KV prefix through the proposed position.
+Set `ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR=0` to use ordinary decode.
+
+On GB10, dense 0.8B median HTTP latency fell from 22.33 to 15.39 s at one
+client and from 40.45 to 33.14 s at 16 clients. At 16 clients throughput rose
+from 0.3941 to 0.4803 pages/s. All 148 warm and measured dense pages returned
+the same 128 cells and 2,039 visible tokens. The four processes also passed
+the ordinary four-document output and latency gates.
+[Qualification results](https://github.com/antflydb/antfly/pull/1949)
 
 Pinned image uploads retain one independently admitted 32 MiB host arena.
 `ANTFLY_CUDA_ENABLE_OCR_PINNED_INPUTS=0` restores pageable uploads.

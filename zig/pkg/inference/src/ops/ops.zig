@@ -2912,6 +2912,7 @@ pub const ComputeBackend = struct {
     };
 
     pub const VisionRegion = struct {
+        splitRotaryQkv: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?SplitLastDim3Result = null,
         setWorkspace: ?*const fn (ctx: *anyopaque, spec: ?VisionWorkspaceSpec) anyerror!bool = null,
         requireWorkspace: ?*const fn (ctx: *anyopaque, required: bool) bool = null,
         /// Optional model-scoped vision-attention routes. They have the same unmasked,
@@ -6259,6 +6260,13 @@ pub const ComputeBackend = struct {
     pub fn visionNormRope(self: *const ComputeBackend, input: CT, weight: CT, params: VisionNormRopeParams) !?CT {
         const op = self.vtable.visionNormRope orelse return null;
         return op(self.ptr, input, weight, params);
+    }
+
+    /// Split packed QKV and apply two-axis rotation to Q and K in resident storage.
+    /// Null means the backend declined the layout before encoding any work.
+    pub fn splitRotaryQkv(self: *const ComputeBackend, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) !?SplitLastDim3Result {
+        const op = self.vtable.regions.vision.splitRotaryQkv orelse return null;
+        return op(self.ptr, input, rows, hidden, head_dim, theta, positions);
     }
 
     pub fn visionRope(self: *const ComputeBackend, input: CT, token_count: usize, head_dim: usize, theta: f32, positions: []const u32) !?CT {

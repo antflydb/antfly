@@ -95,6 +95,8 @@ pub const paged_attention_bf16_entries = .{
     .advance_graph = "lighton_graph_advance",
     .grouped_chunks32_d128 = "lighton_attention_grouped_chunks32",
     .grouped_chunks128_d128 = "lighton_attention_grouped_chunks128",
+    .grouped_pair_chunks32_d256 = "antfly_paged_gqa_pair_chunks32_d256",
+    .write_pair_suffix = "antfly_paged_kv_write_pair_f32_f16",
 };
 pub const paged_attention_bf16 = nativeProfile("paged_attention_bf16", "lighton_attention.ptx", "paged_attention_bf16_programs.cu", 75, paged_attention_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const gated_delta_entries = .{
@@ -122,6 +124,8 @@ pub const gated_delta_entries = .{
     .ragged_prefix_gated_norm = "lighton_ragged_prefix_gated_norm",
     .decode_fused_p2 = "lighton_decode_fused_p2",
     .decode_fused_p2_device_pages = "antfly_gdn_decode_p2_device_pages",
+    .verify_proposal_p2 = "antfly_gdn_verify_proposal_p2",
+    .commit_matching_p2 = "antfly_gdn_commit_matching_pair_f32",
 };
 pub const gated_delta = nativeProfile("gated_delta", "lighton_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const vision_projection_bf16_entries = .{
@@ -144,8 +148,8 @@ pub const encoder_decoder_f16_entries = .{
 pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_fused.ptx", "vision_f16_programs.cu", 80, encoder_decoder_f16_entries, &.{});
 
 // Legacy exported names adapt the existing shared RowReduce source ABI.
-pub const row_selection_stats_f32_entries = .{ .partials = "antfly_tile_whisper_logits_partials", .combine = "antfly_tile_whisper_logits_partials_combine" };
-pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "row_selection_stats_f32.ptx", "../generated/tile_whisper_logits.cu", 75, row_selection_stats_f32_entries, &.{ "--fmad=false", "-std=c++17" });
+pub const row_selection_stats_f32_entries = .{ .partials = "antfly_tile_whisper_logits_partials", .combine = "antfly_tile_whisper_logits_partials_combine", .wide_partials = "antfly_argmax_rows_f32_partials" };
+pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "row_selection_stats_f32.ptx", "row_selection_f32.cu", 75, row_selection_stats_f32_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const routed_block_scaled_projection_entries = .{
     .nvfp4 = "antfly_routed_e2m1_e4m3_projection_bf16",
     .mxfp8 = "antfly_routed_e4m3_e8m0_projection_bf16",
