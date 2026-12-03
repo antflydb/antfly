@@ -1,3 +1,4 @@
+import { Alert, AlertDescription } from "@antfly/design-system";
 import type { SourceDiagnostic } from "@antfly/sdk";
 import { useEffect, useMemo, useState } from "react";
 import { useApi } from "@/hooks/use-api-config";
@@ -53,29 +54,26 @@ export default function SourceStatusWarnings({ table }: { table: string }) {
     setState(undefined);
     const refresh = async () => {
       const next: Record<string, SourceDiagnostic | null> = {};
-      let ids: string[];
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
       try {
-        ids = await client.sourceDiagnosticIDs(table, { signal: controller.signal });
-      } catch {
-        if (!controller.signal.aborted) {
-          setState({ scope, values: { unavailable: null } });
-          timer = setTimeout(refresh, 30_000);
-        }
-        return;
-      }
-      let cursor = 0;
-      await Promise.all(
-        Array.from({ length: Math.min(4, ids.length) }, async () => {
-          while (cursor < ids.length && !controller.signal.aborted) {
-            const id = ids[cursor++];
-            try {
-              next[id] = await client.sourceDiagnostic(table, id, { signal: controller.signal });
-            } catch {
-              next[id] = null;
+        const ids = await client.sourceDiagnosticIDs(table, { signal });
+        for (const id of ids) next[id] = null;
+        let cursor = 0;
+        await Promise.all(
+          Array.from({ length: Math.min(4, ids.length) }, async () => {
+            while (cursor < ids.length && !signal.aborted) {
+              const id = ids[cursor++];
+              try {
+                next[id] = await client.sourceDiagnostic(table, id, { signal });
+              } catch {
+                next[id] = null;
+              }
             }
-          }
-        })
-      );
+          })
+        );
+      } catch {
+        next.unavailable = null;
+      }
       if (!controller.signal.aborted) {
         setState({ scope, values: next });
         timer = setTimeout(refresh, 30_000);
@@ -97,15 +95,12 @@ export default function SourceStatusWarnings({ table }: { table: string }) {
   });
   if (!supported || !messages.length) return null;
   return (
-    <div role="status" className="space-y-2 mb-4">
-      {[...new Set(messages)].map((message) => (
-        <p
-          key={message}
-          className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
-        >
-          {message}
-        </p>
-      ))}
-    </div>
+    <Alert variant="warning" role="status" className="mb-4">
+      <AlertDescription>
+        {[...new Set(messages)].map((message) => (
+          <p key={message}>{message}</p>
+        ))}
+      </AlertDescription>
+    </Alert>
   );
 }

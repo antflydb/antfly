@@ -32,9 +32,84 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
+
+function useDeterministicTimeouts() {
+  vi.useFakeTimers();
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+    return controller.signal;
+  });
+}
+
+function waitForAbort(signal: AbortSignal): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
 describe("live source warnings", () => {
+  it("bounds a hung point read, shows completed warnings, and retries with a fresh deadline", async () => {
+    useDeterministicTimeouts();
+    const withdrawn = "22222222-2222-4222-8222-222222222222";
+    sourceDiagnosticIDs.mockResolvedValue([id, withdrawn]);
+    let stalledSignal: AbortSignal | undefined;
+    sourceDiagnostic
+      .mockImplementationOnce((_table, _id, { signal }) => {
+        stalledSignal = signal;
+        return waitForAbort(signal);
+      })
+      .mockResolvedValueOnce({
+        ...healthy,
+        source_id: withdrawn,
+        status: { ...healthy.status, state: "not_searchable", reason: "root_not_found" },
+      })
+      .mockResolvedValue(healthy);
+    render(<SourceStatusWarnings table="docs" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(stalledSignal?.aborted).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("could not be checked");
+    expect(screen.getByRole("status").textContent).toContain("Marketing Docs is unavailable");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+    });
+    expect(sourceDiagnosticIDs).toHaveBeenCalledTimes(2);
+    expect(sourceDiagnostic).toHaveBeenCalledTimes(4);
+    expect(sourceDiagnosticIDs.mock.calls[1][1].signal.aborted).toBe(false);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("bounds hung discovery and resumes polling after an unavailable observation", async () => {
+    useDeterministicTimeouts();
+    sourceDiagnosticIDs
+      .mockImplementationOnce((_table, { signal }) => waitForAbort(signal))
+      .mockResolvedValue([]);
+    render(<SourceStatusWarnings table="docs" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByRole("status").textContent).toContain("could not be checked");
+    expect(sourceDiagnostic).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30000);
+    });
+    expect(sourceDiagnosticIDs).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("uses the shared semantic warning alert", async () => {
+    sourceDiagnostic.mockRejectedValue(new Error("unavailable"));
+    render(<SourceStatusWarnings table="docs" />);
+    const warning = await screen.findByRole("status");
+    expect(warning.dataset.slot).toBe("alert");
+    expect(warning.classList.contains("border-l-warning")).toBe(true);
+  });
+
   it("discovers sources independently of hits and hides a healthy source", async () => {
     sourceDiagnostic.mockResolvedValue(healthy);
     render(<SourceStatusWarnings table="docs" />);
