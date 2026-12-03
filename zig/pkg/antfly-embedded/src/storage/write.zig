@@ -2102,12 +2102,12 @@ pub fn repairStorageKernelOwnerDb(
         result.repair_remaining = repair.remaining;
         result.repair_terminal = repair.terminal;
         result.repair_busy = repair.busy;
-        result.repair_continuation = repair.runnableContinuation();
         result.repair_disk_waits = repair.disk_waits;
         result.next_retry_at_ms = repair.next_retry_at_ms;
         repair_summary = try db.indexRepairIntentSummaryForIndex(alloc, target_index_name);
         result.repair_remaining = repair_summary.runnable + repair_summary.paused + repair_summary.terminal;
         result.repair_terminal = repair_summary.terminal;
+        result.repair_continuation = repair.runnableContinuation() and repair_summary.wake == .immediate;
         result.next_retry_at_ms = if (result.repair_continuation) 0 else repair_summary.earliest_retry_at_ms;
     } else {
         result.repair_remaining = repair_summary.runnable + repair_summary.paused + repair_summary.terminal;
