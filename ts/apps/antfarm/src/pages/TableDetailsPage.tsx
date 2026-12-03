@@ -1523,7 +1523,11 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                   <CardTitle>Query Results</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <QueryResultsList result={queryResult} searchText={resultSearchText} />
+                  <QueryResultsList
+                    result={queryResult}
+                    searchText={resultSearchText}
+                    tableName={tableName}
+                  />
                 </CardContent>
               </Card>
             )}

@@ -705,6 +705,23 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /** A literal table name uses default.public; scoped names are explicit. */
 export type PrivacyTableTarget = string | components["schemas"]["CatalogTableTarget"];
 
+/** Current Cloud source diagnostics; advisory and never content authority. */
+export interface SourceDiagnostic {
+  source_id: string;
+  name: string;
+  provider: string;
+  status: {
+    state: string;
+    reason: string;
+    incident_cause?: string;
+    connection_owner?: string;
+    access_valid_until?: string;
+    observed_at: string;
+    syncing: boolean;
+    partial?: boolean;
+  };
+}
+
 export class AntflyClient {
   private client: Client<paths>;
   private memoryTransport?: Client<MemoryPaths>;
@@ -716,6 +733,49 @@ export class AntflyClient {
       baseUrl: normalizeBaseUrl(config.baseUrl),
     };
     this.client = this.buildClient();
+  }
+
+  /** Read current Cloud diagnostics under the same table/source audience as search. */
+  async sourceDiagnostic(
+    table: string,
+    sourceId: string,
+    options?: WriteOptions
+  ): Promise<SourceDiagnostic> {
+    const result = await this.requestBoundedJSON<SourceDiagnostic>(
+      `/db/v1/tables/${encodeURIComponent(table)}/source-status/${encodeURIComponent(sourceId)}`,
+      undefined,
+      { ...options, maxResponseBytes: 16384 },
+      "Source status read failed",
+      "Source status request failed",
+      false,
+      undefined,
+      "error",
+      "GET",
+      "same-origin"
+    );
+    const data = result.data;
+    if (
+      !data ||
+      data.source_id !== sourceId ||
+      data.provider !== "microsoft_365" ||
+      typeof data.name !== "string" ||
+      !data.status ||
+      typeof data.status.state !== "string" ||
+      typeof data.status.reason !== "string" ||
+      typeof data.status.observed_at !== "string" ||
+      !Number.isFinite(Date.parse(data.status.observed_at)) ||
+      typeof data.status.syncing !== "boolean" ||
+      (data.status.connection_owner !== undefined &&
+        typeof data.status.connection_owner !== "string") ||
+      (data.status.incident_cause !== undefined &&
+        typeof data.status.incident_cause !== "string") ||
+      (data.status.access_valid_until !== undefined &&
+        (typeof data.status.access_valid_until !== "string" ||
+          !Number.isFinite(Date.parse(data.status.access_valid_until))))
+    ) {
+      throw new Error("Source status response is invalid");
+    }
+    return data;
   }
 
   /** Normalized endpoint used by this client, without credentials. */
