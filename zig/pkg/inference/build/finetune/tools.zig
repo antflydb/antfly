@@ -55,6 +55,14 @@ pub const specs = [_]common.CommandSpec{
         .link_libc = true,
     },
     .{
+        .name = "train-glide",
+        .root_source_file = "src/finetune/train/train_glide.zig",
+        .description = "Fine-tune the GLiDE decision readout or feed-forward adapters on CUDA",
+        .imports = &.{ .build_options, .inference_internal },
+        .native_link = .default,
+        .link_libc = true,
+    },
+    .{
         .name = "train-laya",
         .root_source_file = "src/finetune/train/train_laya.zig",
         .description = "Finetune native Laya typed decisions with resumable optimizer state and serving export",

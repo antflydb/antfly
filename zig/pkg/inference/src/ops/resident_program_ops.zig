@@ -30,6 +30,7 @@ pub const Limits = struct {
     /// VJP programs must admit the same device-dependent reduction workspace.
     /// Null retains the existing backend arithmetic contract.
     cuda_reduction: ?CudaReduction.Device = null,
+    cuda_row_warp_order: CudaReduction.WarpOrder = .ascending,
 };
 pub const Affine = struct {
     output_strides: [8]u32 = @splat(0),
@@ -334,7 +335,7 @@ pub const Instruction = struct {
                 if (attrs.num_axes > 1) geometry.scratch_bytes = geometry.input_elements[0] * 8;
                 if (self.op != .reduce_max) if (limits.cuda_reduction) |device| {
                     const reduction = try CudaReduction.Plan.init(self.inputs[0].dims[0..self.inputs[0].rank_], attrs.axes[0..attrs.num_axes], self.op == .reduce_mean, device);
-                    geometry.cuda_reduction = reduction;
+                    geometry.cuda_reduction = reduction.withRowWarpOrder(limits.cuda_row_warp_order);
                     geometry.scratch_bytes = reduction.scratch_bytes;
                     geometry.work_items = @as(u64, geometry.input_elements[0]) * @max(self.inputs[0].rank_, 4) + @as(u64, reduction.scratch_bytes / 4) * 32;
                 };

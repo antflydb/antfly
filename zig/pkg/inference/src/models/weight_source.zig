@@ -703,7 +703,13 @@ pub fn loadWeightsFromMapping(
 /// in float buffers.
 pub fn convertToF32(allocator: std.mem.Allocator, tensor: *const Tensor) !Tensor {
     if (tensor.dtype == .f32) return error.UnsupportedConversion;
+    return denseF32View(allocator, tensor);
+}
+
+/// Borrow aligned F32 checkpoint bytes or materialize aligned host values.
+pub fn denseF32View(allocator: std.mem.Allocator, tensor: *const Tensor) !Tensor {
     _ = try tensor.denseElementCount();
+    if (tensor.dtype == .f32 and tensor.isAlignedFor(f32)) return tensor.borrowedView(tensor.name);
     var scan = c_file.MmapRegion.SequentialRead.begin(tensor.mmap_source_bytes, tensor.data);
     defer scan.deinit();
     const data = try tensor.toOwnedF32(allocator);
@@ -988,4 +994,23 @@ test "dense conversion rejects malformed shapes and unsupported dtypes without l
     tensor.shape = &.{0};
     tensor.data = &.{};
     try std.testing.expectError(error.UnsupportedConversion, convertToF32(std.testing.allocator, &tensor));
+}
+
+test "GLiDE CUDA F32 checkpoint views handle unaligned and malformed payloads" {
+    const a = std.testing.allocator;
+    var source = try Tensor.initFloat32(a, "weight", &.{2}, &.{ 1, -2 });
+    defer source.deinit();
+    var borrowed = try denseF32View(a, &source);
+    defer borrowed.deinit();
+    try std.testing.expect(source.data.ptr == borrowed.data.ptr);
+
+    var bytes: [9]u8 align(4) = undefined;
+    @memcpy(bytes[1..], source.data);
+    var unaligned = source.borrowedView("weight");
+    unaligned.data = bytes[1..];
+    var aligned = try denseF32View(a, &unaligned);
+    defer aligned.deinit();
+    try std.testing.expectEqualSlices(f32, source.asFloat32(), aligned.asFloat32());
+    unaligned.data = bytes[1..8];
+    try std.testing.expectError(error.ShapeMismatch, denseF32View(a, &unaligned));
 }

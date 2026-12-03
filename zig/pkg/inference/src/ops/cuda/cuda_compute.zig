@@ -7063,7 +7063,11 @@ pub const CudaCompute = struct {
     kernels: kernels_mod.KernelModule,
     // Cache entries describe their actual storage ownership. getWeight borrows
     // the entry (owned_by_tensor=false); acquired handles clear storage flags.
+    // Offline training may keep frozen projections as packed NF4 in host
+    // memory. Each lookup owns its transient device compute tensor.
+    offloaded_nf4: std.StringHashMapUnmanaged(OffloadedWeight) = .empty,
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
+    packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
     /// Diagnostic boundary compute mirrors. Original artifact tensors retain
     /// their FP32 identity; these buffers are owned for the model lifetime.
@@ -9753,6 +9757,22 @@ pub const CudaCompute = struct {
     pub fn deinitWithBoundary(self: *CudaCompute, boundary: ?*const @import("../../execution/retirement_sink.zig").Epoch) void {
         self.deinitWithCleanup(.{ .boundary = boundary });
     }
+    const NF4 = @import("../../finetune/qlora_nf4.zig");
+    const OffloadedWeight = struct { compressed: NF4.NF4Tensor, shape: [2]i64 };
+    pub fn insertOffloadedNf4(self: *CudaCompute, name: []const u8, tensor: *const tensor_mod.Tensor) !usize {
+        if (tensor.shape.len != 2 or self.offloaded_nf4.contains(name) or self.resident_weights.contains(name)) return error.InvalidShape;
+        var converted = try weight_source_mod.denseF32View(self.allocator, tensor);
+        defer converted.deinit();
+        const values = converted.asFloat32();
+        for (values) |v| if (!std.math.isFinite(v) or @abs(v) > 65504) return error.NonFiniteWeight;
+        var compressed = try NF4.quantize(self.allocator, values, .{ .double_quant = false });
+        errdefer compressed.deinit();
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        try self.offloaded_nf4.put(self.allocator, key, .{ .compressed = compressed, .shape = tensor.shape[0..2].* });
+        return compressed.codes.len + compressed.scales.len * @sizeOf(f32);
+    }
+
     pub fn deinit(self: *CudaCompute) void {
         // Legacy raw wrappers own no separate Model resident/domain charge.
         // Their process-ledger quarantine remains the incoming main contract.
@@ -9762,6 +9782,12 @@ pub const CudaCompute = struct {
         self.deinitUsing(current, true);
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
+        var packed_weights = self.offloaded_nf4.iterator();
+        while (packed_weights.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.compressed.deinit();
+        }
+        self.offloaded_nf4.deinit(self.allocator);
         self.graph_blas_warmup.deinit();
         // Program frames borrow this model's backend. Their physical programs
         // and immutable weight roots must retire before their source context.
@@ -11813,6 +11839,110 @@ pub const CudaCompute = struct {
         };
     }
 
+    pub const Bf16WeightUpload = struct {
+        key: []const u8,
+        tensor: *const tensor_mod.Tensor,
+        dtype: tensor_mod.DType,
+    };
+
+    /// Initialize a fresh dense weight table. All views keep CUDA allocation
+    /// alignment. One final fence covers the borrowed host bytes and casts.
+    pub fn tryUploadPackedBf16Weights(self: *CudaCompute, uploads: []const Bf16WeightUpload) !bool {
+        if (uploads.len == 0 or self.kernels.bf16_to_f16_in_place == null) return false;
+        if (self.resident_weights.count() != 0 or self.packed_dense_weight_storage.ptr != 0) return error.InvalidCudaState;
+        const Layout = struct { dst: usize, src: usize, count: usize };
+        const layout = try self.allocator.alloc(Layout, uploads.len);
+        defer self.allocator.free(layout);
+        var total: usize = 0;
+        const alignment = buffer_mod.DeviceBuffer.allocation_alignment;
+        for (uploads, layout) |upload, *part| {
+            if (upload.tensor.dtype != .bf16) return false;
+            const count = try upload.tensor.denseElementCount();
+            if (count == 0 or count > std.math.maxInt(u32)) return false;
+            const size = switch (upload.dtype) {
+                .f16, .bf16, .f32 => try std.math.mul(usize, count, upload.dtype.byteSize()),
+                else => return false,
+            };
+            const dst = std.mem.alignBackward(usize, try std.math.add(usize, total, alignment - 1), alignment);
+            part.* = .{ .dst = dst, .src = dst, .count = count };
+            total = try std.math.add(usize, dst, size);
+        }
+        // The small FP32 vectors need independent source storage while being
+        // widened. BF16 matrices destined for FP16 convert in their final slot.
+        for (uploads, layout) |upload, *part| {
+            if (upload.dtype == .f32) {
+                part.src = total;
+                total = try std.math.add(usize, total, upload.tensor.data.len);
+            }
+        }
+        const flag_offset = std.mem.alignBackward(usize, try std.math.add(usize, total, 3), 4);
+        var backing = allocRetainedDeviceBuffer(self, try std.math.add(usize, flag_offset, @sizeOf(u32))) catch |err| switch (err) {
+            error.CudaMemoryLimitExceeded, error.ResourceLimitExceeded => return false,
+            else => return err,
+        };
+        errdefer backing.free(&self.ctx);
+        var entries: @TypeOf(self.resident_weights) = .empty;
+        errdefer {
+            var iter = entries.iterator();
+            while (iter.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.shape);
+            }
+            entries.deinit(self.allocator);
+        }
+        try entries.ensureTotalCapacity(self.allocator, @intCast(uploads.len));
+        for (uploads, layout) |upload, part| {
+            if (entries.contains(upload.key)) return error.DuplicateWeight;
+            const view = try backing.borrowRange(part.dst, part.count * upload.dtype.byteSize());
+            const key = try self.allocator.dupe(u8, upload.key);
+            errdefer self.allocator.free(key);
+            const shape = try self.allocator.dupe(i64, upload.tensor.shape);
+            entries.putAssumeCapacityNoClobber(key, .{
+                .buffer = view,
+                .dtype = upload.dtype,
+                .shape = shape,
+                .elem_count = part.count,
+                .quant_type = null,
+                .owns_buffer = false,
+                .owned_by_tensor = false,
+            });
+        }
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        const flag = try backing.borrowRange(flag_offset, @sizeOf(u32));
+        const zero: u32 = 0;
+        var invalid: u32 = undefined;
+        try copyFromHostTracked(self, flag, std.mem.asBytes(&zero));
+        for (uploads, layout) |upload, part| {
+            var scan = c_file.MmapRegion.SequentialRead.begin(upload.tensor.mmap_source_bytes, upload.tensor.data);
+            defer scan.deinit();
+            if (scan.bytes.len >= 64 * 1024) scan.populateForRead();
+            const raw = try backing.borrowRange(part.src, upload.tensor.data.len);
+            try copyFromHostTracked(self, raw, upload.tensor.data);
+        }
+        for (uploads, layout) |upload, part| {
+            const dst = entries.get(upload.key).?.buffer;
+            switch (upload.dtype) {
+                .f16 => {
+                    if (!try self.kernels.convertBf16ToF16InPlace(&self.ctx, dst, part.count)) return error.CudaKernelUnavailable;
+                    try self.scalar_clamp_kernel.markNonFiniteF16(&self.ctx, dst.ptr, flag.ptr, part.count);
+                },
+                .f32 => try self.scalar_clamp_kernel.widen16Bit(&self.ctx, backing.ptr + part.src, dst.ptr, part.count, true),
+                .bf16 => {},
+                else => unreachable,
+            }
+        }
+        try flag.copyToHost(&self.ctx, std.mem.asBytes(&invalid));
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        if (invalid != 0) return error.NonFiniteWeight;
+        self.invalidateLightOnNormCatalog();
+        self.resident_weights.deinit(self.allocator);
+        self.resident_weights = entries;
+        self.packed_dense_weight_storage = backing;
+        self.stats.resident_weight_bytes += backing.len;
+        self.gliner_relative_generation +%= 1;
+        return true;
+    }
+
     /// GLiDE owns one dense device copy and no training/decode mirrors. Consume
     /// the key on every path, including allocation failures before upload.
     pub fn insertGlideWeightFromTensor(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
@@ -12083,6 +12213,10 @@ fn deinitResidentWeights(self: *CudaCompute) void {
     }
     self.resident_weights.deinit(self.allocator);
     self.resident_weights = .empty;
+    if (self.packed_dense_weight_storage.ptr != 0) {
+        self.stats.device_free_calls += 1;
+        self.packed_dense_weight_storage.free(&self.ctx);
+    }
 }
 
 fn expectApproxSlice(actual: []const f32, expected: []const f32, tolerance: f32) !void {
@@ -20130,6 +20264,12 @@ fn getWeight(ctx: *anyopaque, name: []const u8) anyerror!CT {
         }
         return tensor;
     }
+    if (self.offloaded_nf4.getPtr(name)) |entry| {
+        const values = try self.allocator.alloc(f16, entry.compressed.num_elements);
+        defer self.allocator.free(values);
+        CudaCompute.NF4.dequantizeAs(f16, &entry.compressed, values);
+        return (try fromConstantBytesOp(ctx, std.mem.sliceAsBytes(values), .f16, &entry.shape)).?;
+    }
     if (getDenseStreamWeight(self, name)) |maybe_tensor| {
         if (maybe_tensor) |tensor| {
             markImmutableCacheRecord(self, tensor);
@@ -20199,6 +20339,7 @@ fn immutableResidentScalarF32Op(ctx: *anyopaque, name: []const u8) anyerror!ops.
 fn acquireWeight(ctx: *anyopaque, name: []const u8) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const weight = tensorFromCt(try getWeight(ctx, name));
+    if (weight.owned_by_tensor and self.offloaded_nf4.contains(name)) return weight;
     if (try retainedCacheHandle(self, weight)) |handle| return handle;
     const handle = try self.allocator.create(CudaTensor);
     errdefer self.allocator.destroy(handle);
@@ -68442,6 +68583,63 @@ test "source bias workspace policy isolates audio warm and arena plan identities
     try std.testing.expectEqual(@as(usize, 1024), new_arena.arena.sizes[1]);
     compute.audio_plans.entries[0] = .{ .key = candidate.key, .stamp = 1, .warmed = true, .owner = &updated };
     try std.testing.expectEqualDeep(new_arena, CudaCompute.audioArenaRequest(compute.audioPlanFor(candidate).?.executableFor(candidate).?));
+}
+
+test "GLiDE CUDA packed allocation declines when only the individual weight fits" {
+    var compute = metadataOnlyTestCompute();
+    compute.ctx.ctx = @ptrFromInt(1);
+    compute.ctx.driver.fns.cuCtxSetCurrent = struct {
+        fn current(_: driver_mod.CUcontext) callconv(.c) driver_mod.CUresult {
+            return driver_mod.CUDA_SUCCESS;
+        }
+    }.current;
+    compute.kernels.bf16_to_f16_in_place = @ptrFromInt(1);
+    var bytes = [_]u8{ 0x80, 0x3f };
+    const tensor = tensor_mod.Tensor{ .data = &bytes, .dtype = .bf16, .shape = &.{1}, .name = "projection", .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false };
+    try compute.ctx.device_allocations.setLimit(bytes.len);
+    try std.testing.expect(!try compute.tryUploadPackedBf16Weights(&.{.{ .key = tensor.name, .tensor = &tensor, .dtype = .f16 }}));
+    try std.testing.expectEqual(@as(usize, 0), compute.ctx.device_allocations.snapshot().live);
+    try std.testing.expectEqual(@as(usize, 0), compute.resident_weights.count());
+}
+
+test "GLiDE CUDA packed BF16 weights roll back errors and preserve each storage dtype" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.init(a);
+    defer compute.deinit();
+    const bits = [_]u16{ 0x3f80, 0xc000, 0x3380, 0x8000 };
+    const shape = [_]i64{4};
+    var tensor = tensor_mod.Tensor{ .data = @constCast(std.mem.sliceAsBytes(&bits)), .dtype = .bf16, .shape = @constCast(&shape), .name = "weight", .allocator = a, .owns_shape = false, .owns_data = false };
+    const specs = [_]CudaCompute.Bf16WeightUpload{
+        .{ .key = "embedding", .tensor = &tensor, .dtype = .bf16 },
+        .{ .key = "projection", .tensor = &tensor, .dtype = .f16 },
+        .{ .key = "scale", .tensor = &tensor, .dtype = .f32 },
+    };
+    const bad = [_]u16{ 0, 0, 0, 0x4780 };
+    tensor.data = @constCast(std.mem.sliceAsBytes(&bad));
+    try std.testing.expectError(error.NonFiniteWeight, compute.tryUploadPackedBf16Weights(&specs));
+    try std.testing.expectEqual(@as(usize, 0), compute.resident_weights.count());
+    try std.testing.expectEqual(@as(u64, 0), compute.packed_dense_weight_storage.ptr);
+    tensor.data = @constCast(std.mem.sliceAsBytes(&bits));
+    try std.testing.expectError(error.DuplicateWeight, compute.tryUploadPackedBf16Weights(&.{ specs[0], specs[0] }));
+    try std.testing.expect(try compute.tryUploadPackedBf16Weights(&specs));
+    for (specs) |spec| {
+        const value = compute.resident_weights.get(spec.key).?;
+        try std.testing.expect(value.buffer.borrowed and !value.owns_buffer);
+        try std.testing.expectEqual(@as(u64, 0), value.buffer.ptr % buffer_mod.DeviceBuffer.allocation_alignment);
+        var raw: [16]u8 = undefined;
+        try value.buffer.copyToHost(&compute.ctx, raw[0..value.buffer.len]);
+        try compute.ctx.synchronize();
+        for (bits, 0..) |b, i| {
+            const source: f32 = @bitCast(@as(u32, b) << 16);
+            switch (spec.dtype) {
+                .bf16 => try std.testing.expectEqual(b, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)),
+                .f16 => try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(source)))), std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)),
+                .f32 => try std.testing.expectEqual(@as(u32, @bitCast(source)), std.mem.readInt(u32, raw[i * 4 ..][0..4], .little)),
+                else => unreachable,
+            }
+        }
+    }
 }
 
 test "GLiDE CUDA weight upload consumes keys on early allocation failure" {

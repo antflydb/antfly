@@ -63,6 +63,7 @@ pub const Config = struct {
 };
 
 pub const GlideExecution = struct {
+    last_ffn_input: bool = false,
     /// Row-segment attention through the F16-staged per-row flash kernel.
     f16_row_attention: bool = false,
     /// BF16 checkpoint linears prepared as F16 slots on the TensorOps route.

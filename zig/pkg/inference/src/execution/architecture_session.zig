@@ -730,6 +730,22 @@ pub fn createCudaSession(allocator: std.mem.Allocator, model_path: []const u8) !
     return createCudaSessionWithKernelJit(allocator, model_path, .{});
 }
 
+pub fn createGlideNf4TrainingSession(a: std.mem.Allocator, model_path: []const u8) !Session {
+    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .glide_nf4 = true });
+}
+
+pub const GlideTailShape = struct { layer: u32, hidden: u32, intermediate: u32, eps: f32 };
+
+pub fn glideTailShape(session: Session) !GlideTailShape {
+    _ = getGlideHead(session) orelse return error.ExpectedGlideModel;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    return switch (self.arch_config) {
+        .modern_bert => |cfg| .{ .layer = @intCast(cfg.num_hidden_layers - 1), .hidden = @intCast(cfg.hidden_size), .intermediate = @intCast(cfg.intermediate_size), .eps = cfg.layer_norm_eps },
+        .gpt => |cfg| .{ .layer = @intCast(cfg.num_hidden_layers - 1), .hidden = @intCast(cfg.hidden_size), .intermediate = @intCast(cfg.intermediate_size), .eps = cfg.norm_eps },
+        else => error.UnsupportedGlideBackbone,
+    };
+}
+
 /// The offline core benchmark can exercise the compact projector on the GB10
 /// before the first media request. Serving uses the release device policy.
 pub fn createGemma4CudaQualificationSession(allocator: std.mem.Allocator, model_path: []const u8) !Session {
@@ -8420,14 +8436,7 @@ fn runGlideReadout(
         if (attention_mask[row * seq_len + @as(usize, @intCast(index))] != 1) return error.InvalidGlideReadoutIndex;
     }
 
-    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
-        try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, .{ batch, seq_len, real_tokens });
-
-    const hidden_rows = switch (self.arch_config) {
-        .modern_bert => |cfg| try glide_encoder.readoutHidden(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index),
-        .gpt => |cfg| try glide_decoder.readoutHidden(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index),
-        else => return error.UnsupportedGlideBackbone,
-    };
+    const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, false);
     defer allocator.free(hidden_rows);
     glide_mod.trace.mark("backbone forward");
     const result = try allocator.alloc(Tensor, 1);
@@ -8438,6 +8447,49 @@ fn runGlideReadout(
     glide_mod.trace.mark("readout head");
     result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(batch), @intCast(glide_mod.max_options) }, logits);
     return result;
+}
+
+/// Extract one frozen feature per prompt with the same padded layout and
+/// checkpoint-specific pooling positions as a batched serving request.
+pub fn glideTrainingFeatures(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
+    return glideFeatureRows(session, cb, a, rows, pad, false);
+}
+
+pub fn glideTrainingFfnInputs(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
+    return glideFeatureRows(session, cb, a, rows, pad, true);
+}
+
+fn glideFeatureRows(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64, last_ffn_input: bool) ![]f32 {
+    const head = getGlideHead(session) orelse return error.ExpectedGlideModel;
+    var seq_len: usize = 0;
+    for (rows) |row| seq_len = @max(seq_len, row.len);
+    if (seq_len == 0 or seq_len > head.config.max_len) return error.InvalidGlidePromptLength;
+    const count = try std.math.mul(usize, rows.len, seq_len);
+    const ids = try a.alloc(i64, count);
+    defer a.free(ids);
+    const mask = try a.alloc(i64, count);
+    defer a.free(mask);
+    const readout = try a.alloc(i64, rows.len);
+    defer a.free(readout);
+    var real_tokens: usize = 0;
+    for (rows, readout, 0..) |row, *index, b| {
+        index.* = try @import("../pipelines/glide_prompt.zig").packReadoutRow(&head.config, row, pad, ids[b * seq_len ..][0..seq_len], mask[b * seq_len ..][0..seq_len]);
+        real_tokens += row.len;
+    }
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    return glideReadoutRows(self, cb, a, ids, mask, .{ rows.len, seq_len, real_tokens }, readout, last_ffn_input);
+}
+
+fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, last_ffn_input: bool) ![]f32 {
+    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
+        try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
+
+    const batch, const seq_len, _ = shape;
+    return switch (self.arch_config) {
+        .modern_bert => |cfg| glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
+        .gpt => |cfg| glide_decoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
+        else => return error.UnsupportedGlideBackbone,
+    };
 }
 
 fn countRightPaddedTokens(mask: []const i64, batch: usize, seq_len: usize) !usize {

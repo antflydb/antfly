@@ -200,9 +200,9 @@ pub const MmapRegion = struct {
         advise(@constCast(bytes.ptr), bytes.len, .sequential);
     }
 
-    /// A consumer-scoped hint, never a prefetch or an allocation. The mapping
-    /// owner must outlive the scope. Reject unrelated/owned buffers so advice
-    /// cannot alter allocator pages. Call only after workspace admission.
+    /// Select a bounded span of a live mapping after workspace admission.
+    /// begin() sets sequential advice. Consumers preparing a device transfer
+    /// can also populate that span explicitly. Unrelated buffers are ignored.
     pub const SequentialRead = struct {
         bytes: []const u8 = &.{},
 
@@ -215,6 +215,15 @@ pub const MmapRegion = struct {
             if (offset > source.len or bytes.len > source.len - offset) return .{};
             adviseBytesSequential(bytes);
             return .{ .bytes = bytes };
+        }
+
+        /// Fault the selected source pages on the CPU before a bulk device
+        /// transfer. Linux can populate a readable mapping much faster than
+        /// the CUDA driver can service individual faults during pageable DMA.
+        /// The transfer works normally if the kernel declines this advice.
+        pub fn populateForRead(self: SequentialRead) void {
+            if (comptime !supports_posix_file_advice) return;
+            if (self.bytes.len != 0) advise(@constCast(self.bytes.ptr), self.bytes.len, .populate_read);
         }
 
         pub fn deinit(self: *SequentialRead) void {
@@ -810,7 +819,7 @@ fn statSize(stat: c.struct_stat) std.c.off_t {
     return stat.size;
 }
 
-const Advice = enum { sequential, random, dont_need };
+const Advice = enum { sequential, random, dont_need, populate_read };
 
 fn openReadOnlyZ(path_z: [:0]const u8) !std.posix.fd_t {
     // std.posix.openatZ preserves actionable failures such as AccessDenied,
@@ -891,6 +900,9 @@ fn advise(ptr: [*]u8, len: usize, advice: Advice) void {
             .sequential => c.MADV_SEQUENTIAL,
             .random => c.MADV_RANDOM,
             .dont_need => c.MADV_DONTNEED,
+            // Linux UAPI MADV_POPULATE_READ, introduced in 5.14. The Zig
+            // standard library currently exposes the constants through PAGEOUT.
+            .populate_read => if (comptime supports_posix_file_advice) 22 else return,
         };
         const page_size = std.heap.page_size_min;
         const start = @intFromPtr(ptr);
@@ -1070,6 +1082,7 @@ test "consumer sequential advice is confined to the selected mapping span" {
     defer region.deinit();
     region.adviseRandom();
     var scan = MmapRegion.SequentialRead.begin(region.data, region.data[11..26]);
+    scan.populateForRead();
     try std.testing.expectEqualSlices(u8, "selected tensor", scan.bytes);
     scan.deinit();
     scan.deinit();

@@ -19,7 +19,7 @@ const driver = @import("driver.zig");
 
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = @embedFile("scalar_clamp.ptx");
-}, .{ .clamp = "scalar_clamp", .widen = "widen_16bit", .split = "split_bf16_terms", .split_rounded = "split_rounded_terms", .finish_projection = "finish_projection" });
+}, .{ .clamp = "scalar_clamp", .widen = "widen_16bit", .nonfinite_f16 = "mark_nonfinite_f16", .split = "split_bf16_terms", .split_rounded = "split_rounded_terms", .finish_projection = "finish_projection" });
 
 pub const Kernel = struct {
     program: Program = .{},
@@ -60,6 +60,18 @@ pub const Kernel = struct {
         var format: u32 = @intFromBool(bf16);
         var args = [_]?*anyopaque{ &src, &planes[0], &planes[1], &planes[2], &n, &format };
         try ctx.launchKernel(if (nearest_even) self.program.function(.split_rounded) else self.program.function(.split), @intCast((count + 255) / 256), 1, 1, 256, 1, 1, 0, ctx.stream, &args, null);
+        ctx.noteKernelLaunch();
+    }
+
+    pub fn markNonFiniteF16(self: *Kernel, ctx: *context.CudaContext, input: driver.CUdeviceptr, status: driver.CUdeviceptr, count: usize) !void {
+        if (count > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        if (count == 0) return;
+        try self.prepare(ctx);
+        var src = input;
+        var flag = status;
+        var n: u32 = @intCast(count);
+        var args = [_]?*anyopaque{ &src, &flag, &n };
+        try ctx.launchKernel(self.program.function(.nonfinite_f16), @intCast((count + 255) / 256), 1, 1, 256, 1, 1, 0, ctx.stream, &args, null);
         ctx.noteKernelLaunch();
     }
 
