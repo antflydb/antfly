@@ -10292,8 +10292,9 @@ pub const KernelModule = struct {
         if (function == fallback_function and prefill_profile == .automatic and
             ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
             r.batch == 1 and r.q_seq_len >= 16 and r.kv_seq_len != 0 and r.kv_seq_len <= 1024 and
-            r.num_heads == 16 and r.num_kv_heads == 8 and (r.head_dim == 256 or r.head_dim == 512) and
-            r.format == 2 and r.value_format == 2 and r.key_row_bytes == 16 * r.head_dim and
+            r.num_heads == 16 and ((r.num_kv_heads == 8 and r.head_dim == 256) or
+            ((r.num_kv_heads == 8 or r.num_kv_heads == 2) and r.head_dim == 512)) and
+            r.format == 2 and r.value_format == 2 and r.key_row_bytes == 2 * r.num_kv_heads * r.head_dim and
             r.base_key_row_bytes == r.key_row_bytes and r.value_row_bytes == r.key_row_bytes and
             r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0)
         {
