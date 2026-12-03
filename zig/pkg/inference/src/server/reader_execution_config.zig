@@ -128,7 +128,14 @@ pub fn Features(comptime Hooks: type) type {
                 .batch_attention = !cuda,
                 .packed_mixed = true,
                 .packed_prefill_items = if (!cuda) 1 else if (large) 4 else 8,
-                .prepared_prefill_chunk_rows = if (cuda and large) 256 else 0,
+                // A replacement page shares the decoder with pages already
+                // generating. Return to the scheduler between prefix chunks.
+                // Admission uses this same row bound for transient storage.
+                .prepared_prefill_chunk_rows = switch (profile) {
+                    .cuda_lighton4b => 256,
+                    .metal_lighton4b => 512,
+                    else => 0,
+                },
                 .packed_shared_frame = !cuda,
                 .shared_decoder_scratch = true,
             };
@@ -232,6 +239,7 @@ pub fn Features(comptime Hooks: type) type {
             if (!platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_PREPARED_DECODE", true) or restricted_metal_mode)
                 return forProfile(.conservative, cfg, 1);
             var result = forProfile(profile, cfg, rows);
+            result = result.withPreparedPrefillChunkOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_PREFILL_QUERY_CHUNK_ROWS"));
             if (backend == .cuda) {
                 // Canonical batching groups decode work independently of
                 // vision. An eight-image vision reservation can exceed the
@@ -244,7 +252,6 @@ pub fn Features(comptime Hooks: type) type {
                     @import("../execution/decoder_routes.zig").supportsCudaVerifiedGreedyPair(&cfg);
                 result = result.withDecodeStreakOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_PREFILL_DECODE_STREAK"));
                 result = result.withQueuedPhasePriorityOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_QUEUED_PHASE_PRIORITY"));
-                result = result.withPreparedPrefillChunkOverride(platform.env.getenv("ANTFLY_LIGHTONOCR3_PREFILL_QUERY_CHUNK_ROWS"));
                 const wide = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES");
                 result = result.withBatchOverrides(platform.env.getenv("ANTFLY_LIGHTONOCR3_VISION_BATCH_ITEMS"), platform.env.getenv("ANTFLY_LIGHTONOCR3_PACKED_PREFILL_ITEMS"), if (wide) 16 else 8, if (wide) 16 else 4);
             }
@@ -392,7 +399,7 @@ test "LightOnOCR3 solo page plan includes the shared peaks a waiting page keeps 
     try std.testing.expectEqual(@as(usize, 4096), conservative.host_scratch_bytes);
 }
 
-test "LightOnOCR3 selected reader profiles retain admission ownership row caps and CUDA chunking" {
+test "LightOnOCR3 selected reader profiles retain admission ownership row caps and prefix limits" {
     const Hooks = struct {
         pub fn effectiveLightOnReadRows() usize {
             return 128;
@@ -423,23 +430,29 @@ test "LightOnOCR3 selected reader profiles retain admission ownership row caps a
         var lease = try controller.tryAcquire(.gpu, .{ .backend_limit_bytes = full.backend_scratch_bytes, .host_limit_bytes = full.host_scratch_bytes }, full, false);
         lease.release();
         try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
-        try std.testing.expectEqual(@as(u16, if (profile == .cuda_lighton4b) 256 else 0), selected.prepared_prefill_chunk_rows);
+        const expected_rows: u16 = switch (profile) {
+            .cuda_lighton4b => 256,
+            .metal_lighton4b => 512,
+            else => 0,
+        };
+        try std.testing.expectEqual(expected_rows, selected.prepared_prefill_chunk_rows);
     }
 }
 
-test "LightOnOCR3 CUDA reader prefix limit honors explicit zero and valid operator bounds" {
+test "LightOnOCR3 prepared reader prefix limit honors explicit zero and valid operator bounds" {
     const F = Features(struct {});
-    const defaults = F.forProfile(.cuda_lighton4b, .{}, 128);
-    try std.testing.expectEqual(@as(u16, 256), defaults.prepared_prefill_chunk_rows);
-    try std.testing.expectEqualDeep(defaults, defaults.withPreparedPrefillChunkOverride(null));
-    for ([_][]const u8{ "0", "64", "128", "256", "1024" }, [_]u16{ 0, 64, 128, 256, 1024 }) |text, rows| {
-        var resolved = defaults.withPreparedPrefillChunkOverride(text);
-        try std.testing.expectEqual(rows, resolved.prepared_prefill_chunk_rows);
-        resolved.prepared_prefill_chunk_rows = defaults.prepared_prefill_chunk_rows;
-        try std.testing.expectEqualDeep(defaults, resolved);
+    for ([_]F.Profile{ .cuda_lighton4b, .metal_lighton4b }) |profile| {
+        const defaults = F.forProfile(profile, .{}, 128);
+        try std.testing.expectEqualDeep(defaults, defaults.withPreparedPrefillChunkOverride(null));
+        for ([_][]const u8{ "0", "64", "128", "256", "512", "1024" }, [_]u16{ 0, 64, 128, 256, 512, 1024 }) |text, rows| {
+            var resolved = defaults.withPreparedPrefillChunkOverride(text);
+            try std.testing.expectEqual(rows, resolved.prepared_prefill_chunk_rows);
+            resolved.prepared_prefill_chunk_rows = defaults.prepared_prefill_chunk_rows;
+            try std.testing.expectEqualDeep(defaults, resolved);
+        }
+        for ([_][]const u8{ "", "invalid", "63", "1025", "65536" }) |text|
+            try std.testing.expectEqualDeep(defaults, defaults.withPreparedPrefillChunkOverride(text));
     }
-    for ([_][]const u8{ "", "invalid", "63", "1025", "65536" }) |text|
-        try std.testing.expectEqualDeep(defaults, defaults.withPreparedPrefillChunkOverride(text));
     const fallback = F.forProfile(.conservative, .{}, 1);
     try std.testing.expectEqualDeep(fallback, fallback.withPreparedPrefillChunkOverride("128"));
 }
