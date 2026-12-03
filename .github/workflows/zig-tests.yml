@@ -2277,7 +2277,6 @@ jobs:
             py/packages/embedded
             scripts/ci
             zig/e2e/antfly
-            zig/pkg/antfly-embedded/src/sql/fixtures
             zig/scripts
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
       - name: Restore common E2E duration history
