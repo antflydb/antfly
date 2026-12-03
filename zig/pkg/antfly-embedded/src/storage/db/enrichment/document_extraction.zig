@@ -1456,6 +1456,7 @@ pub const Config = struct {
     ocr_mode: OcrMode = .auto,
     max_ocr_recovery_regions: ?u8 = null,
     pinned_ocr_reader: bool = false,
+    ocr_recovery_model: []const u8 = "",
     ocr_executor: OcrExecutor = .reader,
     /// Resolved from the executor while parsing: readers own their task
     /// prompt, generators receive the generic transcription instruction.
@@ -1496,6 +1497,7 @@ pub const Config = struct {
         if (self.last_modified_field.len > 0) alloc.free(@constCast(self.last_modified_field));
         if (self.ocr_config_json.len > 0) alloc.free(@constCast(self.ocr_config_json));
         if (self.ocr_prompt.len > 0) alloc.free(@constCast(self.ocr_prompt));
+        if (self.ocr_recovery_model.len > 0) alloc.free(self.ocr_recovery_model);
         if (self.ocr_model.len > 0) alloc.free(@constCast(self.ocr_model));
         if (self.transcription_config_json.len > 0) alloc.free(@constCast(self.transcription_config_json));
         for (self.routes) |*route| route.deinit(alloc);
@@ -1515,6 +1517,26 @@ pub fn applyExecutionPolicy(alloc: Allocator, config: *Config, execution_json: [
         if (config.ocr_config_json.len > 0) alloc.free(config.ocr_config_json);
         config.ocr_config_json = updated;
     }
+}
+
+test "recovery model requires immutable reader pins and inherits effective invocation settings" {
+    const alloc = std.testing.allocator;
+    const primary = "acme/main@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const fallback = "acme/detector@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const recipe = "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ primary ++ "\",\"api_url\":\"http://example.test/inference\"},\"recovery_model\":\"" ++ fallback ++ "\"}}";
+    var config = try parseConfig(alloc, recipe);
+    defer config.deinit(alloc);
+    try applyExecutionPolicy(alloc, &config, "{\"max_output_tokens_per_item\":64}");
+    const alt = (try recoveryReaderConfigAlloc(alloc, config)).?;
+    defer alloc.free(alt);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, alt, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(fallback, parsed.value.object.get("model").?.string);
+    try std.testing.expectEqualStrings("http://example.test/inference", parsed.value.object.get("api_url").?.string);
+    try std.testing.expectEqual(@as(i64, 64), parsed.value.object.get("max_tokens").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, primary) != null);
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ primary ++ "\"},\"recovery_model\":\"acme/mutable\"}}"));
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"acme/mutable\"},\"recovery_model\":\"" ++ fallback ++ "\"}}"));
 }
 
 test "document extraction parses explicit render resolution policy" {
@@ -2347,6 +2369,17 @@ fn ocrPromptPolicy(executor: OcrExecutor) OcrPromptPolicy {
     };
 }
 
+/// Recovery uses the same deployment, credentials, prompt and effective token
+/// budget as the primary reader. Allocate the alternate config only on truncation.
+pub fn recoveryReaderConfigAlloc(alloc: Allocator, config: Config) !?[]u8 {
+    if (config.ocr_recovery_model.len == 0) return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, effectiveOcrConfigJson(config), .{});
+    defer parsed.deinit();
+    const model = parsed.value.object.getPtr("model") orelse return error.DocumentExtractionModelRequired;
+    model.* = .{ .string = config.ocr_recovery_model };
+    return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+}
+
 fn parseTranscriptionOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config) !void {
     const value = object.get("transcription") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
@@ -2376,7 +2409,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "reader", "generator", "mode", "render", "prompt", "quality" });
+    try rejectUnknownFields(ocr, &.{ "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model" });
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
     if (reader != null and generator != null) return error.InvalidDocumentExtractionConfig;
@@ -2385,6 +2418,12 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     config.ocr_config_json = try producerConfigJsonAlloc(alloc, producer, &config.ocr_model);
     config.pinned_ocr_reader = reader != null and std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
         @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
+    if (ocr.get("recovery_model")) |model| {
+        if (!config.pinned_ocr_reader or model != .string or
+            !@import("asset_producer.zig").immutableAntflyModel(model.string))
+            return error.InvalidDocumentExtractionConfig;
+        config.ocr_recovery_model = try alloc.dupe(u8, model.string);
+    }
     config.ocr_enabled = true;
     config.ocr_prompt_policy = ocrPromptPolicy(config.ocr_executor);
     if (ocr.get("render")) |render_value| {

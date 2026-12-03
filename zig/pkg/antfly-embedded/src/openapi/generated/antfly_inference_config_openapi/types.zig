@@ -2343,6 +2343,8 @@ pub const TextRegion = struct {
     text: []const u8,
     /// Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing.
     bbox: ?[]const f64,
+    /// Coordinate convention reported by the reader for this region of the supplied image.
+    coordinate_space: ?[]const u8 = null,
     /// Recognition confidence score (0-1)
     confidence: ?f64 = null,
     /// Semantic label from layout analysis (e.g., text, title, table)
@@ -2359,6 +2361,7 @@ pub const TextRegion = struct {
         .{ "fields", "fields", false },
         .{ "text", "text", false },
         .{ "bbox", "bbox", false },
+        .{ "coordinate_space", "coordinate_space", true },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
     };
@@ -2426,6 +2429,10 @@ pub const TextRegion = struct {
         try jw.write(self.text);
         try jw.objectField("bbox");
         try jw.write(self.bbox);
+        if (self.coordinate_space) |value| {
+            try jw.objectField("coordinate_space");
+            try jw.write(value);
+        }
         if (self.confidence) |value| {
             try jw.objectField("confidence");
             try jw.write(value);

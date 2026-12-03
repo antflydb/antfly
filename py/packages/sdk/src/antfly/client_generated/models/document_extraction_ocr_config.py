@@ -27,6 +27,9 @@ class DocumentExtractionOcrConfig:
         Attributes:
             reader (DocumentExtractionReaderConfig | Unset): Reader provider for OCR. Every provider except `apple` requires
                 `model`; Apple uses Vision text recognition and accepts no model, credentials, or prompt.
+            recovery_model (str | Unset): Immutable Antfly reader model for bounded PDF OCR recovery after truncation.
+                Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the
+                primary endpoint and effective request settings. Part of the extraction recipe.
             generator (GeneratorConfig | Unset): A unified configuration for a generative AI provider.
                  Example: {'provider': 'openai', 'model': 'gpt-4.1', 'temperature': 0.7, 'max_tokens': 2048}.
             mode (DocumentExtractionOcrConfigMode | Unset): `auto` reads PDF pages whose native text fails
@@ -40,6 +43,7 @@ class DocumentExtractionOcrConfig:
     """
 
     reader: DocumentExtractionReaderConfig | Unset = UNSET
+    recovery_model: str | Unset = UNSET
     generator: GeneratorConfig | Unset = UNSET
     mode: DocumentExtractionOcrConfigMode | Unset = DocumentExtractionOcrConfigMode.AUTO
     prompt: str | Unset = UNSET
@@ -51,6 +55,8 @@ class DocumentExtractionOcrConfig:
         reader: dict[str, Any] | Unset = UNSET
         if not isinstance(self.reader, Unset):
             reader = self.reader.to_dict()
+
+        recovery_model = self.recovery_model
 
         generator: dict[str, Any] | Unset = UNSET
         if not isinstance(self.generator, Unset):
@@ -75,6 +81,8 @@ class DocumentExtractionOcrConfig:
         field_dict.update({})
         if reader is not UNSET:
             field_dict["reader"] = reader
+        if recovery_model is not UNSET:
+            field_dict["recovery_model"] = recovery_model
         if generator is not UNSET:
             field_dict["generator"] = generator
         if mode is not UNSET:
@@ -102,6 +110,8 @@ class DocumentExtractionOcrConfig:
             reader = UNSET
         else:
             reader = DocumentExtractionReaderConfig.from_dict(_reader)
+
+        recovery_model = d.pop("recovery_model", UNSET)
 
         _generator = d.pop("generator", UNSET)
         generator: GeneratorConfig | Unset
@@ -135,6 +145,7 @@ class DocumentExtractionOcrConfig:
 
         document_extraction_ocr_config = cls(
             reader=reader,
+            recovery_model=recovery_model,
             generator=generator,
             mode=mode,
             prompt=prompt,

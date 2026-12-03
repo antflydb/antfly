@@ -2434,6 +2434,14 @@ pub fn downloadModel(
     const plan_path = try managedPath(allocator, dest_dir, managed_download_plan_filename);
     defer allocator.free(plan_path);
     try writeFileAtomically(allocator, io, plan_path, receipt_json);
+    // The raw detector/recognizer export has no transformer architecture
+    // from which to infer a public task. Preserve its known reader contract
+    // when synthesizing metadata, unless the publisher supplied a manifest.
+    if (synthetic_metadata == .paddleocr and !hasFile(to_download.items, "model_manifest.json")) {
+        try writeManagedArtifactAndUpdatePlan(allocator, io, dest_dir, "model_manifest.json",
+            \\{"type":"reader","tasks":["read"],"inputs":["image"]}
+        );
+    }
 }
 
 fn selectedFormat(files: []const HubFile) []const u8 {
