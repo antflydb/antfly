@@ -81,7 +81,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 135 certifies superseded suffixes using the applied Raft term.
 // Version 140 exposes resolver publication admission in replay status.
 // Version 141 distinguishes deferred graph installation from an admitted write plan.
-pub const abi_version: u32 = 141;
+/// Reconciliation returns whether a durably advanced repair is ready for another slice.
+pub const abi_version: u32 = 142;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1790,6 +1791,7 @@ pub const ReconcileResult = extern struct {
     repair_paused: u64 = 0,
     repair_busy: u64 = 0,
     repair_disk_waits: u64 = 0,
+    repair_continuation: u64 = 0,
     next_retry_at_ms: u64 = 0,
     restore_repair_attempted: u64 = 0,
     restore_repair_progressed: u64 = 0,
