@@ -9761,7 +9761,7 @@ pub const CudaCompute = struct {
     const OffloadedWeight = struct { compressed: NF4.NF4Tensor, shape: [2]i64 };
     pub fn insertOffloadedNf4(self: *CudaCompute, name: []const u8, tensor: *const tensor_mod.Tensor) !usize {
         if (tensor.shape.len != 2 or self.offloaded_nf4.contains(name) or self.resident_weights.contains(name)) return error.InvalidShape;
-        var converted = try weight_source_mod.convertToF32(self.allocator, tensor);
+        var converted = try weight_source_mod.denseF32View(self.allocator, tensor);
         defer converted.deinit();
         const values = converted.asFloat32();
         for (values) |v| if (!std.math.isFinite(v) or @abs(v) > 65504) return error.NonFiniteWeight;
@@ -11876,7 +11876,7 @@ pub const CudaCompute = struct {
             }
         }
         const flag_offset = std.mem.alignBackward(usize, try std.math.add(usize, total, 3), 4);
-        var backing = allocDeviceBuffer(self, try std.math.add(usize, flag_offset, @sizeOf(u32))) catch |err| switch (err) {
+        var backing = allocRetainedDeviceBuffer(self, try std.math.add(usize, flag_offset, @sizeOf(u32))) catch |err| switch (err) {
             error.CudaMemoryLimitExceeded => return false,
             else => return err,
         };

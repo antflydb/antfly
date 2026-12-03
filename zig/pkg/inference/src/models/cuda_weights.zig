@@ -1265,7 +1265,7 @@ fn uploadGlideCudaWeight(compute: *cuda_compute_mod.CudaCompute, name: []const u
         transferred = true;
         return compute.insertGlideWeightFromTensor(name, &loaded.tensor);
     }
-    var converted = try @import("weight_source.zig").convertToF32(compute.allocator, &loaded.tensor);
+    var converted = try @import("weight_source.zig").denseF32View(compute.allocator, &loaded.tensor);
     defer converted.deinit();
     if (!projection) {
         transferred = true;

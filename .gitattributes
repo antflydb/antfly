@@ -31,3 +31,6 @@ zig/pkg/antfly-grep/bench/results/** linguist-generated=true
 
 # Preserve quoted CRLFs and record endings in the CSV ingestion fixture.
 zig/lib/documents/src/testdata/inventory.csv -text whitespace=cr-at-eol
+
+# Keep the pinned NVRTC image byte-identical to its qualification digest.
+zig/pkg/inference/src/ops/cuda/artifacts/reduce_contiguous_rows_f32.ptx whitespace=-blank-at-eof

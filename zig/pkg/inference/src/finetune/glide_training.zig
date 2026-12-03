@@ -183,12 +183,19 @@ pub fn objective(logits: []const f32, width: usize, labels: []const Label, tempe
     return .{ .nll = loss / count, .correct = correct, .rows = labels.len };
 }
 
-fn evaluate(a: A, head: *const glide.Head, dataset: Dataset) !Metrics {
-    const options = dataset.optionCount();
-    const logits = try a.alloc(f32, dataset.labels.items.len * options);
-    defer a.free(logits);
-    try head.applyOptions(dataset.hidden.items, dataset.labels.items.len, options, logits);
-    return objective(logits, options, dataset.labels.items, head.config.temperature, null);
+fn evaluate(head: *const glide.Head, dataset: Dataset) !Metrics {
+    var scores: [glide.max_options]f32 = undefined;
+    var total = Metrics{ .rows = 0, .correct = 0, .nll = 0 };
+    for (dataset.labels.items, 0..) |label, row| {
+        const logits = scores[0..label.options];
+        try head.applyOptions(dataset.hidden.items[row * head.hidden_size ..][0..head.hidden_size], 1, label.options, logits);
+        const metric = try objective(logits, label.options, &.{label}, head.config.temperature, null);
+        total.nll += metric.nll;
+        total.correct += metric.correct;
+        total.rows += 1;
+    }
+    total.nll /= @floatFromInt(total.rows);
+    return total;
 }
 
 fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: []const f32, labels: []const Label, head: *const glide.Head, capture: ?[]const u8) !f64 {
@@ -267,8 +274,8 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
 
     if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, cfg, &cb, try factory.glideTailShape(session), head, train, eval);
     const features_end = if (trace_timing) platform.time.monotonicNs() else 0;
-    const initial_train = try evaluate(a, head, train);
-    const initial_eval = try evaluate(a, head, eval);
+    const initial_train = try evaluate(head, train);
+    const initial_eval = try evaluate(head, eval);
     // With zero weight decay and fresh Adam moments, rows outside every
     // training example's option mask stay bit-identical to the checkpoint.
     // Keep one fixed prefix for the whole job so moment updates for previously
@@ -320,8 +327,8 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer a.destroy(reloaded);
     defer reloaded.deinit();
     if (!std.mem.eql(f32, reloaded.readout, trained)) return error.GlideReadoutReloadMismatch;
-    const final_train = try evaluate(a, reloaded, train);
-    const final_eval = try evaluate(a, reloaded, eval);
+    const final_train = try evaluate(reloaded, train);
+    const final_eval = try evaluate(reloaded, eval);
     if (cfg.capture_trajectory) {
         const feature_path = try std.fs.path.join(a, &.{ stage.path, "features.safetensors" });
         defer a.free(feature_path);
