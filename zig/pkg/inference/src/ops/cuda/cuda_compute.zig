@@ -6122,6 +6122,7 @@ pub const CudaCompute = struct {
         page_record_bytes: usize,
         bound: usize = 0,
         submitted: usize = 0,
+        selection: gdn.PairSelection = .{},
         phase: enum { encoding, committing, finished } = .encoding,
 
         fn bindLayer(self: *VerifiedPair, states: []const *gdn.State) !buffer_mod.DeviceBuffer {
@@ -6134,34 +6135,42 @@ pub const CudaCompute = struct {
             return records;
         }
 
-        /// Call after token readback on this stream. Every first input is
-        /// already present in its page matrix, with history in the alternate bank.
-        pub fn finish(self: *VerifiedPair, accepted: []const u32) !void {
-            if (self.phase != .encoding or self.submitted != self.states.len or accepted.len != self.rows)
+        /// Submit all conditional writes before the single token readback.
+        /// The page claim and burst bank retain the inputs through that event.
+        pub fn submitCommit(self: *VerifiedPair, burst: *const LightOnTokenBurst, proposals: []const ?u32) !void {
+            if (self.phase != .encoding or self.submitted != self.states.len or self.rows == 0 or
+                proposals.len != self.rows or self.states.len % self.rows != 0 or
+                burst.owner != self.owner or burst.drained or burst.steps != 1 or burst.rows != self.rows * 2)
                 return error.InvalidExecutionPlan;
-            for (accepted) |flag| if (flag > 1) return error.InvalidExecutionPlan;
-            // A later launch may fail after an earlier packet has committed.
-            // Reapplying even one accepted update would corrupt the matrix.
+            self.selection = try gdn.PairSelection.init(tensorFromCt(burst.bank).buffer, proposals);
+            // Even if a later launch fails, an earlier packet may have
+            // committed. Keep every state poisoned until the readback drains.
             self.phase = .committing;
+            const capacity = gdn.max_commit_bindings - gdn.max_commit_bindings % self.rows;
             var packet: [gdn.max_commit_bindings]gdn.CommitBinding = undefined;
-            var count: usize = 0;
-            var any_accepted = false;
-            for (self.states, 0..) |state, index| {
-                if (accepted[index % self.rows] == 0) continue;
-                packet[count] = .{ .state = state.recurrent.ptr, .updates = self.records.ptr + index * self.page_record_bytes };
-                count += 1;
-                any_accepted = true;
-                if (count == packet.len) {
-                    try self.owner.lighton_recurrent.commitVerified(&self.owner.ctx, &packet, self.value_heads);
-                    count = 0;
+            var first: usize = 0;
+            while (first < self.states.len) {
+                const count = @min(capacity, self.states.len - first);
+                for (self.states[first..][0..count], packet[0..count], first..) |state, *binding, index| {
+                    binding.* = .{ .state = state.recurrent.ptr, .updates = self.records.ptr + index * self.page_record_bytes };
                 }
+                try self.owner.lighton_recurrent.commitMatching(&self.owner.ctx, packet[0..count], self.value_heads, self.selection);
+                first += count;
             }
-            if (count > 0) try self.owner.lighton_recurrent.commitVerified(&self.owner.ctx, packet[0..count], self.value_heads);
-            // Token readback drained the two-position forward. Accepted states
-            // also have a final device write before their page can be released.
-            if (any_accepted) try self.owner.ctx.synchronize();
+        }
+
+        pub fn finishAfterRead(self: *VerifiedPair, burst: *const LightOnTokenBurst, winners: []const u32) !void {
+            if (!burst.drained or burst.owner != self.owner or self.selection.winners != tensorFromCt(burst.bank).buffer.ptr)
+                return error.InvalidExecutionPlan;
+            return self.publishHistories(winners);
+        }
+
+        fn publishHistories(self: *VerifiedPair, winners: []const u32) !void {
+            if (self.phase != .committing or self.submitted != self.states.len or self.rows == 0 or
+                self.rows != self.selection.rows or winners.len != 2 * self.rows) return error.InvalidExecutionPlan;
             for (self.states, 0..) |state, index| {
-                if (accepted[index % self.rows] == 0) std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
+                const row = index % self.rows;
+                if (!self.selection.matches(row, winners[2 * row])) std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
                 state.initialized = true;
                 state.failed = false;
             }
@@ -46736,15 +46745,19 @@ test "verified GDN transaction keeps incomplete layers poisoned and publishes re
         .page_record_bytes = stride,
     };
     _ = try pair.bindLayer(&.{ &first, &second });
-    try std.testing.expectError(error.InvalidExecutionPlan, pair.finish(&.{ 0, 0 }));
+    const winners = [_]u32{ 19, 3, 0, 5 };
+    pair.selection = try @import("gated_delta.zig").PairSelection.init(.{ .ptr = 8, .len = @sizeOf(@TypeOf(winners)) }, &.{ 19, null });
+    try std.testing.expectError(error.InvalidExecutionPlan, pair.publishHistories(&winners));
+    pair.phase = .committing;
+    try std.testing.expectError(error.InvalidExecutionPlan, pair.publishHistories(&winners));
     pair.submitted = pair.bound;
-    try std.testing.expectError(error.InvalidExecutionPlan, pair.finish(&.{ 0, 2 }));
+    try std.testing.expectError(error.InvalidExecutionPlan, pair.publishHistories(winners[0..2]));
     try std.testing.expect(first.failed and second.failed);
-    try pair.finish(&.{ 0, 0 });
+    try pair.publishHistories(&winners);
     try std.testing.expect(first.initialized and second.initialized and !first.failed and !second.failed);
-    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 16), first.history[0].ptr);
+    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 8), first.history[0].ptr);
     try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 32), second.history[0].ptr);
-    try std.testing.expectError(error.InvalidExecutionPlan, pair.finish(&.{ 0, 0 }));
+    try std.testing.expectError(error.InvalidExecutionPlan, pair.publishHistories(&winners));
 }
 
 test "LightOnOCR3 CUDA GB10 GEMM tuning includes singleton decode and stays opt in" {

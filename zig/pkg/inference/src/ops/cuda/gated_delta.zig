@@ -192,9 +192,43 @@ const CommitPacket = extern struct {
     pages: [192]CommitBinding = @splat(.{}),
 };
 pub const max_commit_bindings = @typeInfo(@FieldType(CommitPacket, "pages")).array.len;
+pub const PairSelection = extern struct {
+    winners: driver.CUdeviceptr = 0,
+    rows: u32 = 0,
+    proposed: u32 = 0,
+    tokens: [16]u32 = @splat(0),
+
+    pub fn init(bank: buffer.DeviceBuffer, proposals: []const ?u32) !PairSelection {
+        var result = PairSelection{};
+        if (bank.ptr == 0 or proposals.len == 0 or proposals.len > result.tokens.len or
+            bank.len < proposals.len * 2 * @sizeOf(u32)) return error.InvalidExecutionPlan;
+        result.winners = bank.ptr;
+        result.rows = @intCast(proposals.len);
+        for (proposals, 0..) |proposal, row| if (proposal) |token| {
+            result.proposed |= @as(u32, 1) << @intCast(row);
+            result.tokens[row] = token;
+        };
+        return result;
+    }
+
+    pub fn matches(self: *const PairSelection, row: usize, first: u32) bool {
+        return self.proposed & (@as(u32, 1) << @intCast(row)) != 0 and first == self.tokens[row];
+    }
+};
 comptime {
-    if (@sizeOf(CommitBinding) != 16 or @sizeOf(CommitPacket) != 3072)
+    if (@sizeOf(CommitBinding) != 16 or @sizeOf(CommitPacket) != 3072 or @sizeOf(PairSelection) != 80)
         @compileError("GDN verified commit ABI changed");
+}
+
+test "verified pair selection distinguishes token zero from an absent proposal" {
+    const inputs = [_]?u32{ 0, null, 31 };
+    const bytes = 2 * inputs.len * @sizeOf(u32);
+    const choice = try PairSelection.init(.{ .ptr = 8, .len = bytes }, &inputs);
+    try std.testing.expect(choice.matches(0, 0));
+    try std.testing.expect(!choice.matches(1, 0));
+    try std.testing.expect(choice.matches(2, 31));
+    try std.testing.expect(!choice.matches(2, 30));
+    try std.testing.expectError(error.InvalidExecutionPlan, PairSelection.init(.{ .ptr = 8, .len = bytes - 1 }, &inputs));
 }
 
 /// The convolution and recurrent intermediates are private to the packet
@@ -330,16 +364,18 @@ pub const Module = struct {
         try self.program.launch(ctx, .verify_proposal_p2, 1, heads, 256, &proposal);
     }
 
-    /// Materialize accepted page/layer updates in stream order before release
-    /// or ordinary decode. Each binding owns a distinct full state matrix.
-    pub fn commitVerified(self: *Module, ctx: *context.CudaContext, bindings: []const CommitBinding, value_heads: u32) !void {
-        if (bindings.len == 0 or bindings.len > max_commit_bindings or (value_heads != 16 and value_heads != 32))
+    /// Bindings contain complete layers in the same page order as the target
+    /// head. The device tests that head before writing each private matrix.
+    pub fn commitMatching(self: *Module, ctx: *context.CudaContext, bindings: []const CommitBinding, value_heads: u32, selection: PairSelection) !void {
+        if (bindings.len == 0 or bindings.len > max_commit_bindings or selection.rows == 0 or
+            selection.rows > selection.tokens.len or bindings.len % selection.rows != 0 or (value_heads != 16 and value_heads != 32))
             return error.InvalidExecutionPlan;
         var packet: CommitPacket = .{};
         @memcpy(packet.pages[0..bindings.len], bindings);
         var heads = value_heads;
-        var args = [_]?*anyopaque{ &packet, &heads };
-        try self.program.launch(ctx, .commit_verified_p2, 128 * 128 / 256, @as(u32, @intCast(bindings.len)) * heads, 256, &args);
+        var gate = selection;
+        var args = [_]?*anyopaque{ &packet, &heads, &gate };
+        try self.program.launch(ctx, .commit_matching_p2, 128 * 128 / 256, @as(u32, @intCast(bindings.len)) * heads, 256, &args);
     }
 
     fn launchFusedDecode(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, packet: []?*anyopaque, pages: usize) !void {

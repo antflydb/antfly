@@ -125,7 +125,7 @@ pub const gated_delta_entries = .{
     .decode_fused_p2 = "lighton_decode_fused_p2",
     .decode_fused_p2_device_pages = "antfly_gdn_decode_p2_device_pages",
     .verify_proposal_p2 = "antfly_gdn_verify_proposal_p2",
-    .commit_verified_p2 = "antfly_gdn_commit_verified_f32",
+    .commit_matching_p2 = "antfly_gdn_commit_matching_pair_f32",
 };
 pub const gated_delta = nativeProfile("gated_delta", "lighton_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const vision_projection_bf16_entries = .{

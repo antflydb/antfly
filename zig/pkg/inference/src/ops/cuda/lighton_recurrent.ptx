@@ -19147,54 +19147,79 @@ $L__BB23_187:
 	ret;
 
 }
-	// .globl	antfly_gdn_commit_verified_f32
-.visible .entry antfly_gdn_commit_verified_f32(
-	.param .align 8 .b8 antfly_gdn_commit_verified_f32_param_0[3072],
-	.param .u32 antfly_gdn_commit_verified_f32_param_1
+	// .globl	antfly_gdn_commit_matching_pair_f32
+.visible .entry antfly_gdn_commit_matching_pair_f32(
+	.param .align 8 .b8 antfly_gdn_commit_matching_pair_f32_param_0[3072],
+	.param .u32 antfly_gdn_commit_matching_pair_f32_param_1,
+	.param .align 8 .b8 antfly_gdn_commit_matching_pair_f32_param_2[80]
 )
 {
+	.reg .pred 	%p<3>;
 	.reg .f32 	%f<8>;
-	.reg .b32 	%r<14>;
-	.reg .b64 	%rd<18>;
+	.reg .b32 	%r<24>;
+	.reg .b64 	%rd<27>;
 
 
-	mov.b64 	%rd1, antfly_gdn_commit_verified_f32_param_0;
-	ld.param.u32 	%r1, [antfly_gdn_commit_verified_f32_param_1];
-	mov.u32 	%r2, %ctaid.y;
-	div.u32 	%r3, %r2, %r1;
-	mul.wide.u32 	%rd3, %r3, 16;
-	add.s64 	%rd4, %rd1, %rd3;
-	ld.param.u64 	%rd5, [%rd4];
+	mov.b64 	%rd3, antfly_gdn_commit_matching_pair_f32_param_0;
+	ld.param.u32 	%r4, [antfly_gdn_commit_matching_pair_f32_param_1];
+	mov.b64 	%rd4, antfly_gdn_commit_matching_pair_f32_param_2;
+	mov.u32 	%r1, %ctaid.y;
+	div.u32 	%r2, %r1, %r4;
+	add.s64 	%rd2, %rd4, 8;
+	ld.param.v2.u32 	{%r5, %r6}, [antfly_gdn_commit_matching_pair_f32_param_2+8];
+	mov.u32 	%r9, 1;
+	rem.u32 	%r3, %r2, %r5;
+	shl.b32 	%r10, %r9, %r3;
+	and.b32  	%r11, %r6, %r10;
+	setp.eq.s32 	%p1, %r11, 0;
+	@%p1 bra 	$L__BB24_3;
+
+	ld.param.u64 	%rd5, [%rd2+-8];
 	cvta.to.global.u64 	%rd6, %rd5;
-	ld.param.u64 	%rd7, [%rd4+8];
-	cvta.to.global.u64 	%rd8, %rd7;
-	mul.lo.s32 	%r4, %r3, %r1;
-	sub.s32 	%r5, %r2, %r4;
-	mov.u32 	%r6, %ctaid.x;
-	mov.u32 	%r7, %ntid.x;
-	mov.u32 	%r8, %tid.x;
-	mad.lo.s32 	%r9, %r6, %r7, %r8;
-	shl.b32 	%r10, %r5, 14;
-	add.s32 	%r11, %r10, %r9;
-	mul.wide.u32 	%rd9, %r11, 4;
-	add.s64 	%rd10, %rd6, %rd9;
-	ld.global.f32 	%f1, [%rd10];
-	shr.u32 	%r12, %r9, 7;
-	mul.wide.u32 	%rd11, %r5, 1028;
-	add.s64 	%rd12, %rd8, %rd11;
-	ld.global.f32 	%f2, [%rd12+1024];
-	mul.rn.f32 	%f3, %f1, %f2;
-	mul.wide.u32 	%rd13, %r12, 4;
-	add.s64 	%rd14, %rd12, %rd13;
-	ld.global.f32 	%f4, [%rd14];
-	shl.b32 	%r13, %r9, 2;
-	cvt.u64.u32 	%rd15, %r13;
-	and.b64  	%rd16, %rd15, 508;
-	add.s64 	%rd17, %rd12, %rd16;
-	ld.global.f32 	%f5, [%rd17+512];
-	mul.rn.f32 	%f6, %f4, %f5;
+	shl.b32 	%r12, %r3, 1;
+	mul.wide.u32 	%rd7, %r12, 4;
+	add.s64 	%rd8, %rd6, %rd7;
+	mul.wide.u32 	%rd9, %r3, 4;
+	add.s64 	%rd10, %rd4, %rd9;
+	ld.param.u32 	%r13, [%rd10+16];
+	ld.global.u32 	%r14, [%rd8];
+	setp.ne.s32 	%p2, %r14, %r13;
+	@%p2 bra 	$L__BB24_3;
+
+	mul.wide.u32 	%rd12, %r2, 16;
+	add.s64 	%rd13, %rd3, %rd12;
+	ld.param.u64 	%rd14, [%rd13];
+	cvta.to.global.u64 	%rd15, %rd14;
+	ld.param.u64 	%rd16, [%rd13+8];
+	cvta.to.global.u64 	%rd17, %rd16;
+	mov.u32 	%r15, %ntid.x;
+	mov.u32 	%r16, %ctaid.x;
+	mov.u32 	%r17, %tid.x;
+	mad.lo.s32 	%r18, %r16, %r15, %r17;
+	rem.u32 	%r19, %r1, %r4;
+	shl.b32 	%r20, %r19, 14;
+	add.s32 	%r21, %r20, %r18;
+	mul.wide.u32 	%rd18, %r21, 4;
+	add.s64 	%rd19, %rd15, %rd18;
+	shr.u32 	%r22, %r18, 7;
+	mul.wide.u32 	%rd20, %r19, 1028;
+	add.s64 	%rd21, %rd17, %rd20;
+	ld.global.f32 	%f1, [%rd21+1024];
+	ld.global.f32 	%f2, [%rd19];
+	mul.rn.f32 	%f3, %f2, %f1;
+	mul.wide.u32 	%rd22, %r22, 4;
+	add.s64 	%rd23, %rd21, %rd22;
+	shl.b32 	%r23, %r18, 2;
+	cvt.u64.u32 	%rd24, %r23;
+	and.b64  	%rd25, %rd24, 508;
+	add.s64 	%rd26, %rd21, %rd25;
+	ld.global.f32 	%f4, [%rd26+512];
+	ld.global.f32 	%f5, [%rd23];
+	mul.rn.f32 	%f6, %f5, %f4;
 	add.rn.f32 	%f7, %f3, %f6;
-	st.global.f32 	[%rd10], %f7;
+	st.global.f32 	[%rd19], %f7;
+
+$L__BB24_3:
 	ret;
 
 }

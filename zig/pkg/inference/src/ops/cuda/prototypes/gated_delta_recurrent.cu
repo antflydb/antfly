@@ -674,11 +674,22 @@ struct GdnCommitBinding { float* state; const GdnDeferredUpdate* updates; };
 struct GdnCommitPacket { GdnCommitBinding pages[192]; };
 static_assert(sizeof(GdnCommitPacket) == 3072, "GDN commit ABI");
 
-// Only accepted page/layer bindings enter this packet. A grid spans their
-// complete state matrices without uploading a separate pointer or mask table.
-extern "C" __global__ void antfly_gdn_commit_verified_f32(
-    const __grid_constant__ GdnCommitPacket p, unsigned value_heads) {
-    const auto binding = p.pages[blockIdx.y / value_heads];
+struct GdnPairSelection {
+    const unsigned* winners;
+    unsigned rows, proposed, tokens[16];
+};
+static_assert(sizeof(GdnPairSelection) == 80, "GDN selection ABI");
+
+// Each packet starts at a layer boundary. The first target ID in each
+// two-position row is available on this stream before token readback.
+extern "C" __global__ void antfly_gdn_commit_matching_pair_f32(
+    const __grid_constant__ GdnCommitPacket p, unsigned value_heads,
+    const __grid_constant__ GdnPairSelection selection) {
+    const unsigned item = blockIdx.y / value_heads;
+    const unsigned row = item % selection.rows;
+    if (!(selection.proposed & (1u << row)) ||
+        selection.winners[2 * row] != selection.tokens[row]) return;
+    const auto binding = p.pages[item];
     const unsigned head = blockIdx.y % value_heads;
     const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
     float& value = binding.state[head * 128 * 128 + index];

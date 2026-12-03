@@ -719,17 +719,16 @@ pub const Executor = struct {
         kv_lock.unlock();
         kv_held = false;
         errdefer cb.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        try transaction.submitCommit(&choices, proposals[0..claimed.len]);
         var winners: [capacity * 2]u32 = undefined;
         try self.readLightOnCudaBurst(&choices, winners[0..total]);
         try cb.checkExecutionControl();
-        var accepted: [capacity]u32 = undefined;
+        try transaction.finishAfterRead(&choices, winners[0..total]);
         var count: usize = 0;
         for (results, 0..) |*row, i| {
             row.* = work_mod.VerifiedGreedy.pair(proposals[i], winners[2 * i], winners[2 * i + 1]);
-            accepted[i] = @intFromBool(row.second != null);
-            count += accepted[i];
+            count += @intFromBool(row.second != null);
         }
-        try transaction.finish(accepted[0..claimed.len]);
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("verified_greedy_pair rows={d} proposed={d} accepted={d}\n", .{ claimed.len, proposal_count, count });
         published = true;
