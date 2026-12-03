@@ -416,12 +416,19 @@ pub const Owner = struct {
         try broker.finish();
         const receipts = try broker.receipts(a);
         const output = try a.dupe(contract.TableCommitRequest, tables);
+        var producer: ?@FieldType(contract.TableCommitRequest, "source_producer") = null;
+        var requirement: ?types.CommitRequires = null;
+        for (self.tables) |input| requirement = types.CommitRequires.strongest(requirement, input.default_commit_requires);
         for (output) |*table| {
             const captured_id = broker.capturedTableId(table.table_name);
             const opaque_receipt = if (captured_id) |id| if (self.schema_absent.get(id)) |capsule| capsule.receipt else null else null;
             // Check the original participant before graph filtering can erase
             // any supplied projection. FK-only parent owners carry no VM event.
-            table.trigger_receipts = try selectParticipantReceipts(a, table.*, captured_id, receipts, opaque_receipt);
+            const receipt_input = if (captured_id == null) blk: {
+                if (producer == null) producer = try contract.transactionProducer(self.tables);
+                break :blk try integrityReceiptInput(table.*, producer.?, requirement);
+            } else table.*;
+            table.trigger_receipts = try selectParticipantReceipts(a, receipt_input, captured_id, receipts, opaque_receipt);
             // Integrity/FK expansion may have removed a previously selected
             // primary owner. Keep its graph projections in that same outcome.
             if (table.graph_writes.len != 0 or table.graph_deletes.len != 0) {
@@ -468,6 +475,19 @@ pub fn finishPreparation(owner: *?*Owner, prepared: *local.api_relational_integr
         raw.detach(prepared);
         owner.* = null;
     }
+}
+
+/// FK expansion copies transaction-wide provenance and prerequisites to new
+/// parent participants. Verify these against the original request before
+/// classifying the remaining fields as integrity effects.
+fn integrityReceiptInput(table: contract.TableCommitRequest, producer: @FieldType(contract.TableCommitRequest, "source_producer"), requirement: ?types.CommitRequires) !contract.TableCommitRequest {
+    if (table.source_producer != producer or table.commit_requires != requirement or table.default_commit_requires != requirement)
+        return error.CatalogGenerationChanged;
+    var effects = table;
+    effects.source_producer = .unlabelled;
+    effects.commit_requires = null;
+    effects.default_commit_requires = null;
+    return effects;
 }
 
 /// This is receipt routing, not effect admission. Native integrity generation,
@@ -526,6 +546,13 @@ pub fn checkIntegrityReceiptSelection(alloc: A) !void {
     const integrity = local.storage_db_relational_integrity_contract;
     const command: integrity.Command = .{ .address = try integrity.Address.init(@splat(1), "parent_n:10"), .operation = .{ .attach = .{ .child_table = "children", .child_key = "a", .constraint_name = "children_parent_n_fkey", .constraint_generation = @splat(2) } } };
     const parent: contract.TableCommitRequest = .{ .table_name = "parents", .relational_schema_version = 1, .relational_integrity_generation_set = @splat(3), .integrity_commands = &.{command}, .predicates = &.{.{ .key = "p", .expected_version = 4, .expected_content_digest = @splat(5) }} };
+    var inherited = parent;
+    inherited.source_producer = .ordinary;
+    inherited.commit_requires = .direct_enrichments;
+    inherited.default_commit_requires = .direct_enrichments;
+    try requireIntegrityOnlyParticipant(try integrityReceiptInput(inherited, .ordinary, .direct_enrichments));
+    try std.testing.expectError(error.CatalogGenerationChanged, integrityReceiptInput(inherited, .legacy_cdc, .direct_enrichments));
+    try std.testing.expectError(error.CatalogGenerationChanged, integrityReceiptInput(inherited, .ordinary, null));
     // The child receipt must not be donated to the genuine parent-index
     // participant, including when a changed FK appends a new parent attach.
     try std.testing.expectEqual(@as(usize, 0), (try selectParticipantReceipts(a, parent, null, receipts, null)).len);
