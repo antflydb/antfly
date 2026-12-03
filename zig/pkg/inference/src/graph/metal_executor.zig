@@ -2970,6 +2970,11 @@ fn forwardLastLogits(
     query_seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
 ) ![]f32 {
+    const config = runtime_ctx.definition.configuration.value;
+    // A4B prefill needs all hidden rows for KV, but only the last vocabulary row.
+    if (query_seq_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config)) {
+        return gpt_arch.forwardLastLogitsFromTokens(&runtime_ctx.cb, allocator, config, input_ids, 1, seq_len, decode_context, "metal.a4b.last_logits");
+    }
     const logits = try gpt_arch.forward(
         &runtime_ctx.cb,
         allocator,
