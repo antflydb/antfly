@@ -63,6 +63,7 @@ const selectTestFilters = antfly_tests_build.selectTestFilters;
 
 pub fn build(b: *std.Build) void {
     if (b.option(bool, "grep-only", "Compose only the standalone native grep CLI") orelse false) {
+        defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
         @import("pkg/antfly-grep/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
         return;
     }
@@ -1438,6 +1439,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     if (strip) @import("pkg/antfly/build/runtime.zig").stripBuildGraph(b);
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
+    @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }
 

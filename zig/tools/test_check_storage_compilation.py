@@ -228,19 +228,22 @@ class BuildFailureEvidence(unittest.TestCase):
     def test_contract_reuses_both_caches_when_disk_has_headroom(self):
         self.exercise_contract_cache(low_disk=False)
 
-    def test_measured_audit_selects_only_its_qualified_profile(self):
-        with mock.patch.object(
-            measurement, "qualified_audit_memory", return_value=True
-        ):
-            self.exercise_contract_cache(low_disk=False, measured_memory=True)
+    def test_two_requested_workers_share_one_scheduler_when_claims_exceed_half_the_budget(
+        self,
+    ):
+        self.exercise_contract_cache(low_disk=False, workers=2)
+
+    def test_one_compiler_slot_keeps_the_target_with_two_workers_requested(self):
+        self.exercise_contract_cache(low_disk=False, workers=2, jobs=1, budget_gib=40)
 
     def test_disk_pressure_rollover_discards_both_caches_and_keeps_mutations(self):
         self.exercise_contract_cache(low_disk=True)
 
-    def exercise_contract_cache(self, *, low_disk, measured_memory=False):
+    def exercise_contract_cache(self, *, low_disk, workers=1, jobs=2, budget_gib=20):
         expected = (
             ("cold", set()),
             ("warm", set()),
+            ("worker 0 warm", set()),
             (
                 "read coordination",
                 {"antfly-runtime-distributed", "antfly-storage-kernel"},
@@ -287,11 +290,11 @@ class BuildFailureEvidence(unittest.TestCase):
             self.assertNotIn("--global-cache-dir", command)
             self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], ".zig-cache")
             self.assertIn("-Dstrip=true", command)
-            if measured_memory:
-                self.assertIn("-Dnative-linux-ownership-memory=true", command)
-                self.assertIn("-Dcpu=baseline", command)
-                self.assertIn("-Dcuda=false", command)
-                self.assertIn("-Dinference-optimize=debug", command)
+            self.assertNotIn("-Dnative-linux-ownership-memory=true", command)
+            self.assertIn(f"-j{jobs}", command)
+            self.assertIn("-Dcpu=baseline", command)
+            self.assertIn("-Dcuda=false", command)
+            self.assertIn("-Dinference-optimize=debug", command)
             global_cache = cwd / env["ZIG_GLOBAL_CACHE_DIR"]
             self.assertEqual(
                 (global_cache / "p" / archive_name).read_bytes(), b"pinned source"
@@ -300,7 +303,14 @@ class BuildFailureEvidence(unittest.TestCase):
             self.assertFalse((global_cache / "p/unrelated.tar.gz").exists())
             self.assertEqual(local_cache.parent, cwd)
             self.assertEqual(global_cache.parent, cwd)
-            if first_cache is None:
+            if label == "cold":
+                (cwd / "zig-out").mkdir()
+                (cwd / "zig-out/storage-audit-max-rss").write_text(str(20 << 30))
+            if label == "worker 0 warm":
+                self.assertNotEqual(local_cache, first_cache)
+                self.assertTrue((local_cache / "marker").is_file())
+                self.assertTrue((global_cache / "marker").is_file())
+            if first_cache is None or label == "worker 0 warm":
                 first_cache, first_global = local_cache, global_cache
             else:
                 self.assertEqual(
@@ -361,7 +371,13 @@ class BuildFailureEvidence(unittest.TestCase):
             (seed / "o").mkdir()
             (seed / "o/compiled-object").write_bytes(b"must not seed compiler output")
             with (
-                mock.patch.dict(os.environ, {"ZIG_GLOBAL_CACHE_DIR": str(seed)}),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "ZIG_GLOBAL_CACHE_DIR": str(seed),
+                        "ANTFLY_ZIG_MAX_RSS": str(budget_gib << 30),
+                    },
+                ),
                 mock.patch.object(
                     sys,
                     "argv",
@@ -370,7 +386,9 @@ class BuildFailureEvidence(unittest.TestCase):
                         "--report",
                         str(report),
                         "--case-workers",
-                        "1",
+                        str(workers),
+                        "--jobs",
+                        str(jobs),
                     ],
                 ),
                 mock.patch.object(
@@ -422,29 +440,6 @@ class BuildFailureEvidence(unittest.TestCase):
                 "100 1 7000 28:00 27:40 R /bin/zig test @args.rsp", 100, root
             )
             self.assertIsNone(rows[0]["artifact"])
-
-    def test_audit_memory_profile_requires_the_measured_compiler(self):
-        with (
-            mock.patch.object(measurement.sys, "platform", "linux"),
-            mock.patch.object(measurement.platform, "machine", return_value="x86_64"),
-            mock.patch.object(
-                measurement.shutil,
-                "which",
-                return_value=str(measurement.QUALIFIED_AUDIT_COMPILER),
-            ),
-        ):
-            self.assertTrue(measurement.qualified_audit_memory("zig"))
-            self.assertFalse(measurement.qualified_audit_memory("zig", jobs=3))
-            with mock.patch.object(
-                measurement.shutil, "which", return_value="/opt/zig/zig"
-            ):
-                self.assertFalse(measurement.qualified_audit_memory("zig"))
-            with mock.patch.object(measurement.sys, "platform", "darwin"):
-                self.assertFalse(measurement.qualified_audit_memory("zig"))
-            with mock.patch.object(
-                measurement.platform, "machine", return_value="aarch64"
-            ):
-                self.assertFalse(measurement.qualified_audit_memory("zig"))
 
     def test_cgroup_measurement_distinguishes_anonymous_and_file_memory(self):
         with (
@@ -645,20 +640,6 @@ class ParallelAuditIsolation(unittest.TestCase):
                 (right / "o/hash/library.a").read_text(), "o/hash/library.a"
             )
 
-    def test_unqualified_compilers_cannot_enable_two_workers(self):
-        with (
-            mock.patch.object(
-                measurement, "qualified_audit_memory", return_value=False
-            ),
-            mock.patch.object(sys, "argv", ["audit", "--case-workers", "2"]),
-            mock.patch.object(measurement, "clone_audit_cache") as clone,
-            mock.patch("sys.stderr"),
-            self.assertRaises(SystemExit) as failure,
-        ):
-            measurement.main()
-        self.assertEqual(failure.exception.code, 2)
-        clone.assert_not_called()
-
     def test_parallel_workers_preserve_all_probes_and_overlap_single_compilers(self):
         self.exercise_parallel()
 
@@ -721,6 +702,11 @@ class ParallelAuditIsolation(unittest.TestCase):
         )
 
         def fake_build(command, cwd, *, progress, env, **kwargs):
+            self.assertNotIn("-Dnative-linux-ownership-memory=true", command)
+            if cwd.parent.name.startswith("worker-"):
+                self.assertEqual(command[command.index("--maxrss") + 1], str(20 << 30))
+            else:
+                self.assertNotIn("--maxrss", command)
             self.assertEqual(command[command.index("--build-file") + 1], "./build.zig")
             current = {
                 source
@@ -734,6 +720,9 @@ class ParallelAuditIsolation(unittest.TestCase):
                 changed = current - prior.get(cwd, set())
                 cold = not prior
                 prior[cwd] = current
+            if cold:
+                (cwd / "zig-out").mkdir()
+                (cwd / "zig-out/storage-audit-max-rss").write_text(str(20 << 30))
             rebuilt = names if cold else set()
             if changed:
                 self.assertEqual(len(changed), 1)
@@ -778,9 +767,7 @@ class ParallelAuditIsolation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / "report.json"
             with (
-                mock.patch.object(
-                    measurement, "qualified_audit_memory", return_value=True
-                ),
+                mock.patch.dict(os.environ, {"ANTFLY_ZIG_MAX_RSS": str(40 << 30)}),
                 mock.patch.object(
                     measurement,
                     "seed_global_cache",
@@ -797,7 +784,13 @@ class ParallelAuditIsolation(unittest.TestCase):
                 mock.patch.object(
                     sys,
                     "argv",
-                    ["check_storage_compilation.py", "--report", str(report)],
+                    [
+                        "check_storage_compilation.py",
+                        "--report",
+                        str(report),
+                        "--case-workers",
+                        "2",
+                    ],
                 ),
             ):
                 if dirty_clone:
@@ -876,6 +869,9 @@ pub fn create(b: *std.Build) ?void {
     });
     native.root_module.addCSourceFile(.{ .file = b.path("native.c") });
     native.root_module.addCSourceFiles(.{ .root = b.path("."), .files = &.{"native_batch.c"} });
+    const headers = b.addWriteFiles();
+    headers.step.max_rss = 1024 * 1024 * 1024;
+    native.root_module.addIncludePath(headers.add("generated.h", "#define GENERATED 1\n").dirname());
     inline for (.{
         "storage-owner-tests", "storage-owner-source-tests", "storage-owner-enrichment-tests",
         "api-table-read-tests", "api-table-write-tests", "api-table-write-lifecycle-tests", "data-runtime-tests",
@@ -1037,6 +1033,9 @@ pub fn create(b: *std.Build) ?void {
     def test_extra_owner_fixture_does_not_expand_audit(self):
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            int((self.root / "zig-out/storage-audit-max-rss").read_text()), 1024**3
+        )
 
     def test_inherited_local_cache_stays_untouched(self):
         with tempfile.TemporaryDirectory() as directory:

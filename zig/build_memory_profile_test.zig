@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const runtime = @import("pkg/antfly/build/runtime_memory.zig");
+pub const embedded = @import("build_support/embedded/shared_library.zig");
+
 test {
-    _ = @import("pkg/antfly/build/runtime_memory.zig");
-    _ = @import("build_support/embedded/shared_library.zig");
+    _ = runtime;
+    _ = embedded;
 }

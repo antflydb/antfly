@@ -843,7 +843,6 @@ test "SQL native lock observation retains captured group independently of shard 
 
 test "SQL relation lifetime native frozen lock delivery reaches the receiving owner before ABORT fallback" {
     const P = local.common_topology_records.RelationPersistence;
-    const writes = local.api_local_table_writes;
     const Probe = struct {
         deliveries: usize = 0,
         metadata_reads: usize = 0,
@@ -891,7 +890,7 @@ test "SQL relation lifetime native frozen lock delivery reaches the receiving ow
     var server: Server = undefined;
     server.cfg = .{ .deployment_mode = .standalone };
     server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
-    server.table_writes = writes.TableWriteSource{ .ptr = &probe, .vtable = &.{ .batch = Probe.batch, .batch_group_local = Probe.write } };
+    server.table_writes = .{ .ptr = &probe, .vtable = &.{ .batch = Probe.batch, .batch_group_local = Probe.write } };
     // Real submission must defer to the receiving native boundary, which has
     // the actual sealed state; the API has no authority to guess its absence.
     try submitOnce(&server, std.testing.allocator, .{}, "rows", probe.expected);

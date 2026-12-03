@@ -20,7 +20,9 @@ pub fn releaseVersion(b: *std.Build) []const u8 {
 }
 
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
-    return addConfigured(b, target, optimize, releaseVersion(b), b.option(bool, "strip", "Strip grep debug information for release archives") orelse false);
+    const strip = b.option(bool, "strip", "Omit debug information from grep builds") orelse false;
+    addConfigured(b, target, optimize, releaseVersion(b), strip);
+    if (strip) @import("../../build_support/embedded/shared_library.zig").stripBuildGraph(b);
 }
 
 pub fn addConfigured(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, release_version: []const u8, strip: bool) void {

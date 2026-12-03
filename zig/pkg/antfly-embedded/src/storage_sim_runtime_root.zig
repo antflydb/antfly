@@ -13,13 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub const sim_runtime = @import("antfly_local_sources").storage_sim_runtime;
-pub const background_runtime = @import("antfly_local_sources").storage_background_runtime;
-
 test {
-    _ = sim_runtime;
-    _ = background_runtime;
+    _ = @import("storage/sim_runtime.zig");
+    _ = @import("storage/background_runtime.zig");
 }
-
-/// Server fixtures retain this compilation root's source and type identity.
-pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
