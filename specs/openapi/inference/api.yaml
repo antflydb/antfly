@@ -3146,6 +3146,10 @@ components:
           minItems: 4
           maxItems: 4
           description: "Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing."
+        coordinate_space:
+          type: string
+          enum: [unknown, image_pixels_top_left]
+          description: Coordinate convention reported by the reader for this region of the supplied image.
         confidence:
           type: number
           description: Recognition confidence score (0-1)

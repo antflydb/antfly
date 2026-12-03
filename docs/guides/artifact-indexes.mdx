@@ -531,6 +531,14 @@ the complete sequence of crop reads to agree with the embedded text. A
 photograph can itself contain writing. Reading its footer alone cannot
 establish that the page is complete.
 
+Set `ocr.recovery_model` to an immutable Antfly reader reference to use a
+different recognizer after a pinned primary reader truncates. It inherits the
+primary reader endpoint, credentials and output budget. For ruled forms,
+the alternate reader sees enough surrounding grid to distinguish a rule from
+a printed character. Adjacent ink bands are kept in separate crops and all
+crops must corroborate the embedded text in reading order. Changing the
+recovery model changes the recipe identity.
+
 Inspect the published units and the manifest together:
 
 - `method=pdf_text` and `ocr_attempted=false` identifies native extraction.

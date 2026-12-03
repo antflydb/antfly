@@ -17845,7 +17845,7 @@ export interface components {
              * @default true
              */
             execute?: boolean;
-            /** @description Execution-only repair mask for already accepted sub-windows; does not affect the model recipe or boundary plan. Skipped windows return receipts with status skipped. */
+            /** @description Execution-only repair mask for accepted receipts. A sub_index of 4294967295 skips all outputs at that ordinal. Other entries skip individual sub-windows. Masks leave recipe and boundary identities unchanged. */
             skip_windows?: {
                 /** Format: uint64 */
                 ordinal: number;
@@ -18220,6 +18220,8 @@ export interface components {
         /** @description Reads scanned pages and images. Name exactly one of `reader` or `generator`. Readers run their own OCR task; generators receive a transcription instruction. */
         DocumentExtractionOcrConfig: {
             reader?: components["schemas"]["DocumentExtractionReaderConfig"];
+            /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
+            recovery_model?: string;
             generator?: components["schemas"]["GeneratorConfig"];
             /**
              * @description `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page.
@@ -25166,6 +25168,11 @@ export interface components {
             text: string;
             /** @description Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing. */
             bbox: number[] | null;
+            /**
+             * @description Coordinate convention reported by the reader for this region of the supplied image.
+             * @enum {string}
+             */
+            coordinate_space?: "unknown" | "image_pixels_top_left";
             /** @description Recognition confidence score (0-1) */
             confidence?: number;
             /** @description Semantic label from layout analysis (e.g., text, title, table) */

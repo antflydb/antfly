@@ -24625,7 +24625,9 @@ fn recoverTruncatedPdfPage(
     calls: *u8,
 ) !RegionRecoveryOutcome {
     const recovery = @import("ocr_region_recovery.zig");
-    const recipe = document_extraction_mod.effectiveOcrConfigJson(config);
+    const alternate = try document_extraction_mod.recoveryReaderConfigAlloc(work, config);
+    defer if (alternate) |owned| work.free(owned);
+    const recipe = alternate orelse document_extraction_mod.effectiveOcrConfigJson(config);
     var cancellation: AssetInvocationCancellation = undefined;
     var retry_after_ms: ?u64 = null;
     var context = producer.invocation_context;
@@ -24667,6 +24669,8 @@ fn recoverTruncatedPdfPage(
     // Respect explicit sampling. On an automatic retry use PDF interpolation
     // so smoothing cannot manufacture marks between a rule and its cells.
     var recovery_config = config;
+    recovery_config.ocr_config_json = recipe;
+    if (alternate != null) recovery_config.ocr_model = config.ocr_recovery_model;
     if (recovery_config.ocr_render_sampling == .auto) recovery_config.ocr_render_sampling = .pdf;
     const preparer = RuntimePdfRenderWindowPreparer{
         .runtime = runtime,
@@ -24696,7 +24700,8 @@ fn recoverTruncatedPdfPage(
     const owner = scoped.invocation_context;
     const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
-    const plan = (try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner)) orelse
+    const form = try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner);
+    const plan = form orelse
         (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return .no_supported_layout;
     if (!plan.hasReferenceForBands(unit.text)) return .insufficient_band_reference;
     req.source_parts_json = window.planned_parts_json[0];
@@ -24711,12 +24716,13 @@ fn recoverTruncatedPdfPage(
     var evidence: [recovery.max_regions]document_extraction_mod.TextRegion = undefined;
     var corroboration = recovery.Corroboration.init(unit.text);
     var evidence_count: usize = 0;
-    for (plan.boxes[0..plan.count]) |box| {
+    for (plan.boxes[0..plan.count], 0..) |evidence_box, index| {
+        const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else evidence_box;
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
         const source_box = page.bboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
             unit.page_rotation,
-            box.rasterBbox(),
+            evidence_box.rasterBbox(),
         ) orelse return .unsupported_geometry;
         const width = box.right - box.left;
         const height = box.bottom - box.top;

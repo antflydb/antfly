@@ -528,6 +528,8 @@ def test_pdf_region_recovery_after_reader_truncation(
 ):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
+    if pages == 2 and crop_text == "FIRST PAGE" and limit == 2:
+        server.recovery_model = "example/region-reader@" + "b" * 40
     source = server.pdf_url
     if pages in (1, 25):
         # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
@@ -548,6 +550,10 @@ def test_pdf_region_recovery_after_reader_truncation(
             "api_url": server.reader_api_url,
         },
     }
+    if server.recovery_model:
+        artifact["producer_json"]["config"]["ocr"]["recovery_model"] = (
+            server.recovery_model
+        )
     artifact["producer_json"] = json.dumps(artifact["producer_json"])
     if limit is not None:
         artifact["execution"] = {"max_ocr_recovery_regions": limit}
@@ -580,6 +586,16 @@ def test_pdf_region_recovery_after_reader_truncation(
     manifest = wait_until(published, timeout_s=90.0, interval_s=0.25)
     assert manifest is not None, server.stats()
     assert manifest["ocr_failed_page_numbers"] == failed
+    if server.recovery_model:
+        observations = server.stats()["requests"]
+        assert any(
+            image.get("crop") for request in observations for image in request["images"]
+        )
+        for request in observations:
+            for image in request["images"]:
+                assert (request["model"] == server.recovery_model) == bool(
+                    image.get("crop")
+                )
     assert manifest["ocr_attempted_count"] == pages
     if pages == 25 or not failed:
         response = stateful_api.post(

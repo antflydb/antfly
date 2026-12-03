@@ -34,6 +34,20 @@ pub const Plan = struct {
     count: usize = 0,
     require_text_per_band: bool = false,
 
+    /// A detector needs context around small marks beside table rules. Bound
+    /// each observation by the gap to its neighbors so no glyph is read twice
+    /// and the total sampled area cannot exceed one page.
+    pub fn readerContext(self: *const Plan, i: usize, width: u32, height: u32) Box {
+        const ink = self.boxes[i];
+        const row_top = if (i == 0) 0 else self.boxes[i - 1].bottom + (ink.top -| self.boxes[i - 1].bottom) / 2;
+        const row_bottom = if (i + 1 == self.count) height else ink.bottom + (self.boxes[i + 1].top -| ink.bottom) / 2;
+        const w = @min(width, @max(ink.right - ink.left, width / 3));
+        const h = @min(row_bottom - row_top, @max(ink.bottom - ink.top, height / 12));
+        const x = @min(width - w, ink.left -| ((w - (ink.right - ink.left)) / 2));
+        const y = @max(row_top, @min(row_bottom - h, ink.top -| ((h - (ink.bottom - ink.top)) / 2)));
+        return .{ .left = x, .right = x + w, .top = y, .bottom = y + h };
+    }
+
     pub fn hasReferenceForBands(self: Plan, reference: []const u8) bool {
         if (!self.require_text_per_band) return true;
         var tokens = std.mem.tokenizeAny(u8, reference, &std.ascii.whitespace);
@@ -258,4 +272,19 @@ test "dense photograph and footer require separate complete bands within the rea
     // A faint line across the gutter joins the two bands.
     for (480..489) |y| rgba[(y * width + 12) * 4] = 254;
     try std.testing.expect((try plan(&rgba, width, height, width * 4, 5, Owner{})) == null);
+}
+
+test "ruled reader context preserves each band and never includes neighboring text" {
+    var p = Plan{ .count = 3 };
+    p.boxes[0] = .{ .left = 9, .right = 17, .top = 0, .bottom = 6 };
+    p.boxes[1] = .{ .left = 40, .right = 80, .top = 14, .bottom = 29 };
+    p.boxes[2] = .{ .left = 888, .right = 900, .top = 880, .bottom = 900 };
+    var last: u32 = 0;
+    for (p.boxes[0..p.count], 0..) |ink, i| {
+        const c = p.readerContext(i, 900, 900);
+        try std.testing.expect(c.top >= last and c.top <= ink.top and c.bottom >= ink.bottom and c.bottom <= 900);
+        try std.testing.expect(c.left <= ink.left and c.right >= ink.right and c.right <= 900);
+        try std.testing.expectEqual(@as(u32, 300), c.right - c.left);
+        last = c.bottom;
+    }
 }

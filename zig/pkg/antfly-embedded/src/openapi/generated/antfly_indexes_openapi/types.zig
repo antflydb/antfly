@@ -3171,6 +3171,8 @@ pub const DocumentExtractionNativeTextConfig = struct {
 /// Reads scanned pages and images. Name exactly one of `reader` or `generator`. Readers run their own OCR task; generators receive a transcription instruction.
 pub const DocumentExtractionOcrConfig = struct {
     reader: ?DocumentExtractionReaderConfig = null,
+    /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+    recovery_model: ?[]const u8 = null,
     generator: ?antfly_generating_openapi.GeneratorConfig = null,
     /// `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page.
     mode: ?[]const u8 = null,
@@ -3182,6 +3184,7 @@ pub const DocumentExtractionOcrConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "reader", "reader", true },
+        .{ "recovery_model", "recovery_model", true },
         .{ "generator", "generator", false },
         .{ "mode", "mode", true },
         .{ "prompt", "prompt", true },
@@ -3201,6 +3204,10 @@ pub const DocumentExtractionOcrConfig = struct {
         try jw.beginObject();
         if (self.reader) |value| {
             try jw.objectField("reader");
+            try jw.write(value);
+        }
+        if (self.recovery_model) |value| {
+            try jw.objectField("recovery_model");
             try jw.write(value);
         }
         if (self.generator) |value| {
