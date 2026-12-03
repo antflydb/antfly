@@ -24051,6 +24051,7 @@ pub const Node = struct {
                 out[i] = .{
                     .text = try alloc.dupe(u8, region.text),
                     .bbox = bbox,
+                    .coordinate_space = @tagName(region.coordinate_space),
                     .confidence = if (region.confidence) |c| @floatCast(c) else null,
                     .label = if (region.label) |l| try alloc.dupe(u8, l) else null,
                 };
@@ -52807,9 +52808,10 @@ test "reader batching node honors explicit environment rollback in canonical mod
 test "reader batching API reports measured completion without inferring it from text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    var regions = [_]readers_mod.Region{.{ .text = "cell", .bbox = .{ 1, 2, 3, 4 }, .coordinate_space = .image_pixels_top_left }};
     const completions = [_]readers_api.Completion{ .complete, .length, .unresolved };
     for (completions, [_][]const u8{ "complete", "truncated", "unresolved" }) |completion, expected| {
-        const result = try Node.toApiReadObject(arena.allocator(), .{ .allocator = arena.allocator(), .text = "same text", .completion = completion }, 0);
+        const result = try Node.toApiReadObject(arena.allocator(), .{ .allocator = arena.allocator(), .text = "same text", .regions = &regions, .completion = completion }, 0);
         try std.testing.expectEqualStrings("image_pixels_top_left", result.regions.?[0].coordinate_space.?);
         try std.testing.expectEqualStrings(expected, result.status.?);
     }
