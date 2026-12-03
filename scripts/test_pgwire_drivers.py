@@ -91,6 +91,7 @@ def exercise_bound_portals(server, password):
     import struct
     import time
 
+    from pgwire_drivers.ddl import execute_autocommit_write
     import psycopg
     import requests
 
@@ -118,22 +119,8 @@ def exercise_bound_portals(server, password):
         create = "CREATE TABLE portal_target (id TEXT, n BIGINT)"
         insert = "INSERT INTO portal_target (id, n) VALUES ('a', 0)"
 
-        def seed_target():
-            # Background catalog publication can invalidate an autocommit
-            # statement's route between prepare and admission. PostgreSQL
-            # 40001 guarantees rollback. Keep the bound portal single-shot.
-            deadline = time.monotonic() + 10
-            while True:
-                try:
-                    migrator.execute(insert)
-                    return
-                except psycopg.errors.SerializationFailure:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-
         migrator.execute(create)
-        seed_target()
+        execute_autocommit_write(migrator, insert)
 
         def parse(name, sql):
             body = name.encode() + b"\0" + sql.encode() + bytes(3)
@@ -204,7 +191,7 @@ def exercise_bound_portals(server, password):
             if migration == "replace":
                 migrator.execute("DROP TABLE portal_target")
                 migrator.execute(create)
-                seed_target()
+                execute_autocommit_write(migrator, insert)
             execute(b"C40001" if migration == "replace" else None)
             assert migrator.execute("SELECT n FROM portal_target").fetchone() == (
                 0 if migration == "replace" else 9,
@@ -214,7 +201,7 @@ def exercise_bound_portals(server, password):
         bind("drop")
         migrator.execute("DROP TABLE portal_target")
         migrator.execute(create)
-        seed_target()
+        execute_autocommit_write(migrator, insert)
         execute(b"C40001")
         assert migrator.execute("SELECT n FROM portal_target").fetchone() == (0,)
 
