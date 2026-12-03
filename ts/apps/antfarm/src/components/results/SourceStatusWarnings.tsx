@@ -1,6 +1,7 @@
-import type { QueryHit, SourceDiagnostic } from "@antfly/sdk";
+import type { SourceDiagnostic } from "@antfly/sdk";
 import { useEffect, useMemo, useState } from "react";
 import { useApi } from "@/hooks/use-api-config";
+import { getAntfarmRuntimeConfig } from "@/runtime-config";
 
 function warning(diagnostic: SourceDiagnostic): string | undefined {
   const { status, name } = diagnostic;
@@ -36,39 +37,32 @@ function warning(diagnostic: SourceDiagnostic): string | undefined {
   return message;
 }
 
-export default function SourceStatusWarnings({ table, hits }: { table: string; hits: QueryHit[] }) {
+export default function SourceStatusWarnings({ table }: { table: string }) {
   const client = useApi();
-  const ids = useMemo(() => {
-    const ids = new Set<string>();
-    for (const hit of hits) {
-      const metadata = hit._source?.metadata;
-      if (
-        metadata &&
-        typeof metadata === "object" &&
-        !Array.isArray(metadata) &&
-        "provider" in metadata &&
-        metadata.provider === "microsoft_365" &&
-        "source_id" in metadata &&
-        typeof metadata.source_id === "string"
-      )
-        ids.add(metadata.source_id);
-    }
-    return [...ids]
-      .filter((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
-      .sort();
-  }, [hits]);
-  const scope = useMemo(() => ({ client, table, ids }), [client, table, ids]);
-  const [observationState, setObservations] = useState<{
+  const supported = getAntfarmRuntimeConfig().sourceDiagnostics === true;
+  const scope = useMemo(() => ({ client, table }), [client, table]);
+  const [state, setState] = useState<{
     scope: object;
     values: Record<string, SourceDiagnostic | null>;
   }>();
-  const observations = observationState?.scope === scope ? observationState.values : {};
+  const observations = state?.scope === scope ? state.values : {};
   useEffect(() => {
+    if (!supported) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
-    setObservations(undefined);
+    setState(undefined);
     const refresh = async () => {
       const next: Record<string, SourceDiagnostic | null> = {};
+      let ids: string[];
+      try {
+        ids = await client.sourceDiagnosticIDs(table, { signal: controller.signal });
+      } catch {
+        if (!controller.signal.aborted) {
+          setState({ scope, values: { unavailable: null } });
+          timer = setTimeout(refresh, 30_000);
+        }
+        return;
+      }
       let cursor = 0;
       await Promise.all(
         Array.from({ length: Math.min(4, ids.length) }, async () => {
@@ -83,8 +77,8 @@ export default function SourceStatusWarnings({ table, hits }: { table: string; h
         })
       );
       if (!controller.signal.aborted) {
-        setObservations({ scope, values: next });
-        if (ids.length) timer = setTimeout(refresh, 30_000);
+        setState({ scope, values: next });
+        timer = setTimeout(refresh, 30_000);
       }
     };
     void refresh();
@@ -92,10 +86,8 @@ export default function SourceStatusWarnings({ table, hits }: { table: string; h
       controller.abort();
       clearTimeout(timer);
     };
-  }, [client, table, ids, scope]);
-  const messages = ids.flatMap((id) => {
-    const observation = observations[id];
-    if (observation === undefined) return [];
+  }, [client, table, scope, supported]);
+  const messages = Object.values(observations).flatMap((observation) => {
     if (observation === null)
       return [
         "Current Microsoft source status could not be checked. These results do not confirm that the source is still updating.",
@@ -103,7 +95,7 @@ export default function SourceStatusWarnings({ table, hits }: { table: string; h
     const message = warning(observation);
     return message ? [message] : [];
   });
-  if (!messages.length) return null;
+  if (!supported || !messages.length) return null;
   return (
     <div role="status" className="space-y-2 mb-4">
       {[...new Set(messages)].map((message) => (

@@ -13,17 +13,35 @@ rejects redirects, bounds the response to 16 KiB and validates source identity,
 provider, timestamps and status shape. Missing or unsupported endpoints and
 permission errors are errors, never a healthy status.
 
-Antfarm reads current diagnostics for distinct Microsoft source references in
-query hits and displays source/owner/action/deadline warnings above card, table
-and JSON result views. It polls every 30 seconds after the prior refresh finishes,
-limits concurrent status reads to four without truncating the source set, aborts
-on scope changes and discards late results from an old connection/table. A failed
-read produces an explicit status-unavailable message and never renders provider
-error prose. Document metadata supplies only the reference used for the live
-read; it cannot claim an incident or current authority.
+Cloud also provides `GET /db/v1/tables/{table}/source-status?after={visible_id}`.
+Discovery scans bounded SQL batches, filters current table/source audiences before
+pagination, and returns up to 50 visible IDs plus a cursor derived only from a
+returned ID. Hidden source IDs never become cursors. Scanning sparse audiences is
+bounded by the request deadline; there is no silent global truncation. Disabled
+connections and withdrawn publications remain discoverable to allowed readers;
+intentionally archived sources are excluded.
 
-The renderer does not yet discover all affected sources in a table when a query
-returns no hits. Table-wide diagnostic discovery is the next implementation
-step. Native standalone diagnostic transport, matching Cloud/native deployment,
-rendered-browser and live incident qualification also remain open. This change is
-not completion of the M2 banner or reliability-matrix requirements.
+`AntflyClient.sourceDiagnosticIDs` follows all pages, validates canonical sorted
+IDs and monotonic cursors, and treats a failed/malformed page as unavailable rather
+than an empty healthy result. Each page is bounded to 16 KiB.
+
+Cloud advertises `sourceDiagnostics: true` through the existing Antfarm runtime
+configuration. Unadvertised native endpoints do not trigger unsupported reads or
+unrelated Microsoft warnings. Antfarm discovers all currently allowed Microsoft
+sources for the table, independent of query hits, then fetches their current
+status with at most four reads in flight without truncating the source set.
+Warnings render above card, table, JSON and zero-hit results. They show current
+source/owner/action/deadline information, poll every 30 seconds after the previous
+refresh finishes, discard late old-scope responses and clear metadata when a
+source is no longer visible. Failed discovery/status reads produce an explicit
+status-unavailable message, never provider error prose or a healthy result.
+
+Validation: 832 SDK tests pass (one existing skip), 22 focused result/UI tests
+pass, and Antfarm typecheck/production build pass. Native Chrome inspection of the
+actual zero-hit renderer with a synthetic loopback API verified withdrawn,
+reconnect/owner/deadline, healthy/no-warning and failed-read states. The temporary
+preview tab and servers were closed. No tenant, credential or live deployment was
+used in this browser qualification.
+
+Native standalone diagnostic transport, matching hosted releases/deployment and
+the live incident/reliability matrix remain open. This is not an M2 milestone exit.

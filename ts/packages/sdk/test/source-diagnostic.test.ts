@@ -63,3 +63,41 @@ describe("source diagnostics", () => {
     await expect(client.sourceDiagnostic("docs", id)).rejects.toThrow("exceeded");
   });
 });
+
+describe("diagnostic discovery", () => {
+  it("follows all visible pages without truncation", async () => {
+    const first = Array.from(
+      { length: 50 },
+      (_, i) => `11111111-1111-4111-8111-${(i + 1).toString(16).padStart(12, "0")}`
+    );
+    const last = "22222222-2222-4222-8222-222222222222";
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ source_ids: first, next_after: first[49] }))
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ source_ids: [last] })));
+    vi.stubGlobal("fetch", fetcher);
+    const client = new AntflyClient({ baseUrl: "/cloud/v1/instance/db/v1" });
+    expect(await client.sourceDiagnosticIDs("docs")).toEqual([...first, last]);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      "/cloud/v1/instance/db/v1/tables/docs/source-status",
+      `/cloud/v1/instance/db/v1/tables/docs/source-status?after=${first[49]}`,
+    ]);
+  });
+  it.each([
+    { source_ids: [], next_after: id },
+    { source_ids: [id, id] },
+    { source_ids: ["not-a-source"] },
+    { source_ids: [id], next_after: "private-cursor" },
+  ])("rejects invalid or non-progressing pages", async (page) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(page))));
+    await expect(
+      new AntflyClient({ baseUrl: "/db/v1" }).sourceDiagnosticIDs("docs")
+    ).rejects.toThrow(/invalid/);
+  });
+  it("returns an explicitly empty discovery as empty", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response('{"source_ids":[]}')));
+    expect(await new AntflyClient({ baseUrl: "/db/v1" }).sourceDiagnosticIDs("docs")).toEqual([]);
+  });
+});

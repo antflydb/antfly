@@ -735,6 +735,45 @@ export class AntflyClient {
     this.client = this.buildClient();
   }
 
+  /** Discover currently visible Microsoft sources, including withdrawn publications. */
+  async sourceDiagnosticIDs(table: string, options?: WriteOptions): Promise<string[]> {
+    const ids: string[] = [];
+    let after = "";
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    while (true) {
+      const result = await this.requestBoundedJSON<{ source_ids: string[]; next_after?: string }>(
+        `/db/v1/tables/${encodeURIComponent(table)}/source-status${after ? `?after=${encodeURIComponent(after)}` : ""}`,
+        undefined,
+        { ...options, maxResponseBytes: 16384 },
+        "Source discovery failed",
+        "Source discovery request failed",
+        false,
+        undefined,
+        "error",
+        "GET",
+        "same-origin"
+      );
+      const page = result.data;
+      if (!page || !Array.isArray(page.source_ids) || page.source_ids.length > 50)
+        throw new Error("Source discovery response is invalid");
+      let previous = after;
+      for (const id of page.source_ids) {
+        if (typeof id !== "string" || !uuid.test(id) || id <= previous)
+          throw new Error("Source discovery response is invalid");
+        previous = id;
+      }
+      ids.push(...page.source_ids);
+      if (page.next_after === undefined || page.next_after === "") return ids;
+      if (
+        typeof page.next_after !== "string" ||
+        page.source_ids.length !== 50 ||
+        page.next_after !== previous
+      )
+        throw new Error("Source discovery cursor is invalid");
+      after = page.next_after;
+    }
+  }
+
   /** Read current Cloud diagnostics under the same table/source audience as search. */
   async sourceDiagnostic(
     table: string,

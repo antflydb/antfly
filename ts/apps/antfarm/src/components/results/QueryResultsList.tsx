@@ -172,6 +172,7 @@ const QueryResultsList: React.FC<QueryResultsListProps> = ({
   if (!result.hits?.hits || result.hits.hits.length === 0) {
     return (
       <div className={className}>
+        {tableName && <SourceStatusWarnings table={tableName} />}
         <div className="text-center py-12 text-muted-foreground">
           <p>No results found</p>
         </div>
@@ -197,7 +198,7 @@ const QueryResultsList: React.FC<QueryResultsListProps> = ({
         queryTime={result.took}
       />
 
-      {tableName && <SourceStatusWarnings table={tableName} hits={result.hits?.hits || []} />}
+      {tableName && <SourceStatusWarnings table={tableName} />}
 
       {/* Content */}
       <div className="mt-4">
