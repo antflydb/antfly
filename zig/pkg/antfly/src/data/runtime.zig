@@ -3024,6 +3024,7 @@ pub const HealthSource = struct {
             http_server.requestStats()
         else
             antfly.public_api.ApiHttpServer.RequestStats{};
+        if (api_request_stats.pgwire) |pool| try pool.writePrometheus(writer);
         const inference_admission_stats = if (self.data_server.http_server) |*http_server|
             http_server.inferenceAdmissionStats()
         else

@@ -2320,6 +2320,12 @@ pub const PgwireConfig = struct {
     bind_host: ?[]const u8 = null,
     bind_port: ?i64 = null,
     max_connections: ?i64 = null,
+    /// Concurrent SQL transaction slots per pgwire listener, capped by max_connections.
+    max_transactions: ?i64 = null,
+    /// Maximum clients queued for a transaction slot on this listener. Zero rejects excess work immediately.
+    max_transaction_waiters: ?i64 = null,
+    /// Maximum time in milliseconds to wait for a transaction slot, also bounded by the statement timeout.
+    transaction_wait_timeout_ms: ?i64 = null,
     /// Acknowledges that a TLS proxy or authenticated private transport protects a non-loopback listener. Does not enable native TLS.
     externally_protected_transport: ?bool = null,
     /// Enables logical replication for the named Antfly publication on installations with retained history and qualified spool storage.
@@ -2333,6 +2339,9 @@ pub const PgwireConfig = struct {
         .{ "bind_host", "bind_host", true },
         .{ "bind_port", "bind_port", true },
         .{ "max_connections", "max_connections", true },
+        .{ "max_transactions", "max_transactions", true },
+        .{ "max_transaction_waiters", "max_transaction_waiters", true },
+        .{ "transaction_wait_timeout_ms", "transaction_wait_timeout_ms", true },
         .{ "externally_protected_transport", "externally_protected_transport", true },
         .{ "replication_publication", "replication_publication", true },
         .{ "replication_spool", "replication_spool", true },
@@ -2362,6 +2371,18 @@ pub const PgwireConfig = struct {
         }
         if (self.max_connections) |value| {
             try jw.objectField("max_connections");
+            try jw.write(value);
+        }
+        if (self.max_transactions) |value| {
+            try jw.objectField("max_transactions");
+            try jw.write(value);
+        }
+        if (self.max_transaction_waiters) |value| {
+            try jw.objectField("max_transaction_waiters");
+            try jw.write(value);
+        }
+        if (self.transaction_wait_timeout_ms) |value| {
+            try jw.objectField("transaction_wait_timeout_ms");
             try jw.write(value);
         }
         if (self.externally_protected_transport) |value| {

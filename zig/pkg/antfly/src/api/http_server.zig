@@ -4527,6 +4527,7 @@ pub const ApiHttpServer = struct {
     lake_navigation_warming: @import("lake_index_navigation_warming.zig").Cache = .{},
     lake_owned_cut_jobs: @import("lake_owned_cut_jobs.zig").Cache = .{},
     lake_query_admission: @import("lake_query_gc.zig").AdmissionCache = .{},
+    pgwire_mutex: std.Io.Mutex = .init,
     pgwire_listener: ?*@import("sql/transport/pgwire.zig").Listener = null,
     embedding_provider_runtime: managed_embedder.ProviderRuntime,
     incoming_graph_routes: distributed_graph.IncomingSourceGroupCache,
@@ -4538,6 +4539,7 @@ pub const ApiHttpServer = struct {
         query_embedding_cache: query_embedding_cache.Stats = .{},
         lake_range_cache: @import("antfly_local_sources").serverless_query_lake_serving_cache.Cache.Stats = .{},
         lake_disk_cache: ?@import("antfly_local_sources").serverless_query_lake_parquet_rowgroup.PersistentObjectRangeCacheStats = null,
+        pgwire: ?@import("../pgwire/server.zig").Server.Stats = null,
         lake_query: @import("lake_query_metrics.zig").Stats = .{},
         lake_navigation_warming: @import("lake_index_navigation_warming.zig").Stats = .{},
         incoming_graph_routes: distributed_graph.IncomingSourceGroupCache.Stats = .{},
@@ -4843,6 +4845,12 @@ pub const ApiHttpServer = struct {
         return configuredApiNetworkIo(self.cfg) orelse fallback;
     }
 
+    fn pgwireStats(self: *ApiHttpServer) ?@import("../pgwire/server.zig").Server.Stats {
+        self.pgwire_mutex.lockUncancelable(self.embedding_provider_runtime.io);
+        defer self.pgwire_mutex.unlock(self.embedding_provider_runtime.io);
+        return if (self.pgwire_listener) |listener| listener.server.stats() else null;
+    }
+
     pub fn requestStats(self: *ApiHttpServer) RequestStats {
         const request_count = self.request_count.load(.monotonic);
         const first_request_started_at_ns = self.first_request_started_at_ns.load(.monotonic);
@@ -4856,6 +4864,7 @@ pub const ApiHttpServer = struct {
             .query_embedding_cache = self.query_embedding_cache.stats(self.inferenceCacheBudget()),
             .lake_range_cache = self.lake_read_cache.snapshot(),
             .lake_disk_cache = self.lake_read_cache.persistentStats(),
+            .pgwire = self.pgwireStats(),
             .lake_query = self.lake_query_metrics.snapshot(),
             .lake_navigation_warming = self.lake_navigation_warming.snapshot(),
             .incoming_graph_routes = self.incoming_graph_routes.stats(),
@@ -5367,8 +5376,13 @@ pub const ApiHttpServer = struct {
     /// Invoked after ingress and its request borrowers have joined, while the
     /// catalog, transport, session store and native owners can still advance.
     fn stopPgwireIngress(self: *ApiHttpServer) void {
-        const listener = self.pgwire_listener orelse return;
-        self.pgwire_listener = null;
+        const listener = blk: {
+            self.pgwire_mutex.lockUncancelable(self.embedding_provider_runtime.io);
+            defer self.pgwire_mutex.unlock(self.embedding_provider_runtime.io);
+            const listener = self.pgwire_listener orelse return;
+            self.pgwire_listener = null;
+            break :blk listener;
+        };
         // Listener.deinit cancels and joins accept and connection tasks before
         // freeing Adapter callbacks; sessions/backend owners are still live.
         listener.deinit();
@@ -5907,6 +5921,8 @@ pub const ApiHttpServer = struct {
     /// Trusted bootstrap may select a Linux Unix-domain endpoint before
     /// opening the listener. The caller retains ownership of policy and key.
     pub fn startPgwireWithSelinux(self: *ApiHttpServer, endpoint: ?@import("../pgwire/server.zig").SelinuxEndpoint) !void {
+        self.pgwire_mutex.lockUncancelable(self.embedding_provider_runtime.io);
+        defer self.pgwire_mutex.unlock(self.embedding_provider_runtime.io);
         if (self.pgwire_listener != null) {
             if (endpoint != null) return error.InvalidPgwireConfig;
             return;

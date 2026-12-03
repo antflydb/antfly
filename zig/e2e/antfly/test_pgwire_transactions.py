@@ -16,9 +16,12 @@
 """Transaction ownership through the authenticated PostgreSQL listener."""
 
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import conftest as harness
 import pytest
+import requests
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -224,5 +227,114 @@ def test_pgwire_rejections_preserve_feature_cause():
             assert "antfly_search" in str(rejected.value)
             assert "REST" in str(rejected.value)
             assert conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_pgwire_transaction_pool(storage_engine):
+    psycopg = pytest.importorskip("psycopg")
+    server = harness.StandaloneAntflyServer(
+        harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        ),
+        "127.0.0.1",
+        0,
+        storage_engine=storage_engine,
+        metrics=True,
+        pgwire_options={
+            "max_transactions": 1,
+            "max_transaction_waiters": 1,
+            "transaction_wait_timeout_ms": 3000,
+        },
+    )
+
+    def connect():
+        return psycopg.connect(
+            host="127.0.0.1",
+            port=server.pgwire_port,
+            dbname="default",
+            user="admin",
+            password=harness.AUTH_BOOTSTRAP_PASSWORD,
+            sslmode="disable",
+            autocommit=True,
+        )
+
+    def wait_for(**expected):
+        deadline = time.monotonic() + 5
+        while True:
+            response = requests.get(f"{server.health_url}/metrics", timeout=2)
+            response.raise_for_status()
+            metrics = dict(
+                line.split()
+                for line in response.text.splitlines()
+                if line.startswith("antfly_pgwire_")
+            )
+            if all(
+                metrics.get(f"antfly_pgwire_{key}") == str(value)
+                for key, value in expected.items()
+            ):
+                return
+            assert time.monotonic() < deadline, (metrics, expected)
+            time.sleep(0.01)
+
+    try:
+        with (
+            connect() as owner,
+            connect() as next_client,
+            connect() as extra,
+            ThreadPoolExecutor(1) as worker,
+        ):
+            wait_for(
+                connected_clients=3, transaction_capacity=1, transaction_slots_in_use=0
+            )
+            owner.execute("SET application_name = 'owner'")
+            owner.execute("PREPARE owned_plan AS SELECT 42")
+            for boundary in ("COMMIT", "ROLLBACK"):
+                owner.execute("BEGIN")
+                owner.execute("SAVEPOINT hold")
+                owner.execute("ROLLBACK TO hold")
+                pending = worker.submit(next_client.execute, "BEGIN")
+                wait_for(transaction_waiters=1, open_transactions=1)
+                with pytest.raises(
+                    psycopg.Error, match="wait queue is full"
+                ) as rejected:
+                    extra.execute("BEGIN")
+                assert rejected.value.sqlstate == "53300"
+                owner.execute(boundary)
+                pending.result(timeout=5)
+                next_client.execute("COMMIT")
+                assert owner.execute("SHOW application_name").fetchone() == ("owner",)
+                assert owner.execute("EXECUTE owned_plan").fetchone() == (42,)
+                assert next_client.execute("SHOW application_name").fetchone() != (
+                    "owner",
+                )
+
+            owner.execute("BEGIN")
+            with pytest.raises(psycopg.Error):
+                owner.execute("SELECT * FROM missing_pool_test_table")
+            pending = worker.submit(next_client.execute, "BEGIN")
+            wait_for(transaction_waiters=1, open_transactions=1)
+            next_client.cancel()
+            with pytest.raises(psycopg.errors.QueryCanceled):
+                pending.result(timeout=5)
+            wait_for(transaction_waiters=0, transaction_slots_in_use=1)
+            with pytest.raises(
+                psycopg.errors.QueryCanceled, match="waiting for a pgwire listener"
+            ):
+                next_client.execute("BEGIN")
+            pending = worker.submit(next_client.execute, "BEGIN")
+            wait_for(transaction_waiters=1)
+            owner.close()
+            pending.result(timeout=5)
+            next_client.execute("ROLLBACK")
+            wait_for(
+                connected_clients=2,
+                transaction_slots_in_use=0,
+                transaction_waiters=0,
+                transaction_rejections_total=2,
+                transaction_wait_timeouts_total=1,
+            )
     finally:
         server.stop()

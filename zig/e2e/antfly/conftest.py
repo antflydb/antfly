@@ -899,7 +899,7 @@ def _e2e_backup_connections() -> dict:
 
 
 def _write_remote_content_e2e_config(
-    root: Path, *, pgwire_port: int | None = None
+    root: Path, *, pgwire_port: int | None = None, pgwire_options: dict | None = None
 ) -> Path:
     config_path = root / "antfly-e2e.json"
     config_path.write_text(
@@ -910,6 +910,7 @@ def _write_remote_content_e2e_config(
                 **(
                     {
                         "pgwire": {
+                            **(pgwire_options or {}),
                             "enabled": True,
                             "bind_host": "127.0.0.1",
                             "bind_port": pgwire_port,
@@ -1486,6 +1487,7 @@ class StandaloneAntflyServer:
         port: int,
         *,
         pgwire: bool = False,
+        pgwire_options: dict | None = None,
         metrics: bool = False,
         api_root: str | None = None,
         config_path: Path | None = None,
@@ -1508,7 +1510,11 @@ class StandaloneAntflyServer:
             setup.callback(self.port_reservations.close)
             port = self.port_reservations.reserve_requested(port)
             self.port = port
-            self.pgwire_port = self.port_reservations.reserve() if pgwire else None
+            self.pgwire_port = (
+                self.port_reservations.reserve()
+                if pgwire or pgwire_options is not None
+                else None
+            )
             self.health_port = self.port_reservations.reserve() if metrics else None
             self.health_url = f"http://{host}:{self.health_port}" if metrics else None
             self.url = f"http://{host}:{port}"
@@ -1520,6 +1526,16 @@ class StandaloneAntflyServer:
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
+            if pgwire_options is not None:
+                if config_path is not None:
+                    raise ValueError(
+                        "pgwire_options and config_path both supply the listener configuration"
+                    )
+                self.config_path = _write_remote_content_e2e_config(
+                    self.root,
+                    pgwire_port=self.pgwire_port,
+                    pgwire_options=pgwire_options,
+                )
             require_standalone_storage_headroom(self.root)
             self.replica_root = self.root / "replicas"
             self.log_path = self.root / "server.log"
