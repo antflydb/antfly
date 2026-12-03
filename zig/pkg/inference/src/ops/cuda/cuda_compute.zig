@@ -35617,7 +35617,7 @@ test "CUDA decoder attention assigned scratch cannot alias its inputs or output"
 /// change the logical visibility of either a neighbor's pages or an older token.
 pub const VerifiedPairPages = struct {
     const program = @import("paged_attention_bf16.zig");
-    const max_lanes = 16;
+    const max_lanes = @import("paged_attention_bf16.zig").max_verified_pair_pages;
     const heads = 8;
     const kv_heads = 2;
     const dim = 256;

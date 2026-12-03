@@ -83,7 +83,7 @@ pub const Decoder = struct {
         if (self.verified_attention_per_page == 0 or decode_rows < 2) return ordinary;
         // Both positions are live together. Wider epochs can still form a
         // claim of at most max_pages and must preserve that peak.
-        const pair_rows = 2 * @min(decode_rows, @import("../ops/cuda/recurrent_device_policy.zig").VerifiedGreedyPair.max_pages);
+        const pair_rows = 2 * @min(decode_rows, @import("../ops/cuda/paged_attention_bf16.zig").max_verified_pair_pages);
         const physical_rows = if (self.bucket_query_rows != 0) EagerGemmRows.physical(pair_rows) else pair_rows;
         const head_bytes = try std.math.mul(usize, self.head, physical_rows);
         const attention_bytes = try std.math.mul(usize, self.verified_attention_per_page, pair_rows / 2);

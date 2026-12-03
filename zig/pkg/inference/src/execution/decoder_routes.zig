@@ -73,6 +73,14 @@ pub fn supportsSpeculativeTargetVerification(
         !gemma4_runtime.isQualifiedA4bArchitecture(target_config);
 }
 
+pub fn cudaVerifiedGreedyPairEnabled(config: gpt_mod.Config) bool {
+    return platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR") and
+        config.hasQwen35VisionArchitectureContract() and config.qwen35_device_only_state and
+        config.hidden_size == 1024 and config.vocab_size == 248320 and config.num_attention_heads == 8 and
+        config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.sliding_window == 0 and
+        @import("../ops/cuda/gated_delta.zig").packetGeometrySupported(config.qwen35_linear_num_key_heads, config.qwen35_linear_num_value_heads, config.qwen35_linear_key_head_dim, config.qwen35_linear_value_head_dim, config.qwen35_linear_conv_kernel_dim);
+}
+
 pub fn shouldUseCudaPendingTokenReadback(
     backend_kind: ops.BackendKind,
     enabled: bool,

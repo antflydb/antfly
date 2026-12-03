@@ -585,10 +585,9 @@ pub const Executor = struct {
         input_ids: []const i64,
     ) !?StepForwardResult {
         if (comptime !build_options.enable_cuda) return null;
-        const policy = @import("../ops/cuda/recurrent_device_policy.zig").VerifiedGreedyPair;
-        const capacity = policy.max_pages;
+        const capacity = @import("../ops/cuda/paged_attention_bf16.zig").max_verified_pair_pages;
         const cfg = self.context.gpt_config.*;
-        if (!policy.enabled(cfg) or !self.gpu_token_burst_lighton_decode or self.access.mutex == null or
+        if (!@import("decoder_routes.zig").cudaVerifiedGreedyPairEnabled(cfg) or !self.gpu_token_burst_lighton_decode or self.access.mutex == null or
             self.claimed_execution_scope == null or self.lighton_cuda_execution_id == 0 or
             claimed.len < 2 or claimed.len > capacity or greedyDecodeSteps(claimed, 2) != 2) return null;
         const cb = self.context.cb;

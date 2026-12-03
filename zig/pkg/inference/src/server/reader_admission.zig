@@ -156,7 +156,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
             else
                 transient_decoder.backend_scratch_bytes;
             const verify_pair = self.backend == .cuda and self.decoder_rows >= 2 and
-                @import("../ops/cuda/recurrent_device_policy.zig").VerifiedGreedyPair.enabled(cfg);
+                decoder_routes.cudaVerifiedGreedyPairEnabled(cfg);
             var retained_decoder = transient_decoder;
             if (self.share_decoder_scratch) {
                 // A single GPU gate owns prefill and decode. Their frame

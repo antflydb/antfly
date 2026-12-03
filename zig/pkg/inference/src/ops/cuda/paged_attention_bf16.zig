@@ -18,6 +18,7 @@ const context = @import("context.zig");
 const driver = @import("driver.zig");
 
 pub const max_packet_rows = @import("../kernel_geometry.zig").cuda_paged_decode_packet_rows;
+pub const max_verified_pair_pages = 16;
 pub const max_blocks = 4096;
 // Native decoder KV pages contain 16 tokens. The packet bounds aggregate
 // table ownership; individual request/context ceilings remain independent.
