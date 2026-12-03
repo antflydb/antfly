@@ -2746,6 +2746,7 @@ pub const KernelModule = struct {
     gqa_attention_decode_f16_warp_stage1_f32: driver_mod.CUfunction = null,
     f16_gqa_warp_split_enabled: bool = false,
     f16_mqa_warp_split_enabled: bool = false,
+    f16_gqa16_warp_split_enabled: bool = false,
     f16_warp_split_used: bool = false,
     gqa_attention_decode_turboquant_split_stage1_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_turbo3_split_stage1_f32: driver_mod.CUfunction = null,
@@ -5992,7 +5993,9 @@ pub const KernelModule = struct {
         var arguments = try quantArgmaxArguments(true, partial_values, partial_indices, input_q8_1, weight_raw, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
         var stage1_params = launch_abi.fieldsFor("Q8_QUANT_ARGMAX", &arguments);
         const stage1_threads: usize = if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
-        try launchBlocks(stage1, ctx, partial_count, stage1_threads, &stage1_params);
+        const stage_head_tile = use_a4b_stage1 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and weight_raw.ptr % 16 == 0;
+        const shared_bytes = if (stage_head_tile) q6_k_col_tile8 * row_blocks * q6_k_block_bytes else 0;
+        try launchBlocksShared(stage1, ctx, partial_count, stage1_threads, shared_bytes, &stage1_params);
         if (prefetch != null) self.noteE4bPrefetchLaunch(.head);
 
         var dst_ptr = dst.ptr;
@@ -7401,7 +7404,11 @@ pub const KernelModule = struct {
         try checkRawBytes(route_ids, try checkedTensorElements(routes, @sizeOf(u32)));
         var arguments: launch_abi.ArgumentsFor("GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32") = .{ .dst = dst.ptr, .q8_input = q8_input.ptr, .gate_base = gate.ptr, .up_base = up.ptr, .route_ids = route_ids.ptr, .gate_expert_stride = gate_expert_stride, .up_expert_stride = up_expert_stride, .rows = try toU32(rows), .top_k = try toU32(top_k), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim), .activation = activation };
         var params = launch_abi.fieldsFor("GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32", &arguments);
-        try launchBlocks(function, ctx, try checkedTensorElements(routes, (out_dim + 3) / 4), 256, &params);
+        const tiles = (out_dim + 3) / 4;
+        if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and rows >= 29 and in_dim == 2816 and out_dim == 704) {
+            return launch2d(function, ctx, routes, tiles, 256, &params);
+        }
+        try launchBlocks(function, ctx, try checkedTensorElements(routes, tiles), 256, &params);
     }
 
     pub fn launchGemma4A4BDownRowsQ4_0Q8_1F32(
@@ -7426,7 +7433,11 @@ pub const KernelModule = struct {
         try checkRawBytes(route_ids, try checkedTensorElements(routes, @sizeOf(u32)));
         var arguments: launch_abi.ArgumentsFor("GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32") = .{ .expert_output = dst.ptr, .q8_activated = q8_input.ptr, .down_base = down.ptr, .route_ids = route_ids.ptr, .down_expert_stride = down_expert_stride, .rows = try toU32(rows), .top_k = try toU32(top_k), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim) };
         var params = launch_abi.fieldsFor("GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32", &arguments);
-        try launch2d(function, ctx, (out_dim + 7) / 8, routes, 128, &params);
+        const tiles = (out_dim + 7) / 8;
+        if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and rows >= 29 and in_dim == 704 and out_dim == 2816) {
+            return launch3d(function, ctx, routes, 1, tiles, 128, &params);
+        }
+        try launch2d(function, ctx, tiles, routes, 128, &params);
     }
 
     pub fn launchGemma4A4BDownRowsQ4_0Q8_1F32Compact(
@@ -10694,15 +10705,19 @@ pub const KernelModule = struct {
     }
 
     pub fn f16WarpSplitSelected(self: *const KernelModule, num_heads: usize, num_kv_heads: usize, head_dim: usize, format: u32, value_format: u32) bool {
-        const enabled = switch (num_kv_heads) {
-            1 => self.f16_mqa_warp_split_enabled,
-            2 => self.f16_gqa_warp_split_enabled,
+        const enabled = switch (num_heads) {
+            8 => switch (num_kv_heads) {
+                1 => self.f16_mqa_warp_split_enabled,
+                2 => self.f16_gqa_warp_split_enabled,
+                else => false,
+            },
+            16 => self.f16_gqa16_warp_split_enabled and
+                ((num_kv_heads == 8 and head_dim == 256) or (num_kv_heads == 2 and head_dim == 512)),
             else => false,
         };
         return enabled and self.gqa_attention_decode_f16_warp_stage1_f32 != null and
             self.gqa_attention_decode_turboquant_split_stage2_f32 != null and
-            num_heads == 8 and (head_dim == 256 or head_dim == 512) and
-            format == 2 and value_format == 2;
+            (head_dim == 256 or head_dim == 512) and format == 2 and value_format == 2;
     }
 
     pub fn turbo3SplitDecodeEligible(self: *const KernelModule, num_kv_heads: usize, head_dim: usize, key_row_bytes: usize, base_key_row_bytes: ?usize) bool {
@@ -23618,6 +23633,12 @@ test "F16 warp split decode admits only independently enabled head groups" {
     module.f16_mqa_warp_split_enabled = false;
     module.gqa_attention_decode_f16_warp_stage1_f32 = @ptrFromInt(1);
     module.gqa_attention_decode_turboquant_split_stage2_f32 = @ptrFromInt(1);
+    module.f16_gqa16_warp_split_enabled = false;
+    try std.testing.expect(!module.f16WarpSplitSelected(16, 8, 256, 2, 2));
+    module.f16_gqa16_warp_split_enabled = true;
+    try std.testing.expect(module.f16WarpSplitSelected(16, 8, 256, 2, 2));
+    try std.testing.expect(module.f16WarpSplitSelected(16, 2, 512, 2, 2));
+    try std.testing.expect(!module.f16WarpSplitSelected(16, 2, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(8, 2, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(8, 2, 512, 2, 2));
     try std.testing.expect(!module.f16WarpSplitSelected(8, 1, 256, 2, 2));

@@ -464,6 +464,8 @@ fn applyGlinerLabelTokenIds(allocator: std.mem.Allocator, model_path: []const u8
 
 pub fn detectArchitectureFromGguf(allocator: std.mem.Allocator, gguf_path: []const u8) !?ArchConfig {
     const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, gguf_path);
+    // Architecture discovery borrows the checkpoint before the weight owner opens it.
+    store.tensorStore().preserveFileCacheOnDeinit();
     defer store.tensorStore().deinit();
 
     const file = store.tensorStore().ggufFile() orelse return null;

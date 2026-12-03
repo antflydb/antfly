@@ -186,6 +186,9 @@ pub fn tokenizerLoadAdmissionPlanWithArtifacts(
     if (man.gguf_path) |path| {
         if (artifacts) |source| try source.verifyPath(path);
         var region = try c_file.MmapRegion.init(allocator, path);
+        // Tokenizer admission reads the header just before model loading.
+        // Closing this view must preserve the checkpoint payload cache.
+        region.preserveFileCacheOnDeinit();
         defer region.deinit();
         const encoded = try gguf_format.encodedMetadataBytesWithPrefix(
             region.data,

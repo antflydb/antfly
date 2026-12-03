@@ -17,12 +17,14 @@
 extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
     const unsigned int cols = 4u;
     const unsigned int tiles = (out_dim + cols - 1u) / cols;
-    const unsigned int route = blockIdx.x / tiles;
+    // During prefill, consecutive blocks reuse an output tile across routes.
+    const bool tile_major = gridDim.y > 1u;
+    const unsigned int route = tile_major ? blockIdx.x : blockIdx.x / tiles;
     const unsigned int route_count = rows * top_k;
     if (route >= route_count) return;
     const unsigned int row = route / top_k;
     const unsigned int expert = route_ids[route];
-    const unsigned int col_tile = (blockIdx.x - route * tiles) * cols;
+    const unsigned int col_tile = (tile_major ? blockIdx.y : blockIdx.x - route * tiles) * cols;
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid & 31u;
     const unsigned int warp = tid >> 5u;
@@ -60,8 +62,9 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_
 // native-program:entry termite_gemma4_a4b_q4_0_down_rows_q8_1_f32
 extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
     const unsigned int cols = 8u;
-    const unsigned int col_tile = blockIdx.x * cols;
-    const unsigned int route = blockIdx.y;
+    const bool tile_major = gridDim.z > 1u;
+    const unsigned int col_tile = (tile_major ? blockIdx.z : blockIdx.x) * cols;
+    const unsigned int route = tile_major ? blockIdx.x : blockIdx.y;
     const unsigned int route_count = rows * top_k;
     if (route >= route_count) return;
     const unsigned int expert = route_ids[route];

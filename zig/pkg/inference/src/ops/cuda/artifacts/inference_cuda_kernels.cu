@@ -10606,12 +10606,14 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
 extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
     const unsigned int cols = 4u;
     const unsigned int tiles = (out_dim + cols - 1u) / cols;
-    const unsigned int route = blockIdx.x / tiles;
+    // During prefill, consecutive blocks reuse an output tile across routes.
+    const bool tile_major = gridDim.y > 1u;
+    const unsigned int route = tile_major ? blockIdx.x : blockIdx.x / tiles;
     const unsigned int route_count = rows * top_k;
     if (route >= route_count) return;
     const unsigned int row = route / top_k;
     const unsigned int expert = route_ids[route];
-    const unsigned int col_tile = (blockIdx.x - route * tiles) * cols;
+    const unsigned int col_tile = (tile_major ? blockIdx.y : blockIdx.x - route * tiles) * cols;
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid & 31u;
     const unsigned int warp = tid >> 5u;
@@ -10669,8 +10671,9 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_
 // tile-codegen:begin expert.projection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
     const unsigned int cols = 8u;
-    const unsigned int col_tile = blockIdx.x * cols;
-    const unsigned int route = blockIdx.y;
+    const bool tile_major = gridDim.z > 1u;
+    const unsigned int col_tile = (tile_major ? blockIdx.z : blockIdx.x) * cols;
+    const unsigned int route = tile_major ? blockIdx.x : blockIdx.y;
     const unsigned int route_count = rows * top_k;
     if (route >= route_count) return;
     const unsigned int expert = route_ids[route];
@@ -12282,6 +12285,23 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
 #pragma unroll
     for (unsigned int c = 0u; c < cols; ++c) acc[c] = 0.0f;
 
+    // A GB10 launch can stage eight consecutive Q6_K rows with coalesced loads.
+    // Other launches read the same tile directly from device memory.
+    constexpr unsigned int tile_bytes = 8u * 11u * 210u;
+    extern __shared__ __align__(16) unsigned char staged_weights[];
+    const unsigned char* tile_weights = weight + (size_t)global_tile * tile_bytes;
+    unsigned int shared_bytes;
+    asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(shared_bytes));
+    if (shared_bytes == tile_bytes) {
+        const uint4* source = reinterpret_cast<const uint4*>(tile_weights);
+        uint4* destination = reinterpret_cast<uint4*>(staged_weights);
+        for (unsigned int i = tid; i < tile_bytes / sizeof(uint4); i += blockDim.x) {
+            destination[i] = source[i];
+        }
+        __syncthreads();
+        tile_weights = staged_weights;
+    }
+
     if (tid < 176u) {
         const unsigned int block = tid >> 4u;
         const unsigned int sub = tid & 15u;
@@ -12296,7 +12316,7 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
         const int q8_pack3 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
 #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
-            const unsigned char* bp = weight + ((size_t)(col_tile + c) * row_blocks + block) * 210u;
+            const unsigned char* bp = tile_weights + ((size_t)c * row_blocks + block) * 210u;
             const int sumi = termite_q6k_q8_1_dot16_exact_2816(
                 bp,
                 sub,
