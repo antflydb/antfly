@@ -4157,6 +4157,7 @@ pub fn storageOwnerReconcile(
         .repair_terminal = @intCast(reconciled.repair_terminal),
         .repair_paused = @intCast(reconciled.repair_paused),
         .repair_busy = @intCast(reconciled.repair_busy),
+        .repair_continuation = @intFromBool(reconciled.repair_continuation),
         .repair_disk_waits = @intCast(reconciled.repair_disk_waits),
         .next_retry_at_ms = reconciled.next_retry_at_ms,
         .restore_repair_attempted = @intCast(reconciled.restore_repair_attempted),

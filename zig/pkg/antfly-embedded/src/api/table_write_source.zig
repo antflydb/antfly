@@ -54,6 +54,7 @@ pub const LocalStructuralReconcileResult = struct {
     repair_paused: u64 = 0,
     repair_busy: u64 = 0,
     repair_disk_waits: u64 = 0,
+    repair_continuation: bool = false,
     next_retry_at_ms: u64 = 0,
     restore_repair_attempted: u64 = 0,
     restore_repair_progressed: u64 = 0,

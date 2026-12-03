@@ -184,6 +184,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.derived.index_repair_state",
             "db dense shadow activation rejects surplus candidate coverage",
             "db paused dense repair resumes its durable candidate after restart",
+            "db dense repair durably yields and resumes",
+            "db full text repair yields resumes after reopen",
+            "index repair resumes promptly only for runnable material progress",
+            "storage owner reports a resumable full text repair page",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

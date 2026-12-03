@@ -559,7 +559,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
     return &Holder.fields;
 }
 /// Version 43 adds extraction reprocess acceptance, status, and publication fencing.
-pub const descriptor_version: u32 = 43;
+/// Version 44 carries checkpointed repair progress across the storage engine.
+pub const descriptor_version: u32 = 44;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
