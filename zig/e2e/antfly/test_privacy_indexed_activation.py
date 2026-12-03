@@ -28,6 +28,53 @@ from helpers import start_http_server, wait_until
 from requests.exceptions import ReadTimeout
 
 
+EMAIL_DOMAIN = re.compile(r"[\w.-]+\.[A-Za-z]+")
+
+
+def email_entities(text):
+    entities = []
+    end = byte_end = 0
+    for at_match in re.finditer("@", text):
+        at = at_match.start()
+        start = at
+        while start > end and (text[start - 1].isalnum() or text[start - 1] in "_.+-"):
+            start -= 1
+        if start == at:
+            continue
+        # Match the domain only at this delimiter. Adjacent domains cannot overlap.
+        domain = EMAIL_DOMAIN.match(text, at + 1)
+        if domain is None:
+            continue
+        address = text[start : domain.end()]
+        byte_start = byte_end + len(text[end:start].encode())
+        byte_end = byte_start + len(address.encode())
+        end = domain.end()
+        entities.append(
+            {
+                "label": "email",
+                "text": address,
+                "start": byte_start,
+                "end": byte_end,
+                "score": 1.0,
+            }
+        )
+    return entities
+
+
+def test_fixture_email_offsets():
+    text = "Éva é.va+tag@example.invalid, then tim@docs.example.org."
+    raw = text.encode()
+    entities = email_entities(text)
+    assert [row["text"] for row in entities] == [
+        "é.va+tag@example.invalid",
+        "tim@docs.example.org",
+    ]
+    assert [raw[row["start"] : row["end"]].decode() for row in entities] == [
+        row["text"] for row in entities
+    ]
+    assert email_entities("missing@domain and @example.org") == []
+
+
 @pytest.fixture
 def privacy_provider(request):
     native = request.param if hasattr(request, "param") else False
@@ -228,18 +275,7 @@ def privacy_provider(request):
                 calls["extract"].append(text)
                 result = {
                     "offset_unit": "utf8_bytes",
-                    "entities": [
-                        {
-                            "label": "email",
-                            "text": match.group(),
-                            "start": len(text[: match.start()].encode()),
-                            "end": len(text[: match.end()].encode()),
-                            "score": 1.0,
-                        }
-                        for match in re.finditer(
-                            r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]+", text
-                        )
-                    ],
+                    "entities": email_entities(text),
                 }
                 if "id" in item:
                     result["id"] = item["id"]
