@@ -938,7 +938,9 @@ def _write_remote_content_e2e_config(
 
 
 class AntflyServer:
-    def __init__(self, binary: str, host: str, port: int):
+    def __init__(
+        self, binary: str, host: str, port: int, *, config_path: Path | None = None
+    ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
             setup.callback(self.port_reservations.close)
@@ -950,19 +952,18 @@ class AntflyServer:
             self.log_path = root / "server.log"
             self.log_file = setup.enter_context(self.log_path.open("w"))
             env = os.environ.copy()
-            env.update(
-                {
-                    "ANTFLY_SERVERLESS_ARTIFACTS_URI": f"file://{root / 'artifacts'}",
-                    "ANTFLY_SERVERLESS_MANIFESTS_URI": f"file://{root / 'manifests'}",
-                    "ANTFLY_SERVERLESS_WAL_URI": f"file://{root / 'wal'}",
-                    "ANTFLY_SERVERLESS_PROGRESS_URI": f"file://{root / 'progress'}",
-                    "ANTFLY_SERVERLESS_CATALOG_URI": f"file://{root / 'catalog'}",
-                    "ANTFLY_SERVERLESS_QUERY_CACHE_DIR": str(root / "cache"),
-                }
-            )
+            env["ANTFLY_SERVERLESS_QUERY_CACHE_DIR"] = str(root / "cache")
             command = _serverless_combined_command(
                 binary, host=host, port=port, root=root
             )
+            for lane in ("artifacts", "manifests", "wal", "progress", "catalog"):
+                key = f"ANTFLY_SERVERLESS_{lane.upper()}_URI"
+                if config_path is None:
+                    env[key] = (root / lane).as_uri()
+                else:
+                    env.pop(key, None)
+            if config_path is not None:
+                command.extend(["--config", str(config_path)])
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
         try:
@@ -980,8 +981,8 @@ class AntflyServer:
             self.stop()
             raise
         if not wait_for_server(self.url, processes=[("server", self.proc)]):
-            self.stop()
             out = _read_log_tail(self.log_path)
+            self.stop()
             raise RuntimeError(f"Server failed to start at {self.url}\n{out}")
 
     def debug_logs(self) -> str:

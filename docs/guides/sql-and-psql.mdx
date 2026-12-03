@@ -86,7 +86,7 @@ Tune these fields under `pgwire`:
 
 A full queue returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters.
 
-The limits apply to each Antfly pgwire listener across its databases and users. Multiple application instances, including serverless clients, share the slots on the listener they connect to. With several Antfly listeners, each enforces its own limit. Underlying engines retain their own query and write admission limits. Logical replication connections count toward the connection limit and use their replication owner's stream limits.
+The limits apply to each Antfly pgwire listener across its databases and users. Multiple application instances, including serverless clients, share the slots on the listener they connect to. With several Antfly listeners, each enforces its own limit. In a native serverless SQL deployment, clients connect to the pgwire-enabled API gateway. Query workers retain their own task limits, and adding a gateway adds another listener pool. Underlying engines retain their query and write admission limits. Logical replication connections count toward the connection limit and use their replication owner's stream limits.
 
 ### 2. Connect and Create a Table
 
