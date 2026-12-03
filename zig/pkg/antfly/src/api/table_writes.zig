@@ -32091,7 +32091,7 @@ fn startupCatchUpFromReconcile(result: table_write_source.LocalStructuralReconci
         .index_repair_degraded = result.state == .degraded or result.repair_terminal != 0,
         .index_repair_disk_wait = result.repair_disk_waits != 0,
         .index_repair_retry_at_ms = result.next_retry_at_ms,
-        .index_repair_wake = if (result.repair_continuation and result.state == .repair_pending) .immediate else .empty,
+        .index_repair_wake = if (result.repair_continuation) .immediate else .empty,
     };
 }
 
@@ -32099,6 +32099,9 @@ test "compiled owner preserves runnable repair progress without waking on conten
     const continued = startupCatchUpFromReconcile(.{ .state = .repair_pending, .repair_remaining = 1, .repair_continuation = true });
     try std.testing.expect(continued.made_progress and continued.index_repair_pending and !continued.busy);
     try std.testing.expect(continued.index_repair_wake == .immediate);
+    const mixed = startupCatchUpFromReconcile(.{ .state = .degraded, .repair_remaining = 2, .repair_terminal = 1, .repair_continuation = true });
+    try std.testing.expect(mixed.index_repair_degraded and mixed.index_repair_pending);
+    try std.testing.expect(mixed.index_repair_wake == .immediate);
     const waiting = startupCatchUpFromReconcile(.{ .state = .repair_pending, .repair_attempted = 1, .next_retry_at_ms = 2300 });
     try std.testing.expect(waiting.index_repair_wake == .empty);
     try std.testing.expectEqual(@as(u64, 2300), waiting.index_repair_retry_at_ms);
