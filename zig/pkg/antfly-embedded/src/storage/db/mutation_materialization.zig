@@ -5920,6 +5920,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .policy = @tagName(diagnostics.policy),
                     .extraction_complete = diagnostics.extraction_complete,
                     .semantic_coverage = @tagName(diagnostics.semantic_coverage),
+                    .glyph_mappings = if (diagnostics.glyph_mappings) |counts| .{
+                        .direct = counts.direct,
+                        .fallback = counts.fallback,
+                        .unresolved = counts.unresolved,
+                    } else null,
                     .actual_text_replacements = diagnostics.actual_text_replacements,
                     .outside_page_runs = diagnostics.outside_page_runs,
                     .invisible_runs = diagnostics.invisible_runs,

@@ -128,6 +128,7 @@ pub const NativeTextQualityProvenance = struct {
 };
 
 pub const NativeTextDiagnosticsProvenance = struct {
+    glyph_mappings: ?struct { direct: usize, fallback: usize, unresolved: usize } = null,
     policy: []const u8,
     extraction_complete: bool,
     semantic_coverage: []const u8,

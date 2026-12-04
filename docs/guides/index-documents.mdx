@@ -188,6 +188,17 @@ cross-page replacements and object-reference (`OBJR`) content are reported as
 partial coverage rather than assigned invented page text or geometry.
 Optional null metadata behaves like an omitted value; an empty `/ActualText`
 string intentionally deletes the covered source text.
+`native_text_diagnostics.glyph_mappings` counts encoded characters on the page,
+including text in forms and hidden OCR layers, before layout filtering.
+`direct` counts characters resolved through a ToUnicode map. `fallback`
+counts single-byte characters decoded through an alternate encoding or glyph
+name. `unresolved` counts missing or unusable mappings. Trusted `/ActualText`
+owns the covered glyphs, including intentionally empty replacements, so those
+glyphs are excluded. A null value means this observation is unavailable,
+including for older units and incomplete extraction. These counts help explain
+loss of searchable text. The OCR routing policy continues to use its existing
+quality checks.
+
 `semantic_coverage` is `partial` when unresolved coverage is known, `unknown`
 when extraction is incomplete, or `text_only` otherwise; it never certifies
 headings, tables, chart interpretation, or complete visual understanding.

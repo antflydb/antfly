@@ -78,7 +78,9 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const reader = struct {
             pub const TextExtractionPolicy = enum { source, page, visible };
 
+            pub const GlyphMappings = @import("antfly_pdf").reader.GlyphMappings;
             pub const NativeTextDiagnostics = struct {
+                glyph_mappings: ?GlyphMappings = null,
                 actual_text_replacements: usize = 0,
                 outside_page_runs: usize = 0,
                 invisible_runs: usize = 0,
@@ -928,6 +930,7 @@ pub const NativeTextSemanticCoverage = enum {
 /// Native extraction completion is independent of semantic alignment and
 /// content heuristics. Policy-excluded runs remain reflected in the counters.
 pub const NativeTextDiagnostics = struct {
+    glyph_mappings: ?pdf.reader.GlyphMappings = null,
     policy: NativeTextPolicy = .page,
     extraction_complete: bool = true,
     semantic_coverage: NativeTextSemanticCoverage = .text_only,
@@ -3454,6 +3457,7 @@ fn nativeTextDiagnostics(
             .partial
         else
             .text_only,
+        .glyph_mappings = if (extraction_complete and !diagnostics.actual_text_incomplete) diagnostics.glyph_mappings else null,
         .actual_text_replacements = diagnostics.actual_text_replacements,
         .outside_page_runs = diagnostics.outside_page_runs,
         .invisible_runs = diagnostics.invisible_runs,
@@ -4048,6 +4052,7 @@ test "native text diagnostics distinguish extraction completion and semantic cov
         .has_nontext_visual = true,
         .has_unrendered_annotations = true,
         .diagnostics = .{
+            .glyph_mappings = .{ .direct = 4, .unresolved = 1 },
             .actual_text_replacements = 2,
             .outside_page_runs = 3,
             .invisible_runs = 4,
@@ -4062,6 +4067,7 @@ test "native text diagnostics distinguish extraction completion and semantic cov
     };
     const partial = nativeTextDiagnostics(.page, analysis, true);
     try std.testing.expect(partial.extraction_complete);
+    try std.testing.expectEqual(@as(usize, 1), partial.glyph_mappings.?.unresolved);
     try std.testing.expectEqual(NativeTextSemanticCoverage.partial, partial.semantic_coverage);
     try std.testing.expect(partial.outline_fallback and partial.has_nontext_visual and partial.has_unrendered_annotations);
     try std.testing.expectEqual(@as(usize, 3), partial.outside_page_runs);
@@ -4070,6 +4076,7 @@ test "native text diagnostics distinguish extraction completion and semantic cov
     try std.testing.expectEqual(@as(usize, 9), partial.unpositioned_spans);
     const failed = nativeTextDiagnostics(.visible, analysis, false);
     try std.testing.expect(!failed.extraction_complete);
+    try std.testing.expectEqual(null, failed.glyph_mappings);
     try std.testing.expectEqual(NativeTextSemanticCoverage.unknown, failed.semantic_coverage);
     try std.testing.expectEqual(NativeTextPolicy.visible, failed.policy);
     const text_only = nativeTextDiagnostics(.page, .{
