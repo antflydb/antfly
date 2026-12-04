@@ -45,3 +45,16 @@ Metal ran the same GGUF loader against a four-tensor subset of the BF16 file. Al
 The native decoder now applies the checkpoint's attention output projection to the grouped attention result. CUDA and Metal both measured relative L2 error of 0.003304 for sliding layer 0 and 0.002171 for full layer 5 against the BF16 Transformers output. Each comparison covers 256 positions × 2,816 hidden channels. Both backends used the same two BF16 GGUF matrices, byte-checked against the complete checkpoint. The test starts from reference Q/K/V and uses the split encoder prefix and canvas described above.
 
 Use `--projection-output-dir` during reference capture to save the hidden input, sine/cosine tables and projected output for each attention type. Set `ANTFLY_DIFFUSIONGEMMA_PROJECTION_FIXTURE` alongside the matching attention fixture and `ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF` to run the projected comparison. All seven refinement reference tensors, including both logit tensors and the accepted-position mask, matched the earlier capture exactly with the projection hooks installed.
+
+### Attention from encoder and decoder hidden states
+
+CUDA and Metal now form the prompt keys and values from 11 encoder hidden states and the canvas queries, keys and values from 256 decoder hidden states. The same native attention weights serve both inputs. Decoder rotary positions start at 11. Full attention normalizes the unrotated key projection for its values and uses 128 active rotary dimensions across a 512-wide head. Sliding attention has a separate value matrix and rotates the full 256-wide head. The dedicated loader reads the GGUF backbone metadata and rotary factor tensor. Glowworm ran the complete expert-Q4 GGUF. Metal used a byte-checked subset of the participating tensors with the diffusion metadata copied from the BF16 GGUF.
+
+| Relative L2 error against Transformers | Sliding layer 0 | Full layer 5 |
+|---|---:|---:|
+| Encoder prefix keys | 0.002884 | 0.002579 |
+| Encoder prefix values | 0.002246 | 0.002411 |
+| Projected output using reference prefix, native canvas | 0.003785 | 0.002406 |
+| Projected output using native prefix and canvas | 0.003793 | 0.002410 |
+
+Both GPUs produced the displayed errors. These tests consume captured hidden states at the attention inputs of two layers. They cover the complete attention branch from normalized hidden states through output projection. Upstream layer normalization, feed-forward and expert execution, and a complete native refinement remain to be qualified. Set `ANTFLY_DIFFUSIONGEMMA_CHECK_QKV=1` with both fixtures and the GGUF to reproduce. Current projection captures include the encoder hidden states used for the prefix check.

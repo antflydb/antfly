@@ -518,6 +518,14 @@ fn detectArchitectureFromGgufFile(file: *const gguf_mod.format.File) !?ArchConfi
     return null;
 }
 
+pub fn diffusionGemmaBackboneFromStore(allocator: std.mem.Allocator, weights: tensor_store_mod.TensorStore) !gpt_mod.Config {
+    const file = weights.ggufFile() orelse return error.InvalidCheckpoint;
+    var config = gpt_mod.parseDiffusionGemmaBackboneMetadata(gguf_mod.metadata.View.init(file)) orelse return error.InvalidCheckpoint;
+    refineGptConfigFromGgufFile(&config, file);
+    try refineRopeDimFromStore(allocator, &config, weights);
+    return config;
+}
+
 /// Detect effective RoPE dimension from rope_freqs.weight tensor.
 /// Gemma 4 uses rope.dimension_count for the frequency domain and may also
 /// provide custom frequency factors where a leading prefix is 1.0 and the

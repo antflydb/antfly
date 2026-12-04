@@ -96,6 +96,11 @@ pub const LayerKv = struct {
     key: CT,
     value: CT,
 
+    pub fn deinit(self: LayerKv, cb: *const ops.ComputeBackend) void {
+        cb.free(self.value);
+        cb.free(self.key);
+    }
+
     fn shape(self: LayerKv, cb: *const ops.ComputeBackend) ![3]i64 {
         const k = (try cb.tensorShapeFixed(3, self.key)) orelse return error.InvalidShape;
         const v = (try cb.tensorShapeFixed(3, self.value)) orelse return error.InvalidShape;
@@ -103,6 +108,120 @@ pub const LayerKv = struct {
         return k;
     }
 };
+
+const GptConfig = @import("../models/gpt.zig").Config;
+
+pub const DecoderAttentionWeights = struct {
+    q: CT,
+    k: CT,
+    v: ?CT,
+    output: CT,
+    q_norm: CT,
+    k_norm: CT,
+    hidden_size: u32,
+    heads: u32,
+    kv_heads: u32,
+    dim: u32,
+    rotary_dim: u32,
+    theta: f32,
+    epsilon: f32,
+
+    pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore, config: GptConfig, layer: usize) !DecoderAttentionWeights {
+        const file = store.ggufFile() orelse return error.InvalidCheckpoint;
+        const meta = @import("../gguf/metadata.zig").View.init(file);
+        if (!std.mem.eql(u8, meta.getString("general.architecture") orelse "", "diffusion-gemma") or layer >= config.num_hidden_layers) return error.InvalidCheckpoint;
+        const dim = config.effectiveHeadDimForLayer(layer);
+        const heads = config.num_attention_heads;
+        const kv_heads = config.effectiveKVHeadsForLayer(layer);
+        const width = config.hidden_size;
+        const rotary_dim = config.layerRopeActiveDim(layer);
+        if (dim == 0 or width == 0 or kv_heads == 0 or heads == 0 or heads % kv_heads != 0 or
+            rotary_dim == 0 or rotary_dim > dim or rotary_dim % 2 != 0) return error.InvalidCheckpoint;
+        const qw = try std.math.mul(u32, dim, heads);
+        const kw = try std.math.mul(u32, dim, kv_heads);
+        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
+        var buf: [96]u8 = undefined;
+        const q = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{layer}), &.{ qw, width });
+        errdefer cb.free(q);
+        const k = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{layer}), &.{ kw, width });
+        errdefer cb.free(k);
+        const v = if (config.layerUsesSlidingAttention(layer)) try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{layer}), &.{ kw, width }) else null;
+        errdefer if (v) |weight| cb.free(weight);
+        const output = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{layer}), &.{ width, qw });
+        errdefer cb.free(output);
+        const q_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{layer}), &.{dim});
+        errdefer cb.free(q_norm);
+        const k_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{layer}), &.{dim});
+        return .{ .q = q, .k = k, .v = v, .q_norm = q_norm, .k_norm = k_norm, .output = output, .hidden_size = width, .heads = heads, .kv_heads = kv_heads, .dim = dim, .rotary_dim = rotary_dim, .theta = config.layerRopeEffectiveTheta(layer), .epsilon = config.norm_eps };
+    }
+
+    pub fn deinit(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend) void {
+        cb.free(self.k_norm);
+        cb.free(self.q_norm);
+        cb.free(self.output);
+        if (self.v) |weight| cb.free(weight);
+        cb.free(self.k);
+        cb.free(self.q);
+    }
+
+    fn normalizedRotary(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, input: CT, norm: CT, rows: usize, heads: usize, offset: usize) !CT {
+        const width = heads * self.dim;
+        if (try cb.rmsNormHeadsRope(input, norm, rows, width, self.dim, self.rotary_dim, self.epsilon, self.theta, 1, offset, rows, false, 1)) |rotated| return rotated;
+        const lanes = try cb.primReshape(input, &.{ @intCast(rows * heads), self.dim });
+        defer cb.free(lanes);
+        const scaled = try cb.rmsNorm(lanes, norm, self.dim, self.epsilon);
+        defer cb.free(scaled);
+        const flat = try cb.primReshape(scaled, &.{ @intCast(rows), @intCast(width) });
+        defer cb.free(flat);
+        return cb.rope(flat, rows, self.dim, self.rotary_dim, self.theta, 1, offset, false);
+    }
+
+    /// Positions start at the absolute encoder length, including when a
+    /// sliding cache retains fewer prefix rows than the encoder consumed.
+    pub fn forward(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, hidden: CT, prefix: ?LayerKv, position_offset: usize) !CT {
+        const shape = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
+        if (shape[0] <= 0 or shape[1] != self.hidden_size) return error.InvalidShape;
+        const rows: usize = @intCast(shape[0]);
+        const q_raw = try cb.linearNoBias(hidden, self.q, rows, self.hidden_size, self.heads * self.dim);
+        defer cb.free(q_raw);
+        const q_rot = try self.normalizedRotary(cb, q_raw, self.q_norm, rows, self.heads, position_offset);
+        defer cb.free(q_rot);
+        const query = try headMajor(cb, q_rot, rows, self.heads, self.dim);
+        defer cb.free(query);
+        const canvas = try self.projectKv(cb, hidden, position_offset);
+        defer canvas.deinit(cb);
+        return decoderAttentionProjected(cb, query, prefix, canvas, self.output);
+    }
+
+    /// Both encoder and decoder use the shared K/V matrices and key rotary layout.
+    pub fn projectKv(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, hidden: CT, position_offset: usize) !LayerKv {
+        const shape = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
+        if (shape[0] <= 0 or shape[1] != self.hidden_size) return error.InvalidShape;
+        const rows: usize = @intCast(shape[0]);
+        const k_raw = try cb.linearNoBias(hidden, self.k, rows, self.hidden_size, self.kv_heads * self.dim);
+        defer cb.free(k_raw);
+        const k_rot = try self.normalizedRotary(cb, k_raw, self.k_norm, rows, self.kv_heads, position_offset);
+        defer cb.free(k_rot);
+        // Global layers use the raw key projection as their value input.
+        const v_raw = if (self.v) |weight| try cb.linearNoBias(hidden, weight, rows, self.hidden_size, self.kv_heads * self.dim) else k_raw;
+        defer if (self.v != null) cb.free(v_raw);
+        const v_heads = try cb.primReshape(v_raw, &.{ @intCast(rows * self.kv_heads), self.dim });
+        defer cb.free(v_heads);
+        const v_norm = (try cb.rmsNormBare(v_heads, self.dim, self.epsilon)) orelse return error.UnsupportedBackendOp;
+        defer cb.free(v_norm);
+        const key = try headMajor(cb, k_rot, rows, self.kv_heads, self.dim);
+        errdefer cb.free(key);
+        const value = try headMajor(cb, v_norm, rows, self.kv_heads, self.dim);
+        return .{ .key = key, .value = value };
+    }
+};
+
+fn headMajor(cb: *const ops.ComputeBackend, tensor: CT, rows: usize, heads: u32, dim: u32) !CT {
+    const shape = [_]i64{ @intCast(rows), heads, dim };
+    const view = try cb.primReshape(tensor, &shape);
+    defer cb.free(view);
+    return cb.primTranspose(view, &.{ 1, 0, 2 }, &shape);
+}
 
 /// A refinement reads the encoder prefix without extending it. Each decoder
 /// layer appends its current canvas projections only to temporary operands.
@@ -284,19 +403,52 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
         var projection_reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, projection_path);
         defer projection_reader.deinit();
         try compareAttentionOutput(cb, projected, &projection_reader, "projected");
+        if (env.getenv("ANTFLY_DIFFUSIONGEMMA_CHECK_QKV") != null) {
+            const config = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(allocator, gguf.tensorStore());
+            try std.testing.expectEqual(@as(u32, 128), config.num_local_experts);
+            try std.testing.expectEqual(@as(u32, 8), config.num_experts_per_tok);
+            try std.testing.expectEqual(@as(u32, 128), config.layerRopeActiveDim(5));
+            const weights = try DecoderAttentionWeights.loadGguf(cb, allocator, gguf.tensorStore(), config, if (q_shape[2] == 256) 0 else 5);
+            defer weights.deinit(cb);
+            const hidden = try fixtureTensor(&projection_reader, cb, "hidden");
+            defer cb.free(hidden);
+            const from_hidden = try weights.forward(cb, hidden, .{ .key = pk, .value = pv }, @intCast(prefix_rows));
+            defer cb.free(from_hidden);
+            std.debug.print("native QKV from hidden: ", .{});
+            try compareAttentionOutput(cb, from_hidden, &projection_reader, "projected");
+            if (projection_reader.header.tensors.contains("encoder_hidden")) {
+                const encoder_hidden = try fixtureTensor(&projection_reader, cb, "encoder_hidden");
+                defer cb.free(encoder_hidden);
+                const prefix = try weights.projectKv(cb, encoder_hidden, 0);
+                defer prefix.deinit(cb);
+                inline for (.{ prefix.key, prefix.value }, .{ pk, pv }, .{ "prefix key", "prefix value" }) |actual, reference, label| {
+                    const reference_values = try cb.toFloat32(reference, allocator);
+                    defer allocator.free(reference_values);
+                    try compareAttentionValues(cb, actual, reference_values, label);
+                }
+                const native = try weights.forward(cb, hidden, prefix, @intCast(prefix_rows));
+                defer cb.free(native);
+                std.debug.print("native prefix and canvas: ", .{});
+                try compareAttentionOutput(cb, native, &projection_reader, "projected");
+            }
+        }
     }
 }
 
 fn compareAttentionOutput(cb: *const ops.ComputeBackend, result: CT, reader: anytype, name: []const u8) !void {
+    var expected = try reader.readTensor(name);
+    defer expected.deinit();
+    return compareAttentionValues(cb, result, expected.asFloat32(), name);
+}
+
+fn compareAttentionValues(cb: *const ops.ComputeBackend, result: CT, reference: []const f32, name: []const u8) !void {
     const allocator = std.testing.allocator;
     const data = try cb.toFloat32(result, allocator);
     defer allocator.free(data);
-    var expected = try reader.readTensor(name);
-    defer expected.deinit();
-    try std.testing.expectEqual(expected.asFloat32().len, data.len);
+    try std.testing.expectEqual(reference.len, data.len);
     var delta: f64 = 0;
     var norm: f64 = 0;
-    for (data, expected.asFloat32()) |x, y| {
+    for (data, reference) |x, y| {
         const d = @as(f64, x) - y;
         delta += d * d;
         norm += @as(f64, y) * y;

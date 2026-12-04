@@ -74,12 +74,27 @@ def capture_decoder_projections(directory):
     attention = model.DiffusionGemmaDecoderTextAttention
     forward = attention.forward
     captured = set()
+    encoder = model.DiffusionGemmaEncoderTextAttention
+    encoder_forward = encoder.forward
+    encoder_inputs = {}
+
+    def record_encoder(layer, hidden_states, *args, **kwargs):
+        if layer.layer_type not in encoder_inputs:
+            encoder_inputs[layer.layer_type] = (
+                layer.layer_idx,
+                hidden_states[0].float().cpu().contiguous(),
+            )
+        return encoder_forward(layer, hidden_states, *args, **kwargs)
 
     def record(layer, hidden_states, position_embeddings, *args, **kwargs):
         result = forward(layer, hidden_states, position_embeddings, *args, **kwargs)
         if layer.layer_type not in captured:
             cos, sin = position_embeddings
+            encoder_layer, encoder_hidden = encoder_inputs[layer.layer_type]
+            if encoder_layer != layer.layer_idx:
+                raise ValueError("encoder and decoder projection layers differ")
             tensors = {
+                "encoder_hidden": encoder_hidden,
                 "hidden": hidden_states[0],
                 "cos": cos[0],
                 "sin": sin[0],
@@ -93,7 +108,10 @@ def capture_decoder_projections(directory):
             captured.add(layer.layer_type)
         return result
 
-    with patch.object(attention, "forward", record):
+    with (
+        patch.object(attention, "forward", record),
+        patch.object(encoder, "forward", record_encoder),
+    ):
         yield
     if captured != {"full_attention", "sliding_attention"}:
         raise RuntimeError(f"incomplete decoder projection capture: {captured}")
