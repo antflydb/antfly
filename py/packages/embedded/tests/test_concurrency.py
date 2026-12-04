@@ -758,7 +758,11 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
             + ("busy = db\n" if same_table else "busy = db.open_table('busy')\n")
             + "n = folds = last = 0\n"
             "while not os.path.exists(sys.argv[2]):\n"
-            "    busy.batch_json({'inserts': {f'a{n % 4}': {'a': f'busydoc{n} ' + 'filler ' * 4000}}, 'sync_level': 'full_index'}); n += 1\n"
+            "    try:\n"
+            "        busy.batch_json({'inserts': {f'a{n % 4}': {'a': f'busydoc{n} ' + 'filler ' * 4000}}, 'sync_level': 'full_index'})\n"
+            "    except af.BusyError:\n"
+            "        continue\n"
+            "    n += 1\n"
             # The counter belongs to the serving runtime and restarts when
             # it is replaced; accumulate it into a monotonic total.
             "    now = db.status()['storage']['reclamation']['allocator_work']['redo_checkpoint_folds']\n"
@@ -800,7 +804,15 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
                 return pending
 
             for i in range(120):
-                db.batch_json({"inserts": {f"b{i}": {"b": f"quietdoc{i} " + "w " * 200}}, "sync_level": "full_index"})
+                batch = {"inserts": {f"b{i}": {"b": f"quietdoc{i} " + "w " * 200}}, "sync_level": "full_index"}
+                try:
+                    db.batch_json(batch)
+                except antfly_embedded.BusyError:
+                    # BUSY is a refused primary write. A committed visibility
+                    # failure is STALLED and an uncertain commit is OUTCOME_UNKNOWN.
+                    # Allow one more admission window while the peer is live.
+                    assert peer.poll() is None
+                    db.batch_json(batch)
                 sample()
             deadline = time.monotonic() + 30
             segments = sample()

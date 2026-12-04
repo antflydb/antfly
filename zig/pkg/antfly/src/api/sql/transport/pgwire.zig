@@ -3659,9 +3659,13 @@ const Job = struct {
     fn run(self: *Job) void {
         defer self.done.set(self.request.io);
         self.runInner() catch |err| {
-            if (@import("builtin").is_test and self.request.copy_source_statement != null and std.mem.eql(u8, execution.diagnostic(err).code, "XX000")) {
-                std.debug.print("COPY predicate execution failed: {s}\n", .{@errorName(err)});
-                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+            if (std.mem.eql(u8, execution.diagnostic(err).code, "XX000")) {
+                if (!@import("builtin").is_test) {
+                    std.log.err("pgwire statement failed internally err={s}", .{@errorName(err)});
+                } else if (self.request.copy_source_statement != null) {
+                    std.debug.print("COPY predicate execution failed: {s}\n", .{@errorName(err)});
+                    if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                }
             }
             if (self.request.diagnostics) |diagnostic| if (diagnostic.code == null) {
                 if (self.compile_diagnostic_valid) {
