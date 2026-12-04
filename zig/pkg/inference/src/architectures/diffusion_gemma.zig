@@ -62,14 +62,7 @@ pub const SelfConditioning = struct {
         const signal = soft_embeddings orelse return self.postNorm(cb, embeddings);
         const normalized = try cb.rmsNorm(signal, self.pre_norm, self.width, self.epsilon);
         defer cb.free(normalized);
-        const pair = try cb.linearNoBiasPair(normalized, self.gate, self.up, rows, self.width, self.intermediate);
-        defer cb.free(pair.first);
-        defer cb.free(pair.second);
-        const activated = try cb.geluNew(pair.first);
-        defer cb.free(activated);
-        const product = try cb.multiply(activated, pair.second);
-        defer cb.free(product);
-        const projected = try cb.linearNoBias(product, self.down, rows, self.intermediate, self.width);
+        const projected = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, rows, self.width, self.intermediate);
         defer cb.free(projected);
         const combined = try cb.add(embeddings, projected);
         defer cb.free(combined);
@@ -80,6 +73,17 @@ pub const SelfConditioning = struct {
         return (try cb.rmsNormBare(input, self.width, self.epsilon)) orelse error.UnsupportedBackendOp;
     }
 };
+
+fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
+    const pair = try cb.linearNoBiasPair(normalized, gate, up, rows, width, intermediate);
+    defer cb.free(pair.first);
+    defer cb.free(pair.second);
+    const activated = try cb.geluNew(pair.first);
+    defer cb.free(activated);
+    const product = try cb.multiply(activated, pair.second);
+    defer cb.free(product);
+    return cb.linearNoBias(product, down, rows, intermediate, width);
+}
 
 fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
     var loaded = try source.getTensor(name);
@@ -107,9 +111,113 @@ pub const LayerKv = struct {
         if (!std.mem.eql(i64, &k, &v) or k[0] <= 0 or k[1] <= 0 or k[2] <= 0) return error.InvalidShape;
         return k;
     }
+
+    fn joined(self: LayerKv, cb: *const ops.ComputeBackend, next: LayerKv) !LayerKv {
+        const previous = try self.shape(cb);
+        const current = try next.shape(cb);
+        if (previous[0] != current[0] or previous[2] != current[2]) return error.InvalidShape;
+        const key = try cb.primConcatPrim(self.key, next.key, 1, &previous, &current);
+        errdefer cb.free(key);
+        return .{ .key = key, .value = try cb.primConcatPrim(self.value, next.value, 1, &previous, &current) };
+    }
+
+    fn suffix(self: LayerKv, cb: *const ops.ComputeBackend, rows: i64) !LayerKv {
+        const dims = try self.shape(cb);
+        if (rows <= 0 or rows > dims[1]) return error.InvalidShape;
+        const start = [3]i64{ 0, dims[1] - rows, 0 };
+        const stride = [3]i64{ 1, 1, 1 };
+        const key = try cb.primSlice(self.key, &start, &dims, &stride, &dims);
+        errdefer cb.free(key);
+        return .{ .key = key, .value = try cb.primSlice(self.value, &start, &dims, &stride, &dims) };
+    }
 };
 
 const GptConfig = @import("../models/gpt.zig").Config;
+
+/// Encoder and decoder share the dense FFN and its norms. The checkpoint
+/// stores a distinct output scale for each side of the layer.
+pub const LayerFeedForward = struct {
+    pub const Side = enum { encoder, decoder };
+    attention_norm: CT,
+    pre_norm: CT,
+    gate: CT,
+    up: CT,
+    down: CT,
+    shared_post_norm: CT,
+    post_norm: CT,
+    encoder_scale: CT,
+    decoder_scale: CT,
+    width: u32,
+    intermediate: u32,
+    epsilon: f32,
+
+    pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore, cfg: GptConfig, layer: usize) !LayerFeedForward {
+        const file = store.ggufFile() orelse return error.InvalidCheckpoint;
+        const meta = @import("../gguf/metadata.zig").View.init(file);
+        if (!std.mem.eql(u8, meta.getString("general.architecture") orelse "", "diffusion-gemma") or layer >= cfg.num_hidden_layers) return error.InvalidCheckpoint;
+        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
+        const width = cfg.hidden_size;
+        const intermediate = cfg.intermediateSize(layer);
+        if (width == 0 or intermediate == 0) return error.InvalidCheckpoint;
+        var result: LayerFeedForward = undefined;
+        result.width = width;
+        result.intermediate = intermediate;
+        result.epsilon = cfg.norm_eps;
+        var buf: [96]u8 = undefined;
+        var loaded: [9]CT = undefined;
+        var count: usize = 0;
+        errdefer for (loaded[0..count]) |weight| cb.free(weight);
+        inline for (.{
+            .{ "attention_norm", "post_attention_norm", .{width} },
+            .{ "pre_norm", "ffn_norm", .{width} },
+            .{ "gate", "ffn_gate", .{ intermediate, width } },
+            .{ "up", "ffn_up", .{ intermediate, width } },
+            .{ "down", "ffn_down", .{ width, intermediate } },
+            .{ "shared_post_norm", "post_ffw_norm_1", .{width} },
+            .{ "post_norm", "post_ffw_norm", .{width} },
+            .{ "encoder_scale", "enc_layer_output_scale", .{1} },
+            .{ "decoder_scale", "layer_output_scale", .{1} },
+        }) |entry| {
+            const dims: [entry[2].len]i64 = entry[2];
+            @field(result, entry[0]) = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.{s}.weight", .{ layer, entry[1] }), &dims);
+            loaded[count] = @field(result, entry[0]);
+            count += 1;
+        }
+        return result;
+    }
+
+    pub fn deinit(self: LayerFeedForward, cb: *const ops.ComputeBackend) void {
+        inline for (.{ self.attention_norm, self.pre_norm, self.gate, self.up, self.down, self.shared_post_norm, self.post_norm, self.encoder_scale, self.decoder_scale }) |weight| cb.free(weight);
+    }
+
+    pub fn attentionResidual(self: LayerFeedForward, cb: *const ops.ComputeBackend, input: CT, attention: CT) !CT {
+        const normalized = try cb.rmsNorm(attention, self.attention_norm, self.width, self.epsilon);
+        defer cb.free(normalized);
+        return cb.residualAdd(input, normalized);
+    }
+
+    pub fn sharedBranch(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
+        const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
+        if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
+        const normalized = try cb.rmsNorm(residual, self.pre_norm, self.width, self.epsilon);
+        defer cb.free(normalized);
+        const dense = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, @intCast(dims[0]), self.width, self.intermediate);
+        defer cb.free(dense);
+        return cb.rmsNorm(dense, self.shared_post_norm, self.width, self.epsilon);
+    }
+
+    pub fn finish(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT, shared: CT, routed_post_norm: CT, side: Side) !CT {
+        const branches = try cb.add(shared, routed_post_norm);
+        defer cb.free(branches);
+        const scale = if (side == .encoder) self.encoder_scale else self.decoder_scale;
+        if (try cb.rmsNormAddOutputScaleTensor(branches, self.post_norm, residual, scale, self.width, self.epsilon)) |result| return result;
+        const normalized = try cb.rmsNorm(branches, self.post_norm, self.width, self.epsilon);
+        defer cb.free(normalized);
+        const sum = try cb.residualAdd(residual, normalized);
+        defer cb.free(sum);
+        return cb.residualScale(sum, scale);
+    }
+};
 
 pub const DecoderAttentionWeights = struct {
     q: CT,
@@ -123,6 +231,7 @@ pub const DecoderAttentionWeights = struct {
     kv_heads: u32,
     dim: u32,
     rotary_dim: u32,
+    sliding_window: u32,
     theta: f32,
     epsilon: f32,
 
@@ -152,7 +261,7 @@ pub const DecoderAttentionWeights = struct {
         const q_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{layer}), &.{dim});
         errdefer cb.free(q_norm);
         const k_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{layer}), &.{dim});
-        return .{ .q = q, .k = k, .v = v, .q_norm = q_norm, .k_norm = k_norm, .output = output, .hidden_size = width, .heads = heads, .kv_heads = kv_heads, .dim = dim, .rotary_dim = rotary_dim, .theta = config.layerRopeEffectiveTheta(layer), .epsilon = config.norm_eps };
+        return .{ .q = q, .k = k, .v = v, .q_norm = q_norm, .k_norm = k_norm, .output = output, .hidden_size = width, .heads = heads, .kv_heads = kv_heads, .dim = dim, .rotary_dim = rotary_dim, .sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0, .theta = config.layerRopeEffectiveTheta(layer), .epsilon = config.norm_eps };
     }
 
     pub fn deinit(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend) void {
@@ -216,6 +325,42 @@ pub const DecoderAttentionWeights = struct {
     }
 };
 
+/// Project committed encoder rows at their absolute positions. Refinement only
+/// borrows the retained prefix. A failed append leaves the cache untouched.
+pub const EncoderLayerCache = struct {
+    prefix: ?LayerKv = null,
+    positions: usize = 0,
+
+    pub fn deinit(self: *EncoderLayerCache, cb: *const ops.ComputeBackend) void {
+        if (self.prefix) |prefix| prefix.deinit(cb);
+        self.* = .{};
+    }
+
+    pub fn append(self: *EncoderLayerCache, cb: *const ops.ComputeBackend, weights: DecoderAttentionWeights, encoder_hidden: CT) !void {
+        var next = try weights.projectKv(cb, encoder_hidden, self.positions);
+        errdefer next.deinit(cb);
+        const projected = try next.shape(cb);
+        const positions = try std.math.add(usize, self.positions, @intCast(projected[1]));
+        if (self.prefix) |prior| {
+            const joined = try prior.joined(cb, next);
+            next.deinit(cb);
+            next = joined;
+        }
+        if (weights.sliding_window != 0) {
+            const keep: i64 = weights.sliding_window - 1;
+            if (keep == 0) return error.InvalidCheckpoint;
+            if ((try next.shape(cb))[1] > keep) {
+                const trimmed = try next.suffix(cb, keep);
+                next.deinit(cb);
+                next = trimmed;
+            }
+        }
+        if (self.prefix) |prior| prior.deinit(cb);
+        self.prefix = next;
+        self.positions = positions;
+    }
+};
+
 fn headMajor(cb: *const ops.ComputeBackend, tensor: CT, rows: usize, heads: u32, dim: u32) !CT {
     const shape = [_]i64{ @intCast(rows), heads, dim };
     const view = try cb.primReshape(tensor, &shape);
@@ -230,13 +375,9 @@ pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?Layer
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     if (q[1] != current[1]) return error.InvalidShape;
     const cached = prefix orelse return attendJoined(cb, query, canvas.key, canvas.value);
-    const previous = try cached.shape(cb);
-    if (previous[0] != current[0] or previous[2] != current[2]) return error.InvalidShape;
-    const key = try cb.primConcatPrim(cached.key, canvas.key, 1, &previous, &current);
-    defer cb.free(key);
-    const value = try cb.primConcatPrim(cached.value, canvas.value, 1, &previous, &current);
-    defer cb.free(value);
-    return attendJoined(cb, query, key, value);
+    const operands = try cached.joined(cb, canvas);
+    defer operands.deinit(cb);
+    return attendJoined(cb, query, operands.key, operands.value);
 }
 
 /// Return token-major hidden states ready for the decoder's post-attention norm.
@@ -419,14 +560,44 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
             if (projection_reader.header.tensors.contains("encoder_hidden")) {
                 const encoder_hidden = try fixtureTensor(&projection_reader, cb, "encoder_hidden");
                 defer cb.free(encoder_hidden);
-                const prefix = try weights.projectKv(cb, encoder_hidden, 0);
-                defer prefix.deinit(cb);
+                const dims = (try cb.tensorShapeFixed(2, encoder_hidden)).?;
+                const first = try cb.primSlice(encoder_hidden, &.{ 0, 0 }, &.{ 5, dims[1] }, &.{ 1, 1 }, &dims);
+                defer cb.free(first);
+                const rest = try cb.primSlice(encoder_hidden, &.{ 5, 0 }, &dims, &.{ 1, 1 }, &dims);
+                defer cb.free(rest);
+                var cache = EncoderLayerCache{};
+                defer cache.deinit(cb);
+                try cache.append(cb, weights, first);
+                try cache.append(cb, weights, rest);
+                try std.testing.expectEqual(@as(usize, @intCast(prefix_rows)), cache.positions);
+                const prefix = cache.prefix.?;
                 inline for (.{ prefix.key, prefix.value }, .{ pk, pv }, .{ "prefix key", "prefix value" }) |actual, reference, label| {
                     const reference_values = try cb.toFloat32(reference, allocator);
                     defer allocator.free(reference_values);
                     try compareAttentionValues(cb, actual, reference_values, label);
                 }
-                const native = try weights.forward(cb, hidden, prefix, @intCast(prefix_rows));
+                if (weights.sliding_window != 0) {
+                    // Force eviction on both appends with this 11-row reference.
+                    var small_window = weights;
+                    small_window.sliding_window = 4;
+                    var bounded = EncoderLayerCache{};
+                    defer bounded.deinit(cb);
+                    try bounded.append(cb, small_window, first);
+                    try bounded.append(cb, small_window, rest);
+                    try std.testing.expectEqual(cache.positions, bounded.positions);
+                    const tail = try prefix.suffix(cb, 3);
+                    defer tail.deinit(cb);
+                    const got = bounded.prefix.?;
+                    try std.testing.expectEqual(try tail.shape(cb), try got.shape(cb));
+                    inline for (.{ tail.key, tail.value }, .{ got.key, got.value }) |expected, actual| {
+                        const a = try cb.toFloat32(expected, allocator);
+                        defer allocator.free(a);
+                        const b = try cb.toFloat32(actual, allocator);
+                        defer allocator.free(b);
+                        try std.testing.expectEqualSlices(f32, a, b);
+                    }
+                }
+                const native = try weights.forward(cb, hidden, prefix, cache.positions);
                 defer cb.free(native);
                 std.debug.print("native prefix and canvas: ", .{});
                 try compareAttentionOutput(cb, native, &projection_reader, "projected");
@@ -454,7 +625,7 @@ fn compareAttentionValues(cb: *const ops.ComputeBackend, result: CT, reference: 
         norm += @as(f64, y) * y;
     }
     const relative = @sqrt(delta / norm);
-    std.debug.print("DiffusionGemma {s} decoder attention {s} relative_l2={d:.6}\n", .{ @tagName(cb.kind()), name, relative });
+    std.debug.print("DiffusionGemma {s} {s} relative_l2={d:.6}\n", .{ @tagName(cb.kind()), name, relative });
     try std.testing.expect(relative < 0.02);
 }
 
@@ -479,4 +650,45 @@ fn compareCheckpointConditioning(cb: *const ops.ComputeBackend, fixture: []const
 test "DiffusionGemma GGUF conditioning weights reproduce real checkpoint activations" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CONDITIONING_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareCheckpointConditioning);
+}
+
+fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !void {
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const allocator = std.testing.allocator;
+    const gguf = try stores.GgufStore.initAbsolute(allocator, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const config = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(allocator, gguf.tensorStore());
+    inline for (.{ "encoder", "decoder" }) |side| {
+        for ([_][]const u8{ "sliding_attention", "full_attention" }) |kind| {
+            const filename = try std.fmt.allocPrint(allocator, "{s}/{s}_{s}.safetensors", .{ directory, side, kind });
+            defer allocator.free(filename);
+            var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, filename);
+            defer reader.deinit();
+            const layer = try std.fmt.parseInt(usize, reader.header.metadata.get("layer") orelse return error.InvalidFixture, 10);
+            const weights = try LayerFeedForward.loadGguf(cb, allocator, gguf.tensorStore(), config, layer);
+            defer weights.deinit(cb);
+            const input = try fixtureTensor(&reader, cb, "input");
+            defer cb.free(input);
+            const attention = try fixtureTensor(&reader, cb, "attention");
+            defer cb.free(attention);
+            const routed = try fixtureTensor(&reader, cb, "routed_output");
+            defer cb.free(routed);
+            const residual = try weights.attentionResidual(cb, input, attention);
+            defer cb.free(residual);
+            const shared = try weights.sharedBranch(cb, residual);
+            defer cb.free(shared);
+            const output = try weights.finish(cb, residual, shared, routed, @field(LayerFeedForward.Side, side));
+            defer cb.free(output);
+            std.debug.print("layer {d} {s} {s}: ", .{ layer, side, kind });
+            try compareAttentionOutput(cb, residual, &reader, "residual");
+            try compareAttentionOutput(cb, shared, &reader, "shared_output");
+            try compareAttentionOutput(cb, output, &reader, "output");
+        }
+    }
+}
+
+test "DiffusionGemma shared feed-forward layers match checkpoint activations" {
+    const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_LAYER_FIXTURE_DIR") orelse return error.SkipZigTest;
+    try checkOnDevice(directory, compareLayerFixtures);
 }

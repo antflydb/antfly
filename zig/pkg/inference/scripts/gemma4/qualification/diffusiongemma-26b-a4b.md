@@ -58,3 +58,18 @@ CUDA and Metal now form the prompt keys and values from 11 encoder hidden states
 | Projected output using native prefix and canvas | 0.003793 | 0.002410 |
 
 Both GPUs produced the displayed errors. These tests consume captured hidden states at the attention inputs of two layers. They cover the complete attention branch from normalized hidden states through output projection. Upstream layer normalization, feed-forward and expert execution, and a complete native refinement remain to be qualified. Set `ANTFLY_DIFFUSIONGEMMA_CHECK_QKV=1` with both fixtures and the GGUF to reproduce. Current projection captures include the encoder hidden states used for the prefix check.
+
+## Encoder cache transitions and parallel feed-forward layers
+
+The native per-layer cache now appends committed encoder projections at the absolute sequence offset. Full layers retain all committed positions. Sliding layers retain the last window minus one positions. Each replacement is prepared before the prior prefix is released. On CUDA and Metal, splitting the 11 reference rows into 5 and 6 reproduced the projected prefix and the following 256-row canvas attention on both layer types. With the test window set to four, both appends evicted rows, the absolute position reached 11, and the three retained keys and values matched the same suffix from the untrimmed cache bit for bit. This exercises eviction using real encoder activations.
+
+The native feed-forward implementation now computes the post-attention residual, the normalized shared gate/up/GELU/down path, and the final branch sum, norm, residual and per-side layer scale. The test supplies the routed branch's post-normalized tensor from Transformers. It computes the other branch and the residual from checkpoint weights on the selected GPU. For the decoder it checks all 256 canvas positions. For the encoder it checks all 11 prompt positions. The table gives relative L2 errors against the BF16 CPU reference. The two devices agreed to the digits shown for the shared output and final output.
+
+| Side and layer | Shared output, CUDA / Metal | Final output, CUDA / Metal |
+|---|---:|---:|
+| Encoder 0, sliding | 0.003050 / 0.003050 | 0.003794 / 0.003794 |
+| Encoder 5, full | 0.003283 / 0.003283 | 0.003589 / 0.003589 |
+| Decoder 0, sliding | 0.002940 / 0.002940 | 0.003841 / 0.003841 |
+| Decoder 5, full | 0.002595 / 0.002595 | 0.003338 / 0.003338 |
+
+The CUDA comparison caught a scale-order error on encoder layer 0. Scaling one summand produced relative L2 error 11.239622. Scaling the whole sum lowered it to 0.003794. Metal used a byte-checked 71 MB subset of the shared weights, SHA-256 `381ae35c1ccca561f9da1d416e05f81dd1276a668a9dcfa0131f0e61017b219b`. CUDA loaded these weights from the full expert-Q4 checkpoint. The reference capture accepts `--layer-output-dir` and records expert IDs and weights for the subsequent routed-branch comparison. The native hardware test takes `ANTFLY_DIFFUSIONGEMMA_LAYER_FIXTURE_DIR` and `ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF`. End-to-end two-block generation still requires the routed branch and whole-model execution.

@@ -17,7 +17,7 @@
 """Capture deterministic BF16 model outputs for native canvas refinement comparisons."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -117,6 +117,96 @@ def capture_decoder_projections(directory):
         raise RuntimeError(f"incomplete decoder projection capture: {captured}")
 
 
+@contextmanager
+def capture_layer_outputs(network, directory):
+    if directory is None:
+        yield
+        return
+
+    from safetensors.torch import save_file
+    from transformers.models.diffusion_gemma import modeling_diffusion_gemma as model
+
+    directory.mkdir(parents=True, exist_ok=True)
+    types = {
+        model.DiffusionGemmaEncoderTextLayer: "encoder",
+        model.DiffusionGemmaDecoderTextLayer: "decoder",
+    }
+    captures = {}
+
+    def record_layer(layer, tensors, stack):
+        def save(name, value):
+            if name in tensors:
+                raise ValueError(
+                    f"layer executed twice during first refinement: {name}"
+                )
+            tensors[name] = value.detach().cpu().contiguous()
+
+        def save_attention(module, inputs, output):
+            save("attention", output[0][0].float())
+
+        def save_router(module, inputs, output):
+            save("residual", inputs[0].float())
+            save("topk_ids", output[2].long())
+            save("topk_weights", output[1].float())
+
+        def save_shared(module, inputs, output):
+            save("shared_output", output[0].float())
+
+        def save_routed(module, inputs, output):
+            save("routed_output", output[0].float())
+
+        def save_input(module, inputs):
+            save("input", inputs[0][0].float())
+
+        def save_output(module, inputs, output):
+            save("output", output[0].float())
+
+        stack.enter_context(layer.input_layernorm.register_forward_pre_hook(save_input))
+        stack.enter_context(layer.self_attn.register_forward_hook(save_attention))
+        stack.enter_context(layer.router.register_forward_hook(save_router))
+        stack.enter_context(
+            layer.post_feedforward_layernorm_1.register_forward_hook(save_shared)
+        )
+        stack.enter_context(
+            layer.post_feedforward_layernorm_2.register_forward_hook(save_routed)
+        )
+        stack.enter_context(layer.register_forward_hook(save_output))
+
+    with ExitStack() as stack:
+        for layer in network.modules():
+            side = types.get(type(layer))
+            if side is None:
+                continue
+            key = (side, layer.self_attn.layer_type)
+            if key not in captures:
+                tensors = {}
+                captures[key] = (layer.self_attn.layer_idx, tensors)
+                record_layer(layer, tensors, stack)
+        yield
+
+    if set(captures) != {
+        (s, k) for s in types.values() for k in ("sliding_attention", "full_attention")
+    }:
+        raise ValueError("incomplete encoder/decoder layer coverage")
+    for (side, kind), (index, tensors) in captures.items():
+        if set(tensors) != {
+            "input",
+            "attention",
+            "residual",
+            "topk_ids",
+            "topk_weights",
+            "shared_output",
+            "routed_output",
+            "output",
+        }:
+            raise ValueError(f"incomplete {side} {kind} layer capture")
+        save_file(
+            tensors,
+            str(directory / f"{side}_{kind}.safetensors"),
+            metadata={"layer": str(index)},
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -136,6 +226,11 @@ def main():
         "--projection-output-dir",
         type=Path,
         help="Save each attention type's hidden input, rotary tables and output projection",
+    )
+    parser.add_argument(
+        "--layer-output-dir",
+        type=Path,
+        help="Capture encoder and decoder residuals, expert routing, branch outputs and final hidden states",
     )
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
@@ -178,6 +273,7 @@ def main():
         handle = module.register_forward_hook(capture_conditioning)
     with torch.inference_mode():
         with (
+            capture_layer_outputs(model, args.layer_output_dir),
             capture_decoder_attention(args.attention_output_dir),
             capture_decoder_projections(args.projection_output_dir),
         ):
