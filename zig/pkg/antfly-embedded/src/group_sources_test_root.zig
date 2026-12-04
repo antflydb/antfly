@@ -14,5 +14,5 @@
 // limitations under the License.
 
 test {
-    _ = @import("db/group_sources.zig");
+    _ = @import("storage/db/group_sources.zig");
 }
