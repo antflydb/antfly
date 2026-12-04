@@ -18271,9 +18271,10 @@ pub fn collectExplicitBackgroundTextStats(
             }
         }
 
+        const labels = try text_stats_ownership.backgroundLabels(alloc, request.aggregation_name, request.field);
         out[i] = .{
-            .aggregation_name = try alloc.dupe(u8, request.aggregation_name),
-            .field = try alloc.dupe(u8, request.field),
+            .aggregation_name = labels.aggregation_name,
+            .field = labels.field,
             .background_doc_count = if (request.resolved_doc_filter != null) background_doc_count else background_result.total_hits,
             .term_doc_freqs = term_doc_freqs,
         };

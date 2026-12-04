@@ -358,6 +358,15 @@ fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?
     return allocate(false, ptr, len, alignment, ra);
 }
 fn allocate(comptime scratch: bool, ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    return allocateChecked(scratch, ptr, len, alignment, ra) catch null;
+}
+
+pub fn createChecked(self: *Budget, comptime T: type) error{ OutOfMemory, MemoryBudgetExceeded }!*T {
+    if (@sizeOf(T) == 0) return self.allocator().create(T);
+    return @ptrCast(@alignCast(try allocateChecked(false, self, @sizeOf(T), .of(T), @returnAddress())));
+}
+
+fn allocateChecked(comptime scratch: bool, ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) error{ OutOfMemory, MemoryBudgetExceeded }![*]u8 {
     const self: *Budget = @ptrCast(@alignCast(ptr));
     @import("spill.zig").Manager.prepareAllocator(if (scratch) reclaimingAllocator(self.allocator()) else self.allocator(), len);
     AllocationGuard.enter(&self.mutex);
@@ -369,12 +378,21 @@ fn allocate(comptime scratch: bool, ptr: *anyopaque, len: usize, alignment: std.
         if (comptime @hasDecl(@import("root"), "lakeExecutionProbeAllocationDenied")) {
             @import("root").lakeExecutionProbeAllocationDenied(len, self.live, self.peak, self.limit, ra);
         }
-        return null;
+        return error.MemoryBudgetExceeded;
     }
-    const result = backing.rawAlloc(len, alignment, ra) orelse {
+    errdefer self.releaseAdmission(len);
+    const result = if (backing.vtable.alloc == alloc or backing.vtable.alloc == scratchAlloc) blk: {
+        const nested = if (backing.vtable.alloc == alloc)
+            allocateChecked(false, backing.ptr, len, alignment, ra)
+        else
+            allocateChecked(true, backing.ptr, len, alignment, ra);
+        break :blk nested catch |err| {
+            self.backing_allocation_failed = true;
+            return err;
+        };
+    } else backing.rawAlloc(len, alignment, ra) orelse {
         self.backing_allocation_failed = true;
-        self.releaseAdmission(len);
-        return null;
+        return error.OutOfMemory;
     };
     self.account(0, len);
     return result;
@@ -622,4 +640,47 @@ test "SQL shared backing pressure propagates through nested execution budgets wi
     var backing: Budget = .{ .backing = failures.allocator(), .limit = 1024 };
     try std.testing.expectError(error.OutOfMemory, backing.allocator().alloc(u8, 16));
     try std.testing.expect(!backing.isExhausted());
+}
+
+test "SQL checked budget creation carries only the current allocation cause" {
+    const Credit = struct {
+        available: usize = 64,
+        fn reserve(raw: *anyopaque, bytes: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (bytes > self.available) return false;
+            self.available -= bytes;
+            return true;
+        }
+        fn release(raw: *anyopaque, bytes: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.available += bytes;
+        }
+    };
+    var credit: Credit = .{};
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var parent: Budget = .{ .backing = failing.allocator(), .limit = 32 };
+    var child: Budget = .{ .backing = parent.allocator(), .limit = 64, .admission = .{ .ptr = &credit, .reserve = Credit.reserve, .release = Credit.release } };
+    // An optional oversized allocation was refused and recovered earlier.
+    try std.testing.expectError(error.OutOfMemory, parent.allocator().alloc(u8, 33));
+    try std.testing.expect(parent.isExhausted());
+    // The current required allocation fits both quotas; its physical OOM must
+    // not be inferred from that historical refusal in the shared parent.
+    try std.testing.expectError(error.OutOfMemory, child.createChecked(u64));
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    try std.testing.expectEqual(@as(usize, 0), parent.live);
+    try std.testing.expectEqual(@as(usize, 0), child.live);
+    try std.testing.expectError(error.MemoryBudgetExceeded, child.createChecked([33]u8));
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    try std.testing.expectError(error.MemoryBudgetExceeded, child.createChecked([65]u8));
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    failing.fail_index = std.math.maxInt(usize);
+    const object = try child.createChecked(u64);
+    try std.testing.expectEqual(@as(usize, 56), credit.available);
+    object.* = 42;
+    try std.testing.expectEqual(@as(usize, 8), parent.live);
+    try std.testing.expectEqual(@as(usize, 8), child.live);
+    child.allocator().destroy(object);
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    try std.testing.expectEqual(@as(usize, 0), parent.live);
+    try std.testing.expectEqual(@as(usize, 0), child.live);
 }
