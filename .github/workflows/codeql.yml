@@ -1,0 +1,56 @@
+name: CodeQL analysis
+
+on:
+  push:
+    branches: [main, v0.3.x]
+  pull_request:
+    branches: [main, v0.3.x]
+  schedule:
+    - cron: '27 6 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  languages:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select languages for this revision
+        id: select
+        shell: bash
+        run: |
+          languages='["actions","c-cpp","go","javascript-typescript","python","rust","swift"]'
+          git ls-files -- '*.java' '*.kt' '*.kts' > "$RUNNER_TEMP/codeql-jvm-sources"
+          if [[ -s "$RUNNER_TEMP/codeql-jvm-sources" ]]; then
+            languages=$(jq -c '. + ["java-kotlin"]' <<< "$languages")
+          fi
+          echo "matrix=$languages" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    needs: languages
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ matrix.language == 'swift' && 'macos-latest' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.languages.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ (matrix.language == 'swift' || matrix.language == 'go') && 'autobuild' || 'none' }}
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: /language:${{ matrix.language }}
