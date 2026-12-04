@@ -1,0 +1,95 @@
+engine,trace,kernel,instances,total_gpu_ms,percent_of_recorded_kernel_time
+antfly,"cuda-sw, node",termite_gqa_attention_decode_turboquant_f32,450,1939.69696,48.6
+antfly,"cuda-sw, node",antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32,420,668.901632,16.8
+antfly,"cuda-sw, node",antfly_routed_down_q4_0_q8_1_mma16x8_f32,420,316.041504,7.9
+antfly,"cuda-sw, node",termite_dequant_q4_0_bf16,2870,281.035072,7.0
+antfly,"cuda-sw, node",termite_linear_q4_0_f32_tc_hmma_bf16,175,134.535104,3.4
+antfly,"cuda-sw, node",nvjet_sm121_tss_mma_96x128x64_3_48x64x64_tmaAB_alignCD4_bz_TNNN,1890,101.895456,2.6
+antfly,"cuda-sw, node",termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32,60,75.319616,1.9
+antfly,"cuda-sw, node",void cutlass::Kernel2<cutlass_80_simt_sgemm_64x64_8x5_tn_align1>(T1::Params),450,70.444768,1.8
+antfly,"cuda-sw, node",termite_f32_to_bf16,2870,61.726877,1.5
+antfly,"cuda-sw, node",void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_128x128_64x3_tn_align8>(T1::Params),770,52.399232,1.3
+antfly,"cuda-sw, node",termite_gemma4_a4b_q4_0_down_rows_q8_1_f32,30,48.018528,1.2
+antfly,"cuda-sw, node",termite_gemma4_a4b_combine_rows_f32,480,40.631392,1.0
+antfly,"cuda-sw, node",termite_rms_norm_heads_rope_f32,960,30.76368,0.8
+antfly,"cuda-sw, node",termite_linear_q4_0_q8_1_f32_tile4_w8_rows4,30,18.286624,0.5
+antfly,"cuda-sw, node",termite_quantize_f32_q8_1_rows,1147,18.15936,0.5
+antfly,"cuda-sw, node",nvjet_sm121_tss_mma_128x144x64_2_32x72x64_tmaAB_alignCD4_bz_TNNN,70,17.19024,0.4
+antfly,"cuda-sw, node",termite_gemma4_a4b_parallel_ffn_post_residual_f32,450,17.053952,0.4
+antfly,"cuda-sw, node",nvjet_sm121_tss_mma_128x128x64_3_128x16x64_tmaAB_alignCD4_bz_TNNN,70,17.04576,0.4
+antfly,"cuda-sw, node",termite_gemma4_a4b_rms_norm_triple_f32,450,16.341088,0.4
+antfly,"cuda-sw, node",termite_rms_norm_add_f32,450,11.195616,0.3
+antfly,"cuda-sw, node",termite_kv_write_suffix_turboquant_f32,480,11.172832,0.3
+antfly,"cuda-sw, node",termite_rms_norm_f32,465,7.42944,0.2
+antfly,"cuda-sw, node",termite_gemma4_a4b_topk_rows_f32,450,5.550752,0.1
+antfly,"cuda-sw, node",termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b,2,5.511584,0.1
+antfly,"cuda-sw, node",termite_activation_multiply_f32,480,5.35216,0.1
+antfly,"cuda-sw, node",termite_rms_norm_bare_f32,480,5.070656,0.1
+antfly,"cuda-sw, node",termite_binary_scalar_f32,480,3.734784,0.1
+antfly,"cuda-sw, node",antfly_linear_q4_0_q8_1_f32_tile2_w8,130,3.224896,0.1
+antfly,"cuda-sw, node",nvjet_sm121_tss_mma_96x64x64_4_16x64x64_tmaAB_alignCD4_bz_TNNN,70,1.910528,0.0
+antfly,"cuda-sw, node",termite_gqa_attention_decode_f16_warp_stage1_f32,30,1.748128,0.0
+antfly,"cuda-sw, node",antfly_group_routes_u32_tile4096_pad16,420,1.705536,0.0
+antfly,"cuda-sw, node",antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4,25,1.681536,0.0
+antfly,"cuda-sw, node",termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact,30,1.449024,0.0
+antfly,"cuda-sw, node",antfly_linear_f32_tree_k2816,30,0.287552,0.0
+antfly,"cuda-sw, node",termite_embedding_lookup_q6_k_f32,15,0.217312,0.0
+antfly,"cuda-sw, node",antfly_top8_f32_warp_128,30,0.112192,0.0
+antfly,"cuda-sw, node",termite_argmax_reduce_rows_pairs_f32_w16,2,0.10944,0.0
+antfly,"cuda-sw, node",termite_gqa_attention_decode_turboquant_split_stage2_f32,30,0.099296,0.0
+antfly,"cuda-sw, node",antfly_parallel_ffn_post_residual_f32_register_2816,30,0.074336,0.0
+antfly,"cuda-sw, node",antfly_rms_norm_triple_f32_register_2816,30,0.058368,0.0
+antfly,"cuda-sw, node",antfly_rms_norm_add_f32_register_2816,30,0.05632,0.0
+antfly,"cuda-sw, node",antfly_rms_norm_f32_register_2816,31,0.047904,0.0
+antfly,"cuda-sw, node",termite_embedding_lookup_i32_q6_k_f32,1,0.001536,0.0
+llama,cuda,"void mul_mat_q<(ggml_type)2, (int)32, (bool)0, (ggml_prec)30, (bool)0>(const char *, const char *, const int *, const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, const float *, ggml_glu_op, float, const float *, const float *, uint3, int, int, int, int, int, uint3, uint3, int, int, int, uint3, uint3, int, int, int, uint3)",406,462.103863,42.4
+llama,cuda,"void mul_mat_q<(ggml_type)2, (int)128, (bool)0, (ggml_prec)30, (bool)0>(const char *, const char *, const int *, const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, const float *, ggml_glu_op, float, const float *, const float *, uint3, int, int, int, int, int, uint3, uint3, int, int, int, uint3, uint3, int, int, int, uint3)",1008,134.997792,12.4
+llama,cuda,"moe_weighted_reduction_f32(const float *, const float *, const float *, float *, long, int)",300,53.04517,4.9
+llama,cuda,"void mul_mat_q<(ggml_type)2, (int)16, (bool)0, (ggml_prec)30, (bool)0>(const char *, const char *, const int *, const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, const float *, ggml_glu_op, float, const float *, const float *, uint3, int, int, int, int, int, uint3, uint3, int, int, int, uint3, uint3, int, int, int, uint3)",58,48.730975,4.5
+llama,cuda,"void flash_attn_ext_f16<(int)256, (int)256, (int)32, (int)2, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",200,40.343994,3.7
+llama,cuda,"void mul_mat_q<(ggml_type)2, (int)128, (bool)1, (ggml_prec)30, (bool)0>(const char *, const char *, const int *, const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, const float *, ggml_glu_op, float, const float *, const float *, uint3, int, int, int, int, int, uint3, uint3, int, int, int, uint3, uint3, int, int, int, uint3)",464,39.31648,3.6
+llama,cuda,"void quantize_mmq_q8_1<(mmq_q8_1_ds_layout)1, (bool)0>(const float *, const int *, void *, long, long, long, long, long, int, int, int)",1848,34.568352,3.2
+llama,cuda,"void mul_mat_vec_q<(ggml_type)14, (int)1, (bool)0, (bool)0, (bool)1>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int)",10,31.858463,2.9
+llama,cuda,"void flash_attn_ext_f16<(int)512, (int)512, (int)8, (int)8, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",40,30.456096,2.8
+llama,cuda,"void unary_gated_op_kernel<&op_gelu, float>(const T2 *, const T2 *, T2 *, long, long, long, long)",600,29.166208,2.7
+llama,cuda,"void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)1, (bool)1, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)",890,24.657472,2.3
+llama,cuda,"void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)1, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)",1220,22.591936,2.1
+llama,cuda,"void quantize_mmq_q8_1<(mmq_q8_1_ds_layout)1, (bool)1>(const float *, const int *, void *, long, long, long, long, long, int, int, int)",232,15.007392,1.4
+llama,cuda,"void rms_norm_mul_rope_f32<(int)256, (bool)0, float>(const float *, T3 *, int, int, int, long, long, long, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, int, const int *, float, float, float, rope_corr_dims, float, const float *, const long *, int, bool)",500,14.957696,1.4
+llama,cuda,"void k_set_rows<float, long, __half>(const T1 *, const T2 *, T3 *, long, long, long, long, long, long, long, long, long, long, long, long, long, long, uint3, uint3, uint3, uint3, uint3)",600,9.182208,0.8
+llama,cuda,"void k_bin_bcast<&op_mul, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)",610,8.879616,0.8
+llama,cuda,"void mul_mat_q<(ggml_type)2, (int)96, (bool)0, (ggml_prec)30, (bool)0>(const char *, const char *, const int *, const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, const float *, ggml_glu_op, float, const float *, const float *, uint3, int, int, int, int, int, uint3, uint3, int, int, int, uint3, uint3, int, int, int, uint3)",144,8.368288,0.8
+llama,cuda,"void rms_norm_f32<(int)1024, (int)1, (bool)1, (bool)0, (bool)0, (bool)1>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)",300,7.003552,0.6
+llama,cuda,"void mul_mat_vec_q_moe<(ggml_type)2, (int)2, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int)",58,6.732096,0.6
+llama,cuda,"void mm_ids_helper<(int)8>(const int *, int *, int *, ggml_cuda_mm_id_tile_spec *, int, int, int, uint3, int, int, bool)",464,6.61408,0.6
+llama,cuda,"void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)1>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int)",232,6.013275,0.6
+llama,cuda,"void mul_mat_q_stream_k_fixup<(ggml_type)2, (int)128, (bool)0, (ggml_prec)30>(const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, uint3, int, int, int, uint3, int, uint3, int, uint3)",595,5.368104,0.5
+llama,cuda,"void flash_attn_stream_k_fixup_general<(int)256, (int)32, (int)2>(float *, const float2 *, int, int, int, int, uint3, uint3, uint3, uint3)",175,5.304224,0.5
+llama,cuda,"void mul_mat_vec_q<(ggml_type)2, (int)2, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int)",202,5.138904,0.5
+llama,cuda,"void rms_norm_mul_rope_f32<(int)256, (bool)1, float>(const float *, T3 *, int, int, int, long, long, long, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, int, const int *, float, float, float, rope_corr_dims, float, const float *, const long *, int, bool)",100,4.760864,0.4
+llama,cuda,"void mul_mat_q_stream_k_fixup<(ggml_type)2, (int)128, (bool)1, (ggml_prec)30>(const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, uint3, int, int, int, uint3, int, uint3, int, uint3)",464,4.123675,0.4
+llama,cuda,"void rms_norm_f32<(int)128, (int)1, (bool)1, (bool)0, (bool)0, (bool)0>(const float *, float *, int, int, int, long, long, long, float, const float *, long, long, long, uint3, uint3, uint3, uint3, const float *, long, long, long, uint3, uint3, uint3, uint3, float)",300,4.08992,0.4
+llama,cuda,"void k_get_rows_float<float, float>(const T1 *, const int *, T2 *, long, long, uint3, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long)",320,4.015584,0.4
+llama,cuda,"void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int)",39,3.815292,0.4
+llama,cuda,void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x128_32x3_tn_align4>(T1::Params),203,3.033408,0.3
+llama,cuda,"quantize_q8_1(const float *, void *, long, long, long, long, long, unsigned int, uint3)",580,2.464896,0.2
+llama,cuda,"void topk_moe_cuda<(int)128, (bool)0>(const float *, float *, int *, float *, int, int, float, float, topk_moe_config)",300,2.194016,0.2
+llama,cuda,"void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)1, (bool)0>(const void *, const void *, const int *, ggml_cuda_mm_fusion_args_device, float *, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, uint3, unsigned int, unsigned int, unsigned int, unsigned int)",39,1.937791,0.2
+llama,cuda,"void flash_attn_stream_k_fixup_general<(int)512, (int)8, (int)8>(float *, const float2 *, int, int, int, int, uint3, uint3, uint3, uint3)",40,1.475136,0.1
+llama,cuda,"void flash_attn_ext_vec<(int)256, (int)1, (ggml_type)1, (ggml_type)1, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",25,1.417504,0.1
+llama,cuda,"void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, float, float, float, (bool)1, (bool)0, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",232,1.328928,0.1
+llama,cuda,"void k_bin_bcast<&op_repeat, float, float, float, >(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)",300,0.649376,0.1
+llama,cuda,"void mul_mat_vec_f<float, float, (int)1, (int)256, (bool)0, (bool)0>(const T1 *, const float *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, uint3, int, int, int, uint3, int, int, int, uint3, int, int, int, int)",39,0.595904,0.1
+llama,cuda,"void mul_mat_q_stream_k_fixup<(ggml_type)2, (int)96, (bool)0, (ggml_prec)30>(const int *, const ggml_cuda_mm_id_tile_spec *, float *, float *, uint3, int, int, int, uint3, int, uint3, int, uint3)",85,0.545932,0.1
+llama,cuda,"void mul_mat_vec_f<float, float, (int)2, (int)256, (bool)0, (bool)0>(const T1 *, const float *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, uint3, int, int, int, uint3, int, int, int, uint3, int, int, int, int)",29,0.40928,0.0
+llama,cuda,"void flash_attn_ext_f16<(int)256, (int)256, (int)4, (int)2, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",25,0.397472,0.0
+llama,cuda,"void flash_attn_ext_f16<(int)512, (int)512, (int)1, (int)8, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",5,0.368608,0.0
+llama,cuda,void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_32x6_tn_align4>(T1::Params),29,0.36416,0.0
+llama,cuda,"void flash_attn_combine_results<(int)256>(const float *, const float2 *, float *, int)",25,0.35264,0.0
+llama,cuda,"void flash_attn_stream_k_fixup_uniform<(int)256, (int)32, (int)2>(float *, const float2 *, int, int, int, int, int, int, uint3, uint3, uint3)",25,0.263584,0.0
+llama,cuda,"void flash_attn_ext_f16<(int)512, (int)512, (int)2, (int)8, (bool)0, (bool)0, (bool)0>(const char *, const char *, const char *, const char *, const char *, const int *, const int *, float *, float2 *, float, float, float, float, unsigned int, float, int, uint3, int, int, int, int, int, int, int, int, int, int, int, long, int, int, long, int, int, int, int, int, long)",5,0.083455,0.0
+llama,cuda,"void k_bin_bcast<&op_add, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigned int, unsigned int, unsigned int, uint3, uint3, uint3, uint3, uint3, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, T5...)",10,0.06736,0.0
+llama,cuda,"softcap_f32(const float *, float *, float, float, int)",10,0.054272,0.0
+llama,cuda,"void flash_attn_stream_k_fixup_uniform<(int)256, (int)4, (int)2>(float *, const float2 *, int, int, int, int, int, int, uint3, uint3, uint3)",25,0.041056,0.0
+llama,cuda,"void flash_attn_stream_k_fixup_uniform<(int)512, (int)1, (int)8>(float *, const float2 *, int, int, int, int, int, int, uint3, uint3, uint3)",5,0.028064,0.0
+llama,cuda,"void flash_attn_stream_k_fixup_uniform<(int)512, (int)2, (int)8>(float *, const float2 *, int, int, int, int, int, int, uint3, uint3, uint3)",5,0.013888,0.0
