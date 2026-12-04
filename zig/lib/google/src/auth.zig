@@ -68,6 +68,12 @@ pub const RequestControl = struct {
         if (self.deadline_ns) |deadline| if (platform.time.monotonicNs() >= deadline) return error.Timeout;
     }
 
+    fn waitForRefresh(self: RequestControl, io: ?std.Io) !void {
+        try self.check();
+        if (io) |lane| try lane.sleep(.fromMilliseconds(1), .awake) else platform.time.yieldNow();
+        try self.check();
+    }
+
     pub fn remainingTimeoutMs(self: RequestControl) !?u64 {
         try self.check();
         const deadline = self.deadline_ns orelse return null;
@@ -300,6 +306,7 @@ pub const CachedTokenSource = struct {
     filesystem_io: ?std.Io,
     mutex: std.atomic.Mutex = .unlocked,
     cached_token: ?AccessToken = null,
+    refreshing: bool = false,
 
     pub fn init(alloc: Allocator, cfg: Config) !CachedTokenSource {
         return try initWithAuthorities(alloc, cfg, null, null);
@@ -382,44 +389,75 @@ pub const CachedTokenSource = struct {
         return self.accessTokenAllocWithControl(alloc, .{});
     }
 
-    pub fn accessTokenAllocWithControl(self: *CachedTokenSource, alloc: Allocator, control: RequestControl) ![]u8 {
-        try control.check();
-        while (!self.mutex.tryLock()) {
-            try control.check();
-            if (self.io) |io| {
-                try io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
-            } else {
-                @import("antfly_platform").time.yieldNow();
-            }
-        }
-        defer self.mutex.unlock();
-        try control.check();
-        return self.accessTokenAllocLocked(alloc, control);
+    fn lockForRequest(self: *CachedTokenSource, control: RequestControl) !void {
+        while (!self.mutex.tryLock()) try control.waitForRefresh(self.io);
     }
 
-    fn accessTokenAllocLocked(self: *CachedTokenSource, alloc: Allocator, control: RequestControl) ![]u8 {
-        const now = nowSeconds();
-        if (self.cached_token) |token| {
-            if (token.expires_at_s > now + 30) return try alloc.dupe(u8, token.value);
-        }
+    fn lockForCleanup(self: *CachedTokenSource) void {
+        while (!self.mutex.tryLock()) platform.time.yieldNow();
+    }
 
-        var minted = self.mintTokenAlloc(self.alloc, now, control) catch |err| {
+    fn finishRefresh(self: *CachedTokenSource) void {
+        self.lockForCleanup();
+        self.refreshing = false;
+        self.mutex.unlock();
+    }
+
+    pub fn accessTokenAllocWithControl(self: *CachedTokenSource, alloc: Allocator, control: RequestControl) ![]u8 {
+        while (true) {
             try control.check();
-            if (err == error.Cancelled) return err;
-            // A proactive refresh failure must not turn a still-valid token
-            // into an outage. Once expired, fail closed and surface the auth
-            // provider error.
+            try self.lockForRequest(control);
+            const now = nowSeconds();
             if (self.cached_token) |token| {
-                if (token.expires_at_s > nowSeconds()) return try alloc.dupe(u8, token.value);
+                if (token.expires_at_s > now + 30 or (self.refreshing and token.expires_at_s > now)) {
+                    const result = alloc.dupe(u8, token.value) catch |err| {
+                        self.mutex.unlock();
+                        return err;
+                    };
+                    self.mutex.unlock();
+                    errdefer alloc.free(result);
+                    try control.check();
+                    return result;
+                }
+            }
+            if (self.refreshing) {
+                self.mutex.unlock();
+                try control.waitForRefresh(self.io);
+                continue;
+            }
+            self.refreshing = true;
+            self.mutex.unlock();
+            break;
+        }
+        // One caller refreshes while followers can still borrow a valid token.
+        defer self.finishRefresh();
+        var minted = self.mintTokenAlloc(self.alloc, nowSeconds(), control) catch |err| {
+            try control.check();
+            if (err == error.Cancelled or err == error.Canceled) return err;
+            self.lockForCleanup();
+            const fallback: ?[]u8 = if (self.cached_token) |token| blk: {
+                if (token.expires_at_s <= nowSeconds()) break :blk null;
+                break :blk alloc.dupe(u8, token.value) catch |allocation_error| {
+                    self.mutex.unlock();
+                    return allocation_error;
+                };
+            } else null;
+            self.mutex.unlock();
+            if (fallback) |result| {
+                errdefer alloc.free(result);
+                try control.check();
+                return result;
             }
             return err;
         };
         errdefer minted.deinit(self.alloc);
         try control.check();
-
-        // Finish fallible caller allocation before transferring ownership to
-        // the cache; minted's errdefer must never free a published token.
+        // Allocate and validate the caller's copy before publishing the cache.
         const result = try alloc.dupe(u8, minted.value);
+        errdefer alloc.free(result);
+        try self.lockForRequest(control);
+        defer self.mutex.unlock();
+        try control.check();
         if (self.cached_token) |*existing| existing.deinit(self.alloc);
         self.cached_token = minted;
         return result;
@@ -641,40 +679,50 @@ pub const CredentialManager = struct {
         return self.tokenSourceWithControl(credentials_path, scope, .{});
     }
 
-    pub fn tokenSourceWithControl(
-        self: *CredentialManager,
-        credentials_path: ?[]const u8,
-        scope: []const u8,
-        control: RequestControl,
-    ) !*CachedTokenSource {
+    pub fn tokenSourceWithControl(self: *CredentialManager, credentials_path: ?[]const u8, scope: []const u8, control: RequestControl) !*CachedTokenSource {
         try control.check();
         const key = credentialSourceCacheKey(credentials_path, scope);
-
-        while (!self.mutex.tryLock()) {
+        while (!self.mutex.tryLock()) try control.waitForRefresh(self.io);
+        const existing = self.sources.get(key);
+        self.mutex.unlock(self.io);
+        if (existing) |source| {
             try control.check();
-            try self.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
-        }
-        defer self.mutex.unlock(self.io);
-        try control.check();
-        if (self.sources.get(key)) |source| {
             return source;
         }
 
-        const source = try self.alloc.create(CachedTokenSource);
-        errdefer self.alloc.destroy(source);
-        source.* = blk: {
-            var cfg = if (credentials_path) |path|
-                configFromFileAlloc(self.alloc, path, scope) catch return error.MissingGoogleCredentials
+        const candidate = try self.alloc.create(CachedTokenSource);
+        var candidate_owned = true;
+        defer if (candidate_owned) self.alloc.destroy(candidate);
+        candidate.* = blk: {
+            var cfg = (if (credentials_path) |path|
+                configFromFileAlloc(self.alloc, path, scope)
             else
-                configFromEnvAlloc(self.alloc, scope) catch return error.MissingGoogleCredentials;
+                configFromEnvAlloc(self.alloc, scope)) catch |err| {
+                try control.check();
+                return if (err == error.OutOfMemory) err else error.MissingGoogleCredentials;
+            };
             errdefer cfg.deinit(self.alloc);
             try control.check();
             break :blk try CachedTokenSource.initWithIo(self.alloc, cfg, self.io);
         };
-        errdefer source.deinit();
+        defer if (candidate_owned) candidate.deinit();
         try control.check();
-        try self.sources.put(self.alloc, key, source);
-        return source;
+        while (!self.mutex.tryLock()) try control.waitForRefresh(self.io);
+        // Another caller may have installed the same source during I/O.
+        // Dispose the losing candidate only after releasing the mutex.
+        const winner = self.sources.get(key);
+        if (winner == null) self.sources.put(self.alloc, key, candidate) catch |err| {
+            self.mutex.unlock(self.io);
+            return err;
+        };
+        self.mutex.unlock(self.io);
+        if (winner) |source| {
+            try control.check();
+            return source;
+        }
+        candidate_owned = false;
+        try control.check();
+        return candidate;
     }
 };
 
@@ -1589,4 +1637,49 @@ test "google auth remaining budget includes previous exchanges" {
     const after = (try control.remainingTimeoutMs()).?;
     try std.testing.expect(after < before);
     try std.testing.expectError(error.Timeout, projectIdFromDefaultCredentialsAllocWithControl(std.testing.allocator, .{ .deadline_ns = 0 }));
+}
+
+test "google auth refresh followers use valid tokens and await expired ones" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg = Config{
+        .credentials = .{ .metadata = .{
+            .token_url = try alloc.dupe(u8, "http://metadata.test/token"),
+            .project_id_url = try alloc.dupe(u8, "http://metadata.test/project"),
+        } },
+        .scope = try alloc.dupe(u8, default_scope),
+    };
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        calls: std.atomic.Value(usize) = .init(0),
+        fn request(raw: ?*anyopaque, a: Allocator, _: HttpMethod, _: []const u8, _: []const HeaderPair, _: ?[]const u8, _: ?[]const u8, _: RequestControl) !TransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            self.entered.set(std.testing.io);
+            try self.release.wait(std.testing.io);
+            return .{ .status = 200, .body = try a.dupe(u8, "{\"access_token\":\"fresh\",\"expires_in\":3600}") };
+        }
+    };
+    var gate: Gate = .{};
+    var source = CachedTokenSource.initWithRequestFn(alloc, cfg, &gate, Gate.request);
+    defer source.deinit();
+    source.io = io;
+    source.cached_token = .{ .value = try alloc.dupe(u8, "previous"), .expires_at_s = nowSeconds() + 20 };
+    var owner = try io.concurrent(CachedTokenSource.accessTokenAlloc, .{ &source, alloc });
+    defer if (owner.cancel(io)) |token| alloc.free(token) else |_| {};
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    const previous = try source.accessTokenAllocWithControl(alloc, RequestControl.fromTimeout(1000, null));
+    defer alloc.free(previous);
+    try std.testing.expectEqualStrings("previous", previous);
+    source.lockForCleanup();
+    source.cached_token.?.expires_at_s = 0;
+    source.mutex.unlock();
+    try std.testing.expectError(error.Timeout, source.accessTokenAllocWithControl(alloc, RequestControl.fromTimeout(5, null)));
+    var follower = try io.concurrent(CachedTokenSource.accessTokenAlloc, .{ &source, alloc });
+    defer if (follower.cancel(io)) |token| alloc.free(token) else |_| {};
+    gate.release.set(io);
+    try std.testing.expectEqualStrings("fresh", try follower.await(io));
+    try std.testing.expectEqualStrings("fresh", try owner.await(io));
+    try std.testing.expectEqual(@as(usize, 1), gate.calls.load(.monotonic));
 }
