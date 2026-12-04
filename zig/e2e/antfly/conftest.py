@@ -1952,6 +1952,9 @@ class PdfOcrE2EServer:
                     results = []
                     for index, item in enumerate(payload["requests"]):
                         with outer._lock:
+                            text = outer.generator_text
+                            if isinstance(text, list):
+                                text = text[len(outer.generator_calls) % len(text)]
                             outer.generator_calls.append(item["body"])
                         results.append(
                             {
@@ -1960,9 +1963,7 @@ class PdfOcrE2EServer:
                                     "choices": [
                                         {
                                             "finish_reason": outer.generator_finish_reason,
-                                            "message": {
-                                                "content": outer.generator_text
-                                            },
+                                            "message": {"content": text},
                                         }
                                     ]
                                 },

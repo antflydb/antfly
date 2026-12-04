@@ -25645,6 +25645,8 @@ fn recoverTruncatedPdfPage(
         .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
     };
     req.require_complete_generation = producer_type == .generator;
+    // Place generator discovery on a vision-capable route before rendering.
+    if (req.require_complete_generation) req.media = &.{.{ .bytes = "x", .mime_type = "image/png" }};
     const borrowed = producer_type == .reader and try assetProducerBorrowedRasterBatchAvailableGuarded(runtime, scoped, work, &.{req});
     if (try assetProviderCapabilities(runtime, scoped, work, &.{req})) |caps| {
         if (!caps.supports(.{ .image = true }) or (!borrowed and !caps.acceptsMimeType("image/png"))) return .unsupported_reader_media;
@@ -25757,6 +25759,10 @@ fn recoverTruncatedPdfPage(
         retry_after_ms = null;
         calls.* += 1;
         const result = produceRuntimeOcrCrop(runtime, scoped, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
+            if (err == error.InferenceOutputIncomplete) {
+                try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+                return .output_limit;
+            }
             if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
             return invocation.mapError(err);
         };

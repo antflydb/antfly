@@ -441,7 +441,9 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
-def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
+def _region_window_pdf(
+    pages, inline_image=False, *, labeled_plate=False, footer="FOOTER"
+):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -458,7 +460,7 @@ def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
             grid = "q 0.1 0.6 0.2 rg 0 80 201 100 re f Q "
             if labeled_plate:
                 grid += "BT /F1 18 Tf 20 140 Td (FOOTER) Tj ET "
-            text = "FOOTER"
+            text = footer
         if n in (9, 17):
             # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
             # line ends square and aligned at the outer grid intersections.
@@ -508,6 +510,7 @@ def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
         ("stop", "FOOTER", True),
         ("length", "FOOTER", False),
         ("stop", "INVENTED", False),
+        ("stop", ["INVENTED", "PRINT"], False),
     ],
 )
 def test_generator_repairs_only_corroborated_completed_crops(
@@ -521,7 +524,10 @@ def test_generator_repairs_only_corroborated_completed_crops(
     server.generator_finish_reason = finish
     table = f"generator_page_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
-    pdf = _region_window_pdf(1, labeled_plate=True)
+    partial = isinstance(reading, list)
+    pdf = _region_window_pdf(
+        1, labeled_plate=not partial, footer="FINE PRINT" if partial else "FOOTER"
+    )
     artifact = _document_units_asset_enrichment()
     artifact["producer_json"]["config"]["ocr"] = {
         "mode": "always",
@@ -580,6 +586,8 @@ def test_generator_repairs_only_corroborated_completed_crops(
         f"/tables/{table}/query",
         {
             "fields": ["text", "provenance"],
+            "order_by": [{"field": "_hierarchy.position"}, {"field": "_id"}],
+            "limit": 1,
             "hierarchy": {
                 "children": {
                     "parent": {"level": "source", "id": "pdf"},
@@ -590,6 +598,12 @@ def test_generator_repairs_only_corroborated_completed_crops(
     )
     unit = response["responses"][0]["hits"]["hits"][0]["_source"]
     assert "INVENTED" not in unit["text"]
+    if partial:
+        assert "region_recovery=partial" in unit["provenance"]["extraction_warning"]
+        assert any(
+            unit["text"].encode()[slice(*r["span"])] == b"PRINT"
+            for r in unit["provenance"]["text_regions"]
+        )
     if complete:
         assert unit["provenance"]["reader_revision"] == "b" * 40
         assert unit["provenance"]["method"] == "ocr_text_regions"
