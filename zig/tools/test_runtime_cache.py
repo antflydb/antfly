@@ -1812,9 +1812,14 @@ class RuntimeCacheTest(unittest.TestCase):
 
     def test_host_generator_cache_contracts(self):
         names = ("openapi-zig", "antfly-quant-kernel-codegen", "protoc-zig", "yacc-zig")
-        # A private cold compiler cache also builds the configurer and four
-        # LLVM host executables. Keep warm cache checks at the normal deadline.
-        self.build("cache-host-tools", timeout=600)
+        # Establish the fixture paths before warming the cache so the two
+        # edits below change only file contents, never symlink identities.
+        httpx = self.own("zig/lib/httpx/src/httpx.zig")
+        source = self.own("zig/pkg/inference/src/quant_kernel_codegen_main.zig")
+        # Both the cold baseline and the intentional generator rebuild run LLVM.
+        # The intervening cache hits use the ordinary warm deadline.
+        compile_timeout = 600
+        self.build("cache-host-tools", timeout=compile_timeout)
         for settings in (
             ("-Doptimize=fast",),
             ("-Doptimize=safe", "-Dcuda-artifacts=portable", "-Dwebgpu=true"),
@@ -1826,7 +1831,6 @@ class RuntimeCacheTest(unittest.TestCase):
                     self.assertRegex(output, rf"compile exe {name} safe \S+ cached")
 
         # HTTPX is a dependency of generated consumers, not of the host compiler.
-        httpx = self.own("zig/lib/httpx/src/httpx.zig")
         httpx.write_bytes(httpx.read_bytes() + b"\n// unrelated HTTP runtime edit\n")
         output = self.build("cache-host-tools")
         for name in names:
@@ -1834,9 +1838,8 @@ class RuntimeCacheTest(unittest.TestCase):
 
         # Real generator source remains an input despite independence from the
         # product profile, target, and inactive backend settings.
-        source = self.own("zig/pkg/inference/src/quant_kernel_codegen_main.zig")
         source.write_bytes(source.read_bytes() + b"\n// generator cache regression\n")
-        output = self.build("cache-host-tools")
+        output = self.build("cache-host-tools", timeout=compile_timeout)
         self.assertRegex(
             output, r"compile exe antfly-quant-kernel-codegen safe \S+ success"
         )
