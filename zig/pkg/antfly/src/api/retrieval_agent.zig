@@ -1722,6 +1722,7 @@ fn executeInternal(
             cfg,
         );
         eval_result = generated_eval_result;
+        recordEvalRecall(request.queries, generated_eval_result);
         try live.emitValue("eval", generated_eval_result);
         try appendStep(arena, &steps_list, &live, .{
             .kind = .validation,
@@ -5446,6 +5447,19 @@ const ConfidenceScores = struct {
     generation_confidence: f32,
     context_relevance: f32,
 };
+
+/// Feeds recall@k from an eval run into per-index statistics, for each index
+/// the request's queries named. This is the online recall estimate: it exists
+/// wherever callers run evals with ground truth.
+fn recordEvalRecall(queries: []const RetrievalQueryRequest, result: eval_openapi.EvalResult) void {
+    const scores = result.scores orelse return;
+    const retrieval = scores.retrieval orelse return;
+    const recall = (retrieval.map.get("recall") orelse return).score orelse return;
+    for (queries) |query| {
+        const table = query.table orelse continue;
+        for (query.indexes orelse continue) |index| @import("query_stats.zig").shared.recordRecall(table, index, recall);
+    }
+}
 
 fn buildEvalResult(
     alloc: std.mem.Allocator,

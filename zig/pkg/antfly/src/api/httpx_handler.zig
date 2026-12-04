@@ -2985,7 +2985,10 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
         var arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena.deinit();
-        return ctx.openApiJson(try policy_admin.queryStats(arena.allocator()));
+        // Compaction debt is best effort: statistics stay available when the
+        // table snapshot or a shard's storage status is not.
+        const compaction = self.api_server.compactionDebt(arena.allocator()) catch null;
+        return ctx.openApiJson(try policy_admin.queryStats(arena.allocator(), compaction));
     }
 
     fn resetQueryStats(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -3024,7 +3027,8 @@ pub const AntflyApiHandler = struct {
         };
         var arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena.deinit();
-        const outcome = @import("policy_optimizer.zig").run(arena.allocator(), runner.iface(), body) catch |err| switch (err) {
+        const workload: @import("policy_optimizer.zig").Workload = .{ .compaction = self.api_server.compactionDebt(arena.allocator()) catch null };
+        const outcome = @import("policy_optimizer.zig").run(arena.allocator(), runner.iface(), body, workload) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 502, @errorName(err)),
         };
@@ -11811,6 +11815,9 @@ pub const AntflyApiHandler = struct {
         const elapsed_us = (platform_time.monotonicNs() -| started_ns) / std.time.ns_per_us;
         const now_s: i64 = @intCast(@divTrunc(platform_time.realtimeNs(), std.time.ns_per_s));
         query_stats.shared.record(table, query_stats.shapeOf(alloc, body), elapsed_us, status, response_bytes, request_id, now_s);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        query_stats.shared.recordIndexes(table, query_stats.indexesOf(arena.allocator(), body), elapsed_us, status);
     }
 
     pub fn batchWrite(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {

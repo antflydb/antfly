@@ -19,6 +19,8 @@ const Allocator = std.mem.Allocator;
 const platform_sync = @import("antfly_platform").sync;
 const AtomicU64 = @import("antfly_platform").atomic.Value(u64);
 const adaptive_mod = @import("adaptive.zig");
+const policy_hooks = @import("../../../policy/hooks.zig");
+const policy_observer = @import("../../../policy/observer.zig");
 const algebra = @import("algebra.zig");
 const cylinder = @import("cylinder.zig");
 const distributed_mod = @import("distributed.zig");
@@ -13543,7 +13545,9 @@ pub const Index = struct {
         else
             PersistedObservationMeta{};
         const next_count = prior.count + 1;
-        const lifecycle = adaptive_mod.nextLifecycle(self.config().adaptive.policy(), next_count, prior.lifecycle);
+        const adaptive_policy = self.config().adaptive.policy();
+        const lifecycle = adaptive_mod.nextLifecycle(adaptive_policy, next_count, prior.lifecycle);
+        const hook_input = adaptive_mod.materializeHookInput(adaptive_policy, next_count, prior.lifecycle);
         const encoded = try self.encodePersistedObservationAlloc(shape, next_count, reason, recommendation, lifecycle);
         defer self.alloc.free(encoded);
         try txn.put(key, encoded);
@@ -13559,6 +13563,8 @@ pub const Index = struct {
         defer wal_trace_scope.end();
         try raw_txn.commit();
         self.invalidateAdaptiveReadySpecCache();
+        // Shadow evaluation only: the lifecycle above is already decided.
+        if (hook_input) |input| policy_observer.observe(.storage_materialize, &policy_hooks.Materialize.T.encode(input));
     }
 
     fn persistObservationCount(

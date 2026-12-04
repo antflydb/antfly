@@ -229,8 +229,22 @@ pub fn setRules(arena: std.mem.Allocator, hook_name: []const u8, body: []const u
     }.op);
 }
 
-pub fn queryStats(arena: std.mem.Allocator) !admin.QueryStats {
+pub fn queryStats(arena: std.mem.Allocator, compaction: ?[]const admin.TableCompactionDebt) !admin.QueryStats {
     const snap = try query_stats.shared.snapshot(arena);
+    const indexes = try arena.alloc(admin.IndexQueryStats, snap.indexes.len);
+    for (snap.indexes, indexes) |x, *o| o.* = .{
+        .table = x.table,
+        .index = x.index,
+        .count = x.count,
+        .errors = x.errors,
+        .mean_ms = x.mean_ms,
+        .p50_ms = x.p50_ms,
+        .p95_ms = x.p95_ms,
+        .p99_ms = x.p99_ms,
+        .recall_samples = x.recall_samples,
+        .mean_recall = if (x.mean_recall) |v| .{ .value = v } else .absent,
+        .last_recall = if (x.last_recall) |v| .{ .value = v } else .absent,
+    };
     const patterns = try arena.alloc(admin.QueryPatternStats, snap.patterns.len);
     for (snap.patterns, patterns) |p, *o| o.* = .{
         .table = p.table,
@@ -259,6 +273,8 @@ pub fn queryStats(arena: std.mem.Allocator) !admin.QueryStats {
         .slow_threshold_ms = snap.slow_threshold_ms,
         .slow_queries_total = snap.slow_queries_total,
         .overflowed = snap.overflowed,
+        .indexes = indexes,
+        .compaction = compaction,
     };
 }
 
@@ -331,7 +347,7 @@ test "policy admin renders query statistics" {
     defer query_stats.shared.reset();
     const shape = query_stats.shapeOf(testing.allocator, "{\"semantic_search\":\"x\",\"limit\":3}");
     query_stats.shared.record("docs", shape, 2_000_000, 200, 128, "req-9", 42);
-    const stats = try queryStats(arena_impl.allocator());
+    const stats = try queryStats(arena_impl.allocator(), null);
     try testing.expectEqual(@as(usize, 1), stats.patterns.len);
     try testing.expectEqualStrings("semantic_search", stats.patterns[0].shape[0]);
     try testing.expectEqual(@as(usize, 1), stats.slow_queries.len);

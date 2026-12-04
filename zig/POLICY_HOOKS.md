@@ -1,6 +1,6 @@
 # Policy Hooks
 
-Status: implemented in part. [Implementation status](#implementation-status) says what exists and where it
+Status: implemented, cluster scope only. [Implementation status](#implementation-status) says what exists and where it
 differs from the proposal below; where they disagree, that section describes the code.
 
 Antfly makes many tuning decisions with fixed heuristics: when an agent compacts its context, how a research run
@@ -44,6 +44,10 @@ project rules per hook; installing or promoting a shadow policy resets its shado
 | `research.verify_focus` (`verify_focus`) | `verify` / `skip` per section | `verify` | always verify uncited sections |
 | `storage.split_shard` (`split_or_merge`) | `keep` / `split` | the reconciler's threshold | no small splits, shard cap |
 | `storage.materialize` (`should_materialize`) | `observe` / `recommend` | the adaptive threshold | at least half the evidence |
+| `storage.merge_shards` (`split_or_merge`) | `keep` / `merge` | the reconciler's thresholds | no oversized merges |
+| `storage.l0_compaction` (compaction score) | `wait` / `compact` | the level-0 part of the maintenance score | always compact over the hard limit |
+| `storage.hbc_search_width` (search width) | 25-400 % of the width the search uses | 100 | keep explicit widths, never narrow filtered searches |
+| `storage.lake_maintenance` (lake maintenance) | `run` / `skip` per stage | `run` | never skip a full interval past due |
 
 Agent context hooks also accept request-scoped policies in `context_management.policies`, checked once and cached
 by source. Agent hooks run only when a policy is installed; without one the code path is unchanged.
@@ -52,13 +56,22 @@ by source. Agent hooks run only when a policy is installed; without one the code
 (409); the mechanism keeps deciding and the hook counts shadow disagreements. `storage.split_shard` is evaluated
 by the leader's reconciler for each shard that passed its safety checks, through a new `policy_hooks` capability
 of the API-kernel ABI (`policy_observe`), because the reconciler and the registry live in different archives.
-`storage.materialize` is in the catalog but not reported yet: the algebraic index runs in the storage-engine
-archive, which has no channel to the registry. Merge, LSM compaction score, HBC search width and lake
-maintenance hooks are not implemented.
+The other storage hooks report from where their mechanism runs: `storage.merge_shards` from the
+same reconciler pass; `storage.materialize` after each persisted algebraic query-shape observation,
+`storage.l0_compaction` once per LSM maintenance step, and `storage.hbc_search_width` for each approximate HBC
+search, all from the storage-engine archive through `policy/observer.zig` (a C-ABI callback the API installs
+with the engine's `antfly_storage_engine_set_policy_observer_v1` export when it creates the registry); and
+`storage.lake_maintenance` from the lake maintenance scheduler before it plans a stage. Inputs that compare a
+value with a mechanism threshold are rounded so that the threshold stays exact (`size_pct > 100` exactly when the
+mechanism would split).
 
 **Statistics** (`api/query_stats.zig`). Per-table query patterns keyed by the request's top-level features, with
-counts, errors, latency percentiles and response bytes, plus a slow query log. Per-index latency, recall
-estimates and compaction debt are not implemented.
+counts, errors, latency percentiles and response bytes, plus a slow query log. Per (table, index) latency for
+queries that name indexes (a query naming several counts its whole latency for each). Recall@k per index comes
+from retrieval-agent eval runs with ground truth: each run records its recall for every index its queries named,
+so recall estimates exist where an eval set exists, as proposed; nothing runs extra exhaustive searches.
+Compaction debt per table (level-0 runs, runs, bytes, maintenance score and debt hint) comes from the storage
+status the table APIs already report. All of it is per node.
 
 **API** (admin listener, storage-maintenance permission): `GET`/`DELETE /admin/v1/stats/queries`,
 `GET /admin/v1/policies/hooks`, and under `/admin/v1/policies/hooks/{hook}/`: `POST check`,
@@ -67,9 +80,11 @@ estimates and compaction debt are not implemented.
 
 **Optimizer agent** (`api/policy_optimizer.zig`, `POST /admin/v1/policies/optimize`). Without a chain it only
 recommends promote, keep or uninstall for each shadow policy from its counters. With a chain it asks the model
-for policies, using the hook catalog, counters and query statistics; checks each one; gives the model one repair
-round with the checker's counterexample; and installs proven proposals in shadow mode on hooks with no shadow
-experiment. It never installs or promotes an active policy. `EXPLAIN ANALYZE` input is not used yet.
+for policies, using the hook catalog, counters, query patterns, per-index latency and recall, compaction debt,
+and up to four `EXPLAIN ANALYZE` results the caller passes in `explain_analyze`; checks each proposal; gives the
+model one repair round with the checker's counterexample; and installs proven proposals in shadow mode on hooks
+with no shadow experiment. It never installs or promotes an active policy, and it never runs SQL itself, so it
+reads no table data with its own authority.
 
 **Replication** (`api/policy_store.zig`). Policies are cluster-scoped. Each hook's active policy, shadow
 policy and rules are one JSON row `policies/<hook>` in the metadata group's replicated job-state store. Only the
@@ -82,7 +97,14 @@ the node's hook version (after an upgrade changed a hook) is not installed and i
 data-only processes do not receive replicated policies, so storage and agent hooks there run their defaults.
 Table and agent scopes and the extension `policy` object kind are not implemented.
 
-**Not done.** Mutation testing and simulation runs with random policies are not written.
+**Checker tests** (`policy/property_tests.zig`). Random policies drawn from every hook's schema and every
+single-token mutant of every default policy (swapped comparison or connective, a literal moved by one, another
+enum value) go through the checker, and its verdict must agree with concrete evaluation: a proven policy keeps
+every rule on 2,000 sampled and boundary inputs, and a counterexample really violates. A registry simulation
+interleaves random installs, promotions, uninstalls and decisions and requires that no decision breaks a rule
+and no fallback or default violation is ever counted.
+
+**Not done.** Table and agent policy scopes, and the extension `policy` object kind.
 
 ## Background
 

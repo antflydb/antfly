@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const policy_hooks = @import("../policy/hooks.zig");
+const policy_observer = @import("../policy/observer.zig");
 const builtin = @import("builtin");
 const platform = @import("antfly_platform");
 const Allocator = std.mem.Allocator;
@@ -3360,6 +3362,7 @@ pub const Backend = struct {
         const reclaim_visits_before = self.obsolete_reclaim_visits;
         const planning_slices_before = self.directory_planning_slices;
         if (self.options.backend.read_only) return false;
+        self.observeL0CompactionPolicyLocked();
         if ((self.outputCleanupDelayLocked() orelse 1) == 0) {
             const progressed = self.drainOutputCleanupSliceLocked() catch |err| switch (err) {
                 error.OutOfMemory, error.ResourceBudgetExceeded => return false,
@@ -3506,6 +3509,20 @@ pub const Backend = struct {
         const fan_in = self.options.bulk_ingest_tiered_l0_fan_in;
         if (fan_in < 2 or !self.l0SoftPressureLocked()) return false;
         return compaction_mod.bulkDirectoryPlanningDue(self, .{ .fan_in = fan_in, .max_bytes = self.options.max_compaction_input_bytes });
+    }
+
+    /// Reports this step's level-0 state to `storage.l0_compaction` for
+    /// shadow evaluation. The maintenance score still decides.
+    fn observeL0CompactionPolicyLocked(self: *Backend) void {
+        if (!policy_observer.installed()) return;
+        const input = policy_hooks.L0Compaction.input(
+            self.runs.l0Files(),
+            self.effectiveL0SoftLimitRuns(),
+            self.effectiveL0HardLimitRuns(),
+            self.leveledMaintenanceL0LimitLocked(),
+            self.maintenanceL0TierDueLocked(),
+        );
+        policy_observer.observe(.storage_l0_compaction, &policy_hooks.L0Compaction.T.encode(input));
     }
 
     fn leveledMaintenanceL0LimitLocked(self: *const Backend) ?usize {

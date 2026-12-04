@@ -45,6 +45,19 @@ const Body = struct {
     min_shadow_evaluations: ?i64 = null,
     max_total_tokens: ?i64 = null,
     max_cost_micro_usd: ?i64 = null,
+    explain_analyze: ?[]const Explain = null,
+};
+
+const Explain = struct { statement: []const u8, plan: std.json.Value };
+
+pub const max_explains = 4;
+const max_explain_statement_bytes = 4096;
+const max_explain_plan_bytes = 16 * 1024;
+
+/// Node state the optimizer reads besides the policy registry and query
+/// statistics. Missing pieces are left out of the model's context.
+pub const Workload = struct {
+    compaction: ?[]const admin.TableCompactionDebt = null,
 };
 
 pub const Outcome = union(enum) {
@@ -54,9 +67,17 @@ pub const Outcome = union(enum) {
 
 /// Runs the optimizer. `runner` is required only when the body names a
 /// chain. Model and transport errors are returned to the caller.
-pub fn run(arena: std.mem.Allocator, runner: ?retrieval_agent.GenerationRunner, body: []const u8) !Outcome {
+pub fn run(arena: std.mem.Allocator, runner: ?retrieval_agent.GenerationRunner, body: []const u8, workload: Workload) !Outcome {
     const req = std.json.parseFromSliceLeaky(Body, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .bad_request = "invalid policy optimizer request" };
+    const explains = req.explain_analyze orelse &.{};
+    if (explains.len > max_explains) return .{ .bad_request = "explain_analyze accepts at most 4 plans" };
+    const explain_plans = try arena.alloc([]const u8, explains.len);
+    for (explains, explain_plans) |e, *plan| {
+        if (e.statement.len > max_explain_statement_bytes) return .{ .bad_request = "explain_analyze statement is over 4096 bytes" };
+        plan.* = try std.json.Stringify.valueAlloc(arena, e.plan, .{});
+        if (plan.len > max_explain_plan_bytes) return .{ .bad_request = "explain_analyze plan is over 16 KiB" };
+    }
     const max_proposals: usize = if (req.max_proposals) |n|
         (if (n < 1 or n > max_proposals_cap) return .{ .bad_request = "max_proposals must be 1-8" } else @intCast(n))
     else
@@ -89,7 +110,8 @@ pub fn run(arena: std.mem.Allocator, runner: ?retrieval_agent.GenerationRunner, 
     var ledger = agent_usage.Ledger.init(.policy_optimizer, budget, base_runner.ledger);
     var gen = base_runner;
     gen.ledger = &ledger;
-    try propose(arena, gen, chain, &targets, max_proposals, req.install_shadow orelse true, &result);
+    const context: Context = .{ .workload = workload, .explains = explains, .explain_plans = explain_plans };
+    try propose(arena, gen, chain, &targets, max_proposals, req.install_shadow orelse true, context, &result);
     result.usage = usage(&ledger);
     return .{ .ok = result };
 }
@@ -101,6 +123,7 @@ fn propose(
     targets: *const [hooks.count]bool,
     max_proposals: usize,
     install: bool,
+    context: Context,
     result: *admin.PolicyOptimizeResult,
 ) !void {
     var gen = gen_in;
@@ -116,7 +139,7 @@ fn propose(
 
     var messages: std.ArrayList(generating.ChatMessage) = .empty;
     try messages.append(arena, .{ .role = .system, .content = .{ .text = system_prompt } });
-    try messages.append(arena, .{ .role = .user, .content = .{ .text = try contextMessage(arena, candidates.items, max_proposals) } });
+    try messages.append(arena, .{ .role = .user, .content = .{ .text = try contextMessage(arena, candidates.items, max_proposals, context) } });
 
     gen.role = .planner;
     const first = (try ask(arena, gen, chain, &messages, result)) orelse return;
@@ -306,24 +329,45 @@ const system_prompt =
     \\{"proposals":[{"hook":"<hook name>","name":"<short-kebab-name>","source":"<policy>","rationale":"<one sentence citing the statistics>"}]}
 ;
 
-fn contextMessage(arena: std.mem.Allocator, candidates: []const admin.PolicyHook, max_proposals: usize) ![]const u8 {
-    const stats = try policy_admin.queryStats(arena);
+const Context = struct {
+    workload: Workload = .{},
+    explains: []const Explain = &.{},
+    /// Serialized plans, parallel to `explains`.
+    explain_plans: []const []const u8 = &.{},
+};
+
+const max_index_stats = 20;
+const max_compaction_tables = 20;
+
+fn contextMessage(arena: std.mem.Allocator, candidates: []const admin.PolicyHook, max_proposals: usize, context: Context) ![]const u8 {
+    const stats = try policy_admin.queryStats(arena, null);
     const patterns = stats.patterns[0..@min(stats.patterns.len, max_query_patterns)];
-    const Context = struct {
+    const indexes = stats.indexes orelse &.{};
+    const compaction = context.workload.compaction orelse &.{};
+    const Plan = struct { statement: []const u8, plan: []const u8 };
+    const plans = try arena.alloc(Plan, context.explains.len);
+    for (context.explains, context.explain_plans, plans) |e, text, *p| p.* = .{ .statement = e.statement, .plan = text };
+    const Payload = struct {
         max_proposals: usize,
         hooks: []const admin.PolicyHook,
         query_patterns: []const admin.QueryPatternStats,
         slow_query_threshold_ms: u64,
         slow_queries_total: u64,
+        index_stats: []const admin.IndexQueryStats,
+        compaction_debt: []const admin.TableCompactionDebt,
+        explain_analyze: []const Plan,
     };
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll("Current hooks, counters and workload statistics:\n");
-    try std.json.Stringify.value(Context{
+    try std.json.Stringify.value(Payload{
         .max_proposals = max_proposals,
         .hooks = candidates,
         .query_patterns = patterns,
         .slow_query_threshold_ms = stats.slow_threshold_ms,
         .slow_queries_total = stats.slow_queries_total,
+        .index_stats = indexes[0..@min(indexes.len, max_index_stats)],
+        .compaction_debt = compaction[0..@min(compaction.len, max_compaction_tables)],
+        .explain_analyze = plans,
     }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.print("\nPropose at most {d} policies.", .{max_proposals});
     return out.written();
@@ -392,7 +436,7 @@ test "policy optimizer checks, repairs and shadow-installs proposals but never a
     const body =
         \\{"chain":[{"generator":{"provider":"antfly","model":"fixture"}}],"hooks":["agent.stop_check","agent.tool_output"],"max_total_tokens":100000}
     ;
-    const outcome = try run(arena, model.iface(), body);
+    const outcome = try run(arena, model.iface(), body, .{});
     const result = outcome.ok;
     try testing.expectEqual(@as(usize, 2), model.calls);
     try testing.expect(model.last_prompt_has_counterexample);
@@ -413,7 +457,7 @@ test "policy optimizer checks, repairs and shadow-installs proposals but never a
 
     // Hooks with a running shadow experiment are not proposed for again.
     var idle: FakeModel = .{ .replies = &.{} };
-    const again = (try run(arena, idle.iface(), body)).ok;
+    const again = (try run(arena, idle.iface(), body, .{})).ok;
     try testing.expectEqual(@as(usize, 0), idle.calls);
     try testing.expect(again.stopped != null);
     try testing.expectEqual(@as(usize, 2), again.recommendations.len);
@@ -446,11 +490,11 @@ test "policy optimizer recommends promotion from shadow counters" {
     try testing.expect(std.mem.indexOf(u8, recs[0].reason, "25%") != null);
 
     // Without a chain the optimizer only recommends.
-    const outcome = try run(arena, null, "{\"min_shadow_evaluations\":4}");
+    const outcome = try run(arena, null, "{\"min_shadow_evaluations\":4}", .{});
     try testing.expectEqual(@as(usize, 0), outcome.ok.proposals.len);
     try testing.expectEqualStrings("promote", outcome.ok.recommendations[0].action);
-    try testing.expect(run(arena, null, "{\"max_proposals\":0}") catch unreachable == .bad_request);
-    try testing.expect((try run(arena, null, "{\"chain\":[{\"generator\":{\"provider\":\"antfly\",\"model\":\"m\"}}]}")) == .bad_request);
+    try testing.expect(run(arena, null, "{\"max_proposals\":0}", .{}) catch unreachable == .bad_request);
+    try testing.expect((try run(arena, null, "{\"chain\":[{\"generator\":{\"provider\":\"antfly\",\"model\":\"m\"}}]}", .{})) == .bad_request);
 }
 
 test "policy optimizer parses fenced and prose-wrapped replies" {
@@ -460,4 +504,26 @@ test "policy optimizer parses fenced and prose-wrapped replies" {
     try testing.expectEqual(@as(usize, 1), parseProposals(a, "Sure:\n{\"proposals\":[{\"hook\":\"h\",\"source\":\"1\"}]}\nDone.").?.len);
     try testing.expect(parseProposals(a, "no json here") == null);
     try testing.expect(parseProposals(a, "{\"other\":1}") == null);
+}
+
+test "policy optimizer context carries index stats, compaction debt and EXPLAIN ANALYZE plans" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    query_stats.shared.reset();
+    defer query_stats.shared.reset();
+    query_stats.shared.recordIndexes("docs", &.{"emb"}, 4_000, 200);
+    query_stats.shared.recordRecall("docs", "emb", 0.5);
+    const debt = [_]admin.TableCompactionDebt{.{ .table = "docs", .l0_runs = 9, .runs = 30, .run_bytes = 1 << 20, .maintenance_score = 40_000, .maintenance_debt_hint = 2 }};
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"plan\":[{\"op\":\"scan\",\"rows\":1200}]}", .{});
+    const explains = [_]Explain{.{ .statement = "SELECT * FROM docs", .plan = parsed }};
+    const plan_text = [_][]const u8{try std.json.Stringify.valueAlloc(arena, parsed, .{})};
+    const text = try contextMessage(arena, &.{}, 2, .{ .workload = .{ .compaction = &debt }, .explains = &explains, .explain_plans = &plan_text });
+    try testing.expect(std.mem.indexOf(u8, text, "\"index\":\"emb\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"mean_recall\":0.5") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"maintenance_score\":40000") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "SELECT * FROM docs") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "rows") != null);
+
+    try testing.expect((try run(arena, null, "{\"explain_analyze\":[{\"statement\":\"a\",\"plan\":1},{\"statement\":\"a\",\"plan\":1},{\"statement\":\"a\",\"plan\":1},{\"statement\":\"a\",\"plan\":1},{\"statement\":\"a\",\"plan\":1}]}", .{})) == .bad_request);
 }

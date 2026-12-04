@@ -4864,12 +4864,7 @@ pub const ApiHttpServer = struct {
     /// registry so installed shadow policies count disagreements. Hooks not
     /// in the catalog and malformed inputs are ignored.
     pub fn observePolicy(_: *const ApiHttpServer, hook: u8, inputs: []const i64) void {
-        const agent_policy = @import("agent_policy.zig");
-        if (hook >= agent_policy.hooks.count) return;
-        const id: agent_policy.hooks.Id = @fromBackingInt(@intCast(hook));
-        const reg = agent_policy.registry() catch return;
-        if (inputs.len != reg.hook(id).def.schema.fields.len) return;
-        reg.observe(id, inputs);
+        @import("agent_policy.zig").observe(hook, inputs);
     }
 
     pub fn pgwireStats(self: *ApiHttpServer) ?PgwireStats {
@@ -12549,6 +12544,28 @@ pub const ApiHttpServer = struct {
             .empty = result.ndjson.len == 0,
             .lsm = try self.bestEffortLsmStorageStatus(table_name),
         };
+    }
+
+    /// LSM compaction debt of every table with a storage status here, for
+    /// `/admin/v1/stats/queries`. Null when no table snapshot is available.
+    pub fn compactionDebt(self: *ApiHttpServer, arena: std.mem.Allocator) !?[]const @import("antfly_admin_openapi").TableCompactionDebt {
+        var snapshot = (try self.source.adminSnapshot()) orelse return null;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const statuses = (try self.collectTableStorageStatuses(self.alloc, &snapshot, null)) orelse return &.{};
+        defer tables_api.freeTableStorageStatuses(self.alloc, statuses);
+        var out: std.ArrayList(@import("antfly_admin_openapi").TableCompactionDebt) = .empty;
+        for (statuses) |status| {
+            const lsm = status.lsm orelse continue;
+            try out.append(arena, .{
+                .table = try arena.dupe(u8, status.table_name),
+                .l0_runs = lsm.l0_run_count,
+                .runs = lsm.run_count,
+                .run_bytes = lsm.run_bytes,
+                .maintenance_score = lsm.maintenance_score,
+                .maintenance_debt_hint = lsm.maintenance_debt_hint,
+            });
+        }
+        return out.items;
     }
 
     pub fn collectTableStorageStatuses(

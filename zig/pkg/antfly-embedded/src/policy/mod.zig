@@ -22,6 +22,7 @@ pub const checker = @import("checker.zig");
 pub const runtime = @import("runtime.zig");
 pub const hooks = @import("hooks.zig");
 pub const registry = @import("registry.zig");
+pub const observer = @import("observer.zig");
 
 pub const Value = lang.Value;
 pub const Schema = lang.Schema;
@@ -38,4 +39,6 @@ test {
     _ = runtime;
     _ = hooks;
     _ = registry;
+    _ = observer;
+    _ = @import("property_tests.zig");
 }

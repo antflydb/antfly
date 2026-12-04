@@ -77,6 +77,8 @@ const vectorindex_types = @import("antfly_vectorindex").types;
 const vectorindex_bulk_build = @import("antfly_vectorindex").bulk_build;
 const vectorindex_search_results = @import("antfly_vectorindex").search_results;
 const vectorindex_search_types = @import("antfly_vectorindex").search_types;
+const policy_hooks = @import("../policy/hooks.zig");
+const policy_observer = @import("../policy/observer.zig");
 const vectorindex_search = @import("antfly_vectorindex").search;
 const vectorindex_search_runtime = @import("antfly_vectorindex").search_runtime;
 const vectorindex_store = @import("antfly_vectorindex").store;
@@ -20181,7 +20183,24 @@ pub const HBCIndex = struct {
         return store.searchWithWorkingAllocatorAndStats(self.alloc, if (working) |*budget| budget.allocator() else self.alloc, req, search_stats);
     }
 
+    /// Reports an approximate search's width to `storage.hbc_search_width`
+    /// for shadow evaluation. The search keeps its width.
+    fn observeSearchWidthPolicy(self: *HBCIndex, req: SearchRequest) void {
+        if (!policy_observer.installed() or vectorindex_search_types.requiresExhaustiveCoverage(req)) return;
+        const filtered = req.filter_prefix.len != 0 or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
+            req.distance_over != null or req.distance_under != null or req.key_predicate != null;
+        const input = policy_hooks.HbcSearchWidth.input(
+            req.search_width orelse self.config.search_width,
+            req.search_width != null or req.search_effort != null,
+            req.k,
+            self.publishedActiveCount(),
+            filtered,
+        );
+        policy_observer.observe(.storage_hbc_search_width, &policy_hooks.HbcSearchWidth.T.encode(input));
+    }
+
     pub fn searchWithRequest(self: *HBCIndex, req: SearchRequest) !SearchResults {
+        self.observeSearchWidthPolicy(req);
         if (self.leann) |store| return try self.searchLeann(store, req, null);
         return try vectorindex_hbc_index.searchWithRequest(self, req, nowNs, elapsedSince);
     }
@@ -20192,6 +20211,7 @@ pub const HBCIndex = struct {
     }
 
     pub fn searchProfiledRequest(self: *HBCIndex, req: SearchRequest) !ProfiledSearchResults {
+        self.observeSearchWidthPolicy(req);
         if (self.leann) |store| {
             const start = nowNs();
             var search_stats: @import("antfly_vectorindex").leann.SearchStats = .{};

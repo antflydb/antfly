@@ -49,7 +49,24 @@ pub fn registry() error{OutOfMemory}!*Registry {
         };
     };
     @atomicStore(?*Registry, &shared_registry, r, .release);
+    // Storage mechanisms (the algebraic index) report hook inputs through the
+    // engine's observer slot; until a registry exists they report nothing.
+    @import("antfly_local_sources").storage_engine.setPolicyObserver(observeFromStorage);
     return r;
+}
+
+/// Shadow-evaluates a mechanism's report for `hook`. Unknown hooks and inputs
+/// of the wrong arity are ignored: reports cross archive boundaries.
+pub fn observe(hook: u8, inputs: []const i64) void {
+    if (hook >= hooks.count) return;
+    const id: hooks.Id = @fromBackingInt(@intCast(hook));
+    const reg = registry() catch return;
+    if (inputs.len != reg.hook(id).def.schema.fields.len) return;
+    reg.observe(id, inputs);
+}
+
+fn observeFromStorage(hook: u8, inputs: [*]const i64, len: usize) callconv(.c) void {
+    observe(hook, inputs[0..len]);
 }
 
 fn OutputOf(comptime H: type) type {
@@ -212,6 +229,24 @@ test "agent policy installed hooks decide only when installed" {
     defer _ = reg.uninstall(.agent_stop_check, .active);
     try std.testing.expectEqual(hooks.StopAction.stop, installed(hooks.StopCheck, .agent_stop_check, input).?);
     try std.testing.expectEqual(@as(u32, 50), pctOf(@as(usize, 5), @as(i64, 10)));
+}
+
+test "agent policy receives storage mechanism reports once a registry exists" {
+    const reg = try registry();
+    const id: hooks.Id = .storage_materialize;
+    const report = try reg.install(id, .shadow, "eager", "if s.progress_pct >= 50 then recommend else observe");
+    try std.testing.expect(report.ok());
+    defer _ = reg.uninstall(id, .shadow);
+    const before = reg.hook(id).counters.snapshot();
+    // What the algebraic index reports for a shape seen twice of three.
+    const inputs = hooks.Materialize.T.encode(.{ .observations = 2, .progress_pct = 66, .lazy = false });
+    policy.observer.observe(id, &inputs);
+    const after = reg.hook(id).counters.snapshot();
+    try std.testing.expectEqual(before.shadow_evaluations + 1, after.shadow_evaluations);
+    try std.testing.expectEqual(before.shadow_disagreements + 1, after.shadow_disagreements);
+    // Wrong arity from another archive is ignored.
+    observe(@backingInt(id), inputs[0..1]);
+    try std.testing.expectEqual(after.shadow_evaluations, reg.hook(id).counters.snapshot().shadow_evaluations);
 }
 
 test "agent policy metrics list every hook" {

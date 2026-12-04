@@ -79,6 +79,35 @@ pub fn shapeNames(arena: std.mem.Allocator, shape: Shape) ![]const []const u8 {
     return names.toOwnedSlice(arena);
 }
 
+pub const max_indexes_per_query = 8;
+
+/// Names in the body's top-level `indexes` array (at most
+/// `max_indexes_per_query`), copied into `arena`.
+pub fn indexesOf(arena: std.mem.Allocator, body: []const u8) []const []const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(arena, body);
+    defer scanner.deinit();
+    if ((scanner.next() catch return &.{}) != .object_begin) return &.{};
+    while (true) {
+        const key = switch (scanner.nextAlloc(arena, .alloc_if_needed) catch return &.{}) {
+            .string, .allocated_string => |k| k,
+            else => return &.{},
+        };
+        if (!std.mem.eql(u8, key, "indexes")) {
+            scanner.skipValue() catch return &.{};
+            continue;
+        }
+        if ((scanner.next() catch return &.{}) != .array_begin) return &.{};
+        var names: std.ArrayList([]const u8) = .empty;
+        while (names.items.len < max_indexes_per_query) {
+            switch (scanner.nextAlloc(arena, .alloc_always) catch return names.items) {
+                .allocated_string => |name| names.append(arena, name) catch return names.items,
+                else => return names.items,
+            }
+        }
+        return names.items;
+    }
+}
+
 const name_cap = 128;
 const buckets = 24;
 
@@ -119,6 +148,36 @@ const Pattern = struct {
     histogram: [buckets]u64 = @splat(0),
 };
 
+/// Latency of queries naming an index, and recall@k from eval runs that
+/// named it. A query naming several indexes counts its whole latency for each.
+const IndexStat = struct {
+    table: Name = .{},
+    index: Name = .{},
+    count: u64 = 0,
+    errors: u64 = 0,
+    total_us: u64 = 0,
+    max_us: u64 = 0,
+    histogram: [buckets]u64 = @splat(0),
+    recall_samples: u64 = 0,
+    /// Sum of recall@k in thousandths.
+    recall_milli_sum: u64 = 0,
+    last_recall_milli: u64 = 0,
+};
+
+pub const IndexSnapshot = struct {
+    table: []const u8,
+    index: []const u8,
+    count: u64,
+    errors: u64,
+    mean_ms: f64,
+    p50_ms: u64,
+    p95_ms: u64,
+    p99_ms: u64,
+    recall_samples: u64,
+    mean_recall: ?f64,
+    last_recall: ?f64,
+};
+
 pub const SlowQuery = struct {
     table: Name = .{},
     shape: Shape = 0,
@@ -152,6 +211,7 @@ pub const SlowSnapshot = struct {
 
 pub const Snapshot = struct {
     patterns: []const PatternSnapshot,
+    indexes: []const IndexSnapshot,
     slow_queries: []const SlowSnapshot,
     slow_threshold_ms: u64,
     slow_queries_total: u64,
@@ -171,6 +231,12 @@ pub const Stats = struct {
     slow_next: usize = 0,
     slow_total: u64 = 0,
     slow_threshold_us: u64 = 1_000_000,
+    /// The final slot is the overflow index.
+    indexes: [index_capacity]IndexStat = undefined,
+    index_len: usize = 0,
+    index_overflowed: bool = false,
+
+    pub const index_capacity = 256;
 
     fn acquire(s: *Stats) void {
         while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -225,15 +291,70 @@ pub const Stats = struct {
         }
     }
 
-    fn percentile(p: *const Pattern, pct: u64) u64 {
-        if (p.count == 0) return 0;
-        const target = (p.count * pct + 99) / 100;
-        var seen: u64 = 0;
-        for (p.histogram, 0..) |n, b| {
-            seen += n;
-            if (seen >= target) return @min(bucketUpperMs(b), (p.max_us + 999) / 1000);
+    fn findIndex(s: *Stats, table: []const u8, index: []const u8) *IndexStat {
+        const t = if (table.len <= name_cap) table else table[0..name_cap];
+        const i = if (index.len <= name_cap) index else index[0..name_cap];
+        for (s.indexes[0..s.index_len]) |*x| {
+            if (std.mem.eql(u8, x.index.get(), i) and std.mem.eql(u8, x.table.get(), t)) return x;
         }
-        return (p.max_us + 999) / 1000;
+        if (s.index_len < index_capacity - 1) {
+            const x = &s.indexes[s.index_len];
+            x.* = .{};
+            x.table.set(t);
+            x.index.set(i);
+            s.index_len += 1;
+            return x;
+        }
+        const o = &s.indexes[index_capacity - 1];
+        if (!s.index_overflowed) {
+            o.* = .{};
+            o.table.set("other");
+            o.index.set("other");
+            s.index_overflowed = true;
+        }
+        return o;
+    }
+
+    /// Records one query's latency for each index it named.
+    pub fn recordIndexes(s: *Stats, table: []const u8, indexes: []const []const u8, latency_us: u64, status: u16) void {
+        if (indexes.len == 0) return;
+        s.acquire();
+        defer s.lock.unlock();
+        for (indexes) |index| {
+            const x = s.findIndex(table, index);
+            x.count +|= 1;
+            if (status == 0 or status >= 400) x.errors +|= 1;
+            x.total_us +|= latency_us;
+            x.max_us = @max(x.max_us, latency_us);
+            x.histogram[bucketOf(latency_us)] +|= 1;
+        }
+    }
+
+    /// Records recall@k (0-1) measured by an eval run against an index.
+    pub fn recordRecall(s: *Stats, table: []const u8, index: []const u8, recall: f64) void {
+        if (std.math.isNan(recall)) return;
+        const milli: u64 = @intFromFloat(@round(std.math.clamp(recall, 0, 1) * 1000));
+        s.acquire();
+        defer s.lock.unlock();
+        const x = s.findIndex(table, index);
+        x.recall_samples +|= 1;
+        x.recall_milli_sum +|= milli;
+        x.last_recall_milli = milli;
+    }
+
+    fn histogramPercentile(histogram: *const [buckets]u64, count: u64, max_us: u64, pct: u64) u64 {
+        if (count == 0) return 0;
+        const target = (count * pct + 99) / 100;
+        var seen: u64 = 0;
+        for (histogram, 0..) |n, b| {
+            seen += n;
+            if (seen >= target) return @min(bucketUpperMs(b), (max_us + 999) / 1000);
+        }
+        return (max_us + 999) / 1000;
+    }
+
+    fn percentile(p: *const Pattern, pct: u64) u64 {
+        return histogramPercentile(&p.histogram, p.count, p.max_us, pct);
     }
 
     /// Copies the stats, patterns by descending total time, slow queries
@@ -241,7 +362,11 @@ pub const Stats = struct {
     pub fn snapshot(s: *Stats, arena: std.mem.Allocator) !Snapshot {
         const patterns = try arena.alloc(Pattern, capacity);
         const slow = try arena.alloc(SlowQuery, slow_capacity);
+        const indexes = try arena.alloc(IndexStat, index_capacity);
         s.acquire();
+        const index_total = s.index_len + @intFromBool(s.index_overflowed);
+        @memcpy(indexes[0..s.index_len], s.indexes[0..s.index_len]);
+        if (s.index_overflowed) indexes[s.index_len] = s.indexes[index_capacity - 1];
         const n = s.len;
         const overflowed = s.overflowed;
         @memcpy(patterns[0..n], s.patterns[0..n]);
@@ -281,7 +406,26 @@ pub const Stats = struct {
             .at_unix_s = q.at_unix_s,
             .request_id = if (q.request_id.len == 0) null else try arena.dupe(u8, q.request_id.get()),
         };
-        return .{ .patterns = out, .slow_queries = slow_out, .slow_threshold_ms = threshold / 1000, .slow_queries_total = slow_total, .overflowed = overflowed };
+        std.mem.sort(IndexStat, indexes[0..index_total], {}, struct {
+            fn lt(_: void, a: IndexStat, b: IndexStat) bool {
+                return a.total_us > b.total_us;
+            }
+        }.lt);
+        const index_out = try arena.alloc(IndexSnapshot, index_total);
+        for (indexes[0..index_total], index_out) |*x, *o| o.* = .{
+            .table = try arena.dupe(u8, x.table.get()),
+            .index = try arena.dupe(u8, x.index.get()),
+            .count = x.count,
+            .errors = x.errors,
+            .mean_ms = if (x.count == 0) 0 else @as(f64, @floatFromInt(x.total_us)) / @as(f64, @floatFromInt(x.count)) / 1000.0,
+            .p50_ms = histogramPercentile(&x.histogram, x.count, x.max_us, 50),
+            .p95_ms = histogramPercentile(&x.histogram, x.count, x.max_us, 95),
+            .p99_ms = histogramPercentile(&x.histogram, x.count, x.max_us, 99),
+            .recall_samples = x.recall_samples,
+            .mean_recall = if (x.recall_samples == 0) null else @as(f64, @floatFromInt(x.recall_milli_sum)) / @as(f64, @floatFromInt(x.recall_samples)) / 1000.0,
+            .last_recall = if (x.recall_samples == 0) null else @as(f64, @floatFromInt(x.last_recall_milli)) / 1000.0,
+        };
+        return .{ .patterns = out, .indexes = index_out, .slow_queries = slow_out, .slow_threshold_ms = threshold / 1000, .slow_queries_total = slow_total, .overflowed = overflowed };
     }
 
     /// Patterns of one table, for policy inputs.
@@ -306,6 +450,8 @@ pub const Stats = struct {
         s.overflowed = false;
         s.slow_next = 0;
         s.slow_total = 0;
+        s.index_len = 0;
+        s.index_overflowed = false;
     }
 };
 
@@ -362,4 +508,38 @@ test "query stats aggregate patterns, percentiles, slow log and overflow" {
     try testing.expect(full.overflowed);
     try testing.expectEqual(@as(usize, Stats.capacity), full.patterns.len);
     try testing.expectEqual(@as(u64, 100), stats.tableTotals("docs").queries);
+}
+
+test "query stats track latency and eval recall per index" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const names = indexesOf(arena,
+        \\{"semantic_search":"x","indexes":["emb","emb_\u0032"],"limit":3}
+    );
+    try testing.expectEqual(@as(usize, 2), names.len);
+    try testing.expectEqualStrings("emb_2", names[1]);
+    try testing.expectEqual(@as(usize, 0), indexesOf(arena, "{\"indexes\":\"emb\"}").len);
+    try testing.expectEqual(@as(usize, 0), indexesOf(arena, "[]").len);
+
+    const s = try testing.allocator.create(Stats);
+    defer testing.allocator.destroy(s);
+    s.* = .{};
+    s.recordIndexes("docs", names, 3_000, 200);
+    s.recordIndexes("docs", names[0..1], 9_000, 500);
+    s.recordRecall("docs", "emb", 0.75);
+    s.recordRecall("docs", "emb", 1.0);
+    const snap = try s.snapshot(arena);
+    try testing.expectEqual(@as(usize, 2), snap.indexes.len);
+    const emb = snap.indexes[0];
+    try testing.expectEqualStrings("emb", emb.index);
+    try testing.expectEqual(@as(u64, 2), emb.count);
+    try testing.expectEqual(@as(u64, 1), emb.errors);
+    try testing.expectEqual(@as(f64, 6), emb.mean_ms);
+    try testing.expectEqual(@as(u64, 2), emb.recall_samples);
+    try testing.expectApproxEqAbs(@as(f64, 0.875), emb.mean_recall.?, 1e-9);
+    try testing.expectEqual(@as(f64, 1), emb.last_recall.?);
+    try testing.expect(snap.indexes[1].mean_recall == null);
+    s.reset();
+    try testing.expectEqual(@as(usize, 0), (try s.snapshot(arena)).indexes.len);
 }

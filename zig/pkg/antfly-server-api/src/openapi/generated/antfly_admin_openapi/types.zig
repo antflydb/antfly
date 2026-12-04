@@ -143,6 +143,72 @@ pub const FenceAcquireRequest = struct {
     }
 };
 
+pub const IndexQueryStats = struct {
+    /// Table name, or "other" past the node's capacity.
+    table: []const u8,
+    /// Index named by the queries, or "other".
+    index: []const u8,
+    /// Queries that named the index. A query naming several indexes counts for each.
+    count: u64,
+    errors: u64,
+    /// Mean latency of the whole query.
+    mean_ms: f64,
+    p50_ms: u64,
+    p95_ms: u64,
+    p99_ms: u64,
+    /// Retrieval-agent eval runs with ground truth whose queries named the index.
+    recall_samples: u64,
+    /// Mean recall@k over those runs.
+    mean_recall: OpenApiOptionalNullable(f64) = .absent,
+    /// Recall@k of the most recent run.
+    last_recall: OpenApiOptionalNullable(f64) = .absent,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("table");
+        try jw.write(self.table);
+        try jw.objectField("index");
+        try jw.write(self.index);
+        try jw.objectField("count");
+        try jw.write(self.count);
+        try jw.objectField("errors");
+        try jw.write(self.errors);
+        try jw.objectField("mean_ms");
+        try jw.write(self.mean_ms);
+        try jw.objectField("p50_ms");
+        try jw.write(self.p50_ms);
+        try jw.objectField("p95_ms");
+        try jw.write(self.p95_ms);
+        try jw.objectField("p99_ms");
+        try jw.write(self.p99_ms);
+        try jw.objectField("recall_samples");
+        try jw.write(self.recall_samples);
+        switch (self.mean_recall) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("mean_recall");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("mean_recall");
+                try jw.write(value);
+            },
+        }
+        switch (self.last_recall) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("last_recall");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("last_recall");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
 pub const InstalledPolicy = struct {
     name: []const u8,
     source: []const u8,
@@ -298,6 +364,35 @@ pub const PolicyCounters = struct {
     shadow_evaluations: u64,
     shadow_disagreements: u64,
     shadow_violations: u64,
+};
+
+pub const PolicyExplainAnalyze = struct {
+    statement: []const u8,
+    /// The EXPLAIN ANALYZE result (any JSON); at most 16 KiB once serialized.
+    plan: std.json.Value,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "statement", "statement", false },
+        .{ "plan", "plan", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("statement");
+        try jw.write(self.statement);
+        try jw.objectField("plan");
+        try jw.write(self.plan);
+        try jw.endObject();
+    }
 };
 
 pub const PolicyField = struct {
@@ -464,6 +559,8 @@ pub const PolicyOptimizeRequest = struct {
     min_shadow_evaluations: ?i64 = null,
     max_total_tokens: ?i64 = null,
     max_cost_micro_usd: ?i64 = null,
+    /// EXPLAIN ANALYZE output of representative queries, as returned by the SQL endpoint, for the model to read alongside the statistics. The optimizer never runs SQL itself, so it reads no table data with its own authority.
+    explain_analyze: ?[]const PolicyExplainAnalyze = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -474,6 +571,7 @@ pub const PolicyOptimizeRequest = struct {
         .{ "min_shadow_evaluations", "min_shadow_evaluations", true },
         .{ "max_total_tokens", "max_total_tokens", true },
         .{ "max_cost_micro_usd", "max_cost_micro_usd", true },
+        .{ "explain_analyze", "explain_analyze", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -512,6 +610,10 @@ pub const PolicyOptimizeRequest = struct {
         }
         if (self.max_cost_micro_usd) |value| {
             try jw.objectField("max_cost_micro_usd");
+            try jw.write(value);
+        }
+        if (self.explain_analyze) |value| {
+            try jw.objectField("explain_analyze");
             try jw.write(value);
         }
         try jw.endObject();
@@ -829,12 +931,58 @@ pub const QueryPatternStats = struct {
 
 pub const QueryStats = struct {
     patterns: []const QueryPatternStats,
+    /// Per (table, index) latency and eval recall, ordered by total time.
+    indexes: ?[]const IndexQueryStats = null,
+    /// LSM compaction debt of tables with storage status on this node. Absent when unavailable.
+    compaction: ?[]const TableCompactionDebt = null,
     /// Most recent slow queries, newest first (at most 64).
     slow_queries: []const SlowQuery,
     slow_threshold_ms: u64,
     slow_queries_total: u64,
     /// Some patterns were folded into the overflow pattern.
     overflowed: bool,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "patterns", "patterns", false },
+        .{ "indexes", "indexes", true },
+        .{ "compaction", "compaction", true },
+        .{ "slow_queries", "slow_queries", false },
+        .{ "slow_threshold_ms", "slow_threshold_ms", false },
+        .{ "slow_queries_total", "slow_queries_total", false },
+        .{ "overflowed", "overflowed", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("patterns");
+        try jw.write(self.patterns);
+        if (self.indexes) |value| {
+            try jw.objectField("indexes");
+            try jw.write(value);
+        }
+        if (self.compaction) |value| {
+            try jw.objectField("compaction");
+            try jw.write(value);
+        }
+        try jw.objectField("slow_queries");
+        try jw.write(self.slow_queries);
+        try jw.objectField("slow_threshold_ms");
+        try jw.write(self.slow_threshold_ms);
+        try jw.objectField("slow_queries_total");
+        try jw.write(self.slow_queries_total);
+        try jw.objectField("overflowed");
+        try jw.write(self.overflowed);
+        try jw.endObject();
+    }
 };
 
 pub const ReadCheckRequest = struct {
@@ -2466,6 +2614,18 @@ pub const StorageMaintenanceState = enum {
         });
         return map.get(s) orelse error.UnexpectedToken;
     }
+};
+
+pub const TableCompactionDebt = struct {
+    table: []const u8,
+    /// Level-0 runs across the table's local shards.
+    l0_runs: u64,
+    runs: u64,
+    run_bytes: u64,
+    /// Highest LSM maintenance score of the table's shards; 0 means no pending maintenance.
+    maintenance_score: u64,
+    /// Highest cached maintenance debt hint of the table's shards.
+    maintenance_debt_hint: u64,
 };
 
 pub const WriteCheckRequest = struct {

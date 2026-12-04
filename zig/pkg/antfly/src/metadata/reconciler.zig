@@ -321,6 +321,26 @@ pub fn splitShardInput(disk_bytes: u64, max_shard_size_bytes: u64, doc_count: u6
     };
 }
 
+/// Input to `storage.merge_shards`, with the reconciler's two thresholds kept
+/// exact: `small_pct < 100` exactly when a shard is under the minimum, and
+/// `combined_pct >= 100` exactly when the merge would reach the maximum.
+pub fn mergeShardsInput(left_bytes: u64, right_bytes: u64, min_shard_size_bytes: u64, max_shard_size_bytes: u64, doc_count: u64) policy_hooks.MergeShards.Input {
+    const small = @min(left_bytes, right_bytes);
+    const combined = std.math.add(u64, left_bytes, right_bytes) catch std.math.maxInt(u64);
+    return .{
+        .small_pct = thresholdPct(small, min_shard_size_bytes, small >= min_shard_size_bytes),
+        .combined_pct = thresholdPct(combined, max_shard_size_bytes, combined >= max_shard_size_bytes),
+        .kdocs = @intCast(@min(doc_count / 1000, 1_000_000)),
+    };
+}
+
+/// `value` as a capped percentage of `limit`: at least 100 when `reached` and
+/// at most 99 otherwise, so integer rounding cannot cross the threshold.
+fn thresholdPct(value: u64, limit: u64, reached: bool) u32 {
+    const raw: u64 = @intCast(@min(std.math.mulWide(u64, value, 100) / @max(limit, 1), policy_hooks.pct_cap));
+    return @intCast(if (reached) @max(raw, 100) else @min(raw, 99));
+}
+
 pub const Reconciler = struct {
     alloc: std.mem.Allocator,
     config: Config,
@@ -1139,6 +1159,16 @@ pub const Reconciler = struct {
 
                     const left_size = left_status.disk_bytes;
                     const right_size = right_status.disk_bytes;
+                    if (self.config.policy_observer) |observer| {
+                        const encoded = policy_hooks.MergeShards.T.encode(mergeShardsInput(
+                            left_size,
+                            right_size,
+                            min_shard_size_bytes,
+                            self.config.max_shard_size_bytes,
+                            left_status.doc_count +| right_status.doc_count,
+                        ));
+                        observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_merge_shards), &encoded);
+                    }
                     if (!(left_size < min_shard_size_bytes or right_size < min_shard_size_bytes)) continue;
                     const combined = std.math.add(u64, left_size, right_size) catch
                         continue;
@@ -6957,6 +6987,7 @@ test "metadata reconciler plans an automatic split from fresh group status" {
         last: [policy_hooks.SplitShard.T.field_count]i64 = undefined,
         fn observe(ctx: *anyopaque, hook: u8, inputs: []const i64) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (hook != @backingInt(policy_hooks.Id.storage_split_shard)) return;
             self.calls += 1;
             @memcpy(&self.last, inputs);
             self.registry.observe(@fromBackingInt(@intCast(hook)), inputs);
@@ -6990,6 +7021,20 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try std.testing.expectEqual(@as(u64, 1), counters.shadow_evaluations);
     try std.testing.expectEqual(@as(u64, 1), counters.shadow_disagreements);
     try std.testing.expectEqual(@as(u64, 0), counters.policy_decisions);
+}
+
+test "metadata reconciler merge policy input keeps both mechanism thresholds exact" {
+    // 99.9% of the minimum is still under it; exactly the maximum is reached.
+    const under = mergeShardsInput(999, 5_000, 1_000, 10_000, 2_500);
+    try std.testing.expectEqual(@as(u32, 99), under.small_pct);
+    try std.testing.expectEqual(@as(u32, 59), under.combined_pct);
+    try std.testing.expectEqual(@as(u32, 2), under.kdocs);
+    const full = mergeShardsInput(1_000, 9_000, 1_000, 10_000, 0);
+    try std.testing.expectEqual(@as(u32, 100), full.small_pct);
+    try std.testing.expectEqual(@as(u32, 100), full.combined_pct);
+    try std.testing.expectEqual(@as(u32, 99), mergeShardsInput(10, 9_989, 1_000, 10_000, 0).combined_pct);
+    // No minimum configured: never under it.
+    try std.testing.expect(mergeShardsInput(0, 0, 0, 10_000, 0).small_pct >= 100);
 }
 
 test "metadata reconciler split policy input keeps the mechanism threshold exact" {

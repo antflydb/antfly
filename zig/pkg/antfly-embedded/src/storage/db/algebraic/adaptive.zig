@@ -17,6 +17,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ir = @import("ir.zig");
 const token = @import("token.zig");
+const policy_hooks = @import("../../../policy/hooks.zig");
 
 pub const Lifecycle = enum {
     observing,
@@ -181,6 +182,39 @@ pub fn nextLifecycle(policy: Policy, observation_count: u64, current: Lifecycle)
     if (observation_count < policy.min_observations) return .observing;
     if (!policy.lazy_materialization) return .recommended;
     return if (current == .backfilling) .backfilling else .recommended;
+}
+
+/// Input to the `storage.materialize` policy hook for a shape observed
+/// `observation_count` times, or null when `nextLifecycle` makes no decision
+/// for it. `progress_pct >= 100` exactly when the count reaches the minimum,
+/// so the hook's default policy agrees with `nextLifecycle`.
+pub fn materializeHookInput(policy: Policy, observation_count: u64, current: Lifecycle) ?policy_hooks.Materialize.Input {
+    if (!policy.observe) return null;
+    switch (current) {
+        .observing, .recommended, .backfilling => {},
+        else => return null,
+    }
+    const count: u64 = @min(observation_count, 1_000_000);
+    const min = @max(policy.min_observations, 1);
+    return .{
+        .observations = @intCast(count),
+        .progress_pct = @intCast(@min(count * 100 / min, policy_hooks.pct_cap)),
+        .lazy = policy.lazy_materialization,
+    };
+}
+
+test "materialize hook input agrees with the lifecycle threshold" {
+    const policy: Policy = .{ .min_observations = 3 };
+    try std.testing.expectEqual(@as(u32, 66), materializeHookInput(policy, 2, .observing).?.progress_pct);
+    try std.testing.expectEqual(@as(u32, 100), materializeHookInput(policy, 3, .observing).?.progress_pct);
+    try std.testing.expectEqual(@as(u32, policy_hooks.pct_cap), materializeHookInput(policy, 900_000, .recommended).?.progress_pct);
+    try std.testing.expect(materializeHookInput(policy, 3, .ready) == null);
+    try std.testing.expect(materializeHookInput(.{ .observe = false }, 3, .observing) == null);
+    for (1..8) |n| {
+        const input = materializeHookInput(policy, n, .observing).?;
+        const recommended = nextLifecycle(policy, n, .observing) == .recommended;
+        try std.testing.expectEqual(recommended, input.progress_pct >= 100);
+    }
 }
 
 test "adaptive shapes are canonical and recommendation-ready" {

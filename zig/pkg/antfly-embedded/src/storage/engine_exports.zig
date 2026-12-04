@@ -2588,12 +2588,17 @@ fn getDescriptor() callconv(.c) *const engine.Descriptor {
 }
 const pipeline_metrics = @import("antfly_platform").document_pipeline_metrics;
 
+fn setPolicyObserver(callback: ?@import("../policy/observer.zig").Callback) callconv(.c) void {
+    @import("../policy/observer.zig").set(callback);
+}
+
 fn pipelineMetricsSnapshot(out: *pipeline_metrics.Snapshot) callconv(.c) void {
     out.* = pipeline_metrics.snapshot();
 }
 
 comptime {
     @export(&pipelineMetricsSnapshot, .{ .name = "antfly_storage_engine_pipeline_metrics_v1", .visibility = .hidden });
+    @export(&setPolicyObserver, .{ .name = "antfly_storage_engine_set_policy_observer_v1", .visibility = .hidden });
     for (@typeInfo(engine.VTable).@"struct".field_names) |name| {
         const Accessor = struct {
             fn get() callconv(.c) *const anyopaque {

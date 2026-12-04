@@ -855,6 +855,8 @@ paths:
         served by this node since it started, ordered by total time, plus the
         most recent queries over the slow threshold. A shape is the set of
         top-level query features used. Query bodies and results are never kept.
+        Also per (table, index) latency and eval recall, and per-table LSM
+        compaction debt.
       responses:
         "200":
           description: Statistics snapshot.
@@ -3091,6 +3093,43 @@ components:
         status: { type: integer, description: HTTP status; 0 when the query failed before a response. }
         at: { type: integer, format: int64, description: Unix seconds. }
         request_id: { type: string }
+    IndexQueryStats:
+      type: object
+      required: [table, index, count, errors, mean_ms, p50_ms, p95_ms, p99_ms, recall_samples]
+      properties:
+        table: { type: string, description: 'Table name, or "other" past the node''s capacity.' }
+        index: { type: string, description: 'Index named by the queries, or "other".' }
+        count:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Queries that named the index. A query naming several indexes counts for each.
+        errors: { type: integer, format: uint64, minimum: 0 }
+        mean_ms: { type: number, format: double, description: Mean latency of the whole query. }
+        p50_ms: { type: integer, format: uint64, minimum: 0 }
+        p95_ms: { type: integer, format: uint64, minimum: 0 }
+        p99_ms: { type: integer, format: uint64, minimum: 0 }
+        recall_samples:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Retrieval-agent eval runs with ground truth whose queries named the index.
+        mean_recall: { type: number, format: double, nullable: true, description: Mean recall@k over those runs. }
+        last_recall: { type: number, format: double, nullable: true, description: Recall@k of the most recent run. }
+    TableCompactionDebt:
+      type: object
+      required: [table, l0_runs, runs, run_bytes, maintenance_score, maintenance_debt_hint]
+      properties:
+        table: { type: string }
+        l0_runs: { type: integer, format: uint64, minimum: 0, description: Level-0 runs across the table's local shards. }
+        runs: { type: integer, format: uint64, minimum: 0 }
+        run_bytes: { type: integer, format: uint64, minimum: 0 }
+        maintenance_score:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Highest LSM maintenance score of the table's shards; 0 means no pending maintenance.
+        maintenance_debt_hint: { type: integer, format: uint64, minimum: 0, description: Highest cached maintenance debt hint of the table's shards. }
     QueryStats:
       type: object
       required: [patterns, slow_queries, slow_threshold_ms, slow_queries_total, overflowed]
@@ -3098,6 +3137,14 @@ components:
         patterns:
           type: array
           items: { $ref: "#/components/schemas/QueryPatternStats" }
+        indexes:
+          type: array
+          description: Per (table, index) latency and eval recall, ordered by total time.
+          items: { $ref: "#/components/schemas/IndexQueryStats" }
+        compaction:
+          type: array
+          description: LSM compaction debt of tables with storage status on this node. Absent when unavailable.
+          items: { $ref: "#/components/schemas/TableCompactionDebt" }
         slow_queries:
           type: array
           description: Most recent slow queries, newest first (at most 64).
@@ -3201,6 +3248,22 @@ components:
           type: integer
           format: int64
           minimum: 0
+        explain_analyze:
+          type: array
+          maxItems: 4
+          description: |
+            EXPLAIN ANALYZE output of representative queries, as returned by the
+            SQL endpoint, for the model to read alongside the statistics. The
+            optimizer never runs SQL itself, so it reads no table data with its
+            own authority.
+          items: { $ref: "#/components/schemas/PolicyExplainAnalyze" }
+    PolicyExplainAnalyze:
+      type: object
+      required: [statement, plan]
+      properties:
+        statement: { type: string, maxLength: 4096 }
+        plan:
+          description: The EXPLAIN ANALYZE result (any JSON); at most 16 KiB once serialized.
     PolicyProposal:
       type: object
       required: [hook, name, source, check, installed, attempts]

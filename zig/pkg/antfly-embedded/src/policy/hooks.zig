@@ -367,9 +367,8 @@ pub const MaterializeAction = enum { observe, recommend };
 /// it eligible for backfill). The default mirrors the adaptive policy's
 /// observation threshold. Shadow only.
 ///
-/// Not yet reported: the algebraic index runs in the storage-engine archive,
-/// which has no channel to the API kernel's registry. Policies can be checked
-/// and shadow-installed now; counters stay at zero until that channel exists.
+/// Reported through `observer.zig` after each persisted observation (see
+/// `adaptive.materializeHookInput`), from whichever process hosts the index.
 pub const Materialize = struct {
     pub const Input = struct {
         observations: u32,
@@ -385,7 +384,7 @@ pub const Materialize = struct {
     pub const T = Typed(Input, MaterializeAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "storage.materialize",
-        .description = "Whether an observed algebraic query shape is recommended for materialization. Shadow only; the storage engine does not report observations yet, so counters stay at zero.",
+        .description = "Whether an observed algebraic query shape is recommended for materialization. Shadow only; reported by each node that hosts the algebraic index, so counters are per node.",
         .schema = &T.schema,
         .default_policy = "if s.progress_pct >= 100 then recommend else observe",
         .shadow_only = true,
@@ -393,6 +392,207 @@ pub const Materialize = struct {
             .name = "min_evidence",
             .source = "s.progress_pct < 50 => out == observe",
             .description = "Recommend no earlier than half the configured observation threshold.",
+        }},
+    };
+};
+
+pub const MergeAction = enum { keep, merge };
+
+/// `storage.merge_shards`: evaluated by the leader's shard reconciler for each
+/// adjacent pair of shards that passed every safety check (fresh stats,
+/// healthy placement, age, compatible identity namespaces). The default
+/// mirrors the reconciler: merge when either shard is under the minimum size
+/// and the result stays under the maximum. Shadow only.
+pub const MergeShards = struct {
+    pub const Input = struct {
+        /// The smaller shard as a percentage of the minimum shard size: at
+        /// most 99 when under the minimum, at least 100 otherwise.
+        small_pct: u32,
+        /// The merged size as a percentage of the maximum shard size: at
+        /// least 100 when at or over the maximum, at most 99 otherwise.
+        combined_pct: u32,
+        /// Documents in both shards, in thousands.
+        kdocs: u32,
+
+        pub const ranges = .{
+            .small_pct = .{ 0, pct_cap },
+            .combined_pct = .{ 0, pct_cap },
+            .kdocs = .{ 0, 1_000_000 },
+        };
+    };
+    pub const T = Typed(Input, MergeAction, .{ 0, 0 });
+    pub const definition: Definition = .{
+        .name = "storage.merge_shards",
+        .description = "Whether the shard reconciler merges two adjacent shards that passed its safety checks. Shadow only.",
+        .schema = &T.schema,
+        .default_policy = "if s.small_pct < 100 and s.combined_pct < 100 then merge else keep",
+        .shadow_only = true,
+        .rules = &.{.{
+            .name = "no_oversized_merges",
+            .source = "s.combined_pct >= 100 => out == keep",
+            .description = "Never merge into a shard at or over the maximum size.",
+        }},
+    };
+};
+
+pub const CompactAction = enum { wait, compact };
+
+/// `storage.l0_compaction`: evaluated once per LSM maintenance step. The
+/// default mirrors the level-0 part of the maintenance score: compact over
+/// the hard limit, over the leveled limit, or over the soft limit when a
+/// leveled limit or a tier is due. Shadow only: the score still decides.
+pub const L0Compaction = struct {
+    pub const Input = struct {
+        /// Level-0 runs.
+        l0_runs: u32,
+        /// Runs over the soft limit, over the hard limit (0 when there is
+        /// none) and over the leveled limit (0 when there is none).
+        over_soft: u32,
+        over_hard: u32,
+        over_leveled: u32,
+        /// A leveled level-0 limit applies.
+        leveled: bool,
+        /// A tiered level-0 compaction is due.
+        tier_due: bool,
+
+        pub const ranges = .{
+            .l0_runs = .{ 0, 4096 },
+            .over_soft = .{ 0, 4096 },
+            .over_hard = .{ 0, 4096 },
+            .over_leveled = .{ 0, 4096 },
+        };
+    };
+    pub const T = Typed(Input, CompactAction, .{ 0, 0 });
+
+    /// `hard_limit` 0 means none; `leveled_limit` null means none.
+    pub fn input(l0_runs: usize, soft_limit: usize, hard_limit: usize, leveled_limit: ?usize, tier_due: bool) Input {
+        return .{
+            .l0_runs = runs(l0_runs),
+            .over_soft = runs(l0_runs -| soft_limit),
+            .over_hard = if (hard_limit == 0) 0 else runs(l0_runs -| hard_limit),
+            .over_leveled = if (leveled_limit) |limit| runs(l0_runs -| limit) else 0,
+            .leveled = leveled_limit != null,
+            .tier_due = tier_due,
+        };
+    }
+
+    fn runs(n: usize) u32 {
+        return @intCast(@min(n, 4096));
+    }
+
+    pub const definition: Definition = .{
+        .name = "storage.l0_compaction",
+        .description = "Whether an LSM maintenance step treats level 0 as due for compaction. Shadow only.",
+        .schema = &T.schema,
+        .default_policy = "if s.over_hard > 0 or s.over_leveled > 0 or (s.over_soft > 0 and (s.leveled or s.tier_due)) then compact else wait",
+        .shadow_only = true,
+        .rules = &.{.{
+            .name = "hard_limit",
+            .source = "s.over_hard > 0 => out == compact",
+            .description = "Always compact over the hard level-0 limit.",
+        }},
+    };
+};
+
+/// `storage.hbc_search_width`: evaluated for each approximate HBC dense
+/// search. Output is the beam width as a percentage of the width the search
+/// uses (25-400). The default keeps it. Shadow only.
+pub const HbcSearchWidth = struct {
+    pub const Input = struct {
+        /// The width the search uses (the request's, else the index's).
+        width: u32,
+        /// The request set the width explicitly.
+        explicit: bool,
+        k: u32,
+        /// Active vectors, in thousands.
+        kvectors: u32,
+        /// The search has an id, prefix or distance filter.
+        filtered: bool,
+
+        pub const ranges = .{
+            .width = .{ 1, 65_535 },
+            .k = .{ 1, 100_000 },
+            .kvectors = .{ 0, 1_000_000 },
+        };
+    };
+    pub const T = Typed(Input, i64, .{ 25, 400 });
+
+    pub fn input(width: u64, explicit: bool, k: u64, active_vectors: u64, filtered: bool) Input {
+        return .{
+            .width = @intCast(std.math.clamp(width, 1, 65_535)),
+            .explicit = explicit,
+            .k = @intCast(std.math.clamp(k, 1, 100_000)),
+            .kvectors = @intCast(@min(active_vectors / 1000, 1_000_000)),
+            .filtered = filtered,
+        };
+    }
+
+    pub const definition: Definition = .{
+        .name = "storage.hbc_search_width",
+        .description = "Beam width for an approximate HBC dense search, as a percentage of the width it uses (25-400). Shadow only.",
+        .schema = &T.schema,
+        .default_policy = "100",
+        .shadow_only = true,
+        .rules = &.{
+            .{
+                .name = "respect_explicit_width",
+                .source = "s.explicit => out == 100",
+                .description = "Keep a width the request set.",
+            },
+            .{
+                .name = "filtered_no_narrowing",
+                .source = "s.filtered => out >= 100",
+                .description = "Never narrow a filtered search: filters already discard candidates.",
+            },
+        },
+    };
+};
+
+pub const LakeAction = enum { run, skip };
+
+/// `storage.lake_maintenance`: evaluated when the lake maintenance scheduler
+/// is about to plan a stage (0 compact, 1 WAL GC, 2 vacuum). `skip` would wait
+/// another interval. The default runs. Shadow only.
+pub const LakeMaintenance = struct {
+    pub const Input = struct {
+        stage: u32,
+        /// Time past the scheduled start as a percentage of the interval.
+        overdue_pct: u32,
+        /// Consecutive failures of the current request.
+        failures: u32,
+        /// The configured interval, in hours.
+        interval_hours: u32,
+
+        pub const ranges = .{
+            .stage = .{ 0, 2 },
+            .overdue_pct = .{ 0, pct_cap },
+            .failures = .{ 0, 64 },
+            .interval_hours = .{ 0, 720 },
+        };
+    };
+    pub const T = Typed(Input, LakeAction, .{ 0, 0 });
+
+    /// Times in milliseconds; `scheduled_ms` is when the stage became due.
+    pub fn input(stage: u8, now_ms: u64, scheduled_ms: u64, interval_ms: u64, failures: u32) Input {
+        const overdue: u64 = @intCast(@min(std.math.mulWide(u64, now_ms -| scheduled_ms, 100) / @max(interval_ms, 1), pct_cap));
+        return .{
+            .stage = @min(stage, 2),
+            .overdue_pct = @intCast(overdue),
+            .failures = @min(failures, 64),
+            .interval_hours = @intCast(@min(interval_ms / std.time.ms_per_hour, 720)),
+        };
+    }
+
+    pub const definition: Definition = .{
+        .name = "storage.lake_maintenance",
+        .description = "Whether scheduled lake maintenance runs a stage now. Shadow only.",
+        .schema = &T.schema,
+        .default_policy = "run",
+        .shadow_only = true,
+        .rules = &.{.{
+            .name = "no_starvation",
+            .source = "s.overdue_pct >= 100 => out == run",
+            .description = "Never skip maintenance a full interval past due.",
         }},
     };
 };
@@ -409,6 +609,10 @@ pub const Id = enum(u8) {
     research_verify_focus,
     storage_split_shard,
     storage_materialize,
+    storage_merge_shards,
+    storage_l0_compaction,
+    storage_hbc_search_width,
+    storage_lake_maintenance,
 };
 
 pub fn definition(id: Id) Definition {
@@ -422,6 +626,10 @@ pub fn definition(id: Id) Definition {
         .research_verify_focus => VerifyFocus.definition,
         .storage_split_shard => SplitShard.definition,
         .storage_materialize => Materialize.definition,
+        .storage_merge_shards => MergeShards.definition,
+        .storage_l0_compaction => L0Compaction.definition,
+        .storage_hbc_search_width => HbcSearchWidth.definition,
+        .storage_lake_maintenance => LakeMaintenance.definition,
     };
 }
 
@@ -472,6 +680,23 @@ test "every catalog default policy is proven against its own rules" {
     }
 }
 
+test "storage hook inputs clamp to their schema ranges" {
+    const l0 = L0Compaction.input(13, 8, 0, 4, true);
+    try testing.expectEqual(@as(u32, 5), l0.over_soft);
+    try testing.expectEqual(@as(u32, 0), l0.over_hard);
+    try testing.expectEqual(@as(u32, 9), l0.over_leveled);
+    try testing.expect(l0.leveled and l0.tier_due);
+    try testing.expectEqual(@as(u32, 4096), L0Compaction.input(1 << 40, 0, 1, null, false).over_hard);
+    const width = HbcSearchWidth.input(0, false, 0, 12_345_678, true);
+    try testing.expectEqual(@as(u32, 1), width.width);
+    try testing.expectEqual(@as(u32, 1), width.k);
+    try testing.expectEqual(@as(u32, 12_345), width.kvectors);
+    const lake = LakeMaintenance.input(1, 90 * std.time.ms_per_min, 0, std.time.ms_per_hour, 3);
+    try testing.expectEqual(@as(u32, 150), lake.overdue_pct);
+    try testing.expectEqual(@as(u32, 1), lake.interval_hours);
+    try testing.expectEqual(@as(u32, pct_cap), LakeMaintenance.input(0, std.math.maxInt(u64), 0, 1, 0).overdue_pct);
+}
+
 test "compaction target rules accept early compaction and reject thrashing" {
     var diag: lang.Diagnostic = .{};
     var hook = try runtime.Hook.init(testing.allocator, CompactionTarget.definition, &diag);
@@ -505,6 +730,11 @@ test "agent loop and storage hooks reject policies that break their rules" {
         .{ .id = .storage_split_shard, .source = "if s.size_pct > 40 and s.shards_left > 0 then split else keep", .rule = "no_small_splits" },
         .{ .id = .storage_split_shard, .source = "if s.size_pct > 100 then split else keep", .rule = "shard_cap" },
         .{ .id = .storage_materialize, .source = "if s.observations >= 1 then recommend else observe", .rule = "min_evidence" },
+        .{ .id = .storage_merge_shards, .source = "if s.small_pct < 50 then merge else keep", .rule = "no_oversized_merges" },
+        .{ .id = .storage_l0_compaction, .source = "if s.over_soft > 4 then compact else wait", .rule = "hard_limit" },
+        .{ .id = .storage_hbc_search_width, .source = "if s.k <= 10 and not s.filtered then 50 else 100", .rule = "respect_explicit_width" },
+        .{ .id = .storage_hbc_search_width, .source = "if s.explicit then 100 else if s.kvectors > 1000 then 75 else 100", .rule = "filtered_no_narrowing" },
+        .{ .id = .storage_lake_maintenance, .source = "if s.failures > 2 then skip else run", .rule = "no_starvation" },
     };
     const good = [_]struct { id: Id, source: []const u8 }{
         .{ .id = .agent_tool_output, .source = "if s.context_used_pct > 0 and s.size_pct > 50 then 40 else 100" },
@@ -514,6 +744,10 @@ test "agent loop and storage hooks reject policies that break their rules" {
         .{ .id = .research_verify_focus, .source = "if not section.uncited and section.citations >= 4 and s.unresolved_markers == 0 then skip else verify" },
         .{ .id = .storage_split_shard, .source = "if s.size_pct > 80 and s.kdocs > 100 and s.shards_left > 0 then split else keep" },
         .{ .id = .storage_materialize, .source = "if s.lazy and s.progress_pct >= 50 and s.observations >= 4 then recommend else if s.progress_pct >= 100 then recommend else observe" },
+        .{ .id = .storage_merge_shards, .source = "if s.small_pct < 50 and s.combined_pct < 80 then merge else keep" },
+        .{ .id = .storage_l0_compaction, .source = "if s.over_hard > 0 or s.over_soft > 2 then compact else wait" },
+        .{ .id = .storage_hbc_search_width, .source = "if s.explicit or s.filtered then 100 else if s.kvectors > 1000 and s.k <= 10 then 75 else 100" },
+        .{ .id = .storage_lake_maintenance, .source = "if s.failures > 2 and s.overdue_pct < 100 then skip else run" },
     };
     for (cases) |c| {
         var diag: lang.Diagnostic = .{};
