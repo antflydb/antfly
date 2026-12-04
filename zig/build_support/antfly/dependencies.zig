@@ -1616,6 +1616,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
 
     pgwire_test_mod.addImport("antfly_schema_openapi", schema_openapi_mod);
     pgwire_test_mod.addImport("antfly-json", json_mod);
+    pgwire_test_mod.addImport("antfly_cancellation", cancellation_mod);
     pgwire_test_mod.addImport("antfly_regex", regex_mod);
     pgwire_test_mod.addImport("antfly_generating", generating_mod);
     pgwire_test_mod.addImport("antfly_structured", structured_mod);
