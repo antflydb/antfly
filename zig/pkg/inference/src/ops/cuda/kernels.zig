@@ -2718,6 +2718,7 @@ pub const KernelModule = struct {
     paged_score_f16_hd256_warp_per_key: driver_mod.CUfunction = null,
     paged_attention_f16_q2_f32: driver_mod.CUfunction = null,
     paged_weights_f16_q2_f32: driver_mod.CUfunction = null,
+    paged_weights_f16_hd256_page16_q2_f32: driver_mod.CUfunction = null,
     paged_values_f16_q8_c128_f32: driver_mod.CUfunction = null,
     paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
@@ -3033,7 +3034,11 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "rms_norm_triple_f32_register_2816") or
             std.mem.eql(u8, field, "parallel_ffn_post_residual_f32_register_2816") or
             std.mem.eql(u8, field, "top8_f32_warp_128")) return "antfly_" ++ field;
-        if ((std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32")) or std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or
+            std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or
+            std.mem.eql(u8, field, "paged_weights_f16_hd256_page16_q2_f32") or
+            std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32") or
+            std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
@@ -10485,6 +10490,10 @@ pub const KernelModule = struct {
             if (scratch_bytes != 0 and r.prefill_weight_scratch.ptr != 0 and r.prefill_weight_scratch.len >= scratch_bytes) {
                 const row_bytes = r.num_heads * (r.kv_seq_len + 1) * @sizeOf(f32);
                 const capacity = scratch_bytes / row_bytes;
+                const weights = if (r.head_dim == 256 and r.page_size_tokens == 16)
+                    self.paged_weights_f16_hd256_page16_q2_f32 orelse self.paged_weights_f16_q2_f32.?
+                else
+                    self.paged_weights_f16_q2_f32.?;
                 var offset: usize = 0;
                 while (offset < r.q_seq_len) {
                     const rows = @min(capacity, r.q_seq_len - offset);
@@ -10493,7 +10502,7 @@ pub const KernelModule = struct {
                     arguments.query_position_offset = try toU32(r.query_position_offset + offset);
                     arguments.q = r.q.ptr + byte_offset;
                     arguments.dst = r.prefill_weight_scratch.ptr;
-                    try ctx.launchKernel(self.paged_weights_f16_q2_f32.?, try toU32(((rows + 1) / 2) * r.num_heads), 1, 1, 128, 1, 1, 0, ctx.stream, &params, null);
+                    try ctx.launchKernel(weights, try toU32(((rows + 1) / 2) * r.num_heads), 1, 1, 128, 1, 1, 0, ctx.stream, &params, null);
                     ctx.noteKernelLaunch();
                     arguments.q = r.prefill_weight_scratch.ptr;
                     arguments.dst = r.dst.ptr + byte_offset;

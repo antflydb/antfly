@@ -2252,6 +2252,13 @@ extern "C" __global__ void antfly_paged_weights_f16_q2_f32(ANTFLY_CUDA_PAGED_ATT
                                          page_size_tokens, physical_token_capacity);
 }
 
+extern "C" __global__ void antfly_paged_weights_f16_hd256_page16_q2_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    paged_attention_f16_query_pair<true>(dst, q, k, v, block_table, q_seq_len, kv_seq_len, num_heads,
+                                         num_kv_heads, 256, query_position_offset, kv_position_offset,
+                                         sliding_window, key_row_bytes, value_row_bytes, block_count, 16,
+                                         physical_token_capacity);
+}
+
 extern "C" __global__ void antfly_paged_values_f16_q8_c128_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     const unsigned tiles = head_dim / 128;
     const unsigned column = blockIdx.x % tiles * 128 + 2 * threadIdx.x;

@@ -37,10 +37,14 @@ CUresult launch(CUfunction f, unsigned grid, unsigned block, unsigned smem,
   return cuLaunchKernel(f, grid, 1, 1, block, 1, 1, smem, 0, params, nullptr);
 }
 int main(int argc, char **argv) {
-  const bool two_pass = argc == 4 && !std::strcmp(argv[3], "--two-pass");
+  const bool page16 = argc == 4 && !std::strcmp(argv[3], "--two-pass-page16");
+  const bool two_pass =
+      page16 || (argc == 4 && !std::strcmp(argv[3], "--two-pass"));
+  const unsigned page_size = page16 ? 16 : 32;
   if (argc != 3 && !two_pass) {
     std::fprintf(stderr,
-                 "usage: %s CONTROL.fatbin CANDIDATE.fatbin [--two-pass]\n",
+                 "usage: %s CONTROL.fatbin CANDIDATE.fatbin "
+                 "[--two-pass|--two-pass-page16]\n",
                  argv[0]);
     return 5;
   }
@@ -59,7 +63,7 @@ int main(int argc, char **argv) {
       cuModuleGetFunction(&candidate, cand,
                           "antfly_paged_attention_f16_q2_f32"))
     return 6;
-  CUfunction scores_kernel, values_kernel;
+  CUfunction scores_kernel, local_scores_kernel, values_kernel;
   float *weights = nullptr;
   constexpr size_t scratch_bytes = 32U << 20;
   if (two_pass) {
@@ -67,6 +71,10 @@ int main(int argc, char **argv) {
                             "antfly_paged_weights_f16_q2_f32") ||
         cuModuleGetFunction(&values_kernel, cand,
                             "antfly_paged_values_f16_q8_c128_f32"))
+      return 6;
+    if (page16 &&
+        cuModuleGetFunction(&local_scores_kernel, cand,
+                            "antfly_paged_weights_f16_hd256_page16_q2_f32"))
       return 6;
     CK(cudaMalloc(&weights, scratch_bytes));
   }
@@ -98,7 +106,7 @@ int main(int argc, char **argv) {
         float *qg, *out;
         half *kg, *vg;
         unsigned *tab;
-        std::vector<unsigned> blocks((capacity + 31) / 32);
+        std::vector<unsigned> blocks((capacity + page_size - 1) / page_size);
         for (unsigned i = 0; i < blocks.size(); ++i)
           blocks[i] = layout == 3 || (layout == 2 && i % 3 == 1)
                           ? 0xffffffffu
@@ -118,8 +126,8 @@ int main(int argc, char **argv) {
   dst, src, (unsigned char *)kg, (unsigned char *)vg,                          \
       (layout == 0 ? nullptr : tab), nullptr, nullptr, 1, count, kvn, h, kvh,  \
       d, pos, kv_origin, window, kvn + kv_origin, 0, 0, kvh * d * 2,           \
-      kvh * d * 2, kvh * d * 2, (unsigned)blocks.size(), 32, 2, 2, capacity,   \
-      nullptr
+      kvh * d * 2, kvh * d * 2, (unsigned)blocks.size(), page_size, 2, 2,      \
+      capacity, nullptr
 
         for (unsigned mode = 0; mode < (two_pass ? 3u : 2u); ++mode) {
           CK(cudaMemset(out, 255, nq * 4));
@@ -129,7 +137,9 @@ int main(int argc, char **argv) {
             for (unsigned offset = 0; offset < n;) {
               unsigned count = std::min<size_t>(n - offset, scratch_rows);
               const size_t index = size_t(offset) * h * d;
-              if (launch(scores_kernel, ((count + 1) / 2) * h, 128, 0,
+              if (launch(page16 && d == 256 ? local_scores_kernel
+                                            : scores_kernel,
+                         ((count + 1) / 2) * h, 128, 0,
                          ARGS(weights, qg + index, count,
                               query_origin + offset)) != CUDA_SUCCESS ||
                   launch(values_kernel, ((count + 7) / 8) * h * (d / 128), 64,
@@ -167,11 +177,13 @@ int main(int argc, char **argv) {
                 std::vector<double> dots(end - start, -INFINITY), av(d, 0);
                 double mx = -INFINITY, den = 0;
                 for (unsigned j = start; j < end; j++) {
-                  unsigned p = layout ? blocks[j / 32] : j / 32;
-                  if (p >= blocks.size() || 32 * p + j % 32 >= capacity)
+                  unsigned p = layout ? blocks[j / page_size] : j / page_size;
+                  if (p >= blocks.size() ||
+                      page_size * p + j % page_size >= capacity)
                     continue;
-                  size_t at =
-                      ((size_t)(32 * p + j % 32) * kvh + head / (h / kvh)) * d;
+                  size_t at = ((size_t)(page_size * p + j % page_size) * kvh +
+                               head / (h / kvh)) *
+                              d;
                   double dot = 0;
                   for (unsigned col = 0; col < d; ++col)
                     dot += (double)q[((size_t)qi * h + head) * d + col] *
@@ -184,9 +196,10 @@ int main(int argc, char **argv) {
                     continue;
                   double weight = std::exp(dots[j - start] - mx);
                   den += weight;
-                  unsigned p = layout ? blocks[j / 32] : j / 32;
-                  size_t at =
-                      ((size_t)(32 * p + j % 32) * kvh + head / (h / kvh)) * d;
+                  unsigned p = layout ? blocks[j / page_size] : j / page_size;
+                  size_t at = ((size_t)(page_size * p + j % page_size) * kvh +
+                               head / (h / kvh)) *
+                              d;
                   for (unsigned col = 0; col < d; ++col)
                     av[col] += weight * __half2float(v[at + col]);
                 }
