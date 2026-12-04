@@ -1,18 +1,18 @@
 # v0.4 public API removals and upgrades
 
-These decisions apply to the v0.4 server, Lite public JSON API where supported, and the SDKs generated from the release contract. With few consumers, v0.4 is a single migration point for the public APIs. First-party writers and managed deployments move to the new forms before the server upgrade.
+These decisions apply to the v0.4 server, Lite public JSON API where supported, and the SDKs generated from the release contract. With few consumers, v0.4 is a single migration point for the public APIs. First-party writers and managed deployments move to the new forms before the server upgrade. The supported direct upgrade starts with a released v0.3.x server. Deployments on v0.2 must upgrade to v0.3.x first.
 
 ## Standby
 
 Use `antfly standby`, the `hot_standby` config section, `--hot-standby-*` standalone flags, and `ANTFLY_STANDBY_ADMIN_URL` and `ANTFLY_STANDBY_ADMIN_TOKEN`. Use the `/admin/v1/standby`, `/standby/v1` and `/internal/v1/standby/replication` routes. Go callers use the Standby names and canonical routes. The old HA interface was unsupported. Remove public route negotiation and duplicate metrics. Keep the internal replication fallback for mixed-version peers through v0.4. The deprecated Go operation constructors forward to canonical Standby paths through v0.4, as promised. Point alerts at `antfly_standby_*`. Roll out the Colony operator and token environment while the managed servers still accept both standby spellings. Let active seed operations finish first. Resume seed restores and activations once their Jobs use the v0.4 image. The offline `standby artifact` commands accept `--cluster-id`, `--shard-id`, `--table-id`, `--timeline-id` and `--epoch`.
 
-Preserve the data-directory migration from `ha/`, old file names, persisted schema readers, WAL replay and backup restoration. An existing deployment can adopt new command-line flags while reopening its original files. Qualify that path using the [released-server fixture procedure](../reference/v02-server-upgrade.md).
+Preserve the data-directory migration from `ha/`, old file names, persisted schema readers, WAL replay and backup restoration. An existing deployment can adopt new command-line flags while reopening its original files. Qualify that path using the [released-server fixture procedure](../reference/v03-server-upgrade.md).
 
 ## Graph and hierarchy queries
 
 Submit named operations under `graph_queries`. Read the matching named entry in `graph_results` and its typed result variant. Replace `graph_searches` and its `expand_strategy` hit-merging behavior. Callers that combined ordinary search hits with graph nodes must explicitly decide how to combine table-qualified identities. Cypher and the operation-keyed graph query language remain supported.
 
-Omitting `hierarchy` and passing `hierarchy: {}` both return direct index hits. A chunk-backed index may return multiple passages from the same document. Applications listing documents must ask for source grouping and supply a top-level field projection. For example, a document listing can use the following projection and grouping.
+Omitting `hierarchy` and passing `hierarchy: {}` both return direct index hits. A chunk-backed index may return multiple passages from the same document. If the index retained the vector alone, the direct hit carries its chunk identity and score. Set `store_chunks` when the application also needs the chunk payload. Applications listing documents must ask for source grouping and supply a top-level field projection. For example, a document listing can use the following projection and grouping.
 
 ```json
 {

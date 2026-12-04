@@ -150,7 +150,7 @@ Memory is governed per process. `ResourceManager` owns the physical budget share
 
 ## Upgrades
 
-Upgrading from v0.2 to v0.3 is a stop-all upgrade. Take a backup, stop every metadata, data, and standby node, and start the same v0.3 build on all of them: metadata nodes first, then data nodes, then standbys. The first open advances the on-disk format, so rolling back means restoring the stopped copy with the old binary. The procedure is in [Upgrading v0.2 servers](https://github.com/antflydb/antfly/blob/main/docs/reference/v02-server-upgrade.md). Rolling mixed-version upgrades are the contract for releases after v0.3. For a standalone deployment, hot-standby switchover is the online upgrade path.
+The v0.4 server supports direct upgrades from released v0.3.x servers. Standalone installations can use hot-standby switchover for an online upgrade. For v0.2 installations, upgrade with a v0.3.x binary before moving to v0.4. See the [server upgrade guide](https://github.com/antflydb/antfly/blob/main/docs/reference/v03-server-upgrade.md).
 
 ## Verification
 

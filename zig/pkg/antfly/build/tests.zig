@@ -8612,20 +8612,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-graph-replacement-producer-test", "Verify replacement producer replay, bounded pages and upstream dependencies")
         .dependOn(&addFilteredTestRunArtifact(b, graph_producer_tests).step);
-    const v02_upgrade_tests = b.addTest(.{
+    const storage_fixture_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{ "schema v02", "schema format-only", "schema epochs", "portable backup", "portable AFB2", "native v02", "native generation manifest", "db v02", "same-version publication", "db restore repair does not complete before regenerated chunk embeddings" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_marker_tests = b.addTest(.{
+    const storage_marker_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{"ensureCompatible"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_upgrade_step = b.step("antfly-v02-upgrade-test", "Verify released v0.2.1+ schema/backup fixtures and directory admission");
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_upgrade_tests).step);
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_marker_tests).step);
-    lib_storage_test_step.dependOn(v02_upgrade_step);
+    const storage_fixture_step = b.step("antfly-storage-format-fixtures-test", "Verify persisted schema and backup readers and data directory admission");
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_fixture_tests).step);
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_marker_tests).step);
+    lib_storage_test_step.dependOn(storage_fixture_step);
 
     const relational_index_lifecycle_tests = b.addTest(.{
         .root_module = db_test_mod,

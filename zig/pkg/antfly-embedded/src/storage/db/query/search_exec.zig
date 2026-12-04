@@ -19267,7 +19267,9 @@ fn searchDenseInternal(
                 projected_source_profile.loaded_count += source_profile.loaded_count;
                 projected_source_profile.batch_count += source_profile.batch_count;
                 projected_source_profile.total_ns +|= source_profile.total_ns;
-                try dropMissingStoredSearchHits(alloc, &owned, "dense");
+                // A chunk index can retain the vector without retaining the chunk payload.
+                // Vector postprocessing verifies that the backing member is still live.
+                if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &owned, "dense");
             }
             break :blk owned;
         };
@@ -19319,7 +19321,7 @@ fn searchDenseInternal(
             projected_source_profile.loaded_count += source_profile.loaded_count;
             projected_source_profile.batch_count += source_profile.batch_count;
             projected_source_profile.total_ns +|= source_profile.total_ns;
-            try dropMissingStoredSearchHits(alloc, &result, "dense");
+            if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &result, "dense");
         }
         profile.returned_hit_count = result.total_hits;
         profile.total_ns = platform_time.monotonicNs() - total_start;
@@ -21350,7 +21352,7 @@ pub fn searchSparse(
         if (postprocess_req.include_stored and !(chunk_backed and group_chunk_parents)) {
             projected_source_profile = try loadMissingProjectedSparseHitDocuments(alloc, postprocess_req, executor, result.hits);
             if (bench_query_profile) hit_build_ns += projected_source_profile.total_ns;
-            try dropMissingStoredSearchHits(alloc, &result, "sparse");
+            if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &result, "sparse");
         }
         if (collect_sort_profile) {
             result.sort_profile = vectorScoreTopKSortProfile(req, collect_sort_profile, .exact, raw_hits.len, result.hits.len, platform_time.monotonicNs() - total_start_ns);
