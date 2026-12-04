@@ -477,3 +477,5 @@ The public macOS binary built on Stinkbug ran locally on the 36 GiB M4 Max. Usin
 | Reverse video | 282.365 | 263.988 | 282.366 | 28.273 |
 
 Each input ran once, with CPU compilation on the host. The separately rebuilt retry-corrected CLI requires its own measurement. [Public Metal timings and token digests](diffusiongemma-public-metal.csv)
+
+A three-second macOS stack sample during the public two-block LSM run found 1,155 of 1,231 main-thread samples in the encoder. The three expert projections accounted for 436 samples making F32 weights device-resident, including 320 waiting for Metal upload command buffers. Positional file reads accounted for 144 samples. These counts describe one encoder interval. [Main-thread sample counts](diffusiongemma-metal-encoder-sample.csv)
