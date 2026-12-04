@@ -149,6 +149,10 @@ pub const LayerFeedForward = struct {
     down: CT,
     router_scale: CT,
     router_weight: CT,
+    expert_scales: []f32,
+    allocator: std.mem.Allocator,
+    layer: usize,
+    top_k: usize,
     experts: u32,
     shared_post_norm: CT,
     post_norm: CT,
@@ -172,7 +176,10 @@ pub const LayerFeedForward = struct {
         result.epsilon = cfg.norm_eps;
         var buf: [96]u8 = undefined;
         result.experts = cfg.num_local_experts;
-        if (result.experts == 0) return error.InvalidCheckpoint;
+        result.allocator = allocator;
+        result.layer = layer;
+        result.top_k = cfg.num_experts_per_tok;
+        if (result.top_k == 0 or result.top_k > 8 or result.top_k > result.experts) return error.InvalidCheckpoint;
         var loaded: [11]CT = undefined;
         var count: usize = 0;
         errdefer for (loaded[0..count]) |weight| cb.free(weight);
@@ -194,10 +201,17 @@ pub const LayerFeedForward = struct {
             loaded[count] = @field(result, entry[0]);
             count += 1;
         }
+        var scales = try source.getTensor(try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.scale", .{layer}));
+        defer scales.deinit();
+        if (scales.tensor.shape.len != 1 or scales.tensor.shape[0] != result.experts) return error.InvalidTensorShape;
+        var dense = try weight_source.denseF32View(allocator, &scales.tensor);
+        defer dense.deinit();
+        result.expert_scales = try allocator.dupe(f32, dense.asFloat32());
         return result;
     }
 
     pub fn deinit(self: LayerFeedForward, cb: *const ops.ComputeBackend) void {
+        self.allocator.free(self.expert_scales);
         inline for (.{ self.attention_norm, self.pre_norm, self.gate, self.up, self.down, self.router_scale, self.router_weight, self.shared_post_norm, self.post_norm, self.encoder_scale, self.decoder_scale }) |weight| cb.free(weight);
     }
 
@@ -234,6 +248,37 @@ pub const LayerFeedForward = struct {
         const logits = try cb.linearNoBias(scaled_bf16, self.router_weight, @intCast(dims[0]), self.width, self.experts);
         defer cb.free(logits);
         return roundBf16(cb, logits);
+    }
+
+    /// The caller owns the two route slices. Apply the checkpoint scale
+    /// after normalizing the selected probabilities within each row.
+    pub fn selectRoutes(self: LayerFeedForward, cb: *const ops.ComputeBackend, logits: CT) !ops.MoeRouteSelection {
+        const shape = (try cb.tensorShapeFixed(2, logits)) orelse return error.InvalidShape;
+        if (shape[0] <= 0 or shape[1] != self.experts) return error.InvalidShape;
+        const rows: usize = @intCast(shape[0]);
+        const allocator = self.allocator;
+        const routes = (try cb.moeSelectRoutes(self.layer, logits, rows, self.experts, self.top_k, 1, allocator)) orelse fallback: {
+            const data = try cb.toFloat32(logits, allocator);
+            defer allocator.free(data);
+            const count = try std.math.mul(usize, rows, self.top_k);
+            const ids = try allocator.alloc(u32, count);
+            errdefer allocator.free(ids);
+            const weights = try allocator.alloc(f32, count);
+            errdefer allocator.free(weights);
+            for (0..rows) |row| {
+                const selection = try @import("gpt.zig").selectTopExperts(allocator, data[row * self.experts ..][0..self.experts], self.top_k, 1);
+                @memcpy(ids[row * self.top_k ..][0..self.top_k], selection.indices[0..self.top_k]);
+                @memcpy(weights[row * self.top_k ..][0..self.top_k], selection.weights[0..self.top_k]);
+            }
+            break :fallback ops.MoeRouteSelection{ .expert_ids = ids, .route_weights = weights, .rows = rows, .top_k = self.top_k };
+        };
+        errdefer allocator.free(routes.expert_ids);
+        errdefer allocator.free(routes.route_weights);
+        for (routes.expert_ids, routes.route_weights) |expert, *weight| {
+            if (expert >= self.experts) return error.InvalidMoeConfig;
+            weight.* *= self.expert_scales[expert];
+        }
+        return routes;
     }
 
     pub fn sharedBranch(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
@@ -805,6 +850,35 @@ fn compareTopExpertSets(cb: *const ops.ComputeBackend, logits: CT, reader: anyty
     try std.testing.expectEqual(@as(usize, 0), below_cutoff);
 }
 
+fn compareRouteWeights(cb: *const ops.ComputeBackend, reader: anytype, routes: ops.MoeRouteSelection) !void {
+    var ids = try reader.readTensor("topk_ids");
+    defer ids.deinit();
+    var weights = try reader.readTensor("topk_weights");
+    defer weights.deinit();
+    const expected_ids = ids.asInt64();
+    const expected_weights = weights.asFloat32();
+    try std.testing.expectEqual(expected_ids.len, routes.expert_ids.len);
+    try std.testing.expectEqual(expected_ids.len, expected_weights.len);
+    var compared: usize = 0;
+    var delta: f64 = 0;
+    var norm: f64 = 0;
+    for (0..routes.rows) |row| {
+        const start = row * routes.top_k;
+        const row_ids = expected_ids[start..][0..routes.top_k];
+        for (routes.expert_ids[start..][0..routes.top_k], routes.route_weights[start..][0..routes.top_k]) |expert, value| {
+            const idx = std.mem.indexOfScalar(i64, row_ids, expert) orelse continue;
+            const expected: f64 = expected_weights[start + idx];
+            delta += (@as(f64, value) - expected) * (@as(f64, value) - expected);
+            norm += expected * expected;
+            compared += 1;
+        }
+    }
+    const relative = @sqrt(delta / norm);
+    std.debug.print("DiffusionGemma {s} scaled route weights aligned={d}/{d} relative_l2={d:.6}\n", .{ @tagName(cb.kind()), compared, expected_ids.len, relative });
+    try std.testing.expect(compared >= routes.rows * (routes.top_k - 1));
+    try std.testing.expect(relative < 0.005);
+}
+
 fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !void {
     const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
     const allocator = std.testing.allocator;
@@ -833,6 +907,10 @@ fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !v
             defer cb.free(logits);
             try compareAttentionOutput(cb, logits, &reader, "router_logits", 0.0005);
             try compareTopExpertSets(cb, logits, &reader, config.num_local_experts, config.num_experts_per_tok);
+            const routes = try weights.selectRoutes(cb, logits);
+            defer allocator.free(routes.expert_ids);
+            defer allocator.free(routes.route_weights);
+            try compareRouteWeights(cb, &reader, routes);
             const shared = try weights.sharedBranch(cb, residual);
             defer cb.free(shared);
             const output = try weights.finish(cb, residual, shared, routed, @field(LayerFeedForward.Side, side));

@@ -12400,8 +12400,9 @@ fn runMoeWithRuntimeBatches(
     return null;
 }
 
-fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32, top_k: usize, logit_scale: f32) !MoeSelection {
+pub fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32, top_k: usize, logit_scale: f32) !MoeSelection {
     const num_experts = router_logits.len;
+    if (top_k == 0 or top_k > 8 or top_k > num_experts) return error.InvalidMoeConfig;
     const probs_buf = try allocator.alloc(f32, num_experts);
     defer allocator.free(probs_buf);
     if (logit_scale == 1.0) {
