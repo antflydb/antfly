@@ -125,6 +125,8 @@ The two-layer Q6_K fixture uses Q8_0 for the down projection because its reducti
 
 The full expert-only Q8_0 text GGUF on Glowworm is 29,130,224,896 bytes with SHA-256 `e966d83b48e23c7daeb52905f9eed5710a939ec6baf7db5070a2234d3d270b20`. Verification against the BF16 source found all 692 tensor names and dimensions intact, all 60 expert tensors in Q8_0, and the remaining 632 payloads byte-identical.
 
+The complete expert-only Q8_0 model failed the 0.03 first-refinement threshold on Glowworm. With the same 11-token prompt and 256-position canvas, its native CUDA logits matched 43/256 argmax positions against Transformers CUDA (relative L2 0.291932) and 84/256 against Transformers CPU (0.297792). The packed BF16 generator matched 159/256 against Transformers CUDA at relative L2 0.260621. The two frozen single-layer checks understate the full checkpoint discrepancy.
+
 To reproduce the Q8_0 artifact, use the BF16 text GGUF above and the quantizer and Python GGUF reader from fork revision `1093adc1d29917ea740f5bd21cde3e0d6bda3909`. The 209 preservation rules generated from the BF16 metadata matched the conversion run’s rules exactly.
 
 ```sh
