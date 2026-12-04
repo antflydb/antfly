@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compare native A4B and the pinned, instrumented llama.cpp multimodal CLI."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import time
+
+TEMPLATE = """{%- for m in messages -%}
+{{ '<|turn>' + m.role + '\\n' + m.content + '<turn|>\\n' }}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{ '<|turn>model\\n<|channel>thought\\n<channel|>' }}
+{%- endif -%}
+"""
+FIXTURES = {
+    "image": (
+        "Read the invoice and give its invoice number.",
+        260,
+        "3fa067d8264846d66f8b145023afafb40e47f88e022fdb9816664ba9498cf365",
+    ),
+    "video": (
+        "Describe what happens in this video.",
+        70,
+        "e7ce2e683b824273b16958fc6e732cae7f994cb82b8cefafeddbdc3fbaeb3a75",
+    ),
+}
+
+
+def llama_receipt(log, modality):
+    header = log.split("qualify expanded_positions", 1)[0]
+    header = re.sub(r"\d+\.\d+\.\d+\.\d+ [IWE] [^\n]*", "", header)
+    ids = [
+        int(token)
+        for line in header.splitlines()
+        if re.fullmatch(r"[0-9 ]+", line)
+        for token in line.split()
+    ]
+    expanded = []
+    for kind, count in re.findall(r"qualify chunk=\d+ type=(\d+) tokens=(\d+)", log):
+        size = int(count)
+        if kind == "0":
+            expanded.extend(ids[:size])
+            del ids[:size]
+        elif kind == "1":
+            expanded.extend([258880] * size)
+        else:
+            raise ValueError(f"unexpected chunk type {kind}")
+    digest = hashlib.sha256(
+        b"".join(struct.pack("<q", token) for token in expanded)
+    ).hexdigest()
+    if ids or digest != FIXTURES[modality][2]:
+        raise ValueError(
+            f"{modality} decoder input mismatch ({len(expanded)} positions, {digest})"
+        )
+    sampled = re.search(
+        r"qualify sampled=(\d+) first_sample_us=(\d+) decode_us=(\d+)", log
+    )
+    if sampled is None:
+        raise ValueError("missing llama.cpp timing instrumentation")
+    return dict(
+        tokens=int(sampled[1]),
+        prompt_positions=len(expanded),
+        prompt_sha256=digest,
+        first_sample_us=int(sampled[2]),
+        decode_us=int(sampled[3]),
+    )
+
+
+def command(args, engine, kind, n, timing):
+    prompt, limit, _ = FIXTURES[kind]
+    media = [f"--{kind}", str(getattr(args, kind))]
+    if engine == "llama":
+        return [
+            str(args.llama),
+            "-m",
+            str(args.decoder),
+            "--mmproj",
+            str(args.projector),
+            *media,
+            "-p",
+            (" " if kind == "video" else "") + prompt,
+            "--temp",
+            "0",
+            "--ignore-eos",
+            "--seed",
+            "1",
+            "-n",
+            str(n),
+            "--jinja",
+            "--chat-template",
+            TEMPLATE,
+            "--video-fps",
+            "1",
+            "--image-min-tokens",
+            str(limit),
+            "--image-max-tokens",
+            str(limit),
+            "-c",
+            "4096",
+            "-b",
+            "2048",
+            "-ub",
+            "2048",
+            *(["--fit", "on"] if args.residency == "streamed" else ["-ngl", "999"]),
+            "-fa",
+            "on",
+            "-ctk",
+            "f16",
+            "-ctv",
+            "f16",
+            "--perf",
+        ]
+    mode = (
+        ["--mode", "compiled", "--compiled-target", "whole-model"]
+        if args.backend == "metal"
+        else ["--mode", "eager"]
+    )
+    return [
+        str(args.antfly),
+        "generate",
+        str(args.decoder.parent),
+        prompt,
+        "--backend",
+        args.backend,
+        *mode,
+        *media,
+        "--disable-thinking",
+        "--a4b-residency-mode",
+        args.residency,
+        "--a4b-memory-budget-mb",
+        str(args.memory_mb),
+        "--backend-budget-mb",
+        str(args.backend_mb),
+        "--combined-budget-mb",
+        str(args.combined_mb),
+        "--temperature",
+        "0",
+        "--max-tokens",
+        str(n),
+        "--ignore-eos",
+        "--cache-dtype",
+        "f16",
+        "--print-token-ids",
+        "--print-token-count",
+        "--print-timing",
+        "--json-timing",
+        str(timing),
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("antfly", "llama", "decoder", "projector", "image", "video", "output"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--backend", choices=("cuda", "metal"), required=True)
+    parser.add_argument(
+        "--residency", choices=("resident", "streamed"), default="resident"
+    )
+    parser.add_argument("--memory-mb", type=int, required=True)
+    parser.add_argument("--backend-mb", type=int, default=20480)
+    parser.add_argument("--combined-mb", type=int, default=40960)
+    parser.add_argument("--rounds", type=int, default=3)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    for executable in ("ffprobe", "ffmpeg"):
+        if shutil.which(executable) is None:
+            parser.error(f"{executable} must be in PATH for llama.cpp video decoding")
+    args.output.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, ANTFLY_INFERENCE_JSON_TOKEN_IDS="1")
+    with (args.output / "runs.jsonl").open("x") as records:
+        for n in (16, 128, 512):
+            for rep in range(args.rounds):
+                for kind in FIXTURES:
+                    for engine in (
+                        ("antfly", "llama") if rep % 2 == 0 else ("llama", "antfly")
+                    ):
+                        case = f"{kind}-{n}-{rep}-{engine}"
+                        timing = args.output / (case + ".json")
+                        cmd = command(args, engine, kind, n, timing)
+                        logfile = args.output / (case + ".log")
+                        with logfile.open("w") as out:
+                            start = time.monotonic()
+                            run = subprocess.run(
+                                cmd, stdout=out, stderr=subprocess.STDOUT, env=env
+                            )
+                            elapsed = time.monotonic() - start
+                        run.check_returncode()
+                        log = logfile.read_text(errors="replace")
+                        if engine == "llama":
+                            metrics = llama_receipt(log, kind)
+                        else:
+                            data = json.loads(timing.read_text())
+                            metrics = dict(
+                                tokens=len(data["token_ids"]),
+                                timing_ms=data["timing_ms"],
+                            )
+                        if metrics["tokens"] != n or (
+                            kind == "image" and "12345" not in log
+                        ):
+                            raise ValueError(
+                                f"{case} failed output length or invoice check"
+                            )
+                        row = dict(
+                            case=case,
+                            engine=engine,
+                            backend=args.backend,
+                            wall_s=elapsed,
+                            cmd=cmd,
+                            **metrics,
+                        )
+                        print(json.dumps(row), file=records, flush=True)
+                        print(case, round(elapsed, 3), flush=True)
+
+
+if __name__ == "__main__":
+    main()
