@@ -177,6 +177,7 @@ pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorSto
     const file = store.ggufFile() orelse return error.InvalidCheckpoint;
     var dense: usize = 0;
     var largest_upload: usize = 0;
+    var compact_upload: usize = 0;
     var expert: usize = 0;
     var streamed_bytes: usize = 0;
     var vocab: usize = 0;
@@ -195,6 +196,8 @@ pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorSto
         } else {
             dense = try std.math.add(usize, dense, size);
             largest_upload = @max(largest_upload, size);
+            if (@import("build_options").enable_cuda and t.tensor_type == .known and t.tensor_type.known == .BF16)
+                compact_upload = @max(compact_upload, size / 2);
         }
         if (std.mem.eql(u8, t.name, "token_embd.weight") and t.dimensions.len == 2) vocab = @intCast(t.dimensions[1]);
     }
@@ -207,7 +210,9 @@ pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorSto
     const rows = @max(prompt_tokens, canvas_length);
     const scores = rows *| context *| cfg.num_attention_heads *| 4;
     const logits = canvas_length *| vocab *| 4;
-    const scratch = 4 *| logits +| 4 *| scores +| 3 *| expert +| rows *| 64 *| @max(cfg.hidden_size, cfg.intermediateSize(0));
+    const refinement_scratch = 4 *| logits +| 4 *| scores +| 3 *| expert +| rows *| 64 *| @max(cfg.hidden_size, cfg.intermediateSize(0));
+    // Model loading widens one compact CUDA upload before request execution.
+    const scratch = @max(compact_upload, refinement_scratch);
     const host_scratch = largest_upload +| logits *| 2 +| 2 *| expert;
     const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
     return .{

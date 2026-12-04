@@ -197,3 +197,19 @@ The native generate command rendered the checkpoint chat template and reproduced
 Glowworm's inference development binary opened the complete BF16 GGUF from its pathname, rendered and tokenized the Paris question, generated five committed IDs and exited successfully at EOS. The 22 prompt and five output IDs matched the reference-tokenized run. With explicit budgets (65,000 MiB host, 40,000 MiB backend, 95,000 MiB combined and 9,000 MiB scratch), command entry to first commit took 55.174 s. Process wall time was 56.23 s and peak RSS was 32,614,552 KiB. A separate invocation with a 1 MiB backend budget emitted the correct prompt IDs and failed admission. The first development executable printed the thought-channel label before Paris. The subsequent implementation uses the shared public-channel projection. Production-host and two-block command qualification remain open.
 
 A separate Nsight Systems run of the same two-pass Paris request recorded 18,760 host-to-device transfers totaling 116.652 GB and 4,597 device-to-host transfers totaling 2.169 GB, including model load. The driver recorded 18,683 stream synchronizations taking 60.423 s collectively. The profiled loaded request took 160.741 s and reproduced the same five committed IDs. Profiling and concurrent CPU builds affected this run, so these durations are diagnostic. [Driver calls](diffusiongemma-cuda-paris-driver.csv) · [Transfer counts and bytes](diffusiongemma-cuda-paris-transfers.csv)
+
+### CUDA compact BF16 weight uploads
+
+Glowworm ran the same BF16 Paris request in six fresh processes using one CUDA test binary, alternating upload order across the three pairs. The compact path transfers BF16 dense and selected expert weights and widens them to F32 on the GPU. The request timer starts after model loading and includes prompt encoding and both refinement passes. The five committed IDs were identical in all six runs (`100, 45518, 107, 101, 50429`), and all reached EOS in two passes.
+
+| Pair (first path run) | Host widening (s) | GPU widening (s) |
+|---|---:|---:|
+| 1 (host) | 44.701 | 22.323 |
+| 2 (GPU) | 43.264 | 22.697 |
+| 3 (host) | 45.306 | 22.278 |
+
+Median loaded-request latency fell from 44.701 s to 22.323 s (2.00×). Process peak RSS across both paths stayed between 32,458,380 and 32,459,748 KiB. CPU builds ran concurrently. The previously measured 1.155 s fork median still leaves a 19.3× latency gap for this short prompt.
+
+The integrated GPU-widening path repeated the complete frozen first refinement on Glowworm. It matched 178/256 reference argmax IDs and measured relative L2 0.250035 across the logits, still above the 0.03 acceptance threshold. The previous host-widening result also matched 178/256.
+
+The public-channel CUDA development executable rejected the default-budget Paris request before generation. The Linux GPU default caps backend allocations at 9 GiB, while the BF16 dense weights alone require 9,652,007,152 bytes. The updated admission path derives its CUDA backend limit from device capacity, applies operator overrides and the shared-memory ceiling, checks current free device memory, and includes temporary BF16 device uploads in the scratch estimate. Default-budget generation with the updated binary is pending.

@@ -103,11 +103,20 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     var loaded = try source.getTensor(name);
     defer loaded.deinit();
     if (!std.mem.eql(i64, shape, loaded.tensor.shape)) return error.InvalidTensorShape;
-    var tensor = try weight_source.denseF32View(allocator, &loaded.tensor);
-    defer tensor.deinit();
+    return uploadWeightF32(cb, allocator, &loaded.tensor);
+}
+
+fn uploadWeightF32(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, tensor: *const @import("../backends/tensor.zig").Tensor) !CT {
+    if (tensor.shape.len > 2) return error.InvalidTensorShape;
     var dims: [2]i32 = undefined;
-    for (shape, 0..) |d, i| dims[i] = std.math.cast(i32, d) orelse return error.InvalidTensorShape;
-    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(tensor.asFloat32(), dims[0..shape.len]));
+    for (tensor.shape, 0..) |d, i| dims[i] = std.math.cast(i32, d) orelse return error.InvalidTensorShape;
+    if (@import("build_options").enable_cuda and cb.kind() == .cuda and tensor.dtype == .bf16) {
+        const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        return compute.upload16BitAsF32(tensor);
+    }
+    var dense = try weight_source.denseF32View(allocator, tensor);
+    defer dense.deinit();
+    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(dense.asFloat32(), dims[0..tensor.shape.len]));
 }
 
 pub const LayerKv = struct {
@@ -197,9 +206,7 @@ const ExpertMatrix = struct {
             break :blk (try @import("../gguf/quant_codec.zig").materializeDense(allocator, "expert", self.dtype, &shape, raw)) orelse return error.UnsupportedTensorType;
         };
         defer tensor.deinit();
-        var dense = try weight_source.denseF32View(allocator, &tensor);
-        defer dense.deinit();
-        return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(dense.asFloat32(), &.{ @intCast(rows), @intCast(self.columns) }));
+        return uploadWeightF32(cb, allocator, &tensor);
     }
 };
 

@@ -8240,27 +8240,17 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     if (opts.print_prompt_token_ids) print("prompt_token_ids: {any}\n", .{ids});
 
     const plan = try pipeline.estimateTextMemory(store, cfg, ids.len, aligned_output);
-    const mem = runtime.tier.memory;
-    const capacity = mem.defaultSharedAdmissionLimits().host_limit_bytes;
-    var limits = mem.defaultLimitsForBackend(.gpu);
-    // The mapping and device allocations may share physical RAM on either
-    // backend. Bound their sum even when the driver reports separate heaps.
-    limits.host_limit_bytes = capacity;
-    limits.combined_limit_bytes = capacity;
-    limits = try mem.withAutomaticScratchFloor(limits, opts.scratch_budget_mb, plan.request.host_metadata_bytes, plan.request.scratch_bytes);
-    limits = mem.clampUnifiedDeviceLimits(try applyBudgetOverrides(limits, opts), capacity);
-    var budget = mem.RunBudget.init(limits);
-    _ = try budget.tryReserveWeight(.host, plan.host_weights);
-    _ = try budget.tryReserveWeight(.backend, plan.backend_weights);
-    try budget.reserveEstimate(plan.request);
     if (backend == .cuda) {
         if (comptime build_options.enable_cuda) {
             var compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.init(allocator);
             defer compute.deinit();
-            if (budget.backendTotalBytes() > (try compute.deviceMemoryInfo()).free_bytes) return error.MemoryBudgetExceeded;
+            const device = try compute.deviceMemoryInfo();
+            const budget = try admitDiffusionText(plan, opts, device.total_bytes);
+            if (budget.backendTotalBytes() > device.free_bytes) return error.MemoryBudgetExceeded;
             return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start);
         }
     } else if (comptime build_options.enable_metal) {
+        _ = try admitDiffusionText(plan, opts, 0);
         var hosted = @import("ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
         defer hosted.lazy_weights.deinit(allocator);
         var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
@@ -8268,6 +8258,25 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
         return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start);
     }
     return error.UnsupportedBackend;
+}
+
+fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize) !runtime.tier.memory.RunBudget {
+    const mem = runtime.tier.memory;
+    const capacity = mem.defaultSharedAdmissionLimits().host_limit_bytes;
+    var limits = mem.limitsForDiscreteDevice(mem.defaultLimitsForBackend(.gpu), device_bytes, 0);
+    // The mapping and device allocations may share physical RAM on either
+    // backend. Bound their sum even when the driver reports separate heaps.
+    limits.host_limit_bytes = capacity;
+    limits.combined_limit_bytes = capacity;
+    limits = try mem.withAutomaticScratchFloor(limits, opts.scratch_budget_mb, plan.request.host_metadata_bytes, plan.request.scratch_bytes);
+    limits = try applyBudgetOverrides(limits, opts);
+    limits = mem.clampDiscreteDeviceLimits(limits, device_bytes, 0);
+    limits = mem.clampUnifiedDeviceLimits(limits, capacity);
+    var budget = mem.RunBudget.init(limits);
+    _ = try budget.tryReserveWeight(.host, plan.host_weights);
+    _ = try budget.tryReserveWeight(.backend, plan.backend_weights);
+    try budget.reserveEstimate(plan.request);
+    return budget;
 }
 
 fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, ids: []const i64, rendered: []const u8, start: u64) !void {
