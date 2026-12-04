@@ -4168,6 +4168,7 @@ test "system catalog relation namespace transaction publication verifies replica
         const third_start = try r.State.init(group, try r.nextJobId(&second), try T.epoch(&store));
         try T.control(&store, .{ .start = .{ .next = third_start, .prior = second } });
         const third = try reconcileRestoreNamesForTest(&store, a, third_start);
+        const before_swap = try store.standaloneRevisionState();
         var published = false;
         for (0..32) |_| {
             T.control(&store, .{ .publish = .{ .state = third, .prior = after.generation, .activation = activated } }) catch |err| {
@@ -4179,6 +4180,9 @@ test "system catalog relation namespace transaction publication verifies replica
             break;
         }
         try std.testing.expect(published);
+        const after_swap = try store.standaloneRevisionState();
+        try std.testing.expect(after_swap.revision > before_swap.revision);
+        try std.testing.expectEqual(before_swap.projection_revision, after_swap.projection_revision);
         retained = try T.live(&store);
         try std.testing.expect(retained.generation.eql(r.Generation.of(&third)));
         try std.testing.expectEqual(@as(u64, 1), retained.sequence);
@@ -20166,6 +20170,13 @@ pub const RaftApplyStore = struct {
         if (command == .compare_and_replace_table) if (command.compare_and_replace_table.relation_guard) |guard| {
             try self.validateRelationReplacementTxn(&txn, group_id, guard, command.compare_and_replace_table.expected, command.compare_and_replace_table.replacement);
         };
+        // A verified root swap rebuilds the index against the same source
+        // epoch as the live root. Only first publication or expanded name
+        // coverage changes what SQL can resolve.
+        const previous_coverage: ?relation_reconciliation.Coverage = if (publication != null) blk: {
+            const live = try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(&txn, group_id);
+            break :blk if (live) |value| value.root.coverage else null;
+        } else null;
         const index_ack_source_before = if (command == .ack_relational_index_publication)
             try relation_reconciliation.readSourceRevision(&txn, group_id)
         else
@@ -20203,7 +20214,8 @@ pub const RaftApplyStore = struct {
             // cannot change a table route observed by a concurrent SQL writer.
             .apply_relation_reconciliation => |bytes| switch (try relation_control.Command.decode(bytes)) {
                 .start, .advance, .garbage => false,
-                .publish, .adopt, .foreign_keys => true,
+                .publish => |request| previous_coverage != request.state.coverage,
+                .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
             .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .update_sql_selinux_authority => false,
