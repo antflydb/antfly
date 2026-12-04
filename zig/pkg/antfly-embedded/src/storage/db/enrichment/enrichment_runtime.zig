@@ -14342,7 +14342,7 @@ const SharedPdfWindowScheduler = struct {
         const source_url = try extractEnrichmentSource(self.runtime, extractAssetSourceValue, alloc, raw, request) orelse return;
         defer alloc.free(source_url);
         consumer.source_identity = PreparedDocumentSourceCache.sourceIdentity(source_url);
-        switch (try self.textConsumerReuse(request, source_url, outer.config_json, consumer.config)) {
+        switch (try self.textConsumerReuse(request, raw, source_url, outer.config_json, consumer.config)) {
             .complete => {
                 try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
                 consumer.completed = true;
@@ -14387,7 +14387,7 @@ const SharedPdfWindowScheduler = struct {
 
     const TextReuse = enum { none, complete, terminal };
 
-    fn textConsumerReuse(self: *@This(), request: enrichment_types.GeneratedEnrichmentRequest, source_url: []const u8, config_json: []const u8, config: document_extraction_mod.Config) !TextReuse {
+    fn textConsumerReuse(self: *@This(), request: enrichment_types.GeneratedEnrichmentRequest, raw: []const u8, source_url: []const u8, config_json: []const u8, config: document_extraction_mod.Config) !TextReuse {
         // The ordinary precommit path owns force-reprocess and unchanged-source
         // checks. Speculation must not clean replay attempts or skip that path.
         if (self.precommit != null) return .none;
@@ -14414,12 +14414,12 @@ const SharedPdfWindowScheduler = struct {
         const published = try @import("document_extraction_completion.zig").snapshot(alloc, manifest);
         // Retained review replay owns this document. It neither contributes
         // an OCR consumer to the shared wave nor certifies complete coverage.
-        if (config.accept_page_reviews) if (self.raw_doc) |raw| {
+        if (config.accept_page_reviews) {
             if (try page_reviews.pending(alloc, raw, artifact, published.generation)) |intent| {
                 defer intent.deinit();
                 return .terminal;
             }
-        };
+        }
         if ((try runtimeDocumentExtractionReprocess(self.runtime, request.doc_key, artifact, request.producer_json, published)).pending) return .none;
         if (published.state == .failed) {
             return if (try @import("document_extraction_completion.zig").reusableForUnchangedSource(alloc, manifest, fingerprint, request.execution_json)) .terminal else .none;
