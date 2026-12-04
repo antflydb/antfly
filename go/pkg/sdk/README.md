@@ -148,22 +148,11 @@ time, and does not follow redirects. Supplied HTTP clients keep their own
 timeout and redirect policies. Capacity refusals wrap `sdk.ClientCapacityError`
 with `RequestSent == false`; no peer mutation is automatically retried.
 
-Use
-`admin.NewStandbyClientWithAdmission` to customize or share its admission owner,
-and close the client when finished. Explicit `PathStyleAuto` negotiation keeps
-one admission lease and the original timeout through both route attempts and
-response decoding. Cancellation during fallback remains cancellation.
-An unpinned mutation first discovers the route with a status read, then sends
-the mutation once. A mutation returning 404 is never replayed automatically.
-If the caller cannot read status, select the known legacy or canonical path
-explicitly. Failed discovery closes the unsent mutation body. Owned standby
-clients do not follow HTTP redirects; caller-supplied clients retain their
-redirect policy. Directly constructed generated clients retain their contracts.
-
-Successful route discoveries are remembered for up to 256 targets per process.
-Keys are copied and limited to 4 KiB; larger URLs still work without the global
-cache. Eviction affects later clients' discovery, not a live client's pinned
-route. Unavailable or unauthorized responses do not establish a route.
+Use `admin.NewStandbyClientWithAdmission` to configure or share request limits,
+and close the client when finished. Standby operations use `/admin/v1/standby`
+and hold their admission slot through response decoding. The client returns
+redirect responses for its own HTTP transport. A caller-supplied HTTP client
+keeps its redirect policy.
 
 
 ## Subpackages

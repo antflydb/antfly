@@ -79,10 +79,18 @@ pub fn replacementPath(key: []const u8, nested: bool) ?[]const u8 {
     if (std.mem.eql(u8, key, "request_limits")) return "resources.inference.request_limits";
     if (std.mem.eql(u8, key, "memory")) return "resources.inference.memory (byte units)";
     if (std.mem.eql(u8, key, "max_concurrent_requests")) return "resources.inference.admission.max_concurrent_requests";
-    if (nested) return null;
+    if (nested) {
+        if (std.mem.eql(u8, key, "log")) return "log";
+        if (std.mem.eql(u8, key, "max_memory_mb")) return "resources.inference.memory (byte units)";
+        if (std.mem.eql(u8, key, "backend_priority")) return "inference.preload[].backend for an explicit backend";
+        inline for (.{ "pool_size", "max_queue_size", "request_timeout", "allow_downloads" }) |ignored| {
+            if (std.mem.eql(u8, key, ignored)) return "remove this unused setting";
+        }
+        return null;
+    }
     if (std.mem.eql(u8, key, "graph_execution")) return "resources.query.request_limits.graph";
     if (std.mem.eql(u8, key, "process_memory_budget_mb")) return "resources.memory.max_bytes (byte units)";
-    inline for (.{ "models_dir", "ml_dir", "preload", "max_loaded_models", "keep_alive", "prompt_cache", "kernel_jit", "content_security", "s3_credentials", "pool_size", "generation_batching", "cooperative_execution", "http_max_body_mb" }) |model_key| {
+    inline for (.{ "models_dir", "ml_dir", "preload", "max_loaded_models", "keep_alive", "prompt_cache", "kernel_jit", "content_security", "s3_credentials", "generation_batching", "cooperative_execution", "http_max_body_mb" }) |model_key| {
         if (std.mem.eql(u8, key, model_key)) return "inference." ++ model_key;
     }
     return null;
@@ -109,14 +117,14 @@ pub fn diagnoseInvalidConfig(allocator: std.mem.Allocator, raw: []const u8) void
     var fields = parsed.value.object.iterator();
     while (fields.next()) |field| {
         if (replacementPath(field.key_ptr.*, false)) |replacement|
-            std.log.err("unsupported config field '{s}'; use '{s}'", .{ field.key_ptr.*, replacement });
+            std.log.err("unsupported config field '{s}': {s}", .{ field.key_ptr.*, replacement });
     }
     if (parsed.value.object.get("inference")) |value| {
         if (value != .object) return;
         var nested = value.object.iterator();
         while (nested.next()) |field| {
             if (replacementPath(field.key_ptr.*, true)) |replacement|
-                std.log.err("unsupported config field 'inference.{s}'; use '{s}'", .{ field.key_ptr.*, replacement });
+                std.log.err("unsupported config field 'inference.{s}': {s}", .{ field.key_ptr.*, replacement });
         }
     }
 }

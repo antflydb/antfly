@@ -16,6 +16,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	antfly "github.com/antflydb/antfly/go/pkg/sdk"
 	"strings"
@@ -115,6 +116,14 @@ func createArtifactGraphIndex(indexName, artifactName, producerType, model, infe
 		delete(producerJSON["config"].(map[string]any), "api_url")
 	}
 
+	var producer antfly.EnrichmentProducerConfig
+	encoded, err := json.Marshal(producerJSON)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(encoded, &producer); err != nil {
+		return nil, err
+	}
 	graphSource := antfly.GraphArtifactSourceConfig{
 		Artifact: artifactName,
 		Path:     "$.relations[*]",
@@ -156,8 +165,8 @@ func createArtifactGraphIndex(indexName, artifactName, producerType, model, infe
 				Type:  antfly.GraphArtifactProducerSourceConfigTypeField,
 				Value: "content",
 			},
-			ContentType:  "application/json",
-			ProducerJson: producerJSON,
+			ContentType: "application/json",
+			Producer:    producer,
 		},
 		AlgebraicPlanning: antfly.GraphAlgebraicPlanningConfig{
 			BoundedTraversal: antfly.GraphBoundedTraversalConfig{

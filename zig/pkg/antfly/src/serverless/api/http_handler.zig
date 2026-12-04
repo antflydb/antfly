@@ -9790,22 +9790,26 @@ fn appendServerlessIndexStatusJson(
     status: ServerlessIndexStatus,
     graph_metric_statuses: []const ServerlessGraphMetricStatus,
 ) !void {
-    try out.appendSlice(alloc, "{\"readiness\":{\"state\":");
+    const milestone = .{
+        .reached = status.readiness_ready,
+        .blockers = @as([]const []const u8, if (status.readiness_ready) &.{} else if (status.materialization_blocked) &.{ "runtime_observation", "publication" } else &.{"publication"}),
+    };
+    const milestones = try std.json.Stringify.valueAlloc(alloc, .{ .queryable = milestone, .complete = milestone }, .{});
+    defer alloc.free(milestones);
+    try out.appendSlice(alloc, "{\"milestones\":");
+    try out.appendSlice(alloc, milestones);
+    try out.appendSlice(alloc, ",\"readiness_state\":");
     try out.appendSlice(alloc, if (status.readiness_ready) "\"ready\"" else "\"pending\"");
-    try out.appendSlice(alloc, ",\"queryable\":");
-    try out.appendSlice(alloc, if (status.readiness_ready) "true" else "false");
-    try out.appendSlice(alloc, ",\"complete\":");
-    try out.appendSlice(alloc, if (status.readiness_ready) "true" else "false");
     if (status.readiness_incarnation) |incarnation| {
         try out.print(alloc, ",\"incarnation\":\"g-{x:0>16}\"", .{incarnation});
     }
     try out.appendSlice(alloc, ",\"pending_reasons\":");
     if (status.readiness_ready) {
-        try out.appendSlice(alloc, "[]}");
+        try out.appendSlice(alloc, "[]");
     } else if (status.materialization_blocked) {
-        try out.appendSlice(alloc, "[\"runtime_unavailable\",\"publication\"]}");
+        try out.appendSlice(alloc, "[\"runtime_unavailable\",\"publication\"]");
     } else {
-        try out.appendSlice(alloc, "[\"publication\"]}");
+        try out.appendSlice(alloc, "[\"publication\"]");
     }
     try out.appendSlice(alloc, ",\"rebuilding\":");
     try out.appendSlice(alloc, if (status.rebuilding) "true" else "false");
@@ -10180,7 +10184,7 @@ test "serverless readiness serializes durable incarnation as an opaque token" {
     }, &.{});
     try ant_json.testing.expectSubsetJsonText(
         alloc,
-        "{\"readiness\":{\"state\":\"ready\",\"queryable\":true,\"complete\":true,\"pending_reasons\":[]}}",
+        "{\"readiness_state\":\"ready\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":true}},\"pending_reasons\":[]}",
         encoded.items,
     );
     try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"incarnation\":\"g-000000000000002a\"") != null);
@@ -10201,7 +10205,7 @@ test "serverless pending readiness is explicitly non-queryable and incomplete" {
     }, &.{});
     try ant_json.testing.expectSubsetJsonText(
         alloc,
-        "{\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false,\"pending_reasons\":[\"publication\"]}}",
+        "{\"readiness_state\":\"pending\",\"milestones\":{\"queryable\":{\"reached\":false},\"complete\":{\"reached\":false}},\"pending_reasons\":[\"publication\"]}",
         encoded.items,
     );
 }
@@ -10272,15 +10276,12 @@ fn validateServerlessIndexCatalog(alloc: Allocator, indexes_json: []const u8) !v
     }
 }
 
-/// An embeddings index consumes a named embedding enrichment's document
-/// vectors (`_artifacts.<name>`) when its `embedding_name` is its own name
-/// and a declared embedding enrichment (#1791).
+/// The serverless document projection can consume one same-named embedding enrichment.
 fn consumesNamedEmbedding(declarations: catalog_mod.named_enrichments.Declarations, kind: []const u8, index_name: []const u8, config: std.json.Value) bool {
     if (!std.mem.eql(u8, kind, "embeddings") or config != .object) return false;
-    if (config.object.get("sources") != null or config.object.get("source_artifact_name") != null) return false;
-    const name = config.object.get("embedding_name") orelse return false;
-    if (name != .string or !std.mem.eql(u8, name.string, index_name)) return false;
-    const declared = declarations.find(name.string) orelse return false;
+    const name = catalog_mod.named_enrichments.singleEmbeddingSource(config) orelse return false;
+    if (!std.mem.eql(u8, name, index_name)) return false;
+    const declared = declarations.find(name) orelse return false;
     return declared.kind == .embedding;
 }
 
@@ -10785,11 +10786,9 @@ fn testJoinProfileFieldValue(response: anytype, field: []const u8) ?std.json.Val
 
 const ServerlessIndexStatusTestResponse = struct {
     const Status = struct {
-        readiness: ?struct {
-            state: []const u8,
-            incarnation: ?[]const u8 = null,
-            pending_reasons: []const []const u8,
-        } = null,
+        readiness_state: []const u8,
+        incarnation: ?[]const u8 = null,
+        pending_reasons: []const []const u8,
         rebuilding: ?bool = null,
         backfill_active: ?bool = null,
         doc_count: ?u64 = null,
@@ -12792,11 +12791,11 @@ test "serverless http handler index status exposes graph publication actions" {
     // The new name binds the already published default graph root; declaring
     // an alias requires publication, but no adjacency reconstruction.
     try std.testing.expectEqualStrings("reuse", parsed_planned.value.status.planned_publication_action.?);
-    try std.testing.expectEqualStrings("pending", parsed_planned.value.status.readiness.?.state);
-    try std.testing.expect(parsed_planned.value.status.readiness.?.pending_reasons.len > 0);
+    try std.testing.expectEqualStrings("pending", parsed_planned.value.status.readiness_state);
+    try std.testing.expect(parsed_planned.value.status.pending_reasons.len > 0);
     // Graph indexes do not yet persist a private incarnation. Omitting the
     // optional token is safer than deriving one from redacted response JSON.
-    try std.testing.expectEqual(@as(?[]const u8, null), parsed_planned.value.status.readiness.?.incarnation);
+    try std.testing.expectEqual(@as(?[]const u8, null), parsed_planned.value.status.incarnation);
     try std.testing.expect(std.mem.indexOf(u8, planned.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, planned.body, "published_revision") == null);
 
@@ -12813,9 +12812,9 @@ test "serverless http handler index status exposes graph publication actions" {
     var parsed_head = try parseServerlessIndexStatusTestResponse(alloc, head.body, "graph_idx");
     defer parsed_head.deinit();
     try std.testing.expectEqualStrings("reuse", parsed_head.value.status.head_publication_action.?);
-    try std.testing.expectEqualStrings("ready", parsed_head.value.status.readiness.?.state);
-    try std.testing.expectEqual(@as(usize, 0), parsed_head.value.status.readiness.?.pending_reasons.len);
-    try std.testing.expectEqual(@as(?[]const u8, null), parsed_head.value.status.readiness.?.incarnation);
+    try std.testing.expectEqualStrings("ready", parsed_head.value.status.readiness_state);
+    try std.testing.expectEqual(@as(usize, 0), parsed_head.value.status.pending_reasons.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), parsed_head.value.status.incarnation);
     try std.testing.expect(std.mem.indexOf(u8, head.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, head.body, "published_revision") == null);
 }
@@ -13026,8 +13025,8 @@ test "serverless http handler create index expands schema-derived algebraic conf
     var parsed_detail = try parseServerlessIndexStatusTestResponse(alloc, detail.body, "sales_rollup");
     defer parsed_detail.deinit();
     try std.testing.expectEqualStrings("rebuild", parsed_detail.value.status.planned_publication_action.?);
-    try std.testing.expectEqualStrings("pending", parsed_detail.value.status.readiness.?.state);
-    const planned_incarnation = parsed_detail.value.status.readiness.?.incarnation.?;
+    try std.testing.expectEqualStrings("pending", parsed_detail.value.status.readiness_state);
+    const planned_incarnation = parsed_detail.value.status.incarnation.?;
     try std.testing.expect(std.mem.startsWith(u8, planned_incarnation, "g-"));
     try std.testing.expect(std.mem.indexOf(u8, detail.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail.body, "published_revision") == null);
@@ -13044,8 +13043,8 @@ test "serverless http handler create index expands schema-derived algebraic conf
     try std.testing.expectEqual(@as(u16, 200), published_detail.status);
     var parsed_published = try parseServerlessIndexStatusTestResponse(alloc, published_detail.body, "sales_rollup");
     defer parsed_published.deinit();
-    try std.testing.expectEqualStrings("ready", parsed_published.value.status.readiness.?.state);
-    try std.testing.expectEqualStrings(planned_incarnation, parsed_published.value.status.readiness.?.incarnation.?);
+    try std.testing.expectEqualStrings("ready", parsed_published.value.status.readiness_state);
+    try std.testing.expectEqualStrings(planned_incarnation, parsed_published.value.status.incarnation.?);
     try std.testing.expect(std.mem.indexOf(u8, published_detail.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, published_detail.body, "published_revision") == null);
 }
@@ -13142,10 +13141,10 @@ test "serverless index catalog validation admits named enrichment declarations" 
     try @import("../catalog/storage_capabilities.zig").requireDefinition(alloc, "", "{}", "{\"enrichments\":[{\"name\":\"notes\",\"kind\":\"asset\"}]}");
     // An embeddings index consumes a declared embedding of its own name.
     try validateServerlessIndexCatalog(alloc,
-        \\{"body_vec":{"type":"embeddings","dimension":3,"embedding_name":"body_vec"},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
+        \\{"body_vec":{"type":"embeddings","dimension":3,"sources":[{"artifact":"body_vec"}]},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
     );
     try std.testing.expectError(error.UnsupportedServerlessArtifactIndexSources, validateServerlessIndexCatalog(alloc,
-        \\{"other":{"type":"embeddings","dimension":3,"embedding_name":"body_vec"},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
+        \\{"other":{"type":"embeddings","dimension":3,"sources":[{"artifact":"body_vec"}]},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
     ));
 }
 

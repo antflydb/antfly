@@ -2070,8 +2070,6 @@ pub const EmbedRequest = struct {
     task_type: ?[]const u8 = null,
     /// Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support.
     instruction: ?[]const u8 = null,
-    /// Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-    input_type: ?[]const u8 = null,
     /// Controls how dense embedding requests report per-input failures. `fail_fast` preserves OpenAI-compatible all-or-error behavior. `per_item` returns successful embeddings in `data` and indexed permanent/transient failures in `errors` without failing the entire HTTP request.
     error_policy: ?[]const u8 = null,
 
@@ -2085,7 +2083,6 @@ pub const EmbedRequest = struct {
         .{ "dimensions", "dimensions", true },
         .{ "task_type", "task_type", true },
         .{ "instruction", "instruction", true },
-        .{ "input_type", "input_type", true },
         .{ "error_policy", "error_policy", true },
     };
 
@@ -2125,10 +2122,6 @@ pub const EmbedRequest = struct {
         }
         if (self.instruction) |value| {
             try jw.objectField("instruction");
-            try jw.write(value);
-        }
-        if (self.input_type) |value| {
-            try jw.objectField("input_type");
             try jw.write(value);
         }
         if (self.error_policy) |value| {
@@ -3604,38 +3597,6 @@ pub const KvCachePolicy = struct {
     }
 };
 
-/// Logging verbosity level
-pub const Level = enum {
-    debug,
-    info,
-    warn,
-    @"error",
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        const s = switch (self) {
-            .debug => "debug",
-            .info => "info",
-            .warn => "warn",
-            .@"error" => "error",
-        };
-        try jw.write(s);
-    }
-
-    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-        const s = switch (try source.next()) {
-            .string => |v| v,
-            else => return error.UnexpectedToken,
-        };
-        const map = std.StaticStringMap(@This()).initComptime(.{
-            .{ "debug", .debug },
-            .{ "info", .info },
-            .{ "warn", .warn },
-            .{ "error", .@"error" },
-        });
-        return map.get(s) orelse error.UnexpectedToken;
-    }
-};
-
 pub const MediaChunkPolicy = antfly_chunking_api_openapi.MediaChunkPolicy;
 
 pub const MediaContentPart = antfly_generating_openapi.MediaContentPart;
@@ -4928,43 +4889,8 @@ pub const RerankRequest = struct {
     model: []const u8,
     /// Search query for relevance scoring
     query: []const u8,
-    /// Documents to rerank. Each entry is a string or an array of text and image content parts. Exactly one of `documents` and `prompts` is required.
-    documents: ?[]const antfly_generating_openapi.ChatMessageContent = null,
-    /// Deprecated text-only form of `documents`. Accepted so older clients keep working; send `documents` instead. Exactly one of `documents` and `prompts` is required.
-    prompts: ?[]const []const u8 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "model", "model", false },
-        .{ "query", "query", false },
-        .{ "documents", "documents", true },
-        .{ "prompts", "prompts", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("query");
-        try jw.write(self.query);
-        if (self.documents) |value| {
-            try jw.objectField("documents");
-            try jw.write(value);
-        }
-        if (self.prompts) |value| {
-            try jw.objectField("prompts");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
+    /// Documents to rerank. Each entry is a string or an array of text and image content parts. An empty array is invalid.
+    documents: []const antfly_generating_openapi.ChatMessageContent,
 };
 
 pub const RerankResponse = struct {
@@ -5045,38 +4971,6 @@ pub const SparseVector = struct {
     indices: []const i32,
     /// Corresponding weights for each index (always positive)
     values: []const f32,
-};
-
-/// Logging output format style. 'terminal' for colorized console, 'json' for structured JSON, 'logfmt' for token-efficient key=value pairs, 'noop' for silent.
-pub const Style = enum {
-    terminal,
-    json,
-    logfmt,
-    noop,
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        const s = switch (self) {
-            .terminal => "terminal",
-            .json => "json",
-            .logfmt => "logfmt",
-            .noop => "noop",
-        };
-        try jw.write(s);
-    }
-
-    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-        const s = switch (try source.next()) {
-            .string => |v| v,
-            else => return error.UnexpectedToken,
-        };
-        const map = std.StaticStringMap(@This()).initComptime(.{
-            .{ "terminal", .terminal },
-            .{ "json", .json },
-            .{ "logfmt", .logfmt },
-            .{ "noop", .noop },
-        });
-        return map.get(s) orelse error.UnexpectedToken;
-    }
 };
 
 /// Options specific to text chunking.
@@ -5791,39 +5685,6 @@ pub const VadConfig = struct {
         }
         if (self.speech_pad_ms) |value| {
             try jw.objectField("speech_pad_ms");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Legacy inference-local logging configuration. The current unified Zig runtime ignores it; configure the top-level `log` object instead.
-pub const SchemasConfig = struct {
-    level: ?Level = null,
-    style: ?Style = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "level", "level", true },
-        .{ "style", "style", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.level) |value| {
-            try jw.objectField("level");
-            try jw.write(value);
-        }
-        if (self.style) |value| {
-            try jw.objectField("style");
             try jw.write(value);
         }
         try jw.endObject();

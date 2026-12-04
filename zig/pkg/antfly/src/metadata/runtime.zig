@@ -1057,7 +1057,7 @@ pub fn runFromIterator(
     else
         null;
     defer if (loaded_config) |*cfg| cfg.deinit();
-    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.tls else null) catch |err| {
+    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("metadata startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
     };

@@ -113,7 +113,7 @@ func TestCreateHierarchyIndexesIncludesSelectivePDFOCRInSingleConfig(t *testing.
 	if artifactSource["type"] != "field" || artifactSource["value"] != "url" {
 		t.Fatalf("unexpected graph artifact producer source: %#v", artifactSource)
 	}
-	producer := artifact["producer_json"].(map[string]any)
+	producer := artifact["producer"].(map[string]any)
 	config := producer["config"].(map[string]any)
 	ocr := config["ocr"].(map[string]any)
 	if render := ocr["render"].(map[string]any); render["dpi"] != float64(200) {

@@ -40598,7 +40598,7 @@ fn parseGraphShorthandAsset(alloc: Allocator, root: std.json.Value) !?enrichment
         if (value != .string) return error.InvalidIndexConfig;
         break :blk value.string;
     } else "";
-    const producer_json = if (artifact.object.get("producer_json")) |value|
+    const producer_json = if (artifact.object.get("producer") orelse artifact.object.get("producer_json")) |value|
         try std.json.Stringify.valueAlloc(alloc, value, .{})
     else
         "";

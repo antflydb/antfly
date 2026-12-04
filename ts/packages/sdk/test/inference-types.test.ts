@@ -11,7 +11,6 @@ import type {
   ModelsResponse,
   RerankResponse,
 } from "../src/index.js";
-import { logLevels, logStyles } from "../src/index.js";
 
 describe("Type exports", () => {
   it("should export InferenceConfig type", () => {
@@ -128,15 +127,5 @@ describe("Type exports", () => {
     };
     expect(textPart.type).toBe("text");
     expect(imagePart.type).toBe("image_url");
-  });
-});
-
-describe("Constant exports", () => {
-  it("should export logLevels array", () => {
-    expect(logLevels).toEqual(["debug", "info", "warn", "error"]);
-  });
-
-  it("should export logStyles array", () => {
-    expect(logStyles).toEqual(["terminal", "json", "logfmt", "noop"]);
   });
 });

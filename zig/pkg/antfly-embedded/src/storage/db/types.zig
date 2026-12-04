@@ -2324,10 +2324,7 @@ pub const ExecutionContext = struct {
 /// API transport metadata retained alongside the canonical graph execution
 /// plan. Compatibility is deliberately represented only at this wire boundary;
 /// graph executors continue to consume `NamedGraphQuery` exclusively.
-pub const GraphQueryWireDialect = enum { canonical, legacy };
-
 pub const GraphQueryTransport = struct {
-    dialect: GraphQueryWireDialect,
     /// Owned, normalized JSON object containing only the admitted named graph
     /// operations. It is safe to embed directly after a JSON field name.
     operations_json: []const u8,
@@ -2569,7 +2566,6 @@ pub const SearchRequest = struct {
     reranker: ?reranking_mod.Config = null,
     reranker_query_text: []const u8 = "",
     pruner: ?fusion_mod.Pruner = null,
-    expand_strategy: ?graph_query_mod.ExpandStrategy = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
     hierarchy_include_source: bool = false,
@@ -2745,7 +2741,6 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "reranker_query_text",
     "inference_binding",
     "pruner",
-    "expand_strategy",
     "max_chunks_per_parent",
     "hierarchy_include_source",
     "hierarchy_include_unit",
@@ -2926,7 +2921,6 @@ pub fn canonicalGroupedMatchExpansionRequest(
     match_req.filter_doc_ids = parent_filter;
     match_req.filter_doc_ids_positive = true;
     match_req.clearGraphQueries();
-    match_req.expand_strategy = null;
     match_req.aggregations_json = "";
     match_req.count_only = false;
     match_req.profile = false;

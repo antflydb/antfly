@@ -125,7 +125,7 @@ pub const entries = [_]Entry{
     .{ .surface = .artifact_reprocess, .disposition = .reject, .path_pattern = "/tables/{table}/.../reprocess[-jobs]", .methods = post_delete, .reason = "reprocess job checkpoints and derived effects do not share one replicated acknowledgement" },
     .{ .surface = .backup, .disposition = .reject, .path_pattern = "/backup | /tables/{table}/backup", .methods = post, .reason = "requires the shared durable cohort driver with primary-epoch authority, replicated write fences, immutable seals, and fenced repository publication" },
     .{ .surface = .read_like_post, .disposition = .read_only, .path_pattern = "/internal/v1/groups/{group}/tables/{table}/document-read | /query | /tables/{table}/{query|documents|repair/issues|privacy/findings} | /eval | /agents/{query-builder|retrieval|research} | /ard/v1/{search|explore} | /internal/v1/groups/{group}/tables/{table}/documents/{key}", .methods = post, .reason = "these POST requests only compute or inspect state" },
-    .{ .surface = .hot_standby_control, .disposition = .local_operational, .path_pattern = "/admin/v1/standby/... | /admin/v1/ha/... | /internal/v1/standby/replication/... | /internal/v1/ha/replication/...", .methods = post_put_delete, .reason = "authenticated HA control and replication endpoints implement the topology protocol itself" },
+    .{ .surface = .hot_standby_control, .disposition = .local_operational, .path_pattern = "/admin/v1/standby/... | /internal/v1/standby/replication/... | /internal/v1/ha/replication/...", .methods = post_put_delete, .reason = "authenticated HA control and replication endpoints implement the topology protocol itself" },
     .{ .surface = .storage_maintenance, .disposition = .local_operational, .path_pattern = "/admin/v1/maintenance/...", .methods = post_delete, .reason = "maintenance rewrites physical local representation without changing logical promoted state" },
     .{ .surface = .protocol_action, .disposition = .reject, .path_pattern = "/mcp/v1/... | /a2a | /agents/v1/extensions/...", .methods = post_delete, .reason = "protocol tool calls are payload-dispatched and cannot prove every invoked mutation enters RemoteApply" },
     .{ .surface = .restore_job, .disposition = .reject, .path_pattern = "/restore/jobs/{id}", .methods = &.{.DELETE}, .reason = "restore workflow cancellation mutates primary-local durable job state" },
@@ -192,7 +192,6 @@ pub fn classify(method: http_common.Method, path: []const u8) ?Classification {
     if (method == .GET) return null;
 
     if (std.mem.startsWith(u8, path, "/admin/v1/standby/") or
-        std.mem.startsWith(u8, path, "/admin/v1/ha/") or
         std.mem.startsWith(u8, path, "/internal/v1/standby/replication/") or
         std.mem.startsWith(u8, path, "/internal/v1/ha/replication/"))
         return classified(.hot_standby_control, .local_operational);
@@ -400,7 +399,6 @@ test "hot-standby public non-GET route matrix has an explicit durability disposi
     const cases = [_]Case{
         // HA and node-local physical administration.
         .{ .method = .POST, .path = "/admin/v1/standby/promote", .surface = .hot_standby_control, .disposition = .local_operational },
-        .{ .method = .POST, .path = "/admin/v1/ha/standby/promote", .surface = .hot_standby_control, .disposition = .local_operational },
         .{ .method = .POST, .path = "/internal/v1/standby/replication/pull", .surface = .hot_standby_control, .disposition = .local_operational },
         .{ .method = .POST, .path = "/internal/v1/ha/replication/pull", .surface = .hot_standby_control, .disposition = .local_operational },
         .{ .method = .POST, .path = "/admin/v1/maintenance/compact", .surface = .storage_maintenance, .disposition = .local_operational },

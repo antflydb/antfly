@@ -257,7 +257,7 @@ def assert_cli_indexes_survive_restart(cli, cli_server, table: str) -> None:
         }
         if all(
             status["incarnation"] == before_restart[name]
-            and status["readiness"]["queryable"] is True
+            and status["milestones"]["queryable"]["reached"] is True
             for name, status in statuses.items()
         ):
             return statuses
@@ -275,7 +275,7 @@ def assert_cli_indexes_survive_restart(cli, cli_server, table: str) -> None:
             restart_diagnostics[name] = {
                 "expected_incarnation": expected_incarnation,
                 "incarnation": status.get("incarnation"),
-                "readiness": status.get("readiness"),
+                "milestones": status.get("milestones"),
                 "source_coverage": status.get("source_coverage"),
                 "publication": status.get("publication"),
                 "searchable_vectors": status.get("searchable_vectors"),
@@ -407,10 +407,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         full_text_name = full_text_index["config"]["name"]
         full_text_incarnation = full_text_index["status"]["incarnation"]
         assert full_text_incarnation
-        assert (
-            full_text_index["status"]["readiness"]["incarnation"]
-            == full_text_incarnation
-        )
+        assert full_text_index["status"]["incarnation"] == full_text_incarnation
         full_text_wait = cli(
             "index",
             "wait",
@@ -561,7 +558,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             status = index["status"]
             if (
                 status["incarnation"]
-                and status["readiness"]["state"] != "runtime_unavailable"
+                and status["readiness_state"] != "runtime_unavailable"
             ):
                 return status
             return None
@@ -622,8 +619,8 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
                 status = parse_json(
                     cli("index", "get", "--table", table, "--index", name).stdout
                 )["status"]
-                assert status["readiness"]["state"] != "runtime_unavailable", (
-                    json.dumps(status, indent=2)
+                assert status["readiness_state"] != "runtime_unavailable", json.dumps(
+                    status, indent=2
                 )
                 source_coverage = status["source_coverage"]
                 if source_coverage["observation_complete"]:
@@ -678,7 +675,10 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             cli("index", "get", "--table", table, "--index", "title_body").stdout
         )
         assert (
-            text_status_after_index_create["status"]["readiness"]["queryable"] is True
+            text_status_after_index_create["status"]["milestones"]["queryable"][
+                "reached"
+            ]
+            is True
         ), json.dumps(text_status_after_index_create, indent=2)
         image_wait = cli(
             "index",
@@ -715,7 +715,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         # independent publication points. searchable-artifacts only promises
         # the former; check exact source outcomes after complete readiness below.
         assert image_coverage["failed"] == 0
-        assert image_status["status"]["readiness"]["queryable"] is True
+        assert image_status["status"]["milestones"]["queryable"]["reached"] is True
         assert image_status["status"]["searchable_vectors"] >= 1
 
         # A source census can settle before replay/publication does. The
@@ -729,7 +729,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             if (
                 coverage["observation_complete"]
                 and coverage["complete"]
-                and current["status"]["readiness"]["state"] == "ready"
+                and current["status"]["readiness_state"] == "ready"
                 and current["status"]["milestones"]["complete"]["reached"]
             ):
                 return current
@@ -814,7 +814,6 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
                     "model": "test-reranker",
                     "url": reranker_url,
                     "field": "body",
-                    "top_n": 1,
                 }
             ),
             "--pruner",
@@ -969,7 +968,7 @@ def test_cli_index_wait_survives_retry_exhaustion_and_restart(
         text_after_media_failure = parse_json(
             cli("index", "get", "--table", table, "--index", "title_body").stdout
         )["status"]
-        assert text_after_media_failure["readiness"]["queryable"] is True
+        assert text_after_media_failure["milestones"]["queryable"]["reached"] is True
         assert text_after_media_failure["enrichment_runtime"]["worker_failed"] is False
 
         # Hold a later healthy request open so the CLI observes and waits
@@ -1005,7 +1004,7 @@ def test_cli_index_wait_survives_retry_exhaustion_and_restart(
                 and coverage["failed"] >= 1
                 and coverage["pending"] is not None
                 and coverage["pending"] >= 1
-                and status["readiness"]["state"] == "queryable_partial"
+                and status["readiness_state"] == "queryable_partial"
                 and status["searchable_vectors"] == 1
             ):
                 return status

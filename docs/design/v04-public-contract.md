@@ -1,0 +1,112 @@
+# v0.4 public API removals and upgrades
+
+These decisions apply to the v0.4 server, Lite public JSON API where supported, and the SDKs generated from the release contract. With few consumers, v0.4 is a single migration point for the public APIs. Existing Antfly installations move their first-party writers to the new forms before the server upgrade. The supported direct upgrade starts with a released v0.3.x server. Deployments on v0.2 must upgrade to v0.3.x first.
+
+## Standby
+
+Use `antfly standby`, the `hot_standby` config section, `--hot-standby-*` standalone flags, and `ANTFLY_STANDBY_ADMIN_URL` and `ANTFLY_STANDBY_ADMIN_TOKEN`. Use the `/admin/v1/standby`, `/standby/v1` and `/internal/v1/standby/replication` routes. Go callers use the Standby names and canonical routes. The old HA interface was unsupported. Remove public route negotiation and duplicate metrics. Keep the internal replication fallback for mixed-version peers through v0.4. The deprecated Go operation constructors forward to canonical Standby paths through v0.4, as promised. Point alerts at `antfly_standby_*`. Colony has no existing customer deployments to migrate. The v0.4 operator supports both released v0.3.x servers and v0.4, including a direct server upgrade between them. It uses the standby admin token and canonical routes on both. Offline seed Jobs run the cluster image and use the identity flags accepted by that binary. v0.3.x requires the `--ha-` prefix for these five flags. v0.4 exposes `--cluster-id`, `--shard-id`, `--table-id`, `--timeline-id` and `--epoch`.
+
+Preserve the data-directory migration from `ha/`, old file names, persisted schema readers, WAL replay and backup restoration. An existing deployment can adopt new command-line flags while reopening its original files. Qualify that path using the [released-server fixture procedure](../reference/v03-server-upgrade.md).
+
+## Graph and hierarchy queries
+
+Submit named operations under `graph_queries`. Read the matching named entry in `graph_results` and its typed result variant. Replace `graph_searches` and its `expand_strategy` hit-merging behavior. Callers that combined ordinary search hits with graph nodes must explicitly decide how to combine table-qualified identities. Cypher and the operation-keyed graph query language remain supported.
+
+Omitting `hierarchy` and passing `hierarchy: {}` both return direct index hits. A chunk-backed index may return multiple passages from the same document. If the index retained the vector alone, the direct hit carries its chunk identity and score. Set `store_chunks` when the application also needs the chunk payload. Applications listing documents must ask for source grouping and supply a top-level field projection. For example, a document listing can use the following projection and grouping.
+
+```json
+{
+  "limit": 10,
+  "fields": ["title"],
+  "hierarchy": {
+    "group_by": {
+      "level": "source",
+      "matches": { "fields": ["text"], "limit": 3 }
+    }
+  }
+}
+```
+
+This returns up to ten source documents and up to three passages per document in `hit.hierarchy.matches`. Replace `return_level`, `rollup`, `include` and `max_children_per_parent` with explicit grouping, `ancestors` for context, or `children` for traversal. Read grouped evidence from `matches` in place of `chunks`. Verify result identities and pagination against a source with several matching passages.
+
+## Index definitions
+
+Use typed `producer`, `chunker` and `scorer` objects on public create and update requests. Migrate examples and client builders that emitted `producer_json`, `chunker_json` or `scorer_json`. A legacy serialized value must be decoded into an object. Admission should identify the field to replace. Retain the ability to read stored recipes and reopen or restore existing indexes with their producer identities intact. A public field rename requires no re-embedding.
+
+## Agents, inference and ranking
+
+* Replace the generated AnswerAgentRequest, AnswerAgentSteps and AnswerAgentResult types with their RetrievalAgent counterparts. The endpoint is `/agents/retrieval`.
+* Remove ignored inference configuration knobs. Use the top-level `log` configuration and the explicit budgets under `resources.inference.memory`. Remove `inference.pool_size`, `inference.max_queue_size`, `inference.backend_priority`, `inference.allow_downloads`, `inference.request_timeout`, `inference.max_memory_mb`, `inference.log`. Set an explicit backend per preload when needed. Download availability is a build setting.
+* Send `documents` to `/ai/v1/rerank`. A text-only request can pass its original array of strings. For a search request set the final page size with `limit` and use `reranker.candidate_count` for the larger scoring window. Replace any previous `reranker.top_n` override with its effective value in the top-level limit.
+
+## Standalone and operator resources
+
+Run `antfly standalone`. Use `Standalone` in Colony manifests and `standaloneStorage` for standalone volumes. Colony has no deployed `Swarm` resources requiring conversion. Both supported server versions use `/antflydb/standby/` and explicit path overrides still take precedence. The operator can render the correct volume and workload names on the first reconcile.
+
+## Retrieval steps and storage policies
+
+An optional retrieval-agent step runs when its configuration object is present. Send `{}` for defaults and omit a disabled step. This applies to `classification`, `generation`, `followup` and `confidence`. Follow-up and confidence require generation.
+
+A new embeddings index consumes `sources: [{"artifact":"dense_v1"}]`. Set `source_artifact_name` on the embedding enrichment when its producer reads chunks. The stored recipe reader retains both v0.3 root fields. Use the nested `ttl` object on new table schemas and graph indexes. Table schema patches carry existing TTLs forward and can clear a TTL with `{"ttl":null}`.
+
+## Scheduled archives
+
+Colony backup and restore resources require a named server connection with `backup.write` or `restore.read`. The optional `spec.apiTokenSecretRef` selects a bearer credential for the public Antfly HTTP API. The server owns access to the archive location.
+
+## Query and inference contracts
+
+Table queries use `QueryRequest` and return `QueryResponses` containing `QueryResult`.
+SDK callers importing the corresponding `StatefulQuery*` types should switch to
+the canonical names. The global query request still supports a composed source and
+its continuation cursor.
+
+Use `task_type` in inference embedding requests. Map `query` or `search_query` to
+`RETRIEVAL_QUERY`, `document` or `search_document` to `RETRIEVAL_DOCUMENT`,
+and the classification and clustering roles to `CLASSIFICATION` and `CLUSTERING`.
+For new embedder configs put `query_input_type`, `document_input_type` and
+`query_instruction` under `retrieval`. Reopening v0.3 recipes preserves their
+role settings and semantic producer identity. The server continues to accept
+`sync_level: "full_text"` so clients can use the same request across a v0.3.x upgrade.
+
+Terminate server TLS at a trusted reverse proxy. A non-null server `tls` config
+still stops startup. Configure logging with top-level `log`. Privacy scan
+resumption checkpoints are internal to the worker.
+
+Colony Cloud starts standby replication for the entire catalog on approved stable
+v0.3.x and v0.4.x images, including an empty instance. The dashboard uses the
+eligibility returned by Cloud. Send `node_config.data_storage` for volume capacity
+and top-level `storage` for engine placement. Hosted rerank accepts `documents`
+containing strings or arrays of content parts.
+
+Bugeye runs migrations before submitting each platform service deployment through
+the asynchronous deploy endpoint. The synchronous deploy-all endpoint has been
+removed. The dashboard continues to report progress service by service.
+
+Use `tables.replaceSchema` for full schema replacement in the TypeScript SDK.
+Standalone and inference commands use `--process-memory-budget-mb`.
+
+Colony object listings return `objects`, `prefixes` and `truncated`. Authenticated
+invitation lists return `invitation_id`. Emailed links use the issued bearer token.
+The metering scheduler uses `cloud_meter_resources`. The queue migration renames
+outstanding `cloud_meter_node_hours` jobs before the new workers start.
+
+## Index observations and query errors
+
+Full-text, embeddings, algebraic and graph index stats expose serving and convergence through
+`status.milestones.queryable.reached` and `status.milestones.complete.reached`.
+Read `readiness_state`, `pending_reasons`, `sources` and revision fields directly from
+`status`. The same fields apply to shard observations. An index alias keeps its
+`readiness` receipt, which records the evidence that admitted the swap. Colony and
+the source SDK can read released v0.3.x observations during an upgrade.
+
+Query dependency failures identify their cause with `code`. Use `message` for
+display and `retryable` and `Retry-After` for retry decisions. A document artifact
+publication conflict still carries its `error` discriminator on HTTP 409. In
+TypeScript catch `QueryTemporarilyUnavailableError` and inspect `code` to
+identify a temporarily unavailable storage read.
+
+Use `SearchStream` and `SearchStreamBoundary` in source clients. Version 1
+stream payloads continue to work. Colony proxy route discovery returns namespace
+and pool name together in `PoolTargets`. Configure spooling with `SpoolDir`
+and `MaxSpooledBytes`. Opening an old email-change link shows that email changes
+are disabled and leaves the token unused.

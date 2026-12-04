@@ -52,7 +52,7 @@ def test_reviewed_fragments_preserve_failed_page_and_source_revision(
     server.recovery_crop_text = "unexpected crop"
     server.truncating_widths = {201}
     art = _document_units_asset_enrichment()
-    art["producer_json"]["config"]["ocr"] = {
+    art["producer"]["config"]["ocr"] = {
         "mode": "always",
         "render": {"dpi": 72},
         "reader": {
@@ -61,7 +61,6 @@ def test_reviewed_fragments_preserve_failed_page_and_source_revision(
             "api_url": server.reader_api_url,
         },
     }
-    art["producer_json"] = json.dumps(art["producer_json"])
     api.put(_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/enrichment", art)
     api.post(
         f"/tables/{table}/indexes/pages_text",

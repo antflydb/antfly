@@ -338,7 +338,7 @@ class TestAntflyClient:
         mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
         client = AntflyClient(base_url="http://localhost:8080")
 
-        with pytest.raises(ValueError, match=r"invalid index 'semantic'.*embedding_name"):
+        with pytest.raises(ValueError, match=r"invalid index 'semantic'.*use sources"):
             client.create_table(
                 name="test_table",
                 indexes={
@@ -459,7 +459,7 @@ class TestAntflyClient:
         mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
         client = AntflyClient(base_url="http://localhost:8080")
 
-        with pytest.raises(ValueError, match="requires a non-empty embedding_name"):
+        with pytest.raises(ValueError, match="use sources on the index"):
             client.indexes.create(
                 "docs",
                 "vectors",

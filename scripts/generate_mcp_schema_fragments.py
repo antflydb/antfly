@@ -334,8 +334,7 @@ def compact_query_request_schema(schemas: dict[str, Any]) -> dict[str, Any]:
 
     Property validation and cross-field constraints come from OpenAPI. Large
     recursive query subtrees stay open so this view remains safe for MCP
-    clients with small tools/list budgets. MCP is canonical-only; deprecated
-    stateful graph_searches compatibility must not enter its generated shape.
+    clients with small tools/list budgets.
     """
     component = schemas["QueryRequest"]
     source_properties = component["properties"]

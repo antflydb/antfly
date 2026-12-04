@@ -259,7 +259,7 @@ Traversal and path outputs can seed another operation with `$graph_results.<quer
 
 Omit `limit` only when the referenced result is complete. Antfly rejects unbounded references to truncated result pages rather than returning a partial answer. Table-qualified identities use `{"key":"…","table":"…"}`; omitting `table`, or naming the queried table explicitly, has the same identity semantics.
 
-Canonical paths keep that identity on nodes and edges. Each path edge uses typed `from` and `to` endpoints and is ordered with the node list: `edges[i]` traverses from `nodes[i]` to `nodes[i + 1]`. The deprecated `graph_searches` response keeps its original unqualified `source` and `target` edge keys during the compatibility window.
+Canonical paths keep that identity on nodes and edges. Each path edge uses typed `from` and `to` endpoints and is ordered with the node list: `edges[i]` traverses from `nodes[i]` to `nodes[i + 1]`.
 
 ### MATCH Patterns
 
@@ -371,10 +371,6 @@ Exact aggregation streams bindings without materializing a bounded row page. Row
 ### Budgets
 
 All graph expansion work is budgeted across the whole request, including every named operation and every K-shortest-path spur search. Traversal and path operations also keep their explicit per-operation depth and result bounds. The matcher enforces a byte ceiling on retained frontier ancestry in addition to its node, edge, and intermediate-state limits, so long identities cannot bypass the memory invariant. If Antfly cannot enumerate the complete authorized anchor relation or exhausts the budget, the request fails instead of returning a partial count. Exact `count(distinct alias)` sets share a request-scoped identity and byte budget; exhaustion returns `graph_distinct_budget_exceeded`, and the fix is to narrow the anchor predicate or use a non-distinct aggregate.
-
-### The Deprecated `graph_searches` Dialect
-
-`graph_searches` remains a wire-compatibility adapter for the v0.2 shape. Its operation names stay opaque legacy map keys; the canonical GraphIdentifier policy applies only to `graph_queries`. The request-wide 64-operation safety limit applies to both dialects. New clients generate only `graph_queries`. A successful stateful request that uses `graph_searches` includes the RFC 9745 deprecation date `Deprecation: @1787702400` (2026-08-26 UTC), and Antfly emits a stable low-cardinality acceptance log without table names, operation names, or query contents. The adapter stays until fleet telemetry shows legacy traffic has drained; serverless Antfly and MemoryAF are canonical-only and do not emit legacy responses.
 
 ## Exact Sort and Cursor Pagination
 

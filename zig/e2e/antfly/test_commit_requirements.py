@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 
 from helpers import wait_until
@@ -36,17 +35,15 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
             "kind": "asset",
             "field": "url",
             "content_type": "application/json",
-            "producer_json": json.dumps(
-                {
-                    "type": "document_extraction",
-                    "config": {
-                        "source": {
-                            "filename_field": "filename",
-                            "content_type_field": "mime_type",
-                        }
-                    },
-                }
-            ),
+            "producer": {
+                "type": "document_extraction",
+                "config": {
+                    "source": {
+                        "filename_field": "filename",
+                        "content_type_field": "mime_type",
+                    }
+                },
+            },
         },
     )
 

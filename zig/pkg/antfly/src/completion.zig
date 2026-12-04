@@ -73,12 +73,10 @@ pub const commands = [_]Command{
     .{ .name = "data", .description = "Run a data node", .route = .data },
     .{ .name = "metadata", .description = "Run a metadata node", .route = .metadata },
     .{ .name = "standalone", .description = "Run a standalone server", .route = .standalone },
-    .{ .name = "swarm", .description = "Run a standalone server (legacy alias)", .route = .standalone },
     .{ .name = "inference", .description = "Manage the inference runtime", .route = .inference, .subcommands = &inference_subcommands },
     .{ .name = "serverless", .description = "Run serverless commands", .route = .serverless, .subcommands = &serverless_subcommands },
     .{ .name = "lite", .description = "Manage embedded Antfly Lite databases", .route = .standalone, .subcommands = &lite_subcommands },
     .{ .name = "standby", .description = "Manage hot-standby replication", .route = .standby, .subcommands = &standby_subcommands },
-    .{ .name = "ha", .description = "Manage hot-standby replication (deprecated alias for standby)", .route = .standby, .subcommands = &standby_subcommands, .hidden = true },
     .{ .name = "database", .description = "Manage databases", .route = .cli },
     .{ .name = "namespace", .description = "Manage namespaces", .route = .cli },
     .{ .name = "tablespace", .description = "Manage placement policies", .route = .cli },
@@ -284,15 +282,14 @@ fn writeFish(writer: *std.Io.Writer) !void {
 }
 
 test "command table drives routes and completion entries" {
-    try std.testing.expectEqual(Route.standalone, findCommand("swarm").?.route);
+    try std.testing.expect(findCommand("swarm") == null);
     try std.testing.expectEqual(Route.cli, findCommand("table").?.route);
     try std.testing.expectEqual(Route.storage, findCommand("storage").?.route);
     try std.testing.expectEqualStrings("migrate", findCommand("storage").?.subcommands[0]);
     try std.testing.expectEqual(Route.completion, findCommand("completion").?.route);
     try std.testing.expectEqual(Route.standby, findCommand("standby").?.route);
-    try std.testing.expectEqual(Route.standby, findCommand("ha").?.route);
     try std.testing.expect(!findCommand("standby").?.hidden);
-    try std.testing.expect(findCommand("ha").?.hidden);
+    try std.testing.expect(findCommand("ha") == null);
     try std.testing.expect(findCommand("termite") == null);
 }
 
@@ -319,7 +316,7 @@ test "zsh completion contains nested inference and completion commands" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "'standby:Manage hot-standby replication'") != null);
 }
 
-test "zsh completion hides the deprecated ha alias" {
+test "zsh completion omits the removed ha command" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     try write(.zsh, &output.writer);

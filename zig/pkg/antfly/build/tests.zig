@@ -356,7 +356,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const schema_contract_tests = b.addTest(.{
         .root_module = schema_contract_mod,
         .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result),
-        .filters = selectTestFilters(b, &.{ "relational contract schema parsing uses bounded stack", "relational contract property child traversal", "created nested response allowlists cover generated schemas", "api http public sort capability gate", "logical field public capability ownership" }),
+        .filters = selectTestFilters(b, &.{ "relational contract schema parsing uses bounded stack", "relational contract property child traversal", "created nested response allowlists cover generated schemas", "api http public sort capability gate", "logical field public capability ownership", "schema patch preserves and clears stored v0.3 TTL" }),
     });
     const parser_source = schema_contract_mod.import_table.get("antfly_local_sources").?;
     const parser_selection = b.addOptions();
@@ -2765,7 +2765,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "retrieval agent generation requires a canonical generator when the step is present",
         "retrieval agent authenticated row filter conjoins generated filter",
         "query builder infers graph multi hop pattern from intent",
-        "query builder maps canonical graph queries and ignores legacy expansion",
+        "query builder maps canonical graph queries",
         "retrieval root scan pushes row inclusion and exclusion predicates into one filter",
         "retrieval contains filter treats wildcard operators as literals",
         "api query contract graph evaluation preserves base hit paging and shard windows",
@@ -2912,15 +2912,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "remote canonical graph result stats and aggregate exactness fail closed",
         "api query contract preserves algebraic graph path provenance",
         "api query contract owns the admitted graph wire for exact proxying",
-        "api query contract preserves opaque legacy graph operation names",
-        "graph wire envelope capture normalizes nulls and escaped dialect names",
-        "graph wire envelope validates dialect and exact operation set once",
+
+        "graph wire envelope validates canonical and removed fields",
+        "graph wire envelope validates exact operation set once",
         "graph wire envelope preserves allocator failures",
-        "graph response format uses admitted metadata and fails closed on plan drift",
-        "deprecated graph search preserves its response envelope",
-        "admitted graph dialect drives the owned deprecation signal",
+        "graph response encoding checks admitted operations for plan drift",
+
         "canonical graph contract rejects modes without exact public execution",
-        "generated stateful graph result union decodes pre-discriminator legacy responses",
+
         "api query contract preflight summarizes query lanes and result refs",
         "parse supported graph queries accepts pattern requests",
         "graph node filters reject analyzer-backed text clauses",
@@ -4311,7 +4310,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     serverless_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const serverless_runtime_tests = b.addTest(.{
         .root_module = serverless_runtime_test_mod,
-        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher" }),
+        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher", "serverless named producers" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_serverless_runtime_tests = addFilteredTestRunArtifact(b, serverless_runtime_tests);
@@ -6806,7 +6805,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "parse cli accepts HA primary sync policy flags",
             "promoted HA primary retains exact predecessor startup provenance",
             "parse cli accepts HA standby runtime flags",
-            "deprecated --ha-* flags remain aliases for --hot-standby-* flags",
+
             "standalone HA standby replication flags require upstream and slot",
             "standalone HA string classifier distinguishes missing padded and valid values",
             "standalone HA runtime rejects ambiguous role flags",
@@ -8044,7 +8043,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed graph adjacency cache surrenders optional memory",
         "distributed graph adjacency cache reclaims backing budgets and declines opaque owners",
         "distributed graph adjacency cache parent reclamation respects pins and coordinator accounting",
-        "api query contract legacy graph node filters use retrieval validation",
+
         "api query contract graph permission filters stop denied roots and intermediates",
         "public graph metric borrowed wire",
         "public index contract exposes runtime status metadata",
@@ -8606,20 +8605,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-graph-replacement-producer-test", "Verify replacement producer replay, bounded pages and upstream dependencies")
         .dependOn(&addFilteredTestRunArtifact(b, graph_producer_tests).step);
-    const v02_upgrade_tests = b.addTest(.{
+    const storage_fixture_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{ "schema v02", "schema format-only", "schema epochs", "portable backup", "portable AFB2", "native v02", "native generation manifest", "db v02", "same-version publication", "db restore repair does not complete before regenerated chunk embeddings" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_marker_tests = b.addTest(.{
+    const storage_marker_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{"ensureCompatible"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_upgrade_step = b.step("antfly-v02-upgrade-test", "Verify released v0.2.1+ schema/backup fixtures and directory admission");
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_upgrade_tests).step);
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_marker_tests).step);
-    lib_storage_test_step.dependOn(v02_upgrade_step);
+    const storage_fixture_step = b.step("antfly-storage-format-fixtures-test", "Verify persisted schema and backup readers and data directory admission");
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_fixture_tests).step);
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_marker_tests).step);
+    lib_storage_test_step.dependOn(storage_fixture_step);
 
     const relational_index_lifecycle_tests = b.addTest(.{
         .root_module = db_test_mod,

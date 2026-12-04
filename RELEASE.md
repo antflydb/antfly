@@ -598,14 +598,13 @@ logs, memory summaries, and linker maps are uploaded on failure as separate
 diagnostic artifacts, without compiler caches. macOS cross builds resolve the
 versioned LLVM linker directory and check linker/nm availability before compiling.
 
-The immutable 0.3, 0.4, and nightly build also runs the released v0.2.5 writer and
-`scripts/ci/qualify-v02-server-upgrade.py` against the newly built Darwin server
-archive. This gates publication on in-place data reopen, updates/deletes, crash
-recovery, the rollback gate, and portable/native restore. It is separate from
-the Homebrew package upgrade check. The old archive has a pinned SHA-256, and
-the fixture directories and server logs are retained as release artifacts.
-This gate covers v0.2.5; other 0.2 patches and the harness's optional managed,
-swarm, HA, and schema suites still require separate qualification.
+The immutable 0.3, 0.4 and nightly build runs the released v0.3.0 writer and
+`scripts/ci/qualify-v03-server-upgrade.py` against the newly built Darwin server
+archive. The v0.4 upgrade floor is v0.3.x. The gate checks in-place reopen,
+updates and deletes, crash recovery and portable and native backup restores.
+It downloads the writer using a pinned SHA-256 and retains its fixtures and
+logs as release artifacts. The [server upgrade guide](docs/reference/v03-server-upgrade.md)
+covers additional patch releases, standby seed activation and managed indexes.
 
 All archive targets use the bounded runner's detected memory budget (80% of the
 container limit by default), including Linux on the larger release builders.

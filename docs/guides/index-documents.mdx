@@ -88,7 +88,7 @@ curl -fsS -X PUT http://127.0.0.1:8080/db/v1/tables/scans/artifacts/document_uni
     "kind": "asset",
     "field": "url",
     "content_type": "application/json",
-    "producer_json": "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"lightonai/LightOnOCR-3-0.8B\"}}}}"
+    "producer": {"type":"document_extraction","config":{"ocr":{"reader":{"provider":"antfly","model":"lightonai/LightOnOCR-3-0.8B"}}}}
   }'
 ```
 

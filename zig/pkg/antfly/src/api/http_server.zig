@@ -62,7 +62,6 @@ const cluster_api_http = @import("cluster_api_http.zig");
 const public_table_http = @import("public_table_http.zig");
 const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const graph_query_diagnostic = @import("graph_query_diagnostic.zig");
-const graph_wire_envelope = @import("antfly_local_sources").api_graph_wire_envelope;
 const linear_merge_api = @import("linear_merge.zig");
 const cluster = @import("cluster.zig");
 const indexes_api = @import("indexes.zig");
@@ -253,7 +252,7 @@ fn parsePublicGlobalQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.j
     return metadata_server_openapi.server.parseGlobalQueryBody(alloc, body);
 }
 
-fn parsePublicTableQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.StatefulQueryRequest) {
+fn parsePublicTableQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.QueryRequest) {
     try query_contract.validatePublicQuerySortTupleContract(alloc, body);
     return metadata_server_openapi.server.parseQueryTableBody(alloc, body);
 }
@@ -262,78 +261,6 @@ fn isNdjsonContentType(content_type: ?[]const u8) bool {
     const value = content_type orelse return false;
     const media_type = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, value, ';')) |idx| value[0..idx] else value, " \t");
     return std.ascii.eqlIgnoreCase(media_type, "application/x-ndjson");
-}
-
-fn appendOwnedResponseHeader(
-    alloc: std.mem.Allocator,
-    response: *contextual_operations.OwnedResponse,
-    name: []const u8,
-    value: []const u8,
-) !void {
-    const owned_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(owned_name);
-    const owned_value = try alloc.dupe(u8, value);
-    errdefer alloc.free(owned_value);
-    const headers = try alloc.alloc(contextual_operations.Header, response.headers.len + 1);
-    errdefer alloc.free(headers);
-    @memcpy(headers[0..response.headers.len], response.headers);
-    headers[response.headers.len] = .{ .name = owned_name, .value = owned_value };
-    if (response.headers.len > 0) alloc.free(response.headers);
-    response.headers = headers;
-}
-
-fn markLegacyGraphSearchResponse(
-    alloc: std.mem.Allocator,
-    response: *contextual_operations.OwnedResponse,
-) !void {
-    // RFC 9745 requires an RFC 9651 Structured Field Date, not a boolean.
-    // This is the UTC date on which the canonical replacement contract was
-    // published for migration.
-    try appendOwnedResponseHeader(
-        alloc,
-        response,
-        graph_wire_envelope.deprecation_header_name,
-        graph_wire_envelope.deprecation_header_value,
-    );
-    // Deliberately omit table, operation, and query values. The stable message
-    // is a low-cardinality fleet signal that log aggregation can count without
-    // exposing request data or creating unbounded metric labels.
-    std.log.info("deprecated graph_searches request accepted surface=stateful replacement=graph_queries", .{});
-}
-
-/// Convert an executed query response into its public HTTP representation.
-/// Dialect provenance is carried from admission through response encoding, so
-/// emitting compatibility telemetry never reparses or can invalidate completed
-/// query work.
-fn publicQuerySuccessResponse(
-    alloc: std.mem.Allocator,
-    query_response: query_api.QueryResponse,
-) !contextual_operations.OwnedResponse {
-    var response = contextual_operations.json(query_response.json, false);
-    errdefer response.deinit(alloc);
-    if (query_response.graph_dialect == .legacy) {
-        try markLegacyGraphSearchResponse(alloc, &response);
-    }
-    return response;
-}
-
-test "admitted graph dialect drives the owned deprecation signal" {
-    const alloc = std.testing.allocator;
-    var canonical = try publicQuerySuccessResponse(alloc, .{
-        .json = try alloc.dupe(u8, "{}"),
-        .graph_dialect = .canonical,
-    });
-    defer canonical.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), canonical.headers.len);
-
-    var legacy = try publicQuerySuccessResponse(alloc, .{
-        .json = try alloc.dupe(u8, "{}"),
-        .graph_dialect = .legacy,
-    });
-    defer legacy.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), legacy.headers.len);
-    try std.testing.expectEqualStrings(graph_wire_envelope.deprecation_header_name, legacy.headers[0].name);
-    try std.testing.expectEqualStrings(graph_wire_envelope.deprecation_header_value, legacy.headers[0].value);
 }
 
 fn mcpSampleDocumentsJsonAlloc(alloc: std.mem.Allocator, ndjson: []const u8) ![]u8 {
@@ -18544,8 +18471,7 @@ pub const ApiHttpServer = struct {
         if (request.merge_config != null) return error.UnsupportedQueryRequest;
         if (request.reranker != null) return error.UnsupportedQueryRequest;
         if (request.analyses != null) return error.UnsupportedQueryRequest;
-        if (request.graph_queries != null or request.graph_searches != null) return error.UnsupportedQueryRequest;
-        if (request.expand_strategy != null) return error.UnsupportedQueryRequest;
+        if (request.graph_queries != null) return error.UnsupportedQueryRequest;
         if (request.document_renderer != null) return error.UnsupportedQueryRequest;
         if (request.pruner != null) return error.UnsupportedQueryRequest;
         if (request.search_after != null) return error.UnsupportedQueryRequest;
@@ -19806,13 +19732,10 @@ pub const ApiHttpServer = struct {
         if (!status.found_existing or status.value_ptr.* != .object) status.value_ptr.* = .{ .object = .empty };
         const fields = &status.value_ptr.object;
         const cyclic = observed == .graph_cycle;
-        const readiness = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{
-            .state = if (cyclic) @as([]const u8, "failed") else "pending",
-            .queryable = false,
-            .complete = false,
-            .pending_reasons = [_][]const u8{if (cyclic) "load_failure" else "publication"},
-        }, .{}), .{});
-        try fields.put(a, "readiness", readiness);
+        try fields.put(a, "readiness_state", .{ .string = if (cyclic) "failed" else "pending" });
+        var reasons = std.json.Array.init(a);
+        try reasons.append(.{ .string = if (cyclic) "load_failure" else "publication" });
+        try fields.put(a, "pending_reasons", .{ .array = reasons });
         const milestone = .{ .reached = false, .blockers = [_][]const u8{if (cyclic) "graph_cycle" else "dag_activation"} };
         try fields.put(a, "milestones", try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .queryable = milestone, .complete = milestone }, .{}), .{}));
         if (cyclic) try fields.put(a, "error", .{ .string = "graph_cycle: existing relationships violate the declared DAG constraint" });
@@ -20645,7 +20568,15 @@ pub const ApiHttpServer = struct {
         var table_schema = schema_mod.parseValidatedTableSchema(alloc, table_before.schema_json) catch return error.InvalidIndexRequest;
         defer table_schema.deinit(alloc);
         const external_table = table_schema.external_base_source != null;
-        const index_json = table_contract.parseCreateIndexRequest(alloc, index_name, body) catch return error.InvalidIndexRequest;
+        const index_json = table_contract.parseCreateIndexRequest(alloc, index_name, body) catch |err| return switch (err) {
+            error.UseEmbeddingSources => error.UseEmbeddingSources,
+            error.UseGraphTtl => error.UseGraphTtl,
+            error.UseNestedEmbeddingRetrieval => error.UseNestedEmbeddingRetrieval,
+            error.UseTypedProducer => error.UseTypedProducer,
+            error.UseTypedScorer => error.UseTypedScorer,
+            error.UseTypedChunker => error.UseTypedChunker,
+            else => error.InvalidIndexRequest,
+        };
         defer alloc.free(index_json);
         const relational = @import("relational_index/mutation.zig");
         if (relational.isRelational(alloc, index_json) catch return error.InvalidIndexRequest) {
@@ -21959,7 +21890,13 @@ pub const ApiHttpServer = struct {
         defer metadata_table_manager.freeTable(alloc, table_before);
         const request_json = table_contract.parseArtifactEnrichmentRequest(alloc, artifact_name, body) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=request table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
-            return error.InvalidEnrichmentRequest;
+            return switch (err) {
+                error.UseNestedEmbeddingRetrieval => error.UseNestedEmbeddingRetrieval,
+                error.UseTypedProducer => error.UseTypedProducer,
+                error.UseTypedScorer => error.UseTypedScorer,
+                error.UseTypedChunker => error.UseTypedChunker,
+                else => error.InvalidEnrichmentRequest,
+            };
         };
         defer alloc.free(request_json);
         // Context sources resolve table names to immutable identities, lower
@@ -27932,7 +27869,7 @@ pub const ApiHttpServer = struct {
                 false,
             ),
             error.QueryEmbeddingInputTooLarge => try contextualQueryDependencyErrorResponse(self.alloc, 413, "query_embedding_input_too_large", "query embedding input too large", false),
-            error.DocumentArtifactPublicationFailed => try contextualQueryDependencyErrorResponse(self.alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false),
+            error.DocumentArtifactPublicationFailed => try contextualCodedErrorResponse(true, self.alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false),
             error.EmbeddingIndexNotFound => try contextualQueryDependencyErrorResponse(self.alloc, 422, "embedding_index_not_found", "embedding index not found", false),
             error.QueryEmbeddingOverloaded => try contextualQueryDependencyErrorResponse(self.alloc, 429, "query_embedding_overloaded", "query embedding overloaded", true),
             error.EmbedRateLimited => try contextualQueryDependencyErrorResponse(self.alloc, 429, "query_embedding_rate_limited", "query embedding rate limited", true),
@@ -27945,7 +27882,7 @@ pub const ApiHttpServer = struct {
             error.DecisionProviderUnavailable, error.MissingDecisionApiKey => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .decision_provider_unavailable),
             error.DecisionRateLimited => try contextualQueryDependencyErrorResponse(self.alloc, 429, "decision_rate_limited", "decision provider rate limited", true),
             error.DecisionUpstreamFailure, error.DecisionUnauthorized, error.InvalidDecisionOutput => try contextualQueryDependencyErrorResponse(self.alloc, 502, "decision_upstream_failure", "decision provider failed", false),
-            error.InferenceAttributionDenied => try contextualQueryDependencyErrorResponse(self.alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
+            error.InferenceAttributionDenied => try contextualCodedErrorResponse(true, self.alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.RerankRateLimited => try contextualQueryDependencyErrorResponse(self.alloc, 429, "reranker_rate_limited", "reranker rate limited", true),
             error.RerankTransientFailure => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .reranker_temporarily_unavailable),
             error.RerankUpstreamFailure => try contextualQueryDependencyErrorResponse(self.alloc, 502, "reranker_upstream_failure", "reranker provider failed", false),
@@ -27955,8 +27892,8 @@ pub const ApiHttpServer = struct {
             error.ModelNotFound => contextual_operations.json(try self.alloc.dupe(u8, "{\"error\":\"MODEL_NOT_FOUND\",\"message\":\"model not found\"}"), false),
             error.DocIdentityNamespaceMismatch => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .doc_identity_unavailable),
             error.IndexRebuilding => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
-            error.ReembedBudgetExceeded => try contextualQueryDependencyErrorResponse(self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
-            error.ReembedSetupRetry => try contextualQueryDependencyErrorResponse(self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
+            error.ReembedBudgetExceeded => try contextualCodedErrorResponse(true, self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
+            error.ReembedSetupRetry => try contextualCodedErrorResponse(true, self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
             error.MetricNotReady => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .metric_not_ready),
             error.MetricStale => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .metric_stale),
@@ -28023,7 +27960,7 @@ pub const ApiHttpServer = struct {
             query_response.deinit(self.alloc);
             return err;
         };
-        return try publicQuerySuccessResponse(self.alloc, query_response);
+        return contextual_operations.json(query_response.json, false);
     }
 
     fn handlePublicTableMultiQuery(
@@ -28058,7 +27995,6 @@ pub const ApiHttpServer = struct {
         defer out.deinit();
         try out.writer.writeAll("{\"responses\":[");
         var emitted: usize = 0;
-        var accepted_legacy_graph_search = false;
 
         var lines = std.mem.splitScalar(u8, body, '\n');
         while (lines.next()) |raw_line| {
@@ -28124,8 +28060,6 @@ pub const ApiHttpServer = struct {
                 table_name,
                 query_response.json.len,
             );
-            accepted_legacy_graph_search = accepted_legacy_graph_search or
-                query_response.graph_dialect == .legacy;
 
             var parsed = std.json.parseFromSlice(std.json.Value, arena, query_response.json, .{
                 .allocate = .alloc_always,
@@ -28149,12 +28083,7 @@ pub const ApiHttpServer = struct {
 
         if (emitted == 0) return try contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
         try out.writer.writeAll("]}");
-        var response = contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
-        errdefer response.deinit(self.alloc);
-        if (accepted_legacy_graph_search) {
-            try markLegacyGraphSearchResponse(self.alloc, &response);
-        }
-        return response;
+        return contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
     }
 
     pub fn createStorageMigration(self: *ApiHttpServer, table_name: []const u8, body: []const u8) ![]u8 {
@@ -31233,7 +31162,7 @@ test "exact replacement protects only changed extension-owned state" {
 
 test "authoritative catalog mutation boundaries reject orphaned semantic producers" {
     const orphan_enrichment =
-        "{\"name\":\"orphan_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":3,\"producer_json\":\"{\\\"version\\\":2,\\\"provider\\\":\\\"antfly\\\",\\\"model\\\":\\\"model-a\\\",\\\"endpoint\\\":\\\"antfly:embedded\\\",\\\"region\\\":\\\"\\\",\\\"request_format\\\":\\\"\\\",\\\"sparse\\\":false,\\\"multimodal\\\":false,\\\"input_type\\\":\\\"\\\",\\\"truncate\\\":\\\"\\\"}\"}";
+        "{\"name\":\"orphan_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":3,\"producer\":{\"version\":2,\"provider\":\"antfly\",\"model\":\"model-a\",\"endpoint\":\"antfly:embedded\",\"region\":\"\",\"request_format\":\"\",\"sparse\":false,\"multimodal\":false,\"input_type\":\"\",\"truncate\":\"\"}}";
     const FakeService = struct {
         alloc: std.mem.Allocator = std.testing.allocator,
         table: metadata_table_manager.TableRecord = .{
@@ -32755,7 +32684,18 @@ fn contextualQueryDependencyErrorResponse(
     message: []const u8,
     retryable: bool,
 ) !contextual_operations.OwnedResponse {
-    var response = try public_table_http.queryDependencyErrorOwnedResponse(alloc, status, code, message, retryable);
+    return contextualCodedErrorResponse(false, alloc, status, code, message, retryable);
+}
+
+fn contextualCodedErrorResponse(
+    comptime include_error: bool,
+    alloc: std.mem.Allocator,
+    status: u16,
+    code: []const u8,
+    message: []const u8,
+    retryable: bool,
+) !contextual_operations.OwnedResponse {
+    var response = try public_table_http.codedErrorOwnedResponse(include_error, alloc, status, code, message, retryable);
     defer response.deinit(alloc);
     return try contextualResponseFromPublicTable(alloc, response);
 }
@@ -33582,9 +33522,7 @@ pub fn requiresAdminPermission(path: []const u8) bool {
 }
 
 fn isHotStandbyAdminPath(path: []const u8) bool {
-    // Canonical `/admin/v1/standby` plus the pre-0.3 `/admin/v1/ha` alias.
-    return std.mem.eql(u8, path, admin_routes.standby) or std.mem.startsWith(u8, path, admin_routes.standby ++ "/") or
-        std.mem.eql(u8, path, admin_routes.legacy_standby_prefix) or std.mem.startsWith(u8, path, admin_routes.legacy_standby_prefix ++ "/");
+    return std.mem.eql(u8, path, admin_routes.standby) or std.mem.startsWith(u8, path, admin_routes.standby ++ "/");
 }
 
 fn isStorageMaintenancePath(path: []const u8) bool {
@@ -43085,13 +43023,6 @@ test "typed HA route operation dispatches admin and internal executors" {
     defer missing.deinit();
     try std.testing.expectEqual(@as(u16, 401), missing.status);
     try std.testing.expectEqual(@as(usize, 1), admin_exec.calls);
-
-    // The pre-0.3 prefix reaches the same gate: unauthenticated is 401, not
-    // an unrouted 404.
-    var legacy_missing = try executeHotStandbyRouteForTest(&server, .get, admin_routes.legacy_standby_prefix ++ "/primary/status", null, "");
-    defer legacy_missing.deinit();
-    try std.testing.expectEqual(@as(u16, 401), legacy_missing.status);
-    try std.testing.expectEqual(@as(usize, 1), admin_exec.calls);
 }
 
 test "typed HA route operation requires exact bearer token for internal replication routes" {
@@ -45515,13 +45446,11 @@ test "api http graph operator limits propagate and enforce through public querie
     const bodies = [_][]const u8{
         \\{"limit":0,"graph_queries":{"sp":{"index":"graph_idx","shortest_path":{"from":{"key":"a"},"to":{"key":"c"},"max_depth":8,"objective":"min_hops"}}}}
         ,
-        \\{"limit":0,"graph_searches":{"sp":{"type":"shortest_path","index_name":"graph_idx","start_nodes":{"keys":["a"]},"target_nodes":{"keys":["c"]},"params":{"max_depth":8,"weight_mode":"min_hops"}}}}
-        ,
         \\{"limit":0,"graph_queries":{"walk":{"index":"graph_idx","traverse":{"start":{"keys":["a"]},"max_depth":2}}}}
         ,
         \\{"limit":0,"graph_queries":{"paths":{"index":"graph_idx","k_shortest_paths":{"from":{"key":"a"},"to":{"key":"c"},"k":2,"max_depth":8,"objective":"min_hops"}}}}
         ,
-        \\{"limit":0,"graph_searches":{"facts":{"type":"pattern","index_name":"graph_idx","start_nodes":{"keys":["a"]},"pattern":[{"alias":"a"},{"alias":"b","edge":{"types":["FRIEND"],"direction":"out"}},{"alias":"c","edge":{"types":["FRIEND"],"direction":"out"}}],"return_aliases":["a","b","c"],"params":{"max_depth":2}}}}
+        \\{"limit":0,"graph_queries":{"facts":{"index":"graph_idx","match":{"anchor":"a","nodes":{"a":{"filter":{"ids":["a"]}},"b":{},"c":{}},"edges":[{"from":"a","to":"b","types":["FRIEND"]},{"from":"b","to":"c","types":["FRIEND"]}]},"return":{"bindings":["a","b","c"],"limit":10}}}}
         ,
     };
     for ([_]bool{ false, true }) |raised| {
@@ -50646,9 +50575,9 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.StorageBusy, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.IndexRebuilding, .status = 503, .body = "", .json = true, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .query_error = error.EmbedTransientFailure, .status = 503, .body = "", .json = true, .unavailable_code = "query_embedding_temporarily_unavailable", .unavailable_message = "query embedding temporarily unavailable" },
-        .{ .query_error = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"error\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after = true },
+        .{ .query_error = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after = true },
         .{ .query_error = error.RerankTransientFailure, .status = 503, .body = "", .json = true, .unavailable_code = "reranker_temporarily_unavailable", .unavailable_message = "reranker temporarily unavailable" },
-        .{ .query_error = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"error\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
+        .{ .query_error = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
         .{ .query_error = error.TableNotFound, .status = 404, .body = "not found" },
         .{ .query_error = error.InvalidManifest, .status = 500, .body = "{\"code\":\"table_storage_unreadable\",\"error\":\"InvalidManifest\",\"message\":\"table storage unreadable\",\"retryable\":false}", .json = true },
         .{ .query_error = error.ReembedBudgetExceeded, .status = 422, .body = "{\"code\":\"reembed_budget_exceeded\",\"error\":\"reembed_budget_exceeded\",\"message\":\"re-embedding budget exceeded; increase reembed_budget_ms or set it to zero\",\"retryable\":false}", .json = true },
@@ -52214,6 +52143,30 @@ test "api http server serves local index runtime status" {
     try std.testing.expectEqual(@as(?u64, 1), local_shard.doc_count);
 }
 
+test "DAG activation observations override index milestones and preserve source status" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var resource = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"status":{"readiness_state":"ready","sources":[{"artifact":"edges"}],"milestones":{"queryable":{"reached":true},"complete":{"reached":true}}}}
+    , .{});
+    for ([_]ApiHttpServer.DagStatusContract.IndexStatus{ .pending, .graph_cycle }) |observed| {
+        try ApiHttpServer.applyDagIndexStatus(a, &resource, observed);
+        const status = resource.object.get("status").?.object;
+        try std.testing.expect(!status.contains("readiness"));
+        const cyclic = observed == .graph_cycle;
+        try std.testing.expectEqualStrings(if (cyclic) "failed" else "pending", status.get("readiness_state").?.string);
+        try std.testing.expectEqualStrings(if (cyclic) "load_failure" else "publication", status.get("pending_reasons").?.array.items[0].string);
+        try std.testing.expectEqualStrings("edges", status.get("sources").?.array.items[0].object.get("artifact").?.string);
+        const milestones = status.get("milestones").?.object;
+        for ([_][]const u8{ "queryable", "complete" }) |name| {
+            const entry = milestones.get(name).?.object;
+            try std.testing.expect(!entry.get("reached").?.bool);
+            try std.testing.expectEqualStrings(if (cyclic) "graph_cycle" else "dag_activation", entry.get("blockers").?.array.items[0].string);
+        }
+    }
+}
+
 test "api http server create index installs exact visible config and defers lagging projection" {
     const alloc = std.testing.allocator;
 
@@ -52451,16 +52404,8 @@ test "api http server create index installs exact visible config and defers lagg
                 .body = "{\"type\":\"embeddings\",\"dimension\":384,\"sources\":[{\"artifact\":\"p1_chunkvec_v1\"}]}",
             },
             .{
-                .name = "artifact_compat_idx",
-                .body = "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\",\"dimension\":384,\"distance_metric\":\"cosine\"}",
-            },
-            .{
                 .name = "artifact_sources_inferred_idx",
                 .body = "{\"type\":\"embeddings\",\"sources\":[{\"artifact\":\"p1_chunkvec_v1\"}]}",
-            },
-            .{
-                .name = "artifact_compat_inferred_idx",
-                .body = "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\"}",
             },
         };
         for (cases) |case| {
@@ -52479,6 +52424,22 @@ test "api http server create index installs exact visible config and defers lagg
             defer if (stored) |*found| found.deinit();
             try std.testing.expect(stored != null);
             try std.testing.expectEqual(@as(i64, 384), stored.?.config.object.get("dimension").?.integer);
+        }
+        // A v0.3 catalog can still supply the producer above. New requests
+        // must select its artifact through sources, even with an explicit dimension.
+        for ([_][]const u8{
+            "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\"}",
+            "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\",\"dimension\":384}",
+        }) |body| {
+            var legacy_response = try executeHttpxTestRequest(&artifact_server, .{
+                .method = .POST,
+                .uri = "/tables/docs/indexes/legacy_artifact_idx",
+                .content_type = "application/json",
+                .body = body,
+            });
+            defer legacy_response.deinit(alloc);
+            try std.testing.expectEqual(@as(u16, 400), legacy_response.status);
+            try std.testing.expectEqualStrings("use sources on the index and source_artifact_name on the embedding enrichment", legacy_response.body);
         }
         try std.testing.expectEqual(@as(usize, cases.len), artifact_writes.create_calls);
         try std.testing.expectEqual(@as(usize, cases.len), artifact_source.replace_definition_calls);

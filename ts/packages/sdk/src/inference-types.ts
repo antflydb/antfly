@@ -93,8 +93,6 @@ export type ImageURL = components["schemas"]["InferenceImageURL"];
 export type Config = components["schemas"]["InferenceConfig"];
 export type ContentSecurityConfig = components["schemas"]["ContentSecurityConfig"];
 export type Credentials = components["schemas"]["Credentials"];
-export type Level = components["schemas"]["Level"];
-export type Style = components["schemas"]["Style"];
 
 // Error type
 export type InferenceError = components["schemas"]["InferenceError"];
@@ -126,12 +124,6 @@ export type EmbedInput = string | string[] | ContentPart[];
 
 // A document to rerank: text, or text and image content parts
 export type RerankDocument = string | ContentPart[];
-
-// Log level values for convenience
-export const logLevels: Level[] = ["debug", "info", "warn", "error"];
-
-// Log style values for convenience
-export const logStyles: Style[] = ["terminal", "json", "logfmt", "noop"];
 
 // Request options for SDK methods
 export interface RequestOptions {

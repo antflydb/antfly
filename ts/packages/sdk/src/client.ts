@@ -354,16 +354,6 @@ export class StorageResourceExhaustedError extends Error {
   }
 }
 
-/** @deprecated Catch QueryTemporarilyUnavailableError to handle every retryable query 503. */
-export class StorageReadTemporarilyUnavailableError extends QueryTemporarilyUnavailableError {
-  declare readonly code: "storage_read_temporarily_unavailable";
-
-  constructor(message: string, retryAfterSeconds: number | undefined) {
-    super(message, "storage_read_temporarily_unavailable", retryAfterSeconds);
-    this.name = "StorageReadTemporarilyUnavailableError";
-  }
-}
-
 /** Another advance call already holds the lease for this research job. */
 export class ResearchJobAdvanceConflictError extends Error {
   readonly status = 409 as const;
@@ -506,9 +496,6 @@ function queryError(prefix: string, error: unknown, response: Response | undefin
     const retryAfter = Number.parseInt(response?.headers.get("Retry-After") ?? "", 10);
     const retryAfterSeconds =
       Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined;
-    if (code === "storage_read_temporarily_unavailable") {
-      return new StorageReadTemporarilyUnavailableError(message, retryAfterSeconds);
-    }
     return new QueryTemporarilyUnavailableError(
       message,
       code as QueryTemporarilyUnavailableCode,
@@ -2803,8 +2790,7 @@ export class AntflyClient {
     request.steps = config.steps ?? {
       generation: config.systemPrompt ? { system_prompt: config.systemPrompt } : {},
     };
-    const generationRequested =
-      request.steps.generation !== undefined && request.steps.generation.enabled !== false;
+    const generationRequested = request.steps.generation !== undefined;
 
     if (callbacks) {
       // Streaming mode: accumulate answer and emit chat-specific callbacks
@@ -3244,21 +3230,6 @@ export class AntflyClient {
       });
       if (error) throw new Error(`Failed to patch table schema: ${error.error}`);
       if (!data) throw new Error("Failed to patch table schema: unexpected empty response");
-      return data;
-    },
-
-    /** @deprecated Use replaceSchema for explicit full-replacement semantics. */
-    updateSchema: async (
-      tableName: string,
-      config: TableSchema,
-      options?: SchemaMutationOptions
-    ): Promise<Table | CommittedMutationOutcome | RestoreJob> => {
-      const { data, error } = await this.client.PUT("/db/v1/tables/{tableName}/schema", {
-        ...schemaMutationParams(tableName, options),
-        body: config,
-      });
-      if (error) throw new Error(`Failed to replace table schema: ${error.error}`);
-      if (!data) throw new Error("Failed to replace table schema: unexpected empty response");
       return data;
     },
 

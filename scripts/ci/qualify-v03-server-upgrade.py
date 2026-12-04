@@ -16,7 +16,7 @@
 
 """Qualify actual released server outputs; no fabricated legacy encodings.
 
-Pass --old-bin v0.2.1=/path/to/released/antfly (repeat for each release),
+Pass --old-bin v0.3.0=/path/to/released/antfly (repeat for each release),
 --new-bin /path/to/main/antfly, and --work-dir /path/to/retained/evidence.
 --seed-only creates reusable release-produced directories and backups.
 --verify-only reuses them. Every fixture and server log is retained.
@@ -28,9 +28,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
+import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -60,12 +63,9 @@ def port():
 
 
 class Server:
-    def __init__(
-        self, binary, root, label, seed_layout=False, *, released_writer=False
-    ):
+    def __init__(self, binary, root, label, seed_layout=False):
         self.binary, self.root, self.label = binary, root, label
         self.seed_layout = seed_layout
-        self.released_writer = released_writer
         self.process = None
 
     def __enter__(self):
@@ -81,15 +81,6 @@ class Server:
                 }
             }
         }
-        if self.released_writer:
-            # The released writer's idle-eviction loop uses Group.async, which
-            # can run inline when the CPU-sized async pool fills (macOS CI has
-            # three CPUs). Fixtures use external vectors, so disable only that
-            # unused loop through the released public configuration. Keep the
-            # candidate on its default settings to exercise its concurrent
-            # startup fix. api_url is required by the old schema; empty keeps
-            # inference local.
-            settings["inference"] = {"api_url": "", "keep_alive": "0"}
         config.write_text(json.dumps(settings))
         http_port = port()
         self.url = f"http://127.0.0.1:{http_port}/db/v1"
@@ -127,23 +118,23 @@ class Server:
         if self.root.name == "ha-primary":
             command.extend(
                 [
-                    "--ha-primary-log",
+                    "--hot-standby-primary-log",
                     str(self.root / "ha-primary.wal"),
-                    "--ha-primary-slots",
+                    "--hot-standby-primary-slots",
                     str(self.root / "ha-slots"),
-                    "--ha-primary-node-id",
+                    "--hot-standby-primary-node-id",
                     "upgrade-primary",
                     "--admin-token-env",
                     "ANTFLY_UPGRADE_QUALIFICATION_TOKEN",
-                    "--ha-fence-wal",
+                    "--hot-standby-fence-wal",
                     str(self.root / "ha-fence.wal"),
-                    "--ha-seed-capture-root",
+                    "--hot-standby-seed-capture-root",
                     str(self.root / "captures"),
-                    "--ha-cluster-id",
+                    "--hot-standby-cluster-id",
                     "847",
-                    "--ha-timeline-id",
+                    "--hot-standby-timeline-id",
                     "1",
-                    "--ha-epoch",
+                    "--hot-standby-epoch",
                     "1",
                 ]
             )
@@ -449,7 +440,7 @@ def seed(binary, release, evidence):
     assert release.removeprefix("v") in version, version
     clean = evidence / "clean"
     assert not clean.exists(), f"fixture already exists: {clean}; use --verify-only"
-    with Server(binary, clean, "released-create", released_writer=True) as server:
+    with Server(binary, clean, "released-create") as server:
         server.request("POST", "/tables/upgrade", {"schema": SCHEMA})
         for name, config in {
             "dense": {"type": "embeddings", "external": True, "dimension": 3},
@@ -468,15 +459,13 @@ def seed(binary, release, evidence):
             location = evidence / f"backup-{kind}"
             location.mkdir()
             backup(server, location, kind)
-    with Server(binary, clean, "released-control", released_writer=True) as server:
+    with Server(binary, clean, "released-control") as server:
         verify(server)
         server.batch({"control": document("released control", [0, 0, 1])})
         server.batch(deletes=["control"])
     # Make an independent directory through the old writer, then kill it with
     # a durably admitted mutation. Do not synthesize or patch recovery bytes.
-    with Server(
-        binary, evidence / "crashed", "released-crash", released_writer=True
-    ) as server:
+    with Server(binary, evidence / "crashed", "released-crash") as server:
         server.request("POST", "/tables/upgrade", {"schema": SCHEMA})
         server.batch({"a": document("zebrafish crash", [1, 0, 0])})
         verify(server, vectors=False)
@@ -502,16 +491,16 @@ def seed(binary, release, evidence):
     print(f"{release}: released writer and same-binary control passed", flush=True)
 
 
-def seed_ha(binary, release, evidence):
+def seed_standby(binary, release, evidence):
     root = evidence / "ha-primary"
-    assert not root.exists(), f"HA fixture already exists: {root}"
+    assert not root.exists(), f"standby fixture already exists: {root}"
     with Server(binary, root, "released-ha-create") as server:
         server.request("POST", "/tables/upgrade", {"schema": SCHEMA})
         server.batch({"a": document("zebrafish replicated", [1, 0, 0])})
         verify(server, vectors=False)
         receipt = server.request(
             "POST",
-            "/admin/v1/ha/base-backups/capture",
+            "/admin/v1/standby/base-backups/capture",
             {
                 "slot_name": "upgrade-fixture",
                 "generation": "released-seed",
@@ -526,7 +515,8 @@ def seed_ha(binary, release, evidence):
     with Server(binary, root, "released-ha-control") as server:
         verify(server, vectors=False)
     print(
-        f"{release}: released HA WAL/capture and same-binary control passed", flush=True
+        f"{release}: released standby WAL/capture and same-binary control passed",
+        flush=True,
     )
 
 
@@ -630,7 +620,7 @@ def qualify_schema(
             with Server(binary, root, label) as server:
                 verify(server, vectors=False)
                 schema = server.request("GET", "/tables/upgrade")["schema"]
-                assert schema["version"] == 1 and schema["ttl_field"] == "expires", (
+                assert schema["version"] == 1 and schema["ttl"]["field"] == "expires", (
                     schema
                 )
                 server.batch(
@@ -644,13 +634,31 @@ def qualify_schema(
                     }
                 )
                 server.batch(deletes=["c"])
+        # Exercise a real pre-upgrade schema without changing the reusable fixture.
+        with tempfile.TemporaryDirectory(dir=evidence) as temporary:
+            patched = Path(temporary) / "schema-patch"
+            shutil.copytree(root, patched)
+            with Server(binary, patched, "patch") as server:
+                server.request(
+                    "PATCH", "/tables/upgrade/schema", {"ttl": {"field": "expires"}}
+                )
+                policy = server.request("GET", "/tables/upgrade")["schema"]["ttl"]
+                assert policy == {
+                    "field": "expires",
+                    "duration": "315360000000000000ns",
+                }, policy
+                server.request("PATCH", "/tables/upgrade/schema", {"ttl": None})
+                assert (
+                    server.request("GET", "/tables/upgrade")["schema"].get("ttl")
+                    is None
+                )
         print(
             f"{release}: TTL and immutable schema history upgrade/restart passed",
             flush=True,
         )
 
 
-def ha_cli(binary, evidence, command, primary=False, state="ha-standby"):
+def standby_cli(binary, evidence, command, primary=False, state="ha-standby"):
     options = [
         "--standby-log",
         str(evidence / f"{state}.wal"),
@@ -658,11 +666,11 @@ def ha_cli(binary, evidence, command, primary=False, state="ha-standby"):
         str(evidence / f"{state}-progress.wal"),
         "--standby-node-id",
         "upgrade-standby",
-        "--ha-cluster-id",
+        "--cluster-id",
         "847",
-        "--ha-timeline-id",
+        "--timeline-id",
         "1",
-        "--ha-epoch",
+        "--epoch",
         "1",
     ]
     if primary:
@@ -675,7 +683,7 @@ def ha_cli(binary, evidence, command, primary=False, state="ha-standby"):
             "upgrade-primary",
         ]
     result = subprocess.run(
-        [str(binary), "ha", *options, *command],
+        [str(binary), "standby", *options, *command],
         check=False,
         capture_output=True,
         text=True,
@@ -686,7 +694,7 @@ def ha_cli(binary, evidence, command, primary=False, state="ha-standby"):
     return json.loads(result.stdout)
 
 
-def qualify_ha_activation(binary, old_binary, evidence, capture):
+def qualify_standby_activation(binary, old_binary, evidence, capture):
     run = evidence / f"ha-activation-{time.time_ns()}"
     binding = []
     for name in [
@@ -707,11 +715,11 @@ def qualify_ha_activation(binary, old_binary, evidence, capture):
         *binding,
     ]
     identity = [
-        "--ha-cluster-id",
+        "--cluster-id",
         "847",
-        "--ha-timeline-id",
+        "--timeline-id",
         "1",
-        "--ha-epoch",
+        "--epoch",
         "1",
         "--minimum-checkpoint-lsn",
         str(capture["checkpoint_lsn"]),
@@ -720,7 +728,9 @@ def qualify_ha_activation(binary, old_binary, evidence, capture):
 
     def artifact(executable, args):
         result = subprocess.run(
-            [str(executable), "ha", "artifact", *args], capture_output=True, text=True
+            [str(executable), "standby", "artifact", *args],
+            capture_output=True,
+            text=True,
         )
         with (evidence / "ha-artifact.log").open("a") as log:
             log.write(result.stdout + result.stderr)
@@ -778,7 +788,7 @@ def qualify_ha_activation(binary, old_binary, evidence, capture):
             server.batch(deletes=["c"])
 
 
-def qualify_ha(binary, old_binary, release, evidence):
+def qualify_standby(binary, old_binary, release, evidence):
     capture = json.loads((evidence / "ha-capture.json").read_text())
     bootstrap = [
         "seed",
@@ -789,30 +799,32 @@ def qualify_ha(binary, old_binary, release, evidence):
         capture["content_root"],
     ]
     if not (evidence / "ha-standby-progress.wal").exists():
-        ha_cli(old_binary, evidence, bootstrap)
+        standby_cli(old_binary, evidence, bootstrap)
     for _ in range(2):
-        snapshot = ha_cli(binary, evidence, ["status", "standby"])["snapshot"]
+        snapshot = standby_cli(binary, evidence, ["status", "standby"])["snapshot"]
         assert snapshot["applied_lsn"] >= capture["checkpoint_lsn"], snapshot
     seed_state = f"ha-current-seed-{time.time_ns()}"
-    ha_cli(binary, evidence, bootstrap, state=seed_state)
+    standby_cli(binary, evidence, bootstrap, state=seed_state)
     stream_slot = f"upgrade-stream-{time.time_ns()}"
-    ha_cli(
+    standby_cli(
         binary,
         evidence,
         ["slot", "create", stream_slot, "--initial-lsn", str(snapshot["applied_lsn"])],
         primary=True,
     )
-    ha_cli(binary, evidence, ["stream", "once", "--slot", stream_slot], primary=True)
-    snapshot = ha_cli(binary, evidence, ["status", "standby"])["snapshot"]
+    standby_cli(
+        binary, evidence, ["stream", "once", "--slot", stream_slot], primary=True
+    )
+    snapshot = standby_cli(binary, evidence, ["status", "standby"])["snapshot"]
     assert snapshot["caught_up_to_received"], snapshot
     for label in ("main-ha-first", "main-ha-second"):
         with Server(binary, evidence / "ha-primary", label) as server:
             verify(server, vectors=False)
             server.batch({"c": document("HA control", [0, 0, 1])})
             server.batch(deletes=["c"])
-    qualify_ha_activation(binary, old_binary, evidence, capture)
+    qualify_standby_activation(binary, old_binary, evidence, capture)
     print(
-        f"{release}: HA WAL/progress, published seed restore/activation, queries/writes/restart passed",
+        f"{release}: standby WAL/progress, published seed restore/activation, queries/writes/restart passed",
         flush=True,
     )
 
@@ -842,7 +854,7 @@ def restore(server, location, kind, verify_restored=verify):
     verify_restored(server)
 
 
-def qualify(binary, old_binary, release, evidence, formats):
+def qualify(binary, release, evidence, formats):
     assert json.loads((evidence / "producer.json").read_text())["release"] == release
     for name in ("clean", "crashed"):
         root = evidence / name
@@ -861,29 +873,11 @@ def qualify(binary, old_binary, release, evidence, formats):
             )
             verify(server, vectors=name == "clean")
         marker = json.loads((root / "ANTFLY_FORMAT").read_text())
-        assert marker["min_reader_storage_format"] > 1, marker
+        assert marker["storage_format"] == marker["min_reader_storage_format"] == 2, (
+            marker
+        )
         with Server(binary, root, "main-second") as server:
             verify(server, vectors=name == "clean")
-        # The real old reader must reject the marker before touching old data.
-        rejected = subprocess.run(
-            [
-                str(old_binary),
-                "standalone",
-                "--data-dir",
-                str(root),
-                "--port",
-                str(port()),
-                "--health-port",
-                str(port()),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert rejected.returncode != 0, rejected.stdout + rejected.stderr
-        assert "unsupported Antfly data directory format" in rejected.stderr, (
-            rejected.stderr
-        )
     for kind in formats:
         root = evidence / f"restored-{kind}-{time.time_ns()}"
         with Server(binary, root, "restore") as server:
@@ -893,7 +887,7 @@ def qualify(binary, old_binary, release, evidence, formats):
         with Server(binary, root, "restore-reopen") as server:
             verify(server, ("a", "c"))
     print(
-        f"{release}: reopen, updates/deletes, crash recovery, rollback gate, {'/'.join(formats)} restore passed",
+        f"{release}: reopen, updates/deletes, crash recovery, {'/'.join(formats)} restore passed",
         flush=True,
     )
 
@@ -950,8 +944,24 @@ def qualify_managed(
     query = {"embeddings": {"managed": [1, 0, 0]}, "indexes": ["managed"], "limit": 10}
 
     def generated(server):
+        # The fixture counts source documents even when one document produces several vectors.
+        source_query = query
+        if chunked and server.binary != old_binary:
+            source_query = {
+                **query,
+                "fields": ["body"],
+                "hierarchy": {"group_by": {"level": "source"}},
+            }
         verify(server, vectors=False)
-        wait(lambda: server.ids(query)[0] == "a", "generated nearest neighbor")
+        wait(lambda: server.ids(source_query)[0] == "a", "generated nearest neighbor")
+        if chunked and server.binary != old_binary:
+            # The released recipe keeps its vectors without storing the optional chunk text.
+            direct = server.query(query)["hits"]["hits"]
+            assert len(direct) > 2, direct
+            assert {hit["hierarchy"]["parent_doc_key"] for hit in direct} == {"a", "b"}
+            assert [hit["_id"] for hit in direct] == server.ids(
+                {**query, "hierarchy": {}}
+            )
         server.batch(
             {
                 "c": {
@@ -967,11 +977,13 @@ def qualify_managed(
             }
         )
         wait(
-            lambda: sorted(server.ids(query)) == ["a", "b", "c"],
+            lambda: sorted(server.ids(source_query)) == ["a", "b", "c"],
             "new generated embeddings",
         )
         server.batch(deletes=["c"])
-        wait(lambda: sorted(server.ids(query)) == ["a", "b"], "generated deletion")
+        wait(
+            lambda: sorted(server.ids(source_query)) == ["a", "b"], "generated deletion"
+        )
 
     try:
         if not verify_only:
@@ -1112,9 +1124,9 @@ def main():
         help="Limit restore qualification (default: both)",
     )
     parser.add_argument(
-        "--ha-only",
+        "--standby-only",
         action="store_true",
-        help="Generate/qualify HA primary WAL and runtime seed captures",
+        help="Generate/qualify standby primary WAL and runtime seed captures",
     )
     parser.add_argument(
         "--swarm-only",
@@ -1136,7 +1148,8 @@ def main():
         parser.error("--chunked requires --managed-only")
     for item in args.old_bin:
         release, path = item.split("=", 1)
-        assert release in {f"v0.2.{i}" for i in range(1, 6)}, release
+        if not re.fullmatch(r"v0\.3\.(0|[1-9][0-9]*)", release):
+            parser.error(f"expected a stable v0.3.x writer, got {release}")
         binary = Path(path).resolve()
         evidence = args.work_dir.resolve() / release
         evidence.mkdir(parents=True, exist_ok=True)
@@ -1172,17 +1185,16 @@ def main():
             )
             continue
         if not args.verify_only:
-            if args.ha_only:
-                seed_ha(binary, release, evidence)
+            if args.standby_only:
+                seed_standby(binary, release, evidence)
             else:
                 seed(binary, release, evidence)
         if not args.seed_only:
-            if args.ha_only:
-                qualify_ha(args.new_bin.resolve(), binary, release, evidence)
+            if args.standby_only:
+                qualify_standby(args.new_bin.resolve(), binary, release, evidence)
             else:
                 qualify(
                     args.new_bin.resolve(),
-                    binary,
                     release,
                     evidence,
                     args.backup_format or ("portable", "native"),

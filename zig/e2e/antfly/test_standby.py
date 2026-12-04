@@ -192,7 +192,9 @@ class HAStandaloneNode:
         )
         command.extend(["--health", "true", "--health-port", str(self.health_port)])
         command.extend(["--extension-package-store", str(extension_root)])
-        command.extend(["--ha-seed-capture-root", str(self.ha_root / "captures")])
+        command.extend(
+            ["--hot-standby-seed-capture-root", str(self.ha_root / "captures")]
+        )
         if self.role == "primary":
             command.extend(
                 [
@@ -224,10 +226,7 @@ class HAStandaloneNode:
 
         command.extend(
             [
-                # Intentionally kept as the deprecated --ha-* spelling so the
-                # e2e suite exercises the alias flagMatches() keeps working;
-                # see zig/HOT_STANDBY.md "Naming" (Server flags row).
-                "--ha-fence-wal",
+                "--hot-standby-fence-wal",
                 str(self.ha_root / "fence.wal"),
                 "--hot-standby-cluster-id",
                 str(self.cluster_id),
@@ -1246,29 +1245,24 @@ def _binary_supports_ha_standalone(binary: str) -> bool:
 
 
 def _assert_admin_requires_bearer(node: HAStandaloneNode, path: str) -> None:
-    for root in (HA_ADMIN_ROOT, HA_LEGACY_ADMIN_ROOT):
-        missing = requests.get(f"{node.url}{root}{path}", timeout=10)
-        assert missing.status_code == 401, root
-        wrong = requests.get(
-            f"{node.url}{root}{path}",
-            headers={"Authorization": "Bearer wrong-token"},
-            timeout=10,
-        )
-        assert wrong.status_code == 401, root
+    url = f"{node.url}{HA_ADMIN_ROOT}{path}"
+    missing = requests.get(url, timeout=10)
+    assert missing.status_code == 401, url
+    wrong = requests.get(
+        url,
+        headers={"Authorization": "Bearer wrong-token"},
+        timeout=10,
+    )
+    assert wrong.status_code == 401, url
 
 
-def _assert_legacy_admin_alias(node: HAStandaloneNode, path: str) -> None:
-    """The deprecated /admin/v1/ha prefix must answer exactly like the canonical one."""
-    canonical = node.admin_get(path)
+def _assert_removed_admin_route(node: HAStandaloneNode, path: str) -> None:
     legacy = requests.get(
         f"{node.url}{HA_LEGACY_ADMIN_ROOT}{path}",
         headers=node.admin_headers(),
         timeout=10,
     )
-    assert legacy.status_code == 200, legacy.text
-    body = legacy.json()
-    assert body["schema_version"] == canonical["schema_version"]
-    assert body["snapshot"]["identity"] == canonical["snapshot"]["identity"]
+    assert legacy.status_code == 404, legacy.text
 
 
 def _assert_internal_replication_requires_bearer(node: HAStandaloneNode) -> None:
@@ -1391,7 +1385,7 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
     ha_cluster.configure_table_identity(shard_id=shard_id, table_id=table_id)
     ha_cluster.primary.start()
     _assert_admin_requires_bearer(ha_cluster.primary, "/primary/status")
-    _assert_legacy_admin_alias(ha_cluster.primary, "/primary/status")
+    _assert_removed_admin_route(ha_cluster.primary, "/primary/status")
     _assert_internal_replication_requires_bearer(ha_cluster.primary)
 
     seed = ha_cluster.seed_standby_catalog_from_primary()

@@ -2154,7 +2154,7 @@ def test_table_backup_restore_round_trip_managed_chunked_semantic(
         until="complete",
         require_query_fresh=True,
     )
-    before_readiness_incarnation = before_status["readiness"]["incarnation"]
+    before_readiness_incarnation = before_status["incarnation"]
     before_coverage = {
         key: before_status["coverage"][key]
         for key in (
@@ -2217,9 +2217,7 @@ def test_table_backup_restore_round_trip_managed_chunked_semantic(
             require_query_fresh=True,
         )
         if backup_format == "native":
-            assert (
-                after_status["readiness"]["incarnation"] == before_readiness_incarnation
-            )
+            assert after_status["incarnation"] == before_readiness_incarnation
             assert {
                 key: after_status["coverage"].get(key) for key in before_coverage
             } == before_coverage

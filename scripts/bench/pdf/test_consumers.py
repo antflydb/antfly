@@ -26,7 +26,7 @@ class ConsumerTests(unittest.TestCase):
                 "document_units": {
                     "artifact": {
                         "name": "document_units_v1",
-                        "producer_json": {"type": "document_extraction"},
+                        "producer": {"type": "document_extraction"},
                     }
                 },
                 "document_text": {
@@ -45,8 +45,8 @@ class ConsumerTests(unittest.TestCase):
         other = result["indexes"]["document_units_consumer2"]["artifact"]
         self.assertEqual(other["name"], "document_units_v1_consumer2")
         self.assertEqual(
-            other["producer_json"],
-            original["indexes"]["document_units"]["artifact"]["producer_json"],
+            other["producer"],
+            original["indexes"]["document_units"]["artifact"]["producer"],
         )
         self.assertEqual(
             result["indexes"]["document_vectors_consumer2"]["source_artifact_name"],

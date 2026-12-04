@@ -3171,7 +3171,7 @@ pub const Client = struct {
 
     /// Query an explicit namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/query
-    pub fn queryNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.StatefulQueryRequest) !ApiResponse(types.QueryResponses) {
+    pub fn queryNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.QueryRequest) !ApiResponse(types.QueryResponses) {
         const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
         defer self.allocator.free(encoded_database_name);
         const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
@@ -3804,13 +3804,13 @@ pub const Client = struct {
 
     /// Perform a global query
     /// POST /db/v1/query
-    pub fn globalQuery(self: *@This(), body: types.GlobalStatefulQueryRequest) !ApiResponse(types.StatefulQueryResponses) {
+    pub fn globalQuery(self: *@This(), body: types.GlobalStatefulQueryRequest) !ApiResponse(types.QueryResponses) {
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/query", .{self.base_url});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
-        return ApiResponse(types.StatefulQueryResponses).fromResponse(self.allocator, &resp);
+        return ApiResponse(types.QueryResponses).fromResponse(self.allocator, &resp);
     }
 
     /// Restore multiple tables from a backup
@@ -5258,7 +5258,7 @@ pub const Client = struct {
 
     /// Query a specific table
     /// POST /db/v1/tables/{tableName}/query
-    pub fn queryTable(self: *@This(), table_name: []const u8, body: types.StatefulQueryRequest) !ApiResponse(types.StatefulQueryResponses) {
+    pub fn queryTable(self: *@This(), table_name: []const u8, body: types.QueryRequest) !ApiResponse(types.QueryResponses) {
         const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
         defer self.allocator.free(encoded_table_name);
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/query", .{ self.base_url, encoded_table_name });
@@ -5266,7 +5266,7 @@ pub const Client = struct {
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
-        return ApiResponse(types.StatefulQueryResponses).fromResponse(self.allocator, &resp);
+        return ApiResponse(types.QueryResponses).fromResponse(self.allocator, &resp);
     }
 
     /// Start a durable index control job

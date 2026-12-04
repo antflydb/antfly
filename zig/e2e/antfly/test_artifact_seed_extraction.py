@@ -67,17 +67,15 @@ def test_partial_extraction_seed_replaces_its_page_of_a_real_pdf(storage_engine)
                     "kind": "asset",
                     "field": "url",
                     "content_type": "application/json",
-                    "producer_json": json.dumps(
-                        {
-                            "type": "document_extraction",
-                            "config": {
-                                "source": {
-                                    "filename_field": "filename",
-                                    "content_type_field": "mime_type",
-                                },
+                    "producer": {
+                        "type": "document_extraction",
+                        "config": {
+                            "source": {
+                                "filename_field": "filename",
+                                "content_type_field": "mime_type",
                             },
-                        }
-                    ),
+                        },
+                    },
                 },
             )
             pdf = (
@@ -201,21 +199,19 @@ def test_page_repair_republishes_only_selected_ocr(
                     "kind": "asset",
                     "field": "url",
                     "content_type": "application/json",
-                    "producer_json": json.dumps(
-                        {
-                            "type": "document_extraction",
-                            "config": {
-                                "ocr": {
-                                    "mode": "always",
-                                    "reader": {
-                                        "provider": "antfly",
-                                        "model": "antflydb/Florence-2-base",
-                                        "api_url": pdf_ocr_e2e_server.reader_api_url,
-                                    },
-                                }
-                            },
-                        }
-                    ),
+                    "producer": {
+                        "type": "document_extraction",
+                        "config": {
+                            "ocr": {
+                                "mode": "always",
+                                "reader": {
+                                    "provider": "antfly",
+                                    "model": "antflydb/Florence-2-base",
+                                    "api_url": pdf_ocr_e2e_server.reader_api_url,
+                                },
+                            }
+                        },
+                    },
                 },
             )
             put(

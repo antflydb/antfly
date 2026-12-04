@@ -28,7 +28,6 @@ class GraphIndexConfig:
 
     Attributes:
         ttl (GraphTtlConfig | Unset):
-        ttl_duration (str | Unset): Compatibility alias for ttl.duration. Do not specify together with ttl.
         metrics (GraphIndexConfigMetrics | Unset): Named published graph metrics. Serverless supports background refresh
             only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128
             UTF-8 bytes per metric name.
@@ -58,7 +57,6 @@ class GraphIndexConfig:
     """
 
     ttl: GraphTtlConfig | Unset = UNSET
-    ttl_duration: str | Unset = UNSET
     metrics: GraphIndexConfigMetrics | Unset = UNSET
     sources: list[GraphArtifactSourceConfig] | Unset = UNSET
     summarizer: GeneratorConfig | Unset = UNSET
@@ -75,8 +73,6 @@ class GraphIndexConfig:
         ttl: dict[str, Any] | Unset = UNSET
         if not isinstance(self.ttl, Unset):
             ttl = self.ttl.to_dict()
-
-        ttl_duration = self.ttl_duration
 
         metrics: dict[str, Any] | Unset = UNSET
         if not isinstance(self.metrics, Unset):
@@ -128,8 +124,6 @@ class GraphIndexConfig:
         field_dict.update({})
         if ttl is not UNSET:
             field_dict["ttl"] = ttl
-        if ttl_duration is not UNSET:
-            field_dict["ttl_duration"] = ttl_duration
         if metrics is not UNSET:
             field_dict["metrics"] = metrics
         if sources is not UNSET:
@@ -171,8 +165,6 @@ class GraphIndexConfig:
             ttl = UNSET
         else:
             ttl = GraphTtlConfig.from_dict(_ttl)
-
-        ttl_duration = d.pop("ttl_duration", UNSET)
 
         _metrics = d.pop("metrics", UNSET)
         metrics: GraphIndexConfigMetrics | Unset
@@ -242,7 +234,6 @@ class GraphIndexConfig:
 
         graph_index_config = cls(
             ttl=ttl,
-            ttl_duration=ttl_duration,
             metrics=metrics,
             sources=sources,
             summarizer=summarizer,

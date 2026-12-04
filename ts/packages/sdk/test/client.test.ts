@@ -42,7 +42,6 @@ const {
   IndexMutationTemporarilyUnavailableError,
   QueryTemporarilyUnavailableError,
   StorageResourceExhaustedError,
-  StorageReadTemporarilyUnavailableError,
   normalizeBaseUrl,
   readLimitedResponseBytes,
   readLimitedResponseText,
@@ -363,7 +362,7 @@ describe("AntflyClient", () => {
       } as CreateTableRequest;
 
       await expect(client.tables.create("new_table", config)).rejects.toThrow(
-        'Invalid index "semantic": Embedding source_artifact_name requires a non-empty embedding_name.'
+        'Invalid index "semantic": Use sources on the index and source_artifact_name on its enrichment.'
       );
       expect(mockPost).not.toHaveBeenCalled();
     });
@@ -1015,7 +1014,7 @@ describe("AntflyClient", () => {
           type: "embeddings",
           source_artifact_name: "thumbnail_chunks_v1",
         })
-      ).rejects.toThrow("requires a non-empty embedding_name");
+      ).rejects.toThrow("Use sources on the index and source_artifact_name on its enrichment");
       expect(mockPost).not.toHaveBeenCalled();
     });
 
@@ -1150,14 +1149,14 @@ describe("AntflyClient", () => {
 
       const promise = client.query({ table: "products", limit: 10 });
       await expect(promise).rejects.toMatchObject({
-        name: "StorageReadTemporarilyUnavailableError",
+        name: "QueryTemporarilyUnavailableError",
         status: 503,
         code: "storage_read_temporarily_unavailable",
         retryable: true,
         retryAfterSeconds: 3,
       });
       await promise.catch((error: unknown) => {
-        expect(error).toBeInstanceOf(StorageReadTemporarilyUnavailableError);
+        expect(error).toBeInstanceOf(QueryTemporarilyUnavailableError);
       });
     });
 
@@ -1220,7 +1219,6 @@ describe("AntflyClient", () => {
       });
       await promise.catch((error: unknown) => {
         expect(error).toBeInstanceOf(QueryTemporarilyUnavailableError);
-        expect(error).not.toBeInstanceOf(StorageReadTemporarilyUnavailableError);
       });
     });
   });

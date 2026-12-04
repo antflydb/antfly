@@ -86,6 +86,7 @@ pub fn validateIndexesValue(value: std.json.Value, comptime trusted_catalog: boo
         if (trusted_catalog) {
             coverage_policy_mod.validateStoredIndexConfig(entry.value_ptr.*) catch return error.InvalidCreateTableRequest;
         } else {
+            try coverage_policy_mod.validateIndexRecipeFields(entry.value_ptr.*);
             coverage_policy_mod.validateIndexConfig(entry.value_ptr.*) catch return error.InvalidCreateTableRequest;
         }
     }

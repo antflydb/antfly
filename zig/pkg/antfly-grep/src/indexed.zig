@@ -548,8 +548,9 @@ fn streamReadiness(search: anytype, http: *httpx.Client, config: Config, table: 
         } else if (std.mem.eql(u8, stream.field, "$")) matching_field = true;
     }
     if (!matching_field) return error.ArtifactIndexBindingChanged;
-    const readiness = document.at(parsed.value, "status.readiness") orelse return error.ArtifactReadinessUnavailable;
-    const queryable = document.field(readiness, "queryable") orelse return error.ArtifactReadinessUnavailable;
+    const status = document.field(parsed.value, "status") orelse return error.ArtifactReadinessUnavailable;
+    const readiness = if (document.field(status, "readiness_state") != null) status else document.field(status, "readiness") orelse return error.ArtifactReadinessUnavailable;
+    const queryable = if (document.field(status, "milestones") != null) document.at(status, "milestones.queryable.reached") orelse return error.ArtifactReadinessUnavailable else document.field(readiness, "queryable") orelse return error.ArtifactReadinessUnavailable;
     if (queryable != .bool) return error.InvalidIndexResponse;
     if (!queryable.bool) return error.ArtifactStreamNotQueryable;
     const sources = document.field(readiness, "sources") orelse return error.ArtifactReadinessUnavailable;

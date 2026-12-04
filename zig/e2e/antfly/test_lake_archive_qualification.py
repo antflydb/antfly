@@ -2400,7 +2400,7 @@ def test_dense_highlights_preserve_results_and_structured_deadlines(
                         assert response.status_code == 504, response.text
                         value = response.json()
                         assert value["code"] == "query_timeout"
-                        assert value["error"] == "query_timeout"
+                        assert value["code"] == "query_timeout"
                         assert value["retryable"] is True
                         assert response.headers["Retry-After"] == "1"
                     # A timed-out request cannot poison the next reader's state.

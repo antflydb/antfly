@@ -653,7 +653,9 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
         def assert_ready():
             for name in ("history", "current"):
                 _, resource = call("GET", f"/tables/{name}/indexes/body_text")
-                assert resource["status"]["readiness"]["queryable"], resource
+                assert resource["status"]["milestones"]["queryable"]["reached"], (
+                    resource
+                )
 
         assert_ready()
         # The health endpoint exposes an asynchronous five-second cache.

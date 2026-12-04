@@ -23,7 +23,7 @@ T = TypeVar("T", bound="QueryResultBase")
 
 @_attrs_define
 class QueryResultBase:
-    """Fields shared by canonical and stateful query result envelopes.
+    """Fields returned by a query operation.
 
     Attributes:
         took (int): Duration of the query in milliseconds.

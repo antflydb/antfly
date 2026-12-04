@@ -2,6 +2,10 @@
 
 All notable changes to Antfly will be documented in this file.
 
+## 0.4 upgrade guide
+
+See the [v0.4 public API decisions and migration examples](docs/design/v04-public-contract.md) for standby, graph and hierarchy queries, index definitions, and inference.
+
 ## 0.3 series — release draft
 
 This overview covers the 0.3 development line through `26f2ec0b7e`, including

@@ -409,7 +409,11 @@ def wait_complete(api, table, index):
         nonlocal observation
         observation = api.get_index(table, index)
         return (
-            observation.get("status", {}).get("readiness", {}).get("complete") is True
+            observation.get("status", {})
+            .get("milestones", {})
+            .get("complete", {})
+            .get("reached")
+            is True
         )
 
     assert wait_until(complete, timeout_s=60), (observation, api.debug_logs())

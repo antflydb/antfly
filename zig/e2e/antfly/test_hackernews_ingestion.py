@@ -117,9 +117,9 @@ def test_hackernews_streaming_snapshots_roots_deletions_and_restart(
             },
         )
         deadline = time.monotonic() + 90
-        while not call("GET", "/tables/hn/indexes/body_text")["status"]["readiness"][
+        while not call("GET", "/tables/hn/indexes/body_text")["status"]["milestones"][
             "queryable"
-        ]:
+        ]["reached"]:
             assert time.monotonic() < deadline, server.debug_logs()
             time.sleep(0.1)
         query = {

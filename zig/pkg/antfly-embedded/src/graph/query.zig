@@ -519,8 +519,6 @@ pub const NamedCountAggregate = struct {
     distinct: bool = false,
 };
 
-pub const ExpandStrategy = enum { @"union", intersection };
-
 pub const GraphMetricFreshness = enum { published, fresh };
 
 pub const GraphMetricRead = struct {

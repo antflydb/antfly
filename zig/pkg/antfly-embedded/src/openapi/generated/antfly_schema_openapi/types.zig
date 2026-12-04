@@ -2224,10 +2224,6 @@ pub const TableSchema = struct {
     document_schemas: ?std.json.ArrayHashMap(DocumentSchema) = null,
     /// Automatic document expiration. Set this object to enable TTL and set it to null to disable an existing TTL policy.
     ttl: OpenApiOptionalNullable(TtlConfig) = .absent,
-    /// Deprecated compatibility alias for `ttl.field`. Cannot be combined with `ttl`.
-    ttl_field: ?[]const u8 = null,
-    /// Deprecated compatibility alias for `ttl.duration`. Cannot be combined with `ttl`.
-    ttl_duration: ?[]const u8 = null,
     /// Rules for mapping dynamically detected fields. When a document contains fields that don't have explicit mappings and dynamic mapping is enabled, templates are evaluated in order to determine how those fields should be indexed.
     dynamic_templates: ?[]const DynamicTemplate = null,
 
@@ -2251,8 +2247,6 @@ pub const TableSchema = struct {
         .{ "enforce_types", "enforce_types", true },
         .{ "document_schemas", "document_schemas", true },
         .{ "ttl", "ttl", false },
-        .{ "ttl_field", "ttl_field", true },
-        .{ "ttl_duration", "ttl_duration", true },
         .{ "dynamic_templates", "dynamic_templates", true },
     };
 
@@ -2344,14 +2338,6 @@ pub const TableSchema = struct {
                 try jw.objectField("ttl");
                 try jw.write(value);
             },
-        }
-        if (self.ttl_field) |value| {
-            try jw.objectField("ttl_field");
-            try jw.write(value);
-        }
-        if (self.ttl_duration) |value| {
-            try jw.objectField("ttl_duration");
-            try jw.write(value);
         }
         if (self.dynamic_templates) |value| {
             try jw.objectField("dynamic_templates");

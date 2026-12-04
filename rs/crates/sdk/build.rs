@@ -172,11 +172,7 @@ fn preserve_query_request_properties(spec: &mut serde_yaml::Value) {
             _ => {}
         }
     }
-    for name in [
-        "QueryRequest",
-        "StatefulQueryRequest",
-        "GlobalStatefulQueryRequest",
-    ] {
+    for name in ["QueryRequest", "GlobalStatefulQueryRequest"] {
         remove_negation(&mut spec["components"]["schemas"][name]);
     }
 }

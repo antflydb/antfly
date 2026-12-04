@@ -1155,7 +1155,8 @@ def test_lake_readiness_allows_full_budget_after_bounded_probe_timeout(monkeypat
                 "config": {"name": "text"},
                 "status": {
                     "published_revision": next(revisions),
-                    "readiness": {"state": "ready", "queryable": True},
+                    "readiness_state": "ready",
+                    "milestones": {"queryable": {"reached": True}},
                 },
             }
         ]

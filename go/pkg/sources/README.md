@@ -773,7 +773,7 @@ A PDF extraction producer for the canonical media envelope uses:
   "kind": "asset",
   "template": "{{content.resource.uri}}",
   "content_type": "application/json",
-  "producer_json": "{\"type\":\"document_extraction\",\"config\":{}}"
+  "producer": {"type":"document_extraction","config":{}}
 }
 ```
 
@@ -1189,7 +1189,7 @@ checkpoint identities fail before content publication.
 See [Source search streams and native processing](../../../docs/design/source-search-streams.md)
 for search_version=2, semantic-only media, complete query compatibility, external
 vector admission, generic artifact discovery, standalone processing/search commands,
-Colony integration and the model-free local fixture. Legacy TextStream declarations
+Colony integration and the model-free local fixture. Version 1 stream declarations
 remain supported; processing configuration does not change acquisition identity.
 
 ## Source knowledge

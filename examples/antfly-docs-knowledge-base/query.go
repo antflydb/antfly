@@ -23,24 +23,14 @@ import (
 	"strings"
 
 	"github.com/antflydb/antfly/go/pkg/embedded"
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
-// searchHitHierarchy is the ancestry envelope QueryHit carries for a chunk or
-// embedding artifact hit (specs/openapi/antfly/metadata.yaml QueryHit /
-// QueryHitHierarchy). ParentDocKey lets the example project a semantic hit over
-// the chunk_vectors artifact back to the source document.
-type searchHitHierarchy struct {
-	Level           string          `json:"level"`
-	ParentDocKey    string          `json:"parent_doc_key"`
-	Artifact        string          `json:"artifact"`
-	MatchedArtifact json.RawMessage `json:"matched_artifact"`
-}
-
 type searchHit struct {
-	ID        string              `json:"_id"`
-	Score     float64             `json:"_score"`
-	Source    map[string]any      `json:"_source"`
-	Hierarchy *searchHitHierarchy `json:"hierarchy"`
+	ID        string                  `json:"_id"`
+	Score     float64                 `json:"_score"`
+	Source    map[string]any          `json:"_source"`
+	Hierarchy *oapi.QueryHitHierarchy `json:"hierarchy"`
 }
 
 type searchHits struct {
@@ -118,8 +108,8 @@ func printHits(hits []searchHit) []string {
 		note := ""
 		if hit.Hierarchy != nil && hit.Hierarchy.ParentDocKey != "" {
 			docKey = hit.Hierarchy.ParentDocKey
-			if hit.Hierarchy.Artifact != "" {
-				note = fmt.Sprintf(" (via chunk artifact %s)", hit.Hierarchy.Artifact)
+			if hit.Hierarchy.Artifact.Name != "" {
+				note = fmt.Sprintf(" (via chunk artifact %s)", hit.Hierarchy.Artifact.Name)
 			}
 		}
 		title, _ := hit.Source["title"].(string)

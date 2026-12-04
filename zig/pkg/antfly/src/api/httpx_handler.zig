@@ -960,7 +960,7 @@ test "httpx retrieval SSE writes before generation and preserves terminal outcom
         ctx.cancellation_probe = .{ .ptr = &state, .is_cancelled = State.isCancelled };
         var sink = RetrievalSseSink{ .context = &ctx };
         const body = try std.fmt.allocPrint(alloc,
-            \\{{"query":"alpha","stream":{s},"generator":{{"provider":"antfly","model":"local","max_tokens":128}},"steps":{{"generation":{{"enabled":true}}}},"queries":[{{"table":"docs","full_text_search":{{"query":"body:alpha"}}}}]}}
+            \\{{"query":"alpha","stream":{s},"generator":{{"provider":"antfly","model":"local","max_tokens":128}},"steps":{{"generation":{{}}}},"queries":[{{"table":"docs","full_text_search":{{"query":"body:alpha"}}}}]}}
         , .{if (state.json_request) "false" else "true"});
         defer alloc.free(body);
         const result = retrieval_agent.executeWithEventSink(alloc, .{ .ptr = &state, .vtable = &.{ .authorize_query = State.authorize, .run_query = State.query } }, .{ .ptr = &state, .vtable = &.{ .execute_chain = State.generate } }, body, sink.iface());
@@ -1943,8 +1943,6 @@ pub const AntflyApiHandler = struct {
         const hot_standby_admin_paths = [_][]const u8{
             admin_routes.standby,
             admin_routes.standby ++ "/*",
-            admin_routes.legacy_standby_prefix,
-            admin_routes.legacy_standby_prefix ++ "/*",
         };
         const hot_standby_handler = httpx.Handler.bind(self, hotStandbyRoute);
         inline for (hot_standby_admin_paths) |path| {
@@ -2212,7 +2210,7 @@ pub const AntflyApiHandler = struct {
         if (normalized == error.RetainedQuerySnapshotUnavailable) return try respondJsonErrorBody(ctx, 409, public_table_http.retained_snapshot_unavailable_body);
         var response = switch (normalized) {
             error.QueryEmbeddingInputTooLarge => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 413, "query_embedding_input_too_large", "query embedding input too large", false),
-            error.InferenceAttributionDenied => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),
+            error.InferenceAttributionDenied => try public_table_http.codedErrorOwnedResponse(true, ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.QueryEmbeddingOverloaded => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_overloaded", "query embedding overloaded", true),
             error.EmbedRateLimited => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_rate_limited", "query embedding rate limited", true),
             error.EmbedTransientFailure => try public_table_http.queryTemporarilyUnavailableOwnedResponse(ctx.allocator, .query_embedding_temporarily_unavailable),

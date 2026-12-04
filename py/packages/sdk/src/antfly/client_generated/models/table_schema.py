@@ -117,8 +117,6 @@ class TableSchema:
         document_schemas (TableSchemaDocumentSchemas | Unset): A map of type names to their document json schemas.
         ttl (None | TtlConfig | Unset): Automatic document expiration. Set this object to enable TTL and
             set it to null to disable an existing TTL policy.
-        ttl_field (str | Unset): Deprecated compatibility alias for `ttl.field`. Cannot be combined with `ttl`.
-        ttl_duration (str | Unset): Deprecated compatibility alias for `ttl.duration`. Cannot be combined with `ttl`.
         dynamic_templates (list[DynamicTemplate] | Unset): Rules for mapping dynamically detected fields. When a
             document contains fields
             that don't have explicit mappings and dynamic mapping is enabled, templates are
@@ -143,8 +141,6 @@ class TableSchema:
     enforce_types: bool | Unset = UNSET
     document_schemas: TableSchemaDocumentSchemas | Unset = UNSET
     ttl: None | TtlConfig | Unset = UNSET
-    ttl_field: str | Unset = UNSET
-    ttl_duration: str | Unset = UNSET
     dynamic_templates: list[DynamicTemplate] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -251,10 +247,6 @@ class TableSchema:
         else:
             ttl = self.ttl
 
-        ttl_field = self.ttl_field
-
-        ttl_duration = self.ttl_duration
-
         dynamic_templates: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.dynamic_templates, Unset):
             dynamic_templates = []
@@ -301,10 +293,6 @@ class TableSchema:
             field_dict["document_schemas"] = document_schemas
         if ttl is not UNSET:
             field_dict["ttl"] = ttl
-        if ttl_field is not UNSET:
-            field_dict["ttl_field"] = ttl_field
-        if ttl_duration is not UNSET:
-            field_dict["ttl_duration"] = ttl_duration
         if dynamic_templates is not UNSET:
             field_dict["dynamic_templates"] = dynamic_templates
 
@@ -468,10 +456,6 @@ class TableSchema:
 
         ttl = _parse_ttl(d.pop("ttl", UNSET))
 
-        ttl_field = d.pop("ttl_field", UNSET)
-
-        ttl_duration = d.pop("ttl_duration", UNSET)
-
         _dynamic_templates = d.pop("dynamic_templates", UNSET)
         dynamic_templates: list[DynamicTemplate] | Unset = UNSET
         if _dynamic_templates is not UNSET:
@@ -500,8 +484,6 @@ class TableSchema:
             enforce_types=enforce_types,
             document_schemas=document_schemas,
             ttl=ttl,
-            ttl_field=ttl_field,
-            ttl_duration=ttl_duration,
             dynamic_templates=dynamic_templates,
         )
 

@@ -18,7 +18,7 @@ FILES = {
 # Keep this post-generation check tied to the endpoint body contract rather
 # than the canonical model's historical name.
 REQUIRED_BODY = re.compile(
-    r"(body:\s+(?:GlobalStatefulQueryRequest|StatefulQueryRequest|InferenceDictateRequest)\s+\|\s+File)"
+    r"(body:\s+(?:GlobalStatefulQueryRequest|QueryRequest|InferenceDictateRequest)\s+\|\s+File)"
     r"\s+\|\s+Unset\s*=\s*UNSET"
 )
 SCOPED_MERGE = Path("api/data_operations/linear_merge.py")

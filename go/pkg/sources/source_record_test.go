@@ -203,7 +203,7 @@ func TestStreamChangesDoNotReacquireSources(t *testing.T) {
 	source := Source{ID: testSourceID, Streams: DefaultTextStreams()}
 	before, err := sourceConfigurationHash(source, Connection{Provider: ProviderS3})
 	require.NoError(t, err)
-	source.Streams = []TextStream{{Name: "transcript", Artifact: "speech", Index: "speech_text", Field: "text", Purpose: "transcription", Boundary: "unit", Default: true}}
+	source.Streams = []SearchStream{{Name: "transcript", Artifact: "speech", Index: "speech_text", Field: "text", Purpose: "transcription", Boundary: "unit", Default: true}}
 	after, err := sourceConfigurationHash(source, Connection{Provider: ProviderS3})
 	require.NoError(t, err)
 	require.Equal(t, before, after)

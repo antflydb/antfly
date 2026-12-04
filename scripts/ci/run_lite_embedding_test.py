@@ -92,7 +92,7 @@ def run(models_dir: Path) -> None:
                                 "candidate_limit": 1,
                                 "name_embedding": "names",
                                 "name_embedding_dims": 1024,
-                                "scorer_json": json.dumps(scorer),
+                                "scorer": scorer,
                                 "config_generation": 1,
                             }
                         ],

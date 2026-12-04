@@ -144,7 +144,7 @@ antfly query --table wikipedia \
   }'
 ```
 
-`field` names the document text the reranker scores; use `template` instead when the text spans several fields. `candidate_count` is the scoring window and `limit` is what comes back: Antfly retrieves a bounded window from each shard, keeps the globally best `candidate_count` hits, makes one batched reranker call at the coordinator, and applies `offset` and `limit` after that. Set `candidate_count` to at least `offset + limit`, usually 50 to 100. The window is capped at 1,000 (200 on Vertex), and an oversized request returns `422 reranker_candidate_limit_exceeded` before any work starts. `hits.total` still reports the retrieval match count. The legacy `top_n` field remains as a deprecated limit override.
+`field` names the document text the reranker scores; use `template` instead when the text spans several fields. `candidate_count` is the scoring window and `limit` is what comes back: Antfly retrieves a bounded window from each shard, keeps the globally best `candidate_count` hits, makes one batched reranker call at the coordinator, and applies `offset` and `limit` after that. Set `candidate_count` to at least `offset + limit`, usually 50 to 100. The window is capped at 1,000 (200 on Vertex), and an oversized request returns `422 reranker_candidate_limit_exceeded` before any work starts. `hits.total` still reports the retrieval match count.
 
 The reranker providers that execute are `antfly`, `cohere`, and `vertex`. With `antfly`, `model` may be omitted and the runtime picks a model from its reranker directory; set it when more than one reranker is installed. A larger window improves recall and costs latency, and on a hosted provider, money.
 

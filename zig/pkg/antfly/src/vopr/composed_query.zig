@@ -15,7 +15,7 @@
 
 //! Replayable vector/text/graph/global-query assembly. Component completions
 //! are VOPR transitions; final publication executes the production distributed
-//! result merge and graph-union implementation.
+//! retrieval and named graph result merge.
 
 const std = @import("std");
 const vopr = @import("vopr");
@@ -23,7 +23,6 @@ const api_operation = @import("antfly_local_sources").api_operation;
 const query_api = @import("antfly_local_sources").api_query;
 const request_admission = @import("antfly_local_sources").common_request_admission;
 const db_types = @import("antfly_local_sources").storage_db_types;
-const graph_exec = @import("antfly_local_sources").storage_db_query_graph_exec;
 
 pub const Scenario = struct {
     pub const name: []const u8 = "composed-query-lifecycle";
@@ -182,11 +181,10 @@ pub const Scenario = struct {
             defer merged.deinit();
             self.graph_preserved = merged.graph_results.len == 1 and
                 std.mem.eql(u8, merged.graph_results[0].name, "neighbors");
-            try graph_exec.applyGraphUnion(self.allocator, &merged);
-            self.canonical_result = merged.hits.len == 3 and
+            self.canonical_result = merged.hits.len == 2 and
                 containsHit(merged.hits, "doc:text") and
                 containsHit(merged.hits, "doc:vector") and
-                containsHit(merged.hits, "doc:graph");
+                self.graph_preserved and containsHit(merged.graph_results[0].hits, "doc:graph");
             self.published = true;
             self.done = true;
         }

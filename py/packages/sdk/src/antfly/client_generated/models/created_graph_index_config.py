@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from ..models.edge_type_config import EdgeTypeConfig
     from ..models.graph_algebraic_planning_config import GraphAlgebraicPlanningConfig
     from ..models.graph_resolver_config import GraphResolverConfig
+    from ..models.graph_ttl_config import GraphTtlConfig
 
 
 T = TypeVar("T", bound="CreatedGraphIndexConfig")
@@ -26,6 +27,7 @@ class CreatedGraphIndexConfig:
     """Credential-free normalized graph configuration returned after creation.
 
     Attributes:
+        ttl (GraphTtlConfig | Unset):
         metrics (CreatedGraphIndexConfigMetrics | Unset):
         summarizer (CreatedProviderConfig | Unset): Credential-free provider configuration returned after index
             creation. Only non-secret provider settings are represented.
@@ -42,6 +44,7 @@ class CreatedGraphIndexConfig:
         resolvers (list[GraphResolverConfig] | Unset):
     """
 
+    ttl: GraphTtlConfig | Unset = UNSET
     metrics: CreatedGraphIndexConfigMetrics | Unset = UNSET
     summarizer: CreatedProviderConfig | Unset = UNSET
     template: str | Unset = UNSET
@@ -54,6 +57,10 @@ class CreatedGraphIndexConfig:
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        ttl: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.ttl, Unset):
+            ttl = self.ttl.to_dict()
+
         metrics: dict[str, Any] | Unset = UNSET
         if not isinstance(self.metrics, Unset):
             metrics = self.metrics.to_dict()
@@ -98,6 +105,8 @@ class CreatedGraphIndexConfig:
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
+        if ttl is not UNSET:
+            field_dict["ttl"] = ttl
         if metrics is not UNSET:
             field_dict["metrics"] = metrics
         if summarizer is not UNSET:
@@ -128,8 +137,16 @@ class CreatedGraphIndexConfig:
         from ..models.edge_type_config import EdgeTypeConfig
         from ..models.graph_algebraic_planning_config import GraphAlgebraicPlanningConfig
         from ..models.graph_resolver_config import GraphResolverConfig
+        from ..models.graph_ttl_config import GraphTtlConfig
 
         d = dict(src_dict)
+        _ttl = d.pop("ttl", UNSET)
+        ttl: GraphTtlConfig | Unset
+        if isinstance(_ttl, Unset):
+            ttl = UNSET
+        else:
+            ttl = GraphTtlConfig.from_dict(_ttl)
+
         _metrics = d.pop("metrics", UNSET)
         metrics: CreatedGraphIndexConfigMetrics | Unset
         if isinstance(_metrics, Unset):
@@ -190,6 +207,7 @@ class CreatedGraphIndexConfig:
                 resolvers.append(resolvers_item)
 
         created_graph_index_config = cls(
+            ttl=ttl,
             metrics=metrics,
             summarizer=summarizer,
             template=template,

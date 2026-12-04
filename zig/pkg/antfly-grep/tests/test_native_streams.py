@@ -98,20 +98,21 @@ class NativeStreams(unittest.TestCase):
                     {
                         "config": config,
                         "status": {
-                            "readiness": {
-                                "queryable": owner.queryable,
-                                "incarnation": owner.incarnation,
-                                "target_revision": owner.revision,
-                                "published_revision": owner.revision,
-                                "sources": [
-                                    {
-                                        "artifact": artifact,
-                                        "complete": owner.complete_by_artifact.get(
-                                            artifact, owner.complete
-                                        ),
-                                    }
-                                ],
-                            }
+                            "milestones": {"queryable": {"reached": owner.queryable}},
+                            "readiness_state": "ready"
+                            if owner.queryable
+                            else "pending",
+                            "incarnation": owner.incarnation,
+                            "target_revision": owner.revision,
+                            "published_revision": owner.revision,
+                            "sources": [
+                                {
+                                    "artifact": artifact,
+                                    "complete": owner.complete_by_artifact.get(
+                                        artifact, owner.complete
+                                    ),
+                                }
+                            ],
                         },
                     }
                 )
