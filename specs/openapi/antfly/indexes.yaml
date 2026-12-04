@@ -600,14 +600,7 @@ components:
           allOf:
             - $ref: '#/components/schemas/EnrichmentProducerConfig'
           writeOnly: true
-          description: "Write-only producer configuration. Cannot be combined with producer_json."
-        producer_json:
-          type: object
-          additionalProperties: true
-          writeOnly: true
-          deprecated: true
-          x-deprecated-reason: "Use the producer field."
-          description: "Write-only producer configuration; it may contain credentials and is never returned."
+          description: "Write-only producer configuration."
     GraphTemplateValue:
       description: "A literal string or finite numeric value, or a Handlebars template evaluated for each materialized graph item."
       anyOf:
@@ -738,15 +731,11 @@ components:
         type_must_match: { type: boolean, default: true }
         scorer:
           $ref: "#/components/schemas/GraphResolverScorerConfig"
-          description: "Typed matcher scorer. Cannot be combined with scorer_json."
+          description: "Typed matcher scorer."
         adjudicate:
           $ref: "#/components/schemas/GraphResolverAdjudicationConfig"
         suppress:
           $ref: "#/components/schemas/GraphResolverSuppressionConfig"
-        scorer_json:
-          type: string
-          deprecated: true
-          x-deprecated-reason: "Use the scorer field."
         candidate_search:
           type: string
           enum: ["", exact_key, prefix, ann]
@@ -1115,10 +1104,6 @@ components:
         chunk_size: { type: integer, minimum: 0 }
         chunk_overlap: { type: integer, minimum: 0 }
         chunker: { $ref: "chunking.yaml#/components/schemas/ChunkerConfig" }
-        chunker_json:
-          type: string
-          deprecated: true
-          x-deprecated-reason: "Use the typed chunker field."
         full_text_index: { type: boolean, default: false }
         content_type: { type: string }
         neighbor_context: { $ref: "#/components/schemas/EnrichmentNeighborContextConfig" }
@@ -1396,13 +1381,7 @@ components:
           description: "Chunk overlap for chunk enrichments."
         chunker:
           $ref: "chunking.yaml#/components/schemas/ChunkerConfig"
-          description: "Chunker configuration for chunk enrichments. Cannot be combined with chunker_json."
-        chunker_json:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          deprecated: true
-          x-deprecated-reason: "Use the typed chunker field."
-          description: "Legacy serialized chunker configuration for chunk enrichments. Cannot be combined with chunker."
+          description: "Chunker configuration for chunk enrichments."
         full_text_index:
           x-go-type-skip-optional-pointer: true
           type: boolean
@@ -1416,14 +1395,7 @@ components:
           allOf:
             - $ref: '#/components/schemas/EnrichmentProducerConfig'
           writeOnly: true
-          description: "Write-only producer configuration. Cannot be combined with producer_json or transcriber. Decision producers use type=decision and config={version, decider, questions}. A named-embedder similarity decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels with the specification for deterministic replay instead of resolving mutable node configuration. Credentials use secret references or environment defaults. Outputs include answers, usage, resolved model, specification hash, version, and source fingerprint. Change version or specification to rebuild through the enrichment lifecycle."
-        producer_json:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          writeOnly: true
-          deprecated: true
-          x-deprecated-reason: "Use the producer field."
-          description: "Write-only serialized producer configuration. For managed embedding enrichments Antfly stores a canonical semantic producer identity here; credentials and execution policy are excluded."
+          description: "Write-only producer configuration. Cannot be combined with transcriber. Decision producers use type=decision and config={version, decider, questions}. A named-embedder similarity decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels with the specification for deterministic replay instead of resolving mutable node configuration. Credentials use secret references or environment defaults. Outputs include answers, usage, resolved model, specification hash, version, and source fingerprint. Change version or specification to rebuild through the enrichment lifecycle."
         neighbor_context:
           $ref: "#/components/schemas/EnrichmentNeighborContextConfig"
           description: "Optional bounded sample of the document's graph neighbors appended to the producer input. Only valid on asset enrichments whose producer consumes rendered prompt text (generator, extractor, or decision); producers that treat the source as a media locator (copy, reader, transcriber, document_extraction) reject it. Only same-shard graph state is sampled; a graph index without local state for a document yields empty neighbors at runtime while the graph index reference itself is validated at admission."
@@ -4921,58 +4893,6 @@ components:
         metadata:
           type: object
           additionalProperties: true
-    NodeFilter:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      description: >-
-        Admission predicate applied to every start, target and intermediate node
-        before returning or expanding it, for all graph operations. Denied nodes
-        cannot occur in result paths or expose descendants through traversal.
-      properties:
-        filter_query:
-          x-go-type-skip-optional-pointer: true
-          $ref: "#/components/schemas/LegacyGraphDocumentQuery"
-          description: "Antfly query to filter nodes (same syntax as search filter_query)"
-        filter_prefix:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: "Filter by key prefix"
-    LegacyGraphNodeSelector:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      additionalProperties: false
-      deprecated: true
-      description: "Deprecated v0.2 graph selector. Unqualified target keys match any reachable table."
-      properties:
-        keys:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: "Legacy list of node keys. Target keys match any reachable table."
-        identities:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          minItems: 1
-          items:
-            $ref: '#/components/schemas/GraphPathEndpoint'
-          description: "Exact node identities. Omitted table means the query table."
-        result_ref:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: |
-            Reference to search results to use as nodes:
-            - "$full_text_results" - use full-text search results
-            - "$embeddings_results" - use merged vector search results
-            - "$fused_results" - use fused retrieval results
-            - "$graph_results.<query-name>" - use a prior graph query result
-        limit:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          description: "Maximum number of nodes to select from result_ref; invalid with keys or identities."
-        node_filter:
-          $ref: "#/components/schemas/NodeFilter"
-          description: "Filter which nodes to use as start/target"
     GraphKeyNodeSelector:
       type: object
       additionalProperties: false
@@ -5029,183 +4949,6 @@ components:
         - $ref: '#/components/schemas/GraphIdentityNodeSelector'
         - $ref: '#/components/schemas/GraphResultRefNodeSelector'
       description: Select graph nodes using exactly one explicit, exact selector form.
-    GraphQueryType:
-      x-go-type-skip-optional-pointer: true
-      type: string
-      enum: [traverse, neighbors, shortest_path, k_shortest_paths, pattern]
-      description: Deprecated discriminator used by LegacyGraphQuery.
-    GraphQueryParams:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches traversal and path parameters.
-      properties:
-        edge_filter:
-          $ref: '#/components/schemas/GraphRelationshipFilter'
-        edge_types:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 64
-          uniqueItems: true
-          items: { $ref: '#/components/schemas/GraphEdgeType' }
-          description: At most 64 unique edge types totaling at most 64 KiB.
-        direction: { $ref: "#/components/schemas/EdgeDirection" }
-        max_depth:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          maximum: 64
-        min_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        max_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        max_results:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          maximum: 10000
-          description: Global result-entry limit shared by all starts; root-specific path entries each consume one slot.
-        deduplicate_nodes:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          description: Deduplicate nodes per root when include_paths is true, otherwise across all starts.
-        include_paths:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          description: Preserve independent paths per start; the first path node identifies the root. max_depth is measured from each root.
-        weight_mode: { $ref: "#/components/schemas/PathWeightMode" }
-        k:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          maximum: 100
-        node_filter: { $ref: "#/components/schemas/NodeFilter" }
-        algorithm:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        algorithm_params:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties: true
-    PatternEdgeStep:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated linear graph_searches pattern edge.
-      properties:
-        edge_filter:
-          $ref: '#/components/schemas/GraphRelationshipFilter'
-        types:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 64
-          uniqueItems: true
-          items: { $ref: '#/components/schemas/GraphEdgeType' }
-          description: Empty or omitted matches every edge type; otherwise at most 64 unique types totaling at most 64 KiB.
-        direction: { $ref: "#/components/schemas/EdgeDirection" }
-        min_hops:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          default: 1
-          minimum: 1
-        max_hops:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          default: 1
-          minimum: 1
-        min_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        max_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-    PatternStep:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated linear graph_searches pattern step.
-      properties:
-        alias:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        node_filter: { $ref: "#/components/schemas/NodeFilter" }
-        edge: { $ref: "#/components/schemas/PatternEdgeStep" }
-    LegacyGraphQuery:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches request. Use the operation-keyed GraphQuery DSL.
-      required: [type, index_name]
-      properties:
-        type: { $ref: "#/components/schemas/GraphQueryType" }
-        index_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        start_nodes: { $ref: '#/components/schemas/LegacyGraphNodeSelector' }
-        target_nodes: { $ref: '#/components/schemas/LegacyGraphNodeSelector' }
-        params: { $ref: '#/components/schemas/GraphQueryParams' }
-        pattern:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items: { $ref: '#/components/schemas/PatternStep' }
-        return_aliases:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items: { type: string }
-        include_documents:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-        include_edges:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-        fields:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items: { type: string }
-        metrics:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 16
-          uniqueItems: true
-          items:
-            type: string
-            minLength: 1
-          description: Graph metric names to project onto legacy graph_searches result nodes.
-        order_by:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 8
-          uniqueItems: true
-          items:
-            $ref: '#/components/schemas/GraphMetricOrder'
-          description: Sort legacy graph_searches result nodes by graph metric score.
-        where_metric:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 32
-          items:
-            $ref: '#/components/schemas/GraphMetricFilter'
-          description: Filter legacy graph_searches result nodes by graph metric score.
-        metric_freshness:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          enum: [published, fresh]
-          description: Freshness required for projected, ordered, and filtered graph metrics.
-        include_metric_status:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          description: Include graph metric status metadata in the legacy graph_searches result.
-    LegacyGraphDocumentQuery:
-      type: object
-      additionalProperties: true
-      description: >-
-        Deprecated free-form graph filter accepted by the v0.2 compatibility contract.
     GraphDocumentTermFilter:
       type: object
       additionalProperties: false
@@ -6195,65 +5938,6 @@ components:
           type: object
           additionalProperties: true
           description: "Parsed evidence envelope for provenance labels and edge metadata"
-    LegacyGraphResultNode:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches node response with an unqualified string path.
-      required:
-        - key
-      properties:
-        key:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: "Document key"
-        table:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: "Owning table for a cross-table node; omitted for nodes in the queried table"
-        depth:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          description: "Distance from start node"
-        distance:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-          description: "Weighted distance"
-        document:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties: true
-          description: "Full document (if include_documents=true)"
-        path:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: "Deprecated unqualified keys in the path from the start node to this node"
-        path_edges:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PathEdge'
-          description: "Edges in path from start to this node"
-        provenance:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: "Algebraic provenance labels folded into this result, when requested by an algebraic graph executor"
-        evidence:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties: true
-          description: "Parsed evidence envelope for provenance labels and edge metadata"
-        edges:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/Edge'
-          description: "Connected edges when supplied by the graph executor."
     GraphAggregateValue:
       type: object
       additionalProperties: false
@@ -6267,25 +5951,6 @@ components:
           type: boolean
           enum: [true]
           description: Always true. Exact aggregate execution fails instead of returning a partial value.
-    PatternMatch:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches pattern response row.
-      properties:
-        _computed:
-          type: object
-          additionalProperties: true
-        bindings:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/LegacyGraphResultNode'
-        path:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PathEdge'
     GraphResultStats:
       type: object
       additionalProperties: false
@@ -6411,59 +6076,6 @@ components:
           maxItems: 100
           items: { $ref: '#/components/schemas/GraphPathResult' }
         stats: { $ref: '#/components/schemas/GraphExactResultStats' }
-    LegacyGraphSearchResult:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      additionalProperties: false
-      deprecated: true
-      required: [type, total]
-      description: Deprecated graph_searches response envelope.
-      properties:
-        kind:
-          type: string
-          enum: [legacy]
-          description: >-
-            Optional transition discriminator accepted by current SDKs. Servers
-            omit it for graph_searches during the v0.2 compatibility release so
-            strict previously generated clients continue to decode the original
-            response shape.
-        type:
-          deprecated: true
-          $ref: "#/components/schemas/GraphQueryType"
-        nodes:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items: { $ref: '#/components/schemas/LegacyGraphResultNode' }
-          description: Result nodes. Optional for compatibility with v0.2 responses.
-        paths:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items: { $ref: '#/components/schemas/Path' }
-          description: Result paths. Optional for compatibility with v0.2 responses.
-        matches:
-          deprecated: true
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PatternMatch'
-          description: Deprecated graph_searches pattern results; use rows for graph_queries.
-        total:
-          deprecated: true
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          description: Deprecated graph_searches result count; use stats or a named count aggregate.
-        took:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          format: int64
-          deprecated: true
-          description: "Whole-query execution time in milliseconds; optional for compatibility with v0.2 responses. Use the parent query result's took field."
-        metric_status:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/GraphMetricStatus'
-          description: Graph metric status metadata keyed by metric name.
     GraphResult:
       description: >-
         A canonical result produced by graph_queries. Bindings, exact
@@ -6480,14 +6092,6 @@ components:
           aggregates: '#/components/schemas/GraphAggregatesResult'
           nodes: '#/components/schemas/GraphNodesResult'
           paths: '#/components/schemas/GraphPathsResult'
-    StatefulGraphResult:
-      description: >-
-        Graph result emitted by the stateful compatibility transport. Canonical
-        graph_queries produce GraphResult; deprecated graph_searches may produce
-        LegacyGraphSearchResult during the compatibility window.
-      oneOf:
-        - $ref: '#/components/schemas/GraphResult'
-        - $ref: '#/components/schemas/LegacyGraphSearchResult'
     GraphQueryResults:
       type: object
       minProperties: 1
@@ -6499,15 +6103,6 @@ components:
       description: >-
         Non-empty canonical graph results keyed exactly by graph_queries
         operation name. Keys use the versioned GraphIdentifier policy.
-    StatefulGraphQueryResults:
-      type: object
-      minProperties: 1
-      maxProperties: 64
-      additionalProperties:
-        $ref: '#/components/schemas/StatefulGraphResult'
-      description: >-
-        Stateful graph results keyed by operation name. Legacy values are
-        possible only when the corresponding request used graph_searches.
     GraphBindingNode:
       type: object
       additionalProperties: false

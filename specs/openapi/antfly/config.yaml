@@ -427,10 +427,6 @@ components:
           $ref: "#/components/schemas/LakeCacheConfig"
         transaction_sessions:
           $ref: "#/components/schemas/TransactionSessionConfig"
-        ha:
-          $ref: "#/components/schemas/HotStandbyConfig"
-          deprecated: true
-          description: "DEPRECATED: use hot_standby"
         hot_standby:
           $ref: "#/components/schemas/HotStandbyConfig"
         metadata:

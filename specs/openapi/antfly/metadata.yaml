@@ -10437,133 +10437,6 @@ components:
     # Answer Agent (DEPRECATED) - Backward-compatible wrapper for Retrieval Agent
     # ==========================================
 
-    AnswerAgentSteps:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentSteps instead.
-        Configuration for the answer agent's pipeline steps.
-      properties:
-        classification:
-          $ref: "generating.yaml#/components/schemas/ClassificationStepConfig"
-          description: Configuration for query classification and transformation.
-        answer:
-          $ref: "generating.yaml#/components/schemas/GenerationStepConfig"
-          description: |
-            DEPRECATED: Use steps.generation on RetrievalAgentRequest instead.
-            Configuration for answer generation from retrieved documents.
-        followup:
-          $ref: "generating.yaml#/components/schemas/FollowupStepConfig"
-          description: Configuration for generating follow-up questions.
-        confidence:
-          $ref: "generating.yaml#/components/schemas/ConfidenceStepConfig"
-          description: Configuration for confidence assessment.
-
-    AnswerAgentRequest:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentRequest instead.
-        Request for the answer agent. Accepts the old request format and
-        internally delegates to the retrieval agent.
-      required:
-        - query
-        - queries
-      properties:
-        query:
-          type: string
-          description: User's natural language query
-        queries:
-          type: array
-          items:
-            $ref: "#/components/schemas/QueryRequest"
-          description: Queries to execute. Each query specifies its own table.
-        with_streaming:
-          type: boolean
-          default: true
-          description: |
-            DEPRECATED: Use stream on RetrievalAgentRequest instead.
-            Enable SSE streaming vs JSON response.
-        generator:
-          $ref: "../shared/generating.yaml#/components/schemas/GeneratorConfig"
-          description: Generator for LLM calls
-        chain:
-          type: array
-          items:
-            $ref: "../shared/generating.yaml#/components/schemas/ChainLink"
-          description: Chain of generators
-        agent_knowledge:
-          type: string
-          description: Domain-specific knowledge for the agent
-        max_context_tokens:
-          type: integer
-          description: Maximum tokens for document context
-        reserve_tokens:
-          type: integer
-          description: Tokens to reserve for overhead
-          default: 4000
-        steps:
-          $ref: "#/components/schemas/AnswerAgentSteps"
-          description: Step configuration
-        eval:
-          $ref: "eval.yaml#/components/schemas/EvalConfig"
-          description: |
-            DEPRECATED: Use steps.eval on RetrievalAgentRequest instead.
-            Evaluation configuration (moved to steps.eval in new API).
-        without_generation:
-          type: boolean
-          default: false
-          description: |
-            DEPRECATED: Omit steps.generation on RetrievalAgentRequest instead.
-            If true, skip the generation step.
-
-    AnswerAgentResult:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentResult instead.
-        Result from the answer agent.
-      properties:
-        answer:
-          type: string
-          description: |
-            DEPRECATED: Use generation on RetrievalAgentResult instead.
-            Generated answer in markdown format.
-        answer_confidence:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: |
-            DEPRECATED: Use generation_confidence on RetrievalAgentResult instead.
-            Confidence in the generated answer.
-        context_relevance:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: Relevance of retrieved documents to the query
-        classification_transformation:
-          $ref: "generating.yaml#/components/schemas/ClassificationTransformationResult"
-          description: |
-            DEPRECATED: Use classification on RetrievalAgentResult instead.
-            Query classification and transformation result.
-        query_results:
-          type: array
-          items:
-            $ref: "#/components/schemas/QueryResult"
-          description: |
-            DEPRECATED: Use hits on RetrievalAgentResult instead.
-            Query results grouped by table.
-        followup_questions:
-          type: array
-          items:
-            type: string
-          description: Suggested follow-up questions
-        eval_result:
-          $ref: "eval.yaml#/components/schemas/EvalResult"
-          description: Evaluation results
-
     # ==========================================
     # Shared value type for the embeddings map (dense or sparse).
     Embedding:
@@ -10821,8 +10694,7 @@ components:
         size predictable. The presence of this object selects the canonical contract:
         without `group_by` or `children`, including when the object is empty, direct index
         matches are returned. `ancestors` only controls projected context and never changes result
-        cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-        source-grouped result shape.
+        cardinality. Omitting `hierarchy` also returns direct index matches.
       allOf:
         - not:
             description: Relevance grouping and sequential child traversal are separate operations.
@@ -11727,56 +11599,7 @@ components:
             }
             ```
     StatefulQueryRequest:
-      description: >-
-        Stateful Antfly query request. Canonical clients use graph_queries;
-        deprecated graph_searches is retained only at the stateful public
-        transport boundary for the v0.2 transition window.
-      allOf:
-        - $ref: '#/components/schemas/QueryRequest'
-        - type: object
-          not:
-            anyOf:
-              - description: Use graph_queries or deprecated graph_searches, never both.
-                required: [graph_queries, graph_searches]
-              - description: Canonical graph_queries return typed results and cannot use the legacy hit expansion adapter.
-                required: [graph_queries, expand_strategy]
-              - description: Hierarchy child traversal cannot use the legacy graph hit expansion adapter.
-                allOf:
-                  - required: [hierarchy]
-                    properties:
-                      hierarchy:
-                        required: [children]
-                  - anyOf:
-                      - required: [graph_searches]
-                      - required: [expand_strategy]
-          properties:
-            graph_searches:
-              deprecated: true
-              type: object
-              maxProperties: 64
-              additionalProperties:
-                $ref: "indexes.yaml#/components/schemas/LegacyGraphQuery"
-              description: |
-                Deprecated compatibility alias for the v0.2 graph query contract.
-                Use `graph_queries`; requests containing both fields are rejected.
-                Legacy operation names remain opaque and byte-for-byte compatible;
-                canonical GraphIdentifier rules apply only to `graph_queries`.
-                The request-wide limit of 64 operations also applies here to bound
-                execution work during the compatibility window.
-            expand_strategy:
-              deprecated: true
-              type: string
-              enum:
-                - union
-                - intersection
-              description: |
-                Deprecated compatibility behavior for `graph_searches`. Canonical
-                `graph_queries` return independently typed, potentially table-qualified
-                identities and cannot be combined with this field.
-
-                Strategy for merging legacy graph results with search results:
-                - union: Include nodes from both search and graph results
-                - intersection: Only include nodes appearing in both
+      $ref: '#/components/schemas/QueryRequest'
     ComposedTableSource:
       type: object
       additionalProperties: false
@@ -12973,8 +12796,6 @@ components:
             group includes nested matches. Standard fields include `level`,
             `parent_doc_key`, optional `parent_unit_id`, `artifact` or `matched_artifact`, `matches`, and
             `ancestors` with response-local or requested DB-backed source/unit context when available.
-            V0.2-compatible implicit rollup requests continue to use the deprecated
-            `chunks` field instead of `matches`.
         _sort:
           type: array
           items: {}
@@ -13109,9 +12930,7 @@ components:
     StatefulQueryResponses:
       type: object
       description: >-
-        Responses from the stateful compatibility transport. Canonical requests
-        still produce canonical graph result variants; deprecated graph_searches
-        may produce LegacyGraphSearchResult values during the transition window.
+        Responses from the stateful query endpoint.
       properties:
         responses:
           type: array
@@ -13201,7 +13020,7 @@ components:
         - type: object
           properties:
             graph_results:
-              $ref: "indexes.yaml#/components/schemas/StatefulGraphQueryResults"
+              $ref: "indexes.yaml#/components/schemas/GraphQueryResults"
     LinearMergePageStatus:
       type: string
       enum:
@@ -16622,17 +16441,6 @@ paths:
       responses:
         "200":
           description: Query successful
-          headers:
-            Deprecation:
-              description: |
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-                this header when a successful request used the deprecated
-                `graph_searches` field; canonical requests and canonical-only
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: '^@[0-9]+$'
-                example: '@1787702400'
           content:
             application/json:
               schema:
@@ -17302,17 +17110,6 @@ paths:
       responses:
         "200":
           description: Query successful
-          headers:
-            Deprecation:
-              description: |
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-                this header when a successful request used the deprecated
-                `graph_searches` field; canonical requests and canonical-only
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: '^@[0-9]+$'
-                example: '@1787702400'
           content:
             application/json:
               schema:

@@ -415,6 +415,7 @@ type (
 	GraphIndexStatsIndexType              = oapi.GraphIndexStatsIndexType
 	GraphArtifactSourceConfig             = oapi.GraphArtifactSourceConfig
 	GraphArtifactSourceConfigFormat       = oapi.GraphArtifactSourceConfigFormat
+	EnrichmentProducerConfig              = oapi.EnrichmentProducerConfig
 	GraphArtifactProducerConfig           = oapi.GraphArtifactProducerConfig
 	GraphArtifactProducerConfigKind       = oapi.GraphArtifactProducerConfigKind
 	GraphArtifactProducerSourceConfig     = oapi.GraphArtifactProducerSourceConfig
@@ -466,27 +467,19 @@ type (
 	EdgesResponse                 = oapi.EdgesResponse
 
 	// Graph query types
-	GraphQuery                                  = oapi.GraphQuery
-	LegacyGraphQuery                            = oapi.LegacyGraphQuery
-	LegacyGraphNodeSelector                     = oapi.LegacyGraphNodeSelector
-	LegacyGraphDocumentQuery                    = oapi.LegacyGraphDocumentQuery
-	GraphQueryType                              = oapi.GraphQueryType
-	GraphQueryParams                            = oapi.GraphQueryParams
-	PatternStep                                 = oapi.PatternStep
-	PatternEdgeStep                             = oapi.PatternEdgeStep
-	PatternMatch                                = oapi.PatternMatch
-	GraphResult                                 = oapi.GraphResult
-	GraphBindingsResult                         = oapi.GraphBindingsResult
-	GraphBindingsResultKind                     = oapi.GraphBindingsResultKind
-	GraphAggregatesResult                       = oapi.GraphAggregatesResult
-	GraphAggregatesResultKind                   = oapi.GraphAggregatesResultKind
-	GraphNodesResult                            = oapi.GraphNodesResult
-	GraphNodesResultKind                        = oapi.GraphNodesResultKind
-	GraphPathResult                             = oapi.GraphPathResult
-	GraphPathsResult                            = oapi.GraphPathsResult
-	GraphPathsResultKind                        = oapi.GraphPathsResultKind
-	LegacyGraphSearchResult                     = oapi.LegacyGraphSearchResult
-	LegacyGraphSearchResultKind                 = oapi.LegacyGraphSearchResultKind
+	GraphQuery = oapi.GraphQuery
+
+	GraphResult               = oapi.GraphResult
+	GraphBindingsResult       = oapi.GraphBindingsResult
+	GraphBindingsResultKind   = oapi.GraphBindingsResultKind
+	GraphAggregatesResult     = oapi.GraphAggregatesResult
+	GraphAggregatesResultKind = oapi.GraphAggregatesResultKind
+	GraphNodesResult          = oapi.GraphNodesResult
+	GraphNodesResultKind      = oapi.GraphNodesResultKind
+	GraphPathResult           = oapi.GraphPathResult
+	GraphPathsResult          = oapi.GraphPathsResult
+	GraphPathsResultKind      = oapi.GraphPathsResultKind
+
 	GraphResultStats                            = oapi.GraphResultStats
 	GraphExactResultStats                       = oapi.GraphExactResultStats
 	GraphNodeSelector                           = oapi.GraphNodeSelector
@@ -547,7 +540,6 @@ type (
 	PathFindRequest    = oapi.PathFindRequest
 	PathFindResult     = oapi.PathFindResult
 	PathFindWeightMode = oapi.PathFindWeightMode
-	PathWeightMode     = oapi.PathWeightMode
 )
 
 const (
@@ -738,9 +730,9 @@ const (
 	GraphAggregatesResultKindAggregates = oapi.GraphAggregatesResultKindAggregates
 	GraphNodesResultKindNodes           = oapi.GraphNodesResultKindNodes
 	GraphPathsResultKindPaths           = oapi.GraphPathsResultKindPaths
-	LegacyGraphSearchResultKindLegacy   = oapi.LegacyGraphSearchResultKindLegacy
-	GraphPathEdgeDirectionIn            = oapi.GraphPathEdgeDirectionIn
-	GraphPathEdgeDirectionOut           = oapi.GraphPathEdgeDirectionOut
+
+	GraphPathEdgeDirectionIn  = oapi.GraphPathEdgeDirectionIn
+	GraphPathEdgeDirectionOut = oapi.GraphPathEdgeDirectionOut
 
 	HierarchyArtifactKindAsset           = oapi.HierarchyArtifactKindAsset
 	HierarchyArtifactKindChunk           = oapi.HierarchyArtifactKindChunk
@@ -1075,22 +1067,10 @@ const (
 	GraphArtifactNodeMappingConfigModelExternal       = oapi.GraphArtifactNodeMappingConfigModelExternal
 	GraphBoundedTraversalConfigLawProvenanceSemiring  = oapi.GraphBoundedTraversalConfigLawProvenanceSemiring
 
-	// GraphQueryType values
-	GraphQueryTypeKShortestPaths = oapi.GraphQueryTypeKShortestPaths
-	GraphQueryTypeNeighbors      = oapi.GraphQueryTypeNeighbors
-	GraphQueryTypePattern        = oapi.GraphQueryTypePattern
-	GraphQueryTypeShortestPath   = oapi.GraphQueryTypeShortestPath
-	GraphQueryTypeTraverse       = oapi.GraphQueryTypeTraverse
-
 	// PathFindWeightMode values
 	PathFindWeightModeMaxWeight = oapi.PathFindWeightModeMaxWeight
 	PathFindWeightModeMinHops   = oapi.PathFindWeightModeMinHops
 	PathFindWeightModeMinWeight = oapi.PathFindWeightModeMinWeight
-
-	// PathWeightMode values
-	PathWeightModeMaxWeight = oapi.PathWeightModeMaxWeight
-	PathWeightModeMinHops   = oapi.PathWeightModeMinHops
-	PathWeightModeMinWeight = oapi.PathWeightModeMinWeight
 
 	// GraphPathObjective values
 	GraphPathObjectiveMinHops          = oapi.GraphPathObjectiveMinHops
