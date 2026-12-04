@@ -548,7 +548,8 @@ const FontDecoder = struct {
         }
         var i: usize = 0;
         while (i < raw.len) {
-            const width = self.detectCodeWidth(raw[i..]);
+            const glyph = self.codeWidth(raw[i..]);
+            const width = glyph.width;
             if (width > raw.len - i) {
                 if (counts) |c| c.unresolved +|= 1;
                 // Preserve the legacy byte fallback when no Unicode map exists.
@@ -560,7 +561,9 @@ const FontDecoder = struct {
             if (self.to_unicode.len != 0) {
                 if (self.lookupToUnicode(parseRawCode(code), @intCast(width))) |decoded| {
                     try out.appendSlice(alloc, decoded);
-                    if (counts) |c| c.direct +|= 1;
+                    if (counts) |c| {
+                        if (glyph.truncated) c.unresolved +|= 1 else c.direct +|= 1;
+                    }
                     continue;
                 }
             }
@@ -569,7 +572,7 @@ const FontDecoder = struct {
                 for (code) |byte| try self.appendSingleByteFallback(alloc, &out, byte);
             if (counts) |c| {
                 const result = out.items[start..];
-                if (width != 1 or result.len == 0 or std.mem.eql(u8, result, "�")) {
+                if (glyph.truncated or width != 1 or result.len == 0 or std.mem.eql(u8, result, "�")) {
                     c.unresolved +|= 1;
                 } else c.fallback +|= 1;
             }
@@ -602,21 +605,21 @@ const FontDecoder = struct {
         return null;
     }
 
-    fn detectCodeWidth(self: *const FontDecoder, remaining: []const u8) usize {
+    fn codeWidth(self: *const FontDecoder, remaining: []const u8) struct { width: usize, truncated: bool = false } {
         // Simple-font codes are one byte even when a producer declares an
         // oversized ToUnicode codespace. Do not consume adjacent glyphs.
-        if (self.simple_font) return 1;
-        if (self.codespace_ranges.len == 0) return self.code_bytes;
+        if (self.simple_font) return .{ .width = 1 };
+        if (self.codespace_ranges.len == 0) return .{ .width = self.code_bytes };
 
         var len: usize = 1;
         while (len <= 4 and len <= remaining.len) : (len += 1) {
             const code = parseRawCode(remaining[0..len]);
             for (self.codespace_ranges) |range| {
-                if (range.len == len and code >= range.lo and code <= range.hi) return len;
+                if (range.len == len and code >= range.lo and code <= range.hi) return .{ .width = len };
             }
         }
 
-        return @min(self.code_bytes, remaining.len);
+        return .{ .width = @min(self.code_bytes, remaining.len), .truncated = self.code_bytes > remaining.len };
     }
 
     fn applyType1BuiltinFallbacks(self: *FontDecoder, alloc: Allocator, font: *const Type1Font) !void {
@@ -39820,13 +39823,28 @@ test "glyph diagnostics count encoded characters before Unicode loss" {
     defer alloc.free(result);
     try std.testing.expectEqualStrings("many", result);
     try std.testing.expectEqual(GlyphMappings{ .direct = 2, .unresolved = 2 }, counts);
+    // Width selection historically decodes an incomplete codespace tail as
+    // a byte. Preserve that text while keeping the missing glyph observable.
+    var ranged = decoder;
+    var ranges = [_]CodeSpaceRange{.{ .lo = 0, .hi = 65535, .len = 2 }};
+    ranged.codespace_ranges = &ranges;
+    var tail_counts = GlyphMappings{};
+    const tail = try ranged.decodeObservedAlloc(alloc, "X", &tail_counts);
+    defer alloc.free(tail);
+    try std.testing.expectEqualStrings("X", tail);
+    try std.testing.expectEqual(GlyphMappings{ .unresolved = 1 }, tail_counts);
 }
 
 test "hybrid xref rejects a cyclic or invalid supplemental offset" {
     const alloc = std.testing.allocator;
     const sample = @embedFile("../testdata/xref-hybrid.pdf");
-    const original = "/XRefStm 820";
-    const cycle = try std.mem.replaceOwned(u8, alloc, sample, original, "/XRefStm 945");
+    const prefix = "/XRefStm ";
+    const start = std.mem.indexOf(u8, sample, prefix).? + prefix.len;
+    const end = std.mem.indexOfPos(u8, sample, start, " ").?;
+    const original = sample[start - prefix.len .. end];
+    const back_edge = try std.fmt.allocPrint(alloc, prefix ++ "{d}", .{try parseStartXref(sample)});
+    defer alloc.free(back_edge);
+    const cycle = try std.mem.replaceOwned(u8, alloc, sample, original, back_edge);
     defer alloc.free(cycle);
     try std.testing.expectError(error.CyclicXref, Reader.init(alloc, cycle));
     const invalid = try std.mem.replaceOwned(u8, alloc, sample, original, "/XRefStm -01");

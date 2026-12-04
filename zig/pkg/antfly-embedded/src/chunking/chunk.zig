@@ -446,9 +446,10 @@ fn putStructJsonValue(alloc: Allocator, object: *std.json.ObjectMap, key: []cons
     try object.put(alloc, owned_key, encoded);
 }
 
-fn provenanceScalarJsonValueAlloc(alloc: Allocator, value: anytype) !std.json.Value {
+fn provenanceFieldJsonValueAlloc(alloc: Allocator, value: anytype) !std.json.Value {
     return switch (@typeInfo(@TypeOf(value))) {
-        .optional => if (value) |item| try provenanceScalarJsonValueAlloc(alloc, item) else .null,
+        .@"struct" => try structJsonValueAlloc(alloc, value),
+        .optional => if (value) |item| try provenanceFieldJsonValueAlloc(alloc, item) else .null,
         .bool => .{ .bool = value },
         .int => .{ .integer = std.math.cast(i64, value) orelse return error.Overflow },
         .float => .{ .float = value },
@@ -476,7 +477,7 @@ fn structJsonValueAlloc(alloc: Allocator, value: anytype) !std.json.Value {
         object.deinit(alloc);
     }
     inline for (info.field_names) |field_name| {
-        const encoded = try provenanceScalarJsonValueAlloc(alloc, @field(value, field_name));
+        const encoded = try provenanceFieldJsonValueAlloc(alloc, @field(value, field_name));
         errdefer freeJsonValue(alloc, encoded);
         const key = try alloc.dupe(u8, field_name);
         errdefer alloc.free(key);
@@ -623,6 +624,7 @@ test "append artifact fields stores unit-local and document-global provenance" {
             .policy = "page",
             .extraction_complete = true,
             .semantic_coverage = "partial",
+            .glyph_mappings = .{ .direct = 4, .fallback = 2, .unresolved = 1 },
             .actual_text_replacements = 1,
             .outside_page_runs = 2,
             .invisible_runs = 3,
@@ -652,6 +654,7 @@ test "append artifact fields stores unit-local and document-global provenance" {
     try std.testing.expectEqualStrings("pdf_text", format_provenance.get("extraction_method").?.string);
     try std.testing.expectEqual(@as(f64, 0.94), provenance.get("confidence").?.float);
     try std.testing.expectEqual(@as(f64, 0.94), format_provenance.get("confidence").?.float);
+    try std.testing.expectEqual(@as(i64, 1), provenance.get("native_text_diagnostics").?.object.get("glyph_mappings").?.object.get("unresolved").?.integer);
     try std.testing.expectEqualStrings("page", provenance.get("native_text_diagnostics").?.object.get("policy").?.string);
     try std.testing.expectEqual(@as(i64, 2), format_provenance.get("native_text_diagnostics").?.object.get("outside_page_runs").?.integer);
     try std.testing.expectEqual(@as(i64, 5), provenance.get("native_text_quality").?.object.get("trimmed_len").?.integer);
