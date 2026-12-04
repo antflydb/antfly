@@ -63,7 +63,8 @@ int main(int argc, char **argv) {
       cuModuleGetFunction(&candidate, cand,
                           "antfly_paged_attention_f16_q2_f32"))
     return 6;
-  CUfunction scores_kernel, local_scores_kernel, values_kernel;
+  CUfunction scores_kernel, local_scores_kernel, values_kernel,
+      wide_values_kernel;
   float *weights = nullptr;
   constexpr size_t scratch_bytes = 32U << 20;
   if (two_pass) {
@@ -75,6 +76,9 @@ int main(int argc, char **argv) {
     if (page16 &&
         cuModuleGetFunction(&local_scores_kernel, cand,
                             "antfly_paged_weights_f16_hd256_page16_q2_f32"))
+      return 6;
+    if (cuModuleGetFunction(&wide_values_kernel, cand,
+                            "antfly_paged_values_f16_q4_c256_f32"))
       return 6;
     CK(cudaMalloc(&weights, scratch_bytes));
   }
@@ -137,13 +141,18 @@ int main(int argc, char **argv) {
             for (unsigned offset = 0; offset < n;) {
               unsigned count = std::min<size_t>(n - offset, scratch_rows);
               const size_t index = size_t(offset) * h * d;
+              const unsigned value_rows = count >= 128 ? 4 : 8;
+              const unsigned value_columns = count >= 128 ? 256 : 128;
+              const unsigned value_blocks =
+                  ((count + value_rows - 1) / value_rows) * h *
+                  (d / value_columns);
               if (launch(page16 && d == 256 ? local_scores_kernel
                                             : scores_kernel,
                          ((count + 1) / 2) * h, 128, 0,
                          ARGS(weights, qg + index, count,
                               query_origin + offset)) != CUDA_SUCCESS ||
-                  launch(values_kernel, ((count + 7) / 8) * h * (d / 128), 64,
-                         0,
+                  launch(count >= 128 ? wide_values_kernel : values_kernel,
+                         value_blocks, 64, 0,
                          ARGS(out + index, weights, count,
                               query_origin + offset)) != CUDA_SUCCESS)
                 return 7;

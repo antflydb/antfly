@@ -2720,6 +2720,7 @@ pub const KernelModule = struct {
     paged_weights_f16_q2_f32: driver_mod.CUfunction = null,
     paged_weights_f16_hd256_page16_q2_f32: driver_mod.CUfunction = null,
     paged_values_f16_q8_c128_f32: driver_mod.CUfunction = null,
+    paged_values_f16_q4_c256_f32: driver_mod.CUfunction = null,
     paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
@@ -3038,6 +3039,7 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or
             std.mem.eql(u8, field, "paged_weights_f16_hd256_page16_q2_f32") or
             std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32") or
+            std.mem.eql(u8, field, "paged_values_f16_q4_c256_f32") or
             std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
@@ -10506,7 +10508,11 @@ pub const KernelModule = struct {
                     ctx.noteKernelLaunch();
                     arguments.q = r.prefill_weight_scratch.ptr;
                     arguments.dst = r.dst.ptr + byte_offset;
-                    try ctx.launchKernel(self.paged_values_f16_q8_c128_f32.?, try toU32(((rows + 7) / 8) * r.num_heads * (r.head_dim / 128)), 1, 1, 64, 1, 1, 0, ctx.stream, &params, null);
+                    const wide_values = if (rows >= 128) self.paged_values_f16_q4_c256_f32 else null;
+                    const value_rows: usize = if (wide_values != null) 4 else 8;
+                    const value_columns: usize = if (wide_values != null) 256 else 128;
+                    const value_blocks = ((rows + value_rows - 1) / value_rows) * r.num_heads * (r.head_dim / value_columns);
+                    try ctx.launchKernel(wide_values orelse self.paged_values_f16_q8_c128_f32.?, try toU32(value_blocks), 1, 1, 64, 1, 1, 0, ctx.stream, &params, null);
                     ctx.noteKernelLaunch();
                     offset += rows;
                 }

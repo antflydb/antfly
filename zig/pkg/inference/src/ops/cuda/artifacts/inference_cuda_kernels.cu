@@ -2719,17 +2719,23 @@ extern "C" __global__ void antfly_paged_weights_f16_hd256_page16_q2_f32(ANTFLY_C
                                          physical_token_capacity);
 }
 
-extern "C" __global__ void antfly_paged_values_f16_q8_c128_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
-    const unsigned tiles = head_dim / 128;
-    const unsigned column = blockIdx.x % tiles * 128 + 2 * threadIdx.x;
+template <unsigned QueryRows, unsigned ColumnPairs>
+static __device__ __forceinline__ void paged_values_f16_f32(
+    float *dst, const float *q, const unsigned char *v, const unsigned *block_table, unsigned q_seq_len,
+    unsigned kv_seq_len, unsigned num_heads, unsigned num_kv_heads, unsigned head_dim,
+    unsigned query_position_offset, unsigned kv_position_offset, unsigned sliding_window,
+    unsigned value_row_bytes, unsigned block_count, unsigned page_size_tokens, unsigned physical_token_capacity) {
+    constexpr unsigned tile_columns = 64 * ColumnPairs * 2;
+    const unsigned tiles = head_dim / tile_columns;
+    const unsigned column = blockIdx.x % tiles * tile_columns + 2 * ColumnPairs * threadIdx.x;
     const unsigned head = blockIdx.x / tiles % num_heads;
-    const unsigned first = blockIdx.x / tiles / num_heads * 8;
+    const unsigned first = blockIdx.x / tiles / num_heads * QueryRows;
     const unsigned kv_head = head / (num_heads / num_kv_heads);
     const unsigned lane = threadIdx.x % 32;
-    unsigned begin[8], end[8];
-    float2 acc[8] = {};
+    unsigned begin[QueryRows], end[QueryRows];
+    float2 acc[QueryRows][ColumnPairs] = {};
 #pragma unroll
-    for (unsigned r = 0; r < 8; ++r) {
+    for (unsigned r = 0; r < QueryRows; ++r) {
         unsigned lo = 0, hi = 0;
         const unsigned pos = query_position_offset + first + r;
         if (first + r < q_seq_len && pos >= kv_position_offset) {
@@ -2739,33 +2745,39 @@ extern "C" __global__ void antfly_paged_values_f16_q8_c128_f32(ANTFLY_CUDA_PAGED
         begin[r] = lo;
         end[r] = hi;
     }
-    const unsigned stop = end[min(7u, q_seq_len - first - 1)];
+    const unsigned stop = end[min(QueryRows - 1, q_seq_len - first - 1)];
     for (unsigned base = begin[0]; base < stop; base += 32) {
         const unsigned key = base + lane;
         const unsigned physical = key < stop
                                       ? termite_tq_physical_token(key, block_table, block_count,
                                                                   page_size_tokens, physical_token_capacity)
                                       : ~0u;
-        float local[8];
+        float local[QueryRows];
 #pragma unroll
-        for (unsigned r = 0; r < 8; ++r) {
+        for (unsigned r = 0; r < QueryRows; ++r) {
             const size_t row = (size_t)(first + r) * num_heads + head;
             local[r] = key >= begin[r] && key < end[r] ? q[row * (kv_seq_len + 1) + key] : 0;
         }
-        if (first + 7 < q_seq_len && base >= begin[7] && base + 32 <= end[0]) {
+        if (first + QueryRows - 1 < q_seq_len && base >= begin[QueryRows - 1] && base + 32 <= end[0]) {
             for (unsigned t = 0; t < 32; ++t) {
                 const unsigned row = __shfl_sync(~0u, physical, t);
                 if (row == ~0u)
                     continue;
-                const float2 x =
-                    __half22float2(*(const half2 *)(((const half *)(v + (size_t)row * value_row_bytes)) +
-                                                    kv_head * head_dim + column));
+                const half2 *values = (const half2 *)(((const half *)(v + (size_t)row * value_row_bytes)) +
+                                                      kv_head * head_dim + column);
+                float2 pairs[ColumnPairs];
 #pragma unroll
-                for (unsigned r = 0; r < 8; ++r) {
+                for (unsigned c = 0; c < ColumnPairs; ++c)
+                    pairs[c] = __half22float2(values[c]);
+#pragma unroll
+                for (unsigned r = 0; r < QueryRows; ++r) {
                     const float w = __shfl_sync(~0u, local[r], t);
                     {
-                        acc[r].x = __fmaf_rn(w, x.x, acc[r].x);
-                        acc[r].y = __fmaf_rn(w, x.y, acc[r].y);
+#pragma unroll
+                        for (unsigned c = 0; c < ColumnPairs; ++c) {
+                            acc[r][c].x = __fmaf_rn(w, pairs[c].x, acc[r][c].x);
+                            acc[r][c].y = __fmaf_rn(w, pairs[c].y, acc[r][c].y);
+                        }
                     }
                 }
             }
@@ -2774,29 +2786,51 @@ extern "C" __global__ void antfly_paged_values_f16_q8_c128_f32(ANTFLY_CUDA_PAGED
                 const unsigned row = __shfl_sync(~0u, physical, t);
                 if (row == ~0u)
                     continue;
-                const float2 x =
-                    __half22float2(*(const half2 *)(((const half *)(v + (size_t)row * value_row_bytes)) +
-                                                    kv_head * head_dim + column));
+                const half2 *values = (const half2 *)(((const half *)(v + (size_t)row * value_row_bytes)) +
+                                                      kv_head * head_dim + column);
+                float2 pairs[ColumnPairs];
 #pragma unroll
-                for (unsigned r = 0; r < 8; ++r) {
+                for (unsigned c = 0; c < ColumnPairs; ++c)
+                    pairs[c] = __half22float2(values[c]);
+#pragma unroll
+                for (unsigned r = 0; r < QueryRows; ++r) {
                     const float w = __shfl_sync(~0u, local[r], t);
                     if (base + t >= begin[r] && base + t < end[r]) {
-                        acc[r].x = __fmaf_rn(w, x.x, acc[r].x);
-                        acc[r].y = __fmaf_rn(w, x.y, acc[r].y);
+#pragma unroll
+                        for (unsigned c = 0; c < ColumnPairs; ++c) {
+                            acc[r][c].x = __fmaf_rn(w, pairs[c].x, acc[r][c].x);
+                            acc[r][c].y = __fmaf_rn(w, pairs[c].y, acc[r][c].y);
+                        }
                     }
                 }
             }
         }
     }
 #pragma unroll
-    for (unsigned r = 0; r < 8; ++r) {
+    for (unsigned r = 0; r < QueryRows; ++r) {
         if (first + r >= q_seq_len)
             break;
         const size_t row = (size_t)(first + r) * num_heads + head;
         const float denom = q[row * (kv_seq_len + 1) + kv_seq_len];
-        dst[row * head_dim + column] = denom > 0 ? acc[r].x / denom : 0;
-        dst[row * head_dim + column + 1] = denom > 0 ? acc[r].y / denom : 0;
+#pragma unroll
+        for (unsigned c = 0; c < ColumnPairs; ++c) {
+            float *pair = dst + row * head_dim + column + 2 * c;
+            pair[0] = denom > 0 ? acc[r][c].x / denom : 0;
+            pair[1] = denom > 0 ? acc[r][c].y / denom : 0;
+        }
     }
+}
+
+extern "C" __global__ void antfly_paged_values_f16_q8_c128_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    paged_values_f16_f32<8, 1>(dst, q, v, block_table, q_seq_len, kv_seq_len, num_heads, num_kv_heads,
+                                head_dim, query_position_offset, kv_position_offset, sliding_window,
+                                value_row_bytes, block_count, page_size_tokens, physical_token_capacity);
+}
+
+extern "C" __global__ void antfly_paged_values_f16_q4_c256_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    paged_values_f16_f32<4, 2>(dst, q, v, block_table, q_seq_len, kv_seq_len, num_heads, num_kv_heads,
+                                head_dim, query_position_offset, kv_position_offset, sliding_window,
+                                value_row_bytes, block_count, page_size_tokens, physical_token_capacity);
 }
 
 #endif

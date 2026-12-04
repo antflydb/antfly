@@ -1,0 +1,15 @@
+case,profile,prefill_ms,first_difference_from_frozen,first_difference_from_pinned
+870,870-exact-blas-grouped-blas-grouped-0,416,0,52
+870,870-exact-blas-grouped-lt-1,397,17,17
+870,870-exact-lt-lt-0,397,52,0
+870,870-exact-lt-lt-1,392,52,0
+870,870-fast-blas-grouped-blas-grouped-0,286,17,17
+870,870-fast-blas-grouped-lt-1,252,17,17
+870,870-fast-lt-lt-0,250,52,0
+870,870-fast-lt-lt-1,254,52,0
+870,870-exact-down-flash,271,52,0
+870,870-exact-down-full-f32,277,71,52
+870,870-exact-down-native,407,52,0
+870,870-exact-gate-flash,370,45,45
+870,870-exact-gate-full-f32,394,52,0
+870,870-exact-gate-native,521,52,0
