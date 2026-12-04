@@ -282,9 +282,19 @@ pub fn encodeProjectedImages(
     projector: *ProjectorStore,
     images: []const []const u8,
 ) !ProjectedImages {
+    return encodeProjectedImagesWithResample(cb, allocator, projector, images, null);
+}
+
+pub fn encodeProjectedImagesWithResample(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    projector: *ProjectorStore,
+    images: []const []const u8,
+    resample: ?image.Resample,
+) !ProjectedImages {
     var weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
     defer weights.deinit();
-    return encodeProjectedImagesWithWeights(cb, allocator, &weights, images);
+    return encodeProjectedImagesWithWeights(cb, allocator, &weights, images, resample);
 }
 
 /// Project GGUF images without exporting features to the host. Geometry cohorts
@@ -1949,7 +1959,7 @@ pub fn encodeProjectedImagesFromStore(
 ) !ProjectedImages {
     var weights = ProjectorWeights.init(cb, allocator, gguf, null);
     defer weights.deinit();
-    return encodeProjectedImagesWithWeights(cb, allocator, &weights, images);
+    return encodeProjectedImagesWithWeights(cb, allocator, &weights, images, null);
 }
 
 fn encodeProjectedImagesWithWeights(
@@ -1957,6 +1967,7 @@ fn encodeProjectedImagesWithWeights(
     allocator: std.mem.Allocator,
     store: *ProjectorWeights,
     images: []const []const u8,
+    resample: ?image.Resample,
 ) !ProjectedImages {
     const cfg = try parseConfig(&store.gguf.?.parsed);
 
@@ -1977,7 +1988,7 @@ fn encodeProjectedImagesWithWeights(
             try cb.checkExecutionControl();
             const decoded = try image.decode(allocator, bytes);
             defer decoded.deinit(allocator);
-            item.* = try prepareImageView(allocator, store, cfg, .{ .data = decoded.data, .width = decoded.width, .height = decoded.height, .format = .rgb8 });
+            item.* = try prepareImageViewWithResample(allocator, store, cfg, .{ .data = decoded.data, .width = decoded.width, .height = decoded.height, .format = .rgb8 }, resample);
             initialized += 1;
         }
         var projected = try encodePreparedImagesWithWeights(cb, allocator, store, cfg, prepared[0..initialized], .{});
@@ -3827,7 +3838,11 @@ pub const PreparedImage = struct {
 };
 
 fn prepareImageView(allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, decoded: image.ImageU8) !PreparedImage {
-    const resample: image.Resample = if (store.gguf == null or (store.cb.kind() == .cuda and cfg.patch_size == 16 and !cfg.direct_unified and
+    return prepareImageViewWithResample(allocator, store, cfg, decoded, null);
+}
+
+fn prepareImageViewWithResample(allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, decoded: image.ImageU8, specified: ?image.Resample) !PreparedImage {
+    const resample: image.Resample = specified orelse if (store.gguf == null or (store.cb.kind() == .cuda and cfg.patch_size == 16 and !cfg.direct_unified and
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_IMAGE_BICUBIC", false))) .torchvision_bicubic else .bilinear;
     return prepareImageViewAtGeometry(allocator, store, cfg, decoded, targetGeometry(cfg, decoded.width, decoded.height), resample);
 }

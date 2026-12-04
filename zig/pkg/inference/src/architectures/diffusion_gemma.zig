@@ -1119,6 +1119,10 @@ fn compareAttentionValues(cb: *const ops.ComputeBackend, result: CT, reference: 
     const allocator = std.testing.allocator;
     const data = try cb.toFloat32(result, allocator);
     defer allocator.free(data);
+    return compareReferenceValues(cb, data, reference, name, max_relative_l2);
+}
+
+fn compareReferenceValues(cb: *const ops.ComputeBackend, data: []const f32, reference: []const f32, name: []const u8, max_relative_l2: f64) !void {
     try std.testing.expectEqual(reference.len, data.len);
     var delta: f64 = 0;
     var norm: f64 = 0;
@@ -1639,4 +1643,30 @@ fn compareCommittedBlocks(cb: *const ops.ComputeBackend, fixture: []const u8) !v
 test "DiffusionGemma real text request refines two blocks and commits the first into every layer" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMMITTED_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareCommittedBlocks);
+}
+
+test "DiffusionGemma vision projector matches checkpoint image embeddings" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_REFERENCE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareVisionProjection);
+}
+
+fn compareVisionProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const env = @import("antfly_platform").env;
+    const projector = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.MissingCheckpoint;
+    const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE") orelse return error.MissingCheckpoint;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 << 20));
+    defer allocator.free(bytes);
+    const vision = @import("gemma4_projector.zig");
+    const store = try vision.ProjectorStore.open(allocator, projector);
+    defer store.close();
+    var projected = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{bytes}, .torchvision_bicubic);
+    defer projected.deinit();
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    var expected = try reader.readTensor("embeddings");
+    defer expected.deinit();
+    try std.testing.expectEqual(@as(usize, 1), projected.tokens_per_image.len);
+    try std.testing.expectEqualSlices(i64, &.{ @intCast(projected.tokens_per_image[0]), @intCast(projected.hidden_size) }, expected.shape);
+    try compareReferenceValues(cb, projected.embeddings, expected.asFloat32(), "image_embeddings", 0.03);
 }
