@@ -20,10 +20,10 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 from PIL import Image, ImageOps
 

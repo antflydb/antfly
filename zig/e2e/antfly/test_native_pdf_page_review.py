@@ -313,6 +313,7 @@ def test_native_partial_review_search_correction_withdrawal(
                         "-F",
                         "heliotrope",
                     ],
+                    check=False,
                     capture_output=True,
                     timeout=30,
                     text=True,

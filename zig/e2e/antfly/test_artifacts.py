@@ -582,7 +582,6 @@ def test_generator_repairs_only_corroborated_completed_crops(
         images = [part for part in parts if part["type"] == "media"]
         assert len(images) == 1 and images[0]["mime_type"] == "image/png"
         assert base64.b64decode(images[0]["data"]).startswith(b"\x89PNG")
-    assert manifest["ocr_failed_page_numbers"] == ([] if complete else [1]), manifest
     response = stateful_api.post(
         f"/tables/{table}/query",
         {
@@ -598,6 +597,10 @@ def test_generator_repairs_only_corroborated_completed_crops(
         },
     )
     unit = response["responses"][0]["hits"]["hits"][0]["_source"]
+    assert manifest["ocr_failed_page_numbers"] == ([] if complete else [1]), (
+        unit["text"],
+        unit["provenance"].get("extraction_warning"),
+    )
     assert "INVENTED" not in unit["text"]
     if partial:
         assert "region_recovery=partial" in unit["provenance"]["extraction_warning"]
@@ -606,6 +609,7 @@ def test_generator_repairs_only_corroborated_completed_crops(
             for r in unit["provenance"]["text_regions"]
         )
     if complete:
+        assert unit["text"].splitlines() == [reading, reading]
         assert unit["provenance"]["reader_revision"] == "b" * 40
         assert unit["provenance"]["method"] == "ocr_text_regions"
 

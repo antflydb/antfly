@@ -25798,7 +25798,7 @@ fn recoverTruncatedPdfPage(
             continue;
         }
         if (generator and document_extraction_mod.hasMeaningfulOcrContent(line)) {
-            if (recovery.uniqueSourceSpan(unit.text, line)) |span| {
+            if (try recovery.uniqueSourceSpan(work, unit.text, line)) |span| {
                 const candidate = document_extraction_mod.TextRegion{ .span = span, .bbox = source_box };
                 for (unit.text_regions) |prior| {
                     if (recovery.conflictsWithRegion(candidate, prior)) {

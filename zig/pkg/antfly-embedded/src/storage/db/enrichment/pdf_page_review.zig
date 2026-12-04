@@ -40,18 +40,19 @@ pub fn validate(r: Review) !void {
         if (fragment.bbox[0] >= fragment.bbox[2] or fragment.bbox[1] >= fragment.bbox[3]) return error.InvalidArtifactSeed;
     }
 }
-fn pageBox(display: [4]f64, page: [4]f64, rotation: i32) ![4]f64 {
+pub fn pageBox(display: [4]f64, page: [4]f64, rotation: i32) ?[4]f64 {
     const l, const t, const r, const b = display;
     const normalized: [4]f64 = switch (@mod(rotation, 360)) {
         0 => .{ l, 1 - b, r, 1 - t },
         90 => .{ t, l, b, r },
         180 => .{ 1 - r, t, 1 - l, b },
         270 => .{ 1 - b, 1 - r, 1 - t, 1 - l },
-        else => return error.InvalidDocumentExtractionState,
+        else => return null,
     };
     const x, const y, const x1, const y1 = page;
-    if (!(x < x1 and y < y1)) return error.InvalidDocumentExtractionState;
-    return .{ x + normalized[0] * (x1 - x), y + normalized[1] * (y1 - y), x + normalized[2] * (x1 - x), y + normalized[3] * (y1 - y) };
+    const result: [4]f64 = .{ x + normalized[0] * (x1 - x), y + normalized[1] * (y1 - y), x + normalized[2] * (x1 - x), y + normalized[3] * (y1 - y) };
+    for (result) |v| if (!std.math.isFinite(v)) return null;
+    return if (result[0] < result[2] and result[1] < result[3]) result else null;
 }
 
 /// The caller owns the unit through an arena. Its previous allocations are
@@ -80,7 +81,7 @@ pub fn apply(a: Allocator, r: Review, generation: u64, unit: *extraction.Unit) !
         if (text.items.len != 0) text.appendAssumeCapacity('\n');
         const start: u32 = @intCast(text.items.len);
         text.appendSliceAssumeCapacity(fragment.text);
-        regions.appendAssumeCapacity(.{ .span = .{ start, @intCast(text.items.len) }, .bbox = try pageBox(fragment.bbox, unit.page_bbox orelse return error.InvalidDocumentExtractionState, unit.page_rotation orelse 0) });
+        regions.appendAssumeCapacity(.{ .span = .{ start, @intCast(text.items.len) }, .bbox = pageBox(fragment.bbox, unit.page_bbox orelse return error.InvalidDocumentExtractionState, unit.page_rotation orelse 0) orelse return error.InvalidDocumentExtractionState });
     }
     unit.text = text.items;
     unit.text_regions = regions.items;
@@ -91,6 +92,8 @@ test "partial PDF review replaces and withdraws only the reviewed suffix" {
     const a = std.testing.allocator;
     var r = Review{ .pdf_sha256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", .reviewer = "reviewer", .fragments = &.{.{ .text = "été", .bbox = .{ 0, 0, 0.25, 0.5 } }} };
     try validate(r);
+    try std.testing.expect(pageBox(r.fragments[0].bbox, .{ 0, 0, 50, 100 }, 45) == null);
+    try std.testing.expect(pageBox(r.fragments[0].bbox, .{ 0, 10, 50, 10 }, 0) == null);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var unit: extraction.Unit = .{ .text = @constCast("native"), .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .method = @constCast("source"), .extraction_status = @constCast("failed_ocr"), .page_number = 1, .page_bbox = .{ 10, 20, 110, 220 }, .page_rotation = 90 };
