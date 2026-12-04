@@ -270,3 +270,31 @@ The default-budget CUDA development CLI decoded both original MP4 files. For eac
 The pinned fork's diffusion visual server visualizes the successive text canvases. Its request driver accepts a text prompt and provides no image, video or projector argument. This leaves the comparable multimodal fork latency unmeasured.
 
 The original BF16 Transformers vision tower on Glowworm (PyTorch 2.14.1+cu130) differed from its CPU output by relative L2 0.051130 for the invoice and 0.076631 for the forward clip. Both devices rendered identical video prompt IDs. Against these CUDA reference embeddings, native CUDA measured 0.088870 for the invoice and 0.104672 for the clip. Both exceed the 0.03 qualification threshold. The capture scripts accept `--device cuda:0` to reproduce the GPU references and default to CPU for the frozen fixtures.
+
+### Serial M4 Max development CLI generation
+
+The 36 GiB M4 Max ran the complete BF16 model and projector against the same text, invoice and clips as Glowworm. The invoice and both videos matched every CUDA prompt and committed output ID. The Metal and CUDA clips both used the checkpoint processor’s 307-ID sequence, including timestamps. The largest peak physical footprint reported by macOS time was 30.43 GB. The CLI also records peak RSS. GPU-backed and compressed allocations make these two process metrics differ. Each cell below represents one fresh process. [Media timing receipts and token digests](diffusiongemma-bf16-native-media-cli.csv)
+
+| Input | Verified public output | Passes | First visible text (s) | Total (s) | Peak RSS (GB) | Peak physical footprint (GB) |
+|---|---|---:|---:|---:|---:|---:|
+| Text | Paris | 2 | 148.397 | 148.398 | 10.76 | 29.77 |
+| Invoice | The invoice number is 12345. | 2 | 156.640 | 156.640 | 11.90 | 30.40 |
+| Forward video | Red, Yellow, Green, Blue | 3 | 312.318 | 312.324 | 12.44 | 30.23 |
+| Reversed video | Blue, Green, Yellow, Red | 3 | 229.682 | 229.685 | 12.10 | 30.43 |
+
+### Request cancellation and output limit on CUDA
+
+A checkpoint-backed CUDA test cancelled a two-block request through its execution control after its sink received the first committed 256-token block. Generation returned `Cancelled`, with exactly one callback and the prompt length retained in every encoder layer cache. A fresh request shared the same loaded model and seed and set the output limit to one token. It reached the length stop, made one callback and reproduced the first ID of the cancelled request. Both requests used a two-pass refinement cap with EOS disabled so their completion boundaries were deterministic. This exercises the native request API. HTTP disconnect handling remains unverified.
+
+### Resident BF16 expert execution
+
+A PyTorch CUDA diagnostic ran the original BF16 gate/up and down weights with real router memberships, scales and input activations from layers 0 and 5. Each paired run compared per-expert matrix multiplies with batched multiplies grouped by the next power of two in selected row count. Both paths rounded the weighted outputs and accumulated them in expert order. Seven interleaved timings per path used CUDA events. Weights, group indices and padded batch schedules were already on the device. The measure excludes grouping and loading costs.
+
+| Fixture | Per-expert / batched median (ms) | Batched relative L2 against checkpoint |
+|---|---:|---:|
+| Layer 0, encoder | 3.753 / 2.275 | 0.004402 |
+| Layer 5, encoder | 6.212 / 4.718 | 0.004228 |
+| Layer 0, decoder | 13.969 / 9.869 | 0.004153 |
+| Layer 5, decoder | 13.889 / 9.602 | 0.004172 |
+
+Batching changed individual BF16 results. Decoder relative L2 against the per-expert run was 0.001628 at layer 0 and 0.001404 at layer 5. Whole-model generation and reference checks are required before adopting this schedule.

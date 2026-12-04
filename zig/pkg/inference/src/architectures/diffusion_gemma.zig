@@ -1739,6 +1739,65 @@ test "DiffusionGemma real text request refines two blocks and commits the first 
     try checkOnDevice(fixture, compareCommittedBlocks);
 }
 
+fn checkCancelledThenLimitedRequest(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const diffusion = @import("../pipelines/block_diffusion.zig");
+    const allocator = std.testing.allocator;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const gguf = try stores.GgufStore.initAbsolute(allocator, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const weights = try TextModel.loadGguf(cb, allocator, gguf.tensorStore());
+    defer weights.deinit(cb);
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    var prompt = try reader.readTensor("prompt_ids");
+    defer prompt.deinit();
+    const Capture = struct {
+        first: ?u32 = null,
+        count: usize = 0,
+        callbacks: usize = 0,
+
+        fn publish(ctx: *anyopaque, ids: []const u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ids.len == 0) return error.EmptyCommit;
+            if (self.first == null) self.first = ids[0];
+            self.count += ids.len;
+            self.callbacks += 1;
+        }
+
+        fn cancelled(ctx: ?*anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.callbacks > 0;
+        }
+    };
+
+    var cancelled = Capture{};
+    const control = Control{ .cancellation = .{ .ptr = &cancelled, .is_cancelled_fn = Capture.cancelled } };
+    {
+        var request = try diffusion.TextRequest.init(allocator, cb, &weights, prompt.asInt64(), 17, .{ .context = &cancelled, .publish = Capture.publish, .control = &control });
+        defer request.deinit();
+        try std.testing.expectError(error.Cancelled, diffusion.generate(&request, 512, &.{}, .{ .max_steps = 2 }));
+        try std.testing.expectEqual(@as(usize, 256), cancelled.count);
+        try std.testing.expectEqual(@as(usize, 1), cancelled.callbacks);
+        for (request.cache) |layer| try std.testing.expectEqual(prompt.asInt64().len, layer.positions);
+    }
+    var limited = Capture{};
+    var retry = try diffusion.TextRequest.init(allocator, cb, &weights, prompt.asInt64(), 17, .{ .context = &limited, .publish = Capture.publish });
+    defer retry.deinit();
+    const result = try diffusion.generate(&retry, 1, &.{}, .{ .max_steps = 2 });
+    try std.testing.expectEqual(.length, result.reason);
+    try std.testing.expectEqual(@as(usize, 1), result.emitted_tokens);
+    try std.testing.expectEqual(@as(usize, 1), limited.count);
+    try std.testing.expectEqual(@as(usize, 1), limited.callbacks);
+    try std.testing.expectEqual(cancelled.first.?, limited.first.?);
+    for (retry.cache) |layer| try std.testing.expectEqual(prompt.asInt64().len, layer.positions);
+}
+
+test "DiffusionGemma real cancellation after publication and bounded retry share loaded weights" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMMITTED_FIXTURE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, checkCancelledThenLimitedRequest);
+}
+
 test "DiffusionGemma vision projector matches checkpoint image embeddings" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_REFERENCE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareVisionProjection);
