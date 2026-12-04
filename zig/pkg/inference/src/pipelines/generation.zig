@@ -1059,7 +1059,7 @@ const gemma4_final_channel_prompt_suffix = "<|channel>final\n<channel|>";
 /// Canonical Gemma 4 has ordinary public answer text and an optional thought
 /// block. Older caller-supplied final-channel prompts retain their legacy
 /// fail-closed projection; only recognized canonical continuations opt in.
-fn canonicalGemma4Prompt(prompt: []const u8) ?bool {
+pub fn canonicalGemma4Prompt(prompt: []const u8) ?bool {
     const trimmed = std.mem.trimEnd(u8, prompt, &std.ascii.whitespace);
     if (std.mem.endsWith(u8, trimmed, "<|channel>thought")) return true;
     if (std.mem.endsWith(u8, trimmed, "<|turn>model") or

@@ -164,6 +164,59 @@ pub const Generation = struct {
     reason: enum { length, eos } = .length,
 };
 
+pub const TextMemoryPlan = struct {
+    host_weights: usize,
+    backend_weights: usize,
+    request: @import("../runtime/tier/memory.zig").Estimate,
+};
+
+/// The encoder holds its previous and pending KV until an entire block succeeds.
+/// Darwin performs positional reads of expert slices. The other GGUF payloads
+/// may remain mapped for the request's lifetime.
+pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
+    const file = store.ggufFile() orelse return error.InvalidCheckpoint;
+    var dense: usize = 0;
+    var largest_upload: usize = 0;
+    var expert: usize = 0;
+    var streamed_bytes: usize = 0;
+    var vocab: usize = 0;
+    for (file.tensors) |t| {
+        var size: usize = @sizeOf(f32);
+        for (t.dimensions) |d| size = try std.math.mul(usize, size, std.math.cast(usize, d) orelse return error.InvalidTensorShape);
+        if (std.mem.endsWith(u8, t.name, "_exps.weight")) {
+            if (t.dimensions.len != 3 or t.dimensions[2] == 0) return error.InvalidTensorShape;
+            if (store.metalGgufDescriptor() != null and
+                (std.mem.endsWith(u8, t.name, ".ffn_gate_up_exps.weight") or std.mem.endsWith(u8, t.name, ".ffn_down_exps.weight")))
+            {
+                const bytes = @import("../gguf/tensor_types.zig").byteLen(t.tensor_type, t.dimensions) orelse return error.InvalidTensorShape;
+                streamed_bytes = try std.math.add(usize, streamed_bytes, std.math.cast(usize, bytes) orelse return error.InvalidTensorShape);
+            }
+            expert = @max(expert, size / @as(usize, @intCast(t.dimensions[2])));
+        } else {
+            dense = try std.math.add(usize, dense, size);
+            largest_upload = @max(largest_upload, size);
+        }
+        if (std.mem.eql(u8, t.name, "token_embd.weight") and t.dimensions.len == 2) vocab = @intCast(t.dimensions[1]);
+    }
+    if (vocab == 0) return error.InvalidCheckpoint;
+    // The encoder transaction holds old and pending K/V. Use the entire prefix
+    // for each layer, including sliding layers, to bound both copies.
+    const context = try std.math.add(usize, prompt_tokens, aligned_output);
+    var kv: usize = 0;
+    for (0..cfg.num_hidden_layers) |layer| kv +|= context *| 16 *| cfg.effectiveKVHeadsForLayer(layer) *| cfg.effectiveHeadDimForLayer(layer);
+    const rows = @max(prompt_tokens, canvas_length);
+    const scores = rows *| context *| cfg.num_attention_heads *| 4;
+    const logits = canvas_length *| vocab *| 4;
+    const scratch = 4 *| logits +| 4 *| scores +| 3 *| expert +| rows *| 64 *| @max(cfg.hidden_size, cfg.intermediateSize(0));
+    const host_scratch = largest_upload +| logits *| 2 +| 2 *| expert;
+    const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
+    return .{
+        .host_weights = try std.math.sub(usize, bytes.len, streamed_bytes),
+        .backend_weights = dense,
+        .request = .{ .prompt_tokens = prompt_tokens, .retained_tokens = context, .kv_tier = .backend, .kv_bytes = kv, .scratch_tier = .backend, .scratch_bytes = scratch, .host_metadata_bytes = host_scratch },
+    };
+}
+
 /// Request-local state for the checkpoint-backed text decoder. The model
 /// and prompt outlive the request. The sink receives finalized IDs.
 pub const TextRequest = struct {

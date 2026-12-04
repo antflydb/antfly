@@ -326,6 +326,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return error.WarmInferenceServerUnavailable;
     }
 
+    if (try selectsDiffusionGemma(allocator, opts.model_dir)) return runDiffusionText(allocator, io, opts);
+
     var preflight_draft_gpt_config: ?gpt_mod.Config = null;
     const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal and opts.speculation_policy == .auto) blk: {
         const draft_model_dir = opts.draft_model orelse break :blk null;
@@ -8162,6 +8164,205 @@ const ModelLoadBudget = struct {
 
 fn loadWeightTier(backend: backends.BackendType) runtime.tier.memory.ResidencyTier {
     return if (backend.usesGpuHostedSession()) .backend else .host;
+}
+
+fn selectsDiffusionGemma(allocator: std.mem.Allocator, path: []const u8) !bool {
+    // Use the same weight selection as the loader when an export contains
+    // both a GGUF and safetensors, or a separate vision projector.
+    var listing: ?manifest_mod.ModelManifest = null;
+    defer if (listing) |*manifest| manifest.deinit();
+    const gguf_path = if (std.mem.endsWith(u8, path, ".gguf")) path else blk: {
+        listing = manifest_mod.loadListingFromDir(allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        if (!listing.?.usesGgufWeights()) return false;
+        break :blk listing.?.gguf_path orelse return false;
+    };
+    var region = c_file.MmapRegion.init(allocator, gguf_path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    region.preserveFileCacheOnDeinit();
+    defer region.deinit();
+    const arch = @import("gguf/format.zig").readArchitectureFromPrefix(region.data) orelse return false;
+    return std.mem.eql(u8, arch, "diffusion-gemma");
+}
+
+fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    const pipeline = @import("pipelines/block_diffusion.zig");
+    if (opts.image_count != 0 or opts.video_path != null or opts.audio_count != 0) return error.UnsupportedDiffusionModality;
+    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or
+        opts.cache_dtype != null or opts.a4b_options_explicit or opts.kernel_jit_options_explicit or
+        opts.temperature != 0 or opts.top_p != 0 or opts.top_k != 0 or opts.repetition_penalty != 1) return error.UnsupportedDiffusionOption;
+    const backend: backends.BackendType = switch (opts.backend) {
+        .cuda => .cuda,
+        .metal => .metal,
+        .auto => if (build_options.enable_cuda) .cuda else if (build_options.enable_metal) .metal else return error.UnsupportedBackend,
+        else => return error.UnsupportedBackend,
+    };
+    const start = platform.time.monotonicNs();
+    const selection = try @import("registry/model_selection.zig").fromDirectory(allocator, io, opts.model_dir);
+    var construction = try @import("models/session_loader.zig").ComponentConstruction.init(allocator, io, selection, null, null);
+    defer construction.deinit();
+    const path = try construction.artifacts().constructionPath(opts.model_dir);
+    defer allocator.free(path);
+    var manifest = try manifest_mod.loadFromDir(allocator, path);
+    defer manifest.deinit();
+    const artifact_path = manifest.gguf_path orelse return error.MissingCheckpoint;
+    try construction.verifyPath(artifact_path);
+    const loader = @import("models/tokenizer_loader.zig");
+    var loaded = try loader.loadSelected(allocator, opts.model_dir, &manifest, try loader.select(allocator, opts.model_dir, manifest), .{ .artifacts = construction.artifacts() });
+    defer loaded.deinit(allocator);
+    const tokenizer = if (loaded.hf) |h| h.tokenizer() else if (loaded.sp) |sp| sp.tokenizer() else return error.NoTokenizerFound;
+    const messages = [_]generation.Message{.{ .role = "user", .content = opts.prompt }};
+    const rendered = if (opts.raw_prompt) try allocator.dupe(u8, opts.prompt) else if (opts.no_chat_template) try generation.formatMessages(allocator, &messages) else blk: {
+        var template = try generation.ChatTemplate.init(allocator, manifest.chat_template orelse return error.MissingChatTemplate, manifest.bos_token, manifest.eos_token, manifest.unk_token, manifest.pad_token);
+        defer template.deinit();
+        break :blk try template.applyWithOptions(allocator, &messages, .{ .enable_thinking = opts.enable_thinking });
+    };
+    defer allocator.free(rendered);
+    const gguf = try @import("models/tensor_store.zig").GgufStore.initAbsolute(allocator, artifact_path);
+    const store = gguf.tensorStore();
+    defer store.deinit();
+    store.preserveFileCacheOnDeinit();
+    try construction.finish();
+    const cfg = try @import("architectures/model_definition.zig").diffusionGemmaBackboneFromStore(allocator, store);
+    const limit: usize = @intCast(@max(0, opts.max_tokens));
+    const aligned_output = std.mem.alignForward(usize, limit, pipeline.canvas_length);
+    var encoded = try generation.encodeNativeGenerationPrompt(tokenizer, allocator, rendered, cfg.max_position_embeddings -| aligned_output, !opts.no_bos and manifest.add_bos_token, manifest.bos_token);
+    defer encoded.deinit();
+    const ids = try allocator.alloc(i64, countPromptTokens(encoded.attention_mask));
+    defer allocator.free(ids);
+    for (ids, encoded.ids[0..ids.len]) |*out, id| out.* = id;
+    if (opts.print_chat_template_status) print("chat_template: {s}\n", .{if (opts.raw_prompt or opts.no_chat_template) "disabled" else "applied"});
+    if (opts.print_prompt) print("{s}\n", .{rendered});
+    if (opts.print_prompt_token_ids) print("prompt_token_ids: {any}\n", .{ids});
+
+    const plan = try pipeline.estimateTextMemory(store, cfg, ids.len, aligned_output);
+    const mem = runtime.tier.memory;
+    const capacity = mem.defaultSharedAdmissionLimits().host_limit_bytes;
+    var limits = mem.defaultLimitsForBackend(.gpu);
+    // The mapping and device allocations may share physical RAM on either
+    // backend. Bound their sum even when the driver reports separate heaps.
+    limits.host_limit_bytes = capacity;
+    limits.combined_limit_bytes = capacity;
+    limits = try mem.withAutomaticScratchFloor(limits, opts.scratch_budget_mb, plan.request.host_metadata_bytes, plan.request.scratch_bytes);
+    limits = mem.clampUnifiedDeviceLimits(try applyBudgetOverrides(limits, opts), capacity);
+    var budget = mem.RunBudget.init(limits);
+    _ = try budget.tryReserveWeight(.host, plan.host_weights);
+    _ = try budget.tryReserveWeight(.backend, plan.backend_weights);
+    try budget.reserveEstimate(plan.request);
+    if (backend == .cuda) {
+        if (comptime build_options.enable_cuda) {
+            var compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.init(allocator);
+            defer compute.deinit();
+            if (budget.backendTotalBytes() > (try compute.deviceMemoryInfo()).free_bytes) return error.MemoryBudgetExceeded;
+            return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start);
+        }
+    } else if (comptime build_options.enable_metal) {
+        var hosted = @import("ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
+        defer hosted.lazy_weights.deinit(allocator);
+        var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
+        defer compute.deinit();
+        return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start);
+    }
+    return error.UnsupportedBackend;
+}
+
+fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, ids: []const i64, rendered: []const u8, start: u64) !void {
+    const diffusion = @import("pipelines/block_diffusion.zig");
+    const weights = try diffusion.model.TextModel.loadGguf(cb, allocator, store);
+    defer weights.deinit(cb);
+    const Projection = @import("pipelines/gemma4_channels.zig").Projection;
+    const header = try tokenizer.encode(allocator, "<|channel>thought\n");
+    defer allocator.free(header);
+    const close = try tokenizer.encode(allocator, "<channel|>");
+    defer allocator.free(close);
+    const turn = try tokenizer.encode(allocator, "<turn|>");
+    defer allocator.free(turn);
+    const eos = try tokenizer.encode(allocator, "<eos>");
+    defer allocator.free(eos);
+    const tool = try tokenizer.encode(allocator, "<|tool_response>");
+    defer allocator.free(tool);
+    if (turn.len != 1 or eos.len != 1 or tool.len != 1 or turn[0] < 0 or eos[0] < 0 or tool[0] < 0) return error.InvalidStopTokenizer;
+    const stops = [_]u32{ @intCast(eos[0]), @intCast(turn[0]), @intCast(tool[0]) };
+    const private = generation.canonicalGemma4Prompt(rendered);
+    if (private != null and (header.len < 2 or close.len != 1 or turn.len != 1)) return error.InvalidChannelTokenizer;
+    const Sink = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        ids: std.ArrayList(i64) = .empty,
+        tokenizer: tokenizer_mod.Tokenizer,
+        projection: ?Projection,
+        stream: bool,
+        emitted: usize = 0,
+        first: ?u64 = null,
+        visible: ?u64 = null,
+
+        fn write(self: *@This(), finished: bool) !void {
+            const public = if (self.projection) |projection| projection.publicTokens(self.ids.items) else self.ids.items;
+            const tokens = try self.allocator.alloc(i32, public.len);
+            defer self.allocator.free(tokens);
+            for (tokens, public) |*dst, src| dst.* = @intCast(src);
+            const text = try self.tokenizer.decodeText(self.allocator, tokens);
+            defer self.allocator.free(text);
+            const end = if (finished) text.len else stableRawStreamEnd(text, self.emitted);
+            if (end > self.emitted) {
+                try std.Io.File.stdout().writeStreamingAll(self.io, text[self.emitted..end]);
+                if (self.visible == null) self.visible = platform.time.monotonicNs();
+                self.emitted = end;
+            }
+        }
+
+        fn publish(ptr: *anyopaque, block: []const u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.first == null) self.first = platform.time.monotonicNs();
+            for (block) |id| try self.ids.append(self.allocator, id);
+            if (self.projection) |*projection| projection.update(self.ids.items);
+            if (self.stream) try self.write(false);
+        }
+    };
+    var sink = Sink{
+        .allocator = allocator,
+        .io = io,
+        .tokenizer = tokenizer,
+        .stream = opts.stream,
+        .projection = if (private) |starts_in_thought| Projection.init(starts_in_thought, header[0], close[0], turn[0], header) else null,
+    };
+    defer sink.ids.deinit(allocator);
+    const loaded_at = platform.time.monotonicNs();
+    var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish });
+    defer request.deinit();
+    const result = try diffusion.generate(&request, @intCast(@max(0, opts.max_tokens)), if (opts.ignore_eos) &.{} else &stops, .{});
+    try sink.write(true);
+    try std.Io.File.stdout().writeStreamingAll(io, "\n");
+    if (opts.print_token_ids) print("token_ids: {any}\n", .{sink.ids.items});
+    if (opts.print_token_count) print("tokens: {d}\n", .{result.emitted_tokens});
+    if (opts.print_finish_reason) print("finish_reason: {s}\n", .{@tagName(result.reason)});
+    const finished = platform.time.monotonicNs();
+    if (opts.json_timing_path) |path| {
+        const process = platform.process_memory.pressureSnapshot();
+        const timing = .{
+            .peak_process_rss_bytes = if (process.available) process.peak_resident_bytes else null,
+            .model_dir = opts.model_dir,
+            .architecture = "diffusion-gemma",
+            .prompt_tokens = ids.len,
+            .output_tokens = result.emitted_tokens,
+            .committed_blocks = result.committed_blocks,
+            .decoder_passes = result.decoder_passes,
+            .finish_reason = @tagName(result.reason),
+            .load_and_prompt_ns = loaded_at - start,
+            .request_ns = finished - loaded_at,
+            .total_ns = finished - start,
+            .first_commit_ns = if (sink.first) |at| at - start else null,
+            .first_visible_ns = if (sink.visible) |at| at - start else null,
+        };
+        const bytes = try std.json.Stringify.valueAlloc(allocator, timing, .{});
+        defer allocator.free(bytes);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+    if (opts.print_timing) print("diffusion: passes={d} blocks={d} first_commit_ns={?d} total_ns={d}\n", .{ result.decoder_passes, result.committed_blocks, if (sink.first) |at| at - start else null, finished - start });
 }
 
 fn preflightModelLoadBudget(
