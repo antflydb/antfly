@@ -238,7 +238,7 @@ pub const Scope = struct {
             if (req.lake_read) |read| {
                 if (entry.schema.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
                 if (read.through) |receipt| {
-                    if (receipt.table_id != table.table_id or receipt.object_generation != table.object_storage_generation) return error.CatalogGenerationChanged;
+                    if (receipt.table_id != table.table_id or receipt.object_generation != table.object_storage_generation) return error.ReadReceiptGenerationMismatch;
                     if (receipt.wal_lsn > entry.pending.lsn) return error.IndexRebuilding;
                 }
             }
@@ -451,7 +451,7 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     if (req.lake_read) |read| {
         if (schema.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
         if (read.through) |receipt| {
-            if (receipt.table_id != table.table_id or receipt.object_generation != table.object_storage_generation) return error.CatalogGenerationChanged;
+            if (receipt.table_id != table.table_id or receipt.object_generation != table.object_storage_generation) return error.ReadReceiptGenerationMismatch;
             if (server.cfg.node_config == null) return error.UnsupportedQueryRequest;
         }
     }
