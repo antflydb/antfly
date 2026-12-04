@@ -539,6 +539,35 @@ a printed character. Adjacent ink bands are kept in separate crops and all
 crops must corroborate the embedded text in reading order. Changing the
 recovery model changes the recipe identity.
 
+For manually transcribed portions of a failed PDF page, an operator can set
+`execution.accept_page_reviews` on its extraction producer. Enable this only
+where source writers are trusted to contribute reviewed text. Read the current
+document version and artifact manifest. In a transaction guarded by that row
+version, set the source's `antfly_pdf_page_review` field to a record like this:
+
+```json
+{
+  "artifact": "document_units_v1",
+  "generation": 3,
+  "source_fingerprint": "<current published source fingerprint>",
+  "pdf_sha256": "<lowercase SHA-256 of the exact PDF bytes>",
+  "page": 2,
+  "reviewer": "records-team",
+  "fragments": [{"text": "Reviewed line", "bbox": [0.12, 0.25, 0.48, 0.31]}]
+}
+```
+
+Page numbering starts at one within the PDF. Measure each rectangle on the
+visible composited page, normalized to 0–1 from its top left. Send up to 256
+lines in reading order, totaling at most 64 KiB with separators. Check the
+published unit for `provenance.page_review` and its observed source generation.
+Its searchable text contains the retained native text followed by the reviewed
+lines. `base_text_bytes` and `base_region_count` identify the start of the
+reviewed evidence. `coverage` stays `partial` and the OCR failure stays visible.
+If necessary, drive pending work through the per-document reprocess endpoint.
+A subsequent review replaces the evidence for its page. An empty fragment list
+withdraws it. Read the latest generation before each correction.
+
 Inspect the published units and the manifest together:
 
 - `method=pdf_text` and `ocr_attempted=false` identifies native extraction.
