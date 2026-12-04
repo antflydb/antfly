@@ -112678,6 +112678,7 @@ test "db chunked dense fault injection waits for checkpoint writer" {
             try injectDenseVectorForTest(self.db, "dense_idx", 0xdead_beef, &.{ 0, 1, 0 });
         }
     };
+    const catalog_acquisitions = db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire);
     var injection = Injection{ .db = &db };
     var future = try std.testing.io.concurrent(Injection.run, .{&injection});
     var joined = false;
@@ -112688,10 +112689,10 @@ test "db chunked dense fault injection waits for checkpoint writer" {
         }
         future.await(std.testing.io) catch {};
     };
-    // The second catalog pin proves that the injector reached writer
-    // admission; this does not rely on a sleep to guess its scheduling.
+    // A second attempt proves that the injector found the apply lock busy.
+    // It releases its shared catalog lock between attempts.
     const deadline = monotonicTimeNs() + 5 * std.time.ns_per_s;
-    while (db.core.index_manager.catalog_mutex.state.load(.acquire) < 2 and !injection.done.load(.acquire)) {
+    while (db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire) < catalog_acquisitions + 2 and !injection.done.load(.acquire)) {
         if (monotonicTimeNs() >= deadline) return error.TestTimeout;
         try std.testing.io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -112745,9 +112746,8 @@ test "db chunked dense target rebuild waits for checkpoint writer" {
         _ = future.await(std.testing.io) catch 0;
     };
     const deadline = monotonicTimeNs() + 5 * std.time.ns_per_s;
-    while ((db.core.index_manager.catalog_mutex.state.load(.acquire) < 2 or
-        db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire) < catalog_acquisitions + 2) and !rebuild.done.load(.acquire))
-    {
+    // One acquisition captures index names. Two more observe the busy index.
+    while (db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire) < catalog_acquisitions + 3 and !rebuild.done.load(.acquire)) {
         if (monotonicTimeNs() >= deadline) return error.TestTimeout;
         try std.testing.io.sleep(.fromMilliseconds(1), .awake);
     }
