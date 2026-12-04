@@ -1013,14 +1013,52 @@ pub const HandleGuard = struct {
         return true;
     }
 
+    /// Return with the connection locked and the lane checked out, as at entry.
+    /// A peer may invalidate an allocator proof during checkout. Retrying this
+    /// admission is safe even after commit because it never replays the batch.
+    fn checkoutCommittedWriter(self: *HandleGuard) !*Handle {
+        const connection = self.connection.?;
+        const io = handleLockIo();
+        const clock = std.Io.Clock.awake;
+        const budget = self.admission_budget_ns;
+        const deadline = clock.now(io).nanoseconds + (budget orelse 0);
+        var active_ns: u64 = 0;
+        var backoff: i96 = std.time.ns_per_ms;
+        defer if (budget != null) {
+            self.admission_budget_ns = @max(0, deadline + active_ns - clock.now(io).nanoseconds);
+        };
+        while (true) {
+            connection.mutex.lockUncancelable(io);
+            const result = blk: {
+                if (budget != null) {
+                    connection.admission_deadline_ns = deadline + active_ns;
+                    connection.admission_active_sink = &active_ns;
+                }
+                defer if (budget != null) {
+                    connection.admission_deadline_ns = null;
+                    connection.admission_active_sink = null;
+                };
+                break :blk connection.owner.writer_lane.checkout(connection, .mutation);
+            };
+            if (result) |root| return root else |err| {
+                connection.mutex.unlock(io);
+                if (budget == null or (err != error.FileBusy and err != error.WouldBlock)) return err;
+                const remaining = deadline + active_ns - clock.now(io).nanoseconds;
+                if (remaining <= 0) return err;
+                try io.sleep(.fromNanoseconds(@min(backoff, remaining)), .awake);
+                if (clock.now(io).nanoseconds >= deadline + active_ns) return err;
+                backoff = @min(backoff * 2, 50 * std.time.ns_per_ms);
+            }
+        }
+    }
+
     fn resumeWriterLaneAfterIndexedWait(self: *HandleGuard, allow_new_runtime: bool, continuation: ?*const @import("../storage/db/execution_resources.zig").ReplacementContinuation) !bool {
         std.debug.assert(self.lane_managed and self.writer_lane_released);
         const connection = self.connection.?;
         const io = handleLockIo();
-        connection.mutex.lockUncancelable(io);
+        const root = try self.checkoutCommittedWriter();
         errdefer connection.mutex.unlock(io);
         const lane = &connection.owner.writer_lane;
-        const root = try lane.checkout(connection, .mutation);
         // checkout acquired another pin; the original stays with this guard.
         defer _ = root.lane_pins.fetchSub(1, .release);
         const same_runtime = root == self.lane_pinned_root.?;
