@@ -1,0 +1,17 @@
+fixture,phase,calls,wall_ms,download_bytes
+image,attention_pre_norm,27,2.472,0
+image,q_projection_norm_rope,27,53.357,0
+image,k_projection_norm_rope,27,49.974,0
+image,v_projection_norm,27,30.81,0
+image,attention,27,599.796,0
+image,attention_post_norm_residual,27,35.695,0
+image,ffn,27,390.65,0
+image,ffn_post_norm_residual,27,6.261,0
+video,attention_pre_norm,54,3.05,0
+video,q_projection_norm_rope,54,31.872,0
+video,k_projection_norm_rope,54,30.753,0
+video,v_projection_norm,54,24.783,0
+video,attention,54,64.545,0
+video,attention_post_norm_residual,54,32.05,0
+video,ffn,54,303.47,0
+video,ffn_post_norm_residual,54,3.355,0
