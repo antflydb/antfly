@@ -16,6 +16,8 @@
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
+const stores = @import("../models/tensor_store.zig");
+const weight_source = @import("../models/weight_source.zig");
 
 pub const SelfConditioning = struct {
     pre_norm: CT,
@@ -25,6 +27,32 @@ pub const SelfConditioning = struct {
     width: usize,
     intermediate: usize,
     epsilon: f32,
+
+    /// Materialize the four shared request-independent operands once at model
+    /// load. The GGUF store resolves packed Q4 matrices and dense BF16/F32
+    /// tensors through the same normalized output-by-input shape convention.
+    pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore, width: u32, intermediate: u32, epsilon: f32) !SelfConditioning {
+        const file = store.ggufFile() orelse return error.InvalidCheckpoint;
+        const meta = @import("../gguf/metadata.zig").View.init(file);
+        if (!std.mem.eql(u8, meta.getString("general.architecture") orelse "", "diffusion-gemma") or
+            width == 0 or intermediate == 0 or !std.math.isFinite(epsilon) or epsilon <= 0) return error.InvalidCheckpoint;
+        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
+        const norm = try loadDeviceWeight(cb, allocator, source, "self_cond_pre_norm.weight", &.{width});
+        errdefer cb.free(norm);
+        const gate = try loadDeviceWeight(cb, allocator, source, "self_cond_gate.weight", &.{ intermediate, width });
+        errdefer cb.free(gate);
+        const up = try loadDeviceWeight(cb, allocator, source, "self_cond_up.weight", &.{ intermediate, width });
+        errdefer cb.free(up);
+        const down = try loadDeviceWeight(cb, allocator, source, "self_cond_down.weight", &.{ width, intermediate });
+        return .{ .pre_norm = norm, .gate = gate, .up = up, .down = down, .width = width, .intermediate = intermediate, .epsilon = epsilon };
+    }
+
+    pub fn deinit(self: SelfConditioning, cb: *const ops.ComputeBackend) void {
+        cb.free(self.down);
+        cb.free(self.up);
+        cb.free(self.gate);
+        cb.free(self.pre_norm);
+    }
 
     // The four weights and both inputs are borrowed from the model/request.
     // The first refinement has no prior signal. With bias-free projections
@@ -52,6 +80,17 @@ pub const SelfConditioning = struct {
         return (try cb.rmsNormBare(input, self.width, self.epsilon)) orelse error.UnsupportedBackendOp;
     }
 };
+
+fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
+    var loaded = try source.getTensor(name);
+    defer loaded.deinit();
+    if (!std.mem.eql(i64, shape, loaded.tensor.shape)) return error.InvalidTensorShape;
+    var tensor = try weight_source.denseF32View(allocator, &loaded.tensor);
+    defer tensor.deinit();
+    var dims: [2]i32 = undefined;
+    for (shape, 0..) |d, i| dims[i] = std.math.cast(i32, d) orelse return error.InvalidTensorShape;
+    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(tensor.asFloat32(), dims[0..shape.len]));
+}
 
 pub const LayerKv = struct {
     key: CT,
@@ -129,10 +168,15 @@ fn compareFixture(cb: *const ops.ComputeBackend, path: []const u8) !void {
     const down = try fixtureTensor(&reader, cb, "down_proj.weight");
     defer cb.free(down);
     const layer = SelfConditioning{ .pre_norm = pre_norm, .gate = gate, .up = up, .down = down, .width = 2816, .intermediate = 2112, .epsilon = 1e-6 };
-    const signal = try fixtureTensor(&reader, cb, "signal");
+    try compareConditioningRows(cb, &reader, layer);
+}
+
+fn compareConditioningRows(cb: *const ops.ComputeBackend, reader: anytype, layer: SelfConditioning) !void {
+    const allocator = std.testing.allocator;
+    const signal = try fixtureTensor(reader, cb, "signal");
     defer cb.free(signal);
     inline for (.{ "first", "second" }, .{ false, true }) |label, conditioned| {
-        const input = try fixtureTensor(&reader, cb, label);
+        const input = try fixtureTensor(reader, cb, label);
         defer cb.free(input);
         const result = try layer.forward(cb, input, if (conditioned) signal else null, 4);
         defer cb.free(result);
@@ -226,4 +270,22 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
 test "DiffusionGemma bidirectional grouped decoder attention matches real checkpoint" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_ATTENTION_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareAttentionFixture);
+}
+
+fn compareCheckpointConditioning(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const gguf = try stores.GgufStore.initAbsolute(allocator, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const layer = try SelfConditioning.loadGguf(cb, allocator, gguf.tensorStore(), 2816, 2112, 1e-6);
+    defer layer.deinit(cb);
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    try compareConditioningRows(cb, &reader, layer);
+}
+
+test "DiffusionGemma GGUF conditioning weights reproduce real checkpoint activations" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CONDITIONING_FIXTURE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareCheckpointConditioning);
 }
