@@ -19017,6 +19017,7 @@ pub const ExtensionObjectDecl = struct {
     }
 };
 
+/// `policy` ships a checked policy for one hook. Its `config_json` is `{"hook": "...", "mode": "shadow"|"active", "source": "...", "agent": "..."}` (`mode` defaults to `shadow`; `agent` is optional and only with a cluster install). Install fails when the checker cannot prove the policy against the hook's built-in rules. Operator policies at the same scope take precedence.
 pub const ExtensionObjectKind = enum {
     data_shape,
     table_schema,
@@ -19040,6 +19041,7 @@ pub const ExtensionObjectKind = enum {
     provider_adapter,
     connector,
     index_backend,
+    policy,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         const s = switch (self) {
@@ -19065,6 +19067,7 @@ pub const ExtensionObjectKind = enum {
             .provider_adapter => "provider_adapter",
             .connector => "connector",
             .index_backend => "index_backend",
+            .policy => "policy",
         };
         try jw.write(s);
     }
@@ -19097,6 +19100,7 @@ pub const ExtensionObjectKind = enum {
             .{ "provider_adapter", .provider_adapter },
             .{ "connector", .connector },
             .{ "index_backend", .index_backend },
+            .{ "policy", .policy },
         });
         return map.get(s) orelse error.UnexpectedToken;
     }
