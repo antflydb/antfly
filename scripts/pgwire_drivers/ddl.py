@@ -131,10 +131,14 @@ def exercise_ddl(conn):
                 return
             except psycopg.Error as exc:
                 if (
-                    exc.sqlstate not in ("42P01", "55000", "53300")
+                    exc.sqlstate not in ("42P01", "55000", "53300", "40001")
                     or time.monotonic() >= deadline
                 ):
                     raise
+                # A pending FK publication can change the schema during this
+                # read-only probe. Recapture it on the next autocommit SELECT.
+                if exc.sqlstate == "40001":
+                    assert json.loads(exc.diag.message_detail)["retryable"] is True
                 time.sleep(0.1)
 
     parent = prefix + "_parent"
