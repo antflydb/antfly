@@ -1385,6 +1385,17 @@ pub fn coerceDatumTyped(alloc: std.mem.Allocator, raw: @import("scalar.zig").Dat
             if (value.kind() != kind) return error.SqlTypeMismatch;
             return raw;
         }
+        // Native datetime pages store signed epoch nanoseconds. Keep their
+        // canonical RFC3339 representation through sorting and projection;
+        // PostgreSQL temporal descriptors have explicit microsecond precision.
+        if (descriptor.temporal_kind == null and raw.extension == null and raw.array == null and raw.numeric == null) {
+            switch (raw.value) {
+                .integer, .number_string => return coerceDatum(alloc, raw, .datetime, null),
+                .string => |text| if (@import("../datetime.zig").parseRfc3339ToSignedNs(text) != null)
+                    return coerceDatum(alloc, raw, .datetime, null),
+                else => {},
+            }
+        }
         if (raw.value != .string or raw.array != null or raw.numeric != null or raw.patterns() != null) return error.SqlTypeMismatch;
         const value = if (descriptor.temporal_kind != null) try @import("temporal/text.zig").parseCanonical(kind, raw.value.string) else try @import("temporal/text.zig").parseInput(kind, raw.value.string);
         const owned = try alloc.create(@import("temporal/value.zig").Value);
@@ -1976,6 +1987,8 @@ test "SQL timestamp coercion preserves signed epoch precision and canonical offs
     const ns = @import("../datetime.zig").parseDateTimeToNs(expected).?;
     for ([_]Json{ .{ .integer = @intCast(ns) }, .{ .number_string = try std.fmt.allocPrint(a, "{d}", .{ns}) }, .{ .string = "2026-01-01T01:00:00.123456789+01:00" } }) |raw| {
         try std.testing.expectEqualStrings(expected, (try coerceAlloc(a, raw, .datetime)).string);
+        const cell = try coerceDatumTyped(a, .{ .value = raw, .sql_null = false }, .{ .kind = .datetime });
+        try std.testing.expectEqualStrings(expected, cell.value.string);
     }
     try std.testing.expect((try coerceAlloc(a, .null, .datetime)) == .null);
     for ([_]Json{ .{ .integer = -1 }, .{ .number_string = "-1" }, .{ .string = "1969-12-31T23:59:59.999999999Z" } }) |raw| {
