@@ -134,6 +134,15 @@ pub const Request = struct {
     sequence_state: ?@import("antfly_local_sources").sql_sequence_session.Borrowed = null,
     setting_baseline: ?[]const @import("antfly_local_sources").sql_setting_catalog.OverlayEntry = null,
 
+    pub fn workContext(self: *const Request, alloc: std.mem.Allocator) @import("antfly_local_sources").sql_numeric_value.Context {
+        return .{ .alloc = alloc, .remaining = std.math.maxInt(u64), .ptr = @constCast(self), .checkpoint = checkpoint };
+    }
+
+    fn checkpoint(raw: ?*anyopaque) anyerror!void {
+        const self: *const Request = @ptrCast(@alignCast(raw.?));
+        try self.check();
+    }
+
     pub fn check(self: Request) !void {
         try self.io.checkCancel();
         if (self.cancel_requested.load(.acquire)) return error.QueryCanceled;
