@@ -17858,7 +17858,7 @@ fn consumerTests() type {
                 const filtered = try std.mem.replaceOwned(u8, scratch, operation, "FILTER", filter);
                 for ([_][]const u8{ "a", "denied" }, 0..) |root, root_idx| {
                     const named = try std.mem.replaceOwned(u8, scratch, filtered, "START", root);
-                    const body = try std.mem.concat(scratch, u8, &.{ "{\"limit\":0,\"graph_queries\":{\"walk\":", named, "}}" });
+                    const body = try std.mem.concat(scratch, u8, &.{ "{\"limit\":0,\"full_text_search\":{\"ids\":[\"a\",\"denied\"]},\"graph_queries\":{\"walk\":", named, "}}" });
                     var owned = try parsePublicQueryRequest(a, null, "docs", body);
                     defer owned.deinit(a);
                     var result = try db.search(a, owned.req);
@@ -19484,16 +19484,19 @@ fn consumerTests() type {
         }
 
         test "api query contract rejects oversized and duplicate graph metric clauses" {
-            var metric_names: [graph_query_mod.graph_metric_projection_limit + 1][]const u8 = undefined;
-            @memset(&metric_names, "pagerank");
-            try std.testing.expectError(error.InvalidQueryRequest, parseGraphMetricReads(
-                std.testing.allocator,
-                &metric_names,
-                .published,
-            ));
-
-            const duplicate_metrics = [_][]const u8{ "pagerank", "pagerank" };
-            try std.testing.expectError(error.InvalidQueryRequest, parseGraphMetricReads(std.testing.allocator, &duplicate_metrics, .published));
+            const alloc = std.testing.allocator;
+            const oversized: [graph_query_mod.graph_metric_projection_limit + 1][]const u8 = @splat("pagerank");
+            const duplicate = [_][]const u8{ "pagerank", "pagerank" };
+            for ([_][]const []const u8{ &oversized, &duplicate }) |metrics| {
+                const body = try std.json.Stringify.valueAlloc(alloc, .{
+                    .graph_queries = .{ .walk = .{
+                        .index = "graph_idx",
+                        .traverse = .{ .start = .{ .keys = &.{"a"} }, .metrics = metrics },
+                    } },
+                }, .{});
+                defer alloc.free(body);
+                try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(alloc, null, "docs", body));
+            }
         }
 
         test "api query contract preserves graph metric fingerprint precision" {

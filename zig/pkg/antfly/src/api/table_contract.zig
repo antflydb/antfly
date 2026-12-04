@@ -1829,7 +1829,7 @@ test "table contract preserves graph metric configuration and rejects malformed 
 
 test "table contract preserves typed artifact-backed graph configuration" {
     const body =
-        \\{"type":"graph","source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation","mention_edge_type":"mentions","nodes":{"model":"document","target":"{{ _item.target.text }}"},"edge":{"type":"{{ _item.predicate }}","weight":0.75,"metadata":{"source":"{{ _item.source }}"}},"context":{"doc_fields":["title","body"]}},"artifact":{"name":"relations_v1","kind":"asset","source":{"type":"template","value":"{{ body }}"},"content_type":"application/json","producer_json":{"type":"document_extraction","api_key":"write-only"},"execution":{"batch_items":8,"batch_bytes":262144}},"algebraic_planning":{"bounded_traversal":{"law":"provenance_semiring"}},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"kg","table":"entities","source_artifact":"relations_v1","resolution_artifact":"resolution_v1","key_template":"{{ lower _entity.label }}/{{ slug _entity.text }}","candidate_search":"prefix","config_generation":1}]}
+        \\{"type":"graph","source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation","mention_edge_type":"mentions","nodes":{"model":"document","target":"{{ _item.target.text }}"},"edge":{"type":"{{ _item.predicate }}","weight":0.75,"metadata":{"source":"{{ _item.source }}"}},"context":{"doc_fields":["title","body"]}},"artifact":{"name":"relations_v1","kind":"asset","source":{"type":"template","value":"{{ body }}"},"content_type":"application/json","producer":{"type":"document_extraction","api_key":"write-only"},"execution":{"batch_items":8,"batch_bytes":262144}},"algebraic_planning":{"bounded_traversal":{"law":"provenance_semiring"}},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"kg","table":"entities","source_artifact":"relations_v1","resolution_artifact":"resolution_v1","key_template":"{{ lower _entity.label }}/{{ slug _entity.text }}","candidate_search":"prefix","config_generation":1}]}
     ;
     const config_json = try parseCreateIndexRequest(std.testing.allocator, "relations_graph", body);
     defer std.testing.allocator.free(config_json);
@@ -2167,7 +2167,7 @@ test "table contract accepts the transcriber enrichment shorthand" {
         parseCreateIndexRequest(
             std.testing.allocator,
             "call_text",
-            "{\"type\":\"full_text\",\"field\":\"text\",\"enrichments\":[{\"name\":\"t\",\"kind\":\"asset\",\"field\":\"url\",\"producer_json\":\"{}\",\"transcriber\":{\"provider\":\"antfly\",\"model\":\"m\"}}]}",
+            "{\"type\":\"full_text\",\"field\":\"text\",\"enrichments\":[{\"name\":\"t\",\"kind\":\"asset\",\"field\":\"url\",\"transcriber\":{\"provider\":\"antfly\",\"model\":\"m\"},\"producer\":{}}]}",
         ),
     );
 
@@ -2184,7 +2184,7 @@ test "table contract accepts the transcriber enrichment shorthand" {
 
 test "table contract preserves artifact-backed public full text indexes" {
     const artifact_index =
-        "{\"type\":\"full_text\",\"field\":\"text\",\"artifact_name\":\"document_chunks_v1\",\"enrichments\":[{\"name\":\"document_units_v1\",\"kind\":\"asset\",\"field\":\"url\",\"content_type\":\"application/json\",\"producer_json\":\"{\\\"type\\\":\\\"document_extraction\\\",\\\"config\\\":{}}\"},{\"name\":\"document_chunks_v1\",\"kind\":\"chunk\",\"source_artifact_name\":\"document_units_v1\",\"field\":\"text\",\"chunk_size\":512,\"chunk_overlap\":50}]}";
+        "{\"type\":\"full_text\",\"field\":\"text\",\"artifact_name\":\"document_chunks_v1\",\"enrichments\":[{\"name\":\"document_units_v1\",\"kind\":\"asset\",\"field\":\"url\",\"content_type\":\"application/json\",\"producer\":{\"type\":\"document_extraction\",\"config\":{}}},{\"name\":\"document_chunks_v1\",\"kind\":\"chunk\",\"source_artifact_name\":\"document_units_v1\",\"field\":\"text\",\"chunk_size\":512,\"chunk_overlap\":50}]}";
     const config_json = try parseCreateIndexRequest(std.testing.allocator, "document_text", artifact_index);
     defer std.testing.allocator.free(config_json);
     try std.testing.expect(std.mem.indexOf(u8, config_json, "\"field\":\"text\"") != null);
@@ -2286,7 +2286,7 @@ test "table contract rejects invalid inline artifact enrichments before admissio
         parseCreateIndexRequest(
             std.testing.allocator,
             "document_text",
-            "{\"type\":\"full_text\",\"enrichments\":[{\"name\":\"units\",\"kind\":\"asset\",\"field\":\"url\",\"producer_json\":\"{\"}]}",
+            "{\"type\":\"full_text\",\"enrichments\":[{\"name\":\"units\",\"kind\":\"asset\",\"field\":\"url\",\"producer\":\"{\"}]}",
         ),
     );
 }
@@ -2339,7 +2339,7 @@ test "table contract normalizes public artifact enrichment request" {
     const embedding_config_json = try parseArtifactEnrichmentRequest(
         std.testing.allocator,
         "document_dense_v1",
-        "{\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":384,\"producer_json\":{\"provider\":\"antfly\",\"model\":\"BAAI/bge-small-en-v1.5\",\"url\":\"http://127.0.0.1:8080/ai/v1\"}}",
+        "{\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":384,\"producer\":{\"provider\":\"antfly\",\"model\":\"BAAI/bge-small-en-v1.5\",\"url\":\"http://127.0.0.1:8080/ai/v1\"}}",
     );
     defer std.testing.allocator.free(embedding_config_json);
     var parsed_embedding = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, embedding_config_json, .{});
@@ -2352,7 +2352,7 @@ test "table contract normalizes public artifact enrichment request" {
     const inline_index_json = try parseCreateIndexRequest(
         std.testing.allocator,
         "document_vectors",
-        "{\"type\":\"embeddings\",\"dimension\":384,\"embedding_name\":\"document_dense_v1\",\"enrichments\":[{\"name\":\"document_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":384,\"producer_json\":{\"provider\":\"antfly\",\"model\":\"BAAI/bge-small-en-v1.5\"}}]}",
+        "{\"type\":\"embeddings\",\"dimension\":384,\"embedding_name\":\"document_dense_v1\",\"enrichments\":[{\"name\":\"document_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":384,\"producer\":{\"provider\":\"antfly\",\"model\":\"BAAI/bge-small-en-v1.5\"}}]}",
     );
     defer std.testing.allocator.free(inline_index_json);
     var parsed_inline = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, inline_index_json, .{});
@@ -2388,7 +2388,7 @@ test "table contract rejects unsupported index kinds before catalog admission" {
 test "table contract rejects unknown fields for every public index variant" {
     const invalid_requests = [_][]const u8{
         "{\"type\":\"full_text\",\"unknown\":true}",
-        "{\"type\":\"embeddings\",\"external\":true,\"dimension\":384,\"producer_json\":\"{}\"}",
+        "{\"type\":\"embeddings\",\"external\":true,\"dimension\":384,\"unknown\":true}",
         "{\"type\":\"graph\",\"unknown\":true}",
         "{\"type\":\"algebraic\",\"unknown\":true}",
     };

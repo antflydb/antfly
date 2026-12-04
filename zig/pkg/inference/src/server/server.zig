@@ -33306,8 +33306,7 @@ fn appendResolvedInferenceCapabilities(
     try buf.appendSlice(allocator, if (std.mem.eql(u8, resolved_task, "embed") or std.mem.eql(u8, resolved_task, "chunk")) "true" else "false");
     try buf.appendSlice(allocator, ",\"numeric_responses_v1\":");
     try buf.appendSlice(allocator, if (std.mem.eql(u8, resolved_task, "embed") or std.mem.eql(u8, resolved_task, "rerank")) "true" else "false");
-    // `/rerank` accepts `documents` (strings or content parts). Older servers
-    // only accept `prompts`, so clients send `documents` only when this is set.
+    // Advertise support for content parts in reranking documents.
     try buf.appendSlice(allocator, ",\"rerank_documents_v1\":");
     try buf.appendSlice(allocator, if (std.mem.eql(u8, resolved_task, "rerank")) "true" else "false");
     try buf.appendSlice(allocator, ",\"image_transform\":");

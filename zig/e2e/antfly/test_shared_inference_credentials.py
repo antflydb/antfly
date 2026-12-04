@@ -420,7 +420,7 @@ class _TaskInferenceHandler(BaseHTTPRequestHandler):
                 },
             )
         elif task == "rerank":
-            count = len(body.get("documents") or body.get("prompts") or [])
+            count = len(body["documents"])
             self._reply(200, {"scores": [1.0 - i / 100 for i in range(count)]})
         elif task == "read":
             count = max(1, len(body.get("images") or []))
