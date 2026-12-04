@@ -2890,6 +2890,22 @@ fn renderAttentionScorePreworkBody(
     });
 }
 
+pub fn longPagedScorePreworkSource() []const u8 {
+    return
+    \\// The long-prefix SM121 schedule shares the paged score and serial value
+    \\// programs above. Keep shorter contexts on their original shared-memory size.
+    \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    \\extern "C" __global__ void termite_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
+    \\    antfly_gqa_score_prework<512u, 512u, 16u, 32u, 128u, 5120u>(ANTFLY_GQA_SCORE_ARGS);
+    \\}
+    \\extern "C" __global__ void termite_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    \\    antfly_gqa_score_consumer<512u, 512u, 16u, 32u, 5120u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+    \\}
+    \\#endif
+    \\
+    ;
+}
+
 const body_q4_k_small_batch_bias_gelu = SourceFragment{
     .name = "antfly_q4_k_small_batch_bias_gelu_f32_v1",
     .source =

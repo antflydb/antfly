@@ -4571,6 +4571,16 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_score_prework_
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_score_prework_tiled64_hd512_f32_v1(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     antfly_gqa_score_consumer<512u, 64u, 16u, 32u, 4096u, true>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
+// The long-prefix SM121 schedule shares the paged score and serial value
+// programs above. Keep shorter contexts on their original shared-memory size.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void termite_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
+    antfly_gqa_score_prework<512u, 512u, 16u, 32u, 128u, 5120u>(ANTFLY_GQA_SCORE_ARGS);
+}
+extern "C" __global__ void termite_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_gqa_score_consumer<512u, 512u, 16u, 32u, 5120u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+}
+#endif
 
 // Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
 // antfly-splitk:begin common

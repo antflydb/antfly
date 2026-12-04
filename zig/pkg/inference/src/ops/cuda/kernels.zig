@@ -292,6 +292,7 @@ pub const GeneratedGqaScorePreworkRoute = enum(u8) {
     f32_control = 1,
     gemma4_f16_local = 2,
     gemma4_f16_global = 3,
+    paged_f16_hd512_cap5120 = 4,
 
     pub fn name(self: GeneratedGqaScorePreworkRoute) []const u8 {
         return switch (self) {
@@ -299,6 +300,7 @@ pub const GeneratedGqaScorePreworkRoute = enum(u8) {
             .f32_control => "f32_control",
             .gemma4_f16_local => "gemma4_f16_local",
             .gemma4_f16_global => "gemma4_f16_global",
+            .paged_f16_hd512_cap5120 => "paged_f16_hd512_cap5120",
         };
     }
 };
@@ -451,7 +453,7 @@ fn generatedGqaScorePreworkTiled64Eligible(
         .gemma4_f16_local => request.head_dim == 256 and request.sliding_window == 512 and selection.score_capacity == 512,
         .gemma4_f16_global => request.head_dim == 512 and request.sliding_window == 0 and
             selection.score_capacity == cuda_kernel_renderer.generated_attention_score_prework_tiled64_hd512_max_kv_tokens,
-        .none, .f32_control => false,
+        .none, .f32_control, .paged_f16_hd512_cap5120 => false,
     };
 }
 
@@ -507,17 +509,19 @@ fn generatedGqaScorePreworkSelectionFor(
         request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes;
     if (a4b_local and (mode == .explicit or request.kv_seq_len >= 29))
         return .{ .route = .gemma4_f16_local, .score_capacity = 1024 };
-    if (request.kv_seq_len > cuda_kernel_renderer.generated_attention_score_prework_max_kv_tokens) return null;
-
-    // A4B has 25 local 8-KV-head layers and five global 2-KV-head layers.
+    const standard_capacity = cuda_kernel_renderer.generated_attention_score_prework_max_kv_tokens;
     if (compute_major == 12 and compute_minor == 1 and request.num_heads == 16 and
+        request.num_kv_heads == 2 and request.head_dim == 512 and request.sliding_window == 0 and
         request.format == 2 and request.value_format == 2 and
         request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes and
-        (mode == .explicit or request.kv_seq_len >= 29))
+        (mode == .explicit or request.kv_seq_len >= 29) and request.kv_seq_len <= 5120)
     {
-        if (request.num_kv_heads == 2 and request.head_dim == 512 and request.sliding_window == 0)
-            return .{ .route = .gemma4_f16_global, .score_capacity = cuda_kernel_renderer.generated_attention_score_prework_max_kv_tokens };
+        if (request.kv_seq_len <= standard_capacity) return .{ .route = .gemma4_f16_global, .score_capacity = standard_capacity };
+        // Route identity is part of the CUDA graph key. Crossing this boundary
+        // changes both the launch function and its fixed score stride.
+        return .{ .route = .paged_f16_hd512_cap5120, .score_capacity = 5120 };
     }
+    if (request.kv_seq_len > standard_capacity) return null;
 
     if (f16_gemma4) {
         const selection: ?GeneratedGqaScorePreworkSelection = if (request.head_dim == 256 and request.sliding_window == 512)
@@ -2700,6 +2704,8 @@ pub const KernelModule = struct {
     gqa_attention_decode_score_prework_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_consume_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_tiled64_hd256_f32: driver_mod.CUfunction = null,
+    paged_score_hd512_cap5120: driver_mod.CUfunction = null,
+    paged_value_serial_hd512_cap5120: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_hd512_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_consume_hd512_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_tiled64_hd512_f32: driver_mod.CUfunction = null,
@@ -10553,8 +10559,8 @@ pub const KernelModule = struct {
                 self.gqa_attention_decode_score_prework_tiled64_hd256_f32,
             },
             512 => .{
-                self.gqa_attention_decode_score_prework_hd512_f32,
-                self.gqa_attention_decode_score_prework_consume_hd512_f32,
+                if (selection.route == .paged_f16_hd512_cap5120) self.paged_score_hd512_cap5120 else self.gqa_attention_decode_score_prework_hd512_f32,
+                if (selection.route == .paged_f16_hd512_cap5120) self.paged_value_serial_hd512_cap5120 else self.gqa_attention_decode_score_prework_consume_hd512_f32,
                 self.gqa_attention_decode_score_prework_tiled64_hd512_f32,
             },
             else => unreachable,
@@ -10689,7 +10695,7 @@ pub const KernelModule = struct {
                 consume_grid_x,
                 consume_grid_y,
                 consume_launch.threads_per_block,
-                consume_launch.static_shared_memory_bytes,
+                if (selection.route == .paged_f16_hd512_cap5120) (2 * @as(u32, selection.score_capacity) + 2) * @sizeOf(f32) else consume_launch.static_shared_memory_bytes,
             });
         }
         try ctx.makeCurrent();
@@ -21752,6 +21758,18 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
     request.value_row_bytes = 2048;
     const global = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse return error.MissingScorePreworkSelection;
     try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.gemma4_f16_global, global.route);
+    request.block_count = 161;
+    request.physical_token_capacity = 5152;
+    for ([_]usize{ 4097, 4261, 5120 }) |len| {
+        request.kv_seq_len = len;
+        const long = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse return error.MissingScorePreworkSelection;
+        try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.paged_f16_hd512_cap5120, long.route);
+        try std.testing.expectEqual(@as(?usize, 327680), long.workspaceBytes(16));
+        try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 0) == null);
+    }
+    request.kv_seq_len = 5121;
+    try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
+    request.kv_seq_len = 4261;
     request.mask_len = 1;
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
 }

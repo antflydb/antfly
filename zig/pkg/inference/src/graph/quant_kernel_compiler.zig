@@ -5222,6 +5222,8 @@ pub fn renderCudaRuntimeAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
             defer allocator.free(body);
             try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
             try out.appendSlice(allocator, body);
+            if (artifact.cuda_attention_kernel == .gqa_decode_score_prework_hd512_f32)
+                try out.appendSlice(allocator, cuda_renderer.longPagedScorePreworkSource());
         }
         emitted += 1;
     }
