@@ -853,13 +853,16 @@ def test_distributed_secret_follower_failover_revocation_and_outage(tmp_path, pr
         assert replacement is not original
         deployment.admin = replacement
         assert deployment.metadata()[KEY]["revision"] == committed["revision"]
-        deployment.put("post-election-secret")
+        updated = deployment.put("post-election-secret")
         use_secret(deployment, provider, "post-election-secret")
         deployment.restart(original)
-        assert (
-            deployment.metadata(original)[KEY]["revision"]
-            == deployment.metadata()[KEY]["revision"]
+        # HTTP readiness can precede replay of the commit made during downtime.
+        eventually(
+            lambda: (
+                deployment.metadata(original)[KEY]["revision"] == updated["revision"]
+            )
         )
+        assert deployment.metadata()[KEY]["revision"] == updated["revision"]
         # Internal service identity alone cannot read ungranted names.
         deployment.put("not-granted", key="private.api_key")
         assert "private.api_key" not in deployment.metadata()
