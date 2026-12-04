@@ -128,14 +128,17 @@ pub fn stampSchemaLifetimes(a: std.mem.Allocator, root: *std.json.ObjectMap, pre
 
 /// Old catalogs may have no stamps. Once either image carries them, require
 /// the exact successor derived from the predecessor and the new definitions.
-pub fn validateSuccessor(a: std.mem.Allocator, before: std.json.ObjectMap, previous: []const u8, after: std.json.ObjectMap) !void {
+pub fn validateSuccessor(a: std.mem.Allocator, before: std.json.ObjectMap, previous: []const u8, after: std.json.ObjectMap, successor: []const u8) !void {
     const fields = [_][]const u8{ index_lifetimes_field, "x-antfly-column-lineage" };
     for (fields) |key| {
         if (before.contains(key) or after.contains(key)) break;
     } else return;
     const version = after.get("version") orelse return error.InvalidIndexPublicationCandidate;
     if (version != .integer) return error.InvalidIndexPublicationCandidate;
-    var expected = try after.clone(a);
+    // Publication compares original JSON number spellings. Reconstruct its
+    // exact input here, including nested column properties and index predicates.
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, successor, .{ .parse_numbers = false });
+    var expected = parsed.object;
     removeBindingHistory(&expected);
     try stampSchemaLifetimes(a, &expected, previous, std.math.cast(u32, version.integer) orelse return error.InvalidIndexPublicationCandidate);
     for (fields) |key| {
