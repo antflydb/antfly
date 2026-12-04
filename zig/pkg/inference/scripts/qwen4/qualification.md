@@ -52,3 +52,7 @@ Three greedy trials per input used the custom Q4_0 decoder and the verified BF16
 | Same video, forward / reverse, source 4 fps | 3/3 each | 11.450 / 12.997 s |
 
 The 1 fps clips yielded “Red, Red, Green, Green” and “Blue, Blue, Yellow, Yellow.” Repeating each decoded frame four times at 4 fps preserved the four-second duration. Per-frame hashes confirmed identical pixels for every repeat. The answers then matched the forward red-yellow-green-blue sequence and its reverse. Include both encodings when qualifying native video.
+
+## Metal placement
+
+Wolfspider and Stinkbug each report 36 GiB unified memory. Wolfspider is the first single-Metal comparator target for the custom Q4_0. Spiderbeetle reports 16 GiB unified memory and had 20 GiB of disk available at inspection. Its available disk space was smaller than the 34.53 GB decoder alone. Single-device and distributed Metal inference rates remain unmeasured.
