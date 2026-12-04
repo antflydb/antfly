@@ -4325,11 +4325,14 @@ pub const PreparedSource = struct {
             self.shape_scope = .{ .permit = .{ .session = source, .lease = null } };
             try owner.admitRunWithTaskHostOutputInto(&self.shape_scope.?, planned, task_output);
         } else {
-            if (declared_storage) |requirements| {
+            // Publish the scope only after admission succeeds. Error cleanup
+            // inspects this optional to find fully initialized permit owners.
+            const permit = if (declared_storage) |requirements| blk: {
                 if (task_output != null) return error.InvalidDeclaredProgramOutput;
                 var pressure: ?memory.AdmissionPressure = null;
-                self.shape_scope = .{ .permit = try source.admitDeclaredStorageWithPressure(planned, requirements, &pressure) };
-            } else self.shape_scope = .{ .permit = try source.admitShapeRequestBeforeExecutionWithTaskOutput(shapes, planned, allocator, control, task_output) };
+                break :blk try source.admitDeclaredStorageWithPressure(planned, requirements, &pressure);
+            } else try source.admitShapeRequestBeforeExecutionWithTaskOutput(shapes, planned, allocator, control, task_output);
+            self.shape_scope = .{ .permit = permit };
         }
     }
 
