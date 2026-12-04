@@ -38,6 +38,7 @@ import sys
 
 reader, writer = sys.stdin.buffer, sys.stdout.buffer
 assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
+assert sys.argv[sys.argv.index('--prefill-chunk-size') + 1] == '7'
 begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
 writer.write(struct.pack('<4s7I32s', b'AFS1', begin, end, 30, 2816, 9, 7, 3, bytes(32)))
 writer.flush()
@@ -50,6 +51,12 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
         assert reader.read(len(activations)) == activations
     elif step > 1:
         assert struct.unpack('<I', reader.read(4))[0] == step - 1
+    if end == 30 and step == 0:
+        # Delay the first acknowledgement until the next chunk arrives.
+        delayed = frame
+        continue
+    if end == 30 and step == 1:
+        writer.write(delayed)
     writer.write(frame)
     if end < 30:
         writer.write(activations)
@@ -67,6 +74,7 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
                 prompt="test",
                 budget_mb=14500,
                 kv_budget_mb=5120,
+                prefill_chunk_size=7,
                 tokens=3,
             )
             result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))

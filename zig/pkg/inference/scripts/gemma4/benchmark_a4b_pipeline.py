@@ -52,6 +52,36 @@ async def send(proc, data):
     await proc.stdin.drain()
 
 
+async def relay_stage(workers, idx, width, prompt_len, chunk, tokens):
+    proc = workers[idx]
+    following = workers[idx + 1] if idx + 1 < len(workers) else None
+    position = 0
+    generated = []
+    first_token = None
+    while position < prompt_len + tokens - 1:
+        rows = min(chunk, prompt_len - position) if position < prompt_len else 1
+        position += rows
+        header = await proc.stdout.readexactly(8)
+        if header != struct.pack("<2I", position, rows):
+            raise ValueError(f"stage {idx} returned an invalid KV position")
+        if following is not None:
+            remaining = rows * width * 4
+            while remaining:
+                size = min(remaining, 64 * 1024)
+                data = await proc.stdout.readexactly(size)
+                await send(following, header + data)
+                header = b""
+                remaining -= size
+        elif position >= prompt_len:
+            token = await proc.stdout.readexactly(4)
+            generated.append(struct.unpack("<I", token)[0])
+            if first_token is None:
+                first_token = time.monotonic()
+            if len(generated) < tokens and len(workers) > 1:
+                await send(workers[0], token)
+    return generated, first_token, time.monotonic()
+
+
 async def benchmark(args):
     workers = []
     logs = []
@@ -97,6 +127,8 @@ async def benchmark(args):
             ]
             if args.kv_budget_mb is not None:
                 command.extend(["--kv-budget-mb", str(args.kv_budget_mb)])
+            if args.prefill_chunk_size is not None:
+                command.extend(["--prefill-chunk-size", str(args.prefill_chunk_size)])
             log = (args.out_dir / f"stage-{idx}.log").open("xb")
             logs.append(log)
             proc = await asyncio.create_subprocess_exec(
@@ -129,35 +161,21 @@ async def benchmark(args):
             raise ValueError("invalid stage contract")
         ready = time.monotonic()
         await asyncio.gather(*(send(p, b"RUN1") for p in workers))
-        generated = []
-        position = 0
-        first_token = None
-        while len(generated) < tokens:
-            rows = min(chunk, prompt_len - position) if position < prompt_len else 1
-            position += rows
-            frame = struct.pack("<2I", position, rows)
-            for idx, proc in enumerate(workers):
-                if await proc.stdout.readexactly(8) != frame:
-                    raise ValueError(f"stage {idx} returned an invalid KV position")
-                if idx + 1 < len(workers):
-                    # Keep the next SSH link busy while the current stage is
-                    # still sending a large prefill frame. Decode stays one write.
-                    remaining = rows * width * 4
-                    header = frame
-                    while remaining:
-                        size = min(remaining, 64 * 1024)
-                        data = await proc.stdout.readexactly(size)
-                        await send(workers[idx + 1], header + data)
-                        header = b""
-                        remaining -= size
-            if position >= prompt_len:
-                token = await workers[-1].stdout.readexactly(4)
-                generated.append(struct.unpack("<I", token)[0])
-                if first_token is None:
-                    first_token = time.monotonic()
-                if len(generated) < tokens and len(workers) > 1:
-                    await send(workers[0], token)
-        finished = time.monotonic()
+        # Each link can accept the next prefill chunk while later stages
+        # process earlier chunks. A sampled token still gates every decode step.
+        links = [
+            asyncio.create_task(
+                relay_stage(workers, idx, width, prompt_len, chunk, tokens)
+            )
+            for idx in range(len(workers))
+        ]
+        try:
+            results = await asyncio.gather(*links)
+        finally:
+            for link in links:
+                link.cancel()
+            await asyncio.gather(*links, return_exceptions=True)
+        generated, first_token, finished = results[-1]
         for proc in workers:
             proc.stdin.close()
         if any(await asyncio.gather(*(p.wait() for p in workers))):
@@ -211,10 +229,15 @@ def main():
     parser.add_argument(
         "--kv-budget-mb", type=int, help="KV budget on each stage for long prompts"
     )
+    parser.add_argument(
+        "--prefill-chunk-size", type=int, help="Prompt rows per stage submission"
+    )
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
+    if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
+        parser.error("--prefill-chunk-size must be positive")
     ends = [int(worker[-1]) for worker in args.worker]
     if (
         ends[-1] != 30
