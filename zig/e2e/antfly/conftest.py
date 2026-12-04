@@ -1645,7 +1645,14 @@ class StandaloneAntflyServer:
                 f"Standalone API server failed to start at {self.api_url}\n{out}"
             )
         if self.on_first_ready:
-            self.on_first_ready(self)
+            try:
+                self.on_first_ready(self)
+            except Exception as exc:
+                exc.add_note(
+                    f"First-ready probe failed (server exit code {self.proc.poll()!r}).\n"
+                    + _bounded_failure_log_tail(self.debug_logs())
+                )
+                raise
         self.metadata_admin_url = self._poll_metadata_admin_url()
 
     def _poll_metadata_admin_url(self) -> str:

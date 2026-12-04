@@ -1724,6 +1724,10 @@ pub const RaftApplyStore = struct {
         };
     }
 
+    pub fn ensureQueryCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
+        _ = try self.projection(bool, .{ .kind = .verify_query_catalog_indexes, .group_id = group_id });
+    }
+
     pub fn ensureDerivedCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
         _ = try self.projection(bool, .{ .kind = .ensure_derived_catalog_indexes, .group_id = group_id });
     }

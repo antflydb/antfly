@@ -3336,6 +3336,11 @@ pub fn metadataApplyStoreProjection(
             defer handle.store.freeRanges(alloc, value);
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
+        .verify_query_catalog_indexes => blk: {
+            handle.store.ensureQueryCatalogIndexes(request.group_id) catch |err|
+                break :blk storageOwnerStatusFromError(err);
+            break :blk metadataProjectionJson(alloc, out_json, true);
+        },
         .ensure_derived_catalog_indexes => blk: {
             handle.store.ensureDerivedCatalogIndexes(request.group_id) catch |err|
                 break :blk storageOwnerStatusFromError(err);

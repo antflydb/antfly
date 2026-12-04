@@ -5835,7 +5835,13 @@ const LocalStandaloneMetadata = struct {
             switch (try self.reconcileRelationsRound(.startup)) {
                 .published => {
                     const work = try store.relationReconciliationWork(group_ids.main_metadata_group_id);
-                    if (RelationCoordinator.startupPublicationReady(work)) return;
+                    if (RelationCoordinator.startupPublicationReady(work)) {
+                        // The first query on a reopened store verifies its derived
+                        // indexes against all physical tables. Finish that work
+                        // before a client starts its pgwire handshake deadline.
+                        try store.ensureQueryCatalogIndexes(group_ids.main_metadata_group_id);
+                        return;
+                    }
                     try io.sleep(.fromMilliseconds(20), .awake);
                 },
                 .applied, .scanning => continue,

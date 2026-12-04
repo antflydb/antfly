@@ -34959,7 +34959,7 @@ pub const RaftApplyStore = struct {
         return txn;
     }
 
-    fn ensureQueryCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
+    pub fn ensureQueryCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
         var txn = try self.beginQueryCatalogReadTxn(group_id);
         txn.abort();
     }
