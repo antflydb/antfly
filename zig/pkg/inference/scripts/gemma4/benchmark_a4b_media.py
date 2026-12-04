@@ -48,6 +48,12 @@ FIXTURES = {
 }
 
 
+def token_digest(ids):
+    return hashlib.sha256(
+        b"".join(struct.pack("<q", token) for token in ids)
+    ).hexdigest()
+
+
 def llama_receipt(log, modality):
     header = log.split("qualify expanded_positions", 1)[0]
     header = re.sub(r"\d+\.\d+\.\d+\.\d+ [IWE] [^\n]*", "", header)
@@ -67,9 +73,7 @@ def llama_receipt(log, modality):
             expanded.extend([258880] * size)
         else:
             raise ValueError(f"unexpected chunk type {kind}")
-    digest = hashlib.sha256(
-        b"".join(struct.pack("<q", token) for token in expanded)
-    ).hexdigest()
+    digest = token_digest(expanded)
     if ids or digest != FIXTURES[modality][2]:
         raise ValueError(
             f"{modality} decoder input mismatch ({len(expanded)} positions, {digest})"
@@ -79,8 +83,21 @@ def llama_receipt(log, modality):
     )
     if sampled is None:
         raise ValueError("missing llama.cpp timing instrumentation")
+    generation = log.split("qualify expanded_positions", 1)[1]
+    # The async logger can interrupt the stderr token list mid-line. Remove
+    # only complete log messages and retain token fragments on both sides.
+    generation = re.sub(r"\d+\.\d+\.\d+\.\d+ [IWE] [^\n]*\n", "", generation)
+    generated = [
+        int(token)
+        for line in generation.splitlines()
+        if re.fullmatch(r"[0-9 ]+", line)
+        for token in line.split()
+    ]
+    if len(generated) != int(sampled[1]):
+        raise ValueError("llama.cpp sampled count disagrees with generated token IDs")
     return dict(
-        tokens=int(sampled[1]),
+        tokens=len(generated),
+        output_sha256=token_digest(generated),
         prompt_positions=len(expanded),
         prompt_sha256=digest,
         first_sample_us=int(sampled[2]),
@@ -170,6 +187,14 @@ def command(args, engine, kind, n, timing):
     ]
 
 
+def warm_model_files(args):
+    buffer = bytearray(8 * 1024 * 1024)
+    for path in (args.decoder, args.projector):
+        with path.open("rb", buffering=0) as source:
+            while source.readinto(buffer):
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("antfly", "llama", "decoder", "projector", "image", "video", "output"):
@@ -182,6 +207,11 @@ def main():
     parser.add_argument("--backend-mb", type=int, default=20480)
     parser.add_argument("--combined-mb", type=int, default=40960)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument(
+        "--warm-files",
+        action="store_true",
+        help="Read the decoder and projector before each timed process launch",
+    )
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -201,21 +231,32 @@ def main():
                         timing = args.output / (case + ".json")
                         cmd = command(args, engine, kind, n, timing)
                         logfile = args.output / (case + ".log")
-                        with logfile.open("w") as out:
+                        if args.warm_files:
+                            warm_model_files(args)
+                        # Keep sampled IDs on stderr separate from rendered text.
+                        # llama.cpp flushes its logging thread independently.
+                        diagnostic = args.output / (case + ".stderr")
+                        with logfile.open("w") as out, diagnostic.open("w") as err:
                             start = time.monotonic()
                             run = subprocess.run(
-                                cmd, stdout=out, stderr=subprocess.STDOUT, env=env
+                                cmd,
+                                stdout=out,
+                                stderr=err if engine == "llama" else out,
+                                env=env,
                             )
                             elapsed = time.monotonic() - start
                         run.check_returncode()
                         log = logfile.read_text(errors="replace")
                         if engine == "llama":
-                            metrics = llama_receipt(log, kind)
+                            metrics = llama_receipt(
+                                diagnostic.read_text(errors="replace"), kind
+                            )
                         else:
                             data = json.loads(timing.read_text())
                             metrics = dict(
                                 tokens=len(data["token_ids"]),
                                 timing_ms=data["timing_ms"],
+                                output_sha256=token_digest(data["token_ids"]),
                             )
                         if metrics["tokens"] != n or (
                             kind == "image" and "12345" not in log
@@ -228,6 +269,7 @@ def main():
                             engine=engine,
                             backend=args.backend,
                             wall_s=elapsed,
+                            warm_files=args.warm_files,
                             cmd=cmd,
                             **metrics,
                         )

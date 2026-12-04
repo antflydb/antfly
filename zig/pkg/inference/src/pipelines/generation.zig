@@ -7972,6 +7972,9 @@ pub const NativeGenerationPipeline = struct {
         const store = try gemma4_projector.ProjectorStore.open(allocator, path);
         errdefer store.close();
         try control.verifyModelSelection(allocator, io, model_dir);
+        // The request releases its mapping while the model remains installed.
+        // Leave the clean pages reclaimable for the next visual request.
+        store.gguf.tensorStore().preserveFileCacheOnDeinit();
         return store;
     }
 
