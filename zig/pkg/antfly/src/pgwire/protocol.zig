@@ -493,6 +493,9 @@ pub const Session = struct {
                         try self.writer.flush();
                         return false;
                     };
+                    // Credentials and startup frames are complete. Settings and
+                    // backend enrollment run on the authenticated execution budget.
+                    self.setDeadline(self.limits.statement_timeout_ms);
                     // Authenticate first; database is only an untrusted
                     // resolution hint carried to the authorized backend.
                     if (database) |value| self.database = try self.alloc.dupe(u8, value);

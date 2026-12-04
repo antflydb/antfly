@@ -139,6 +139,7 @@ const Mock = struct {
     namespace_checks: usize = 0,
     track_sql_connection_start: bool = false,
     sql_connection_starts: usize = 0,
+    sql_connection_start_delay_ms: u32 = 0,
     saw_distinct_owner_namespace: bool = false,
     expected_cursor_namespace: ?[]const u8 = null,
     setting_generation: u64 = 1,
@@ -202,8 +203,10 @@ const Mock = struct {
         if (self.guarded_select_stream) return .{ .context = self, .vtable = &guarded_source };
         return .{ .context = self, .vtable = &source_tables[@intFromBool(self.native_parameters)][@intFromBool(self.replication_enabled)] };
     }
-    fn startConnection(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, _: backend.Request) !void {
+    fn startConnection(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
+        if (self.sql_connection_start_delay_ms != 0) try request.io.sleep(.fromMilliseconds(self.sql_connection_start_delay_ms), .awake);
+        try request.check();
         self.sql_connection_starts += 1;
     }
     fn openReplication(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !backend.ReplicationSession {
@@ -3244,7 +3247,7 @@ fn sendQuery(stream: std.Io.net.Stream) !void {
 
 test "pgwire shared deadlines expire incomplete startups while an authenticated client stays usable" {
     const io = std.testing.io;
-    var mock: Mock = .{};
+    var mock: Mock = .{ .track_sql_connection_start = true, .sql_connection_start_delay_ms = 600 };
     var listener = try @import("server.zig").start(std.testing.allocator, .{
         .io = io,
         .backend = mock.source(),
