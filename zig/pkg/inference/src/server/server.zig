@@ -1493,7 +1493,6 @@ pub const NodeConfig = struct {
     /// Encoded HTTP payload limit, independent of GPU cohort/admission bounds.
     /// Inline media batches can exceed the transport's 10 MiB default.
     http_max_body_bytes: usize = 10 * 1024 * 1024,
-    pool_size: usize = 2,
     /// Optional hard envelope for all memory charged to this process/container.
     /// This is required when the runtime has no finite cgroup memory.max and
     /// should normally match the orchestrator's process memory allocation.
@@ -16782,7 +16781,7 @@ pub const Node = struct {
         const uses_attachment_envelope = requestUsesAttachmentEnvelope(ctx);
         var attachment_envelope: ?httpx.attachment_envelope.Envelope = null;
         defer if (attachment_envelope) |*envelope| envelope.deinit();
-        var parsed_body = if (uses_attachment_envelope) blk: {
+        const bytes = if (uses_attachment_envelope) blk: {
             attachment_envelope = parseRequestAttachmentEnvelope(ctx, .{
                 .max_metadata_bytes = ctx.max_request_body_size,
                 .max_attachment_bytes = requestMediaMaxBytes(self),
@@ -16791,27 +16790,16 @@ pub const Node = struct {
                 .@"error" = attachmentEnvelopeErrorCode(err),
                 .message = attachmentEnvelopeErrorMessage(err),
             });
-            break :blk std.json.parseFromSlice(api.RerankRequest, ctx.allocator, attachment_envelope.?.metadata, .{}) catch
-                return ctx.status(400).json(.{
-                    .@"error" = "INVALID_REQUEST",
-                    .message = "attachment envelope metadata must be a valid rerank request",
-                });
-        } else (try ctx.parseJson(api.RerankRequest)) orelse
-            return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
+            break :blk attachment_envelope.?.metadata;
+        } else (try ctx.body()) orelse return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
+        var parsed_body = std.json.parseFromSlice(api.RerankRequest, ctx.allocator, bytes, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "Expected model, query and documents in rerank request" });
+        };
         defer parsed_body.deinit();
         const body = parsed_body.value;
-        const documents = rerankRequestDocuments(ctx.allocator, body) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            error.RerankDocumentsAndPrompts => return ctx.status(400).json(.{
-                .@"error" = "INVALID_REQUEST",
-                .message = "send documents or the deprecated prompts, not both",
-            }),
-            error.RerankDocumentsRequired => return ctx.status(400).json(.{
-                .@"error" = "INVALID_REQUEST",
-                .message = "documents must not be empty",
-            }),
-        };
-        defer if (body.documents == null) ctx.allocator.free(documents);
+        const documents = body.documents;
+        if (documents.len == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "documents must not be empty" });
         const attachments: []const httpx.attachment_envelope.Attachment = if (attachment_envelope) |envelope|
             envelope.attachments
         else
@@ -43107,25 +43095,6 @@ fn validateGenerateAttachmentReferences(
     if (reference_count != attachment_count) return error.AttachmentReferenceRequired;
 }
 
-/// Returns the request's documents as content values. The deprecated
-/// `prompts` form is wrapped into newly allocated string values that borrow the
-/// prompt text; the caller frees that slice only when `documents` was absent.
-fn rerankRequestDocuments(
-    allocator: std.mem.Allocator,
-    body: api.RerankRequest,
-) error{ OutOfMemory, RerankDocumentsAndPrompts, RerankDocumentsRequired }![]const std.json.Value {
-    if (body.documents) |documents| {
-        if (body.prompts != null) return error.RerankDocumentsAndPrompts;
-        if (documents.len == 0) return error.RerankDocumentsRequired;
-        return documents;
-    }
-    const prompts = body.prompts orelse return error.RerankDocumentsRequired;
-    if (prompts.len == 0) return error.RerankDocumentsRequired;
-    const documents = try allocator.alloc(std.json.Value, prompts.len);
-    for (prompts, documents) |prompt, *document| document.* = .{ .string = prompt };
-    return documents;
-}
-
 fn validateRerankAttachmentReferences(
     allocator: std.mem.Allocator,
     documents: []const std.json.Value,
@@ -46156,7 +46125,7 @@ test "multimodal rerank parser accepts colqwen-style text and image content part
     node.selector_cache = null;
     node.config = .{};
 
-    var doc = try node.parseChatMessageContentToTextAndImages(alloc, parsed.value.documents.?[0]);
+    var doc = try node.parseChatMessageContentToTextAndImages(alloc, parsed.value.documents[0]);
     defer doc.deinit();
 
     try std.testing.expectEqualStrings("invoice page appendix", doc.text);
@@ -46169,50 +46138,6 @@ test "multimodal rerank parser accepts colqwen-style text and image content part
     try std.testing.expectEqual(@as(usize, 1), doc.images[1].len);
     try std.testing.expectEqual(@as(u8, 0), doc.images[0][0]);
     try std.testing.expectEqual(@as(u8, 1), doc.images[1][0]);
-}
-
-test "rerank requests take documents or the deprecated prompts, not both" {
-    const alloc = std.testing.allocator;
-    {
-        var parsed = try std.json.parseFromSlice(api.RerankRequest, alloc,
-            \\{"model":"m","query":"q","prompts":["alpha","beta"]}
-        , .{});
-        defer parsed.deinit();
-        const documents = try rerankRequestDocuments(alloc, parsed.value);
-        defer alloc.free(documents);
-        try std.testing.expectEqual(@as(usize, 2), documents.len);
-        try std.testing.expectEqualStrings("alpha", documents[0].string);
-        try std.testing.expectEqualStrings("beta", documents[1].string);
-    }
-    {
-        var parsed = try std.json.parseFromSlice(api.RerankRequest, alloc,
-            \\{"model":"m","query":"q","documents":["alpha",[{"type":"text","text":"beta"}]]}
-        , .{});
-        defer parsed.deinit();
-        const documents = try rerankRequestDocuments(alloc, parsed.value);
-        try std.testing.expect(documents.ptr == parsed.value.documents.?.ptr);
-        try std.testing.expectEqual(@as(usize, 2), documents.len);
-        try std.testing.expect(documents[1] == .array);
-    }
-    for ([_][]const u8{
-        \\{"model":"m","query":"q","documents":["a"],"prompts":["b"]}
-        ,
-        \\{"model":"m","query":"q"}
-        ,
-        \\{"model":"m","query":"q","documents":[]}
-        ,
-        \\{"model":"m","query":"q","prompts":[]}
-        ,
-    }, [_]anyerror{
-        error.RerankDocumentsAndPrompts,
-        error.RerankDocumentsRequired,
-        error.RerankDocumentsRequired,
-        error.RerankDocumentsRequired,
-    }) |body, expected| {
-        var parsed = try std.json.parseFromSlice(api.RerankRequest, alloc, body, .{});
-        defer parsed.deinit();
-        try std.testing.expectError(expected, rerankRequestDocuments(alloc, parsed.value));
-    }
 }
 
 test "rerank rejects ambiguous or empty document lists before loading a model" {
@@ -46252,14 +46177,14 @@ test "multimodal rerank parser borrows framed image attachments" {
         .mime_type = "image/png",
         .data = &png,
     }};
-    try validateRerankAttachmentReferences(allocator, parsed.value.documents.?, attachments.len);
+    try validateRerankAttachmentReferences(allocator, parsed.value.documents, attachments.len);
     var node: Node = undefined;
     node.selector_cache = null;
     node.config = .{};
     var budget = RequestMediaBudget.init(128);
     var document = try node.parseChatMessageContentToTextAndImagesWithBudgetAndAttachments(
         allocator,
-        parsed.value.documents.?[0],
+        parsed.value.documents[0],
         &budget,
         &attachments,
     );
@@ -46340,7 +46265,7 @@ test "multimodal rerank parser releases both owned slices on every allocation fa
             .fail_index = fail_index,
             .resize_fail_index = 0,
         });
-        Runner.run(failing.allocator(), &node, parsed.value.documents.?[0]) catch |err| switch (err) {
+        Runner.run(failing.allocator(), &node, parsed.value.documents[0]) catch |err| switch (err) {
             error.OutOfMemory => {
                 try std.testing.expect(failing.has_induced_failure);
                 try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
@@ -46376,7 +46301,7 @@ test "multimodal rerank parser applies one aggregate budget to data URI media" {
 
     try std.testing.expectError(
         error.RemoteContentTooLarge,
-        node.parseChatMessageContentToTextAndImagesWithBudget(alloc, parsed.value.documents.?[0], &budget),
+        node.parseChatMessageContentToTextAndImagesWithBudget(alloc, parsed.value.documents[0], &budget),
     );
     try std.testing.expectEqual(first_uri.len, budget.used_bytes);
 }
@@ -46404,7 +46329,7 @@ test "multimodal rerank parser rejects non-image media content parts" {
 
     try std.testing.expectError(
         error.UnsupportedContentPartType,
-        node.parseChatMessageContentToTextAndImages(alloc, parsed.value.documents.?[0]),
+        node.parseChatMessageContentToTextAndImages(alloc, parsed.value.documents[0]),
     );
 }
 
@@ -46431,7 +46356,7 @@ test "multimodal rerank parser rejects invalid image data uris" {
 
     try std.testing.expectError(
         error.InvalidImageDataUri,
-        node.parseChatMessageContentToTextAndImages(alloc, parsed.value.documents.?[0]),
+        node.parseChatMessageContentToTextAndImages(alloc, parsed.value.documents[0]),
     );
 }
 

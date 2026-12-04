@@ -1943,8 +1943,6 @@ pub const AntflyApiHandler = struct {
         const hot_standby_admin_paths = [_][]const u8{
             admin_routes.standby,
             admin_routes.standby ++ "/*",
-            admin_routes.legacy_standby_prefix,
-            admin_routes.legacy_standby_prefix ++ "/*",
         };
         const hot_standby_handler = httpx.Handler.bind(self, hotStandbyRoute);
         inline for (hot_standby_admin_paths) |path| {

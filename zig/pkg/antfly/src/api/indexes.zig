@@ -55,6 +55,7 @@ pub fn parseCreateIndexRequest(alloc: std.mem.Allocator, body: []const u8) ![]u8
         .object => {},
         else => return error.InvalidCreateIndexRequest,
     }
+    try coverage_policy_mod.validateIndexRecipeFields(parsed.value);
     coverage_policy_mod.validateIndexConfig(parsed.value) catch return error.InvalidCreateIndexRequest;
     return try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(parsed.value, .{})});
 }

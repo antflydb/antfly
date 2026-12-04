@@ -6,12 +6,27 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-T = TypeVar("T", bound="LegacyGraphResultNodeDocument")
+T = TypeVar("T", bound="StatefulQueryRequestQuery")
 
 
 @_attrs_define
-class LegacyGraphResultNodeDocument:
-    """Full document (if include_documents=true)"""
+class StatefulQueryRequestQuery:
+    """Canonical public query AST. Prefer this field for new clients.
+
+    Boolean clauses are normalized before planning:
+    - `bool.must` is scoring query input.
+    - `bool.filter` is non-scoring query input.
+    - `bool.must_not` is non-scoring exclusion query input.
+
+    Filter branches accept the same query variants as `filter_query` and
+    `exclusion_query`. Structured clauses use the native document-value
+    path; text clauses are resolved through the text index before scoring.
+
+        Example:
+            {'bool': {'must': [{'match': {'field': 'body', 'text': 'computer'}}], 'filter': [{'term': {'path': '/tenant',
+                'value': 'acme'}}], 'must_not': [{'exists': {'path': '/deleted_at'}}]}}
+
+    """
 
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -25,10 +40,10 @@ class LegacyGraphResultNodeDocument:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        legacy_graph_result_node_document = cls()
+        stateful_query_request_query = cls()
 
-        legacy_graph_result_node_document.additional_properties = d
-        return legacy_graph_result_node_document
+        stateful_query_request_query.additional_properties = d
+        return stateful_query_request_query
 
     @property
     def additional_keys(self) -> list[str]:

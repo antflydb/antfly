@@ -1607,12 +1607,6 @@ pub fn rejectUnsupportedCrossRange(req: db_mod.types.SearchRequest) !void {
 }
 
 fn unsupportedCrossRangeDiagnostic(req: db_mod.types.SearchRequest) ?graph_query_diagnostic.Diagnostic {
-    if (req.expand_strategy != null) return .{
-        .operation = "$request",
-        .feature = "expand_strategy",
-        .reason = .expand_strategy_not_supported,
-    };
-
     for (req.graph_queries) |graph_query| {
         const reason: ?graph_query_diagnostic.Reason = unsupportedCrossRangeQuery(req, graph_query.query);
         if (reason) |value| return .{
@@ -5414,7 +5408,6 @@ fn executeDistributedPattern(
         return try executeDistributedConjunctivePattern(
             alloc,
             edge_reader,
-            req,
             graph_query,
             match_anchor_source orelse return error.UnsupportedQueryRequest,
             base_result,
@@ -5483,7 +5476,7 @@ fn executeDistributedPattern(
     }
 
     // Hydrate documents if requested.
-    const hits = if (graphResultHydrationRequested(req, graph_query.query))
+    const hits = if (graph_query.query.include_documents)
         try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
@@ -5604,7 +5597,6 @@ fn matchAnchorPageIsTerminal(
 fn executeDistributedConjunctivePattern(
     alloc: std.mem.Allocator,
     edge_reader: DistributedEdgeReader,
-    req: db_mod.types.SearchRequest,
     graph_query: db_mod.types.NamedGraphQuery,
     anchor_source: MatchAnchorSource,
     base_result: db_mod.types.SearchResult,
@@ -5788,7 +5780,7 @@ fn executeDistributedConjunctivePattern(
         for (unique_nodes) |*node| node.deinit(alloc);
         if (unique_nodes.len > 0) alloc.free(unique_nodes);
     }
-    const hits = if (graphResultHydrationRequested(req, graph_query.query))
+    const hits = if (graph_query.query.include_documents)
         try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
@@ -6752,7 +6744,7 @@ fn executeDistributedTraverse(
         state.metric_status = .empty;
     }
 
-    const hydration_requested = graphResultHydrationRequested(req, graph_query.query);
+    const hydration_requested = graph_query.query.include_documents;
     if (hydration_requested) {
         worker.reachLifecycle(.{
             .phase = .hydration_started,
@@ -6832,7 +6824,7 @@ fn executeDistributedShortestPath(
         if (paths.len > 0) alloc.free(paths);
     }
 
-    const hits = if (graphResultHydrationRequested(req, graph_query.query))
+    const hits = if (graph_query.query.include_documents)
         try hydrateHitsForResultNodes(alloc, admission, nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
@@ -7130,7 +7122,7 @@ fn executeDistributedKShortestPaths(
         alloc.free(out_paths);
     }
 
-    const hits = if (graphResultHydrationRequested(req, graph_query.query))
+    const hits = if (graph_query.query.include_documents)
         try hydrateHitsForResultNodes(alloc, admission, out_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
@@ -9351,16 +9343,6 @@ fn adoptHydratedHits(
     try out.appendSlice(alloc, new_hits);
     if (new_hits.len > 0) alloc.free(new_hits);
     return out;
-}
-
-fn graphResultHydrationRequested(
-    req: db_mod.types.SearchRequest,
-    query: graph_query_mod.GraphQuery,
-) bool {
-    // Expansion consumes hydrated graph hits internally. Otherwise the public
-    // include_documents flag is the sole authority for stored-data reads and
-    // response documents.
-    return query.include_documents or req.expand_strategy != null;
 }
 
 fn hydrateHitsForResultNodes(
@@ -11702,21 +11684,6 @@ test "distributed graph duplicate distinct aggregates share one result payload" 
     try std.testing.expect(aggregates[0].distinct_values_owned);
     try std.testing.expect(!aggregates[1].distinct_values_owned);
     try std.testing.expectEqual(aggregates[0].distinct_values.ptr, aggregates[1].distinct_values.ptr);
-}
-
-test "distributed graph result hydration follows the public document option" {
-    var req = db_mod.types.SearchRequest{};
-    var query = graph_query_mod.GraphQuery{
-        .query_type = .traverse,
-        .index_name = "graph_idx",
-        .start_nodes = .{ .keys = &.{"doc:a"} },
-    };
-    try std.testing.expect(!graphResultHydrationRequested(req, query));
-    query.include_documents = true;
-    try std.testing.expect(graphResultHydrationRequested(req, query));
-    query.include_documents = false;
-    req.expand_strategy = .@"union";
-    try std.testing.expect(graphResultHydrationRequested(req, query));
 }
 
 test "distributed graph exact distinct stream budget spans cursor pages" {
@@ -20402,7 +20369,7 @@ test "distributed min-hop pages preserve qualified cross-table shortest paths" {
     }
 }
 
-test "distributed min-hop pages preserve public and legacy depth-eight paths" {
+test "distributed min-hop pages preserve depth-eight paths" {
     const a = std.testing.allocator;
     const H = ShortestPathTestHarness;
     var graph = try graph_mod.GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "graph_idx", .{ .reverse_backend = .mem });
@@ -20411,8 +20378,6 @@ test "distributed min-hop pages preserve public and legacy depth-eight paths" {
     for (keys[0..8], keys[1..]) |source, target| try graph.addEdge(source, target, "FRIEND", 1, 0, 0, "");
     const bodies = [_][]const u8{
         \\{"limit":0,"graph_queries":{"sp":{"index":"graph_idx","shortest_path":{"from":{"key":"a"},"to":{"key":"i"},"edge_types":["FRIEND"],"direction":"out","max_depth":8,"objective":"min_hops"}}}}
-        ,
-        \\{"limit":0,"graph_searches":{"sp":{"type":"shortest_path","index_name":"graph_idx","start_nodes":{"keys":["a"]},"target_nodes":{"keys":["i"]},"params":{"edge_types":["FRIEND"],"direction":"out","max_depth":8,"weight_mode":"min_hops"}}}}
         ,
     };
     for (bodies) |body| {

@@ -10,13 +10,13 @@ from ..models.query_result_base_source_ranking import QueryResultBaseSourceRanki
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.graph_query_results import GraphQueryResults
     from ..models.query_hits import QueryHits
     from ..models.query_profile import QueryProfile
     from ..models.query_result_base_aggregations import QueryResultBaseAggregations
     from ..models.query_result_base_analyses import QueryResultBaseAnalyses
     from ..models.query_result_base_evaluation import QueryResultBaseEvaluation
     from ..models.query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
-    from ..models.stateful_graph_query_results import StatefulGraphQueryResults
 
 
 T = TypeVar("T", bound="StatefulQueryResult")
@@ -54,8 +54,8 @@ class StatefulQueryResult:
             when the request sets `profile: true`.
         error (str | Unset): Error message if the query failed.
         table (str | Unset): Which table this result came from
-        graph_results (StatefulGraphQueryResults | Unset): Stateful graph results keyed by operation name. Legacy values
-            are possible only when the corresponding request used graph_searches.
+        graph_results (GraphQueryResults | Unset): Non-empty canonical graph results keyed exactly by graph_queries
+            operation name. Keys use the versioned GraphIdentifier policy.
     """
 
     took: int
@@ -73,7 +73,7 @@ class StatefulQueryResult:
     profile: QueryProfile | Unset = UNSET
     error: str | Unset = UNSET
     table: str | Unset = UNSET
-    graph_results: StatefulGraphQueryResults | Unset = UNSET
+    graph_results: GraphQueryResults | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -168,13 +168,13 @@ class StatefulQueryResult:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.graph_query_results import GraphQueryResults
         from ..models.query_hits import QueryHits
         from ..models.query_profile import QueryProfile
         from ..models.query_result_base_aggregations import QueryResultBaseAggregations
         from ..models.query_result_base_analyses import QueryResultBaseAnalyses
         from ..models.query_result_base_evaluation import QueryResultBaseEvaluation
         from ..models.query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
-        from ..models.stateful_graph_query_results import StatefulGraphQueryResults
 
         d = dict(src_dict)
         took = d.pop("took")
@@ -243,11 +243,11 @@ class StatefulQueryResult:
         table = d.pop("table", UNSET)
 
         _graph_results = d.pop("graph_results", UNSET)
-        graph_results: StatefulGraphQueryResults | Unset
+        graph_results: GraphQueryResults | Unset
         if isinstance(_graph_results, Unset):
             graph_results = UNSET
         else:
-            graph_results = StatefulGraphQueryResults.from_dict(_graph_results)
+            graph_results = GraphQueryResults.from_dict(_graph_results)
 
         stateful_query_result = cls(
             took=took,

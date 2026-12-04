@@ -41,9 +41,6 @@ from .algebraic_index_stats_resolver_replay import AlgebraicIndexStatsResolverRe
 from .algebraic_index_stats_source_artifact import AlgebraicIndexStatsSourceArtifact
 from .analyses import Analyses
 from .analyses_result import AnalysesResult
-from .answer_agent_request import AnswerAgentRequest
-from .answer_agent_result import AnswerAgentResult
-from .answer_agent_steps import AnswerAgentSteps
 from .antfly_chunker_config import AntflyChunkerConfig
 from .antfly_embedder_config import AntflyEmbedderConfig
 from .antfly_embedder_config_provider import AntflyEmbedderConfigProvider
@@ -246,7 +243,6 @@ from .composed_query_source import ComposedQuerySource
 from .composed_source_overlay import ComposedSourceOverlay
 from .composed_table_source import ComposedTableSource
 from .confidence_step_config import ConfidenceStepConfig
-from .config import Config
 from .configure_extension_request import ConfigureExtensionRequest
 from .conjunction_query import ConjunctionQuery
 from .connected_model import ConnectedModel
@@ -857,7 +853,6 @@ from .graph_artifact_node_mapping_config import GraphArtifactNodeMappingConfig
 from .graph_artifact_node_mapping_config_model import GraphArtifactNodeMappingConfigModel
 from .graph_artifact_producer_config import GraphArtifactProducerConfig
 from .graph_artifact_producer_config_kind import GraphArtifactProducerConfigKind
-from .graph_artifact_producer_config_producer_json import GraphArtifactProducerConfigProducerJson
 from .graph_artifact_producer_source_config import GraphArtifactProducerSourceConfig
 from .graph_artifact_producer_source_config_type import GraphArtifactProducerSourceConfigType
 from .graph_artifact_source_config import GraphArtifactSourceConfig
@@ -982,8 +977,6 @@ from .graph_paths_result import GraphPathsResult
 from .graph_paths_result_kind import GraphPathsResultKind
 from .graph_queries import GraphQueries
 from .graph_query_limits import GraphQueryLimits
-from .graph_query_params import GraphQueryParams
-from .graph_query_params_algorithm_params import GraphQueryParamsAlgorithmParams
 from .graph_query_request import GraphQueryRequest
 from .graph_query_request_parameters import GraphQueryRequestParameters
 from .graph_query_result import GraphQueryResult
@@ -991,7 +984,6 @@ from .graph_query_result_plan_item import GraphQueryResultPlanItem
 from .graph_query_result_wire_version import GraphQueryResultWireVersion
 from .graph_query_results import GraphQueryResults
 from .graph_query_stats import GraphQueryStats
-from .graph_query_type import GraphQueryType
 from .graph_query_unsupported_error import GraphQueryUnsupportedError
 from .graph_query_unsupported_error_error import GraphQueryUnsupportedErrorError
 from .graph_query_unsupported_error_reason import GraphQueryUnsupportedErrorReason
@@ -1390,17 +1382,6 @@ from .leann_index_config import LeannIndexConfig
 from .leann_index_config_media_vectors import LeannIndexConfigMediaVectors
 from .leann_index_config_quantizer import LeannIndexConfigQuantizer
 from .leann_index_config_vector_storage import LeannIndexConfigVectorStorage
-from .legacy_graph_document_query import LegacyGraphDocumentQuery
-from .legacy_graph_node_selector import LegacyGraphNodeSelector
-from .legacy_graph_query import LegacyGraphQuery
-from .legacy_graph_query_metric_freshness import LegacyGraphQueryMetricFreshness
-from .legacy_graph_result_node import LegacyGraphResultNode
-from .legacy_graph_result_node_document import LegacyGraphResultNodeDocument
-from .legacy_graph_result_node_evidence import LegacyGraphResultNodeEvidence
-from .legacy_graph_search_result import LegacyGraphSearchResult
-from .legacy_graph_search_result_kind import LegacyGraphSearchResultKind
-from .legacy_graph_search_result_metric_status import LegacyGraphSearchResultMetricStatus
-from .level import Level
 from .linear_merge_page_status import LinearMergePageStatus
 from .linear_merge_request import LinearMergeRequest
 from .linear_merge_request_records import LinearMergeRequestRecords
@@ -2150,7 +2131,6 @@ from .multi_match_body_type import MultiMatchBodyType
 from .multi_match_query import MultiMatchQuery
 from .multi_phrase_query import MultiPhraseQuery
 from .namespace_catalog_record import NamespaceCatalogRecord
-from .node_filter import NodeFilter
 from .numeric_range_query import NumericRangeQuery
 from .ollama_embedder_config import OllamaEmbedderConfig
 from .ollama_embedder_config_provider import OllamaEmbedderConfigProvider
@@ -2178,12 +2158,6 @@ from .path_edge_metadata import PathEdgeMetadata
 from .path_find_request import PathFindRequest
 from .path_find_result import PathFindResult
 from .path_find_weight_mode import PathFindWeightMode
-from .path_weight_mode import PathWeightMode
-from .pattern_edge_step import PatternEdgeStep
-from .pattern_match import PatternMatch
-from .pattern_match_bindings import PatternMatchBindings
-from .pattern_match_computed import PatternMatchComputed
-from .pattern_step import PatternStep
 from .permission import Permission
 from .permission_type import PermissionType
 from .phrase_query import PhraseQuery
@@ -2688,10 +2662,13 @@ from .start_table_privacy_scan_response_409 import StartTablePrivacyScanResponse
 from .start_table_privacy_scan_response_412 import StartTablePrivacyScanResponse412
 from .start_table_privacy_scan_response_422 import StartTablePrivacyScanResponse422
 from .start_table_privacy_scan_response_428 import StartTablePrivacyScanResponse428
-from .stateful_graph_query_results import StatefulGraphQueryResults
 from .stateful_query_request import StatefulQueryRequest
-from .stateful_query_request_expand_strategy import StatefulQueryRequestExpandStrategy
-from .stateful_query_request_graph_searches import StatefulQueryRequestGraphSearches
+from .stateful_query_request_aggregations import StatefulQueryRequestAggregations
+from .stateful_query_request_embeddings import StatefulQueryRequestEmbeddings
+from .stateful_query_request_foreign_sources import StatefulQueryRequestForeignSources
+from .stateful_query_request_params import StatefulQueryRequestParams
+from .stateful_query_request_query import StatefulQueryRequestQuery
+from .stateful_query_request_select import StatefulQueryRequestSelect
 from .stateful_query_responses import StatefulQueryResponses
 from .stateful_query_result import StatefulQueryResult
 from .storage_maintenance_capabilities import StorageMaintenanceCapabilities
@@ -2706,7 +2683,6 @@ from .store_root_enrollment_request import StoreRootEnrollmentRequest
 from .stream_transcription_audio_format import StreamTranscriptionAudioFormat
 from .stt_config import STTConfig
 from .stt_provider import STTProvider
-from .style import Style
 from .success_message import SuccessMessage
 from .sync_level import SyncLevel
 from .table import Table
@@ -2924,9 +2900,6 @@ __all__ = (
     "AlgebraicIndexStatsSourceArtifact",
     "Analyses",
     "AnalysesResult",
-    "AnswerAgentRequest",
-    "AnswerAgentResult",
-    "AnswerAgentSteps",
     "AntflyChunkerConfig",
     "AntflyEmbedderConfig",
     "AntflyEmbedderConfigProvider",
@@ -3129,7 +3102,6 @@ __all__ = (
     "ComposedSourceOverlay",
     "ComposedTableSource",
     "ConfidenceStepConfig",
-    "Config",
     "ConfigureExtensionRequest",
     "ConjunctionQuery",
     "ConnectedModel",
@@ -3732,7 +3704,6 @@ __all__ = (
     "GraphArtifactNodeMappingConfigModel",
     "GraphArtifactProducerConfig",
     "GraphArtifactProducerConfigKind",
-    "GraphArtifactProducerConfigProducerJson",
     "GraphArtifactProducerSourceConfig",
     "GraphArtifactProducerSourceConfigType",
     "GraphArtifactSourceConfig",
@@ -3857,8 +3828,6 @@ __all__ = (
     "GraphPathWeightDomainErrorViolation",
     "GraphQueries",
     "GraphQueryLimits",
-    "GraphQueryParams",
-    "GraphQueryParamsAlgorithmParams",
     "GraphQueryRequest",
     "GraphQueryRequestParameters",
     "GraphQueryResult",
@@ -3866,7 +3835,6 @@ __all__ = (
     "GraphQueryResults",
     "GraphQueryResultWireVersion",
     "GraphQueryStats",
-    "GraphQueryType",
     "GraphQueryUnsupportedError",
     "GraphQueryUnsupportedErrorError",
     "GraphQueryUnsupportedErrorReason",
@@ -4265,17 +4233,6 @@ __all__ = (
     "LeannIndexConfigMediaVectors",
     "LeannIndexConfigQuantizer",
     "LeannIndexConfigVectorStorage",
-    "LegacyGraphDocumentQuery",
-    "LegacyGraphNodeSelector",
-    "LegacyGraphQuery",
-    "LegacyGraphQueryMetricFreshness",
-    "LegacyGraphResultNode",
-    "LegacyGraphResultNodeDocument",
-    "LegacyGraphResultNodeEvidence",
-    "LegacyGraphSearchResult",
-    "LegacyGraphSearchResultKind",
-    "LegacyGraphSearchResultMetricStatus",
-    "Level",
     "LinearMergePageStatus",
     "LinearMergeRequest",
     "LinearMergeRequestRecords",
@@ -4811,7 +4768,6 @@ __all__ = (
     "MultiMatchQuery",
     "MultiPhraseQuery",
     "NamespaceCatalogRecord",
-    "NodeFilter",
     "NumericRangeQuery",
     "OllamaEmbedderConfig",
     "OllamaEmbedderConfigProvider",
@@ -4839,12 +4795,6 @@ __all__ = (
     "PathFindRequest",
     "PathFindResult",
     "PathFindWeightMode",
-    "PathWeightMode",
-    "PatternEdgeStep",
-    "PatternMatch",
-    "PatternMatchBindings",
-    "PatternMatchComputed",
-    "PatternStep",
     "Permission",
     "PermissionType",
     "PhraseQuery",
@@ -5341,10 +5291,13 @@ __all__ = (
     "StartTablePrivacyScanResponse412",
     "StartTablePrivacyScanResponse422",
     "StartTablePrivacyScanResponse428",
-    "StatefulGraphQueryResults",
     "StatefulQueryRequest",
-    "StatefulQueryRequestExpandStrategy",
-    "StatefulQueryRequestGraphSearches",
+    "StatefulQueryRequestAggregations",
+    "StatefulQueryRequestEmbeddings",
+    "StatefulQueryRequestForeignSources",
+    "StatefulQueryRequestParams",
+    "StatefulQueryRequestQuery",
+    "StatefulQueryRequestSelect",
     "StatefulQueryResponses",
     "StatefulQueryResult",
     "StorageMaintenanceCapabilities",
@@ -5359,7 +5312,6 @@ __all__ = (
     "StreamTranscriptionAudioFormat",
     "STTConfig",
     "STTProvider",
-    "Style",
     "SuccessMessage",
     "SyncLevel",
     "Table",

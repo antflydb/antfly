@@ -12,8 +12,6 @@ from antfly.client_generated.models.graph_query_unsupported_error import (
 from antfly.client_generated.models.graph_query_unsupported_error_reason import (
     GraphQueryUnsupportedErrorReason,
 )
-from antfly.client_generated.models.legacy_graph_search_result import LegacyGraphSearchResult
-from antfly.client_generated.models.stateful_graph_query_results import StatefulGraphQueryResults
 from antfly.client_generated.types import Unset
 from antfly.exceptions import AntflyException
 from antfly.graph_results import decode_query_responses
@@ -29,22 +27,6 @@ def _query_response(graph_result: object, operation: str = "result") -> dict[str
             }
         ]
     }
-
-
-def test_stateful_transport_model_decodes_pre_discriminator_legacy_result() -> None:
-    results = StatefulGraphQueryResults.from_dict(
-        {
-            "neighbors": {
-                "type": "neighbors",
-                "total": 12,
-            }
-        }
-    )
-
-    result = results["neighbors"]
-    assert isinstance(result, LegacyGraphSearchResult)
-    assert isinstance(result.kind, Unset)
-    assert result.total == 12
 
 
 def test_canonical_query_decoder_rejects_legacy_or_missing_discriminator() -> None:

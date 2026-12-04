@@ -323,14 +323,7 @@ pub const Config = struct {
         max_savepoints: usize = 64,
     };
 
-    /// Hot-standby settings, read from the `hot_standby` config section (or the
-    /// deprecated `ha` alias, accepted for one minor release; if both are
-    /// present `hot_standby` wins and `ha` is ignored). Every field mirrors an
-    /// `antfly standalone --ha-*` flag; the runtime fills flags that were not
-    /// given from here, and `antfly ha --config` reads the same section to find
-    /// the node's HA state and admin endpoint. Enum-valued sync fields are kept
-    /// as strings and parsed by the runtime's flag parsers so both surfaces
-    /// accept exactly the same spellings.
+    /// Settings shared by standalone startup and the standby admin CLI.
     pub const HotStandbyConfig = struct {
         admin_url: ?[]const u8 = null,
         admin_token_env: ?[]const u8 = null,
@@ -476,7 +469,6 @@ pub const Config = struct {
         cooperative_execution: platform.inference_settings.CooperativeExecution = .{},
         max_loaded_models: ?i64 = null,
         http_max_body_mb: usize = 10,
-        pool_size: usize = 2,
 
         pub fn deinit(self: *InferenceConfig, alloc: std.mem.Allocator) void {
             if (self.api_url) |value| alloc.free(value);
@@ -879,6 +871,7 @@ pub const Config = struct {
             else => return error.InvalidConfig,
         };
 
+        if (raw_root.contains("ha")) return error.InvalidConfig;
         if (raw_root.get("secrets")) |value| {
             var secret_config = try secrets.parseConfig(alloc, value);
             secret_config.deinit();
@@ -1116,10 +1109,7 @@ pub const Config = struct {
             .lake_cache = lake_cache,
             .lake_indexes = lake_indexes,
             .transaction_sessions = try transactionSessionConfigFromOpenApi(validated.value.transaction_sessions),
-            // `hot_standby` is the current config key; `ha` is accepted for one
-            // minor release as a deprecated alias. If both are set, `hot_standby`
-            // wins and `ha` is silently ignored (no conflict error).
-            .ha = try hotStandbyConfigFromOpenApi(alloc, validated.value.hot_standby orelse validated.value.ha),
+            .ha = try hotStandbyConfigFromOpenApi(alloc, validated.value.hot_standby),
             .inference = if (validated.value.inference) |inference| .{
                 .api_url = if (inference.api_url) |url| (if (url.len > 0) try alloc.dupe(u8, url) else null) else null,
                 .api_key = try rawOptionalStringField(alloc, raw_root.get("inference"), "api_key"),
@@ -1135,7 +1125,6 @@ pub const Config = struct {
                 .cooperative_execution = try parseCooperativeExecution(alloc, raw_root.get("inference")),
                 .max_loaded_models = inference.max_loaded_models,
                 .http_max_body_mb = if (inference.http_max_body_mb) |value| std.math.cast(usize, value) orelse return error.InvalidConfig else 10,
-                .pool_size = if (inference.pool_size) |value| std.math.cast(usize, value) orelse return error.InvalidConfig else 2,
             } else .{},
             .remote_content = try remoteContentForConnections(alloc, raw_root.get("remote_content"), &connections),
             .connections = connections,
@@ -4363,12 +4352,12 @@ test "common config rejects removed top-level storage backend fields" {
     ));
 }
 
-test "common config parses the ha section" {
+test "common config parses the standby section" {
     const alloc = std.testing.allocator;
     var cfg = try Config.parseFromSlice(alloc,
         \\{
-        \\  "ha": {
-        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\  "hot_standby": {
+        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/var/lib/antfly/ha/primary.wal", "slots": "/var/lib/antfly/ha/slots", "node_id": "primary-a" },
         \\    "sync": { "mode": "remote-apply", "selection": "all", "standbys": ["standby-a", "standby-b"], "failure": "block" },
@@ -4380,7 +4369,7 @@ test "common config parses the ha section" {
     defer cfg.deinit();
     const ha = cfg.ha.?;
     try std.testing.expectEqualStrings("http://127.0.0.1:8080", ha.admin_url.?);
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", ha.admin_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", ha.admin_token_env.?);
     try std.testing.expectEqual(@as(u64, 7), ha.cluster_id.?);
     try std.testing.expect(ha.shard_id == null);
     try std.testing.expectEqual(@as(u64, 3), ha.timeline_id.?);
@@ -4405,14 +4394,14 @@ test "common config parses the ha section" {
     ));
 }
 
-test "common config parses the hot_standby section and the deprecated ha alias" {
+test "common config accepts hot_standby and rejects the removed ha key" {
     const alloc = std.testing.allocator;
 
     // `hot_standby` parses exactly like the legacy `ha` section did.
     var via_hot_standby = try Config.parseFromSlice(alloc,
         \\{
         \\  "hot_standby": {
-        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/var/lib/antfly/ha/primary.wal", "slots": "/var/lib/antfly/ha/slots", "node_id": "primary-a" }
         \\  }
@@ -4424,23 +4413,7 @@ test "common config parses the hot_standby section and the deprecated ha alias" 
     try std.testing.expectEqual(@as(u64, 7), hs.cluster_id.?);
     try std.testing.expectEqualStrings("primary-a", hs.primary_node_id.?);
 
-    // The legacy `ha` key is still accepted (deprecated alias).
-    var via_ha = try Config.parseFromSlice(alloc,
-        \\{ "ha": { "identity": { "cluster_id": 9 } } }
-    );
-    defer via_ha.deinit();
-    try std.testing.expectEqual(@as(u64, 9), via_ha.ha.?.cluster_id.?);
-
-    // When both are present, `hot_standby` wins and `ha` is ignored (no
-    // conflict error).
-    var both = try Config.parseFromSlice(alloc,
-        \\{
-        \\  "ha": { "identity": { "cluster_id": 1 } },
-        \\  "hot_standby": { "identity": { "cluster_id": 2 } }
-        \\}
-    );
-    defer both.deinit();
-    try std.testing.expectEqual(@as(u64, 2), both.ha.?.cluster_id.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, "{\"ha\":{}}"));
 }
 
 test "common config parses bounded pgwire listener policy" {

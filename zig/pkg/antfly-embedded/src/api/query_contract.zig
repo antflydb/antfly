@@ -655,12 +655,9 @@ pub const QueryResponseMeta = struct {
 
 /// Transitional public response shaping. This remains API-local; graph
 /// executors and storage graph plans always use the canonical IR.
-const GraphResponseFormat = graph_wire_envelope.Dialect;
-
-fn graphResponseFormat(req: db_mod.types.SearchRequest) !GraphResponseFormat {
+fn validateGraphTransport(req: db_mod.types.SearchRequest) !void {
     const transport = req.graph_query_transport orelse return error.InvalidRemoteResponse;
     if (!transport.matchesOperations(req.graph_queries)) return error.InvalidRemoteResponse;
-    return transport.dialect;
 }
 
 fn appendJsonFieldName(
@@ -2997,7 +2994,7 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
     // even for the overwhelmingly common plain query that uses none of
     // these extensions. If the body contains none of the literal key
     // texts this function ever looks at or rejects on ("lake_read",
-    // "lake_visibility", "value_search_execution", "graph_queries",
+    // "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries",
     // "with", "hierarchy", "timeout_ms", "graph_metric", and everything
     // `isInternalShardFieldName` matches, which already covers
     // "_embedding_limits"), none of them can be present as an object
@@ -3010,7 +3007,7 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
     // falls through, never concluding "absent" from a substring miss.
     only_fast_path: {
         if (std.mem.indexOfScalar(u8, body, '\\') != null) break :only_fast_path;
-        inline for (.{ "lake_read", "lake_visibility", "value_search_execution", "graph_queries", "\"with\"", "\"hierarchy\"", "\"timeout_ms\"", "\"graph_metric\"" }) |needle| {
+        inline for (.{ "lake_read", "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy", "top_n", "graph_queries", "\"with\"", "\"hierarchy\"", "\"timeout_ms\"", "\"graph_metric\"" }) |needle| {
             if (std.mem.indexOf(u8, body, needle) != null) break :only_fast_path;
         }
         inline for (internal_shard_field_names) |field| {
@@ -3021,8 +3018,11 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
-    for ([_][]const u8{ "lake_read", "lake_visibility", "value_search_execution" }) |removed| {
+    for ([_][]const u8{ "lake_read", "lake_visibility", "value_search_execution", "graph_searches", "expand_strategy" }) |removed| {
         if (parsed.value.object.contains(removed)) return error.InvalidQueryRequest;
+    }
+    if (parsed.value.object.get("reranker")) |reranker| {
+        if (reranker == .object and reranker.object.contains("top_n")) return error.InvalidQueryRequest;
     }
     try validateRawGraphQueriesValueAlloc(alloc, parsed.value);
     return .{
@@ -3229,7 +3229,7 @@ fn parseQueryRequestWithDeadlineCore(
     if (request.join != null) return error.UnsupportedQueryRequest;
     if (request.foreign_sources != null) return error.UnsupportedQueryRequest;
 
-    var req: db_mod.types.SearchRequest = .{};
+    var req: db_mod.types.SearchRequest = .{ .return_mode = .member };
     errdefer freeSearchRequest(alloc, &req);
 
     var projection_owner: ?*field_projection.Plan = null;
@@ -3345,11 +3345,6 @@ fn parseQueryRequestWithDeadlineCore(
     }
     if (req.graph_queries.len > 0) {
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
-    }
-    if (comptime @hasField(@TypeOf(request), "expand_strategy")) {
-        if (request.expand_strategy) |expand_strategy| {
-            req.expand_strategy = try parseExpandStrategy(expand_strategy);
-        }
     }
     try validateScoreSortHasScoreBearingSource(req);
 
@@ -3816,7 +3811,7 @@ fn buildPreflightSearchRequestAlloc(
     alloc: std.mem.Allocator,
     request: anytype,
 ) !OwnedQueryRequest {
-    var req: db_mod.types.SearchRequest = .{};
+    var req: db_mod.types.SearchRequest = .{ .return_mode = .member };
     errdefer freeSearchRequest(alloc, &req);
 
     var projection_owner: ?*field_projection.Plan = null;
@@ -3874,11 +3869,6 @@ fn buildPreflightSearchRequestAlloc(
     try normalizeVectorMatchAllComponent(alloc, request, &req);
     req.graph_queries = try buildGraphQueries(alloc, request);
     try applyDecisionGraphInputProjection(alloc, &req);
-    if (comptime @hasField(@TypeOf(request), "expand_strategy")) {
-        if (request.expand_strategy) |expand_strategy| {
-            req.expand_strategy = try parseExpandStrategy(expand_strategy);
-        }
-    }
     try validateScoreSortHasScoreBearingSource(req);
 
     return .{
@@ -4098,7 +4088,7 @@ fn tryParseFastDensePublicQueryRequest(
     if (embeddings.map.count() == 0) return error.UnsupportedQueryRequest;
     if ((request.offset orelse 0) > 0) return error.UnsupportedQueryRequest;
 
-    var req: db_mod.types.SearchRequest = .{};
+    var req: db_mod.types.SearchRequest = .{ .return_mode = .member };
     errdefer freeSearchRequest(alloc, &req);
 
     req.limit = request.limit orelse req.limit;
@@ -4714,10 +4704,7 @@ pub fn encodeQueryResponsesWithDelivery(
             try toOpenApiHitForWire(arena, req, hit, projection);
     }
 
-    const graph_dialect = if (req.graph_queries.len > 0)
-        try graphResponseFormat(req)
-    else
-        null;
+    if (req.graph_queries.len > 0) try validateGraphTransport(req);
     const aggregations = if (meta.aggregation_results.len > 0)
         try buildAggregationResults(arena, req, meta.aggregation_results)
     else
@@ -4728,84 +4715,47 @@ pub fn encodeQueryResponsesWithDelivery(
         try buildGraphMetricResults(arena, result.graph_metric_results)
     else
         null;
-    const response_json = switch (graph_dialect orelse .canonical) {
-        .canonical => blk: {
-            const graph_results = if (graph_dialect != null)
-                try buildBorrowedGraphResults(arena, alloc, req, meta, result, &graph_wire_failure)
-            else
-                null;
-            const query_results = try arena.alloc(metadata_openapi.QueryResult, 1);
-            query_results[0] = .{
-                .hits = .{
-                    .total = queryHitsTotalFromSearchResult(result),
-                    .hits = hits,
-                    .max_score = computeMaxScore(emitted_hits),
-                },
-                .evaluation = if (meta.evaluation_json) |data| try takeOpenApiObjectMap(arena, try ant_json.parseFromSliceLeaky(std.json.Value, arena, data, .{})) else null,
-                .aggregations = aggregations,
-                .graph_metric_results = graph_metric_results,
-                .graph_results = null,
-                .profile = profile,
-                .took = meta.took_ms,
-                .status = 200,
-                .table = req.response_table_name orelse table_name,
-                .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
-                .live_read = if (req.response_live_read) true else null,
-                .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
-            };
-            if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
-                if (sink.hydrator != null) return error.InvalidArgument;
-                if (req.cancellation) |token| try token.check();
-                target.consume(target.ptr, .{ .result = query_results[0], .encoded_sources = encoded_sources }) catch return error.QueryDeliveryFailed;
-                delivered = 0;
-                break :blk try alloc.alloc(u8, 0);
-            };
-            break :blk if (graph_results != null or hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) encodeColumnWire(alloc, graph_results, req, query_results[0], emitted_hits, delivery, &delivered, projection) catch |err| return graph_wire_failure orelse err else try std.json.Stringify.valueAlloc(
-                alloc,
-                metadata_openapi.QueryResponses{ .responses = query_results },
-                .{ .emit_null_optional_fields = false },
-            );
-        },
-        .legacy => blk: {
-            const graph_results = try buildGraphQueryResults(
-                indexes_openapi.StatefulGraphResult,
-                arena,
-                req,
-                meta,
-                result,
-                .legacy,
-            );
-            const query_results = try arena.alloc(metadata_openapi.StatefulQueryResult, 1);
-            query_results[0] = .{
-                .hits = .{
-                    .total = queryHitsTotalFromSearchResult(result),
-                    .hits = hits,
-                    .max_score = computeMaxScore(emitted_hits),
-                },
-                .evaluation = if (meta.evaluation_json) |data| try takeOpenApiObjectMap(arena, try ant_json.parseFromSliceLeaky(std.json.Value, arena, data, .{})) else null,
-                .aggregations = aggregations,
-                .graph_metric_results = graph_metric_results,
-                .graph_results = graph_results,
-                .profile = profile,
-                .took = meta.took_ms,
-                .status = 200,
-                .table = req.response_table_name orelse table_name,
-                .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
-                .live_read = if (req.response_live_read) true else null,
-                .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
-            };
-            break :blk if (hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) try encodeColumnWire(alloc, null, req, query_results[0], emitted_hits, delivery, &delivered, projection) else try std.json.Stringify.valueAlloc(
-                alloc,
-                metadata_openapi.StatefulQueryResponses{ .responses = query_results },
-                .{ .emit_null_optional_fields = false },
-            );
-        },
+    const response_json = blk: {
+        const graph_results = if (req.graph_queries.len != 0)
+            try buildBorrowedGraphResults(arena, alloc, req, meta, result, &graph_wire_failure)
+        else
+            null;
+        const query_results = try arena.alloc(metadata_openapi.QueryResult, 1);
+        query_results[0] = .{
+            .hits = .{
+                .total = queryHitsTotalFromSearchResult(result),
+                .hits = hits,
+                .max_score = computeMaxScore(emitted_hits),
+            },
+            .evaluation = if (meta.evaluation_json) |data| try takeOpenApiObjectMap(arena, try ant_json.parseFromSliceLeaky(std.json.Value, arena, data, .{})) else null,
+            .aggregations = aggregations,
+            .graph_metric_results = graph_metric_results,
+            .graph_results = null,
+            .profile = profile,
+            .took = meta.took_ms,
+            .status = 200,
+            .table = req.response_table_name orelse table_name,
+            .remote_snapshot = meta.remote_snapshot orelse if (req.native_query_cut != null) req.remote_snapshot else null,
+            .live_read = if (req.response_live_read) true else null,
+            .resolved_indexes = try responseResolvedIndexNames(arena, req, meta),
+        };
+        if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
+            if (sink.hydrator != null) return error.InvalidArgument;
+            if (req.cancellation) |token| try token.check();
+            target.consume(target.ptr, .{ .result = query_results[0], .encoded_sources = encoded_sources }) catch return error.QueryDeliveryFailed;
+            delivered = 0;
+            break :blk try alloc.alloc(u8, 0);
+        };
+        break :blk if (graph_results != null or hasColumnSources(emitted_hits) or hasFinalizedWireSources(req, emitted_hits, projection) or (if (delivery) |sink| sink.hydrator != null else false)) encodeColumnWire(alloc, graph_results, req, query_results[0], emitted_hits, delivery, &delivered, projection) catch |err| return graph_wire_failure orelse err else try std.json.Stringify.valueAlloc(
+            alloc,
+            metadata_openapi.QueryResponses{ .responses = query_results },
+            .{ .emit_null_optional_fields = false },
+        );
     };
 
     return .{
         .delivered_bytes = delivered,
         .identity_read_generation = result.identity_read_generation orelse req.identity_read_generation,
-        .graph_dialect = graph_dialect,
         // OpenAPI optional response fields are absent unless populated; they
         // are not nullable. Keeping nulls out also preserves the compact wire
         // shape now that hierarchy is represented by generated response types.
@@ -6426,12 +6376,7 @@ fn buildGraphQueryResults(
     req: db_mod.types.SearchRequest,
     meta: QueryResponseMeta,
     result: db_mod.types.SearchResult,
-    response_format: GraphResponseFormat,
 ) !std.json.ArrayHashMap(Result) {
-    comptime {
-        if (Result != indexes_openapi.GraphResult and Result != indexes_openapi.StatefulGraphResult)
-            @compileError("graph result map must use a canonical or stateful transport result");
-    }
     var out: std.json.ArrayHashMap(Result) = .{};
     errdefer out.deinit(alloc);
 
@@ -6446,16 +6391,7 @@ fn buildGraphQueryResults(
     for (result.graph_results) |graph_result| {
         const graph_query = findGraphQuery(req.graph_queries, graph_result.name) orelse
             return error.InvalidRemoteResponse;
-        const converted: Result = (if (Result == indexes_openapi.GraphResult)
-            toOpenApiGraphQueryResult(alloc, graph_query.query, meta, graph_result)
-        else
-            toOpenApiStatefulGraphResultWithFormat(
-                alloc,
-                graph_query.query,
-                meta,
-                graph_result,
-                response_format,
-            )) catch |err| {
+        const converted: Result = toOpenApiGraphQueryResult(alloc, graph_query.query, meta, graph_result) catch |err| {
             if (graph_path_weight_diagnostic.isDomainError(err)) {
                 graph_path_weight_diagnostic.record(graph_query.name, graph_query.query, err);
             }
@@ -6563,23 +6499,7 @@ fn toOpenApiGraphQueryResult(
     meta: QueryResponseMeta,
     graph_result: db_mod.types.GraphSearchResult,
 ) !indexes_openapi.GraphResult {
-    const result = try toOpenApiStatefulGraphResultWithFormat(alloc, query, meta, graph_result, .canonical);
-    return switch (result) {
-        .graph_nodes_result => |value| .{ .graph_nodes_result = value.* },
-        .graph_paths_result => |value| .{ .graph_paths_result = value.* },
-        .graph_aggregates_result => |value| .{ .graph_aggregates_result = value.* },
-        .graph_bindings_result => |value| .{ .graph_bindings_result = value.* },
-        .legacy_graph_search_result => unreachable,
-    };
-}
-
-fn toOpenApiStatefulGraphResultWithFormat(
-    alloc: std.mem.Allocator,
-    query: graph_query_mod.GraphQuery,
-    meta: QueryResponseMeta,
-    graph_result: db_mod.types.GraphSearchResult,
-    response_format: GraphResponseFormat,
-) !indexes_openapi.StatefulGraphResult {
+    _ = meta;
     var document_lookup = try GraphDocumentLookup.initProjected(
         alloc,
         graph_result.hits,
@@ -6588,25 +6508,6 @@ fn toOpenApiStatefulGraphResultWithFormat(
     );
     defer document_lookup.deinit(alloc);
 
-    if (response_format == .legacy) {
-        const response = try alloc.create(indexes_openapi.LegacyGraphSearchResult);
-        errdefer alloc.destroy(response);
-        response.* = .{
-            .type = legacyGraphQueryType(query.query_type),
-            .nodes = try toOpenApiLegacyGraphNodes(alloc, graph_result, &document_lookup),
-            .paths = try toOpenApiPaths(alloc, graph_result.paths),
-            .matches = try toOpenApiLegacyPatternMatches(
-                alloc,
-                graph_result,
-                query.params.include_paths,
-                &document_lookup,
-            ),
-            .total = @intCast(graph_result.total_hits),
-            .took = meta.took_ms,
-            .metric_status = try toOpenApiGraphMetricStatusMap(alloc, graph_result.metric_status),
-        };
-        return .{ .legacy_graph_search_result = response };
-    }
     if (query.match_pattern != null and query.aggregates.len == 0) {
         const return_limit: usize = @intCast(query.evaluation_output_limit orelse (if (query.return_limit == 0) 100 else query.return_limit));
         if (graph_result.matches.len > return_limit)
@@ -6622,9 +6523,7 @@ fn toOpenApiStatefulGraphResultWithFormat(
             for (graph_result.matches, values) |match, *value| value.* = try takeOpenApiObjectMap(alloc, try ant_json.parseFromSliceLeaky(std.json.Value, alloc, match.computed_json orelse return error.InvalidRemoteResponse, .{}));
             break :blk values;
         } else null;
-        const response = try alloc.create(indexes_openapi.GraphBindingsResult);
-        errdefer alloc.destroy(response);
-        response.* = .{
+        const response: indexes_openapi.GraphBindingsResult = .{
             .kind = "bindings",
             .computed = computed,
             .rows = rows,
@@ -6641,9 +6540,7 @@ fn toOpenApiStatefulGraphResultWithFormat(
         // result, even if every individual accumulator claims exactness.
         if (graph_result.truncated) return error.QueryCandidateBudgetExceeded;
         const aggregates = try toOpenApiGraphAggregates(alloc, query, graph_result);
-        const response = try alloc.create(indexes_openapi.GraphAggregatesResult);
-        errdefer alloc.destroy(response);
-        response.* = .{
+        const response: indexes_openapi.GraphAggregatesResult = .{
             .kind = "aggregates",
             .aggregates = aggregates,
             .stats = .{
@@ -6684,9 +6581,7 @@ fn toOpenApiStatefulGraphResultWithFormat(
                 .document = try document_lookup.document(node.key, node.table),
             };
         }
-        const response = try alloc.create(indexes_openapi.GraphPathsResult);
-        errdefer alloc.destroy(response);
-        response.* = .{
+        const response: indexes_openapi.GraphPathsResult = .{
             .kind = "paths",
             .paths = path_results,
             .stats = .{
@@ -6701,9 +6596,7 @@ fn toOpenApiStatefulGraphResultWithFormat(
         &document_lookup,
         query.params.include_paths,
     );
-    const response = try alloc.create(indexes_openapi.GraphNodesResult);
-    errdefer alloc.destroy(response);
-    response.* = .{
+    const response: indexes_openapi.GraphNodesResult = .{
         .kind = "nodes",
         .nodes = nodes,
         .metric_status = try toOpenApiGraphMetricStatusMap(alloc, graph_result.metric_status),
@@ -6713,53 +6606,6 @@ fn toOpenApiStatefulGraphResultWithFormat(
         },
     };
     return .{ .graph_nodes_result = response };
-}
-
-fn legacyGraphQueryType(query_type: graph_query_mod.QueryType) indexes_openapi.GraphQueryType {
-    return switch (query_type) {
-        .traverse => .traverse,
-        .neighbors => .neighbors,
-        .shortest_path => .shortest_path,
-        .k_shortest_paths => .k_shortest_paths,
-        .pattern => .pattern,
-    };
-}
-
-fn toOpenApiLegacyPatternMatches(
-    alloc: std.mem.Allocator,
-    graph_result: db_mod.types.GraphSearchResult,
-    include_paths: bool,
-    document_lookup: *GraphDocumentLookup,
-) !?[]const indexes_openapi.PatternMatch {
-    if (graph_result.matches.len == 0) return null;
-    const out = try alloc.alloc(indexes_openapi.PatternMatch, graph_result.matches.len);
-    for (graph_result.matches, 0..) |match, i| {
-        var bindings: std.json.ArrayHashMap(indexes_openapi.LegacyGraphResultNode) = .{};
-        errdefer bindings.deinit(alloc);
-        for (match.bindings) |binding| {
-            try bindings.map.put(alloc, binding.alias, .{
-                .key = binding.node.key,
-                .table = binding.node.table,
-                .depth = @intCast(binding.node.depth),
-                .distance = binding.node.distance,
-                .document = try document_lookup.document(
-                    binding.node.key,
-                    binding.node.table,
-                ),
-                .path = binding.node.path,
-                .path_edges = try toOpenApiOptionalPathEdges(alloc, binding.node.path_edges),
-                .provenance = binding.node.provenance,
-                .evidence = try graphNodeEvidenceObjectMap(alloc, binding.node),
-                .edges = null,
-            });
-        }
-        out[i] = .{
-            ._computed = if (match.computed_json) |bytes| try takeOpenApiObjectMap(alloc, try ant_json.parseFromSliceLeaky(std.json.Value, alloc, bytes, .{})) else null,
-            .bindings = bindings,
-            .path = if (include_paths) try toOpenApiPathEdges(alloc, match.path) else null,
-        };
-    }
-    return out;
 }
 
 fn toOpenApiGraphRows(
@@ -6918,29 +6764,6 @@ fn validateCanonicalGraphResultNode(node: graph_query_mod.GraphResultNode) !void
     if (!graph_query_mod.isCanonicalResultNode(node)) return error.InvalidRemoteResponse;
 }
 
-fn toOpenApiLegacyGraphNodes(
-    alloc: std.mem.Allocator,
-    graph_result: db_mod.types.GraphSearchResult,
-    document_lookup: *GraphDocumentLookup,
-) ![]const indexes_openapi.LegacyGraphResultNode {
-    const nodes = try alloc.alloc(indexes_openapi.LegacyGraphResultNode, graph_result.nodes.len);
-    for (graph_result.nodes, 0..) |node, i| {
-        nodes[i] = .{
-            .key = node.key,
-            .table = node.table,
-            .depth = @intCast(node.depth),
-            .distance = node.distance,
-            .document = try document_lookup.document(node.key, node.table),
-            .path = node.path,
-            .path_edges = try toOpenApiOptionalPathEdges(alloc, node.path_edges),
-            .provenance = node.provenance,
-            .evidence = try graphNodeEvidenceObjectMap(alloc, node),
-            .edges = null,
-        };
-    }
-    return nodes;
-}
-
 fn toOpenApiGraphNodePath(
     alloc: std.mem.Allocator,
     node: graph_query_mod.GraphResultNode,
@@ -6955,22 +6778,6 @@ fn toOpenApiGraphNodePath(
         out[i] = .{
             .key = key,
             .table = if (tables) |values| values[i] else null,
-        };
-    }
-    return out;
-}
-
-fn toOpenApiPaths(
-    alloc: std.mem.Allocator,
-    paths: []const db_mod.types.GraphPath,
-) ![]const indexes_openapi.Path {
-    const out = try alloc.alloc(indexes_openapi.Path, paths.len);
-    for (paths, 0..) |path, i| {
-        out[i] = .{
-            .nodes = path.nodes,
-            .edges = try toOpenApiPathEdges(alloc, path.edges),
-            .total_weight = path.total_weight,
-            .length = @intCast(path.length),
         };
     }
     return out;
@@ -10312,12 +10119,6 @@ fn buildGraphQueries(
     alloc: std.mem.Allocator,
     request: anytype,
 ) ![]const db_mod.types.NamedGraphQuery {
-    if (comptime @hasField(@TypeOf(request), "graph_searches")) {
-        if (request.graph_queries != null and request.graph_searches != null)
-            return error.InvalidQueryRequest;
-        if (request.graph_queries != null and request.expand_strategy != null)
-            return error.InvalidQueryRequest;
-    }
     if (request.graph_queries) |queries| {
         if (queries.map.count() > graph_query_mod.max_named_queries) return error.InvalidQueryRequest;
     }
@@ -10345,21 +10146,6 @@ fn buildGraphQueries(
             name_owned = false;
             query_owned = false;
         }
-    } else if (comptime @hasField(@TypeOf(request), "graph_searches")) {
-        if (request.graph_searches) |graph_searches| {
-            var it = graph_searches.map.iterator();
-            while (it.next()) |entry| {
-                const name = try alloc.dupe(u8, entry.key_ptr.*);
-                var name_owned = true;
-                errdefer if (name_owned) alloc.free(name);
-                const query = try parseLegacyGraphQuery(alloc, entry.value_ptr.*);
-                var query_owned = true;
-                errdefer if (query_owned) freeGraphQuery(alloc, query);
-                try items.append(alloc, .{ .name = name, .query = query });
-                name_owned = false;
-                query_owned = false;
-            }
-        }
     }
     return try items.toOwnedSlice(alloc);
 }
@@ -10380,99 +10166,6 @@ pub fn parseGraphQuery(
             .k_shortest_paths,
         ),
     };
-}
-
-pub fn parseLegacyGraphQuery(
-    alloc: std.mem.Allocator,
-    query: indexes_openapi.LegacyGraphQuery,
-) !graph_query_mod.GraphQuery {
-    const params = try parseLegacyGraphQueryParams(alloc, query.params);
-    errdefer freeGraphQueryParams(alloc, params);
-    const index_name = try alloc.dupe(u8, query.index_name);
-    errdefer alloc.free(index_name);
-    const start_nodes = try parseLegacyGraphNodeSelector(alloc, query.start_nodes orelse return error.UnsupportedQueryRequest);
-    errdefer freeGraphNodeSelector(alloc, start_nodes);
-    const target_nodes = if (query.target_nodes) |selector|
-        try parseLegacyGraphNodeSelector(alloc, selector)
-    else
-        null;
-    errdefer if (target_nodes) |selector| freeGraphNodeSelector(alloc, selector);
-    const pattern = if (query.pattern) |steps|
-        try parseLegacyPatternSteps(alloc, steps)
-    else
-        @constCast((&[_]graph_pattern_mod.PatternStep{})[0..]);
-    errdefer freePatternSteps(alloc, pattern);
-    const return_aliases = if (query.return_aliases) |aliases|
-        try cloneFields(alloc, aliases)
-    else
-        @constCast((&[_][]const u8{})[0..]);
-    errdefer freeOwnedStringSlice(alloc, return_aliases);
-    if (query.include_edges == true) return error.UnsupportedQueryRequest;
-    const fields = if (query.fields) |requested_fields|
-        try cloneFields(alloc, requested_fields)
-    else
-        @constCast((&[_][]const u8{})[0..]);
-    errdefer freeOwnedStringSlice(alloc, fields);
-    const metric_freshness = if (query.metric_freshness) |freshness|
-        try parseGraphMetricFreshnessString(freshness)
-    else
-        graph_query_mod.GraphMetricFreshness.published;
-    const metrics = if (query.metrics) |values|
-        try parseGraphMetricReads(alloc, values, metric_freshness)
-    else
-        @constCast((&[_]graph_query_mod.GraphMetricRead{})[0..]);
-    errdefer freeGraphMetricReads(alloc, metrics);
-    const metric_order = if (query.order_by) |values|
-        try parseGraphMetricOrders(alloc, values, metric_freshness)
-    else
-        @constCast((&[_]graph_query_mod.GraphMetricOrder{})[0..]);
-    errdefer freeGraphMetricOrders(alloc, metric_order);
-    const metric_filters = if (query.where_metric) |values|
-        try parseGraphMetricFilters(alloc, values, metric_freshness)
-    else
-        @constCast((&[_]graph_query_mod.GraphMetricFilter{})[0..]);
-    errdefer freeGraphMetricFilters(alloc, metric_filters);
-
-    if (query.type == .pattern) {
-        if (pattern.len == 0) return error.UnsupportedQueryRequest;
-    } else if (pattern.len > 0 or return_aliases.len > 0) {
-        return error.UnsupportedQueryRequest;
-    }
-
-    const k: u32 = if (query.params) |graph_params|
-        if (graph_params.k) |raw| blk: {
-            const value = std.math.cast(u32, raw) orelse return error.InvalidQueryRequest;
-            if (value < 1 or value > 100) return error.InvalidQueryRequest;
-            break :blk value;
-        } else 1
-    else
-        1;
-
-    const parsed_query: graph_query_mod.GraphQuery = .{
-        .query_type = switch (query.type) {
-            .traverse => .traverse,
-            .neighbors => .neighbors,
-            .shortest_path => .shortest_path,
-            .k_shortest_paths => .k_shortest_paths,
-            .pattern => .pattern,
-        },
-        .index_name = index_name,
-        .start_nodes = start_nodes,
-        .params = params,
-        .target_nodes = target_nodes,
-        .k = k,
-        .pattern = pattern,
-        .return_aliases = return_aliases,
-        .include_documents = query.include_documents orelse false,
-        .fields = fields,
-        .include_all_fields = query.fields == null,
-        .metrics = metrics,
-        .order_by = metric_order,
-        .where_metric = metric_filters,
-        .include_metric_status = query.include_metric_status orelse false,
-    };
-    try graph_query_mod.validateGraphMetricQueryShape(parsed_query);
-    return parsed_query;
 }
 
 fn parseGraphMetricQueriesAlloc(
@@ -10807,116 +10500,6 @@ fn parseGraphMetricFilters(alloc: std.mem.Allocator, values: []const indexes_ope
         initialized += 1;
     }
     return out;
-}
-
-fn parseLegacyPatternSteps(
-    alloc: std.mem.Allocator,
-    value: []const indexes_openapi.PatternStep,
-) ![]const graph_pattern_mod.PatternStep {
-    if (value.len == 0 or value.len > graph_pattern_mod.max_pattern_steps)
-        return error.InvalidQueryRequest;
-    const steps = try alloc.alloc(graph_pattern_mod.PatternStep, value.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (steps[0..initialized]) |step| {
-            alloc.free(step.alias);
-            freePatternNodeFilter(alloc, step.node_filter);
-            freeOwnedStringSlice(alloc, step.edge.types);
-            step.edge.edge_filter.deinit(alloc);
-        }
-        alloc.free(steps);
-    }
-
-    for (value, 0..) |step, i| {
-        const requested_edge_types = if (step.edge) |edge|
-            edge.types orelse &.{}
-        else
-            &.{};
-        graph_query_mod.validateEdgeTypes(requested_edge_types) catch return error.InvalidQueryRequest;
-        const edge_types = try cloneFields(alloc, requested_edge_types);
-        errdefer freeOwnedStringSlice(alloc, edge_types);
-        const edge_filter = if (step.edge) |edge| if (edge.edge_filter) |predicate| relationship_filter.parsePublicAlloc(alloc, predicate) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest else relationship_filter.Filter{} else relationship_filter.Filter{};
-        errdefer edge_filter.deinit(alloc);
-        steps[i] = .{
-            .alias = try alloc.dupe(u8, step.alias orelse ""),
-            .node_filter = try parseLegacyPatternNodeFilter(alloc, step.node_filter),
-            .edge = if (step.edge) |edge| .{
-                .direction = if (edge.direction) |direction| switch (direction) {
-                    .out => .out,
-                    .in => .in,
-                    .both => .both,
-                } else .out,
-                .min_hops = if (edge.min_hops) |raw| std.math.cast(u32, raw) orelse return error.InvalidQueryRequest else 1,
-                .max_hops = if (edge.max_hops) |raw| std.math.cast(u32, raw) orelse return error.InvalidQueryRequest else 1,
-                .min_weight = legacyWeightBound(edge.min_weight),
-                .max_weight = legacyWeightBound(edge.max_weight),
-                .types = edge_types,
-                .edge_filter = edge_filter,
-            } else .{ .types = edge_types },
-        };
-        if (step.edge != null and (steps[i].edge.min_hops > steps[i].edge.max_hops or
-            steps[i].edge.max_hops > graph_pattern_mod.max_pattern_hops))
-            return error.InvalidQueryRequest;
-        initialized += 1;
-    }
-    return steps;
-}
-
-fn parseLegacyPatternNodeFilter(
-    alloc: std.mem.Allocator,
-    filter: ?indexes_openapi.NodeFilter,
-) !graph_pattern_mod.NodeFilter {
-    const value = filter orelse return .{};
-    var out: graph_pattern_mod.NodeFilter = .{};
-    errdefer freePatternNodeFilter(alloc, out);
-    if (value.filter_prefix) |prefix| out.filter_prefix = try alloc.dupe(u8, prefix);
-    if (value.filter_query) |filter_query| {
-        // Apply ordinary retrieval's bounded filter normalization, including
-        // structured scalar and array predicates, before graph admission.
-        out.filter_query_json = try normalizePublicStoredFilterQueryAlloc(alloc, @as(std.json.Value, .{ .object = filter_query.map }));
-    }
-    return out;
-}
-
-fn parseLegacyGraphQueryParams(
-    alloc: std.mem.Allocator,
-    params: ?indexes_openapi.GraphQueryParams,
-) !graph_query_mod.QueryParams {
-    const value = params orelse return .{};
-    if (value.algorithm != null or value.algorithm_params != null) return error.UnsupportedQueryRequest;
-    const max_depth = if (value.max_depth) |raw| std.math.cast(u32, raw) orelse return error.InvalidQueryRequest else 3;
-    const max_results = if (value.max_results) |raw| std.math.cast(u32, raw) orelse return error.InvalidQueryRequest else 100;
-    if (max_depth < 1 or max_depth > 64 or max_results < 1 or max_results > 10_000)
-        return error.InvalidQueryRequest;
-    const node_filter = try parseLegacyPatternNodeFilter(alloc, value.node_filter);
-    errdefer freePatternNodeFilter(alloc, node_filter);
-    const requested_edge_types = value.edge_types orelse &.{};
-    graph_query_mod.validateEdgeTypes(requested_edge_types) catch return error.InvalidQueryRequest;
-    const edge_types = try cloneFields(alloc, requested_edge_types);
-    errdefer freeOwnedStringSlice(alloc, edge_types);
-    const edge_filter = if (value.edge_filter) |predicate| relationship_filter.parsePublicAlloc(alloc, predicate) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest else relationship_filter.Filter{};
-    errdefer edge_filter.deinit(alloc);
-    return .{
-        .edge_types = edge_types,
-        .edge_filter = edge_filter,
-        .direction = if (value.direction) |direction| switch (direction) {
-            .out => .out,
-            .in => .in,
-            .both => .both,
-        } else .out,
-        .max_depth = max_depth,
-        .max_results = max_results,
-        .min_weight = legacyWeightBound(value.min_weight),
-        .max_weight = legacyWeightBound(value.max_weight),
-        .deduplicate = value.deduplicate_nodes orelse true,
-        .include_paths = value.include_paths orelse false,
-        .weight_mode = if (value.weight_mode) |mode| switch (mode) {
-            .min_hops => .min_hops,
-            .min_weight => .min_weight,
-            .max_weight => .max_weight,
-        } else .min_hops,
-        .node_filter = node_filter,
-    };
 }
 
 fn parseGraphTraverseQuery(alloc: std.mem.Allocator, value: indexes_openapi.GraphTraverseQuery) !graph_query_mod.GraphQuery {
@@ -11749,51 +11332,6 @@ fn parseGraphNodeSelector(
     };
 }
 
-fn parseLegacyGraphNodeSelector(
-    alloc: std.mem.Allocator,
-    selector: indexes_openapi.LegacyGraphNodeSelector,
-) !graph_query_mod.NodeSelector {
-    if (selector.node_filter != null) return error.UnsupportedQueryRequest;
-    const selector_count = @as(u8, @intFromBool(selector.keys != null)) +
-        @as(u8, @intFromBool(selector.identities != null)) +
-        @as(u8, @intFromBool(selector.result_ref != null));
-    if (selector_count != 1) return error.InvalidQueryRequest;
-    if (selector.keys) |keys| {
-        if (selector.limit != null) return error.InvalidQueryRequest;
-        const owned_keys = try cloneFields(alloc, keys);
-        return .{ .keys = owned_keys };
-    }
-    if (selector.identities) |identities| {
-        if (selector.limit != null or identities.len == 0) return error.InvalidQueryRequest;
-        const owned = try alloc.alloc(graph_query_mod.NodeIdentity, identities.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (owned[0..initialized]) |identity| {
-                alloc.free(identity.key);
-                if (identity.table) |table| alloc.free(table);
-            }
-            alloc.free(owned);
-        }
-        for (identities, 0..) |identity, i| {
-            owned[i] = .{ .key = try alloc.dupe(u8, identity.key), .table = null };
-            initialized += 1;
-            if (identity.table) |value| owned[i].table = try alloc.dupe(u8, value);
-        }
-        return .{ .identities = owned };
-    }
-    if (selector.result_ref) |result_ref| {
-        const canonical_ref = legacyGraphResultRef(result_ref) orelse return error.InvalidQueryRequest;
-        return .{ .result_ref = .{
-            .ref = try alloc.dupe(u8, canonical_ref),
-            .limit = if (selector.limit) |limit|
-                std.math.cast(u32, limit) orelse return error.InvalidQueryRequest
-            else
-                0,
-        } };
-    }
-    return error.UnsupportedQueryRequest;
-}
-
 fn cloneGraphNodeIdentities(
     alloc: std.mem.Allocator,
     identities: []const indexes_openapi.GraphPathEndpoint,
@@ -11877,21 +11415,6 @@ fn validateGraphResultRef(ref: []const u8) !void {
     if (std.mem.startsWith(u8, ref, prefix) and
         graph_query_mod.isValidIdentifier(ref[prefix.len..])) return;
     return error.InvalidQueryRequest;
-}
-
-fn legacyGraphResultRef(ref: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, ref, "$full_text_results") or
-        std.mem.eql(u8, ref, "$embeddings_results") or
-        std.mem.eql(u8, ref, "$fused_results")) return ref;
-    if (std.mem.startsWith(u8, ref, "$graph_results.") and
-        ref.len > "$graph_results.".len) return ref;
-    return null;
-}
-
-fn parseExpandStrategy(text: []const u8) !graph_query_mod.ExpandStrategy {
-    if (std.mem.eql(u8, text, "union")) return .@"union";
-    if (std.mem.eql(u8, text, "intersection")) return .intersection;
-    return error.UnsupportedQueryRequest;
 }
 
 fn appendUniqueOwnedString(
@@ -13068,7 +12591,7 @@ fn applyPublicHierarchyControls(
     var children_set = false;
     var grouped_matches_set = false;
     // Presence of an empty hierarchy object is the canonical direct-match form.
-    // Omitting hierarchy entirely retains the legacy default result shape.
+    // Omission selects the same direct-match mode.
     var has_new_controls = hierarchy.object.count() == 0;
     var has_legacy_controls = false;
 
@@ -14187,7 +13710,7 @@ fn consumerTests() type {
             try std.testing.expect(db_mod.peekLastSortRejectionDiagnostic() == null);
         }
 
-        test "graph response format uses admitted metadata and fails closed on plan drift" {
+        test "graph response encoding checks admitted operations for plan drift" {
             const queries = [_]db_mod.types.NamedGraphQuery{.{
                 .name = "walk",
                 .query = .{
@@ -14196,33 +13719,20 @@ fn consumerTests() type {
                     .start_nodes = .{ .keys = &.{"doc:a"} },
                 },
             }};
-            try std.testing.expectEqual(GraphResponseFormat.canonical, try graphResponseFormat(
+            try validateGraphTransport(
                 .{
                     .graph_queries = &queries,
                     .graph_query_transport = .{
-                        .dialect = .canonical,
                         .operations_json = "{\"walk\":{}}",
                         .admitted_operations_ptr = @ptrCast(queries[0..].ptr),
                         .admitted_operations_len = queries.len,
                     },
                 },
-            ));
-            try std.testing.expectEqual(GraphResponseFormat.legacy, try graphResponseFormat(
+            );
+            try std.testing.expectError(error.InvalidRemoteResponse, validateGraphTransport(
                 .{
                     .graph_queries = &queries,
                     .graph_query_transport = .{
-                        .dialect = .legacy,
-                        .operations_json = "{\"walk\":{}}",
-                        .admitted_operations_ptr = @ptrCast(queries[0..].ptr),
-                        .admitted_operations_len = queries.len,
-                    },
-                },
-            ));
-            try std.testing.expectError(error.InvalidRemoteResponse, graphResponseFormat(
-                .{
-                    .graph_queries = &queries,
-                    .graph_query_transport = .{
-                        .dialect = .canonical,
                         .operations_json = "{}",
                         .admitted_operations_ptr = @ptrCast(queries[0..].ptr),
                         .admitted_operations_len = 0,
@@ -14232,11 +13742,10 @@ fn consumerTests() type {
 
             var same_name_different_plan = queries;
             same_name_different_plan[0].query.index_name = "other_graph_idx";
-            try std.testing.expectError(error.InvalidRemoteResponse, graphResponseFormat(
+            try std.testing.expectError(error.InvalidRemoteResponse, validateGraphTransport(
                 .{
                     .graph_queries = &same_name_different_plan,
                     .graph_query_transport = .{
-                        .dialect = .canonical,
                         .operations_json = "{\"walk\":{}}",
                         .admitted_operations_ptr = @ptrCast(queries[0..].ptr),
                         .admitted_operations_len = queries.len,
@@ -15162,7 +14671,6 @@ fn consumerTests() type {
                 .{ .graph_queries = &named_queries },
                 .{},
                 .{ .alloc = alloc, .hits = &.{}, .total_hits = 0, .graph_results = &.{} },
-                .canonical,
             ));
             try std.testing.expectError(error.InvalidRemoteResponse, toOpenApiGraphQueryResult(
                 alloc,
@@ -15243,7 +14751,6 @@ fn consumerTests() type {
                     .total_hits = 0,
                     .graph_results = @constCast(unknown_results[0..]),
                 },
-                .canonical,
             ));
         }
 
@@ -15446,98 +14953,6 @@ fn consumerTests() type {
             ));
         }
 
-        test "deprecated graph search preserves its response envelope" {
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena.deinit();
-            const alloc = arena.allocator();
-            const result = try toOpenApiStatefulGraphResultWithFormat(
-                alloc,
-                .{
-                    .query_type = .neighbors,
-                    .index_name = "graph_idx",
-                    .start_nodes = .{ .keys = &.{"doc:a"} },
-                },
-                .{ .took_ms = 3 },
-                .{
-                    .name = @constCast("neighbors"),
-                    .hits = &.{},
-                    .total_hits = 12,
-                },
-                .legacy,
-            );
-
-            try std.testing.expect(result == .legacy_graph_search_result);
-            const legacy = result.legacy_graph_search_result;
-            try std.testing.expect(legacy.kind == null);
-            try std.testing.expectEqual(indexes_openapi.GraphQueryType.neighbors, legacy.type);
-            try std.testing.expectEqual(@as(i64, 12), legacy.total);
-            try std.testing.expectEqual(@as(?i64, 3), legacy.took);
-
-            const named_queries = [_]db_mod.types.NamedGraphQuery{.{
-                .name = "neighbors",
-                .query = .{
-                    .query_type = .neighbors,
-                    .index_name = "graph_idx",
-                    .start_nodes = .{ .keys = &.{"doc:a"} },
-                },
-            }};
-            const graph_results = [_]db_mod.types.GraphSearchResult{.{
-                .name = @constCast("neighbors"),
-                .hits = &.{},
-                .total_hits = 12,
-            }};
-            var encoded = try encodeQueryResponses(
-                alloc,
-                "docs",
-                .{
-                    .graph_queries = &named_queries,
-                    .graph_query_transport = .{
-                        .dialect = .legacy,
-                        .operations_json =
-                        \\{"neighbors":{"type":"neighbors"}}
-                        ,
-                        .admitted_operations_ptr = @ptrCast(named_queries[0..].ptr),
-                        .admitted_operations_len = named_queries.len,
-                    },
-                },
-                .{ .took_ms = 3 },
-                .{
-                    .alloc = alloc,
-                    .hits = &.{},
-                    .total_hits = 0,
-                    .graph_results = @constCast(graph_results[0..]),
-                },
-            );
-            defer encoded.deinit(alloc);
-            try std.testing.expectEqual(GraphResponseFormat.legacy, encoded.graph_dialect.?);
-
-            var parsed = try ant_json.parseFromSlice(std.json.Value, alloc, encoded.json, .{});
-            defer parsed.deinit();
-            const encoded_legacy = parsed.value.object
-                .get("responses").?.array.items[0].object
-                .get("graph_results").?.object
-                .get("neighbors").?;
-            try std.testing.expect(encoded_legacy.object.get("kind") == null);
-
-            // Model the strict v0.2 generated response type. Its decoder rejects
-            // unknown fields, so this is the compatibility direction that merely
-            // accepting pre-discriminator responses in new clients does not cover.
-            const LegacyGraphSearchResultV02 = struct {
-                type: indexes_openapi.GraphQueryType,
-                nodes: ?std.json.Value = null,
-                paths: ?std.json.Value = null,
-                matches: ?std.json.Value = null,
-                total: i64,
-                took: ?i64 = null,
-            };
-            const encoded_legacy_json = try std.json.Stringify.valueAlloc(alloc, encoded_legacy, .{});
-            defer alloc.free(encoded_legacy_json);
-            var parsed_v02 = try std.json.parseFromSlice(LegacyGraphSearchResultV02, alloc, encoded_legacy_json, .{});
-            defer parsed_v02.deinit();
-            try std.testing.expectEqual(indexes_openapi.GraphQueryType.neighbors, parsed_v02.value.type);
-            try std.testing.expectEqual(@as(i64, 12), parsed_v02.value.total);
-        }
-
         test "canonical graph paths preserve table-qualified node identities" {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
@@ -15597,10 +15012,6 @@ fn consumerTests() type {
             try std.testing.expectEqual(indexes_openapi.GraphPathObjective.min_hops, canonical_path.objective);
             try std.testing.expectEqual(@as(f64, 1), canonical_path.weight_sum);
             try std.testing.expectEqual(@as(f64, 1), canonical_path.objective_value);
-
-            const legacy = try toOpenApiStatefulGraphResultWithFormat(alloc, query, .{}, graph_result, .legacy);
-            try std.testing.expect(legacy == .legacy_graph_search_result);
-            try std.testing.expectEqualStrings("shared", legacy.legacy_graph_search_result.paths.?[0].nodes.?[1]);
         }
 
         test "canonical graph path objective exposes max weight product" {
@@ -15616,51 +15027,6 @@ fn consumerTests() type {
                 .length = 2,
             };
             try std.testing.expectApproxEqAbs(@as(f64, 0.4), graphPathObjectiveValue(path, .max_weight), 0.000001);
-        }
-
-        test "generated stateful graph result union decodes pre-discriminator legacy responses" {
-            const raw =
-                \\{"type":"neighbors","total":12}
-            ;
-
-            var stdlib_parsed = try std.json.parseFromSlice(
-                indexes_openapi.StatefulGraphResult,
-                std.testing.allocator,
-                raw,
-                .{},
-            );
-            defer stdlib_parsed.deinit();
-            try std.testing.expect(stdlib_parsed.value == .legacy_graph_search_result);
-            try std.testing.expectEqual(@as(i64, 12), stdlib_parsed.value.legacy_graph_search_result.total);
-
-            var simd_parsed = try ant_json.parseFromSlice(
-                indexes_openapi.StatefulGraphResult,
-                std.testing.allocator,
-                raw,
-                .{},
-            );
-            defer simd_parsed.deinit();
-            try std.testing.expect(simd_parsed.value == .legacy_graph_search_result);
-            try std.testing.expectEqual(@as(i64, 12), simd_parsed.value.legacy_graph_search_result.total);
-        }
-
-        test "generated stateful graph result union rejects an explicit null discriminator" {
-            const raw =
-                \\{"kind":null,"type":"neighbors","total":12}
-            ;
-
-            try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(
-                indexes_openapi.StatefulGraphResult,
-                std.testing.allocator,
-                raw,
-                .{},
-            ));
-            try std.testing.expectError(error.UnexpectedToken, ant_json.parseFromSlice(
-                indexes_openapi.StatefulGraphResult,
-                std.testing.allocator,
-                raw,
-                .{},
-            ));
         }
 
         test "canonical graph result nodes fail closed outside the public contract" {
@@ -15743,7 +15109,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(indexes_openapi.GraphPathEdgeDirection.in, encoded_reverse[0].direction);
         }
 
-        test "canonical and legacy graph metadata responses preserve exact numbers" {
+        test "canonical graph metadata responses preserve exact numbers" {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             const alloc = arena.allocator();
@@ -15838,11 +15204,6 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(i64, 2), mention_rollup.get("mention_count").?.integer);
             try std.testing.expectEqual(@as(usize, 2), mention_rollup.get("mention_artifact_keys").?.array.items.len);
             try std.testing.expectEqualStrings("m2", mention_rollup.get("mention_artifact_keys").?.array.items[1].string);
-
-            const legacy_encoded = try toOpenApiLegacyGraphNodes(alloc, graph_result, &document_lookup);
-            defer alloc.free(legacy_encoded);
-            try std.testing.expectEqualStrings("A", legacy_encoded[0].path.?[0]);
-            try std.testing.expectEqualStrings("C", legacy_encoded[0].path.?[2]);
         }
 
         test "api query contract hydrates equal graph keys from their table namespace" {
@@ -16963,6 +16324,11 @@ fn consumerTests() type {
             defer grouped_only.deinit(alloc);
             try std.testing.expectEqual(db_mod.types.ReturnMode.parent, grouped_only.req.return_mode);
             try std.testing.expect(!grouped_only.req.hierarchy_grouped_matches);
+            const encoded = try @import("query_execution_contract.zig").encodeQueryRequest(alloc, grouped_only.req);
+            defer alloc.free(encoded);
+            var forwarded = try parseQueryRequest(alloc, null, "docs", encoded);
+            defer forwarded.deinit(alloc);
+            try std.testing.expectEqual(db_mod.types.ReturnMode.parent, forwarded.req.return_mode);
         }
 
         test "api query contract validates canonical hierarchy controls" {
@@ -17220,6 +16586,9 @@ fn consumerTests() type {
                 \\  "hierarchy": {}
                 \\}
             ;
+            var omitted = try parsePublicQueryRequest(alloc, null, "docs", "{}");
+            defer omitted.deinit(alloc);
+            try std.testing.expectEqual(db_mod.types.ReturnMode.member, omitted.req.return_mode);
             var empty_direct = try parseQueryRequest(alloc, null, "docs", empty_hierarchy);
             defer empty_direct.deinit(alloc);
             try std.testing.expectEqual(db_mod.types.ReturnMode.member, empty_direct.req.return_mode);
@@ -18443,7 +17812,6 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), owned.req.graph_queries.len);
             try std.testing.expectEqual(graph_mod.EdgeDirection.both, owned.req.graph_queries[0].query.params.direction);
             const transport = owned.req.graph_query_transport orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(db_mod.types.GraphQueryWireDialect.canonical, transport.dialect);
             var wire = try ant_json.parseFromSlice(std.json.Value, alloc, transport.operations_json, .{});
             defer wire.deinit();
             const walk = wire.value.object.get("walk") orelse return error.TestUnexpectedResult;
@@ -18470,94 +17838,38 @@ fn consumerTests() type {
                 .{ .key = "denied", .value = "{\"allowed_plans\":[\"enterprise\"],\"allowed_regions\":[\"us\"],\"_edges\":{\"g\":{\"links\":[{\"target\":\"hidden_descendant\"}]}}}" },
                 .{ .key = "hidden_descendant", .value = "{\"allowed_plans\":[\"standard\"],\"allowed_regions\":[\"eu\"]}" },
             }, .sync_level = .full_index });
-            for ([_][]const u8{
-                "{\"query\":\"+allowed_plans:standard +allowed_regions:eu\"}",
-                "{\"conjuncts\":[{\"term\":\"standard\",\"field\":\"allowed_plans\"},{\"term\":\"eu\",\"field\":\"allowed_regions\"}]}",
-            }) |filter| {
-                for ([_][]const u8{ "traverse", "neighbors", "shortest_path", "k_shortest_paths", "pattern" }) |kind| {
-                    const extra = if (std.mem.eql(u8, kind, "pattern"))
-                        ",\"pattern\":[{\"alias\":\"source\"},{\"alias\":\"target\",\"edge\":{\"types\":[\"links\"],\"direction\":\"out\"}}],\"return_aliases\":[\"source\",\"target\"]"
-                    else if (std.mem.eql(u8, kind, "shortest_path") or std.mem.eql(u8, kind, "k_shortest_paths"))
-                        ",\"target_nodes\":{\"keys\":[\"c\"]}"
-                    else
-                        "";
-                    const body = try std.mem.concat(a, u8, &.{ "{\"graph_searches\":{\"walk\":{\"type\":\"", kind, "\",\"index_name\":\"g\",\"start_nodes\":{\"keys\":[\"a\"]},\"params\":{\"max_depth\":4,\"include_paths\":true,\"node_filter\":{\"filter_query\":", filter, "}},\"include_documents\":true", extra, "}}}" });
-                    defer a.free(body);
-                    var owned = try parseQueryRequest(a, null, "docs", body);
+            const filter =
+                \\{"conjuncts":[{"term":"standard","path":"/allowed_plans"},{"term":"eu","path":"/allowed_regions"}]}
+            ;
+            const operations = [_][]const u8{
+                \\{"index":"g","traverse":{"start":{"keys":["START"]},"include_documents":true,"include_paths":true,"max_depth":4,"filter":FILTER}}
+                ,
+                \\{"index":"g","shortest_path":{"from":{"key":"START"},"to":{"key":"c"},"filter":FILTER}}
+                ,
+                \\{"index":"g","k_shortest_paths":{"from":{"key":"START"},"to":{"key":"c"},"k":2,"filter":FILTER}}
+                ,
+                \\{"index":"g","match":{"anchor":"a","nodes":{"a":{"filter":{"conjuncts":[{"ids":["START"]},FILTER]}},"b":{"filter":FILTER}},"edges":[{"from":"a","to":"b","types":["links"]}]},"return":{"bindings":["a","b"],"limit":10}}
+                ,
+            };
+            for (operations) |operation| {
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer arena.deinit();
+                const scratch = arena.allocator();
+                const filtered = try std.mem.replaceOwned(u8, scratch, operation, "FILTER", filter);
+                for ([_][]const u8{ "a", "denied" }, 0..) |root, root_idx| {
+                    const named = try std.mem.replaceOwned(u8, scratch, filtered, "START", root);
+                    const body = try std.mem.concat(scratch, u8, &.{ "{\"limit\":0,\"graph_queries\":{\"walk\":", named, "}}" });
+                    var owned = try parsePublicQueryRequest(a, null, "docs", body);
                     defer owned.deinit(a);
                     var result = try db.search(a, owned.req);
                     defer result.deinit();
-                    const graph = result.graph_results[0];
-                    try std.testing.expect(graph.total_hits > 0);
+                    try std.testing.expectEqual(root_idx == 0, result.graph_results[0].total_hits > 0);
                     var encoded = try encodeQueryResponses(a, "docs", owned.req, .{}, result);
                     defer encoded.deinit(a);
                     try std.testing.expect(std.mem.indexOf(u8, encoded.json, "denied") == null);
                     try std.testing.expect(std.mem.indexOf(u8, encoded.json, "hidden_descendant") == null);
-                    if (std.mem.eql(u8, kind, "traverse") or std.mem.eql(u8, kind, "neighbors")) {
-                        const multi_body = try std.mem.replaceOwned(u8, a, body, "[\"a\"]", "[\"a\",\"b\",\"denied\"]");
-                        defer a.free(multi_body);
-                        var multi_req = try parseQueryRequest(a, null, "docs", multi_body);
-                        defer multi_req.deinit(a);
-                        var multi = try db.search(a, multi_req.req);
-                        defer multi.deinit();
-                        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, kind, "traverse")) 3 else 2), multi.graph_results[0].nodes.len);
-                        try std.testing.expectEqual(@as(usize, 2), multi.graph_results[0].hits.len);
-                        for (multi.graph_results[0].nodes) |node| for (node.path.?) |key| {
-                            try std.testing.expect(!std.mem.eql(u8, key, "denied"));
-                            try std.testing.expect(!std.mem.eql(u8, key, "hidden_descendant"));
-                        };
-                    }
-                    // A denied root must not expose its allowed descendant.
-                    const denied_body = try std.mem.replaceOwned(u8, a, body, "[\"a\"]", "[\"denied\"]");
-                    defer a.free(denied_body);
-                    var denied = try parseQueryRequest(a, null, "docs", denied_body);
-                    defer denied.deinit(a);
-                    var denied_result = try db.search(a, denied.req);
-                    defer denied_result.deinit();
-                    try std.testing.expectEqual(@as(u32, 0), denied_result.graph_results[0].total_hits);
                 }
             }
-        }
-
-        test "api query contract legacy graph node filters use retrieval validation" {
-            const a = std.testing.allocator;
-            const filters = [_][]const u8{
-                "{\"query\":\"+allowed_plans:standard +allowed_regions:eu\"}",
-                "{\"conjuncts\":[{\"term\":\"standard\",\"field\":\"allowed_plans\"},{\"term\":\"eu\",\"field\":\"allowed_regions\"}]}",
-                "{\"term\":{\"path\":\"allowed\",\"value\":true}}",
-            };
-            for (filters) |filter| {
-                const body = try std.fmt.allocPrint(a, "{{\"graph_searches\":{{\"walk\":{{\"type\":\"traverse\",\"index_name\":\"g\",\"start_nodes\":{{\"keys\":[\"a\"]}},\"params\":{{\"node_filter\":{{\"filter_query\":{s}}}}}}}}}}}", .{filter});
-                defer a.free(body);
-                var owned = try parseQueryRequest(a, null, "docs", body);
-                defer owned.deinit(a);
-                const expected = try normalizePublicStoredFilterQueryAlloc(a, .{ .bytes = filter });
-                defer a.free(expected);
-                try std.testing.expectEqualStrings(expected, owned.req.graph_queries[0].query.params.node_filter.filter_query_json.?);
-            }
-            try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(a, null, "docs",
-                \\{"graph_searches":{"walk":{"type":"traverse","index_name":"g","start_nodes":{"keys":["a"]},"params":{"node_filter":{"filter_query":{"term":42,"field":"allowed_plans"}}}}}}
-            ));
-        }
-
-        test "api query contract preserves opaque legacy graph operation names" {
-            const alloc = std.testing.allocator;
-            const body =
-                \\{
-                \\  "graph_searches": {
-                \\    "$legacy": {
-                \\      "type": "neighbors",
-                \\      "index_name": "graph_idx",
-                \\      "start_nodes": {"keys":["doc:a"]}
-                \\    }
-                \\  }
-                \\}
-            ;
-            var owned = try parseQueryRequest(alloc, null, "docs", body);
-            defer owned.deinit(alloc);
-
-            try std.testing.expectEqual(@as(usize, 1), owned.req.graph_queries.len);
-            try std.testing.expectEqualStrings("$legacy", owned.req.graph_queries[0].name);
         }
 
         test "canonical graph contract preserves non-deduplicating traversal" {
@@ -18671,7 +17983,7 @@ fn consumerTests() type {
                 \\{
                 \\  "full_text_search": {"match":"raft","field":"body"},
                 \\  "count": true,
-                \\  "reranker": {"provider":"cohere","model":"rerank-english-v3.0","field":"body","top_n":5}
+                \\  "reranker": {"provider":"cohere","model":"rerank-english-v3.0","field":"body"}
                 \\}
             , .{});
             defer parsed.deinit();
@@ -20158,14 +19470,9 @@ fn consumerTests() type {
                     .op = case.wire,
                     .value = 0.5,
                 }};
-                const parsed = try parseLegacyGraphQuery(std.testing.allocator, .{
-                    .type = .traverse,
-                    .index_name = "graph_idx",
-                    .start_nodes = .{ .keys = &.{"doc:a"} },
-                    .where_metric = &filters,
-                });
-                defer freeGraphQuery(std.testing.allocator, parsed);
-                try std.testing.expectEqual(case.expected, parsed.where_metric[0].op);
+                const parsed = try parseGraphMetricFilters(std.testing.allocator, &filters, .published);
+                defer freeGraphMetricFilters(std.testing.allocator, parsed);
+                try std.testing.expectEqual(case.expected, parsed[0].op);
             }
 
             const legacy = [_]indexes_openapi.GraphMetricFilter{.{
@@ -20173,12 +19480,7 @@ fn consumerTests() type {
                 .op = ">=",
                 .value = 0.5,
             }};
-            try std.testing.expectError(error.InvalidQueryRequest, parseLegacyGraphQuery(std.testing.allocator, .{
-                .type = .traverse,
-                .index_name = "graph_idx",
-                .start_nodes = .{ .keys = &.{"doc:a"} },
-                .where_metric = &legacy,
-            }));
+            try std.testing.expectError(error.InvalidQueryRequest, parseGraphMetricFilters(std.testing.allocator, &legacy, .published));
         }
 
         test "api query contract rejects oversized and duplicate graph metric clauses" {
@@ -20191,12 +19493,7 @@ fn consumerTests() type {
             ));
 
             const duplicate_metrics = [_][]const u8{ "pagerank", "pagerank" };
-            try std.testing.expectError(error.InvalidQueryRequest, parseLegacyGraphQuery(std.testing.allocator, .{
-                .type = .traverse,
-                .index_name = "graph_idx",
-                .start_nodes = .{ .keys = &.{"doc:a"} },
-                .metrics = &duplicate_metrics,
-            }));
+            try std.testing.expectError(error.InvalidQueryRequest, parseGraphMetricReads(std.testing.allocator, &duplicate_metrics, .published));
         }
 
         test "api query contract preserves graph metric fingerprint precision" {
@@ -20552,7 +19849,7 @@ test "public graph metric borrowed wire preserves projected documents paths and 
             defer a.free(expected);
             const queries = [_]db_mod.types.NamedGraphQuery{.{ .name = "g", .query = query }};
             var graphs = [_]db_mod.types.GraphSearchResult{graph};
-            const req = db_mod.types.SearchRequest{ .graph_queries = &queries, .graph_query_transport = .{ .dialect = .canonical, .operations_json = "{}", .admitted_operations_ptr = @ptrCast(queries[0..].ptr), .admitted_operations_len = queries.len } };
+            const req = db_mod.types.SearchRequest{ .graph_queries = &queries, .graph_query_transport = .{ .operations_json = "{}", .admitted_operations_ptr = @ptrCast(queries[0..].ptr), .admitted_operations_len = queries.len } };
             const result = db_mod.types.SearchResult{ .alloc = a, .hits = &.{}, .total_hits = 0, .graph_results = &graphs };
             var failure: ?anyerror = null;
             const borrowed = try buildBorrowedGraphResults(scratch, a, req, .{}, result, &failure);

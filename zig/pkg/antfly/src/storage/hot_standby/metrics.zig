@@ -386,16 +386,16 @@ pub fn renderStandbyPrometheusAlloc(alloc: Allocator, metrics: StandbyMetrics) !
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
 
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_received_lsn", metrics.received_lsn);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_applied_lsn", metrics.applied_lsn);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_safe_read_lsn", metrics.safe_read_lsn);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_upstream_configured", metrics.upstream_configured);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_write_lag_lsn", metrics.write_lag_lsn);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_receive_lag_lsn", metrics.receive_lag_lsn);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_apply_lag_lsn", metrics.apply_lag_lsn);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_unapplied_lsn_count", metrics.unapplied_lsn_count);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_caught_up_to_received", metrics.caught_up_to_received);
-    try appendStandbyRoleGauge(alloc, &out, "antfly_standby_can_serve_safe_reads", metrics.can_serve_safe_reads);
+    try appendGauge(alloc, &out, "antfly_standby_received_lsn", metrics.received_lsn);
+    try appendGauge(alloc, &out, "antfly_standby_applied_lsn", metrics.applied_lsn);
+    try appendGauge(alloc, &out, "antfly_standby_safe_read_lsn", metrics.safe_read_lsn);
+    try appendGauge(alloc, &out, "antfly_standby_upstream_configured", metrics.upstream_configured);
+    try appendGauge(alloc, &out, "antfly_standby_write_lag_lsn", metrics.write_lag_lsn);
+    try appendGauge(alloc, &out, "antfly_standby_receive_lag_lsn", metrics.receive_lag_lsn);
+    try appendGauge(alloc, &out, "antfly_standby_apply_lag_lsn", metrics.apply_lag_lsn);
+    try appendGauge(alloc, &out, "antfly_standby_unapplied_lsn_count", metrics.unapplied_lsn_count);
+    try appendGauge(alloc, &out, "antfly_standby_caught_up_to_received", metrics.caught_up_to_received);
+    try appendGauge(alloc, &out, "antfly_standby_can_serve_safe_reads", metrics.can_serve_safe_reads);
 
     return try out.toOwnedSlice(alloc);
 }
@@ -460,56 +460,13 @@ const SlotMetricField = enum {
     last_error,
 };
 
-/// Canonical metric names passed to `appendGauge`/`appendSlotGauges` all use
-/// this prefix. The legacy `antfly_ha_...` spelling is derived from it by a
-/// straight prefix swap (see `HOT_STANDBY.md` "Naming" > "Server metrics") so
-/// there is exactly one table of names to maintain.
-const canonical_prefix = "antfly_standby_";
-const legacy_prefix = "antfly_ha_";
-/// Bound on `legacy_prefix ++ <suffix>`; longest current suffix is well under
-/// this, generous headroom is cheap on the stack.
-const legacy_name_buf_len = 128;
-
-/// Standby-role series dropped the role segment when the prefix became
-/// `antfly_standby_` (the same collapse as `/standby/status`), so their legacy
-/// spelling re-inserts it: `antfly_standby_write_lag_lsn` was
-/// `antfly_ha_standby_write_lag_lsn`.
-const LegacyRole = enum { plain, standby_role };
-
-fn legacyName(buf: []u8, canonical_name: []const u8, role: LegacyRole) []const u8 {
-    std.debug.assert(std.mem.startsWith(u8, canonical_name, canonical_prefix));
-    const suffix = canonical_name[canonical_prefix.len..];
-    return switch (role) {
-        .plain => std.fmt.bufPrint(buf, "{s}{s}", .{ legacy_prefix, suffix }) catch unreachable,
-        .standby_role => std.fmt.bufPrint(buf, "{s}standby_{s}", .{ legacy_prefix, suffix }) catch unreachable,
-    };
-}
-
-fn appendGauge(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8, value: u64) !void {
-    try appendGaugeWithLegacyRole(alloc, out, name, value, .plain);
-}
-
-/// For series rendered by the standby role (`renderStandbyPrometheusAlloc`).
-fn appendStandbyRoleGauge(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8, value: u64) !void {
-    try appendGaugeWithLegacyRole(alloc, out, name, value, .standby_role);
-}
-
-fn appendGaugeWithLegacyRole(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8, value: u64, role: LegacyRole) !void {
-    try appendGaugeSeries(alloc, out, name, null, value);
-
-    var legacy_buf: [legacy_name_buf_len]u8 = undefined;
-    const legacy = legacyName(&legacy_buf, name, role);
-    try appendGaugeSeries(alloc, out, legacy, name, value);
-}
-
-fn appendGaugeSeries(
+fn appendGauge(
     alloc: Allocator,
     out: *std.ArrayListUnmanaged(u8),
     name: []const u8,
-    deprecated_alias_of: ?[]const u8,
     value: u64,
 ) !void {
-    try appendMetricHeader(alloc, out, name, deprecated_alias_of);
+    try appendMetricHeader(alloc, out, name);
     try appendMetricName(alloc, out, name);
     try out.append(alloc, ' ');
     try appendU64(alloc, out, value);
@@ -523,22 +480,7 @@ fn appendSlotGauges(
     slots: []const SlotMetrics,
     field: SlotMetricField,
 ) !void {
-    try appendSlotGaugeSeries(alloc, out, name, null, slots, field);
-
-    var legacy_buf: [legacy_name_buf_len]u8 = undefined;
-    const legacy = legacyName(&legacy_buf, name, .plain);
-    try appendSlotGaugeSeries(alloc, out, legacy, name, slots, field);
-}
-
-fn appendSlotGaugeSeries(
-    alloc: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    name: []const u8,
-    deprecated_alias_of: ?[]const u8,
-    slots: []const SlotMetrics,
-    field: SlotMetricField,
-) !void {
-    try appendMetricHeader(alloc, out, name, deprecated_alias_of);
+    try appendMetricHeader(alloc, out, name);
     for (slots) |slot| {
         try appendMetricName(alloc, out, name);
         try out.appendSlice(alloc, "{slot=\"");
@@ -553,15 +495,7 @@ fn appendMetricHeader(
     alloc: Allocator,
     out: *std.ArrayListUnmanaged(u8),
     name: []const u8,
-    deprecated_alias_of: ?[]const u8,
 ) !void {
-    if (deprecated_alias_of) |canonical| {
-        try out.appendSlice(alloc, "# HELP ");
-        try out.appendSlice(alloc, name);
-        try out.appendSlice(alloc, " (deprecated alias of ");
-        try out.appendSlice(alloc, canonical);
-        try out.appendSlice(alloc, ")\n");
-    }
     try out.appendSlice(alloc, "# TYPE ");
     try out.appendSlice(alloc, name);
     try out.appendSlice(alloc, " gauge\n");
@@ -858,24 +792,6 @@ test "storage.hot_standby metrics renders prometheus text" {
     try expectContains(primary_text, "antfly_standby_slot_safe_read_lag_lsn{slot=\"standby\\\"a\\\\b\\nc\"} 4\n");
     try expectContains(primary_text, "antfly_standby_slot_last_error{slot=\"standby\\\"a\\\\b\\nc\"} 0\n");
 
-    // The legacy `antfly_ha_...` spellings must still be emitted, with a HELP
-    // line marking them as deprecated aliases, and must come after their
-    // canonical `antfly_standby_...` counterparts.
-    try expectContains(primary_text, "# HELP antfly_ha_primary_current_lsn (deprecated alias of antfly_standby_primary_current_lsn)\n");
-    try expectContains(primary_text, "# TYPE antfly_ha_primary_current_lsn gauge\n");
-    try expectContains(primary_text, "antfly_ha_primary_current_lsn 20\n");
-    try expectContains(primary_text, "antfly_ha_primary_durability_satisfied 1\n");
-    try expectContains(primary_text, "antfly_ha_primary_durability_progress_lsn 20\n");
-    try expectContains(primary_text, "antfly_ha_primary_durability_missing_lsn_count 0\n");
-    try expectContains(primary_text, "antfly_ha_primary_retention_retained_age_ns 3000\n");
-    try expectContains(primary_text, "# HELP antfly_ha_slot_apply_lag_lsn (deprecated alias of antfly_standby_slot_apply_lag_lsn)\n");
-    try expectContains(primary_text, "# TYPE antfly_ha_slot_apply_lag_lsn gauge\n");
-    try expectContains(primary_text, "antfly_ha_slot_apply_lag_lsn{slot=\"standby\\\"a\\\\b\\nc\"} 3\n");
-    try expectContains(primary_text, "antfly_ha_slot_safe_read_lag_lsn{slot=\"standby\\\"a\\\\b\\nc\"} 4\n");
-    try expectContains(primary_text, "antfly_ha_slot_last_error{slot=\"standby\\\"a\\\\b\\nc\"} 0\n");
-    try expectBefore(primary_text, "antfly_standby_primary_current_lsn 20\n", "antfly_ha_primary_current_lsn 20\n");
-    try expectBefore(primary_text, "antfly_standby_slot_apply_lag_lsn{slot=\"standby\\\"a\\\\b\\nc\"} 3\n", "antfly_ha_slot_apply_lag_lsn{slot=\"standby\\\"a\\\\b\\nc\"} 3\n");
-
     const standby_text = try renderStandbyPrometheusAlloc(alloc, .{
         .received_lsn = 12,
         .applied_lsn = 10,
@@ -891,10 +807,6 @@ test "storage.hot_standby metrics renders prometheus text" {
     defer alloc.free(standby_text);
     try expectContains(standby_text, "antfly_standby_write_lag_lsn 4\n");
     try expectContains(standby_text, "antfly_standby_can_serve_safe_reads 1\n");
-    try expectContains(standby_text, "# HELP antfly_ha_standby_write_lag_lsn (deprecated alias of antfly_standby_write_lag_lsn)\n");
-    try expectContains(standby_text, "antfly_ha_standby_write_lag_lsn 4\n");
-    try expectContains(standby_text, "antfly_ha_standby_can_serve_safe_reads 1\n");
-    try expectBefore(standby_text, "antfly_standby_write_lag_lsn 4\n", "antfly_ha_standby_write_lag_lsn 4\n");
 
     const promotion_text = try renderPromotionPrometheusAlloc(alloc, .{
         .required_lsn = 14,
@@ -913,10 +825,6 @@ test "storage.hot_standby metrics renders prometheus text" {
     defer alloc.free(promotion_text);
     try expectContains(promotion_text, "antfly_standby_promotion_requires_force 1\n");
     try expectContains(promotion_text, "antfly_standby_promotion_can_promote 0\n");
-    try expectContains(promotion_text, "# HELP antfly_ha_promotion_requires_force (deprecated alias of antfly_standby_promotion_requires_force)\n");
-    try expectContains(promotion_text, "antfly_ha_promotion_requires_force 1\n");
-    try expectContains(promotion_text, "antfly_ha_promotion_can_promote 0\n");
-    try expectBefore(promotion_text, "antfly_standby_promotion_requires_force 1\n", "antfly_ha_promotion_requires_force 1\n");
 
     const rejoin_text = try renderRejoinPrometheusAlloc(alloc, .{
         .action_code = @backingInt(RejoinActionCode.rewind),
@@ -943,16 +851,9 @@ test "storage.hot_standby metrics renders prometheus text" {
     try expectContains(rejoin_text, "antfly_standby_rejoin_can_rewind 1\n");
     try expectContains(rejoin_text, "antfly_standby_rejoin_requires_reseed 0\n");
     try expectContains(rejoin_text, "antfly_standby_rejoin_data_loss_discarded 1\n");
-    try expectContains(rejoin_text, "# HELP antfly_ha_rejoin_action_code (deprecated alias of antfly_standby_rejoin_action_code)\n");
-    try expectContains(rejoin_text, "antfly_ha_rejoin_action_code 2\n");
-    try expectContains(rejoin_text, "antfly_ha_rejoin_reason_code 2\n");
-    try expectContains(rejoin_text, "antfly_ha_rejoin_can_rewind 1\n");
-    try expectContains(rejoin_text, "antfly_ha_rejoin_requires_reseed 0\n");
-    try expectContains(rejoin_text, "antfly_ha_rejoin_data_loss_discarded 1\n");
-    try expectBefore(rejoin_text, "antfly_standby_rejoin_action_code 2\n", "antfly_ha_rejoin_action_code 2\n");
 }
 
-test "storage.hot_standby metrics dual-emits one legacy series per canonical series" {
+test "storage.hot_standby metrics emits only standby metric names" {
     const alloc = std.testing.allocator;
 
     var slots = [_]SlotMetrics{
@@ -1001,7 +902,7 @@ test "storage.hot_standby metrics dual-emits one legacy series per canonical ser
     };
     const primary_text = try renderPrimaryPrometheusAlloc(alloc, primary);
     defer alloc.free(primary_text);
-    try std.testing.expectEqual(countOccurrences(primary_text, "# TYPE antfly_standby_"), countOccurrences(primary_text, "# TYPE antfly_ha_"));
+    try std.testing.expect(std.mem.indexOf(u8, primary_text, "antfly_ha_") == null);
 
     const standby_text = try renderStandbyPrometheusAlloc(alloc, .{
         .received_lsn = 12,
@@ -1016,7 +917,7 @@ test "storage.hot_standby metrics dual-emits one legacy series per canonical ser
         .can_serve_safe_reads = 1,
     });
     defer alloc.free(standby_text);
-    try std.testing.expectEqual(countOccurrences(standby_text, "# TYPE antfly_standby_"), countOccurrences(standby_text, "# TYPE antfly_ha_"));
+    try std.testing.expect(std.mem.indexOf(u8, standby_text, "antfly_ha_") == null);
 
     const promotion_text = try renderPromotionPrometheusAlloc(alloc, .{
         .required_lsn = 14,
@@ -1033,7 +934,7 @@ test "storage.hot_standby metrics dual-emits one legacy series per canonical ser
         .can_promote = 0,
     });
     defer alloc.free(promotion_text);
-    try std.testing.expectEqual(countOccurrences(promotion_text, "# TYPE antfly_standby_"), countOccurrences(promotion_text, "# TYPE antfly_ha_"));
+    try std.testing.expect(std.mem.indexOf(u8, promotion_text, "antfly_ha_") == null);
 
     const rejoin_text = try renderRejoinPrometheusAlloc(alloc, .{
         .action_code = @backingInt(RejoinActionCode.rewind),
@@ -1055,7 +956,7 @@ test "storage.hot_standby metrics dual-emits one legacy series per canonical ser
         .data_loss_discarded = 1,
     });
     defer alloc.free(rejoin_text);
-    try std.testing.expectEqual(countOccurrences(rejoin_text, "# TYPE antfly_standby_"), countOccurrences(rejoin_text, "# TYPE antfly_ha_"));
+    try std.testing.expect(std.mem.indexOf(u8, rejoin_text, "antfly_ha_") == null);
 
     // Sanity: at least one series was actually checked on each side (guards
     // against a vacuously-true 0 == 0 if rendering regresses to emitting

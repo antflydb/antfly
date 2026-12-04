@@ -289,10 +289,7 @@ pub const Server = struct {
     }
 
     fn handleOperation(self: *Server, req: http_operation.Request) !http_operation.OwnedResponse {
-        const raw_path = requestPath(req.target);
-        const canonicalized = try admin_api.routes.canonicalAdminPathAlloc(self.alloc, raw_path);
-        defer if (canonicalized) |owned| self.alloc.free(owned);
-        const path = canonicalized orelse raw_path;
+        const path = requestPath(req.target);
         if (isAdminAuthRequired(path) and !self.authorized(req)) {
             return try textResponse(self.alloc, 401, "unauthorized");
         }
@@ -1159,7 +1156,7 @@ pub const Server = struct {
         };
     }
 
-    /// `antfly ha follow` repoints a running standby's continuous-replication
+    /// `antfly standby follow` repoints a running standby's continuous-replication
     /// puller at a new primary after a switchover, without a restart. The
     /// request's `identity` is a precondition compared against the standby's
     /// current identity: a mismatch fails closed with 409 rather than
@@ -3679,60 +3676,6 @@ test "storage.hot_standby http admin accepts legacy /ha/v1 health, ready, and co
     defer legacy_command.deinit(alloc);
     try std.testing.expectEqual(canonical_command.status, legacy_command.status);
     try std.testing.expectEqualStrings(canonical_command.body, legacy_command.body);
-}
-
-test "storage.hot_standby http admin accepts legacy /admin/v1/ha typed routes as aliases for /admin/v1/standby" {
-    const alloc = std.testing.allocator;
-    const paths = try testPaths(alloc, "legacy-admin-path-alias");
-    defer paths.deinit(alloc);
-    const identity = testIdentity();
-
-    var primary = try primary_mod.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, identity, .{});
-    defer primary.close();
-
-    var server = Server.init(alloc, .{
-        .primary = &primary,
-        .primary_node_id = "primary-a",
-    });
-    defer server.deinit();
-
-    // GET, exact fixed route: canonical and legacy spellings must reach the
-    // same handler and return byte-identical bodies.
-    var canonical_status = try server.handle(.{ .method = .GET, .uri = admin_api.routes.hot_standby_primary_status });
-    defer canonical_status.deinit(alloc);
-    const legacy_primary_status = (try admin_api.routes.legacyAdminPathAlloc(alloc, admin_api.routes.hot_standby_primary_status)).?;
-    defer alloc.free(legacy_primary_status);
-    try std.testing.expectEqualStrings(admin_api.routes.legacy_standby_prefix ++ "/primary/status", legacy_primary_status);
-    var legacy_status = try server.handle(.{ .method = .GET, .uri = legacy_primary_status });
-    defer legacy_status.deinit(alloc);
-    try std.testing.expectEqual(canonical_status.status, legacy_status.status);
-    try std.testing.expectEqualStrings(canonical_status.body, legacy_status.body);
-    try std.testing.expectEqual(@as(u16, 200), legacy_status.status);
-
-    // POST, exact fixed route requiring a body: replication slot creation.
-    var legacy_create = try server.handle(.{
-        .method = .POST,
-        .uri = admin_api.routes.legacy_standby_prefix ++ "/replication-slots",
-        .content_type = "application/json",
-        .body = "{\"slot_name\":\"standby-legacy\",\"initial_lsn\":0}",
-    });
-    defer legacy_create.deinit(alloc);
-    try std.testing.expectEqual(@as(u16, 200), legacy_create.status);
-    try expectContains(legacy_create.body, "\"slot_name\":\"standby-legacy\"");
-
-    // PUT, parameterized route: replication slot pause by the legacy slot prefix.
-    var legacy_pause = try server.handle(.{
-        .method = .PUT,
-        .uri = admin_api.routes.legacy_standby_prefix ++ "/replication-slots/standby-legacy/pause",
-    });
-    defer legacy_pause.deinit(alloc);
-    try std.testing.expectEqual(@as(u16, 200), legacy_pause.status);
-    try expectContains(legacy_pause.body, "\"slot_action\":\"pause\"");
-
-    // An unknown legacy-prefixed path still 404s.
-    var legacy_missing = try server.handle(.{ .method = .GET, .uri = admin_api.routes.legacy_standby_prefix ++ "/does-not-exist" });
-    defer legacy_missing.deinit(alloc);
-    try std.testing.expectEqual(@as(u16, 404), legacy_missing.status);
 }
 
 test "storage.hot_standby admin typed operation bypasses legacy request dispatch" {

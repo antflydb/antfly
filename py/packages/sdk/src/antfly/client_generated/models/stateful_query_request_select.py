@@ -7,24 +7,22 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 if TYPE_CHECKING:
-    from ..models.legacy_graph_query import LegacyGraphQuery
+    from ..models.projection_expression import ProjectionExpression
 
 
-T = TypeVar("T", bound="StatefulQueryRequestGraphSearches")
+T = TypeVar("T", bound="StatefulQueryRequestSelect")
 
 
 @_attrs_define
-class StatefulQueryRequestGraphSearches:
-    """Deprecated compatibility alias for the v0.2 graph query contract.
-    Use `graph_queries`; requests containing both fields are rejected.
-    Legacy operation names remain opaque and byte-for-byte compatible;
-    canonical GraphIdentifier rules apply only to `graph_queries`.
-    The request-wide limit of 64 operations also applies here to bound
-    execution work during the compatibility window.
+class StatefulQueryRequestSelect:
+    """Pure named output expressions evaluated after final filtering, ranking and pagination; returned in _computed.
+    Compatible with fields, which selects stored _source. Uses the SQL scalar engine and lazy CASE branches. Aliases may
+    reference other select aliases with ref; cycles and collisions with evaluate.compute are rejected. Does not change
+    hit membership or paging.
 
     """
 
-    additional_properties: dict[str, LegacyGraphQuery] = _attrs_field(init=False, factory=dict)
+    additional_properties: dict[str, ProjectionExpression] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
 
@@ -36,28 +34,28 @@ class StatefulQueryRequestGraphSearches:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
-        from ..models.legacy_graph_query import LegacyGraphQuery
+        from ..models.projection_expression import ProjectionExpression
 
         d = dict(src_dict)
-        stateful_query_request_graph_searches = cls()
+        stateful_query_request_select = cls()
 
         additional_properties = {}
         for prop_name, prop_dict in d.items():
-            additional_property = LegacyGraphQuery.from_dict(prop_dict)
+            additional_property = ProjectionExpression.from_dict(prop_dict)
 
             additional_properties[prop_name] = additional_property
 
-        stateful_query_request_graph_searches.additional_properties = additional_properties
-        return stateful_query_request_graph_searches
+        stateful_query_request_select.additional_properties = additional_properties
+        return stateful_query_request_select
 
     @property
     def additional_keys(self) -> list[str]:
         return list(self.additional_properties.keys())
 
-    def __getitem__(self, key: str) -> LegacyGraphQuery:
+    def __getitem__(self, key: str) -> ProjectionExpression:
         return self.additional_properties[key]
 
-    def __setitem__(self, key: str, value: LegacyGraphQuery) -> None:
+    def __setitem__(self, key: str, value: ProjectionExpression) -> None:
         self.additional_properties[key] = value
 
     def __delitem__(self, key: str) -> None:

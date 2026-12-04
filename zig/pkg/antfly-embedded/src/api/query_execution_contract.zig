@@ -871,7 +871,6 @@ pub fn algebraicVectorWorkerCandidateForSearchRequest(alloc: std.mem.Allocator, 
         req.merge_config != null or
         req.reranker != null or
         req.pruner != null or
-        req.expand_strategy != null or
         req.distributed_text_stats.len != 0 or
         searchRequestHasUnserializableResolvedDocFilter(req))
     {
@@ -3345,13 +3344,12 @@ pub fn parseStorageKernelDocumentArtifactManifestsResponse(alloc: std.mem.Alloca
 }
 
 pub fn encodeQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
-    return try encodeQueryRequestWithGraphWireMode(alloc, req, false, false, false);
+    return try encodeQueryRequestWithOptions(alloc, req, false, false);
 }
 
-pub fn encodeQueryRequestWithGraphWireMode(
+pub fn encodeQueryRequestWithOptions(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
-    allow_legacy_graph: bool,
     include_aggregations: bool,
     preserve_projection: bool,
 ) ![]u8 {
@@ -3416,7 +3414,7 @@ pub fn encodeQueryRequestWithGraphWireMode(
         try out.appendSlice(alloc, try std.json.Stringify.valueAlloc(a, .{ .fields = req.fields, .include_all = req.include_all_fields }, .{}));
     }
     const requires_hierarchy_fields = req.hierarchy_children != null or
-        req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
+        req.hierarchy_omit_implicit_source_ancestor_document or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
     if (!conditional_delivery and !req.include_all_fields and (preserve_projection or requires_hierarchy_fields or !(req.include_stored and req.defer_stored_projection))) {
         try appendJsonFieldNames(alloc, &out, &first, "fields", req.fields);
     }
@@ -3431,6 +3429,7 @@ pub fn encodeQueryRequestWithGraphWireMode(
         try out.appendSlice(alloc, encoded);
     }
     if (req.hierarchy_children != null or
+        req.hierarchy_omit_implicit_source_ancestor_document or
         req.hierarchy_grouped_matches or
         req.hierarchy_group_level == .unit or
         req.hierarchy_include_source or
@@ -3557,7 +3556,6 @@ pub fn encodeQueryRequestWithGraphWireMode(
             &first,
             req.graph_queries,
             req.graph_query_transport,
-            allow_legacy_graph,
         );
     }
     if (req.graph_metric_queries.len > 0) {
@@ -3565,12 +3563,6 @@ pub fn encodeQueryRequestWithGraphWireMode(
     }
     if (req.graph_metric_rerank) |rerank| {
         try appendGraphMetricRerankField(alloc, &out, &first, rerank);
-    }
-    if (req.expand_strategy) |expand_strategy| {
-        try appendJsonFieldString(alloc, &out, &first, "expand_strategy", switch (expand_strategy) {
-            .@"union" => "union",
-            .intersection => "intersection",
-        });
     }
     var singleton_dense: [1]db_mod.types.NamedDenseQuery = undefined;
     const dense_queries = if (req.dense) |query| blk: {
@@ -3641,14 +3633,11 @@ pub fn encodeStorageKernelQueryRequest(alloc: std.mem.Allocator, req: db_mod.typ
 }
 
 pub fn encodeStorageKernelQueryRequestForExecution(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, raw_search_result: bool) ![]u8 {
-    // The compiled storage boundary remains in-process and must preserve the
-    // deprecated public graph dialect for single-group compatibility. Generic
-    // inter-node shard forwarding continues to reject that stateful dialect.
     // Complete physical queries also own aggregation. Raw shard calls retain
     // these search semantics and defer finalization through execution options.
     // A complete physical query also encodes the final public response. Its
     // projection cannot be omitted as it is for coordinator-owned retrieval.
-    return try encodeQueryRequestWithGraphWireMode(alloc, req, true, true, !raw_search_result);
+    return try encodeQueryRequestWithOptions(alloc, req, true, !raw_search_result);
 }
 
 pub const StorageKernelLookupWireRequest = struct {
@@ -4088,7 +4077,6 @@ pub fn appendGraphQueriesField(
     first: *bool,
     graph_queries: []const db_mod.types.NamedGraphQuery,
     graph_query_transport: ?db_mod.types.GraphQueryTransport,
-    allow_legacy_graph: bool,
 ) !void {
     if (graph_queries.len == 0) return;
     const transport = graph_query_transport orelse return error.UnsupportedQueryRequest;
@@ -4097,14 +4085,7 @@ pub fn appendGraphQueriesField(
         transport.operations_json[0] != '{' or
         transport.operations_json[transport.operations_json.len - 1] != '}')
         return error.UnsupportedQueryRequest;
-    const field_name: []const u8 = switch (transport.dialect) {
-        .canonical => "graph_queries",
-        .legacy => if (allow_legacy_graph)
-            "graph_searches"
-        else
-            return error.UnsupportedQueryRequest,
-    };
-    try appendJsonFieldName(alloc, out, first, field_name);
+    try appendJsonFieldName(alloc, out, first, "graph_queries");
     try out.appendSlice(alloc, transport.operations_json);
 }
 
@@ -4148,7 +4129,7 @@ pub fn appendQueryHierarchyField(
         // request once this function started being called for that case
         // too, which flips the reparsed request's return_mode from member to
         // parent on the internal wire hop (issue #930).
-        const needs_group_by = req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
+        const needs_group_by = req.hierarchy_omit_implicit_source_ancestor_document or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
         var wrote_group_by = false;
         if (needs_group_by) {
             try out.appendSlice(alloc, "\"group_by\":{\"level\":");
@@ -7319,7 +7300,7 @@ test "ancestors-only hierarchy survives the internal wire re-encode without a st
     const alloc = std.testing.allocator;
     // Every public query - even one served entirely by a single local
     // shard - is parsed once from the caller's JSON and then re-encoded via
-    // encodeQueryRequestWithGraphWireMode into an internal wire request that
+    // encodeQueryRequestWithOptions into an internal wire request that
     // gets parsed a second time for execution. A request that only uses
     // hierarchy.ancestors (no group_by/children) must survive that hop.
     const body =

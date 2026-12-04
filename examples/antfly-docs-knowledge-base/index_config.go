@@ -146,28 +146,25 @@ const (
 func chunkVectorsIndexJSON(embedModel, inferenceURL string, targetTokens, overlapTokens int) ([]byte, error) {
 	// chunk_size/chunk_overlap on a chunk enrichment are byte counts (the
 	// runtime's fixed byte slicer, storage/db/enrichment/chunker.zig); the
-	// token-aware "fixed" chunker is selected through chunker_json. Keep both
+	// token-aware "fixed" chunker is selected through chunker. Keep both
 	// consistent at roughly four bytes per token so a build without the
 	// tokenizer-backed chunker produces comparably sized chunks.
 	const bytesPerToken = 4
-	chunker, err := json.Marshal(withProviderURL(map[string]any{
+	chunker := withProviderURL(map[string]any{
 		"provider": "antfly",
 		"model":    "fixed",
 		"text": map[string]any{
 			"target_tokens":  targetTokens,
 			"overlap_tokens": overlapTokens,
 		},
-	}, inferenceURL))
-	if err != nil {
-		return nil, fmt.Errorf("marshal chunker config: %w", err)
-	}
+	}, inferenceURL)
 	chunkEnrichment := map[string]any{
 		"name":          chunkArtifact,
 		"kind":          "chunk",
 		"field":         "body",
 		"chunk_size":    targetTokens * bytesPerToken,
 		"chunk_overlap": overlapTokens * bytesPerToken,
-		"chunker_json":  string(chunker),
+		"chunker":       chunker,
 	}
 	config := map[string]any{
 		"type":      "embeddings",
@@ -275,8 +272,8 @@ func knowledgeGraphConfig(extractModel, inferenceURL string, includeMetrics bool
 				"type":  "field",
 				"value": "body",
 			},
-			"content_type":  "application/json",
-			"producer_json": producerJSON,
+			"content_type": "application/json",
+			"producer":     producerJSON,
 		},
 		"edge_types": edgeTypes,
 		"resolvers": []map[string]any{

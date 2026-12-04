@@ -771,7 +771,6 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
         .content_security = if (loaded_config) |cfg| cfg.inference.content_security else null,
         .s3_credentials = if (loaded_config) |cfg| cfg.inference.s3_credentials else null,
         .http_max_body_bytes = try inference.server.httpBodyLimitBytesFromMib(if (loaded_config) |cfg| cfg.inference.http_max_body_mb else 10),
-        .pool_size = if (loaded_config) |cfg| cfg.inference.pool_size else 2,
         .process_memory_limit_bytes = process_memory_resolution.limit_bytes,
         .process_memory_limit_provenance = inferenceProcessMemoryLimitProvenance(
             process_memory_resolution.effective_source,

@@ -982,8 +982,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db search marks a truncated fused candidate union as a lower bound",
             "fuseNamedSets deduplicates aliases by ordinal when complete",
             "fuseNamedSets drops conflicting source hit ordinals",
-            "applyGraphUnion deduplicates by ordinals when hit pages are complete",
-            "applyGraphIntersection uses ordinals when hit pages are complete",
             "reshapeChunkBackedResult uses the best descendant relevance score and distance",
             "reshapeChunkBackedResult groups matching chunks by unit",
             "unit grouping independently batch-hydrates projected unit and deduplicated source ancestors",

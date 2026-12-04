@@ -2765,7 +2765,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "retrieval agent generation requires a canonical generator when the step is present",
         "retrieval agent authenticated row filter conjoins generated filter",
         "query builder infers graph multi hop pattern from intent",
-        "query builder maps canonical graph queries and ignores legacy expansion",
+        "query builder maps canonical graph queries",
         "retrieval root scan pushes row inclusion and exclusion predicates into one filter",
         "retrieval contains filter treats wildcard operators as literals",
         "api query contract graph evaluation preserves base hit paging and shard windows",
@@ -2912,15 +2912,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "remote canonical graph result stats and aggregate exactness fail closed",
         "api query contract preserves algebraic graph path provenance",
         "api query contract owns the admitted graph wire for exact proxying",
-        "api query contract preserves opaque legacy graph operation names",
-        "graph wire envelope capture normalizes nulls and escaped dialect names",
-        "graph wire envelope validates dialect and exact operation set once",
+
+        "graph wire envelope validates canonical and removed fields",
+        "graph wire envelope validates exact operation set once",
         "graph wire envelope preserves allocator failures",
-        "graph response format uses admitted metadata and fails closed on plan drift",
-        "deprecated graph search preserves its response envelope",
-        "admitted graph dialect drives the owned deprecation signal",
+        "graph response encoding checks admitted operations for plan drift",
+
         "canonical graph contract rejects modes without exact public execution",
-        "generated stateful graph result union decodes pre-discriminator legacy responses",
+
         "api query contract preflight summarizes query lanes and result refs",
         "parse supported graph queries accepts pattern requests",
         "graph node filters reject analyzer-backed text clauses",
@@ -6813,7 +6812,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "parse cli accepts HA primary sync policy flags",
             "promoted HA primary retains exact predecessor startup provenance",
             "parse cli accepts HA standby runtime flags",
-            "deprecated --ha-* flags remain aliases for --hot-standby-* flags",
+
             "standalone HA standby replication flags require upstream and slot",
             "standalone HA string classifier distinguishes missing padded and valid values",
             "standalone HA runtime rejects ambiguous role flags",
@@ -8052,7 +8051,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed graph adjacency cache surrenders optional memory",
         "distributed graph adjacency cache reclaims backing budgets and declines opaque owners",
         "distributed graph adjacency cache parent reclamation respects pins and coordinator accounting",
-        "api query contract legacy graph node filters use retrieval validation",
+
         "api query contract graph permission filters stop denied roots and intermediates",
         "public graph metric borrowed wire",
         "public index contract exposes runtime status metadata",

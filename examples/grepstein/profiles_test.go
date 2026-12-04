@@ -75,10 +75,7 @@ func TestTranscriptionUsesSharedNativeRecipeAndServerCredentials(t *testing.T) {
 		t.Fatal("profile table identity was not fenced")
 	}
 	enrichments := audio[corpusTextIndex].(map[string]any)["enrichments"].([]any)
-	var producer map[string]any
-	if err := json.Unmarshal([]byte(enrichments[0].(map[string]any)["producer_json"].(string)), &producer); err != nil {
-		t.Fatal(err)
-	}
+	producer := enrichments[0].(map[string]any)["producer"].(map[string]any)
 	config := producer["config"].(map[string]any)
 	transcriber := config["transcription"].(map[string]any)["transcriber"].(map[string]any)
 	if config["route_preset"] != "explicit_only" || config["credentials"] != "originals" || transcriber["model"] != defaultTranscriberModel || transcriber["api_key"] != "${secret:shared.token}" || transcriber["api_url"] != "https://inference.example/ai/v1" {

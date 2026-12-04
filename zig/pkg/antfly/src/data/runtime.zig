@@ -3380,7 +3380,7 @@ pub const HealthSource = struct {
             ds.hot_standby_cfg.internal_primary;
         const standby = if (ctx) |replication_ctx| replication_ctx.standby else null;
 
-        try appendDualHotStandbyMetric(writer, "antfly_standby_runtime_configured", "gauge", "Whether this data runtime has any HA role configured", if (primary != null or standby != null) 1 else 0);
+        try health_metrics.appendPromMetric(writer, "antfly_standby_runtime_configured", "gauge", "Whether this data runtime has any HA role configured", if (primary != null or standby != null) 1 else 0);
 
         if (primary) |handle| {
             var snapshot = try antfly.hot_standby.status.primarySnapshot(ds.alloc, handle, ds.hot_standby_cfg.primary_retention_policy, ds.hot_standby_cfg.primary_sync_policy);
@@ -3392,14 +3392,14 @@ pub const HealthSource = struct {
             try writer.print("{s}", .{text});
         }
 
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_mirror_last_lsn", "gauge", "Last HA replication LSN mirrored by this data runtime", ds.hot_standby_primary_mirror_last_lsn.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_mirror_failures_total", "counter", "HA primary replication mirror failures observed by this data runtime", ds.hot_standby_primary_mirror_failure_count.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_sync_rejects_total", "counter", "HA synchronous commit decisions rejected before local commit", ds.hot_standby_primary_mirror_sync_reject_count.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_sync_waits_total", "counter", "HA synchronous commit waits observed by this data runtime", ds.hot_standby_primary_mirror_sync_wait_count.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_sync_degraded_total", "counter", "HA synchronous commit decisions degraded to async by policy", ds.hot_standby_primary_mirror_sync_degraded_count.load(.acquire));
-        try appendDualStandbyRoleMetric(writer, "antfly_standby_replication_failures_total", "counter", "HA standby replication rounds that exited early with an error", ds.hot_standby_standby_replication_failure_count.load(.acquire));
-        try appendDualStandbyRoleMetric(writer, "antfly_standby_replication_last_attempt_ns", "gauge", "Monotonic timestamp for the most recent HA standby replication attempt", ds.hot_standby_standby_replication_last_attempt_ns.load(.acquire));
-        try appendDualStandbyRoleMetric(writer, "antfly_standby_replication_last_success_ns", "gauge", "Monotonic timestamp for the most recent successful HA standby replication round", ds.hot_standby_standby_replication_last_success_ns.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_mirror_last_lsn", "gauge", "Last HA replication LSN mirrored by this data runtime", ds.hot_standby_primary_mirror_last_lsn.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_mirror_failures_total", "counter", "HA primary replication mirror failures observed by this data runtime", ds.hot_standby_primary_mirror_failure_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_sync_rejects_total", "counter", "HA synchronous commit decisions rejected before local commit", ds.hot_standby_primary_mirror_sync_reject_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_sync_waits_total", "counter", "HA synchronous commit waits observed by this data runtime", ds.hot_standby_primary_mirror_sync_wait_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_sync_degraded_total", "counter", "HA synchronous commit decisions degraded to async by policy", ds.hot_standby_primary_mirror_sync_degraded_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_replication_failures_total", "counter", "HA standby replication rounds that exited early with an error", ds.hot_standby_standby_replication_failure_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_replication_last_attempt_ns", "gauge", "Monotonic timestamp for the most recent HA standby replication attempt", ds.hot_standby_standby_replication_last_attempt_ns.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_replication_last_success_ns", "gauge", "Monotonic timestamp for the most recent successful HA standby replication round", ds.hot_standby_standby_replication_last_success_ns.load(.acquire));
 
         if (standby) |handle| {
             const upstream_lsn = if (ds.hot_standby_cfg.standby_replication != null)
@@ -3454,59 +3454,6 @@ pub const HealthSource = struct {
 fn ageSinceNs(now_ns: u64, built_at_ns: u64) u64 {
     if (built_at_ns == 0 or now_ns < built_at_ns) return 0;
     return now_ns - built_at_ns;
-}
-
-/// Appends a scalar HA/hot-standby metric under both its canonical
-/// `antfly_standby_...` name and, for one minor release, the legacy
-/// `antfly_ha_...` alias (see `HOT_STANDBY.md` "Naming" > "Server metrics").
-/// The legacy name is derived from `canonical_name` by a straight prefix
-/// swap, mirroring `storage/hot_standby/metrics.zig`.
-/// Standby-role series dropped the role segment when the prefix became
-/// `antfly_standby_`, so their legacy spelling re-inserts `standby_`.
-const LegacyMetricRole = enum { plain, standby_role };
-
-fn appendDualHotStandbyMetric(
-    writer: *std.Io.Writer,
-    canonical_name: []const u8,
-    metric_type: []const u8,
-    help: []const u8,
-    value: u64,
-) !void {
-    try appendDualHotStandbyMetricWithRole(writer, canonical_name, metric_type, help, value, .plain);
-}
-
-fn appendDualStandbyRoleMetric(
-    writer: *std.Io.Writer,
-    canonical_name: []const u8,
-    metric_type: []const u8,
-    help: []const u8,
-    value: u64,
-) !void {
-    try appendDualHotStandbyMetricWithRole(writer, canonical_name, metric_type, help, value, .standby_role);
-}
-
-fn appendDualHotStandbyMetricWithRole(
-    writer: *std.Io.Writer,
-    canonical_name: []const u8,
-    metric_type: []const u8,
-    help: []const u8,
-    value: u64,
-    role: LegacyMetricRole,
-) !void {
-    const canonical_prefix = "antfly_standby_";
-    const legacy_prefix = "antfly_ha_";
-    std.debug.assert(std.mem.startsWith(u8, canonical_name, canonical_prefix));
-
-    try health_metrics.appendPromMetric(writer, canonical_name, metric_type, help, value);
-
-    var legacy_name_buf: [128]u8 = undefined;
-    const legacy_name = switch (role) {
-        .plain => try std.fmt.bufPrint(&legacy_name_buf, "{s}{s}", .{ legacy_prefix, canonical_name[canonical_prefix.len..] }),
-        .standby_role => try std.fmt.bufPrint(&legacy_name_buf, "{s}standby_{s}", .{ legacy_prefix, canonical_name[canonical_prefix.len..] }),
-    };
-    var legacy_help_buf: [256]u8 = undefined;
-    const legacy_help = try std.fmt.bufPrint(&legacy_help_buf, "{s} (deprecated alias of {s})", .{ help, canonical_name });
-    try health_metrics.appendPromMetric(writer, legacy_name, metric_type, legacy_help, value);
 }
 
 fn writeLsmMaintenanceSnapshotMetrics(writer: *std.Io.Writer, snapshot: HealthSource.CachedLsmMaintenanceStats) !void {
@@ -56891,13 +56838,13 @@ fn consumerTests() type {
             var writer: std.Io.Writer = .fixed(&writer_buf);
             try health.metricsWriter().writeMetrics(&writer);
             const metrics = writer.buffered();
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_runtime_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_received_lsn 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_applied_lsn 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_upstream_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_caught_up_to_received 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_attempt_ns ") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_success_ns ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_runtime_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_received_lsn 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_applied_lsn 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_upstream_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_caught_up_to_received 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_attempt_ns ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_success_ns ") != null);
 
             var lookup = (try server.read_source.source().lookupGroupLocal(
                 alloc,
@@ -58096,10 +58043,10 @@ fn consumerTests() type {
             var writer: std.Io.Writer = .fixed(&writer_buf);
             try health.metricsWriter().writeMetrics(&writer);
             const metrics = writer.buffered();
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_runtime_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_failures_total 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_attempt_ns ") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_success_ns 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_runtime_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_failures_total 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_attempt_ns ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_success_ns 0\n") != null);
         }
 
         test "data runtime HA replication HTTP budget covers base64 apply envelope" {
@@ -70228,14 +70175,14 @@ fn implementationTests() type {
             var writer: std.Io.Writer = .fixed(&writer_buf);
             try health.metricsWriter().writeMetrics(&writer);
             const metrics = writer.buffered();
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_runtime_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_slot_count 4\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_retention_retained_age_ns 0\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_retention_active_slots 0\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_retention_reseed_recommended 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_slot_received_lsn{slot=\"standby-a\"} 0\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_slot_status_code{slot=\"standby-a\"} 2\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_mirror_failures_total 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_runtime_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_slot_count 4\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_retention_retained_age_ns 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_retention_active_slots 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_retention_reseed_recommended 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_slot_received_lsn{slot=\"standby-a\"} 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_slot_status_code{slot=\"standby-a\"} 2\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_mirror_failures_total 0\n") != null);
         }
 
         test "data raft forwarding admission waits within the borrowed deadline and cancellation" {

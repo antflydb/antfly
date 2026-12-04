@@ -17,11 +17,10 @@ T = TypeVar("T", bound="StatefulQueryResponses")
 
 @_attrs_define
 class StatefulQueryResponses:
-    """Responses from the stateful compatibility transport. Canonical requests still produce canonical graph result
-    variants; deprecated graph_searches may produce LegacyGraphSearchResult values during the transition window.
+    """Responses from the stateful query endpoint.
 
-        Attributes:
-            responses (list[StatefulQueryResult] | Unset):
+    Attributes:
+        responses (list[StatefulQueryResult] | Unset):
     """
 
     responses: list[StatefulQueryResult] | Unset = UNSET

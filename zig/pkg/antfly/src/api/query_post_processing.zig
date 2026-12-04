@@ -89,7 +89,7 @@ pub fn applyHitPostProcessing(
     else
         result.hits.len;
     const pruned_count = pruneSearchHitPrefix(req, result.hits[0..candidate_count]).len;
-    const output_limit = if (req.reranker) |reranker| rerankerOutputLimit(req.limit, reranker.top_n) else req.limit;
+    const output_limit = req.limit;
     try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, output_limit);
 }
 
@@ -158,7 +158,7 @@ pub fn applyReranker(
     if (req.reranker_query_text.len == 0) return error.UnsupportedQueryRequest;
     try checkQueryDeadline(req);
 
-    const output_limit = rerankerOutputLimit(req.limit, cfg.top_n);
+    const output_limit = req.limit;
     const rerank_count = rerankerCandidateCount(result.hits.len, cfg.candidate_count, req.offset, output_limit);
 
     var inference_lane: ?db_mod.background_runtime.BackendRuntime.InferenceLaneLease = null;
@@ -319,10 +319,6 @@ pub fn rerankerCandidateCount(
 ) usize {
     const window = candidate_count orelse offset +| output_limit;
     return @min(hit_count, window);
-}
-
-pub fn rerankerOutputLimit(query_limit: u32, top_n: ?u32) u32 {
-    return top_n orelse query_limit;
 }
 
 fn rerankerRenderConfig(

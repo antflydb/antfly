@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-from ..models.stateful_query_request_expand_strategy import StatefulQueryRequestExpandStrategy
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -48,18 +47,17 @@ if TYPE_CHECKING:
     from ..models.query_execution import QueryExecution
     from ..models.query_hierarchy import QueryHierarchy
     from ..models.query_highlight import QueryHighlight
-    from ..models.query_request_aggregations import QueryRequestAggregations
-    from ..models.query_request_embeddings import QueryRequestEmbeddings
-    from ..models.query_request_foreign_sources import QueryRequestForeignSources
-    from ..models.query_request_params import QueryRequestParams
-    from ..models.query_request_query import QueryRequestQuery
-    from ..models.query_request_select import QueryRequestSelect
     from ..models.query_string_query import QueryStringQuery
     from ..models.read_requirements import ReadRequirements
     from ..models.regexp_query import RegexpQuery
     from ..models.reranker_config import RerankerConfig
     from ..models.sort_field import SortField
-    from ..models.stateful_query_request_graph_searches import StatefulQueryRequestGraphSearches
+    from ..models.stateful_query_request_aggregations import StatefulQueryRequestAggregations
+    from ..models.stateful_query_request_embeddings import StatefulQueryRequestEmbeddings
+    from ..models.stateful_query_request_foreign_sources import StatefulQueryRequestForeignSources
+    from ..models.stateful_query_request_params import StatefulQueryRequestParams
+    from ..models.stateful_query_request_query import StatefulQueryRequestQuery
+    from ..models.stateful_query_request_select import StatefulQueryRequestSelect
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
     from ..models.wildcard_query import WildcardQuery
@@ -70,359 +68,341 @@ T = TypeVar("T", bound="StatefulQueryRequest")
 
 @_attrs_define
 class StatefulQueryRequest:
-    """Stateful Antfly query request. Canonical clients use graph_queries; deprecated graph_searches is retained only at
-    the stateful public transport boundary for the v0.2 transition window.
+    """
+    Attributes:
+        execution (QueryExecution | Unset): Execution controls; these affect admitted work, never predicate meaning or
+            read freshness.
+        read_requirements (ReadRequirements | Unset): Freshness requirements for writable Iceberg reads. Search supports
+            accepted and published (default accepted); SQL supports accepted and committed (default committed). Unsupported
+            visibility modes fail explicitly. A pinned transaction snapshot never advances to satisfy a newer receipt.
+        remote_snapshot (str | Unset): Opaque retained snapshot token returned by an ordered native or external-table
+            query. Echo with search_after or search_before. Native and lake cuts expire within the configured retention
+            period (default five minutes; maximum one hour); missing, expired or incompatible generations return 409. Also
+            supported when resuming hierarchy.children; its revision-bound ascending position cursor remains required.
+        evaluate (QueryEvaluation | Unset): Evaluate expressions after global retrieval merging, before final
+            offset/limit. Candidates require candidate_count; matches require
+            max_rows and fail if the full qualifying population exceeds that budget.
+            Cursor pagination, reranking, pruning, and ordinary aggregations cannot
+            be combined with evaluation. NULL inputs skip inference; errors fail.
+        table_target (CatalogTableTarget | Unset): An explicit native table target. Components are literal names; dots
+            do not qualify a string table name.
+        table (str | Unset): Literal table name in default.public. Global queries require exactly one of table or
+            table_target. Example: wikipedia.
+        query (StatefulQueryRequestQuery | Unset): Canonical public query AST. Prefer this field for new clients.
 
-        Attributes:
-            execution (QueryExecution | Unset): Execution controls; these affect admitted work, never predicate meaning or
-                read freshness.
-            read_requirements (ReadRequirements | Unset): Freshness requirements for writable Iceberg reads. Search supports
-                accepted and published (default accepted); SQL supports accepted and committed (default committed). Unsupported
-                visibility modes fail explicitly. A pinned transaction snapshot never advances to satisfy a newer receipt.
-            remote_snapshot (str | Unset): Opaque retained snapshot token returned by an ordered native or external-table
-                query. Echo with search_after or search_before. Native and lake cuts expire within the configured retention
-                period (default five minutes; maximum one hour); missing, expired or incompatible generations return 409. Also
-                supported when resuming hierarchy.children; its revision-bound ascending position cursor remains required.
-            evaluate (QueryEvaluation | Unset): Evaluate expressions after global retrieval merging, before final
-                offset/limit. Candidates require candidate_count; matches require
-                max_rows and fail if the full qualifying population exceeds that budget.
-                Cursor pagination, reranking, pruning, and ordinary aggregations cannot
-                be combined with evaluation. NULL inputs skip inference; errors fail.
-            table_target (CatalogTableTarget | Unset): An explicit native table target. Components are literal names; dots
-                do not qualify a string table name.
-            table (str | Unset): Literal table name in default.public. Global queries require exactly one of table or
-                table_target. Example: wikipedia.
-            query (QueryRequestQuery | Unset): Canonical public query AST. Prefer this field for new clients.
+            Boolean clauses are normalized before planning:
+            - `bool.must` is scoring query input.
+            - `bool.filter` is non-scoring query input.
+            - `bool.must_not` is non-scoring exclusion query input.
 
-                Boolean clauses are normalized before planning:
-                - `bool.must` is scoring query input.
-                - `bool.filter` is non-scoring query input.
-                - `bool.must_not` is non-scoring exclusion query input.
+            Filter branches accept the same query variants as `filter_query` and
+            `exclusion_query`. Structured clauses use the native document-value
+            path; text clauses are resolved through the text index before scoring.
+             Example: {'bool': {'must': [{'match': {'field': 'body', 'text': 'computer'}}], 'filter': [{'term': {'path':
+            '/tenant', 'value': 'acme'}}], 'must_not': [{'exists': {'path': '/deleted_at'}}]}}.
+        full_text_search (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery |
+            ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
+            GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
+            | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
+            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
+            Unset | WildcardQuery):
+        full_text_index (str | Unset): Full-text index used by `full_text_search` and by scoring text clauses in
+            `query`.
+            Use this to query a named document- or artifact-backed full-text index. The selected
+            index must exist and have type `full_text`. Omit this field to use the table's active
+            schema full-text index, preserving v0.2 behavior. Structured document filters continue
+            to use the active schema index even when retrieval uses a named artifact index. This
+            selector is invalid without `full_text_search` or a scoring text clause in `query` and
+            receives HTTP 422. This semantic relationship is enforced after the recursive query AST
+            is normalized; OpenAPI presence checks cannot accurately distinguish scoring clauses
+            from filter-only or exclusion-only trees.
+             Example: document_text.
+        semantic_search (str | Unset): Natural language query for vector similarity search. Results are ranked by
+            semantic similarity
+            to the query and can be combined with full_text_search using Reciprocal Rank Fusion (RRF).
 
-                Filter branches accept the same query variants as `filter_query` and
-                `exclusion_query`. Structured clauses use the native document-value
-                path; text clauses are resolved through the text index before scoring.
-                 Example: {'bool': {'must': [{'match': {'field': 'body', 'text': 'computer'}}], 'filter': [{'term': {'path':
-                '/tenant', 'value': 'acme'}}], 'must_not': [{'exists': {'path': '/deleted_at'}}]}}.
-            full_text_search (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery |
-                ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
-                GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
-                | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-                NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-                Unset | WildcardQuery):
-            full_text_index (str | Unset): Full-text index used by `full_text_search` and by scoring text clauses in
-                `query`.
-                Use this to query a named document- or artifact-backed full-text index. The selected
-                index must exist and have type `full_text`. Omit this field to use the table's active
-                schema full-text index, preserving v0.2 behavior. Structured document filters continue
-                to use the active schema index even when retrieval uses a named artifact index. This
-                selector is invalid without `full_text_search` or a scoring text clause in `query` and
-                receives HTTP 422. This semantic relationship is enforced after the recursive query AST
-                is normalized; OpenAPI presence checks cannot accurately distinguish scoring clauses
-                from filter-only or exclusion-only trees.
-                 Example: document_text.
-            semantic_search (str | Unset): Natural language query for vector similarity search. Results are ranked by
-                semantic similarity
-                to the query and can be combined with full_text_search using Reciprocal Rank Fusion (RRF).
+            The semantic_search string is automatically embedded using the configured embedding model
+            for the specified indexes. UTF-8 input is limited to 1 MiB. Use `embedding_template` for
+            multimodal queries.
+             Example: artificial intelligence and machine learning applications.
+        embedding_template (str | Unset): Optional Handlebars template for multimodal embedding of the semantic_search
+            query.
+            The template has access to `this` which contains the semantic_search string value.
 
-                The semantic_search string is automatically embedded using the configured embedding model
-                for the specified indexes. UTF-8 input is limited to 1 MiB. Use `embedding_template` for
-                multimodal queries.
-                 Example: artificial intelligence and machine learning applications.
-            embedding_template (str | Unset): Optional Handlebars template for multimodal embedding of the semantic_search
-                query.
-                The template has access to `this` which contains the semantic_search string value.
+            UTF-8 template input is limited to 64 KiB.
 
-                UTF-8 template input is limited to 64 KiB.
+            Use this when you want to embed template-time multimodal content instead of
+            just text. The template is rendered using dotprompt with access to remote content helpers.
 
-                Use this when you want to embed template-time multimodal content instead of
-                just text. The template is rendered using dotprompt with access to remote content helpers.
+            **Available Helpers**:
+            - `remoteMedia url=<url>` - Fetches and embeds remote images/media
+            - `remotePDF url=<url>` - **Deprecated.** Fetches and extracts text from born-digital PDFs
+            - `remoteText url=<url>` - Fetches and includes remote text content
 
-                **Available Helpers**:
-                - `remoteMedia url=<url>` - Fetches and embeds remote images/media
-                - `remotePDF url=<url>` - **Deprecated.** Fetches and extracts text from born-digital PDFs
-                - `remoteText url=<url>` - Fetches and includes remote text content
+            Use a `document_extraction` asset producer when PDF pages and chunks must be persisted
+            and reprocessed. `remoteMedia` and the other helpers only prepare template-time inference input.
 
-                Use a `document_extraction` asset producer when PDF pages and chunks must be persisted
-                and reprocessed. `remoteMedia` and the other helpers only prepare template-time inference input.
+            **Examples**:
+            - Legacy PDF search: `{{remotePDF url=this}}`
+            - Image search: `{{remoteMedia url=this}}`
+            - Mixed: `Search for: {{this}} {{#if this}}{{remoteMedia url=this}}{{/if}}`
 
-                **Examples**:
-                - Legacy PDF search: `{{remotePDF url=this}}`
-                - Image search: `{{remoteMedia url=this}}`
-                - Mixed: `Search for: {{this}} {{#if this}}{{remoteMedia url=this}}{{/if}}`
+            When not specified, the semantic_search string is embedded as plain text.
+             Example: {{remoteMedia url=this}}.
+        indexes (list[str] | Unset): Embedding index names selected for `semantic_search` or explicit `embeddings`.
+            Dense and sparse indexes are supported when the corresponding query representation is
+            supplied. Provisioned deployments require at least one index for `semantic_search`;
+            serverless may infer its single published dense index when this field is omitted. When
+            `embeddings` is supplied without this field, the embedding map keys select the indexes.
+            Provisioned results from multiple indexes are merged using RRF. Serverless currently
+            executes at most one dense and one sparse index per request; it rejects multiple
+            same-kind selectors and omitted selectors when more than one corresponding index is
+            published rather than choosing an index by catalog order.
+             Example: ['title_body_nomic', 'description_embedding'].
+        filter_prefix (str | Unset): Filter results by key prefix. Only returns documents whose keys start with this
+            string.
+            Applied before scoring to improve performance.
 
-                When not specified, the semantic_search string is embedded as plain text.
-                 Example: {{remoteMedia url=this}}.
-            indexes (list[str] | Unset): Embedding index names selected for `semantic_search` or explicit `embeddings`.
-                Dense and sparse indexes are supported when the corresponding query representation is
-                supplied. Provisioned deployments require at least one index for `semantic_search`;
-                serverless may infer its single published dense index when this field is omitted. When
-                `embeddings` is supplied without this field, the embedding map keys select the indexes.
-                Provisioned results from multiple indexes are merged using RRF. Serverless currently
-                executes at most one dense and one sparse index per request; it rejects multiple
-                same-kind selectors and omitted selectors when more than one corresponding index is
-                published rather than choosing an index by catalog order.
-                 Example: ['title_body_nomic', 'description_embedding'].
-            filter_prefix (str | Unset): Filter results by key prefix. Only returns documents whose keys start with this
-                string.
-                Applied before scoring to improve performance.
+            Common use cases:
+            - Multi-tenant filtering: `"tenant:acme:"`
+            - User-specific data: `"user:123:"`
+            - Document type filtering: `"article:"`
+        filter_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery | ContainsQuery |
+            DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
+            GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery |
+            MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery |
+            PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | Unset |
+            WildcardQuery):
+        exclusion_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery |
+            ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
+            GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
+            | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
+            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
+            Unset | WildcardQuery):
+        aggregations (StatefulQueryRequestAggregations | Unset): Aggregation requests for computing metrics and
+            bucketing results.
+            Each key is a user-defined name for the aggregation, and the value specifies the aggregation configuration.
 
-                Common use cases:
-                - Multi-tenant filtering: `"tenant:acme:"`
-                - User-specific data: `"user:123:"`
-                - Document type filtering: `"article:"`
-            filter_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery | ContainsQuery |
-                DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
-                GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery |
-                MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery |
-                PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | Unset |
-                WildcardQuery):
-            exclusion_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery |
-                ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
-                GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
-                | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-                NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-                Unset | WildcardQuery):
-            aggregations (QueryRequestAggregations | Unset): Aggregation requests for computing metrics and bucketing
-                results.
-                Each key is a user-defined name for the aggregation, and the value specifies the aggregation configuration.
+            When `hierarchy.group_by` is present, aggregations operate on the complete
+            set of top-level grouped source or unit records. Nested `group_by.matches` are
+            bounded evidence projections and are not counted as aggregation rows.
 
-                When `hierarchy.group_by` is present, aggregations operate on the complete
-                set of top-level grouped source or unit records. Nested `group_by.matches` are
-                bounded evidence projections and are not counted as aggregation rows.
+            Supports metric aggregations (sum, avg, min, max, count, stats, cardinality),
+            bucketing aggregations (terms, range, date_range, histogram, date_histogram),
+            geo aggregations (geohash_grid, geo_distance), and analytics (significant_terms).
 
-                Supports metric aggregations (sum, avg, min, max, count, stats, cardinality),
-                bucketing aggregations (terms, range, date_range, histogram, date_histogram),
-                geo aggregations (geohash_grid, geo_distance), and analytics (significant_terms).
+            Example:
+            ```json
+            {
+              "price_stats": {
+                "type": "stats",
+                "field": "price"
+              },
+              "categories": {
+                "type": "terms",
+                "field": "category",
+                "size": 10
+              }
+            }
+            ```
+        embeddings (StatefulQueryRequestEmbeddings | Unset): Pre-computed embeddings to use for semantic searches
+            instead of embedding the semantic_search string.
+            The keys are the index names. Values can be either:
+            - **Dense (array)**: an array of floats, e.g. `[0.1, 0.2, 0.3]`
+            - **Dense (packed)**: a base64 string of little-endian float32 bytes (~4x more compact)
+            - **Sparse**: an object with `indices` (array of ints) and `values` (array of floats),
+              e.g. `{"indices": [1, 5, 100], "values": [0.3, 0.7, 0.1]}`
+            - **Sparse (packed)**: an object with `packed_indices` (base64 uint32 LE) and `packed_values` (base64 float32
+            LE)
 
-                Example:
-                ```json
-                {
-                  "price_stats": {
-                    "type": "stats",
-                    "field": "price"
-                  },
-                  "categories": {
-                    "type": "terms",
-                    "field": "category",
-                    "size": 10
-                  }
+            Use when you've already generated embeddings on the client side to avoid redundant embedding calls.
+        search_effort (float | Unset): Controls the vector search recall/latency tradeoff for semantic searches.
+
+            - `0.0` = fastest, lowest recall
+            - `0.5` = balanced default
+            - `1.0` = exact dense top-k over the eligible indexed vectors
+
+            Full effort on dense HBC indexes establishes exactness using certified bounds and
+            authoritative scoring. It may examine every eligible vector;
+            latency scales with corpus size and can be substantially higher
+            than approximate search at values below `1.0`.
+
+            When omitted, Antfly uses the balanced default effort (`0.5`) unless
+            lower-level vector search overrides are provided internally.
+             Default: 0.5. Example: 0.5.
+        select (StatefulQueryRequestSelect | Unset): Pure named output expressions evaluated after final filtering,
+            ranking and pagination; returned in _computed. Compatible with fields, which selects stored _source. Uses the
+            SQL scalar engine and lazy CASE branches. Aliases may reference other select aliases with ref; cycles and
+            collisions with evaluate.compute are rejected. Does not change hit membership or paging.
+        params (StatefulQueryRequestParams | Unset): Request-local values bound by select expressions through param.
+            Parameters are data, never executable expressions or read grants. The serialized parameter object is limited to
+            1 MiB and 1024 named parameters.
+        fields (list[str] | Unset): List of fields to include in the results. If not specified, all fields are returned.
+            Use to reduce response size and improve performance. This field is required when
+            hierarchy.group_by is present so a grouped query cannot accidentally hydrate an
+            entire grouped document. Use an empty array for identity-only groups.
+            This projection is also required for hierarchy.children traversal.
+             Example: ['title', 'url', 'summary', 'created_at'].
+        hierarchy (QueryHierarchy | Unset): Returns direct index matches with optional projected ancestor context, or
+            groups
+            those matches at a hierarchy level through `group_by`. A group's nested `matches`
+            projection is independently bounded and defaults to three hits while the top-level
+            `limit` continues to control the number of groups.
+
+            `children` is a separate sequential-browsing operation. It enumerates every unit
+            in the selected source revision, including units with no searchable chunk, and uses
+            the top-level `_sort`/`search_after` cursor contract. For member traversal,
+            `filter_query` applies to source parents before any artifact enumeration;
+            it never filters member payloads or changes the member pagination order.
+
+            Ancestor and nested-match field projections are always explicit to keep response
+            size predictable. The presence of this object selects the canonical contract:
+            without `group_by` or `children`, including when the object is empty, direct index
+            matches are returned. `ancestors` only controls projected context and never changes result
+            cardinality. Omitting `hierarchy` also returns direct index matches.
+        highlight (QueryHighlight | Unset): Ask for highlighted fragments of the stored fields matched by
+            `full_text_search` and by named full-text queries. Matches are located
+            by re-analyzing the stored value with the field's analyzer, so stemmed
+            and stop-word-filtered terms highlight the surface form. `prefix`,
+            `wildcard`, `regexp`, and `fuzzy` clauses mark whole tokens; `match`,
+            `match_phrase`, or `prefix` on a `substring` companion
+            (`field._substring`) marks the exact contained bytes, including
+            matches that span two adjacent words.
+        limit (int | Unset): Maximum number of top-level results to return. For semantic_search, this is the topk
+            parameter.
+            This does not limit nested matches attached through hierarchy.group_by.matches;
+            use hierarchy.group_by.matches.limit for that. Default varies by query type (typically 10).
+            Queries using hierarchy.group_by.matches are limited to 100 top-level groups
+            and a groups-times-matches execution budget of 1,000.
+             Example: 20.
+        offset (int | Unset): Number of results to skip for pagination. Supported for text-backed,
+            match_all, and filter-only requests. Approximate semantic requests do
+            not support offset on their own. Semantic and hybrid requests support
+            it when a reranker is configured: Antfly retrieves a bounded candidate
+            window and applies offset after coordinator-owned reranking.
+        timeout_ms (int | Unset): Optional query execution deadline in milliseconds. The server applies this as a
+            cooperative deadline across query planning, search execution, aggregation reruns,
+            sorting, and response post-processing. If the deadline expires before the query
+            completes, the HTTP API returns 504. When omitted, semantic query embedding planning
+            and provider I/O use a 30-second default deadline.
+             Example: 5000.
+        order_by (list[SortField] | Unset): Sort order for results. Array of sort fields with direction.
+            Antfly appends `_id` ascending as a stable tie-breaker when it is omitted.
+            Hierarchy child traversal requires `_hierarchy.position` ascending; its opaque,
+            sortable value is bound to the complete source hierarchy revision.
+            Supported for exact text-backed, match_all, and filter-only requests
+            when each non-`_id` field is a mapped exact scalar field with sortable
+            native doc-value coverage. Sortable mapping types are keyword,
+            numeric/number/integer, boolean/bool, datetime/date/timestamp, and
+            link. Declare the field with `x-antfly-field` and `sortable: true`;
+            `x-antfly-types` shorthand declarations alone are not sortable.
+            Analyzed `text` fields and `search_as_you_type`, geo, embedding,
+            blob, html, object, and array fields are not directly sortable; sort
+            on an exact scalar mapping such as `title.keyword` instead. Requests
+            that cannot be executed through an exact native sort path return 422
+            rather than falling back to stored JSON sorting. Semantic searches
+            are always sorted by similarity score. Not supported when `count` is true.
+             Example: [{'field': 'created_at', 'desc': True}, {'field': 'score', 'desc': True}].
+        search_after (list[Any] | Unset): Cursor for forward pagination. Pass the `_sort` values from the last hit
+            of the previous page exactly, including the appended `_id` tie-breaker.
+            Values preserve their JSON types; for example numbers remain numbers,
+            booleans remain booleans, and strings remain strings. Cursor values
+            must be replayable JSON scalars; nulls, arrays, objects, and non-finite
+            numbers are rejected.
+            Mutually exclusive with `offset`.
+            When `order_by` is omitted, Antfly uses `_id` ascending as the effective
+            order and the cursor tuple must contain exactly one `_id` string.
+            Supported for exact text-backed, match_all, and filter-only requests;
+            not supported for semantic_search or count-only requests.
+            For hierarchy child traversal, a cursor whose source-artifact revision
+            changed returns `409 hierarchy_cursor_stale`; restart the same traversal
+            without `search_after` rather than retrying the stale tuple.
+        search_before (list[Any] | Unset): Cursor for backward pagination. Pass the `_sort` values from the first hit
+            of the current page exactly, including the appended `_id` tie-breaker.
+            Values preserve their JSON types; for example numbers remain numbers,
+            booleans remain booleans, and strings remain strings. Cursor values
+            must be replayable JSON scalars; nulls, arrays, objects, and non-finite
+            numbers are rejected.
+            Mutually exclusive with `offset`.
+            When `order_by` is omitted, Antfly uses `_id` ascending as the effective
+            order and the cursor tuple must contain exactly one `_id` string.
+            Supported for exact text-backed, match_all, and filter-only requests;
+            not supported for semantic_search or count-only requests.
+        distance_under (float | Unset): Maximum distance threshold for semantic similarity search. Results with distance
+            greater than this value are excluded. Lower distances indicate higher similarity.
+
+            Useful for filtering out low-confidence matches.
+             Example: 0.5.
+        distance_over (float | Unset): Minimum distance threshold for semantic similarity search. Results with distance
+            less than this value are excluded.
+
+            Useful for excluding near-exact duplicates or finding dissimilar documents.
+             Example: 0.1.
+        merge_config (MergeConfig | Unset): Configuration for result fusion when combining multiple search indexes.
+        count (bool | Unset): If true, returns only the total count of matching documents without retrieving the actual
+            documents.
+            Useful for pagination and displaying result counts. Count-only requests
+            do not return an ordered result page, so `order_by`, `search_after`,
+            and `search_before` are not supported when this is true.
+        profile (bool | Unset): If true, includes detailed execution profiling in the response.
+            Adds a `profile` object with per-phase timing breakdowns, shard statistics,
+            join metadata, reranker stats, and merge details.
+            Has minor performance overhead — not recommended for production traffic.
+        reranker (RerankerConfig | Unset): A unified configuration for a reranking provider. Example: {'provider':
+            'cohere', 'model': 'rerank-v4.0-pro', 'field': 'content'}.
+        graph_metric (GraphMetricQuery | Unset): Reads a published graph metric. Score-bearing graph metric queries on
+            multi-shard tables require a globally coordinated metric snapshot and otherwise return
+            graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores.
+        graph_metric_rerank (GraphMetricRerank | Unset): Blends a published graph metric into hit scores. Multi-shard
+            tables require a globally coordinated metric snapshot and otherwise return
+            graph_metric_global_materialization_required.
+        analyses (Analyses | Unset):
+        graph_queries (GraphQueries | Unset): Named canonical graph operations. When graph_queries is present it must
+            contain at least one operation. A request may contain at most 64 operations, of which at most eight may be MATCH
+            operations. Keys use the versioned GraphIdentifier policy.
+        document_renderer (str | Unset): Not supported on queries, which do not generate text; requests that
+            set it are rejected. Set `document_renderer` on a retrieval agent
+            request to control how documents appear in the generation prompt.
+        pruner (Pruner | Unset): Configuration for pruning search results based on score quality.
+            Helps filter out low-relevance results in RAG pipelines by detecting
+            score gaps or deviations from top results. Pruning runs once on the
+            globally merged score domain, after reranking when a reranker is
+            configured and before offset/limit paging.
+        join (JoinClause | Unset): Configuration for joining data from another table.
+            Supports inner, left, and right joins with automatic strategy selection.
+        foreign_sources (StatefulQueryRequestForeignSources | Unset): Map of table name to foreign data source
+            configuration for query-time federated access.
+            When a table name referenced in this query (or in a join's `right_table`) appears as a key
+            here, the query is routed to the external database instead of Antfly shards.
+
+            This enables joining Antfly search results with structured relational data (customer records,
+            product catalogs, etc.) without ingesting that data into Antfly.
+
+            **Supported operations on foreign tables:** filter_query, filter_prefix, field selection,
+            order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
+            and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as
+            SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
+            **Not supported when the foreign table drives the query:** full_text_search, semantic_search,
+            graph_queries, reranker, search_after.
+
+            **Example - Join Antfly products with Postgres customers:**
+            ```json
+            {
+              "table": "products",
+              "full_text_search": {"query": "category:electronics"},
+              "join": {
+                "right_table": "pg_customers",
+                "on": {"left_field": "customer_id", "right_field": "id"}
+              },
+              "foreign_sources": {
+                "pg_customers": {
+                  "type": "postgres",
+                  "dsn": "${secret:pg_dsn}",
+                  "postgres_table": "customers"
                 }
-                ```
-            embeddings (QueryRequestEmbeddings | Unset): Pre-computed embeddings to use for semantic searches instead of
-                embedding the semantic_search string.
-                The keys are the index names. Values can be either:
-                - **Dense (array)**: an array of floats, e.g. `[0.1, 0.2, 0.3]`
-                - **Dense (packed)**: a base64 string of little-endian float32 bytes (~4x more compact)
-                - **Sparse**: an object with `indices` (array of ints) and `values` (array of floats),
-                  e.g. `{"indices": [1, 5, 100], "values": [0.3, 0.7, 0.1]}`
-                - **Sparse (packed)**: an object with `packed_indices` (base64 uint32 LE) and `packed_values` (base64 float32
-                LE)
-
-                Use when you've already generated embeddings on the client side to avoid redundant embedding calls.
-            search_effort (float | Unset): Controls the vector search recall/latency tradeoff for semantic searches.
-
-                - `0.0` = fastest, lowest recall
-                - `0.5` = balanced default
-                - `1.0` = exact dense top-k over the eligible indexed vectors
-
-                Full effort on dense HBC indexes establishes exactness using certified bounds and
-                authoritative scoring. It may examine every eligible vector;
-                latency scales with corpus size and can be substantially higher
-                than approximate search at values below `1.0`.
-
-                When omitted, Antfly uses the balanced default effort (`0.5`) unless
-                lower-level vector search overrides are provided internally.
-                 Default: 0.5. Example: 0.5.
-            select (QueryRequestSelect | Unset): Pure named output expressions evaluated after final filtering, ranking and
-                pagination; returned in _computed. Compatible with fields, which selects stored _source. Uses the SQL scalar
-                engine and lazy CASE branches. Aliases may reference other select aliases with ref; cycles and collisions with
-                evaluate.compute are rejected. Does not change hit membership or paging.
-            params (QueryRequestParams | Unset): Request-local values bound by select expressions through param. Parameters
-                are data, never executable expressions or read grants. The serialized parameter object is limited to 1 MiB and
-                1024 named parameters.
-            fields (list[str] | Unset): List of fields to include in the results. If not specified, all fields are returned.
-                Use to reduce response size and improve performance. This field is required when
-                hierarchy.group_by is present so a grouped query cannot accidentally hydrate an
-                entire grouped document. Use an empty array for identity-only groups.
-                This projection is also required for hierarchy.children traversal.
-                 Example: ['title', 'url', 'summary', 'created_at'].
-            hierarchy (QueryHierarchy | Unset): Returns direct index matches with optional projected ancestor context, or
-                groups
-                those matches at a hierarchy level through `group_by`. A group's nested `matches`
-                projection is independently bounded and defaults to three hits while the top-level
-                `limit` continues to control the number of groups.
-
-                `children` is a separate sequential-browsing operation. It enumerates every unit
-                in the selected source revision, including units with no searchable chunk, and uses
-                the top-level `_sort`/`search_after` cursor contract. For member traversal,
-                `filter_query` applies to source parents before any artifact enumeration;
-                it never filters member payloads or changes the member pagination order.
-
-                Ancestor and nested-match field projections are always explicit to keep response
-                size predictable. The presence of this object selects the canonical contract:
-                without `group_by` or `children`, including when the object is empty, direct index
-                matches are returned. `ancestors` only controls projected context and never changes result
-                cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-                source-grouped result shape.
-            highlight (QueryHighlight | Unset): Ask for highlighted fragments of the stored fields matched by
-                `full_text_search` and by named full-text queries. Matches are located
-                by re-analyzing the stored value with the field's analyzer, so stemmed
-                and stop-word-filtered terms highlight the surface form. `prefix`,
-                `wildcard`, `regexp`, and `fuzzy` clauses mark whole tokens; `match`,
-                `match_phrase`, or `prefix` on a `substring` companion
-                (`field._substring`) marks the exact contained bytes, including
-                matches that span two adjacent words.
-            limit (int | Unset): Maximum number of top-level results to return. For semantic_search, this is the topk
-                parameter.
-                This does not limit nested matches attached through hierarchy.group_by.matches;
-                use hierarchy.group_by.matches.limit for that. Default varies by query type (typically 10).
-                Queries using hierarchy.group_by.matches are limited to 100 top-level groups
-                and a groups-times-matches execution budget of 1,000.
-                 Example: 20.
-            offset (int | Unset): Number of results to skip for pagination. Supported for text-backed,
-                match_all, and filter-only requests. Approximate semantic requests do
-                not support offset on their own. Semantic and hybrid requests support
-                it when a reranker is configured: Antfly retrieves a bounded candidate
-                window and applies offset after coordinator-owned reranking.
-            timeout_ms (int | Unset): Optional query execution deadline in milliseconds. The server applies this as a
-                cooperative deadline across query planning, search execution, aggregation reruns,
-                sorting, and response post-processing. If the deadline expires before the query
-                completes, the HTTP API returns 504. When omitted, semantic query embedding planning
-                and provider I/O use a 30-second default deadline.
-                 Example: 5000.
-            order_by (list[SortField] | Unset): Sort order for results. Array of sort fields with direction.
-                Antfly appends `_id` ascending as a stable tie-breaker when it is omitted.
-                Hierarchy child traversal requires `_hierarchy.position` ascending; its opaque,
-                sortable value is bound to the complete source hierarchy revision.
-                Supported for exact text-backed, match_all, and filter-only requests
-                when each non-`_id` field is a mapped exact scalar field with sortable
-                native doc-value coverage. Sortable mapping types are keyword,
-                numeric/number/integer, boolean/bool, datetime/date/timestamp, and
-                link. Declare the field with `x-antfly-field` and `sortable: true`;
-                `x-antfly-types` shorthand declarations alone are not sortable.
-                Analyzed `text` fields and `search_as_you_type`, geo, embedding,
-                blob, html, object, and array fields are not directly sortable; sort
-                on an exact scalar mapping such as `title.keyword` instead. Requests
-                that cannot be executed through an exact native sort path return 422
-                rather than falling back to stored JSON sorting. Semantic searches
-                are always sorted by similarity score. Not supported when `count` is true.
-                 Example: [{'field': 'created_at', 'desc': True}, {'field': 'score', 'desc': True}].
-            search_after (list[Any] | Unset): Cursor for forward pagination. Pass the `_sort` values from the last hit
-                of the previous page exactly, including the appended `_id` tie-breaker.
-                Values preserve their JSON types; for example numbers remain numbers,
-                booleans remain booleans, and strings remain strings. Cursor values
-                must be replayable JSON scalars; nulls, arrays, objects, and non-finite
-                numbers are rejected.
-                Mutually exclusive with `offset`.
-                When `order_by` is omitted, Antfly uses `_id` ascending as the effective
-                order and the cursor tuple must contain exactly one `_id` string.
-                Supported for exact text-backed, match_all, and filter-only requests;
-                not supported for semantic_search or count-only requests.
-                For hierarchy child traversal, a cursor whose source-artifact revision
-                changed returns `409 hierarchy_cursor_stale`; restart the same traversal
-                without `search_after` rather than retrying the stale tuple.
-            search_before (list[Any] | Unset): Cursor for backward pagination. Pass the `_sort` values from the first hit
-                of the current page exactly, including the appended `_id` tie-breaker.
-                Values preserve their JSON types; for example numbers remain numbers,
-                booleans remain booleans, and strings remain strings. Cursor values
-                must be replayable JSON scalars; nulls, arrays, objects, and non-finite
-                numbers are rejected.
-                Mutually exclusive with `offset`.
-                When `order_by` is omitted, Antfly uses `_id` ascending as the effective
-                order and the cursor tuple must contain exactly one `_id` string.
-                Supported for exact text-backed, match_all, and filter-only requests;
-                not supported for semantic_search or count-only requests.
-            distance_under (float | Unset): Maximum distance threshold for semantic similarity search. Results with distance
-                greater than this value are excluded. Lower distances indicate higher similarity.
-
-                Useful for filtering out low-confidence matches.
-                 Example: 0.5.
-            distance_over (float | Unset): Minimum distance threshold for semantic similarity search. Results with distance
-                less than this value are excluded.
-
-                Useful for excluding near-exact duplicates or finding dissimilar documents.
-                 Example: 0.1.
-            merge_config (MergeConfig | Unset): Configuration for result fusion when combining multiple search indexes.
-            count (bool | Unset): If true, returns only the total count of matching documents without retrieving the actual
-                documents.
-                Useful for pagination and displaying result counts. Count-only requests
-                do not return an ordered result page, so `order_by`, `search_after`,
-                and `search_before` are not supported when this is true.
-            profile (bool | Unset): If true, includes detailed execution profiling in the response.
-                Adds a `profile` object with per-phase timing breakdowns, shard statistics,
-                join metadata, reranker stats, and merge details.
-                Has minor performance overhead — not recommended for production traffic.
-            reranker (RerankerConfig | Unset): A unified configuration for a reranking provider. Example: {'provider':
-                'cohere', 'model': 'rerank-v4.0-pro', 'field': 'content'}.
-            graph_metric (GraphMetricQuery | Unset): Reads a published graph metric. Score-bearing graph metric queries on
-                multi-shard tables require a globally coordinated metric snapshot and otherwise return
-                graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores.
-            graph_metric_rerank (GraphMetricRerank | Unset): Blends a published graph metric into hit scores. Multi-shard
-                tables require a globally coordinated metric snapshot and otherwise return
-                graph_metric_global_materialization_required.
-            analyses (Analyses | Unset):
-            graph_queries (GraphQueries | Unset): Named canonical graph operations. When graph_queries is present it must
-                contain at least one operation. A request may contain at most 64 operations, of which at most eight may be MATCH
-                operations. Keys use the versioned GraphIdentifier policy.
-            document_renderer (str | Unset): Not supported on queries, which do not generate text; requests that
-                set it are rejected. Set `document_renderer` on a retrieval agent
-                request to control how documents appear in the generation prompt.
-            pruner (Pruner | Unset): Configuration for pruning search results based on score quality.
-                Helps filter out low-relevance results in RAG pipelines by detecting
-                score gaps or deviations from top results. Pruning runs once on the
-                globally merged score domain, after reranking when a reranker is
-                configured and before offset/limit paging.
-            join (JoinClause | Unset): Configuration for joining data from another table.
-                Supports inner, left, and right joins with automatic strategy selection.
-            foreign_sources (QueryRequestForeignSources | Unset): Map of table name to foreign data source configuration for
-                query-time federated access.
-                When a table name referenced in this query (or in a join's `right_table`) appears as a key
-                here, the query is routed to the external database instead of Antfly shards.
-
-                This enables joining Antfly search results with structured relational data (customer records,
-                product catalogs, etc.) without ingesting that data into Antfly.
-
-                **Supported operations on foreign tables:** filter_query, filter_prefix, field selection,
-                order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
-                and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as
-                SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
-                **Not supported when the foreign table drives the query:** full_text_search, semantic_search,
-                graph_queries, reranker, search_after.
-
-                **Example - Join Antfly products with Postgres customers:**
-                ```json
-                {
-                  "table": "products",
-                  "full_text_search": {"query": "category:electronics"},
-                  "join": {
-                    "right_table": "pg_customers",
-                    "on": {"left_field": "customer_id", "right_field": "id"}
-                  },
-                  "foreign_sources": {
-                    "pg_customers": {
-                      "type": "postgres",
-                      "dsn": "${secret:pg_dsn}",
-                      "postgres_table": "customers"
-                    }
-                  }
-                }
-                ```
-            graph_searches (StatefulQueryRequestGraphSearches | Unset): Deprecated compatibility alias for the v0.2 graph
-                query contract.
-                Use `graph_queries`; requests containing both fields are rejected.
-                Legacy operation names remain opaque and byte-for-byte compatible;
-                canonical GraphIdentifier rules apply only to `graph_queries`.
-                The request-wide limit of 64 operations also applies here to bound
-                execution work during the compatibility window.
-            expand_strategy (StatefulQueryRequestExpandStrategy | Unset): Deprecated compatibility behavior for
-                `graph_searches`. Canonical
-                `graph_queries` return independently typed, potentially table-qualified
-                identities and cannot be combined with this field.
-
-                Strategy for merging legacy graph results with search results:
-                - union: Include nodes from both search and graph results
-                - intersection: Only include nodes appearing in both
+              }
+            }
+            ```
     """
 
     execution: QueryExecution | Unset = UNSET
@@ -431,7 +411,7 @@ class StatefulQueryRequest:
     evaluate: QueryEvaluation | Unset = UNSET
     table_target: CatalogTableTarget | Unset = UNSET
     table: str | Unset = UNSET
-    query: QueryRequestQuery | Unset = UNSET
+    query: StatefulQueryRequestQuery | Unset = UNSET
     full_text_search: (
         AutocompleteQuery
         | BooleanQuery
@@ -539,11 +519,11 @@ class StatefulQueryRequest:
         | Unset
         | WildcardQuery
     ) = UNSET
-    aggregations: QueryRequestAggregations | Unset = UNSET
-    embeddings: QueryRequestEmbeddings | Unset = UNSET
+    aggregations: StatefulQueryRequestAggregations | Unset = UNSET
+    embeddings: StatefulQueryRequestEmbeddings | Unset = UNSET
     search_effort: float | Unset = 0.5
-    select: QueryRequestSelect | Unset = UNSET
-    params: QueryRequestParams | Unset = UNSET
+    select: StatefulQueryRequestSelect | Unset = UNSET
+    params: StatefulQueryRequestParams | Unset = UNSET
     fields: list[str] | Unset = UNSET
     hierarchy: QueryHierarchy | Unset = UNSET
     highlight: QueryHighlight | Unset = UNSET
@@ -566,9 +546,7 @@ class StatefulQueryRequest:
     document_renderer: str | Unset = UNSET
     pruner: Pruner | Unset = UNSET
     join: JoinClause | Unset = UNSET
-    foreign_sources: QueryRequestForeignSources | Unset = UNSET
-    graph_searches: StatefulQueryRequestGraphSearches | Unset = UNSET
-    expand_strategy: StatefulQueryRequestExpandStrategy | Unset = UNSET
+    foreign_sources: StatefulQueryRequestForeignSources | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -934,14 +912,6 @@ class StatefulQueryRequest:
         if not isinstance(self.foreign_sources, Unset):
             foreign_sources = self.foreign_sources.to_dict()
 
-        graph_searches: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.graph_searches, Unset):
-            graph_searches = self.graph_searches.to_dict()
-
-        expand_strategy: str | Unset = UNSET
-        if not isinstance(self.expand_strategy, Unset):
-            expand_strategy = self.expand_strategy.value
-
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -1031,10 +1001,6 @@ class StatefulQueryRequest:
             field_dict["join"] = join
         if foreign_sources is not UNSET:
             field_dict["foreign_sources"] = foreign_sources
-        if graph_searches is not UNSET:
-            field_dict["graph_searches"] = graph_searches
-        if expand_strategy is not UNSET:
-            field_dict["expand_strategy"] = expand_strategy
 
         return field_dict
 
@@ -1078,18 +1044,17 @@ class StatefulQueryRequest:
         from ..models.query_execution import QueryExecution
         from ..models.query_hierarchy import QueryHierarchy
         from ..models.query_highlight import QueryHighlight
-        from ..models.query_request_aggregations import QueryRequestAggregations
-        from ..models.query_request_embeddings import QueryRequestEmbeddings
-        from ..models.query_request_foreign_sources import QueryRequestForeignSources
-        from ..models.query_request_params import QueryRequestParams
-        from ..models.query_request_query import QueryRequestQuery
-        from ..models.query_request_select import QueryRequestSelect
         from ..models.query_string_query import QueryStringQuery
         from ..models.read_requirements import ReadRequirements
         from ..models.regexp_query import RegexpQuery
         from ..models.reranker_config import RerankerConfig
         from ..models.sort_field import SortField
-        from ..models.stateful_query_request_graph_searches import StatefulQueryRequestGraphSearches
+        from ..models.stateful_query_request_aggregations import StatefulQueryRequestAggregations
+        from ..models.stateful_query_request_embeddings import StatefulQueryRequestEmbeddings
+        from ..models.stateful_query_request_foreign_sources import StatefulQueryRequestForeignSources
+        from ..models.stateful_query_request_params import StatefulQueryRequestParams
+        from ..models.stateful_query_request_query import StatefulQueryRequestQuery
+        from ..models.stateful_query_request_select import StatefulQueryRequestSelect
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
@@ -1128,11 +1093,11 @@ class StatefulQueryRequest:
         table = d.pop("table", UNSET)
 
         _query = d.pop("query", UNSET)
-        query: QueryRequestQuery | Unset
+        query: StatefulQueryRequestQuery | Unset
         if isinstance(_query, Unset):
             query = UNSET
         else:
-            query = QueryRequestQuery.from_dict(_query)
+            query = StatefulQueryRequestQuery.from_dict(_query)
 
         def _parse_full_text_search(
             data: object,
@@ -2003,34 +1968,34 @@ class StatefulQueryRequest:
         exclusion_query = _parse_exclusion_query(d.pop("exclusion_query", UNSET))
 
         _aggregations = d.pop("aggregations", UNSET)
-        aggregations: QueryRequestAggregations | Unset
+        aggregations: StatefulQueryRequestAggregations | Unset
         if isinstance(_aggregations, Unset):
             aggregations = UNSET
         else:
-            aggregations = QueryRequestAggregations.from_dict(_aggregations)
+            aggregations = StatefulQueryRequestAggregations.from_dict(_aggregations)
 
         _embeddings = d.pop("embeddings", UNSET)
-        embeddings: QueryRequestEmbeddings | Unset
+        embeddings: StatefulQueryRequestEmbeddings | Unset
         if isinstance(_embeddings, Unset):
             embeddings = UNSET
         else:
-            embeddings = QueryRequestEmbeddings.from_dict(_embeddings)
+            embeddings = StatefulQueryRequestEmbeddings.from_dict(_embeddings)
 
         search_effort = d.pop("search_effort", UNSET)
 
         _select = d.pop("select", UNSET)
-        select: QueryRequestSelect | Unset
+        select: StatefulQueryRequestSelect | Unset
         if isinstance(_select, Unset):
             select = UNSET
         else:
-            select = QueryRequestSelect.from_dict(_select)
+            select = StatefulQueryRequestSelect.from_dict(_select)
 
         _params = d.pop("params", UNSET)
-        params: QueryRequestParams | Unset
+        params: StatefulQueryRequestParams | Unset
         if isinstance(_params, Unset):
             params = UNSET
         else:
-            params = QueryRequestParams.from_dict(_params)
+            params = StatefulQueryRequestParams.from_dict(_params)
 
         fields = cast(list[str], d.pop("fields", UNSET))
 
@@ -2134,25 +2099,11 @@ class StatefulQueryRequest:
             join = JoinClause.from_dict(_join)
 
         _foreign_sources = d.pop("foreign_sources", UNSET)
-        foreign_sources: QueryRequestForeignSources | Unset
+        foreign_sources: StatefulQueryRequestForeignSources | Unset
         if isinstance(_foreign_sources, Unset):
             foreign_sources = UNSET
         else:
-            foreign_sources = QueryRequestForeignSources.from_dict(_foreign_sources)
-
-        _graph_searches = d.pop("graph_searches", UNSET)
-        graph_searches: StatefulQueryRequestGraphSearches | Unset
-        if isinstance(_graph_searches, Unset):
-            graph_searches = UNSET
-        else:
-            graph_searches = StatefulQueryRequestGraphSearches.from_dict(_graph_searches)
-
-        _expand_strategy = d.pop("expand_strategy", UNSET)
-        expand_strategy: StatefulQueryRequestExpandStrategy | Unset
-        if isinstance(_expand_strategy, Unset):
-            expand_strategy = UNSET
-        else:
-            expand_strategy = StatefulQueryRequestExpandStrategy(_expand_strategy)
+            foreign_sources = StatefulQueryRequestForeignSources.from_dict(_foreign_sources)
 
         stateful_query_request = cls(
             execution=execution,
@@ -2198,8 +2149,6 @@ class StatefulQueryRequest:
             pruner=pruner,
             join=join,
             foreign_sources=foreign_sources,
-            graph_searches=graph_searches,
-            expand_strategy=expand_strategy,
         )
 
         stateful_query_request.additional_properties = d

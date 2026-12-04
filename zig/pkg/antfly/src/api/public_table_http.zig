@@ -338,6 +338,9 @@ pub const TableApi = struct {
         Conflict,
         MethodNotAllowed,
         InvalidIndexRequest,
+        UseTypedProducer,
+        UseTypedScorer,
+        UseTypedChunker,
         GraphMetricConfigurationLimitExceeded,
         MissingEmbeddingArtifactEnrichment,
         MissingEmbeddingArtifactProducer,
@@ -389,6 +392,9 @@ pub const TableApi = struct {
         Conflict,
         MethodNotAllowed,
         InvalidEnrichmentRequest,
+        UseTypedProducer,
+        UseTypedScorer,
+        UseTypedChunker,
         MissingEmbeddingArtifactEnrichment,
         MissingEmbeddingArtifactProducer,
         InvalidEmbeddingArtifactProducer,
@@ -1506,7 +1512,7 @@ fn graphQueryUnsupportedMessage(reason: []const u8) []const u8 {
     if (std.mem.eql(u8, reason, "expand_strategy_not_supported"))
         return "expand_strategy is a legacy graph_searches result-merging control; remove it when using graph_queries and consume the named typed graph_results directly";
     if (std.mem.eql(u8, reason, "legacy_graph_searches_not_supported"))
-        return "serverless graph queries require graph_queries; graph_searches is available only on stateful/provisioned Antfly during its compatibility window";
+        return "use named operations under graph_queries; graph_searches was removed in v0.4";
     if (std.mem.eql(u8, reason, "request_control_not_supported"))
         return "this request control cannot be combined with exact graph execution in this runtime; remove the field or run the graph query separately";
     if (std.mem.eql(u8, reason, "external_alias_document_filter_not_supported"))
@@ -1529,9 +1535,7 @@ fn graphQueryUnsupportedDiagnostic(root: std.json.Value) GraphQueryUnsupportedDi
     if (root.object.get("graph_queries")) |queries| {
         if (queries == .object) return canonicalGraphUnsupportedDiagnostic(queries.object);
     }
-    if (root.object.get("graph_searches")) |queries| {
-        if (queries == .object) return legacyGraphUnsupportedDiagnostic(queries.object);
-    }
+    if (root.object.contains("graph_searches")) return .{ .feature = "graph_searches", .reason = "legacy_graph_searches_not_supported" };
     return .{};
 }
 
@@ -1571,96 +1575,6 @@ fn canonicalGraphUnsupportedDiagnostic(queries: std.json.ObjectMap) GraphQueryUn
     return fallback orelse .{};
 }
 
-fn legacyGraphUnsupportedDiagnostic(queries: std.json.ObjectMap) GraphQueryUnsupportedDiagnostic {
-    var fallback: ?GraphQueryUnsupportedDiagnostic = null;
-    var it = queries.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.* != .object) continue;
-        const operation_name = entry.key_ptr.*;
-        const value = entry.value_ptr.object;
-        const mode = jsonString(value, "type") orelse "unknown";
-        if (fallback == null) fallback = .{ .operation = operation_name, .feature = mode };
-        if (value.get("params")) |params| {
-            if (params == .object) {
-                if (jsonBool(params.object, "deduplicate_nodes") == false) return .{
-                    .operation = operation_name,
-                    .feature = mode,
-                    .reason = "deduplicate_nodes_must_be_true",
-                };
-                if (jsonString(params.object, "direction")) |direction| {
-                    if (!std.mem.eql(u8, direction, "out")) return .{
-                        .operation = operation_name,
-                        .feature = mode,
-                        .reason = "direction_must_be_out",
-                    };
-                }
-            }
-        }
-        if (value.get("start_nodes")) |selector| {
-            if (selectorRefUnsupported(selector)) return .{
-                .operation = operation_name,
-                .feature = mode,
-                .reason = "start_selector_not_supported",
-            };
-        }
-        if (value.get("target_nodes")) |selector| {
-            if (selectorRefUnsupported(selector)) return .{
-                .operation = operation_name,
-                .feature = mode,
-                .reason = "target_selector_not_supported",
-            };
-        }
-        if (value.get("params")) |params| {
-            if (params == .object) {
-                if (std.mem.eql(u8, mode, "neighbors") or std.mem.eql(u8, mode, "traverse")) {
-                    if (jsonString(params.object, "weight_mode")) |weight_mode| {
-                        if (!std.mem.eql(u8, weight_mode, "min_hops")) return .{
-                            .operation = operation_name,
-                            .feature = mode,
-                            .reason = "weight_mode_must_be_min_hops",
-                        };
-                    }
-                }
-                if (std.mem.eql(u8, mode, "shortest_path")) {
-                    if (jsonInteger(params.object, "k")) |k| {
-                        if (k != 1) return .{
-                            .operation = operation_name,
-                            .feature = mode,
-                            .reason = "k_must_equal_one",
-                        };
-                    }
-                }
-            }
-        }
-        if ((std.mem.eql(u8, mode, "shortest_path") or std.mem.eql(u8, mode, "k_shortest_paths")) and
-            value.get("target_nodes") == null)
-        {
-            return .{ .operation = operation_name, .feature = mode, .reason = "target_required" };
-        }
-        if (std.mem.eql(u8, mode, "pattern")) {
-            const pattern = value.get("pattern");
-            if (pattern == null or pattern.? != .array or pattern.?.array.items.len == 0) return .{
-                .operation = operation_name,
-                .feature = mode,
-                .reason = "pattern_required",
-            };
-            for (pattern.?.array.items) |step| {
-                if (step != .object) continue;
-                const edge = step.object.get("edge") orelse continue;
-                if (edge != .object) continue;
-                if (jsonString(edge.object, "direction")) |direction| {
-                    if (!std.mem.eql(u8, direction, "out")) return .{
-                        .operation = operation_name,
-                        .feature = mode,
-                        .reason = "direction_must_be_out",
-                    };
-                }
-            }
-        }
-    }
-    return fallback orelse .{};
-}
-
 fn canonicalGraphMode(value: std.json.ObjectMap) ?[]const u8 {
     inline for ([_][]const u8{ "match", "traverse", "shortest_path", "k_shortest_paths" }) |mode| {
         if (value.get(mode) != null) return mode;
@@ -1676,11 +1590,6 @@ fn jsonString(value: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 fn jsonBool(value: std.json.ObjectMap, key: []const u8) ?bool {
     const item = value.get(key) orelse return null;
     return if (item == .bool) item.bool else null;
-}
-
-fn jsonInteger(value: std.json.ObjectMap, key: []const u8) ?i64 {
-    const item = value.get(key) orelse return null;
-    return if (item == .integer) item.integer else null;
 }
 
 fn selectorRefUnsupported(selector: std.json.Value) bool {
@@ -1703,16 +1612,7 @@ fn graphMatchOperationCountFromBody(alloc: std.mem.Allocator, body: []const u8) 
         }
         return count;
     }
-    const queries = parsed.value.object.get("graph_searches") orelse return graph_query_mod.max_match_queries_per_request + 1;
-    if (queries != .object) return graph_query_mod.max_match_queries_per_request + 1;
-    var count: usize = 0;
-    var it = queries.object.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.* != .object) continue;
-        const query_type = entry.value_ptr.object.get("type") orelse continue;
-        if (query_type == .string and std.mem.eql(u8, query_type.string, "pattern")) count += 1;
-    }
-    return count;
+    return graph_query_mod.max_match_queries_per_request + 1;
 }
 
 pub fn graphMatchOperationLimitExceededBody(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
@@ -2685,6 +2585,9 @@ pub fn handleTableCreateIndex(
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "{\"error\":\"method_not_allowed\",\"message\":\"method not allowed\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_index_request\",\"message\":\"embedder.api_url denied inference access; check endpoint credentials and permissions. For local Antfly inference omit embedder.api_url. An HTTP /ai/v1 endpoint requires public_inference.enabled and inference permissions.\",\"retryable\":false}"), .json = true },
+        error.UseTypedProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace producer_json with a producer object") },
+        error.UseTypedScorer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace scorer_json with a scorer object") },
+        error.UseTypedChunker => return .{ .status = 400, .body = try alloc.dupe(u8, "replace chunker_json with a chunker object") },
         error.InvalidIndexRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_index_request\",\"message\":\"unsupported index configuration\",\"retryable\":false}"), .json = true },
         error.GraphMetricConfigurationLimitExceeded => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"graph_metric_configuration_limit_exceeded\",\"message\":\"graph metric configuration exceeds serverless limits (maximum 16 graph metric indexes, 16 metrics per graph, 64 metrics total, 64 edge types per filter, 256-byte index names, 128-byte metric names, and 256-byte edge type names)\",\"retryable\":false}"), .json = true },
         error.MissingEmbeddingArtifactEnrichment => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"missing_embedding_artifact_enrichment\",\"message\":\"embedding index source has no matching embedding enrichment\",\"retryable\":false}"), .json = true },
@@ -2792,6 +2695,9 @@ pub fn handlePutArtifactEnrichment(
         error.ModelNotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"model_not_found\",\"message\":\"model not found while validating the enrichment or existing table configuration; inspect authenticated model discovery\",\"retryable\":false}"), .json = true },
         error.AmbiguousModelIdentifier => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"ambiguous_model\",\"message\":\"model selection matches multiple installed artifacts; specify a variant and revision\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, inference_endpoint_access_denied_message) },
+        error.UseTypedProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace producer_json with a producer object") },
+        error.UseTypedScorer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace scorer_json with a scorer object") },
+        error.UseTypedChunker => return .{ .status = 400, .body = try alloc.dupe(u8, "replace chunker_json with a chunker object") },
         error.InvalidEnrichmentRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported artifact enrichment configuration") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "{\"error\":\"forbidden\",\"message\":\"the declaring principal may not read a context source (missing read permission, or a row filter on a document source, a ranked graph operation, or the text/vector shorthands)\",\"retryable\":false}"), .json = true },
         error.InvalidContextSources => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_context_sources\",\"message\":\"context_sources declaration is not supported\",\"retryable\":false}"), .json = true },
@@ -5442,7 +5348,7 @@ test "public table query handler maps exact graph execution failures" {
     var cross_range_resp = try handleTableQueryRequest(
         std.testing.allocator,
         "docs",
-        "{\"graph_searches\":{\"incoming\":{\"type\":\"traverse\",\"index_name\":\"relationships\",\"start_nodes\":{\"keys\":[\"doc:a\"]},\"params\":{\"direction\":\"in\"}}}}",
+        "{\"graph_queries\":{\"incoming\":{\"index\":\"relationships\",\"traverse\":{\"start\":{\"keys\":[\"doc:a\"]},\"direction\":\"in\"}}}}",
         null,
         Backend.iface(&kind),
     );
@@ -5512,24 +5418,6 @@ test "public table query handler maps exact graph execution failures" {
         "{\"status\":409,\"error\":\"topology_changed\",\"action\":\"retry_query\",\"retryable\":true}",
         topology_resp.body,
     );
-
-    const legacy_limit_body =
-        \\{"graph_searches":{"first":{"type":"pattern"},"neighbors":{"type":"neighbors"},"second":{"type":"pattern"}}}
-    ;
-    const legacy_error_body = try graphMatchOperationLimitExceededBody(std.testing.allocator, legacy_limit_body);
-    defer std.testing.allocator.free(legacy_error_body);
-    var legacy_limit = try ant_json.parseFromSlice(
-        metadata_openapi.QueryUnprocessableError,
-        std.testing.allocator,
-        legacy_error_body,
-        .{},
-    );
-    defer legacy_limit.deinit();
-    const legacy_limit_error = switch (legacy_limit.value) {
-        .graph_match_operation_limit_exceeded_error => |value| value,
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(@as(u64, 2), legacy_limit_error.actual);
 }
 
 test "unsupported graph diagnostics identify the rejected operation feature" {
@@ -5554,54 +5442,6 @@ test "unsupported graph diagnostics identify the rejected operation feature" {
             .feature = "expand_strategy",
             .reason = "expand_strategy_not_supported",
             .message = "expand_strategy is a legacy graph_searches result-merging control; remove it when using graph_queries and consume the named typed graph_results directly",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"walk\":{\"type\":\"traverse\",\"params\":{\"deduplicate_nodes\":false}}}}",
-            .operation = "walk",
-            .feature = "traverse",
-            .reason = "deduplicate_nodes_must_be_true",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"walk\":{\"type\":\"traverse\",\"start_nodes\":{\"result_ref\":\"$full_text_results\"}}}}",
-            .operation = "walk",
-            .feature = "traverse",
-            .reason = "start_selector_not_supported",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"path\":{\"type\":\"shortest_path\",\"start_nodes\":{\"keys\":[\"a\"]},\"target_nodes\":{\"result_ref\":\"$embeddings_results\"}}}}",
-            .operation = "path",
-            .feature = "shortest_path",
-            .reason = "target_selector_not_supported",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"walk\":{\"type\":\"neighbors\",\"params\":{\"weight_mode\":\"min_weight\"}}}}",
-            .operation = "walk",
-            .feature = "neighbors",
-            .reason = "weight_mode_must_be_min_hops",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"path\":{\"type\":\"shortest_path\",\"target_nodes\":{\"keys\":[\"b\"]},\"params\":{\"k\":2}}}}",
-            .operation = "path",
-            .feature = "shortest_path",
-            .reason = "k_must_equal_one",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"path\":{\"type\":\"shortest_path\"}}}",
-            .operation = "path",
-            .feature = "shortest_path",
-            .reason = "target_required",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"match\":{\"type\":\"pattern\"}}}",
-            .operation = "match",
-            .feature = "pattern",
-            .reason = "pattern_required",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"match\":{\"type\":\"pattern\",\"pattern\":[{\"alias\":\"a\"},{\"alias\":\"b\",\"edge\":{\"direction\":\"both\"}}]}}}",
-            .operation = "match",
-            .feature = "pattern",
-            .reason = "direction_must_be_out",
         },
     };
 
@@ -5720,7 +5560,7 @@ test "recorded graph diagnostics explain serverless legacy rejection" {
         parsed.value.reason,
     );
     try std.testing.expectEqualStrings(
-        "serverless graph queries require graph_queries; graph_searches is available only on stateful/provisioned Antfly during its compatibility window",
+        "use named operations under graph_queries; graph_searches was removed in v0.4",
         parsed.value.message,
     );
 }

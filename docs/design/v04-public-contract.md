@@ -1,0 +1,40 @@
+# v0.4 public API removals and upgrades
+
+These decisions apply to the v0.4 server, Lite public JSON API where supported, and the SDKs generated from the release contract. With few consumers, v0.4 is a single migration point for the public APIs. First-party writers and managed deployments move to the new forms before the server upgrade.
+
+## Standby
+
+Use `antfly standby`, the `hot_standby` config section, `--hot-standby-*` standalone flags, and `ANTFLY_STANDBY_ADMIN_URL` and `ANTFLY_STANDBY_ADMIN_TOKEN`. Use the `/admin/v1/standby`, `/standby/v1` and `/internal/v1/standby/replication` routes. Go callers use the Standby names and canonical routes. The old HA interface was unsupported. Remove public route negotiation and duplicate metrics. Keep the internal replication fallback for mixed-version peers through v0.4. The deprecated Go operation constructors forward to canonical Standby paths through v0.4, as promised. Point alerts at `antfly_standby_*`. Coordinate the Colony operator rollout before upgrading managed pods, including its command generator, probes, and token environment.
+
+Preserve the data-directory migration from `ha/`, old file names, persisted schema readers, WAL replay and backup restoration. An existing deployment can adopt new command-line flags while reopening its original files. Qualify that path using the [released-server fixture procedure](../reference/v02-server-upgrade.md).
+
+## Graph and hierarchy queries
+
+Submit named operations under `graph_queries`. Read the matching named entry in `graph_results` and its typed result variant. Replace `graph_searches` and its `expand_strategy` hit-merging behavior. Callers that combined ordinary search hits with graph nodes must explicitly decide how to combine table-qualified identities. Cypher and the operation-keyed graph query language remain supported.
+
+Omitting `hierarchy` and passing `hierarchy: {}` both return direct index hits. A chunk-backed index may return multiple passages from the same document. Applications listing documents must ask for source grouping and supply a top-level field projection. For example, a document listing can use the following projection and grouping.
+
+```json
+{
+  "limit": 10,
+  "fields": ["title"],
+  "hierarchy": {
+    "group_by": {
+      "level": "source",
+      "matches": { "fields": ["text"], "limit": 3 }
+    }
+  }
+}
+```
+
+This returns up to ten source documents and up to three passages per document in `hit.hierarchy.matches`. Migrate consumers of `hit.hierarchy.chunks`. Verify result identities and pagination against a source with several matching passages.
+
+## Index definitions
+
+Use typed `producer`, `chunker` and `scorer` objects on public create and update requests. Migrate examples and client builders that emitted `producer_json`, `chunker_json` or `scorer_json`. A legacy serialized value must be decoded into an object. Admission should identify the field to replace. Retain the ability to read stored recipes and reopen or restore existing indexes with their producer identities intact. A public field rename requires no re-embedding.
+
+## Agents, inference and ranking
+
+* Replace the generated AnswerAgentRequest, AnswerAgentSteps and AnswerAgentResult types with their RetrievalAgent counterparts. The endpoint is `/agents/retrieval`.
+* Remove ignored inference configuration knobs. Use the top-level `log` configuration and the explicit budgets under `resources.inference.memory`. Remove `inference.pool_size`, `inference.max_queue_size`, `inference.backend_priority`, `inference.allow_downloads`, `inference.request_timeout`, `inference.max_memory_mb`, `inference.log`. Set an explicit backend per preload when needed. Download availability is a build setting.
+* Send `documents` to `/ai/v1/rerank`. A text-only request can pass its original array of strings. For a search request set the final page size with `limit` and use `reranker.candidate_count` for the larger scoring window. Replace any previous `reranker.top_n` override with its effective value in the top-level limit.

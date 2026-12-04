@@ -10096,8 +10096,11 @@ fn addIndexJsonRegistered(
         .object => std.json.Stringify.valueAlloc(a, config, .{}) catch |err| return capi.mapError(err),
         else => return capi.mapError(error.InvalidIndexConfig),
     } else std.json.Stringify.valueAlloc(a, index_value, .{}) catch |err| return capi.mapError(err);
+    const policy = @import("../api/coverage_policy.zig");
+    const recipe = if (config_value != null) std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err) else index_value;
+    policy.validateIndexRecipeFields(recipe) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
     const kind: db_mod.types.IndexKind = if (std.mem.eql(u8, discriminator.string, "embeddings")) blk: {
-        const config = std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err);
+        const config = recipe;
         if (config != .object) return capi.mapError(error.InvalidIndexConfig);
         if (config.object.get("sparse")) |sparse| {
             if (sparse != .bool) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": sparse must be a JSON boolean");
@@ -10292,11 +10295,11 @@ pub fn antfly_db_add_enrichment_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    var parsed = std.json.parseFromSlice(db_mod.types.EnrichmentConfig, handle.alloc, config_json.bytes(), .{
-        .ignore_unknown_fields = true,
-    }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    const policy = @import("../api/coverage_policy.zig");
+    var parsed = std.json.parseFromSlice(std.json.Value, handle.alloc, config_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
-    var config = db_mod.types.EnrichmentConfig.clone(handle.alloc, parsed.value) catch |err| return capi.mapError(err);
+    policy.validateRecipeFields(parsed.value) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
+    var config = indexes_api.parseArtifactEnrichment(handle.alloc, parsed.value, null) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer config.deinit(handle.alloc);
     const context_dependencies = @import("context_dependencies.zig");
     context_dependencies.resolveEnrichment(handle, handle.alloc, config_json.bytes(), &config) catch |err| return capi.mapErrorContext(err, @src().fn_name);

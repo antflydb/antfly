@@ -178,9 +178,7 @@ def sync_detailed(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (StatefulQueryRequest):
         body (File):
 
     Raises:
@@ -232,9 +230,7 @@ def sync(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (StatefulQueryRequest):
         body (File):
 
     Raises:
@@ -280,9 +276,7 @@ async def asyncio_detailed(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (StatefulQueryRequest):
         body (File):
 
     Raises:
@@ -332,9 +326,7 @@ async def asyncio(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (StatefulQueryRequest):
         body (File):
 
     Raises:

@@ -184,7 +184,7 @@ def trial(binary, grep, texts, substring, previous_server=None):
                         "kind": "asset",
                         "field": "url",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(producer),
+                        "producer": producer,
                     },
                     {
                         "name": "chunks",

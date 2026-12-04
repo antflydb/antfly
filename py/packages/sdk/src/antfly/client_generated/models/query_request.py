@@ -259,8 +259,7 @@ class QueryRequest:
             size predictable. The presence of this object selects the canonical contract:
             without `group_by` or `children`, including when the object is empty, direct index
             matches are returned. `ancestors` only controls projected context and never changes result
-            cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-            source-grouped result shape.
+            cardinality. Omitting `hierarchy` also returns direct index matches.
         highlight (QueryHighlight | Unset): Ask for highlighted fragments of the stored fields matched by
             `full_text_search` and by named full-text queries. Matches are located
             by re-analyzing the stored value with the field's analyzer, so stemmed

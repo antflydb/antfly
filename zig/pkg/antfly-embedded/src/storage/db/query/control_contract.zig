@@ -256,7 +256,7 @@ pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest 
         else => return null,
     };
     if (!isDefaultMatchAll(req.query)) return null;
-    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.expand_strategy != null) return null;
+    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0) return null;
     if (req.dense != null or req.sparse != null) return null;
     if (req.dense_queries.len == 1 and req.sparse_queries.len == 0) {
         var next = req;
@@ -308,7 +308,7 @@ pub fn pagingPlanInput(req: types.SearchRequest) @import("paging_plan.zig").Inpu
         .offset = req.offset,
         .limit = req.limit,
         .merge_window = if (req.merge_config) |config| config.window_size else null,
-        .reranking = if (req.reranker) |config| .{ .candidate_count = config.candidate_count, .top_n = config.top_n } else null,
+        .reranking = if (req.reranker) |config| .{ .candidate_count = config.candidate_count } else null,
         .has_pruner = req.pruner != null,
     };
 }

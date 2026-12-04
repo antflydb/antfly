@@ -1414,7 +1414,7 @@ components:
           description: "Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity."
         transcriber:
           $ref: "#/components/schemas/TranscriberEnrichmentConfig"
-          description: "Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer_json; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json."
+          description: "Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json."
     EnrichmentSeedMapping:
       type: object
       additionalProperties: false
@@ -4631,18 +4631,6 @@ components:
         `to`; `in` means the path traversed a relationship stored from `to` to
         `from`. This keeps paths lossless when a `both` query encounters
         reciprocal relationships.
-    PathWeightMode:
-      x-go-type-skip-optional-pointer: true
-      type: string
-      enum:
-        - min_hops
-        - min_weight
-        - max_weight
-      description: |
-        Path weighting algorithm for pathfinding:
-        - min_hops: Minimize number of edges
-        - min_weight: Minimize sum of finite non-negative edge weights
-        - max_weight: Maximize product of finite edge weights in [0,1]
     TraversalRules:
       x-go-type-skip-optional-pointer: true
       type: object

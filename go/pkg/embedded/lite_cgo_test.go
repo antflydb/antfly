@@ -1443,7 +1443,7 @@ func TestLiteCAPILocalEmbeddedInferenceVariant(t *testing.T) {
 		t.Fatalf("add dense vector index: %v", err)
 	}
 
-	enrichmentJSON := []byte(`{"name":"go_body_embedder","kind":"embedding","field":"body","vector_space":"go_body_embedding","producer_json":"{\"type\":\"embedder\",\"config\":{\"provider\":\"antfly\",\"model\":\"Qwen/Qwen3-Embedding-0.6B-GGUF\"}}"}`)
+	enrichmentJSON := []byte(`{"name":"go_body_embedder","kind":"embedding","field":"body","vector_space":"go_body_embedding","producer":{"type":"embedder","config":{"provider":"antfly","model":"Qwen/Qwen3-Embedding-0.6B-GGUF"}}}`)
 	if err := db.AddEnrichmentJSON(enrichmentJSON); err != nil {
 		t.Fatalf("add embedding enrichment: %v", err)
 	}
@@ -1796,7 +1796,7 @@ func knowledgeGraphIndexJSONForTest(indexName, artifactName, apiURL string) ([]b
 				"value": "body",
 			},
 			"content_type": "application/json",
-			"producer_json": map[string]any{
+			"producer": map[string]any{
 				"type": "extractor",
 				"config": map[string]any{
 					"provider": "antfly",
@@ -2575,11 +2575,11 @@ func TestLiteNativeStandaloneAssetEnrichmentDrainsWithoutOwningIndex(t *testing.
 		t.Fatalf("marshal extractor producer config: %v", err)
 	}
 	enrichment, err := json.Marshal(map[string]any{
-		"name":          "standalone_relations_v1",
-		"kind":          "asset",
-		"field":         "body",
-		"content_type":  "application/json",
-		"producer_json": string(producerJSON),
+		"name":         "standalone_relations_v1",
+		"kind":         "asset",
+		"field":        "body",
+		"content_type": "application/json",
+		"producer":     json.RawMessage(producerJSON),
 	})
 	if err != nil {
 		t.Fatalf("marshal standalone asset enrichment: %v", err)
@@ -2775,7 +2775,7 @@ func TestLiteLocalResolverEmbedsMentionsAndMatchesStoredCanonicalEntity(t *testi
 		"source":     map[string]any{"artifact": "kg", "format": "extraction_graph", "mention_edge_type": "mentions"},
 		"artifact":   map[string]any{"name": "kg", "kind": "asset", "source": map[string]any{"type": "field", "value": "kg"}, "content_type": "application/json"},
 		"edge_types": []any{map[string]any{"name": "mentions"}},
-		"resolvers":  []any{map[string]any{"name": "concepts", "table": "entities", "source_artifact": "kg", "resolution_artifact": "resolved", "key_template": "concept/{{ uslug _entity.text }}", "candidate_search": "ann", "candidate_ann_index": "names", "candidate_limit": 1, "name_embedding": "names", "name_embedding_dims": 1024, "scorer_json": scorer, "config_generation": 1}},
+		"resolvers":  []any{map[string]any{"name": "concepts", "table": "entities", "source_artifact": "kg", "resolution_artifact": "resolved", "key_template": "concept/{{ uslug _entity.text }}", "candidate_search": "ann", "candidate_ann_index": "names", "candidate_limit": 1, "name_embedding": "names", "name_embedding_dims": 1024, "scorer": json.RawMessage(scorer), "config_generation": 1}},
 	}
 	raw, err := json.Marshal(config)
 	if err != nil {

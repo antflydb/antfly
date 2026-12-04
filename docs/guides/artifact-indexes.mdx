@@ -608,7 +608,7 @@ GCS external-I/O support in v0.3.0-rc.6 alone is insufficient.
 An output budget belongs under `execution`, not in a replacement OCR recipe.
 For an existing artifact, retain its public descriptor fields and omit the
 write-only producer fields so Antfly preserves the stored recipe and credentials.
-An explicit `transcriber`, `producer`, or `producer_json` replaces the producer;
+An explicit `transcriber` or `producer` replaces the producer;
 only omission inherits it:
 
 ```http

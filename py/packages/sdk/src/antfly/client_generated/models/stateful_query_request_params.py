@@ -6,12 +6,15 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-T = TypeVar("T", bound="LegacyGraphDocumentQuery")
+T = TypeVar("T", bound="StatefulQueryRequestParams")
 
 
 @_attrs_define
-class LegacyGraphDocumentQuery:
-    """Deprecated free-form graph filter accepted by the v0.2 compatibility contract."""
+class StatefulQueryRequestParams:
+    """Request-local values bound by select expressions through param. Parameters are data, never executable expressions or
+    read grants. The serialized parameter object is limited to 1 MiB and 1024 named parameters.
+
+    """
 
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -25,10 +28,10 @@ class LegacyGraphDocumentQuery:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        legacy_graph_document_query = cls()
+        stateful_query_request_params = cls()
 
-        legacy_graph_document_query.additional_properties = d
-        return legacy_graph_document_query
+        stateful_query_request_params.additional_properties = d
+        return stateful_query_request_params
 
     @property
     def additional_keys(self) -> list[str]:

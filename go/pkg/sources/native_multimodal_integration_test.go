@@ -133,13 +133,13 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 			origin.Config.Handler = service
 			publisher := &Publisher{Endpoint: endpoint, Client: &http.Client{Transport: smokeDiagnosticTransport{t}}}
 			producer, _ := json.Marshal(map[string]any{"type": "document_extraction", "config": test.config})
-			enrichments := []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json", "producer_json": string(producer)}}
+			enrichments := []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json", "producer": json.RawMessage(producer)}}
 			artifact := "native_units"
 			if test.name == "summary" {
 				artifact = "summaries"
-				enrichments = []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.text}}", "producer_json": `{"type":"copy"}`}}
+				enrichments = []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.text}}", "producer": json.RawMessage(`{"type":"copy"}`)}}
 				summaryProducer, _ := json.Marshal(map[string]any{"type": "generator", "config": map[string]any{"generator": map[string]any{"provider": "openai", "model": "gpt-4o-mini", "url": inference.URL + "/v1", "api_key": "fixture"}, "output": "json_schema", "output_schema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}, "required": []string{"text"}, "additionalProperties": false}}})
-				enrichments = append(enrichments, map[string]any{"name": artifact, "kind": "asset", "source_artifact_name": "native_units", "content_type": "application/json", "producer_json": string(summaryProducer)})
+				enrichments = append(enrichments, map[string]any{"name": artifact, "kind": "asset", "source_artifact_name": "native_units", "content_type": "application/json", "producer": json.RawMessage(summaryProducer)})
 			}
 			_, err = publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "indexes": map[string]any{"unit_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": artifact, "field": "text"}}, "enrichments": enrichments}}})
 

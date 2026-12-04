@@ -43,7 +43,7 @@ func TestNativeMemberNavigationIntegration(t *testing.T) {
 	table := fmt.Sprintf("native_members_%d", time.Now().UnixNano())
 	indexes := map[string]any{
 		"copies": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "copied"}}, "enrichments": []any{
-			map[string]any{"name": "copied", "kind": "asset", "template": "{{content.text}}", "producer_json": `{"type":"copy"}`},
+			map[string]any{"name": "copied", "kind": "asset", "template": "{{content.text}}", "producer": json.RawMessage(`{"type":"copy"}`)},
 			map[string]any{"name": "pieces", "kind": "chunk", "field": "text", "chunk_size": 512, "chunk_overlap": 0},
 		}},
 		"pieces": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "pieces", "field": "text"}}},
@@ -188,7 +188,7 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 	publisher := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("native_cut_%d", time.Now().UnixNano())
 	producer, _ := json.Marshal(map[string]any{"type": "generator", "config": map[string]any{"generator": map[string]any{"provider": "openai", "model": "gpt-4o-mini", "url": provider.URL + "/v1", "api_key": "fixture"}, "output": "json_schema", "output_schema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}, "required": []string{"text"}, "additionalProperties": false}}})
-	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "indexes": map[string]any{"summaries": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary", "field": "text"}}, "enrichments": []any{map[string]any{"name": "input", "kind": "asset", "template": "{{content.text}}", "producer_json": `{"type":"copy"}`}, map[string]any{"name": "summary", "kind": "asset", "source_artifact_name": "input", "content_type": "application/json", "producer_json": string(producer)}}}}})
+	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "indexes": map[string]any{"summaries": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary", "field": "text"}}, "enrichments": []any{map[string]any{"name": "input", "kind": "asset", "template": "{{content.text}}", "producer": json.RawMessage(`{"type":"copy"}`)}, map[string]any{"name": "summary", "kind": "asset", "source_artifact_name": "input", "content_type": "application/json", "producer": json.RawMessage(producer)}}}}})
 	require.NoError(t, err)
 	defer publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 	require.NoError(t, publisher.Batch(t.Context(), table, map[string]any{"source-doc": map[string]any{"content": map[string]any{"text": "draft text"}}}, nil))
@@ -261,7 +261,7 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 	}
 	publisher := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("native_batch_%d", time.Now().UnixNano())
-	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 3, "indexes": map[string]any{"summary_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary"}}, "enrichments": []any{map[string]any{"name": "summary", "kind": "asset", "template": "Tuesday", "producer_json": `{"type":"copy"}`}}}}})
+	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 3, "indexes": map[string]any{"summary_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary"}}, "enrichments": []any{map[string]any{"name": "summary", "kind": "asset", "template": "Tuesday", "producer": json.RawMessage(`{"type":"copy"}`)}}}}})
 	require.NoError(t, err)
 	defer publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 	records := map[string]any{}
@@ -381,7 +381,7 @@ func TestNativeMemberSourceAuthorityIntegration(t *testing.T) {
 	}
 	p := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("native_authority_%d", time.Now().UnixNano())
-	_, err := p.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "schema": nativeCertificateSchema(), "indexes": map[string]any{"copies": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "copied", "field": "text"}}, "enrichments": []any{map[string]any{"name": "copied", "kind": "asset", "field": "payload", "content_type": "application/json", "producer_json": `{"type":"copy"}`}}}}})
+	_, err := p.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "schema": nativeCertificateSchema(), "indexes": map[string]any{"copies": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "copied", "field": "text"}}, "enrichments": []any{map[string]any{"name": "copied", "kind": "asset", "field": "payload", "content_type": "application/json", "producer": json.RawMessage(`{"type":"copy"}`)}}}}})
 	require.NoError(t, err)
 	defer p.call(context.Background(), "DELETE", tablePath(table), nil)
 	records := map[string]any{}

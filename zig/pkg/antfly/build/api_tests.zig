@@ -1076,8 +1076,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "structured filter doc set cache returns owned clones",
             "structured filter doc set cache separates shared namespace generation keys",
             "cache invalidates ownership move prefix without reviving pinned generations",
-            "applyGraphUnion deduplicates by ordinals when hit pages are complete",
-            "applyGraphIntersection uses ordinals when hit pages are complete",
             "query merge preserves single-result doc ordinals",
             "fuseNamedSets deduplicates aliases by ordinal when complete",
             "graph result_ref fails closed when unbounded resolved doc-set cannot project",

@@ -9608,8 +9608,7 @@ fn distributedSearchShardLimit(req: db_mod.types.SearchRequest) u32 {
     }
     if (req.reranker) |reranker| {
         if (reranker.candidate_count) |candidate_count| return candidate_count;
-        const output_limit = reranker.top_n orelse req.limit;
-        return output_limit +| req.offset;
+        return req.limit +| req.offset;
     }
     if (req.search_after.len > 0 or req.search_before.len > 0) return req.limit;
     const shard_limit = req.limit +| req.offset;
@@ -10628,7 +10627,6 @@ fn requiresDistributedGraphCoordinator(
 fn graphCoordinatorBaseRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     var base = req;
     base.clearGraphQueries();
-    base.expand_strategy = null;
     if (!graphRequestHasRetrievalLane(req)) base.query = .{ .match_none = {} };
     return base;
 }
@@ -17022,7 +17020,6 @@ fn collectHostedAggregationBackgroundTextStats(
 pub const applyQueryPostProcessing = query_post_processing.applyQueryPostProcessing;
 const applyReranker = query_post_processing.applyReranker;
 const rerankerCandidateCount = query_post_processing.rerankerCandidateCount;
-const rerankerOutputLimit = query_post_processing.rerankerOutputLimit;
 const hasRenderedDirective = query_post_processing.hasRenderedDirective;
 const pageSearchHitsAfterScoreTransforms = query_post_processing.pageSearchHitsAfterScoreTransforms;
 
@@ -17862,8 +17859,6 @@ fn encodeScanRequest(
 }
 
 const encodeQueryRequest = local_query_contract.encodeQueryRequest;
-
-const encodeQueryRequestWithGraphWireMode = local_query_contract.encodeQueryRequestWithGraphWireMode;
 
 /// Encodes the existing public query wire contract for the compiled storage
 /// owner. The storage boundary deliberately shares the same representation as
@@ -20121,7 +20116,6 @@ fn consumerTests() type {
                 .full_text = .{ .match_all = {} },
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json = graph_operations,
                     .admitted_operations_ptr = @ptrCast(graph_queries[0..].ptr),
                     .admitted_operations_len = graph_queries.len,
@@ -21000,7 +20994,6 @@ fn consumerTests() type {
                     .provider = .antfly,
                     .field = "body",
                     .candidate_count = 50,
-                    .top_n = 10,
                 },
                 .reranker_query_text = "query",
             };
@@ -23263,8 +23256,6 @@ fn consumerTests() type {
         test "reranker candidate and output windows have distinct bounds" {
             try std.testing.expectEqual(@as(usize, 50), rerankerCandidateCount(100, 50, 5, 10));
             try std.testing.expectEqual(@as(usize, 15), rerankerCandidateCount(100, null, 5, 10));
-            try std.testing.expectEqual(@as(u32, 10), rerankerOutputLimit(25, 10));
-            try std.testing.expectEqual(@as(u32, 25), rerankerOutputLimit(25, null));
         }
 
         test "reranker admission precedes candidate rendering" {
@@ -23475,7 +23466,6 @@ fn consumerTests() type {
             const encoded = try encodeQueryRequest(std.testing.allocator, .{
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json = graph_operations,
                     .admitted_operations_ptr = @ptrCast(graph_queries[0..].ptr),
                     .admitted_operations_len = graph_queries.len,
@@ -23523,7 +23513,6 @@ fn consumerTests() type {
             try std.testing.expectError(error.UnsupportedQueryRequest, encodeQueryRequest(std.testing.allocator, .{
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json =
                     \\{"neighbors":{"index":"graph_idx","traverse":{"start":{"keys":["doc:a"]}}}}
                     ,
@@ -25377,28 +25366,22 @@ fn consumerTests() type {
         test "storage-kernel query wire round trips graph-only requests" {
             const alloc = std.testing.allocator;
             var original = try query_api.parseQueryRequest(alloc, null, "docs",
-                \\{"graph_searches":{"parent":{"type":"pattern","index_name":"graph_idx","start_nodes":{"keys":["doc-a"]},"params":{"edge_types":["cites","related"],"node_filter":{"filter_prefix":"doc:"}},"pattern":[{"alias":"child"},{"alias":"parent","edge":{"types":["child_of"],"direction":"in","min_hops":1,"max_hops":2}}],"return_aliases":["parent"],"include_documents":true,"fields":["title"]}},"limit":10}
+                \\{"graph_queries":{"parent":{"index":"graph_idx","match":{"anchor":"child","nodes":{"child":{"filter":{"ids":["doc-a"]}},"parent":{}},"edges":[{"from":"child","to":"parent","types":["child_of"],"direction":"in","max_hops":2}]},"return":{"bindings":["parent"],"limit":10}}},"limit":10}
             );
             defer original.deinit(alloc);
             const encoded = try encodeStorageKernelQueryRequest(alloc, original.req);
             defer alloc.free(encoded);
-            try std.testing.expect(std.mem.indexOf(u8, encoded, "\"pattern\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "\"match\"") != null);
             var round_tripped = try query_api.parseQueryRequest(alloc, null, "docs", encoded);
             defer round_tripped.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), round_tripped.req.graph_queries.len);
             try std.testing.expectEqualStrings("parent", round_tripped.req.graph_queries[0].name);
             const query = round_tripped.req.graph_queries[0].query;
             try std.testing.expectEqual(graph_query_mod.QueryType.pattern, query.query_type);
-            try std.testing.expectEqual(@as(usize, 2), query.pattern.len);
-            try std.testing.expectEqualStrings("parent", query.pattern[1].alias);
-            try std.testing.expectEqual(graph_mod.EdgeDirection.in, query.pattern[1].edge.direction);
-            try std.testing.expectEqual(@as(u32, 2), query.pattern[1].edge.max_hops);
-            try std.testing.expectEqualStrings("child_of", query.pattern[1].edge.types[0]);
-            try std.testing.expectEqualStrings("doc:", query.params.node_filter.filter_prefix);
-            try std.testing.expectEqualStrings("parent", query.return_aliases[0]);
-            try std.testing.expect(query.include_documents);
-            try std.testing.expect(!query.include_all_fields);
-            try std.testing.expectEqualStrings("title", query.fields[0]);
+            const pattern = query.match_pattern.?;
+            try std.testing.expectEqual(@as(usize, 2), pattern.nodes.len);
+            try std.testing.expectEqual(@as(usize, 1), pattern.edges.len);
+            try std.testing.expectEqualStrings("child_of", pattern.edges[0].step.types[0]);
         }
 
         test "provisioned reads advertise owner-backed physical sort evidence" {
@@ -28881,16 +28864,13 @@ fn consumerTests() type {
             const graph_only = graphCoordinatorBaseRequest(.{
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json = "{\"links\":{}}",
                     .admitted_operations_ptr = @ptrCast(graph_queries[0..].ptr),
                     .admitted_operations_len = graph_queries.len,
                 },
-                .expand_strategy = .@"union",
             });
             try std.testing.expectEqual(@as(usize, 0), graph_only.graph_queries.len);
             try std.testing.expect(graph_only.graph_query_transport == null);
-            try std.testing.expectEqual(@as(?graph_query_mod.ExpandStrategy, null), graph_only.expand_strategy);
             try std.testing.expect(graph_only.query == .match_none);
             try std.testing.expect(graph_only.full_text == null);
 
@@ -33999,7 +33979,6 @@ fn implementationTests() type {
                 .limit = 10,
                 .graph_queries = &outgoing_graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json =
                     \\{"mentions":{"index":"relations_graph","traverse":{"start":{"keys":["zdoc:a"]},"edge_types":["mentions"]}}}
                     ,
@@ -34026,7 +34005,6 @@ fn implementationTests() type {
                 .limit = 10,
                 .graph_queries = &incoming_graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json =
                     \\{"mentioned_by":{"index":"relations_graph","traverse":{"start":{"keys":["entity:ada"]},"edge_types":["mentions"],"direction":"in"}}}
                     ,
@@ -34263,7 +34241,6 @@ fn implementationTests() type {
                 .reranker_query_text = "right",
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json =
                     \\{"neighbors":{"index":"relations_graph","traverse":{"start":{"result_ref":"$query_results","limit":1},"edge_types":["mentions"],"direction":"out","max_depth":1}}}
                     ,
@@ -36364,7 +36341,7 @@ fn implementationTests() type {
                     .query = .{ .match_all = {} },
                     .limit = 0,
                     .graph_queries = &published_graph_queries,
-                    .graph_query_transport = legacyGraphQueryTransportForTest(&published_graph_queries),
+                    .graph_query_transport = graphQueryTransportForTest(&published_graph_queries),
                 }, .read_index)).?;
                 defer traversal_response.deinit(alloc);
 
@@ -36384,7 +36361,7 @@ fn implementationTests() type {
                     .query = .{ .match_all = {} },
                     .limit = 0,
                     .graph_queries = &order_graph_queries,
-                    .graph_query_transport = legacyGraphQueryTransportForTest(&order_graph_queries),
+                    .graph_query_transport = graphQueryTransportForTest(&order_graph_queries),
                 }, .read_index)).?;
                 defer order_response.deinit(alloc);
                 try expectGraphMetricJsonStatus(alloc, order_response.json, .{ .traversal = "ordered" }, metric_name, "building", right_status.published_generation, active_target_generation);
@@ -36402,7 +36379,7 @@ fn implementationTests() type {
                     .query = .{ .match_all = {} },
                     .limit = 0,
                     .graph_queries = &filter_graph_queries,
-                    .graph_query_transport = legacyGraphQueryTransportForTest(&filter_graph_queries),
+                    .graph_query_transport = graphQueryTransportForTest(&filter_graph_queries),
                 }, .read_index)).?;
                 defer filter_response.deinit(alloc);
                 try expectGraphMetricJsonStatus(alloc, filter_response.json, .{ .traversal = "filtered" }, metric_name, "building", right_status.published_generation, active_target_generation);
@@ -37190,7 +37167,7 @@ fn implementationTests() type {
                 .query = .{ .match_all = {} },
                 .limit = 0,
                 .graph_queries = &traversal_queries,
-                .graph_query_transport = legacyGraphQueryTransportForTest(&traversal_queries),
+                .graph_query_transport = graphQueryTransportForTest(&traversal_queries),
             }, .read_index)).?;
             defer traversal_response.deinit(alloc);
             try expectGraphMetricJsonStatus(alloc, traversal_response.json, .{ .traversal = "hits_neighbors" }, "hits_authority", "building", published_generation, active_target_generation);
@@ -37217,7 +37194,7 @@ fn implementationTests() type {
                 .query = .{ .match_all = {} },
                 .limit = 0,
                 .graph_queries = &ordered_traversal_queries,
-                .graph_query_transport = legacyGraphQueryTransportForTest(&ordered_traversal_queries),
+                .graph_query_transport = graphQueryTransportForTest(&ordered_traversal_queries),
             }, .read_index)).?;
             defer ordered_traversal_response.deinit(alloc);
             try expectGraphMetricJsonStatus(alloc, ordered_traversal_response.json, .{ .traversal = "ordered_hits_neighbors" }, "hits_authority", "building", published_generation, active_target_generation);
@@ -37236,7 +37213,7 @@ fn implementationTests() type {
                 .query = .{ .match_all = {} },
                 .limit = 0,
                 .graph_queries = &filtered_traversal_queries,
-                .graph_query_transport = legacyGraphQueryTransportForTest(&filtered_traversal_queries),
+                .graph_query_transport = graphQueryTransportForTest(&filtered_traversal_queries),
             }, .read_index)).?;
             defer filtered_traversal_response.deinit(alloc);
             try expectGraphMetricJsonStatus(alloc, filtered_traversal_response.json, .{ .traversal = "filtered_hits_neighbors" }, "hits_authority", "building", published_generation, active_target_generation);
@@ -37537,9 +37514,8 @@ fn expectJsonStringPresence(alloc: std.mem.Allocator, actual_json: []const u8, e
     try std.testing.expectEqual(present, jsonValueContainsString(parsed.value, expected));
 }
 
-fn legacyGraphQueryTransportForTest(queries: []const db_mod.types.NamedGraphQuery) db_mod.types.GraphQueryTransport {
+fn graphQueryTransportForTest(queries: []const db_mod.types.NamedGraphQuery) db_mod.types.GraphQueryTransport {
     return .{
-        .dialect = .legacy,
         .operations_json = "{}",
         .admitted_operations_ptr = @ptrCast(queries.ptr),
         .admitted_operations_len = queries.len,
@@ -38121,7 +38097,7 @@ fn temporalOwnerBody(alloc: std.mem.Allocator, table_name: []const u8, req: db_m
     const timeout_ms = try queryRemainingTimeoutMs(req);
     var group_req = req;
     if (group_req.native_query_cut) |cut| group_req.native_query_cut = try cut.forGroup(group_id);
-    const query_json = try local_query_contract.encodeQueryRequestWithGraphWireMode(alloc, group_req, false, true, true);
+    const query_json = try local_query_contract.encodeQueryRequestWithOptions(alloc, group_req, true, true);
     defer alloc.free(query_json);
     return try withNativeCutEnvelope(alloc, group_req, try std.json.Stringify.valueAlloc(alloc, local_query_contract.TemporalWire{
         .temporal_query = query_json,

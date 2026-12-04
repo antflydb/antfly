@@ -73,7 +73,7 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 	publisher := &Publisher{Endpoint: endpoint, Client: &http.Client{Transport: smokeDiagnosticTransport{t}}}
 	asset := map[string]any{
 		"name": "document_units_v1", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json",
-		"producer_json": `{"type":"document_extraction","config":{}}`,
+		"producer": json.RawMessage(`{"type":"document_extraction","config":{}}`),
 	}
 	chunks := map[string]any{"name": "document_chunks_v1", "kind": "chunk", "source_artifact_name": "document_units_v1", "field": "text", "chunk_size": 512, "chunk_overlap": 0}
 	_, err = publisher.call(t.Context(), "POST", tablePath(table), map[string]any{

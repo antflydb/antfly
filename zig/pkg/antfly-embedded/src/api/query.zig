@@ -4112,7 +4112,7 @@ fn consumerTests() type {
 
         test "query parser accepts merge config reranker and pruner" {
             var owned = try parseQueryRequest(std.testing.allocator, FakeSemanticResolver.iface(), "docs",
-                \\{"semantic_search":"alpha concept","indexes":["semantic_idx"],"full_text_search":{"match":{"field":"body","text":"alpha concept"}},"merge_config":{"strategy":"rsf","window_size":25,"rank_constant":42.0,"weights":{"full_text":0.5,"semantic_idx":1.5}},"reranker":{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","field":"body","top_n":3},"pruner":{"min_score_ratio":0.5,"require_multi_index":true},"limit":6}
+                \\{"semantic_search":"alpha concept","indexes":["semantic_idx"],"full_text_search":{"match":{"field":"body","text":"alpha concept"}},"merge_config":{"strategy":"rsf","window_size":25,"rank_constant":42.0,"weights":{"full_text":0.5,"semantic_idx":1.5}},"reranker":{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","field":"body","candidate_count":8},"pruner":{"min_score_ratio":0.5,"require_multi_index":true},"limit":6}
             );
             defer owned.deinit(std.testing.allocator);
 
@@ -4123,7 +4123,7 @@ fn consumerTests() type {
             try std.testing.expect(owned.req.reranker != null);
             try std.testing.expectEqual(.antfly, owned.req.reranker.?.provider);
             try std.testing.expectEqualStrings("body", owned.req.reranker.?.field);
-            try std.testing.expectEqual(@as(?u32, 3), owned.req.reranker.?.top_n);
+            try std.testing.expectEqual(@as(?u32, 8), owned.req.reranker.?.candidate_count);
             try std.testing.expectEqualStrings("alpha concept", owned.req.reranker_query_text);
             try std.testing.expect(owned.req.include_stored);
             try std.testing.expect(owned.req.pruner != null);
@@ -4133,7 +4133,7 @@ fn consumerTests() type {
 
         test "query parser rejects dense reranking without query text" {
             try std.testing.expectError(error.UnsupportedQueryRequest, parseQueryRequest(std.testing.allocator, null, "docs",
-                \\{"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"reranker":{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","field":"body","top_n":2},"limit":6}
+                \\{"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"reranker":{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","field":"body"},"limit":6}
             ));
         }
 
@@ -4181,18 +4181,10 @@ fn consumerTests() type {
             }
         }
 
-        test "query parser adapts deprecated graph searches" {
-            var owned = try parseQueryRequest(std.testing.allocator, null, "docs",
+        test "query parser rejects removed graph searches" {
+            try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(std.testing.allocator, null, "docs",
                 \\{"graph_searches":{"neighbors":{"type":"neighbors","index_name":"graph_idx","start_nodes":{"keys":["doc:a"]},"params":{"edge_types":["links"],"max_depth":1}}},"limit":10}
-            );
-            defer owned.deinit(std.testing.allocator);
-
-            try std.testing.expectEqual(@as(usize, 1), owned.req.graph_queries.len);
-            try std.testing.expectEqualStrings("neighbors", owned.req.graph_queries[0].name);
-            try std.testing.expect(owned.req.graph_queries[0].query.query_type == .neighbors);
-            const transport = owned.req.graph_query_transport orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(db_mod.types.GraphQueryWireDialect.legacy, transport.dialect);
-            try std.testing.expect(std.mem.startsWith(u8, transport.operations_json, "{\"neighbors\":"));
+            ));
         }
 
         test "query parser rejects graph queries and graph searches together" {
@@ -4547,7 +4539,6 @@ fn consumerTests() type {
             var encoded = try encodeQueryResponses(alloc, "docs", .{
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .canonical,
                     .operations_json =
                     \\{"neighbors":{"traverse":{"index":"graph_idx","start":{"keys":["doc:a"]},"include_documents":true}}}
                     ,
@@ -9445,7 +9436,6 @@ fn consumerTests() type {
                 .profile = true,
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .legacy,
                     .operations_json = "{}",
                     .admitted_operations_ptr = @ptrCast(graph_queries[0..].ptr),
                     .admitted_operations_len = graph_queries.len,
@@ -9932,7 +9922,6 @@ fn consumerTests() type {
                 .graph_metric_queries = &graph_metric_queries,
                 .graph_queries = &graph_queries,
                 .graph_query_transport = .{
-                    .dialect = .legacy,
                     .operations_json = "{}",
                     .admitted_operations_ptr = @ptrCast(graph_queries[0..].ptr),
                     .admitted_operations_len = graph_queries.len,

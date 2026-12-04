@@ -62,7 +62,6 @@ const cluster_api_http = @import("cluster_api_http.zig");
 const public_table_http = @import("public_table_http.zig");
 const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const graph_query_diagnostic = @import("graph_query_diagnostic.zig");
-const graph_wire_envelope = @import("antfly_local_sources").api_graph_wire_envelope;
 const linear_merge_api = @import("linear_merge.zig");
 const cluster = @import("cluster.zig");
 const indexes_api = @import("indexes.zig");
@@ -262,78 +261,6 @@ fn isNdjsonContentType(content_type: ?[]const u8) bool {
     const value = content_type orelse return false;
     const media_type = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, value, ';')) |idx| value[0..idx] else value, " \t");
     return std.ascii.eqlIgnoreCase(media_type, "application/x-ndjson");
-}
-
-fn appendOwnedResponseHeader(
-    alloc: std.mem.Allocator,
-    response: *contextual_operations.OwnedResponse,
-    name: []const u8,
-    value: []const u8,
-) !void {
-    const owned_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(owned_name);
-    const owned_value = try alloc.dupe(u8, value);
-    errdefer alloc.free(owned_value);
-    const headers = try alloc.alloc(contextual_operations.Header, response.headers.len + 1);
-    errdefer alloc.free(headers);
-    @memcpy(headers[0..response.headers.len], response.headers);
-    headers[response.headers.len] = .{ .name = owned_name, .value = owned_value };
-    if (response.headers.len > 0) alloc.free(response.headers);
-    response.headers = headers;
-}
-
-fn markLegacyGraphSearchResponse(
-    alloc: std.mem.Allocator,
-    response: *contextual_operations.OwnedResponse,
-) !void {
-    // RFC 9745 requires an RFC 9651 Structured Field Date, not a boolean.
-    // This is the UTC date on which the canonical replacement contract was
-    // published for migration.
-    try appendOwnedResponseHeader(
-        alloc,
-        response,
-        graph_wire_envelope.deprecation_header_name,
-        graph_wire_envelope.deprecation_header_value,
-    );
-    // Deliberately omit table, operation, and query values. The stable message
-    // is a low-cardinality fleet signal that log aggregation can count without
-    // exposing request data or creating unbounded metric labels.
-    std.log.info("deprecated graph_searches request accepted surface=stateful replacement=graph_queries", .{});
-}
-
-/// Convert an executed query response into its public HTTP representation.
-/// Dialect provenance is carried from admission through response encoding, so
-/// emitting compatibility telemetry never reparses or can invalidate completed
-/// query work.
-fn publicQuerySuccessResponse(
-    alloc: std.mem.Allocator,
-    query_response: query_api.QueryResponse,
-) !contextual_operations.OwnedResponse {
-    var response = contextual_operations.json(query_response.json, false);
-    errdefer response.deinit(alloc);
-    if (query_response.graph_dialect == .legacy) {
-        try markLegacyGraphSearchResponse(alloc, &response);
-    }
-    return response;
-}
-
-test "admitted graph dialect drives the owned deprecation signal" {
-    const alloc = std.testing.allocator;
-    var canonical = try publicQuerySuccessResponse(alloc, .{
-        .json = try alloc.dupe(u8, "{}"),
-        .graph_dialect = .canonical,
-    });
-    defer canonical.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), canonical.headers.len);
-
-    var legacy = try publicQuerySuccessResponse(alloc, .{
-        .json = try alloc.dupe(u8, "{}"),
-        .graph_dialect = .legacy,
-    });
-    defer legacy.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), legacy.headers.len);
-    try std.testing.expectEqualStrings(graph_wire_envelope.deprecation_header_name, legacy.headers[0].name);
-    try std.testing.expectEqualStrings(graph_wire_envelope.deprecation_header_value, legacy.headers[0].value);
 }
 
 fn mcpSampleDocumentsJsonAlloc(alloc: std.mem.Allocator, ndjson: []const u8) ![]u8 {
@@ -18526,8 +18453,7 @@ pub const ApiHttpServer = struct {
         if (request.merge_config != null) return error.UnsupportedQueryRequest;
         if (request.reranker != null) return error.UnsupportedQueryRequest;
         if (request.analyses != null) return error.UnsupportedQueryRequest;
-        if (request.graph_queries != null or request.graph_searches != null) return error.UnsupportedQueryRequest;
-        if (request.expand_strategy != null) return error.UnsupportedQueryRequest;
+        if (request.graph_queries != null) return error.UnsupportedQueryRequest;
         if (request.document_renderer != null) return error.UnsupportedQueryRequest;
         if (request.pruner != null) return error.UnsupportedQueryRequest;
         if (request.search_after != null) return error.UnsupportedQueryRequest;
@@ -20627,7 +20553,12 @@ pub const ApiHttpServer = struct {
         var table_schema = schema_mod.parseValidatedTableSchema(alloc, table_before.schema_json) catch return error.InvalidIndexRequest;
         defer table_schema.deinit(alloc);
         const external_table = table_schema.external_base_source != null;
-        const index_json = table_contract.parseCreateIndexRequest(alloc, index_name, body) catch return error.InvalidIndexRequest;
+        const index_json = table_contract.parseCreateIndexRequest(alloc, index_name, body) catch |err| return switch (err) {
+            error.UseTypedProducer => error.UseTypedProducer,
+            error.UseTypedScorer => error.UseTypedScorer,
+            error.UseTypedChunker => error.UseTypedChunker,
+            else => error.InvalidIndexRequest,
+        };
         defer alloc.free(index_json);
         const relational = @import("relational_index/mutation.zig");
         if (relational.isRelational(alloc, index_json) catch return error.InvalidIndexRequest) {
@@ -21941,7 +21872,12 @@ pub const ApiHttpServer = struct {
         defer metadata_table_manager.freeTable(alloc, table_before);
         const request_json = table_contract.parseArtifactEnrichmentRequest(alloc, artifact_name, body) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=request table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
-            return error.InvalidEnrichmentRequest;
+            return switch (err) {
+                error.UseTypedProducer => error.UseTypedProducer,
+                error.UseTypedScorer => error.UseTypedScorer,
+                error.UseTypedChunker => error.UseTypedChunker,
+                else => error.InvalidEnrichmentRequest,
+            };
         };
         defer alloc.free(request_json);
         // Context sources resolve table names to immutable identities, lower
@@ -28004,7 +27940,7 @@ pub const ApiHttpServer = struct {
             query_response.deinit(self.alloc);
             return err;
         };
-        return try publicQuerySuccessResponse(self.alloc, query_response);
+        return contextual_operations.json(query_response.json, false);
     }
 
     fn handlePublicTableMultiQuery(
@@ -28039,7 +27975,6 @@ pub const ApiHttpServer = struct {
         defer out.deinit();
         try out.writer.writeAll("{\"responses\":[");
         var emitted: usize = 0;
-        var accepted_legacy_graph_search = false;
 
         var lines = std.mem.splitScalar(u8, body, '\n');
         while (lines.next()) |raw_line| {
@@ -28105,8 +28040,6 @@ pub const ApiHttpServer = struct {
                 table_name,
                 query_response.json.len,
             );
-            accepted_legacy_graph_search = accepted_legacy_graph_search or
-                query_response.graph_dialect == .legacy;
 
             var parsed = std.json.parseFromSlice(std.json.Value, arena, query_response.json, .{
                 .allocate = .alloc_always,
@@ -28130,12 +28063,7 @@ pub const ApiHttpServer = struct {
 
         if (emitted == 0) return try contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
         try out.writer.writeAll("]}");
-        var response = contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
-        errdefer response.deinit(self.alloc);
-        if (accepted_legacy_graph_search) {
-            try markLegacyGraphSearchResponse(self.alloc, &response);
-        }
-        return response;
+        return contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
     }
 
     pub fn createStorageMigration(self: *ApiHttpServer, table_name: []const u8, body: []const u8) ![]u8 {
@@ -33563,9 +33491,7 @@ pub fn requiresAdminPermission(path: []const u8) bool {
 }
 
 fn isHotStandbyAdminPath(path: []const u8) bool {
-    // Canonical `/admin/v1/standby` plus the pre-0.3 `/admin/v1/ha` alias.
-    return std.mem.eql(u8, path, admin_routes.standby) or std.mem.startsWith(u8, path, admin_routes.standby ++ "/") or
-        std.mem.eql(u8, path, admin_routes.legacy_standby_prefix) or std.mem.startsWith(u8, path, admin_routes.legacy_standby_prefix ++ "/");
+    return std.mem.eql(u8, path, admin_routes.standby) or std.mem.startsWith(u8, path, admin_routes.standby ++ "/");
 }
 
 fn isStorageMaintenancePath(path: []const u8) bool {
@@ -43066,13 +42992,6 @@ test "typed HA route operation dispatches admin and internal executors" {
     defer missing.deinit();
     try std.testing.expectEqual(@as(u16, 401), missing.status);
     try std.testing.expectEqual(@as(usize, 1), admin_exec.calls);
-
-    // The pre-0.3 prefix reaches the same gate: unauthenticated is 401, not
-    // an unrouted 404.
-    var legacy_missing = try executeHotStandbyRouteForTest(&server, .get, admin_routes.legacy_standby_prefix ++ "/primary/status", null, "");
-    defer legacy_missing.deinit();
-    try std.testing.expectEqual(@as(u16, 401), legacy_missing.status);
-    try std.testing.expectEqual(@as(usize, 1), admin_exec.calls);
 }
 
 test "typed HA route operation requires exact bearer token for internal replication routes" {
@@ -45496,13 +45415,11 @@ test "api http graph operator limits propagate and enforce through public querie
     const bodies = [_][]const u8{
         \\{"limit":0,"graph_queries":{"sp":{"index":"graph_idx","shortest_path":{"from":{"key":"a"},"to":{"key":"c"},"max_depth":8,"objective":"min_hops"}}}}
         ,
-        \\{"limit":0,"graph_searches":{"sp":{"type":"shortest_path","index_name":"graph_idx","start_nodes":{"keys":["a"]},"target_nodes":{"keys":["c"]},"params":{"max_depth":8,"weight_mode":"min_hops"}}}}
-        ,
         \\{"limit":0,"graph_queries":{"walk":{"index":"graph_idx","traverse":{"start":{"keys":["a"]},"max_depth":2}}}}
         ,
         \\{"limit":0,"graph_queries":{"paths":{"index":"graph_idx","k_shortest_paths":{"from":{"key":"a"},"to":{"key":"c"},"k":2,"max_depth":8,"objective":"min_hops"}}}}
         ,
-        \\{"limit":0,"graph_searches":{"facts":{"type":"pattern","index_name":"graph_idx","start_nodes":{"keys":["a"]},"pattern":[{"alias":"a"},{"alias":"b","edge":{"types":["FRIEND"],"direction":"out"}},{"alias":"c","edge":{"types":["FRIEND"],"direction":"out"}}],"return_aliases":["a","b","c"],"params":{"max_depth":2}}}}
+        \\{"limit":0,"graph_queries":{"facts":{"index":"graph_idx","match":{"anchor":"a","nodes":{"a":{"filter":{"ids":["a"]}},"b":{},"c":{}},"edges":[{"from":"a","to":"b","types":["FRIEND"]},{"from":"b","to":"c","types":["FRIEND"]}]},"return":{"bindings":["a","b","c"],"limit":10}}}}
         ,
     };
     for ([_]bool{ false, true }) |raised| {

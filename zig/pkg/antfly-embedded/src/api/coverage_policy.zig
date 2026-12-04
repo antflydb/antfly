@@ -73,6 +73,32 @@ pub fn parse(value: std.json.Value) !Policy {
     return error.InvalidCoveragePolicy;
 }
 
+pub fn recipeFieldErrorMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UseTypedProducer => "replace producer_json with a producer object",
+        error.UseTypedChunker => "replace chunker_json with a chunker object",
+        error.UseTypedScorer => "replace scorer_json with a scorer object",
+        else => null,
+    };
+}
+
+pub fn validateRecipeFields(value: std.json.Value) !void {
+    if (value != .object) return;
+    if (value.object.contains("producer_json")) return error.UseTypedProducer;
+    if (value.object.contains("chunker_json")) return error.UseTypedChunker;
+    if (value.object.contains("scorer_json")) return error.UseTypedScorer;
+}
+
+pub fn validateIndexRecipeFields(value: std.json.Value) !void {
+    if (value != .object) return;
+    try validateRecipeFields(value);
+    if (value.object.get("artifact")) |artifact| try validateRecipeFields(artifact);
+    for ([_][]const u8{ "enrichments", "resolvers" }) |key| {
+        const entries = value.object.get(key) orelse continue;
+        if (entries == .array) for (entries.array.items) |entry| try validateRecipeFields(entry);
+    }
+}
+
 pub fn validateIndexConfig(value: std.json.Value) !void {
     return try validateIndexConfigWithPrivateFields(value, false);
 }

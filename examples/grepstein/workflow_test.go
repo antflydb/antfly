@@ -368,7 +368,11 @@ func TestVertexOCRProfilePinsModelAndCompatibleLocation(t *testing.T) {
 			} `json:"ocr"`
 		} `json:"config"`
 	}
-	if err := json.Unmarshal([]byte(units["producer_json"].(string)), &producer); err != nil {
+	encoded, err := json.Marshal(units["producer"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &producer); err != nil {
 		t.Fatal(err)
 	}
 	reader := producer.Config.OCR.Reader
@@ -399,11 +403,7 @@ func TestSourceConnectionIsNativeProducerConfiguration(t *testing.T) {
 				t.Fatal(err)
 			}
 			enrichments := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)
-			raw := enrichments[0].(map[string]any)["producer_json"].(string)
-			var producer map[string]any
-			if err := json.Unmarshal([]byte(raw), &producer); err != nil {
-				t.Fatal(err)
-			}
+			producer := enrichments[0].(map[string]any)["producer"].(map[string]any)
 			config := producer["config"].(map[string]any)
 			if config["credentials"] != "cloud-gcs-originals" {
 				t.Fatal("source connection not passed to native extraction")

@@ -9565,7 +9565,7 @@ test "distributed join fanout bounds concurrency drains errors and preserves gro
     ctx.cancellation = null;
     fixture.fail = false;
     fixture.peak.store(0, .release);
-    jobs[0].req.graph_query_transport = .{ .dialect = .canonical, .operations_json = "{}", .admitted_operations_ptr = &fixture, .admitted_operations_len = 0 };
+    jobs[0].req.graph_query_transport = .{ .operations_json = "{}", .admitted_operations_ptr = &fixture, .admitted_operations_len = 0 };
     try std.testing.expect(try appendJoinReadJobs(ctx, alloc, source, "customers", jobs[0..2], &hits));
     try std.testing.expectEqual(@as(usize, 1), fixture.peak.load(.acquire));
 }

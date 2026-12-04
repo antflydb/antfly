@@ -578,12 +578,8 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 		extraction["credentials"] = options.SourceConnection
 	}
 	producer := map[string]any{"type": "document_extraction", "config": extraction}
-	producerJSON, err := json.Marshal(producer)
-	if err != nil {
-		return nil, err
-	}
 	indexes := map[string]any{corpusUnitsIndex: map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": corpusUnits, "field": "text"}}}, corpusTextIndex: map[string]any{"type": "full_text", "field": "text", "artifact_name": corpusChunks, "enrichments": []any{
-		map[string]any{"name": corpusUnits, "kind": "asset", "field": "url", "content_type": "application/json", "producer_json": string(producerJSON)},
+		map[string]any{"name": corpusUnits, "kind": "asset", "field": "url", "content_type": "application/json", "producer": producer},
 		map[string]any{"name": corpusChunks, "kind": "chunk", "field": "text", "source_artifact_name": corpusUnits, "chunk_size": 512, "chunk_overlap": 50},
 	}}}
 	if execution != nil {
@@ -1120,6 +1116,12 @@ func corpusDescription(indexes map[string]any, pagesPerRecord int) string {
 		copies := make([]any, len(enrichments))
 		for i, item := range enrichments {
 			copy := maps.Clone(item.(map[string]any))
+			// Preserve the released fingerprint across the public field rename.
+			if producer, ok := copy["producer"]; ok {
+				encoded, _ := json.Marshal(producer)
+				copy["producer_json"] = string(encoded)
+				delete(copy, "producer")
+			}
 			delete(copy, "execution")
 			copies[i] = copy
 		}

@@ -448,6 +448,7 @@ pub fn schemaUpdateRequestErrorMessage(err: anyerror, body: []const u8) []const 
 }
 
 pub fn createTableRequestErrorMessage(err: anyerror, body: []const u8) []const u8 {
+    if (coverage_policy.recipeFieldErrorMessage(err)) |message| return message;
     if (err == error.ExternalTableReplicationSourcesUnsupported) {
         return tables_api.external_table_replication_sources_error_message;
     }
@@ -525,6 +526,7 @@ pub fn parseArtifactEnrichmentRequest(alloc: std.mem.Allocator, artifact_name: [
         if (name_value != .string) return error.InvalidArtifactEnrichmentRequest;
         if (!std.mem.eql(u8, name_value.string, artifact_name)) return error.InvalidArtifactEnrichmentRequest;
     }
+    try coverage_policy.validateRecipeFields(parsed.value);
     if (root.get("full_text_index")) |value| {
         if (value != .bool) return error.InvalidArtifactEnrichmentRequest;
         if (value.bool) {
@@ -550,6 +552,7 @@ fn normalizeIndexConfigJson(
     index_name: []const u8,
     options: NormalizeIndexOptions,
 ) ![]u8 {
+    try coverage_policy.validateIndexRecipeFields(.{ .object = if (@hasField(@TypeOf(object), "map")) object.map else object });
     try validatePublicIndexObject(object);
     const index_type = public_index_contract.parseKind(extractPublicIndexType(object) orelse "full_text") orelse
         return error.InvalidCreateIndexRequest;
@@ -972,6 +975,7 @@ fn validateCreateTableIndexesValue(value: std.json.Value) !void {
             if (name_value != .string or !std.mem.eql(u8, name_value.string, entry.key_ptr.*))
                 return error.InvalidCreateTableRequest;
         }
+        try coverage_policy.validateIndexRecipeFields(entry.value_ptr.*);
         validatePublicIndexObject(entry.value_ptr.object) catch return error.InvalidCreateTableRequest;
     }
 }
@@ -1167,12 +1171,10 @@ test "typed enrichment producer and graph scorer normalize to legacy storage fie
     defer alloc.free(enrichment);
     try std.testing.expect(std.mem.indexOf(u8, enrichment, "\"producer_json\":\"{") != null);
     try std.testing.expect(std.mem.indexOf(u8, enrichment, "\"producer\":") == null);
-    const nullable_legacy = try parseArtifactEnrichmentRequest(alloc, "units",
+    try std.testing.expectError(error.UseTypedProducer, parseArtifactEnrichmentRequest(alloc, "units",
         \\{"name":"units","kind":"asset","field":"url","producer":{"type":"document_extraction","config":{}},"producer_json":null}
-    );
-    defer alloc.free(nullable_legacy);
-    try std.testing.expect(std.mem.indexOf(u8, nullable_legacy, "\"producer_json\":\"{") != null);
-    try std.testing.expectError(error.InvalidArtifactEnrichmentRequest, parseArtifactEnrichmentRequest(alloc, "units",
+    ));
+    try std.testing.expectError(error.UseTypedProducer, parseArtifactEnrichmentRequest(alloc, "units",
         \\{"name":"units","kind":"asset","producer":{"type":"document_extraction"},"producer_json":"{}"}
     ));
 
@@ -1197,7 +1199,8 @@ test "typed enrichment producer and graph scorer normalize to legacy storage fie
         \\{"type":"graph","resolvers":[{"name":"r","table":"entities","source_artifact":"mentions","resolution_artifact":"resolved","key_template":"{{text}}","scorer_json":"{\"comparisons\":[],\"opaque_secret\":\"hidden-scorer\"}"}]}
     , .{});
     defer legacy_scorer.deinit();
-    const legacy_normalized = try normalizeIndexConfigJson(alloc, legacy_scorer.value.object, "g", .{ .include_name = true, .default_type = true });
+    try std.testing.expectError(error.UseTypedScorer, normalizeIndexConfigJson(alloc, legacy_scorer.value.object, "g", .{ .include_name = true, .default_type = true }));
+    const legacy_normalized = try stringifyJsonAlloc(alloc, legacy_scorer.value);
     defer alloc.free(legacy_normalized);
     const legacy_public = try indexes_api.encodeCreatedIndexConfig(alloc, "g", legacy_normalized);
     defer alloc.free(legacy_public);
@@ -1216,9 +1219,8 @@ test "empty legacy graph scorer remains a deterministic resolver" {
         \\{"type":"graph","resolvers":[{"name":"r","table":"entities","source_artifact":"mentions","resolution_artifact":"resolved","key_template":"{{text}}","scorer_json":""}]}
     , .{});
     defer graph.deinit();
-    const normalized = try normalizeIndexConfigJson(alloc, graph.value.object, "g", .{ .include_name = true, .default_type = true });
+    const normalized = try stringifyJsonAlloc(alloc, graph.value);
     defer alloc.free(normalized);
-    try std.testing.expect(std.mem.indexOf(u8, normalized, "\"scorer_json\":\"\"") != null);
     const public = try indexes_api.encodeCreatedIndexConfig(alloc, "g", normalized);
     defer alloc.free(public);
     try std.testing.expect(std.mem.indexOf(u8, public, "scorer_json") == null);

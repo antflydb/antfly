@@ -9686,14 +9686,6 @@ fn parsePreloadModelFlag(value: []const u8) !inference_bridge.WarmModel {
     };
 }
 
-/// Matches a parsed argument against a flag's canonical spelling or its
-/// deprecated `--ha-*` alias. The `--ha-*` spellings predate the `ha` ->
-/// `standby` rename (see HOT_STANDBY.md "Naming") and are kept working for
-/// one minor release because the Kubernetes operator still generates them.
-fn flagMatches(arg: []const u8, canonical: []const u8, legacy_alias: []const u8) bool {
-    return std.mem.eql(u8, arg, canonical) or std.mem.eql(u8, arg, legacy_alias);
-}
-
 fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConfig {
     var cfg = CliConfig{};
     errdefer cfg.deinit(alloc);
@@ -9862,27 +9854,27 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             try cfg.secret_store_paths.append(alloc, args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-primary-log", "--ha-primary-log")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-primary-log")) {
             cfg.hot_standby_primary_log = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-primary-slots", "--ha-primary-slots")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-primary-slots")) {
             cfg.hot_standby_primary_slots = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-primary-node-id", "--ha-primary-node-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-primary-node-id")) {
             cfg.hot_standby_primary_node_id = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-seed-capture-root", "--ha-seed-capture-root")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-seed-capture-root")) {
             cfg.hot_standby_seed_capture_root = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-fence-wal", "--ha-fence-wal")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-fence-wal")) {
             cfg.hot_standby_fence_wal = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-former-primary-log", "--ha-former-primary-log")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-former-primary-log")) {
             cfg.hot_standby_former_primary_log = args.next() orelse return error.InvalidArguments;
             continue;
         }
@@ -9890,143 +9882,143 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             cfg.admin_token_env = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-retention-max-lag-lsn", "--ha-retention-max-lag-lsn")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-retention-max-lag-lsn")) {
             cfg.hot_standby_retention_max_lag_lsn = try parsePositiveU64(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-retention-max-retained-bytes", "--ha-retention-max-retained-bytes")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-retention-max-retained-bytes")) {
             cfg.hot_standby_retention_max_retained_bytes = try parsePositiveU64(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-retention-max-retained-age-ns", "--ha-retention-max-retained-age-ns")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-retention-max-retained-age-ns")) {
             cfg.hot_standby_retention_max_retained_age_ns = try parsePositiveU64(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-mode", "--ha-sync-mode")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-mode")) {
             cfg.hot_standby_sync_mode = try parseHotStandbySyncDurabilityMode(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-selection", "--ha-sync-selection")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-selection")) {
             cfg.hot_standby_sync_selection = try parseHotStandbySyncStandbySelection(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-required", "--ha-sync-required")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-required")) {
             cfg.hot_standby_sync_required = try parsePositiveUsize(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-standby", "--ha-sync-standby")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-standby")) {
             try cfg.hot_standby_sync_standby_names.append(alloc, args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-failure", "--ha-sync-failure")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-failure")) {
             cfg.hot_standby_sync_failure_policy = try parseHotStandbySyncFailurePolicy(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-log", "--ha-standby-log")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-log")) {
             cfg.hot_standby_standby_log = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-progress", "--ha-standby-progress")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-progress")) {
             cfg.hot_standby_standby_progress = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-node-id", "--ha-standby-node-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-node-id")) {
             cfg.hot_standby_standby_node_id = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-upstream-url", "--ha-standby-upstream-url")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-upstream-url")) {
             cfg.hot_standby_standby_upstream_url = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-slot", "--ha-standby-slot")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-slot")) {
             cfg.hot_standby_standby_slot = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-root", "--ha-startup-target-root")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-root")) {
             cfg.hot_standby_startup_target_root = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-topology-id", "--ha-startup-topology-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-topology-id")) {
             cfg.hot_standby_startup_topology_id = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-topology-generation", "--ha-startup-topology-generation")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-topology-generation")) {
             cfg.hot_standby_startup_topology_generation = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-generation", "--ha-startup-generation")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-generation")) {
             cfg.hot_standby_startup_generation = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-slot-name", "--ha-startup-slot-name")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-slot-name")) {
             cfg.hot_standby_startup_slot_name = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-timeline-id", "--ha-startup-timeline-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-timeline-id")) {
             cfg.hot_standby_startup_timeline_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-epoch", "--ha-startup-epoch")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-epoch")) {
             cfg.hot_standby_startup_epoch = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-pvc-name", "--ha-startup-target-pvc-name")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-pvc-name")) {
             cfg.hot_standby_startup_target_pvc_name = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-pvc-uid", "--ha-startup-target-pvc-uid")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-pvc-uid")) {
             cfg.hot_standby_startup_target_pvc_uid = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-manifest-sha256", "--ha-startup-manifest-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-manifest-sha256")) {
             cfg.hot_standby_startup_manifest_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-aggregate-sha256", "--ha-startup-aggregate-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-aggregate-sha256")) {
             cfg.hot_standby_startup_aggregate_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-seed-receipt-sha256", "--ha-startup-seed-receipt-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-seed-receipt-sha256")) {
             cfg.hot_standby_startup_seed_receipt_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-capture-receipt-sha256", "--ha-startup-capture-receipt-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-capture-receipt-sha256")) {
             cfg.hot_standby_startup_capture_receipt_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-materialized-receipt-sha256", "--ha-startup-materialized-receipt-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-materialized-receipt-sha256")) {
             cfg.hot_standby_startup_materialized_receipt_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-materialized-aggregate-sha256", "--ha-startup-materialized-aggregate-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-materialized-aggregate-sha256")) {
             cfg.hot_standby_startup_materialized_aggregate_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-local-node-id", "--ha-startup-target-local-node-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-local-node-id")) {
             cfg.hot_standby_startup_target_local_node_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-replica-id", "--ha-startup-target-replica-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-replica-id")) {
             cfg.hot_standby_startup_target_replica_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-cluster-id", "--ha-cluster-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-cluster-id")) {
             cfg.hot_standby_cluster_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-shard-id", "--ha-shard-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-shard-id")) {
             cfg.hot_standby_shard_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-table-id", "--ha-table-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-table-id")) {
             cfg.hot_standby_table_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-timeline-id", "--ha-timeline-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-timeline-id")) {
             cfg.hot_standby_timeline_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-epoch", "--ha-epoch")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-epoch")) {
             cfg.hot_standby_epoch = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
@@ -11613,7 +11605,6 @@ fn printUsage() void {
         \\  --hot-standby-table-id <id>           Hot-standby replicated table id (default: 0)
         \\  --hot-standby-timeline-id <id>        Hot-standby primary timeline id
         \\  --hot-standby-epoch <id>              Hot-standby primary epoch
-        \\  --ha-* spellings of the flags above    Deprecated aliases for --hot-standby-*; kept for one minor release
         \\  -h, --help                            Show this help
         \\
     , .{});
@@ -12997,7 +12988,7 @@ test "parse cli accepts HA primary runtime flags" {
         "--hot-standby-former-primary-log",
         "/tmp/ha-primary.log",
         "--admin-token-env",
-        "ANTFLY_HA_ADMIN_TOKEN",
+        "ANTFLY_STANDBY_ADMIN_TOKEN",
         "--hot-standby-retention-max-lag-lsn",
         "500",
         "--hot-standby-retention-max-retained-bytes",
@@ -13025,7 +13016,7 @@ test "parse cli accepts HA primary runtime flags" {
     try std.testing.expectEqualStrings("/tmp/ha-seed-captures", cfg.hot_standby_seed_capture_root.?);
     try std.testing.expectEqualStrings("/tmp/ha-fence.wal", cfg.hot_standby_fence_wal.?);
     try std.testing.expectEqualStrings("/tmp/ha-primary.log", cfg.hot_standby_former_primary_log.?);
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", cfg.admin_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", cfg.admin_token_env.?);
     try std.testing.expectEqual(@as(u64, 500), cfg.hot_standby_retention_max_lag_lsn.?);
     try std.testing.expectEqual(@as(u64, 8192), cfg.hot_standby_retention_max_retained_bytes.?);
     try std.testing.expectEqual(@as(u64, 1000000), cfg.hot_standby_retention_max_retained_age_ns.?);
@@ -13329,94 +13320,6 @@ test "parse cli accepts HA standby runtime flags" {
     try std.testing.expectError(error.HAStartupTargetReplicaIDMismatch, hotStandbyStartupExpectationFromCli(wrong_target_replica));
 }
 
-test "deprecated --ha-* flags remain aliases for --hot-standby-* flags" {
-    // HOT_STANDBY.md "Naming": the role segment collapses for --ha-standby-*
-    // (`--hot-standby-log` etc.), --ha-primary-* keeps its role segment
-    // (`--hot-standby-primary-*`), and every other --ha-* just swaps its
-    // prefix. Every pair below must parse to the identical field value
-    // regardless of which spelling is used, proving flagMatches keeps the
-    // legacy alias working.
-    const Pair = struct {
-        canonical: [:0]const u8,
-        legacy: [:0]const u8,
-        value: [:0]const u8,
-        field: []const u8,
-    };
-    const pairs = [_]Pair{
-        .{ .canonical = "--hot-standby-primary-log", .legacy = "--ha-primary-log", .value = "/tmp/primary.log", .field = "hot_standby_primary_log" },
-        .{ .canonical = "--hot-standby-primary-slots", .legacy = "--ha-primary-slots", .value = "/tmp/slots.wal", .field = "hot_standby_primary_slots" },
-        .{ .canonical = "--hot-standby-primary-node-id", .legacy = "--ha-primary-node-id", .value = "primary-a", .field = "hot_standby_primary_node_id" },
-        .{ .canonical = "--hot-standby-seed-capture-root", .legacy = "--ha-seed-capture-root", .value = "/tmp/seed-captures", .field = "hot_standby_seed_capture_root" },
-        .{ .canonical = "--hot-standby-fence-wal", .legacy = "--ha-fence-wal", .value = "/tmp/fence.wal", .field = "hot_standby_fence_wal" },
-        .{ .canonical = "--hot-standby-former-primary-log", .legacy = "--ha-former-primary-log", .value = "/tmp/former-primary.log", .field = "hot_standby_former_primary_log" },
-        .{ .canonical = "--hot-standby-retention-max-lag-lsn", .legacy = "--ha-retention-max-lag-lsn", .value = "500", .field = "hot_standby_retention_max_lag_lsn" },
-        .{ .canonical = "--hot-standby-retention-max-retained-bytes", .legacy = "--ha-retention-max-retained-bytes", .value = "8192", .field = "hot_standby_retention_max_retained_bytes" },
-        .{ .canonical = "--hot-standby-retention-max-retained-age-ns", .legacy = "--ha-retention-max-retained-age-ns", .value = "1000000", .field = "hot_standby_retention_max_retained_age_ns" },
-        .{ .canonical = "--hot-standby-sync-mode", .legacy = "--ha-sync-mode", .value = "remote-apply", .field = "hot_standby_sync_mode" },
-        .{ .canonical = "--hot-standby-sync-selection", .legacy = "--ha-sync-selection", .value = "first", .field = "hot_standby_sync_selection" },
-        .{ .canonical = "--hot-standby-sync-required", .legacy = "--ha-sync-required", .value = "2", .field = "hot_standby_sync_required" },
-        .{ .canonical = "--hot-standby-sync-failure", .legacy = "--ha-sync-failure", .value = "fail-closed", .field = "hot_standby_sync_failure_policy" },
-        .{ .canonical = "--hot-standby-log", .legacy = "--ha-standby-log", .value = "/tmp/standby.log", .field = "hot_standby_standby_log" },
-        .{ .canonical = "--hot-standby-progress", .legacy = "--ha-standby-progress", .value = "/tmp/standby-progress.wal", .field = "hot_standby_standby_progress" },
-        .{ .canonical = "--hot-standby-node-id", .legacy = "--ha-standby-node-id", .value = "standby-a", .field = "hot_standby_standby_node_id" },
-        .{ .canonical = "--hot-standby-upstream-url", .legacy = "--ha-standby-upstream-url", .value = "http://primary.antfly.svc:8080", .field = "hot_standby_standby_upstream_url" },
-        .{ .canonical = "--hot-standby-slot", .legacy = "--ha-standby-slot", .value = "standby-a", .field = "hot_standby_standby_slot" },
-        .{ .canonical = "--hot-standby-startup-target-root", .legacy = "--ha-startup-target-root", .value = "/tmp/active", .field = "hot_standby_startup_target_root" },
-        .{ .canonical = "--hot-standby-startup-topology-id", .legacy = "--ha-startup-topology-id", .value = "topology-a", .field = "hot_standby_startup_topology_id" },
-        .{ .canonical = "--hot-standby-startup-topology-generation", .legacy = "--ha-startup-topology-generation", .value = "3", .field = "hot_standby_startup_topology_generation" },
-        .{ .canonical = "--hot-standby-startup-generation", .legacy = "--ha-startup-generation", .value = "generation-a", .field = "hot_standby_startup_generation" },
-        .{ .canonical = "--hot-standby-startup-slot-name", .legacy = "--ha-startup-slot-name", .value = "standby-a", .field = "hot_standby_startup_slot_name" },
-        .{ .canonical = "--hot-standby-startup-timeline-id", .legacy = "--ha-startup-timeline-id", .value = "1", .field = "hot_standby_startup_timeline_id" },
-        .{ .canonical = "--hot-standby-startup-epoch", .legacy = "--ha-startup-epoch", .value = "1", .field = "hot_standby_startup_epoch" },
-        .{ .canonical = "--hot-standby-startup-target-pvc-name", .legacy = "--ha-startup-target-pvc-name", .value = "standby-a-data", .field = "hot_standby_startup_target_pvc_name" },
-        .{ .canonical = "--hot-standby-startup-target-pvc-uid", .legacy = "--ha-startup-target-pvc-uid", .value = "pvc-uid-1", .field = "hot_standby_startup_target_pvc_uid" },
-        .{ .canonical = "--hot-standby-startup-manifest-sha256", .legacy = "--ha-startup-manifest-sha256", .value = "sha-manifest", .field = "hot_standby_startup_manifest_sha256" },
-        .{ .canonical = "--hot-standby-startup-aggregate-sha256", .legacy = "--ha-startup-aggregate-sha256", .value = "sha-aggregate", .field = "hot_standby_startup_aggregate_sha256" },
-        .{ .canonical = "--hot-standby-startup-seed-receipt-sha256", .legacy = "--ha-startup-seed-receipt-sha256", .value = "sha-seed-receipt", .field = "hot_standby_startup_seed_receipt_sha256" },
-        .{ .canonical = "--hot-standby-startup-capture-receipt-sha256", .legacy = "--ha-startup-capture-receipt-sha256", .value = "sha-capture-receipt", .field = "hot_standby_startup_capture_receipt_sha256" },
-        .{ .canonical = "--hot-standby-startup-materialized-receipt-sha256", .legacy = "--ha-startup-materialized-receipt-sha256", .value = "sha-materialized-receipt", .field = "hot_standby_startup_materialized_receipt_sha256" },
-        .{ .canonical = "--hot-standby-startup-materialized-aggregate-sha256", .legacy = "--ha-startup-materialized-aggregate-sha256", .value = "sha-materialized-aggregate", .field = "hot_standby_startup_materialized_aggregate_sha256" },
-        .{ .canonical = "--hot-standby-startup-target-local-node-id", .legacy = "--ha-startup-target-local-node-id", .value = "7", .field = "hot_standby_startup_target_local_node_id" },
-        .{ .canonical = "--hot-standby-startup-target-replica-id", .legacy = "--ha-startup-target-replica-id", .value = "1", .field = "hot_standby_startup_target_replica_id" },
-        .{ .canonical = "--hot-standby-cluster-id", .legacy = "--ha-cluster-id", .value = "100", .field = "hot_standby_cluster_id" },
-        .{ .canonical = "--hot-standby-shard-id", .legacy = "--ha-shard-id", .value = "10", .field = "hot_standby_shard_id" },
-        .{ .canonical = "--hot-standby-table-id", .legacy = "--ha-table-id", .value = "20", .field = "hot_standby_table_id" },
-        .{ .canonical = "--hot-standby-timeline-id", .legacy = "--ha-timeline-id", .value = "3", .field = "hot_standby_timeline_id" },
-        .{ .canonical = "--hot-standby-epoch", .legacy = "--ha-epoch", .value = "4", .field = "hot_standby_epoch" },
-    };
-
-    inline for (pairs) |pair| {
-        var canonical_argv = [_][*:0]const u8{ pair.canonical, pair.value };
-        var canonical_iter = std.process.Args.Iterator.init(.{ .vector = canonical_argv[0..] });
-        var canonical_cfg = try parseCli(std.testing.allocator, &canonical_iter);
-        defer canonical_cfg.deinit(std.testing.allocator);
-
-        var legacy_argv = [_][*:0]const u8{ pair.legacy, pair.value };
-        var legacy_iter = std.process.Args.Iterator.init(.{ .vector = legacy_argv[0..] });
-        var legacy_cfg = try parseCli(std.testing.allocator, &legacy_iter);
-        defer legacy_cfg.deinit(std.testing.allocator);
-
-        try std.testing.expectEqualDeep(@field(canonical_cfg, pair.field), @field(legacy_cfg, pair.field));
-    }
-
-    // hot_standby_sync_standby_names is list-appended rather than assigned, so it is
-    // checked separately from the scalar/string table above.
-    var canonical_sync_standby_argv = [_][*:0]const u8{ "--hot-standby-sync-standby", "standby-a" };
-    var canonical_sync_standby_iter = std.process.Args.Iterator.init(.{ .vector = canonical_sync_standby_argv[0..] });
-    var canonical_sync_standby_cfg = try parseCli(std.testing.allocator, &canonical_sync_standby_iter);
-    defer canonical_sync_standby_cfg.deinit(std.testing.allocator);
-
-    var legacy_sync_standby_argv = [_][*:0]const u8{ "--ha-sync-standby", "standby-a" };
-    var legacy_sync_standby_iter = std.process.Args.Iterator.init(.{ .vector = legacy_sync_standby_argv[0..] });
-    var legacy_sync_standby_cfg = try parseCli(std.testing.allocator, &legacy_sync_standby_iter);
-    defer legacy_sync_standby_cfg.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualDeep(
-        canonical_sync_standby_cfg.hot_standby_sync_standby_names.items,
-        legacy_sync_standby_cfg.hot_standby_sync_standby_names.items,
-    );
-}
-
 test "standalone HA standby replication flags require upstream and slot" {
     try std.testing.expectError(error.HAStandbySlotMissing, hotStandbyStandbyReplicationConfigFromCli(.{
         .hot_standby_standby_upstream_url = "http://primary.antfly.svc:8080",
@@ -13531,7 +13434,7 @@ test "standalone HA runtime rejects ambiguous role flags" {
         .hot_standby_former_primary_log = "/tmp/former-primary.wal",
     }));
     try validateHotStandbyRole(.{
-        .admin_token_env = "ANTFLY_HA_ADMIN_TOKEN",
+        .admin_token_env = "ANTFLY_STANDBY_ADMIN_TOKEN",
     });
     try std.testing.expectError(error.AdminTokenEnvMissing, validateHotStandbyRole(.{
         .hot_standby_primary_log = "/tmp/primary.log",
@@ -13541,7 +13444,7 @@ test "standalone HA runtime rejects ambiguous role flags" {
     try std.testing.expectError(error.AdminTokenEnvInvalid, validateHotStandbyRole(.{
         .hot_standby_primary_log = "/tmp/primary.log",
         .hot_standby_fence_wal = "/tmp/fence.wal",
-        .admin_token_env = " ANTFLY_HA_ADMIN_TOKEN ",
+        .admin_token_env = " ANTFLY_STANDBY_ADMIN_TOKEN ",
     }));
     try std.testing.expectError(error.AdminTokenEnvInvalid, validateHotStandbyRole(.{
         .hot_standby_primary_log = "/tmp/primary.log",
@@ -14051,7 +13954,7 @@ test "standalone HA runtime validates bearer token env name before lookup" {
         extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const env_name = "ANTFLY_HA_ADMIN_TOKEN_TEST_VALUE";
+    const env_name = "ANTFLY_STANDBY_ADMIN_TOKEN_TEST_VALUE";
 
     try std.testing.expect((try resolveAdminBearerTokenFromCli(alloc, .{})) == null);
     try std.testing.expectError(error.AdminTokenEnvMissing, resolveAdminBearerTokenFromCli(alloc, .{
@@ -14064,7 +13967,7 @@ test "standalone HA runtime validates bearer token env name before lookup" {
         .admin_token_env = "9TOKEN",
     }));
     try std.testing.expectError(error.AdminTokenMissing, resolveAdminBearerTokenFromCli(alloc, .{
-        .admin_token_env = "ANTFLY_HA_ADMIN_TOKEN_SHOULD_NOT_EXIST",
+        .admin_token_env = "ANTFLY_STANDBY_ADMIN_TOKEN_SHOULD_NOT_EXIST",
     }));
 
     try std.testing.expectEqual(@as(c_int, 0), c.setenv(env_name, " secret-token\n", 1));
@@ -19732,8 +19635,8 @@ test "standalone fills ha flags from the config ha section without overriding fl
     const alloc = std.testing.allocator;
     var cfg = try antfly.common.config.Config.parseFromSlice(alloc,
         \\{
-        \\  "ha": {
-        \\    "admin": { "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\  "hot_standby": {
+        \\    "admin": { "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "shard_id": 1, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/data/ha/primary.wal", "slots": "/data/ha/slots", "node_id": "primary-a" },
         \\    "sync": { "mode": "remote-apply", "selection": "all", "standbys": ["standby-a"], "failure": "degrade-to-async" },
@@ -19748,7 +19651,7 @@ test "standalone fills ha flags from the config ha section without overriding fl
     defer cli.deinit(alloc);
     try applyHotStandbyConfigDefaults(alloc, &cli, &cfg);
 
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", cli.admin_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", cli.admin_token_env.?);
     try std.testing.expectEqual(@as(u64, 7), cli.hot_standby_cluster_id.?);
     try std.testing.expectEqual(@as(u64, 1), cli.hot_standby_shard_id.?);
     try std.testing.expectEqual(@as(u64, 3), cli.hot_standby_timeline_id.?);

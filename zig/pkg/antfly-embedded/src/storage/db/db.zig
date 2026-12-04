@@ -54801,7 +54801,6 @@ pub const DB = struct {
         }
 
         base.graph_results = try self.executeGraphQueries(alloc, execution_req, execution_req.graph_queries, base.hits, base.total_hits);
-        try self.applyGraphExpandStrategy(alloc, &base, execution_req.expand_strategy);
         if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
         return base;
     }
@@ -57298,7 +57297,6 @@ pub const DB = struct {
     ) anyerror!void {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         base.graph_results = try self.executeGraphQueriesWithSets(alloc, req, req.graph_queries, named_sets);
-        try self.applyGraphExpandStrategy(alloc, base, req.expand_strategy);
     }
 
     /// Persist the fail-closed repair decision before reporting that the index
@@ -62180,11 +62178,6 @@ pub const DB = struct {
         return try filterExpiredSearchResult(self, alloc, raw);
     }
 
-    fn applyGraphExpandStrategy(self: *DB, alloc: Allocator, result: *types.SearchResult, strategy: ?graph_query_mod.ExpandStrategy) !void {
-        _ = self;
-        try db_query_graph.applyGraphExpandStrategy(alloc, result, strategy);
-    }
-
     fn executeGraphQueryWithTargets(
         self: *DB,
         alloc: Allocator,
@@ -65662,20 +65655,12 @@ const graphArtifactStateNameAlloc = local_mutation.graphArtifactStateNameAlloc;
 
 const shouldPrecomputeGeneratedRequest = local_mutation.shouldPrecomputeGeneratedRequest;
 
-fn applyGraphUnion(alloc: Allocator, result: *types.SearchResult) !void {
-    try db_query_graph.applyGraphUnion(alloc, result);
-}
-
 fn externalizeSearchResultArtifactIds(alloc: Allocator, result: *types.SearchResult) !void {
     try db_query_result_shape.externalizeSearchResultArtifactIds(alloc, result);
 }
 
 fn dedupeSearchHitsById(alloc: Allocator, result: *types.SearchResult) !void {
     try db_query_result_shape.dedupeSearchHitsById(alloc, result);
-}
-
-fn applyGraphIntersection(alloc: Allocator, result: *types.SearchResult) !void {
-    try db_query_graph.applyGraphIntersection(alloc, result);
 }
 
 fn cloneNamedSetAsResult(alloc: Allocator, set: NamedResultSet, include_stored: bool) !types.SearchResult {
@@ -93265,7 +93250,7 @@ test "graph rerank read pins apply across retirement seal admission" {
     try std.testing.expect(!DB.publishedDenseRequestEligible(request));
     request.graph_metric_queries = &.{};
     const anchor: u8 = 0;
-    request.graph_query_transport = .{ .dialect = .canonical, .operations_json = "{}", .admitted_operations_ptr = &anchor, .admitted_operations_len = 0 };
+    request.graph_query_transport = .{ .operations_json = "{}", .admitted_operations_ptr = &anchor, .admitted_operations_len = 0 };
     try std.testing.expect(!DB.publishedDenseRequestEligible(request));
 }
 
@@ -114564,7 +114549,7 @@ fn primaryParentMatchAllEligible(req: types.SearchRequest) bool {
         req.dense_queries.len == 0 and req.sparse_queries.len == 0 and
         req.aggregations_json.len == 0 and req.graph_queries.len == 0 and
         req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and
-        req.reranker == null and req.expand_strategy == null and
+        req.reranker == null and
         !req.hasHitEvaluation() and req.evaluation_limit == 0 and req.pruner == null;
 }
 
@@ -139264,167 +139249,6 @@ test "db search sorts graph queries by dependency and resolves prior graph resul
     try std.testing.expectEqualStrings("second_hop", result.graph_results[1].name);
     try std.testing.expectEqual(@as(u32, 1), result.graph_results[1].total_hits);
     try std.testing.expectEqualStrings("doc:c", result.graph_results[1].hits[0].id);
-}
-
-test "db search expand_strategy union and intersection apply graph hits to top level results" {
-    const alloc = std.testing.allocator;
-
-    var path_tmp = try TestDirectory.init("db");
-    defer path_tmp.cleanup();
-    const path = path_tmp.path().ptr;
-    defer cleanupTempDir(path);
-
-    var db = try DB.open(alloc, std.mem.span(path), .{});
-    defer db.close();
-
-    try db.addIndex(.{
-        .name = "ft_v1",
-        .kind = .full_text,
-        .config_json = "{}",
-    });
-    try db.addIndex(.{
-        .name = "gr_v1",
-        .kind = .graph,
-        .config_json = "{}",
-    });
-
-    try db.batch(.{
-        .writes = &.{
-            .{ .key = "doc:a", .value = "{\"body\":\"machine learning\",\"_edges\":{\"gr_v1\":{\"links\":[{\"target\":\"doc:b\"}]}}}" },
-            .{ .key = "doc:b", .value = "{\"body\":\"machine learning beta\"}" },
-            .{ .key = "doc:c", .value = "{\"body\":\"other topic\"}" },
-        },
-        .sync_level = .full_index,
-    });
-
-    var union_result = try db.search(alloc, .{
-        .index_name = "ft_v1",
-        .full_text = .{ .match = .{ .field = "body", .text = "machine learning" } },
-        .graph_queries = &.{
-            .{
-                .name = "neighbors",
-                .query = .{
-                    .query_type = .neighbors,
-                    .index_name = "gr_v1",
-                    .start_nodes = .{ .keys = &.{"doc:a"} },
-                    .params = .{ .direction = .out, .edge_types = &.{"links"} },
-                },
-            },
-        },
-        .expand_strategy = .@"union",
-        .limit = 10,
-    });
-    defer union_result.deinit();
-
-    try std.testing.expectEqual(@as(u32, 2), union_result.total_hits);
-    try std.testing.expectEqualStrings("doc:a", union_result.hits[0].id);
-    try std.testing.expectEqualStrings("doc:b", union_result.hits[1].id);
-
-    var intersection_result = try db.search(alloc, .{
-        .index_name = "ft_v1",
-        .full_text = .{ .match = .{ .field = "body", .text = "machine learning" } },
-        .graph_queries = &.{
-            .{
-                .name = "neighbors",
-                .query = .{
-                    .query_type = .neighbors,
-                    .index_name = "gr_v1",
-                    .start_nodes = .{ .keys = &.{"doc:a"} },
-                    .params = .{ .direction = .out, .edge_types = &.{"links"} },
-                },
-            },
-        },
-        .expand_strategy = .intersection,
-        .limit = 10,
-    });
-    defer intersection_result.deinit();
-
-    try std.testing.expectEqual(@as(u32, 1), intersection_result.total_hits);
-    try std.testing.expectEqualStrings("doc:b", intersection_result.hits[0].id);
-}
-
-test "db graph result merging preserves artifact refs" {
-    const alloc = std.testing.allocator;
-
-    var result = types.SearchResult{
-        .alloc = alloc,
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-        .graph_results = try alloc.alloc(types.GraphSearchResult, 1),
-    };
-    defer result.deinit();
-
-    result.hits[0] = .{
-        .id = try alloc.dupe(u8, "doc:a"),
-        .score = 1.0,
-    };
-
-    result.graph_results[0] = .{
-        .name = try alloc.dupe(u8, "neighbors"),
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-    };
-    result.graph_results[0].hits[0] = .{
-        .id = try alloc.dupe(u8, "af1:chunk:ZG9jOmE:Ym9keV9jaHVua3NfdjE:0"),
-        .score = 0.75,
-        .artifact_ref = .{
-            .document_id = try alloc.dupe(u8, "doc:a"),
-            .name = try alloc.dupe(u8, "body_chunks_v1"),
-            .kind = .chunk,
-            .chunk_id = 0,
-        },
-    };
-
-    try applyGraphUnion(alloc, &result);
-
-    try std.testing.expectEqual(@as(u32, 2), result.total_hits);
-    const merged_ref = result.hits[1].artifact_ref orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(types.ArtifactKind.chunk, merged_ref.kind);
-    try std.testing.expectEqual(@as(?u32, 0), merged_ref.chunk_id);
-    try std.testing.expectEqualStrings("doc:a", merged_ref.document_id);
-    try std.testing.expectEqualStrings("body_chunks_v1", merged_ref.name);
-}
-
-test "db graph intersection preserves artifact refs" {
-    const alloc = std.testing.allocator;
-
-    var result = types.SearchResult{
-        .alloc = alloc,
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-        .graph_results = try alloc.alloc(types.GraphSearchResult, 1),
-    };
-    defer result.deinit();
-
-    result.hits[0] = .{
-        .id = try alloc.dupe(u8, "af1:chunk:ZG9jOmE:Ym9keV9jaHVua3NfdjE:0"),
-        .score = 0.75,
-        .artifact_ref = .{
-            .document_id = try alloc.dupe(u8, "doc:a"),
-            .name = try alloc.dupe(u8, "body_chunks_v1"),
-            .kind = .chunk,
-            .chunk_id = 0,
-        },
-    };
-
-    result.graph_results[0] = .{
-        .name = try alloc.dupe(u8, "neighbors"),
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-    };
-    result.graph_results[0].hits[0] = .{
-        .id = try alloc.dupe(u8, "af1:chunk:ZG9jOmE:Ym9keV9jaHVua3NfdjE:0"),
-        .score = 0.75,
-    };
-
-    try applyGraphIntersection(alloc, &result);
-
-    try std.testing.expectEqual(@as(u32, 1), result.total_hits);
-    const kept_ref = result.hits[0].artifact_ref orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(types.ArtifactKind.chunk, kept_ref.kind);
-    try std.testing.expectEqual(@as(?u32, 0), kept_ref.chunk_id);
-    try std.testing.expectEqualStrings("doc:a", kept_ref.document_id);
-    try std.testing.expectEqualStrings("body_chunks_v1", kept_ref.name);
 }
 
 test "db graph index reloads on reopen for neighbor queries" {
