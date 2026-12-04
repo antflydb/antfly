@@ -229,3 +229,25 @@ On CUDA the default bilinear resize gave invoice embedding relative L2 0.144611.
 ### Full-model expert-routing diagnostic
 
 The original CPU BF16 reference captured expert IDs and scaled weights for all 30 encoder and 30 decoder layers and reproduced every stored first-pass logit exactly. A diagnostic CUDA test computed native hidden states and native router outputs, then supplied the captured expert choices and weights before each routed MLP. This raised argmax agreement from 178/256 to 238/256 and reduced relative L2 from 0.250035 to 0.031225. The latter still exceeds 0.03, even with reference routing. The diagnostic uses reference data unavailable to generation. Native runtime qualification continues to use its own routes. [Per-layer membership agreement during replay](diffusiongemma-reference-route-replay.csv)
+
+### Default-budget two-block CUDA CLI
+
+The CUDA development CLI rendered the 45-token LSM prompt and streamed 2,457 bytes of public text in two committed blocks. The first commit occurred at 237.802 s from command entry and total latency was 673.468 s. Generation took 666.307 s after loading and prompt preparation. All 512 IDs matched the previously measured loaded-request output (36 passes, length stop, SHA-256 `0ba9663728db0420c2849b0dea32bad1b947bfcac5d278b1667e00d0085a3d58`). Peak RSS was 46,222,249,984 bytes. This exercised the full development CLI with the native model. The production-host build remains under qualification.
+
+The compact Paris Nsight run recorded 18,760 HtoD copies totaling 59.334 GB and 4,597 DtoH copies totaling 2.169 GB. The earlier host-widening run transferred 116.652 GB to device in the same number of copies. The compact run still made 18,686 driver stream synchronizations, totaling 39.225 s under profiling. This trace recorded memory and driver events only.
+
+### Image-conditioned refinement and ordered video frames
+
+The image-conditioned native CUDA encoder inserts projected rows at the image placeholders and allows bidirectional attention between the soft tokens in each delimited media span. Text and later committed blocks retain causal masking. On the 287-token invoice prompt, all 256 first-pass argmax IDs matched the original checkpoint, including 240 positions predicting EOS. Full-logit relative L2 was 0.353282 against the 0.03 threshold. Process wall time was 79.06 s and peak RSS was 40,932,760 KiB for the checkpoint-backed test.
+
+The four-second, 256 × 256 color clip has one frame at each whole second. FFmpeg decoded identical pixel values in the opposite sequence from the reversed file. The original processor emitted 307 prompt IDs, with four spans of 64 video tokens (ID 258884, media type 2) between image delimiters. The encoder uses a separate span per frame. Native CUDA and Metal reproduced all four timestamps and all four lengths for both files. Against the reference BF16 vision tower and language projector, full embedding relative L2 was 0.111078 on both backends in each order. Recapturing the forward clip from the four decoded PNG frames reproduced all 307 reference IDs and every value in its 256 × 2,816 projected rows. [Video reference capture](../capture_diffusiongemma_video.py)
+
+On Glowworm the native request consumed the real media bytes and reference prompt IDs, projected the inputs, ran the complete model and stopped at EOS on all three cases. The table reports one run per input. Prompt rendering and public CLI streaming are separate checks.
+
+| Input | Decoded answer | Passes | Output IDs | Refinement time | Peak process RSS |
+|---|---|---:|---:|---:|---:|
+| Invoice | The invoice number is 12345. | 2 | 15 | 75.546 s | 41,658,832 KiB |
+| Forward clip | Red, Yellow, Green, Blue | 3 | 27 | 51.569 s | 42,990,624 KiB |
+| Reversed clip | Blue, Green, Yellow, Red | 3 | 27 | 48.287 s | 42,874,704 KiB |
+
+The default-budget CUDA development CLI independently rendered the invoice question from the PNG and matched every one of the 287 Transformers prompt IDs. Streamed stdout contained exactly “The invoice number is 12345.” followed by a newline. The model stopped at EOS after 15 IDs and two passes. Loading and prompt preparation took 10.408 s, the request took 41.133 s, first visible text and total time both rounded to 51.541 s, and peak process RSS was 43,927,310,336 bytes. This single run includes model initialization.

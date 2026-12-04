@@ -57,6 +57,15 @@ pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, t
     return out.toOwnedSlice(allocator);
 }
 
+/// DiffusionGemma uses the image delimiters and a distinct soft token for each video row.
+pub fn expandDiffusionVideoPrompt(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64, rows_per_frame: []const usize) ![]u8 {
+    const frames = try expandVideoPromptText(allocator, prompt, timestamps_us, false);
+    defer allocator.free(frames);
+    const expanded = try expandPromptText(allocator, frames, rows_per_frame, &.{});
+    defer allocator.free(expanded);
+    return std.mem.replaceOwned(u8, allocator, expanded, "<|image|>", "<|video|>");
+}
+
 test "gemma4 video prompt preserves timestamps and frame boundaries" {
     const a = std.testing.allocator;
     const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 }, false);
@@ -182,7 +191,7 @@ pub fn prepareExpandedPromptEmbeddings(
     );
 }
 
-fn copyMediaPromptRows(
+pub fn copyMediaPromptRows(
     cb: *const ops.ComputeBackend,
     allocator: std.mem.Allocator,
     prompt: ops.CT,
@@ -378,7 +387,7 @@ fn resolveSpecialTokenIds(allocator: std.mem.Allocator, tokenizer: tokenizer_mod
     };
 }
 
-fn singleTokenId(allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, literal: []const u8) !i32 {
+pub fn singleTokenId(allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, literal: []const u8) !i32 {
     const ids = try tokenizer.encode(allocator, literal);
     defer allocator.free(ids);
     if (ids.len != 1) return error.InvalidGemma4ImageToken;

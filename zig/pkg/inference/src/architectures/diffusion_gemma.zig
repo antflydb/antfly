@@ -706,7 +706,7 @@ pub const EncoderLayerCache = struct {
     /// Causal text prefill and finalized text blocks share the encoder weights.
     /// Commit KV only after the output projection succeeds.
     pub fn forwardText(self: *EncoderLayerCache, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, weights: DecoderAttentionWeights, hidden: CT) !CT {
-        const pending = try self.prepareText(cb, allocator, weights, hidden);
+        const pending = try self.prepareText(cb, allocator, weights, hidden, .{});
         errdefer cb.free(pending.output);
         try self.retainJoined(cb, weights.sliding_window, pending.joined, pending.added);
         return pending.output;
@@ -714,14 +714,14 @@ pub const EncoderLayerCache = struct {
 
     const Pending = struct { output: CT, joined: LayerKv, added: usize };
 
-    fn prepareText(self: *const EncoderLayerCache, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, weights: DecoderAttentionWeights, hidden: CT) !Pending {
+    fn prepareText(self: *const EncoderLayerCache, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, weights: DecoderAttentionWeights, hidden: CT, vision: VisionSpans) !Pending {
         const rows = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
         const query = try weights.projectQuery(cb, hidden, self.positions);
         defer cb.free(query);
         const current = try weights.projectKv(cb, hidden, self.positions);
         const joined = try self.joinOwned(cb, current);
         errdefer joined.deinit(cb);
-        const mixed = try attendJoined(cb, query, joined.key, joined.value, .{ .allocator = allocator, .window = weights.sliding_window });
+        const mixed = try attendJoined(cb, query, joined.key, joined.value, .{ .allocator = allocator, .window = weights.sliding_window, .vision = vision });
         defer cb.free(mixed);
         return .{ .output = try projectAttentionOutput(cb, query, mixed, weights.output), .joined = joined, .added = @intCast(rows[0]) };
     }
@@ -794,6 +794,10 @@ pub const Layer = struct {
     }
 
     pub fn forward(self: Layer, cb: *const ops.ComputeBackend, input: CT, cache: *EncoderLayerCache, side: LayerFeedForward.Side, control: ?*const Control) !CT {
+        return self.forwardWithVision(cb, input, cache, side, control, .{});
+    }
+
+    fn forwardWithVision(self: Layer, cb: *const ops.ComputeBackend, input: CT, cache: *EncoderLayerCache, side: LayerFeedForward.Side, control: ?*const Control, vision: VisionSpans) !CT {
         if (control) |c| try c.check();
         const norm = try cb.rmsNorm(input, self.input_norm, self.ffn.width, self.ffn.epsilon);
         defer cb.free(norm);
@@ -804,7 +808,7 @@ pub const Layer = struct {
             defer cb.free(attention);
             return self.afterAttention(cb, input, attention, side, control);
         }
-        const pending = try cache.prepareText(cb, self.ffn.allocator, self.attention, hidden);
+        const pending = try cache.prepareText(cb, self.ffn.allocator, self.attention, hidden, vision);
         defer cb.free(pending.output);
         const output = self.afterAttention(cb, input, pending.output, side, control) catch |err| {
             pending.joined.deinit(cb);
@@ -853,7 +857,45 @@ fn projectAttentionOutput(cb: *const ops.ComputeBackend, query: CT, mixed: CT, o
     return publishBf16(cb, try cb.linearNoBias(flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0])));
 }
 
+pub const VisionPrompt = struct {
+    start_id: i64,
+    soft_id: i64,
+    end_id: i64,
+    rows: @import("../execution/decoder_prefill.zig").ProjectedInputRows,
+
+    fn offsets(self: VisionPrompt, allocator: std.mem.Allocator, ids: []const i64) ![]usize {
+        const starts = try allocator.alloc(usize, self.rows.rows_per_item.len);
+        errdefer allocator.free(starts);
+        var cursor: usize = 0;
+        for (starts, self.rows.rows_per_item) |*offset, count| {
+            if (count == 0) return error.ImagePlaceholderCountMismatch;
+            const begin = std.mem.indexOfScalarPos(i64, ids, cursor, self.soft_id) orelse return error.ImagePlaceholderCountMismatch;
+            if (begin == 0 or count >= ids.len - begin or ids[begin - 1] != self.start_id or ids[begin + count] != self.end_id) return error.ImagePlaceholderCountMismatch;
+            for (ids[begin..][0..count]) |id| if (id != self.soft_id) return error.ImagePlaceholderCountMismatch;
+            offset.* = begin;
+            cursor = begin + count;
+        }
+        if (std.mem.indexOfScalarPos(i64, ids, cursor, self.soft_id) != null) return error.ImagePlaceholderCountMismatch;
+        return starts;
+    }
+};
+
+const VisionSpans = struct {
+    starts: []const usize = &.{},
+    counts: []const usize = &.{},
+
+    fn allowImagePeers(self: VisionSpans, row: []f32, query: usize) void {
+        for (self.starts, self.counts) |start, count| {
+            if (query >= start and query - start < count) {
+                @memset(row[start..][0..count], 0);
+                return;
+            }
+        }
+    }
+};
+
 const CausalTextMask = struct {
+    vision: VisionSpans = .{},
     allocator: std.mem.Allocator,
     window: u32,
 
@@ -868,6 +910,7 @@ const CausalTextMask = struct {
             @memset(row[0..start], -std.math.inf(f32));
             @memset(row[start..end], 0);
             @memset(row[end..], -std.math.inf(f32));
+            self.vision.allowImagePeers(row, end - 1);
         }
         const mask = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(bias, &.{ @intCast(rows), @intCast(keys) }));
         defer cb.free(mask);
@@ -1442,9 +1485,24 @@ pub const TextModel = struct {
     }
 
     pub fn encode(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control) !void {
+        return self.encodePrompt(cb, ids, cache, control, null);
+    }
+
+    pub fn encodePrompt(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control, vision: ?VisionPrompt) !void {
         if (cache.len != self.layers.len or cache.len == 0) return error.InvalidShape;
         var hidden = try self.embed(cb, ids);
         defer cb.free(hidden);
+        const starts = if (vision) |v| try v.offsets(self.allocator, ids) else null;
+        defer if (starts) |owned| self.allocator.free(owned);
+        const spans: VisionSpans = if (vision) |v| blk: {
+            if (cache[0].positions != 0) return error.InvalidShape;
+            try v.rows.validateFor(cb, self.cfg.hidden_size);
+            try @import("gemma4_multimodal.zig").copyMediaPromptRows(cb, self.allocator, hidden, starts.?, v.rows);
+            const rounded = try roundBf16(cb, hidden);
+            cb.free(hidden);
+            hidden = rounded;
+            break :blk .{ .starts = starts.?, .counts = v.rows.rows_per_item };
+        } else .{};
         const next = try self.allocator.alloc(EncoderLayerCache, cache.len);
         defer self.allocator.free(next);
         @memset(next, .{});
@@ -1453,7 +1511,7 @@ pub const TextModel = struct {
             if (previous.positions != cache[0].positions) return error.InvalidCheckpoint;
             pending.positions = previous.positions;
             if (previous.prefix) |p| pending.prefix = try p.suffix(cb, (try p.shape(cb))[1]);
-            const output = try layer.forward(cb, hidden, pending, .encoder, control);
+            const output = try layer.forwardWithVision(cb, hidden, pending, .encoder, control, spans);
             cb.free(hidden);
             hidden = output;
             if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .encoder, i);
@@ -1505,6 +1563,18 @@ fn captureRefinementLayer(cb: *const ops.ComputeBackend, hidden: CT, side: Layer
 }
 
 fn compareFirstTextRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    try compareCheckpointRefinement(cb, fixture, null);
+}
+
+fn compareInvoiceRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var projected = try projectFixtureImage(cb, allocator);
+    defer projected.deinit();
+    // Tokenizer IDs from the pinned Google checkpoint and its chat processor.
+    try compareCheckpointRefinement(cb, fixture, .{ .start_id = 255999, .soft_id = 258880, .end_id = 258882, .rows = projected.promptRows() });
+}
+
+fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u8, vision: ?VisionPrompt) !void {
     const model_path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
     const allocator = std.testing.allocator;
     const gguf = try stores.GgufStore.initAbsolute(allocator, model_path);
@@ -1522,7 +1592,7 @@ fn compareFirstTextRefinement(cb: *const ops.ComputeBackend, fixture: []const u8
     defer prompt.deinit();
     var canvas = try reader.readTensor("canvas_ids");
     defer canvas.deinit();
-    try model.encode(cb, prompt.asInt64(), cache, null);
+    try model.encodePrompt(cb, prompt.asInt64(), cache, null, vision);
     const result = try model.refine(cb, canvas.asInt64(), cache, null, null);
     defer cb.free(result);
     for (cache) |entry| try std.testing.expectEqual(prompt.asInt64().len, entry.positions);
@@ -1652,15 +1722,7 @@ test "DiffusionGemma vision projector matches checkpoint image embeddings" {
 
 fn compareVisionProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
     const allocator = std.testing.allocator;
-    const env = @import("antfly_platform").env;
-    const projector = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.MissingCheckpoint;
-    const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE") orelse return error.MissingCheckpoint;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 << 20));
-    defer allocator.free(bytes);
-    const vision = @import("gemma4_projector.zig");
-    const store = try vision.ProjectorStore.open(allocator, projector);
-    defer store.close();
-    var projected = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{bytes}, .torchvision_bicubic);
+    var projected = try projectFixtureImage(cb, allocator);
     defer projected.deinit();
     var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
     defer reader.deinit();
@@ -1669,4 +1731,67 @@ fn compareVisionProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !
     try std.testing.expectEqual(@as(usize, 1), projected.tokens_per_image.len);
     try std.testing.expectEqualSlices(i64, &.{ @intCast(projected.tokens_per_image[0]), @intCast(projected.hidden_size) }, expected.shape);
     try compareReferenceValues(cb, projected.embeddings, expected.asFloat32(), "image_embeddings", 0.03);
+}
+
+fn projectFixtureImage(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator) !@import("gemma4_projector.zig").ProjectedImages {
+    const env = @import("antfly_platform").env;
+    const projector = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.MissingCheckpoint;
+    const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE") orelse return error.MissingCheckpoint;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 << 20));
+    defer allocator.free(bytes);
+    const vision = @import("gemma4_projector.zig");
+    const store = try vision.ProjectorStore.open(allocator, projector);
+    defer store.close();
+    return vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{bytes}, .torchvision_bicubic);
+}
+
+test "DiffusionGemma image conditioned first refinement" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_IMAGE_FIRST_REFINEMENT") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareInvoiceRefinement);
+}
+
+test "DiffusionGemma keeps image peers inside their own delimited span" {
+    const v: VisionPrompt = .{ .start_id = 1, .soft_id = 2, .end_id = 3, .rows = .{ .rows_per_item = &.{ 2, 3 }, .width = 1, .source = .{ .host = &.{ 0, 0, 0, 0, 0 } } } };
+    const ids = [_]i64{ 0, 1, 2, 2, 3, 1, 2, 2, 2, 3 };
+    const starts = try v.offsets(std.testing.allocator, &ids);
+    defer std.testing.allocator.free(starts);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 6 }, starts);
+    const spans: VisionSpans = .{ .starts = starts, .counts = v.rows.rows_per_item };
+    var mask: [10]f32 = @splat(-1);
+    spans.allowImagePeers(&mask, 6);
+    try std.testing.expectEqualSlices(f32, &.{ -1, -1, -1, -1, -1, -1, 0, 0, 0, -1 }, &mask);
+    spans.allowImagePeers(&mask, 5);
+    try std.testing.expectEqual(@as(f32, -1), mask[5]);
+    try std.testing.expectError(error.ImagePlaceholderCountMismatch, v.offsets(std.testing.allocator, ids[0..8]));
+}
+
+test "DiffusionGemma video projector matches ordered checkpoint frame embeddings" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VIDEO_REFERENCE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareVideoProjection);
+}
+
+fn compareVideoProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const env = @import("antfly_platform").env;
+    const projector = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.MissingCheckpoint;
+    const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_VIDEO_CLIP") orelse return error.MissingCheckpoint;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(256 << 20));
+    defer allocator.free(bytes);
+    const store = try @import("gemma4_projector.zig").ProjectorStore.open(allocator, projector);
+    defer store.close();
+    var video = try @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, bytes);
+    defer video.deinit();
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    var expected = try reader.readTensor("embeddings");
+    defer expected.deinit();
+    var prompt = try reader.readTensor("prompt_ids");
+    defer prompt.deinit();
+    const vision: VisionPrompt = .{ .start_id = 255999, .soft_id = 258884, .end_id = 258882, .rows = video.images.promptRows() };
+    const offsets = try vision.offsets(allocator, prompt.asInt64());
+    defer allocator.free(offsets);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 1_000_000, 2_000_000, 3_000_000 }, video.timestamps_us);
+    const data = try cb.toFloat32(video.images.embeddings, allocator);
+    defer allocator.free(data);
+    try compareReferenceValues(cb, data, expected.asFloat32(), "four_frame_video_embeddings", 0.03);
 }

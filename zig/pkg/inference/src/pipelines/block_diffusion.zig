@@ -235,6 +235,7 @@ pub const TextRequest = struct {
     cb: *const ops.ComputeBackend,
     weights: *const model.TextModel,
     prompt: []const i64,
+    vision: ?model.VisionPrompt = null,
     cache: []model.EncoderLayerCache,
     rng: std.Random.DefaultPrng,
     row_scratch: []f32,
@@ -265,7 +266,7 @@ pub const TextRequest = struct {
     }
 
     pub fn encodePrompt(self: *TextRequest) !void {
-        try self.weights.encode(self.cb, self.prompt, self.cache, self.sink.control);
+        try self.weights.encodePrompt(self.cb, self.prompt, self.cache, self.sink.control, self.vision);
     }
 
     pub fn beginCanvas(self: *TextRequest, canvas: *Tokens) !void {

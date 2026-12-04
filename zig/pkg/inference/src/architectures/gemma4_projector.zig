@@ -1150,6 +1150,18 @@ pub fn imageTensorLayout(file: *const gguf_format.File, width: usize, height: us
     return .{ .geometry = geometry, .hidden = cfg.text_hidden, .patch = cfg.patch_size };
 }
 
+pub fn videoProjectionWorkspace(file: *const gguf_format.File) !usize {
+    var cfg = try parseConfig(file);
+    cfg.max_image_tokens = video_tokens_per_frame;
+    // Hardware decode may have two frame projections in flight.
+    return std.math.mul(usize, 2, try imageScratchBytes(cfg, cfg.maxPatchCount()));
+}
+
+pub fn imageInputGeometry(file: *const gguf_format.File, width: u32, height: u32) !Geometry {
+    const cfg = try parseConfig(file);
+    return targetGeometry(cfg, width, height);
+}
+
 pub fn imageTensorWorkspace(file: *const gguf_format.File, width: usize, height: usize, batch: usize) !usize {
     const layout = try imageTensorLayout(file, width, height, batch);
     const cfg = try parseConfig(file);

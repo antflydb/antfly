@@ -8189,9 +8189,72 @@ fn selectsDiffusionGemma(allocator: std.mem.Allocator, path: []const u8) !bool {
     return std.mem.eql(u8, arch, "diffusion-gemma");
 }
 
+const DiffusionMediaInputs = struct {
+    const Projector = @import("architectures/gemma4_projector.zig");
+    projector: ?*Projector.ProjectorStore = null,
+    bytes: [8][]const u8 = undefined,
+    rows: [8]usize = undefined,
+    count: usize = 0,
+    video: ?[]const u8 = null,
+    video_allowance: usize = 0,
+    host_bytes: usize = 0,
+    backend_bytes: usize = 0,
+    workspace_bytes: usize = 0,
+
+    fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8) !void {
+        self.projector = try Projector.ProjectorStore.open(allocator, path);
+        const store = self.projector.?.gguf;
+        const mapped = store.tensorStore().ggufArtifactBytes() orelse return error.InvalidCheckpoint;
+        self.host_bytes = mapped.len;
+        for (store.parsed.tensors) |tensor| {
+            var bytes: usize = 4;
+            for (tensor.dimensions) |dim| bytes = try std.math.mul(usize, bytes, std.math.cast(usize, dim) orelse return error.InvalidTensorShape);
+            self.backend_bytes = try std.math.add(usize, self.backend_bytes, bytes);
+        }
+        if (video_path) |clip| {
+            const video = @import("pipelines/gemma4_video.zig");
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, clip, allocator, .limited(256 << 20));
+            self.video = bytes;
+            self.video_allowance = try video.promptAllowance(allocator, bytes, .{}, null);
+            self.host_bytes +|= bytes.len;
+            self.workspace_bytes +|= try Projector.videoProjectionWorkspace(&store.parsed);
+        }
+        for (paths) |image_path| {
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
+            self.bytes[self.count] = data;
+            self.count += 1;
+            const info = try @import("pipelines/image.zig").inspectEncodedForInference(data, null);
+            const geometry = try Projector.imageInputGeometry(&store.parsed, @intCast(info.width), @intCast(info.height));
+            self.rows[self.count - 1] = geometry.tokenCount();
+            self.host_bytes +|= data.len +| (@as(usize, info.width) *| info.height *| 4) +| geometry.width *| geometry.height *| 12;
+            self.workspace_bytes +|= try Projector.imageTensorWorkspace(&store.parsed, geometry.width, geometry.height, 1);
+        }
+    }
+
+    fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+        if (self.projector) |projector| projector.close();
+        if (self.video) |bytes| allocator.free(bytes);
+        for (self.bytes[0..self.count]) |bytes| allocator.free(bytes);
+    }
+};
+
+const DiffusionPromptEncoding = struct {
+    limit: usize,
+    add_bos: bool,
+    bos: []const u8,
+
+    fn tokens(self: @This(), allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, prompt: []const u8) ![]i64 {
+        var encoded = try generation.encodeNativeGenerationPrompt(tokenizer, allocator, prompt, self.limit, self.add_bos, self.bos);
+        defer encoded.deinit();
+        const ids = try allocator.alloc(i64, countPromptTokens(encoded.attention_mask));
+        for (ids, encoded.ids[0..ids.len]) |*out, id| out.* = id;
+        return ids;
+    }
+};
+
 fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const pipeline = @import("pipelines/block_diffusion.zig");
-    if (opts.image_count != 0 or opts.video_path != null or opts.audio_count != 0) return error.UnsupportedDiffusionModality;
+    if (opts.audio_count != 0 or (opts.image_count != 0 and opts.video_path != null)) return error.UnsupportedDiffusionModality;
     if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or
         opts.cache_dtype != null or opts.a4b_options_explicit or opts.kernel_jit_options_explicit or
         opts.temperature != 0 or opts.top_p != 0 or opts.top_k != 0 or opts.repetition_penalty != 1) return error.UnsupportedDiffusionOption;
@@ -8215,7 +8278,20 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     var loaded = try loader.loadSelected(allocator, opts.model_dir, &manifest, try loader.select(allocator, opts.model_dir, manifest), .{ .artifacts = construction.artifacts() });
     defer loaded.deinit(allocator);
     const tokenizer = if (loaded.hf) |h| h.tokenizer() else if (loaded.sp) |sp| sp.tokenizer() else return error.NoTokenizerFound;
-    const messages = [_]generation.Message{.{ .role = "user", .content = opts.prompt }};
+    var media_inputs = DiffusionMediaInputs{};
+    defer media_inputs.deinit(allocator);
+    var parts: [9]generation.Message.ContentPart = undefined;
+    if (opts.image_count != 0 or opts.video_path != null) {
+        const projector_path = manifest.gguf_projector_path orelse return error.MissingProjector;
+        try construction.verifyPath(projector_path);
+        try media_inputs.load(allocator, io, opts.image_paths[0..opts.image_count], opts.video_path, projector_path);
+        for (0..media_inputs.count) |i| parts[i] = .{ .image = i };
+        parts[media_inputs.count] = .{ .text = opts.prompt };
+    }
+    // The checkpoint template places the first text token immediately after the video marker.
+    const video_content = if (media_inputs.video != null) try std.mem.concat(allocator, u8, &.{ "<|video|>", opts.prompt }) else null;
+    defer if (video_content) |owned| allocator.free(owned);
+    const messages = [_]generation.Message{.{ .role = "user", .content = video_content orelse opts.prompt, .image_bytes = if (media_inputs.count != 0) media_inputs.bytes[0..media_inputs.count] else null, .content_parts = if (media_inputs.count != 0) parts[0 .. media_inputs.count + 1] else null }};
     const rendered = if (opts.raw_prompt) try allocator.dupe(u8, opts.prompt) else if (opts.no_chat_template) try generation.formatMessages(allocator, &messages) else blk: {
         var template = try generation.ChatTemplate.init(allocator, manifest.chat_template orelse return error.MissingChatTemplate, manifest.bos_token, manifest.eos_token, manifest.unk_token, manifest.pad_token);
         defer template.deinit();
@@ -8230,32 +8306,37 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     const cfg = try @import("architectures/model_definition.zig").diffusionGemmaBackboneFromStore(allocator, store);
     const limit: usize = @intCast(@max(0, opts.max_tokens));
     const aligned_output = std.mem.alignForward(usize, limit, pipeline.canvas_length);
-    var encoded = try generation.encodeNativeGenerationPrompt(tokenizer, allocator, rendered, cfg.max_position_embeddings -| aligned_output, !opts.no_bos and manifest.add_bos_token, manifest.bos_token);
-    defer encoded.deinit();
-    const ids = try allocator.alloc(i64, countPromptTokens(encoded.attention_mask));
+    const expanded = if (media_inputs.count != 0) try @import("architectures/gemma4_multimodal.zig").expandPromptText(allocator, rendered, media_inputs.rows[0..media_inputs.count], &.{}) else null;
+    defer if (expanded) |owned| allocator.free(owned);
+    const encoding = DiffusionPromptEncoding{ .limit = cfg.max_position_embeddings -| aligned_output, .bos = manifest.bos_token, .add_bos = !opts.no_bos and manifest.add_bos_token };
+    const ids = try encoding.tokens(allocator, tokenizer, expanded orelse rendered);
     defer allocator.free(ids);
-    for (ids, encoded.ids[0..ids.len]) |*out, id| out.* = id;
     if (opts.print_chat_template_status) print("chat_template: {s}\n", .{if (opts.raw_prompt or opts.no_chat_template) "disabled" else "applied"});
     if (opts.print_prompt) print("{s}\n", .{rendered});
-    if (opts.print_prompt_token_ids) print("prompt_token_ids: {any}\n", .{ids});
+    if (opts.print_prompt_token_ids and media_inputs.video == null) print("prompt_token_ids: {any}\n", .{ids});
 
-    const plan = try pipeline.estimateTextMemory(store, cfg, ids.len, aligned_output);
+    const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
+    var plan = try pipeline.estimateTextMemory(store, cfg, reserved_prompt, aligned_output);
+    plan.host_weights +|= media_inputs.host_bytes;
+    plan.backend_weights +|= media_inputs.backend_bytes;
+    plan.request.scratch_bytes +|= media_inputs.workspace_bytes;
+    if (media_inputs.projector != null) plan.request.host_metadata_bytes +|= reserved_prompt *| @as(usize, cfg.hidden_size) *| 4;
     if (backend == .cuda) {
         if (comptime build_options.enable_cuda) {
             var compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.init(allocator);
             defer compute.deinit();
             const device = try compute.deviceMemoryInfo();
-            const budget = try admitDiffusionText(plan, opts, device.total_bytes);
+            var budget = try admitDiffusionText(plan, opts, device.total_bytes);
             if (budget.backendTotalBytes() > device.free_bytes) return error.MemoryBudgetExceeded;
-            return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start);
+            return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
         }
     } else if (comptime build_options.enable_metal) {
-        _ = try admitDiffusionText(plan, opts, 0);
+        var budget = try admitDiffusionText(plan, opts, 0);
         var hosted = @import("ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
         defer hosted.lazy_weights.deinit(allocator);
         var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
         defer compute.deinit();
-        return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start);
+        return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
     }
     return error.UnsupportedBackend;
 }
@@ -8279,8 +8360,23 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
     return budget;
 }
 
-fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, ids: []const i64, rendered: []const u8, start: u64) !void {
+fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, initial_ids: []const i64, rendered: []const u8, start: u64, media_inputs: *const DiffusionMediaInputs, encoding: DiffusionPromptEncoding, budget: *runtime.tier.memory.RunBudget) !void {
     const diffusion = @import("pipelines/block_diffusion.zig");
+    var projected = if (media_inputs.count != 0) try DiffusionMediaInputs.Projector.encodeProjectedImagesWithResample(cb, allocator, media_inputs.projector.?, media_inputs.bytes[0..media_inputs.count], .torchvision_bicubic) else null;
+    defer if (projected) |*rows| rows.deinit();
+    var video = if (media_inputs.video) |bytes| try @import("pipelines/gemma4_video.zig").encode(cb, .{ .run_budget = budget, .explicit_scratch_limit = opts.scratch_budget_mb }, allocator, media_inputs.projector, bytes) else null;
+    defer if (video) |*v| v.deinit();
+    const video_ids = if (video) |v| ids: {
+        const prompt = try @import("architectures/gemma4_multimodal.zig").expandDiffusionVideoPrompt(allocator, rendered, v.timestamps_us, v.images.tokens_per_image);
+        defer allocator.free(prompt);
+        break :ids try encoding.tokens(allocator, tokenizer, prompt);
+    } else null;
+    defer if (video_ids) |owned| allocator.free(owned);
+    const ids = video_ids orelse initial_ids;
+    if (video_ids != null) {
+        if (ids.len > initial_ids.len + media_inputs.video_allowance) return error.PromptTooLong;
+        if (opts.print_prompt_token_ids) print("prompt_token_ids: {any}\n", .{ids});
+    }
     const weights = try diffusion.model.TextModel.loadGguf(cb, allocator, store);
     defer weights.deinit(cb);
     const Projection = @import("pipelines/gemma4_channels.zig").Projection;
@@ -8343,6 +8439,17 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     const loaded_at = platform.time.monotonicNs();
     var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish });
     defer request.deinit();
+    if (projected) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, media_inputs.rows[0..media_inputs.count])) return error.ImagePlaceholderCountMismatch;
+    const projected_rows = if (projected) |*rows| rows.promptRows() else if (video) |*v| v.images.promptRows() else null;
+    if (projected_rows) |rows| {
+        const token = @import("architectures/gemma4_multimodal.zig").singleTokenId;
+        request.vision = .{
+            .start_id = try token(allocator, tokenizer, "<|image>"),
+            .soft_id = try token(allocator, tokenizer, if (video != null) "<|video|>" else "<|image|>"),
+            .end_id = try token(allocator, tokenizer, "<image|>"),
+            .rows = rows,
+        };
+    }
     const result = try diffusion.generate(&request, @intCast(@max(0, opts.max_tokens)), if (opts.ignore_eos) &.{} else &stops, .{});
     try sink.write(true);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");

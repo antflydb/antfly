@@ -30,7 +30,7 @@ from transformers.models.diffusion_gemma.modeling_diffusion_gemma import (
 )
 
 
-def capture(checkpoint, image_path, output):
+def load_vision(checkpoint):
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
     config.vision_config._attn_implementation = "eager"
     vision = AutoModel.from_config(config.vision_config).to(torch.bfloat16).eval()
@@ -56,6 +56,11 @@ def capture(checkpoint, image_path, output):
                         state[name.removeprefix(prefix)] = reader.get_tensor(name)
         module.load_state_dict(state, strict=True, assign=True)
 
+    return config, vision, projector
+
+
+def capture(checkpoint, image_path, output):
+    config, vision, projector = load_vision(checkpoint)
     processor = AutoProcessor.from_pretrained(
         checkpoint, local_files_only=True
     ).image_processor
