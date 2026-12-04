@@ -28,11 +28,12 @@ const grid_domain = "antfly-document-unit-fingerprint-v7";
 
 /// Keep the release-line v6 encoding for ordinary units. Units carrying native
 /// tables use the same authenticated v7 representation as main.
-pub const PersistedVersion = enum { v5, v6, v7 };
+pub const PersistedVersion = enum { v5, v6, v7, v9 };
 
 pub fn persistedVersion(fingerprint: []const u8) ?PersistedVersion {
-    inline for (.{ PersistedVersion.v5, PersistedVersion.v6, PersistedVersion.v7 }) |version| {
+    inline for (.{ PersistedVersion.v5, PersistedVersion.v6, PersistedVersion.v7, PersistedVersion.v9 }) |version| {
         const prefix = switch (version) {
+            .v9 => "duf9:",
             .v5 => "duf5:",
             .v6 => "duf6:",
             .v7 => "duf7:",
@@ -46,8 +47,9 @@ pub fn persistedVersion(fingerprint: []const u8) ?PersistedVersion {
 /// digest cannot authenticate newly introduced rendering-policy metadata.
 pub fn matchesPersistedFingerprint(alloc: Allocator, unit: document_extraction.Unit, fingerprint: []const u8) !bool {
     const version = persistedVersion(fingerprint) orelse return false;
+    if ((version == .v9) != (unit.page_review != null)) return false;
     if (version == .v5 and unit.ocr_render_policy != null) return false;
-    if (version != .v7 and unit.tables_json != null) return false;
+    if (version != .v7 and version != .v9 and unit.tables_json != null) return false;
     const computed = try fingerprintForVersionAlloc(alloc, unit, version);
     defer alloc.free(computed);
     return std.mem.eql(u8, fingerprint, computed);
@@ -56,7 +58,7 @@ pub fn matchesPersistedFingerprint(alloc: Allocator, unit: document_extraction.U
 // Adding extraction metadata is a persisted-format change: update the encoder,
 // assign a new stable tag, and bump the fingerprint version deliberately.
 comptime {
-    if (@typeInfo(document_extraction.Unit).@"struct".field_names.len != 38) {
+    if (@typeInfo(document_extraction.Unit).@"struct".field_names.len != 39) {
         @compileError("document_extraction.Unit changed; update and version document_unit_fingerprint");
     }
 }
@@ -100,6 +102,7 @@ const Field = enum(u8) {
     text_blocks = 36,
     ocr_render_policy = 37,
     tables = 38,
+    page_review = 41,
 };
 
 /// Computes the current document-unit fingerprint without constructing an
@@ -108,12 +111,13 @@ const Field = enum(u8) {
 /// a fixed byte order. The result is therefore unambiguous and portable while
 /// retaining one allocation for the returned persisted value.
 pub fn fingerprintAlloc(alloc: Allocator, unit: document_extraction.Unit) ![]u8 {
-    return fingerprintForVersionAlloc(alloc, unit, if (unit.tables_json != null) .v7 else .v6);
+    return fingerprintForVersionAlloc(alloc, unit, if (unit.page_review != null) .v9 else if (unit.tables_json != null) .v7 else .v6);
 }
 
 fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, version: PersistedVersion) ![]u8 {
     var hasher = Sha256.init(.{});
     hashLengthPrefixed(&hasher, switch (version) {
+        .v9 => "antfly-document-unit-fingerprint-v9",
         .v5 => "antfly-document-unit-fingerprint-v5",
         .v6 => "antfly-document-unit-fingerprint-v6",
         .v7 => grid_domain,
@@ -160,16 +164,23 @@ fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, 
     hashTaggedOptionalI32(&hasher, .page_rotation, unit.page_rotation);
     hashTaggedTextRegions(&hasher, unit.text_regions);
     hashTaggedTextBlocks(&hasher, unit.text_blocks);
-    if (version == .v7) hashTaggedOptionalBytes(&hasher, .tables, unit.tables_json);
+    if (version == .v7 or version == .v9) hashTaggedOptionalBytes(&hasher, .tables, unit.tables_json);
     // Transcript timing retains its established tag and remains omitted when
     // absent, while the versioned domain separates this encoding from older units.
     if (unit.transcript_spans.len > 0) hashTaggedTranscriptSpans(&hasher, unit.transcript_spans);
+    if (unit.page_review) |review| {
+        hashTaggedBytes(&hasher, .page_review, review.reviewer);
+        hashTaggedOptionalU64(&hasher, .page_review, review.source_generation);
+        hashTaggedOptionalU32(&hasher, .page_review, review.base_text_bytes);
+        hashTaggedOptionalU32(&hasher, .page_review, review.base_region_count);
+    }
     hashTaggedOptionalU32(&hasher, .char_start, unit.char_start);
     hashTaggedOptionalU32(&hasher, .char_end, unit.char_end);
 
     var digest: [Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     return try prefixedLowerHexAlloc(alloc, switch (version) {
+        .v9 => "duf9:",
         .v5 => "duf5:",
         .v6 => "duf6:",
         .v7 => "duf7:",

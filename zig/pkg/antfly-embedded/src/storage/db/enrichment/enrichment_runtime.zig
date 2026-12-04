@@ -71,6 +71,8 @@ test {
     _ = @import("document_extraction_client.zig");
 }
 const document_unit_fingerprint = @import("document_unit_fingerprint.zig");
+const page_reviews = @import("pdf_page_review.zig");
+const RepairPublication = @import("document_unit_payload.zig").RepairPublication;
 const artifact_ids = @import("../artifact_ids.zig");
 const chunker_mod = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or builtin.is_test or build_options.bench_minimal_deps)
     @import("chunker_stub.zig")
@@ -14185,6 +14187,9 @@ const SharedPdfWindowScheduler = struct {
         // The ordinary precommit path owns force-reprocess and unchanged-source
         // checks. Speculation must not clean replay attempts or skip that path.
         if (self.precommit != null) return false;
+        if (config.accept_page_reviews) if (self.raw_doc) |raw| {
+            if (std.mem.indexOf(u8, raw, "\"antfly_pdf_page_review\"") != null) return false;
+        };
         const alloc = self.runtime.alloc;
         const artifact = requestArtifactName(request);
         const state_key = try assetStateKeyAlloc(alloc, request.doc_key, artifact);
@@ -21693,6 +21698,30 @@ fn skipRuntimeDocumentExtractionByFingerprint(
     return true;
 }
 
+fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication, review: ?page_reviews.Request) !void {
+    var applied = false;
+    const descriptors = try documentExtractionStateUnitDescriptorsAlloc(a, state);
+    defer freeDocumentExtractionUnitDescriptors(a, descriptors);
+    try sink.on_begin(sink.ptr, info);
+    for (descriptors) |descriptor| {
+        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return error.InvalidDocumentExtractionState;
+        defer ref.deinit(a);
+        if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, doc_key) or !std.mem.eql(u8, ref.name, artifact)) return error.InvalidDocumentExtractionState;
+        const bytes = (try storeGetOptionalWithAllocator(runtime, a, descriptor.key, false)) orelse return error.InvalidDocumentExtractionState;
+        defer a.free(bytes);
+        var saved = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = doc_key, .producer = artifact, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint, .repair_publication = repair_publication });
+        defer saved.deinit();
+        if (review) |r| if (saved.unit.page_number == r.page) {
+            if (applied) return error.InvalidDocumentExtractionState;
+            try page_reviews.apply(saved.arena.allocator(), r, &saved.unit);
+            applied = true;
+        };
+        try sink.on_unit(sink.ptr, &saved.unit);
+    }
+    if (review != null and !applied) return error.InvalidDocumentExtractionConfig;
+    try sink.on_end(sink.ptr);
+}
+
 fn processDocumentExtractionAsset(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -21736,7 +21765,10 @@ fn processDocumentExtractionAsset(
     const reprocess = try runtimeDocumentExtractionReprocess(runtime, request.doc_key, artifact_name, request.producer_json, published);
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
-    const force_reprocess = reprocess.pending;
+    var parsed_review = if (config.accept_page_reviews) try page_reviews.pending(runtime.alloc, raw_doc, artifact_name, from_generation) else null;
+    defer if (parsed_review) |*review| review.deinit();
+    const review = if (parsed_review) |parsed| parsed.value.antfly_pdf_page_review else null;
+    const force_reprocess = reprocess.pending or review != null;
 
     // A prior owner may have crashed after spilling finalized units. Scavenge
     // under the current lease epoch before either fingerprint fast path so an
@@ -21803,7 +21835,7 @@ fn processDocumentExtractionAsset(
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, .{});
         if (!isEnrichmentControlError(err) and isRetryableEnrichmentError(err))
             noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, err, null);
-        if (try scope.shouldYield(runtime, err)) return err;
+        if (review != null or try scope.shouldYield(runtime, err)) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -21836,8 +21868,9 @@ fn processDocumentExtractionAsset(
                 // Parking persists the deadline, so install the server hint
                 // before asking the durable scope to schedule this attempt.
                 noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, error.RemoteDocumentFetchFailed, http_error.retry_after_ms);
-                if (try scope.shouldYield(runtime, error.RemoteDocumentFetchFailed)) return error.RemoteDocumentFetchFailed;
+                if (review != null or try scope.shouldYield(runtime, error.RemoteDocumentFetchFailed)) return error.RemoteDocumentFetchFailed;
             }
+            if (review != null) return error.RemoteDocumentFetchFailed;
             const message = try std.fmt.allocPrint(runtime.alloc, "{s}: HTTP {d}", .{ http_error.message, http_error.status });
             defer runtime.alloc.free(message);
             try writeDocumentExtractionFailureManifest(
@@ -21877,6 +21910,7 @@ fn processDocumentExtractionAsset(
     // here, not keep stale output alive under a digest that no longer
     // matches what is actually at the source.
     document_extraction_mod.verifyChecksumDigest(config, &prepared_source.content_sha256) catch |raw_err| {
+        if (review != null) return raw_err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -21931,6 +21965,12 @@ fn processDocumentExtractionAsset(
     const collection_alloc = if (collection_budgeted) |*allocator| allocator.allocator() else runtime.alloc;
 
     const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded.content_type, downloaded.data);
+    const review_matches = if (review) |r| std.mem.eql(u8, r.source_fingerprint, source_fingerprint) and std.mem.eql(u8, r.pdf_sha256, &std.fmt.bytesToHex(prepared_source.content_sha256, .lower)) else false;
+    const repair_publication: ?RepairPublication = if (review_matches) .{ .generation = from_generation, .source_fingerprint = source_fingerprint } else null;
+    if (review_matches) {
+        const pages = (try extraction_completion.repairPageCount(collection_alloc, existing_manifest, source_url, source_fingerprint)) orelse return error.InvalidDocumentExtractionState;
+        if (!try extraction_completion.repairStateMatches(collection_alloc, existing_state, source_fingerprint, pages)) return error.InvalidDocumentExtractionState;
+    }
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
     // future document transform) can exceed the ordinary lease TTL. Keep the
     // current tenure alive through materialization and publication;
@@ -21939,7 +21979,7 @@ fn processDocumentExtractionAsset(
     try extraction_lease_guard.start();
     defer extraction_lease_guard.stop();
     var batch_policy = try requestGeneratedTextBatchPolicy(runtime.alloc, request);
-    if (source_is_pdf) if (runtime.shared_pdf_windows) |shared| {
+    if (source_is_pdf and !review_matches) if (runtime.shared_pdf_windows) |shared| {
         batch_policy.render_items = shared.planWindow(raw_doc, batch_policy.max_items) catch |err| blk: {
             if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
             break :blk batch_policy.max_items;
@@ -21948,7 +21988,7 @@ fn processDocumentExtractionAsset(
     const configured_pdf_decode_limits = config.pdf_decode_limits;
     const configured_pdf_render_inflight_bytes = config.pdf_render_max_inflight_bytes;
     var page_text_spool: ?RuntimePdfPageTextSpool = null;
-    if (source_is_pdf) if (runtime.shared_pdf_windows) |shared| {
+    if (source_is_pdf and !review_matches) if (runtime.shared_pdf_windows) |shared| {
         if (shared.hasPageTextPeer(raw_doc, source_url, config) catch false) page_text_spool = .{
             .scheduler = shared,
             .digest = prepared_source.content_sha256,
@@ -21963,7 +22003,7 @@ fn processDocumentExtractionAsset(
     // at its live size, while each render/provider window owns a short-lived
     // atomic lease below.
     const preparation_cancellation = enrichmentSourceCancellation(runtime);
-    var prepared_pdf_source_lease: ?PreparedDocumentSourceCache.PreparedPdfLease = if (source_is_pdf)
+    var prepared_pdf_source_lease: ?PreparedDocumentSourceCache.PreparedPdfLease = if (source_is_pdf and !review_matches)
         prepared_sources.preparePdf(
             &prepared_source_lease,
             configured_pdf_decode_limits,
@@ -22071,6 +22111,7 @@ fn processDocumentExtractionAsset(
     defer publication_spool.deinit();
 
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
+        .retain_published_units = review_matches,
         .runtime = runtime,
         .alloc = collection_alloc,
         .config = config,
@@ -22100,7 +22141,9 @@ fn processDocumentExtractionAsset(
         .timeout_error = error.PdfInspectionTimeout,
         .owner = preparedSourceOwnerProbe(&inspection_owner),
     };
-    const extraction_result = if (prepared_pdf_source) |source| pdf: {
+    const extraction_result = if (review_matches)
+        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = "pdf" }, collect_ctx.sink(), repair_publication, review)
+    else if (prepared_pdf_source) |source| pdf: {
         prepared_pdf_session = document_extraction_mod.PdfRenderSession.initFromFrozen(
             document_extraction_alloc,
             source,
@@ -22138,7 +22181,7 @@ fn processDocumentExtractionAsset(
             documentExtractionBudgetDenialError(&prepared_sources.budgeted.?)
         else
             raw_err;
-        if (try scope.shouldYield(runtime, err)) return err;
+        if (review_matches or try scope.shouldYield(runtime, err)) return err;
         var failure_message_buffer: [192]u8 = undefined;
         const failure_message = if (err == error.PdfInspectionTimeout)
             std.fmt.bufPrint(&failure_message_buffer, "PDF inspection timed out (page={?d}, budget_ms={d}, wall_elapsed_ms={d})", .{
@@ -22350,6 +22393,8 @@ fn processDocumentExtractionAsset(
 
     const max_window_items = generatedReplayWindowItems();
     var store_ctx = RuntimeDocumentExtractionMaterializeContext{
+        .repair_publication = repair_publication,
+        .prior_units = previous_state.unit_descriptors,
         .runtime = runtime,
         .config = config,
         .source_url = source_url,
@@ -22383,7 +22428,7 @@ fn processDocumentExtractionAsset(
             error.DocumentExtractionWorkingSetTooLarge
         else
             raw_err;
-        if (try scope.shouldYield(runtime, err)) return err;
+        if (review_matches or try scope.shouldYield(runtime, err)) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -28656,6 +28701,7 @@ fn runtimeGeneratedUnitCacheEntryBytes(entry: RuntimeGeneratedUnitCacheEntry) us
 
 fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) usize {
     var total = unit.unit_id.len;
+    if (unit.page_review) |review| total = addUsizeSaturating(total, review.reviewer.len);
     if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
     total = addUsizeSaturating(total, unit.unit_type.len);
     total = addUsizeSaturating(total, unit.text.len);
@@ -28713,9 +28759,12 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     var transcript_spans: []document_extraction_mod.TranscriptSpan = if (unit.transcript_spans.len > 0) try alloc.dupe(document_extraction_mod.TranscriptSpan, unit.transcript_spans) else &.{};
     errdefer if (transcript_spans.len > 0) alloc.free(transcript_spans);
 
+    const page_review = if (unit.page_review) |review| try review.clone(alloc) else null;
+    errdefer if (page_review) |review| alloc.free(review.reviewer);
     const tables_json = try cloneOptionalBytes(alloc, unit.tables_json);
     errdefer if (tables_json) |v| alloc.free(v);
     const cloned = document_extraction_mod.Unit{
+        .page_review = page_review,
         .tables_json = tables_json,
         .unit_id = unit_id.?,
         .unit_type = unit_type.?,
@@ -28842,6 +28891,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     ocr_failure_summaries: std.ArrayListUnmanaged(RuntimeOcrFailureSummary) = .empty,
     pdf_coordinator: ?*RuntimePdfOcrCoordinator = null,
     prepared_pdf_session: ?*const document_extraction_mod.PdfRenderSession = null,
+    retain_published_units: bool = false,
     resolved_char_cursor: usize = 0,
 
     fn sink(self: *@This()) document_extraction_mod.UnitSink {
@@ -28871,7 +28921,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
 
     fn onUnit(ptr: *anyopaque, unit: *document_extraction_mod.Unit) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        const generated_kind = runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
+        const generated_kind = if (self.retain_published_units) null else runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
         if (generated_kind) |kind| {
             if (self.pending_generated_kind != null and self.pending_generated_kind.? != kind) {
                 try self.flushPendingGeneratedText();
@@ -30808,6 +30858,9 @@ fn flushRuntimeKVBatchAndClear(
 }
 
 const RuntimeDocumentExtractionMaterializeContext = struct {
+    repair_publication: ?RepairPublication = null,
+    prior_units: []const DocumentExtractionUnitDescriptor = &.{},
+
     runtime: *EnrichmentRuntime,
     config: document_extraction_mod.Config,
     source_url: []const u8,
@@ -30893,7 +30946,7 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
     }
 
     fn onUnitWithAllocator(self: *@This(), working_alloc: Allocator, unit: *document_extraction_mod.Unit) !void {
-        if (runtimeGeneratedTextNeeded(self.config, self.info.route_type, unit.*)) {
+        if (self.repair_publication == null and runtimeGeneratedTextNeeded(self.config, self.info.route_type, unit.*)) {
             const generated_units = self.generated_units orelse return error.MissingGeneratedUnitCache;
             const cached = generated_units.get(unit.unit_id) orelse return error.MissingGeneratedUnitCache;
             try replaceDocumentExtractionUnitWithClone(self.unit_alloc, unit, cached.*);
@@ -30916,7 +30969,13 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
         const unit_range_id = try documentExtractionRangeIdAlloc(working_alloc, self.unit_range_index);
         defer working_alloc.free(unit_range_id);
         const unit_route = documentExtractionRangeRoute(self.previous_child_ranges, unit_range_id, "unit", self.artifact_name);
-        const payload = try documentUnitPayloadAlloc(
+        const transition: ?@import("document_unit_payload.zig").RepairTransition = if (self.repair_publication) |publication| blk: {
+            if (self.unit_index >= self.prior_units.len) return error.InvalidDocumentExtractionState;
+            const prior = self.prior_units[self.unit_index];
+            if (!std.mem.eql(u8, prior.key, unit_key)) return error.InvalidDocumentExtractionState;
+            break :blk .{ .publication = publication, .parent = prior.fingerprint };
+        } else null;
+        const payload = try @import("document_unit_payload.zig").encodeWithTransitionAlloc(
             working_alloc,
             self.doc_key,
             self.artifact_name,
@@ -30925,6 +30984,7 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
             self.source_url,
             self.info.content_type,
             unit_route,
+            transition,
         );
         defer working_alloc.free(payload);
 

@@ -34,7 +34,31 @@ pub const Route = struct {
         } else return error.InvalidDocumentExtractionManifest;
     }
 };
+/// Publication promotes bounded windows before the manifest. A retry may
+/// therefore encounter a successor of a descriptor from the observed state.
+/// Bind that transition to both fingerprints and the exact source generation.
+pub const RepairPublication = struct {
+    generation: u64,
+    source_fingerprint: []const u8,
+
+    fn transition(self: @This(), parent: []const u8, successor: []const u8) [64]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var generation: [8]u8 = undefined;
+        std.mem.writeInt(u64, &generation, self.generation, .little);
+        hash.update(&generation);
+        hash.update(self.source_fingerprint);
+        hash.update("\x00");
+        hash.update(parent);
+        hash.update("\x00");
+        hash.update(successor);
+        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    }
+};
+
+pub const RepairTransition = struct { publication: RepairPublication, parent: []const u8 };
+
 pub const Identity = struct {
+    repair_publication: ?RepairPublication = null,
     document: []const u8,
     producer: []const u8,
     unit: []const u8,
@@ -130,7 +154,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types, @typeInfo(extraction.Unit).@"struct".field_attrs) |reflected_name, field_type, field_attrs| {
         if (comptime std.mem.eql(u8, reflected_name, "tables_json")) {
             if (object.get("tables")) |tables| if (tables != .null) {
-                if (tables != .array or version != .v7) return error.InvalidDocumentExtractionManifest;
+                if (tables != .array or (version != .v7 and version != .v9)) return error.InvalidDocumentExtractionManifest;
                 unit.tables_json = try std.json.Stringify.valueAlloc(owned, tables, .{});
             };
             continue;
@@ -152,7 +176,12 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     try validateCoordinates(unit);
     try validateFormatMirrors(object, provenance, unit, version);
     if (!try fingerprints.matchesPersistedFingerprint(owned, unit, fingerprint)) return error.InvalidDocumentExtractionManifest;
-    if (expected.fingerprint) |declared| if (!std.mem.eql(u8, fingerprint, declared)) return error.InvalidDocumentExtractionManifest;
+    if (expected.fingerprint) |declared| if (!std.mem.eql(u8, fingerprint, declared)) {
+        const repair = expected.repair_publication orelse return error.InvalidDocumentExtractionManifest;
+        const stamp = try string(object, "_artifact_repair_transition");
+        if (!std.mem.eql(u8, stamp, &repair.transition(declared, fingerprint))) return error.InvalidDocumentExtractionManifest;
+    };
+
     const route: Route = .{
         .range_id = try string(object, "_artifact_range_id"),
         .route_status = try string(object, "_artifact_route_status"),
@@ -181,7 +210,11 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
-            if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
+            if (comptime std.mem.eql(u8, reflected_name, "page_review")) {
+                if (format.get(reflected_name)) |item| {
+                    if (!matches(field_type, unit.page_review, item)) return error.InvalidDocumentExtractionManifest;
+                } else if (unit.page_review != null) return error.InvalidDocumentExtractionManifest;
+            } else if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
                 if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
         }
@@ -215,6 +248,10 @@ fn validateCoordinates(unit: extraction.Unit) !void {
 }
 
 pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit: extraction.Unit, unit_fingerprint: []const u8, source_url: []const u8, content_type: []const u8, route: Route) ![]u8 {
+    return encodeWithTransitionAlloc(alloc, doc_key, artifact_name, unit, unit_fingerprint, source_url, content_type, route, null);
+}
+
+pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit: extraction.Unit, unit_fingerprint: []const u8, source_url: []const u8, content_type: []const u8, route: Route, transition: ?RepairTransition) ![]u8 {
     try route.validate();
     const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
     const confidence = unit.ocr_confidence orelse unit.transcript_confidence;
@@ -245,6 +282,7 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
         .ocr_rendered_width = unit.ocr_rendered_width,
         .ocr_rendered_height = unit.ocr_rendered_height,
         .ocr_rendered_bytes = unit.ocr_rendered_bytes,
+        .page_review = unit.page_review,
         .ocr_failure_stage = unit.ocr_failure_stage,
         .ocr_failure_retryable = unit.ocr_failure_retryable,
         .ocr_trigger_reasons = unit.ocr_trigger_reasons,
@@ -273,6 +311,7 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
             .ocr_rendered_width = unit.ocr_rendered_width,
             .ocr_rendered_height = unit.ocr_rendered_height,
             .ocr_rendered_bytes = unit.ocr_rendered_bytes,
+            .page_review = unit.page_review,
             .ocr_failure_stage = unit.ocr_failure_stage,
             .ocr_failure_retryable = unit.ocr_failure_retryable,
             .ocr_trigger_reasons = unit.ocr_trigger_reasons,
@@ -313,6 +352,7 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
                 .ocr_rendered_width = unit.ocr_rendered_width,
                 .ocr_rendered_height = unit.ocr_rendered_height,
                 .ocr_rendered_bytes = unit.ocr_rendered_bytes,
+                .page_review = unit.page_review,
                 .ocr_failure_stage = unit.ocr_failure_stage,
                 .ocr_failure_retryable = unit.ocr_failure_retryable,
                 .ocr_trigger_reasons = unit.ocr_trigger_reasons,
@@ -332,26 +372,33 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
             },
         },
     };
-    if (unit.tables_json) |raw| {
-        const table_bytes = std.mem.trim(u8, raw, " \t\r\n");
+    if (unit.tables_json != null or transition != null) {
+        const table_bytes = std.mem.trim(u8, unit.tables_json orelse "[]", " \t\r\n");
         if (table_bytes.len == 0 or table_bytes[0] != '[' or !try std.json.validate(alloc, table_bytes)) return error.InvalidDocumentExtractionManifest;
         const WithTables = struct {
             body: @TypeOf(payload),
-            tables: []const u8,
+            tables: ?[]const u8,
+            stamp: ?[64]u8,
             pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
                 try jw.beginObject();
                 inline for (@typeInfo(@TypeOf(self.body)).@"struct".field_names) |field| {
                     try jw.objectField(field);
                     try jw.write(@field(self.body, field));
                 }
-                try jw.objectField("tables");
-                try jw.beginWriteRaw();
-                try jw.writer.writeAll(self.tables);
-                jw.endWriteRaw();
+                if (self.tables) |tables| {
+                    try jw.objectField("tables");
+                    try jw.beginWriteRaw();
+                    try jw.writer.writeAll(tables);
+                    jw.endWriteRaw();
+                }
+                if (self.stamp) |stamp| {
+                    try jw.objectField("_artifact_repair_transition");
+                    try jw.write(&stamp);
+                }
                 try jw.endObject();
             }
         };
-        return std.json.Stringify.valueAlloc(alloc, WithTables{ .body = payload, .tables = table_bytes }, .{});
+        return std.json.Stringify.valueAlloc(alloc, WithTables{ .body = payload, .tables = if (unit.tables_json != null) table_bytes else null, .stamp = if (transition) |t| t.publication.transition(t.parent, unit_fingerprint) else null }, .{});
     }
     return std.json.Stringify.valueAlloc(alloc, payload, .{});
 }
