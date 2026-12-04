@@ -62,7 +62,7 @@ def token_lines(log):
     log = re.sub(r"\b\d+\.\d+\.\d+\.\d+ ", "", log)
     log = re.sub(r"\b[IWE] ", "", log)
     log = re.sub(
-        r"(?:qualify chunk=|qualify sampled=|mtmd batch encoding done|encoding mtmd batch)[^\n]*",
+        r"(?:qualify chunk=|qualify sampled=|qualify prompt_us=|qualify language_sync_us=|mtmd batch encoding done|encoding mtmd batch)[^\n]*",
         "",
         log,
     )
@@ -101,6 +101,20 @@ def llama_receipt(log, modality):
     generated = token_lines(generation)
     if len(generated) != int(sampled[1]):
         raise ValueError("llama.cpp sampled count disagrees with generated token IDs")
+    stages = re.search(
+        r"qualify prompt_us=(\d+) vision_us=(\d+) prompt_eval_ms=([\d.]+) prompt_eval_tokens=(\d+)",
+        log,
+    )
+    stage_timings = {}
+    if stages:
+        stage_timings = dict(
+            prompt_to_sample_us=int(stages[1]),
+            vision_encode_us=int(stages[2]),
+            prompt_eval_ms=float(stages[3]),
+            prompt_eval_tokens=int(stages[4]),
+        )
+    if language := re.search(r"qualify language_sync_us=(\d+)", log):
+        stage_timings["language_sync_us"] = int(language[1])
     return dict(
         tokens=len(generated),
         first_token_id=generated[0] if generated else None,
@@ -109,6 +123,7 @@ def llama_receipt(log, modality):
         prompt_sha256=digest,
         first_sample_us=int(sampled[2]),
         decode_us=int(sampled[3]),
+        **stage_timings,
     )
 
 
@@ -243,7 +258,10 @@ def run_visible(cmd, logfile, diagnostic, env, kind):
     # A Metal diagnostic is sometimes emitted immediately after the first
     # token. Its newline and the next generated word can arrive much later.
     next_word = b"invoice" if kind == "image" else b"video"
-    pattern = rb"(?m)^The(?= " + next_word + rb"|metal_[a-z])"
+    diagnostic_start = rb"metal_[a-z]|\+\d{4}-\d{2}-\d{2}T[0-9:]+Z (?:info|warn|err) "
+    pattern = (
+        rb"(?m)^The(?= " + next_word + rb"|(?P<diagnostic>" + diagnostic_start + rb"))"
+    )
     matches = []
     for channel, path in enumerate((logfile, diagnostic)):
         match = re.search(pattern, path.read_bytes())
@@ -254,7 +272,11 @@ def run_visible(cmd, logfile, diagnostic, env, kind):
                 dict(
                     first_visible_s=received / 1e9,
                     first_visible_stream=("stdout", "stderr")[channel],
-                    answer_bytes_in_first_read=end - match.start(),
+                    answer_bytes_in_first_read=(
+                        len(match.group())
+                        if match.group("diagnostic")
+                        else end - match.start()
+                    ),
                 )
             )
     if len(matches) != 1:
