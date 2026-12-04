@@ -110,14 +110,20 @@ The native layer now selects eight experts per token from its checkpoint router 
 
 ### Routed branch precision with fixed reference routes
 
-Glowworm replayed the experts for sliding layer 0 and full-attention layer 5 using the Transformers fixture residual, expert IDs and scaled routing weights. Both GGUF variants used the same PyTorch CUDA BF16 computation and checkpoint pre/post RMS norms. The expert-only Q4_0 weights were unpacked before the BF16 projections. Each 11-position encoder case activated 40 distinct experts. The 256-position decoder activated 71 experts in layer 0 and 65 in layer 5. [Per-layer errors and cosine similarities](diffusiongemma-expert-quantization.csv)
+Glowworm replayed the experts for sliding layer 0 and full-attention layer 5 using the Transformers fixture residual, expert IDs and scaled routing weights. All four weight variants used the same PyTorch CUDA BF16 computation and checkpoint pre/post RMS norms. Quantized expert weights were unpacked before the BF16 projections. Each 11-position encoder case activated 40 distinct experts. The 256-position decoder activated 71 experts in layer 0 and 65 in layer 5. [Per-layer errors and cosine similarities](diffusiongemma-expert-quantization.csv)
 
 | Routed output relative L2 vs Transformers | Encoder layer 0 | Encoder layer 5 | Decoder layer 0 | Decoder layer 5 |
 |---|---:|---:|---:|---:|
 | BF16 GGUF | 0.00440 | 0.00423 | 0.00420 | 0.00419 |
 | Expert-only Q4_0 GGUF | 0.06704 | 0.07677 | 0.04353 | 0.04480 |
+| Q8_0 experts | 0.00660 | 0.00735 | 0.00539 | 0.00532 |
+| Q6_K gate/up and Q8_0 down | 0.01093 | 0.01291 | 0.00752 | 0.00811 |
 
 These differences arise with identical routing decisions and measure one branch before the shared FFN and residual addition. The BF16 replay provides a layer-level reference for native execution. Whole-model output quality still requires qualification.
+
+The two-layer Q6_K fixture uses Q8_0 for the down projection because its reduction width of 704 does not fit a 256-element Q6_K block. On the native CUDA complete-layer test, Q8_0 encoder and decoder relative errors were 0.014361 and 0.018407 at layer 0, and 0.004960 and 0.020231 at layer 5. For the mixed Q6_K/Q8_0 fixture the corresponding values were 0.014770, 0.018418, 0.005517 and 0.020366. Both complete-layer tests passed.
+
+The full expert-only Q8_0 text GGUF on Glowworm is 29,130,224,896 bytes with SHA-256 `e966d83b48e23c7daeb52905f9eed5710a939ec6baf7db5070a2234d3d270b20`. Verification against the BF16 source found all 692 tensor names and dimensions intact, all 60 expert tensors in Q8_0, and the remaining 632 payloads byte-identical.
 
 ### Native complete encoder and decoder layers
 
