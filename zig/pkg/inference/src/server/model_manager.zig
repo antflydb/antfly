@@ -170,6 +170,16 @@ test "Qwen3-VL projectors are paired only with Qwen3-VL decoders" {
     try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_image, qwen));
 }
 
+test "DiffusionGemma GGUF and config architectures accept the vision projector" {
+    for ([_][]const u8{ "diffusion-gemma", "diffusion_gemma" }) |name| {
+        const decoder = ProjectorDecoderContract{ .family = backend_compatibility.projectorDecoderFamilyForArchitecture(name) };
+        try std.testing.expect(projectorMatchesDecoder(.clip_gemma4_image, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_audio, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_image_audio, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_qwen3vl_image, decoder));
+    }
+}
+
 const validateNativeCompanionsForBackend = backend_compatibility.validateNativeCompanionsForBackend;
 
 const validateClipclapBundleForBackend = backend_compatibility.validateClipclapBundleForBackend;

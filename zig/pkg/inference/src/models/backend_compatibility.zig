@@ -113,6 +113,7 @@ pub const NativeCompanion = struct {
 };
 
 pub const ProjectorDecoderFamily = enum {
+    diffusion_gemma,
     gemma3,
     gemma4,
     qwen3vl,
@@ -129,6 +130,7 @@ pub const ProjectorDecoderContract = struct {
 };
 
 pub fn projectorDecoderFamilyForArchitecture(architecture: []const u8) ProjectorDecoderFamily {
+    if (std.mem.eql(u8, architecture, "diffusion-gemma") or std.mem.eql(u8, architecture, "diffusion_gemma")) return .diffusion_gemma;
     if (std.mem.eql(u8, architecture, "inkling2_loop")) return .inkling2;
     if (std.mem.eql(u8, architecture, "gemma3")) return .gemma3;
     if (std.mem.eql(u8, architecture, "qwen3_vl") or
@@ -149,7 +151,7 @@ pub fn projectorMatchesDecoder(
         .antfly_gemma3 => decoder.family == .gemma3,
         .clip_qwen3vl_image => decoder.family == .qwen3vl,
         .clip_inkling2v_image => decoder.family == .inkling2,
-        .clip_gemma4_image,
+        .clip_gemma4_image => decoder.family == .gemma4 or decoder.family == .diffusion_gemma,
         .clip_gemma4_audio,
         .clip_gemma4_image_audio,
         => decoder.family == .gemma4,
