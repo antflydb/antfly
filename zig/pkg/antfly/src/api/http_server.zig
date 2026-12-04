@@ -3948,10 +3948,12 @@ const MetadataMutationRetryPolicy = struct {
     max_attempts: ?usize = null,
 
     fn shouldRetry(self: @This(), err: anyerror, elapsed_ns: u64, attempt_count: usize) bool {
-        if (self.max_attempts) |max_attempts| {
-            if (attempt_count >= max_attempts) return false;
-        }
-        return shouldRetryMetadataMutation(err, elapsed_ns, self.timeout_ns);
+        return self.withinBudget(elapsed_ns, attempt_count) and metadata_authority.isMutationNotAdmittedError(err);
+    }
+
+    fn withinBudget(self: @This(), elapsed_ns: u64, attempt_count: usize) bool {
+        if (self.max_attempts) |limit| if (attempt_count >= limit) return false;
+        return elapsed_ns < self.timeout_ns;
     }
 };
 
@@ -13257,6 +13259,10 @@ pub const ApiHttpServer = struct {
         attempt_count: usize,
     ) bool {
         return self.metadata_mutation_retry_policy.shouldRetry(err, elapsed_ns, attempt_count);
+    }
+
+    pub fn withinMetadataMutationRetryBudget(self: *const ApiHttpServer, elapsed_ns: u64, attempts: usize) bool {
+        return self.metadata_mutation_retry_policy.withinBudget(elapsed_ns, attempts);
     }
 
     pub fn metadataMutationRetryPollNs(self: *const ApiHttpServer) u64 {
@@ -37413,7 +37419,7 @@ fn metadataAccessFailure(err: anyerror) error{ NotLeader, InternalFailure } {
 }
 
 pub fn shouldRetryMetadataMutation(err: anyerror, elapsed_ns: u64, timeout_ns: u64) bool {
-    return elapsed_ns < timeout_ns and metadata_authority.isMutationNotAdmittedError(err);
+    return (MetadataMutationRetryPolicy{ .timeout_ns = timeout_ns }).shouldRetry(err, elapsed_ns, 1);
 }
 
 fn isTransientMetadataObservationError(err: anyerror) bool {

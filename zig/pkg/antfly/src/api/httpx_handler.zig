@@ -11434,7 +11434,16 @@ pub const AntflyApiHandler = struct {
                 error.TableTopologyProtocolUpgradeRequired => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata cluster upgrade in progress; retry later");
                 },
-                error.CatalogOccupancyNotReady => return metadataMutationNotAdmittedTextResponse(ctx, "catalog index names are being published; retry later"),
+                error.CatalogOccupancyNotReady => {
+                    // CREATE preflight observed an unpublished index-name directory.
+                    // No mutation has been admitted, so it can wait for publication.
+                    const elapsed_ns = platform_time.monotonicNs() -| metadata_create_start_ns;
+                    if (self.api_server.withinMetadataMutationRetryBudget(elapsed_ns, metadata_create_attempts)) {
+                        sleepNs(self.api_server.metadataMutationRetryPollNs());
+                        continue;
+                    }
+                    return metadataMutationNotAdmittedTextResponse(ctx, "catalog index names are being published; retry later");
+                },
                 error.RaftMutationDeadlineExceeded => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata mutation deadline exceeded before admission; retry later");
                 },
