@@ -824,8 +824,8 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     snapshot_hash.final(&snapshot_digest);
     const snapshot_token = std.fmt.bytesToHex(snapshot_digest, .lower);
     if (req.remote_snapshot) |expected| {
-        if (prepared.retained == null and prepared.serving_token == null and !std.mem.eql(u8, expected, &snapshot_token)) return error.CatalogGenerationChanged;
-    } else if (req.search_after.len != 0 or req.search_before.len != 0) return error.CatalogGenerationChanged;
+        if (prepared.retained == null and prepared.serving_token == null and !std.mem.eql(u8, expected, &snapshot_token)) return error.RetainedQuerySnapshotUnavailable;
+    } else if (req.search_after.len != 0 or req.search_before.len != 0) return error.RetainedQuerySnapshotUnavailable;
     const navigation_api = @import("lake_source_navigation.zig");
     var navigation_pin: ?@import("lake_index_decoded_metadata.zig").Owned(navigation_api.Root) = null;
     defer if (navigation_pin) |pin| pin.release();
