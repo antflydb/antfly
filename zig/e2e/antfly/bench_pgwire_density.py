@@ -302,13 +302,20 @@ def measure(server, args, report):
                 expiring.execute("BEGIN")
             _wait_for_pool(server, expired_idle_transaction_total=1)
             held.close()
+        disconnect_started = time.perf_counter()
         close_clients(active + idle)
+        report["disconnect_to_eof_ms"] = 1000 * (
+            time.perf_counter() - disconnect_started
+        )
     _wait_for_pool(
         server,
         connected_clients=0,
         transaction_slots_in_use=0,
         session_bytes=0,
         retained_bytes=0,
+    )
+    report["disconnect_to_zero_snapshot_ms"] = 1000 * (
+        time.perf_counter() - disconnect_started
     )
     report["pool_after_disconnect"] = pool_metrics(server)
     time.sleep(args.recovery_seconds)
