@@ -39236,15 +39236,24 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
     const a = std.testing.allocator;
     var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
     defer manager.deinit(a);
-    // This resolver uses the persistent writer, analysis settings, and revisions.
-    var entry: index_manager_mod.IndexManager.TextIndex = undefined;
-    entry.instance_id = 1;
-    entry.projection_revision = 1;
-    entry.text_analysis = .{};
-    entry.runtime_schema = null;
-    entry.persistent.writer = try index_mod.IndexWriter.init(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/ordinal-membership", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var mutex = std.atomic.Mutex.unlocked;
+    var entry: index_manager_mod.IndexManager.TextIndex = .{
+        .instance_id = 1,
+        .io = std.testing.io,
+        .apply_mutex = &mutex,
+        .config = .{ .name = "ft", .kind = .full_text, .config_json = "{}" },
+        .chunk_name = null,
+        .text_analysis = .{},
+        .runtime_schema = null,
+        .rebuild_root_path = "",
+        .persistent = try persistent_mod.PersistentIndex.open(a, .{ .path = path.ptr, .main_backend = .lsm_memory }),
+    };
+    defer entry.persistent.close();
     const writer = &entry.persistent.writer;
-    defer writer.deinit();
     writer.attachResourceManager(&manager);
     var seg = segment_mod.SegmentWriter.init(a);
     defer seg.deinit();
