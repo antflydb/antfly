@@ -11434,6 +11434,7 @@ pub const AntflyApiHandler = struct {
                 error.TableTopologyProtocolUpgradeRequired => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata cluster upgrade in progress; retry later");
                 },
+                error.CatalogOccupancyNotReady => return metadataMutationNotAdmittedTextResponse(ctx, "catalog index names are being published; retry later"),
                 error.RaftMutationDeadlineExceeded => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata mutation deadline exceeded before admission; retry later");
                 },

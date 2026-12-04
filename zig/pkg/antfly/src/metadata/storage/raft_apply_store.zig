@@ -8871,7 +8871,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 2, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
                 try store.applyStandaloneCommand(group, .{ .register_store = current });
                 if (authority == .raft) try store.applyStandaloneCommand(group, .{ .upsert_replica_intent = .{ .expected_metadata_version = null, .expected_version_fence = 0, .expected_target_drain_requested = false, .replacement = placement } });
-                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.index_publication_head_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
+                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.index_delivery_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
                 defer a.free(activation);
                 try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
                 try adoptRelationWriterForTest(&store, a, group);
@@ -30886,6 +30886,7 @@ pub const RaftApplyStore = struct {
         try self.validateGeneratedConstraintNamesTxn(a, &txn, group_id, command, meta);
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = &txn, .group_id = group_id, .meta = meta } };
         try validateCatalogTopology(command);
+        try self.validateCreateIndexNamesTxn(reader, command);
         try validateSqlDropNameMutation(reader, command);
         if (command.topology) |topology| switch (topology) {
             .create => |create| {
@@ -31788,21 +31789,9 @@ pub const RaftApplyStore = struct {
             else => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
         };
         defer delta.deinit(a);
-        // Reserve a definite name rejection in the command journal before
-        // topology or catalog writes can make the result ambiguous.
-        if (command.topology) |topology| if (topology == .create) {
-            const upgraded = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_initial_create_version) catch |err| switch (err) {
-                error.TableTopologyProtocolUpgradeRequired => null,
-                else => return err,
-            };
-            if (upgraded != null) {
-                const namespace = try reader.view.namespaceFor(command.mutation.database, command.mutation.namespace);
-                const empty: metadata.TableRecord = .{ .table_id = topology.create.table.table_id, .name = topology.create.table.name, .schema_json = "{}" };
-                self.validateAddedIndexNamesTxn(txn, group_id, namespace.id, empty, topology.create.table) catch |err| switch (err) {
-                    error.SqlIndexAlreadyExists, error.CatalogOccupancyNotReady, error.InvalidCatalogMutation => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
-                    else => return err,
-                };
-            }
+        self.validateCreateIndexNamesTxn(reader, command) catch |err| switch (err) {
+            error.SqlIndexAlreadyExists, error.CatalogOccupancyNotReady, error.InvalidCatalogMutation => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
+            else => return err,
         };
         @import("../../system_catalog/trigger_restore_leases.zig").requireUnleasedDelta(txn, group_id, delta) catch |failure| return sql_catalog_mutations.Outcome.fromError(failure) orelse return failure;
         const temporary_source = self.prepareTemporaryNamespaceSourceTxn(a, txn, group_id, command, delta) catch |err| switch (err) {
@@ -45733,6 +45722,22 @@ pub const RaftApplyStore = struct {
         defer scope.deinit();
         var live = (try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(txn, group)) orelse return error.CatalogOccupancyNotReady;
         for (renames) |rename| if (rename.kind == .index and try live.getEntry(.{ .namespace_id = scope.namespace_id, .name = rename.to }) != null) return error.CatalogGenerationChanged;
+    }
+
+    /// Both proposal preflight and ordered apply must check the same namespace.
+    /// Preflight can report an unpublished occupancy index before submission.
+    fn validateCreateIndexNamesTxn(self: *RaftApplyStore, reader: CatalogReader, command: SystemCatalogCommand) !void {
+        const topology = command.topology orelse return;
+        if (topology != .create) return;
+        const view = reader.view;
+        _ = self.requireTopologyActivationTxn(view.txn, view.group_id, topology_protocol.fenced_initial_create_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return,
+            else => return err,
+        };
+        const namespace = try view.namespaceFor(command.mutation.database, command.mutation.namespace);
+        const table = topology.create.table;
+        const empty: metadata.TableRecord = .{ .table_id = table.table_id, .name = table.name, .schema_json = "{}" };
+        try self.validateAddedIndexNamesTxn(view.txn, view.group_id, namespace.id, empty, table);
     }
 
     /// SQL index creation retains its online build path. Its guarded schema
