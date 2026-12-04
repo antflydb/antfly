@@ -214,7 +214,7 @@ def run(binary, output):
     return report
 
 
-def recognize(binary, output, tessdata):
+def recognize(binary, output, tessdata, reference_images=None):
     # Score what the reference can actually read in Antfly's rendered pixels.
     import tesserocr
     from PIL import Image
@@ -243,15 +243,21 @@ def recognize(binary, output, tessdata):
                 check=True,
                 timeout=60,
             )
-            with Image.open(output / (case + "-auto.png")) as image:
-                api.SetImage(image)
-                text = api.GetUTF8Text()
-            assert "1042.75" in text and (BODY in text) == (case != "decoration"), (
-                case,
-                text,
-            )
-            results[case] = text
-            api.Clear()
+            images = {"antfly": output / (case + "-auto.png")}
+            if reference_images is not None:
+                images["pdfbox"] = reference_images[case]
+            results[case] = {}
+            for engine, path in images.items():
+                with Image.open(path) as image:
+                    api.SetImage(image)
+                    text = api.GetUTF8Text()
+                assert "1042.75" in text and (BODY in text) == (case != "decoration"), (
+                    case,
+                    engine,
+                    text,
+                )
+                results[case][engine] = text
+                api.Clear()
     return results
 
 

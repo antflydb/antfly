@@ -61,6 +61,8 @@ The optional Apache runner checks version-pinned JAR hashes and runs only genera
 uv run --python 3.12 --with Pillow==13.0.0 python scripts/bench/pdf/compare_apache_pages.py zig/zig-out/bin/lib-pdf-bench /tmp/antfly-apache-pages --pdfbox /path/to/pdfbox-app-3.0.5.jar --tika /path/to/tika-app-3.2.3.jar
 ```
 
+For a paired render comparison, add the pypdf and tesserocr dependencies above and pass the same `--tessdata` directory to the Apache runner. It renders the same page with Antfly and PDFBox at 150 DPI and scores the recognized text on each image. On the mixed and hidden-text fixtures, both renderers preserved the line “Orchard delivery 391.62” and the native 1042.75. The decorative plate produced no extra text in either rendering.
+
 All three tools passed the reviewed assertions on classic, stream, hybrid and incremental xrefs, a three-page document, a mixed scanned page, and a tagged page with a loose footnote. The report retains each engine's original text. Assertions normalize whitespace only.
 
 The public API and grep test publishes a three-page PDF with an invalid middle content stream. A match on the last page must cite page three. An absent term must return exit 2 with complete scanning and partial coverage. Correcting the source under the same key restores the middle match, preserves the three page IDs, and makes an absent term a complete no-match with exit 1. Run the tests against locally built binaries.

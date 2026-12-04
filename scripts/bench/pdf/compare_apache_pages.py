@@ -36,7 +36,7 @@ CONFIG = """<properties><parsers>
 </parsers></properties>"""
 
 
-def compare(java, binary, jars, out):
+def compare(java, binary, jars, out, tessdata=None):
     for name, jar in jars.items():
         with jar.open("rb") as stream:
             if hashlib.file_digest(stream, "sha512").hexdigest() != PINS[name]:
@@ -128,7 +128,7 @@ def compare(java, binary, jars, out):
             }
     with binary.open("rb") as stream:
         native_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    return {
+    result = {
         "tools": {
             "antfly_sha256": native_hash,
             "pdfbox": "3.0.5",
@@ -138,11 +138,39 @@ def compare(java, binary, jars, out):
         "cases": report,
     }
 
+    if tessdata is not None:
+        from qualify_pages import recognize
+
+        images = {}
+        for case in ("mixed", "hidden", "decoration"):
+            path = out / (case + ".pdf")
+            path.write_bytes(mixed_page(case))
+            prefix = out / ("pdfbox-" + case)
+            invoke(
+                case,
+                "pdfbox",
+                "render",
+                "-page=1",
+                "-dpi=150",
+                "-format=png",
+                "-color=RGB",
+                f"-prefix={prefix}",
+                f"-i={path}",
+            )
+            images[case] = out / (prefix.name + "-1.png")
+        result["recognized"] = recognize(binary, out, tessdata, images)
+    return result
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--tessdata",
+        type=Path,
+        help="compare recognition on Antfly and PDFBox 150-DPI rasters",
+    )
     parser.add_argument("--java", default="java")
     for name in PINS:
         parser.add_argument("--" + name, type=Path, required=True)
@@ -152,6 +180,7 @@ if __name__ == "__main__":
         args.binary.resolve(),
         {n: getattr(args, n) for n in PINS},
         args.output.resolve(),
+        args.tessdata,
     )
     print(json.dumps(result, indent=2))
     raise SystemExit(
