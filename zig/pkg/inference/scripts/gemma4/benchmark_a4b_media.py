@@ -17,11 +17,13 @@
 """Compare native A4B and the pinned, instrumented llama.cpp multimodal CLI."""
 
 import argparse
+import bisect
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import struct
 import subprocess
@@ -101,6 +103,7 @@ def llama_receipt(log, modality):
         raise ValueError("llama.cpp sampled count disagrees with generated token IDs")
     return dict(
         tokens=len(generated),
+        first_token_id=generated[0] if generated else None,
         output_sha256=token_digest(generated),
         prompt_positions=len(expanded),
         prompt_sha256=digest,
@@ -205,6 +208,62 @@ def warm_model_files(args):
                 pass
 
 
+def run_visible(cmd, logfile, diagnostic, env, kind):
+    # These frozen prompts both start with token 818, rendered as "The".
+    # Measure at the receiving pipe so buffering and model startup are included.
+    ends = [[], []]
+    with (
+        selectors.DefaultSelector() as poller,
+        logfile.open("wb") as out,
+        diagnostic.open("wb") as err,
+    ):
+        files = [out, err]
+        start = time.monotonic_ns()
+        with subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0
+        ) as proc:
+            for channel, pipe in enumerate((proc.stdout, proc.stderr)):
+                poller.register(pipe, selectors.EVENT_READ, channel)
+            while poller.get_map():
+                for key, _ in poller.select():
+                    data = os.read(key.fd, 65536)
+                    at = time.monotonic_ns() - start
+                    if data:
+                        file = files[key.data]
+                        file.write(data)
+                        ends[key.data].append((file.tell(), at))
+                    else:
+                        poller.unregister(key.fileobj)
+                        key.fileobj.close()
+            status = proc.wait()
+            elapsed = (time.monotonic_ns() - start) / 1e9
+    if status:
+        raise subprocess.CalledProcessError(status, cmd)
+
+    # A Metal diagnostic is sometimes emitted immediately after the first
+    # token. Its newline and the next generated word can arrive much later.
+    next_word = b"invoice" if kind == "image" else b"video"
+    pattern = rb"(?m)^The(?= " + next_word + rb"|metal_[a-z])"
+    matches = []
+    for channel, path in enumerate((logfile, diagnostic)):
+        match = re.search(pattern, path.read_bytes())
+        if match:
+            index = bisect.bisect_left(ends[channel], (match.end(), 0))
+            end, received = ends[channel][index]
+            matches.append(
+                dict(
+                    first_visible_s=received / 1e9,
+                    first_visible_stream=("stdout", "stderr")[channel],
+                    answer_bytes_in_first_read=end - match.start(),
+                )
+            )
+    if len(matches) != 1:
+        raise ValueError(
+            f"{kind} first visible token could not be located on a unique stream"
+        )
+    return elapsed, matches[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("antfly", "llama", "decoder", "projector", "image", "video", "output"):
@@ -231,6 +290,11 @@ def main():
         "--resume",
         action="store_true",
         help="Reuse completed launches with matching commands and settings",
+    )
+    parser.add_argument(
+        "--first-visible-token",
+        action="store_true",
+        help="Stream the native answer and time delivery of the first rendered token on either pipe",
     )
     args = parser.parse_args()
     if args.llama_gpu_layers is not None and args.llama_gpu_layers < 0:
@@ -260,10 +324,14 @@ def main():
                         case = f"{kind}-{n}-{rep}-{engine}"
                         timing = args.output / (case + ".json")
                         cmd = command(args, engine, kind, n, timing)
+                        if args.first_visible_token and engine == "antfly":
+                            cmd.append("--stream")
                         if case in completed:
                             record = completed[case]
                             if (
-                                record["cmd"] != cmd
+                                ("first_visible_s" in record)
+                                != args.first_visible_token
+                                or record["cmd"] != cmd
                                 or record["warm_files"] != args.warm_files
                                 or record["tokens"] != n
                             ):
@@ -277,16 +345,22 @@ def main():
                         # Keep sampled IDs on stderr separate from rendered text.
                         # llama.cpp flushes its logging thread independently.
                         diagnostic = args.output / (case + ".stderr")
-                        with logfile.open("w") as out, diagnostic.open("w") as err:
-                            start = time.monotonic()
-                            run = subprocess.run(
-                                cmd,
-                                stdout=out,
-                                stderr=err if engine == "llama" else out,
-                                env=env,
+                        visibility = {}
+                        if args.first_visible_token:
+                            elapsed, visibility = run_visible(
+                                cmd, logfile, diagnostic, env, kind
                             )
-                            elapsed = time.monotonic() - start
-                        run.check_returncode()
+                        else:
+                            with logfile.open("w") as out, diagnostic.open("w") as err:
+                                start = time.monotonic()
+                                run = subprocess.run(
+                                    cmd,
+                                    stdout=out,
+                                    stderr=err if engine == "llama" else out,
+                                    env=env,
+                                )
+                                elapsed = time.monotonic() - start
+                            run.check_returncode()
                         log = logfile.read_text(errors="replace")
                         if engine == "llama":
                             metrics = llama_receipt(
@@ -296,9 +370,17 @@ def main():
                             data = json.loads(timing.read_text())
                             metrics = dict(
                                 tokens=len(data["token_ids"]),
+                                first_token_id=next(iter(data["token_ids"]), None),
                                 timing_ms=data["timing_ms"],
                                 output_sha256=token_digest(data["token_ids"]),
                             )
+                        if visibility:
+                            if metrics["first_token_id"] != 818:
+                                raise ValueError(
+                                    f"{case} first rendered word disagrees with generated token"
+                                )
+                            if visibility["first_visible_stream"] == "stderr":
+                                log = diagnostic.read_text(errors="replace")
                         if metrics["tokens"] != n or (
                             kind == "image" and "12345" not in log
                         ):
@@ -313,6 +395,7 @@ def main():
                             warm_files=args.warm_files,
                             cmd=cmd,
                             **metrics,
+                            **visibility,
                         )
                         print(json.dumps(row), file=records, flush=True)
                         print(case, round(elapsed, 3), flush=True)
