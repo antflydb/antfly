@@ -35,6 +35,7 @@ import requests
 import conftest as harness
 from bench_descriptor_pressure import descriptor_reader, distribution
 from test_grep_indexed import logical_process_reader
+from test_pgwire_transactions import _wait_for_pool
 
 
 def thread_count(pid):
@@ -118,6 +119,12 @@ def measure(server, args):
                 for client in idle:
                     if client.execute("SELECT 1").fetchone() != (1,):
                         raise RuntimeError("idle client lost its session")
+        _wait_for_pool(
+            server,
+            connected_clients=len(active) + len(idle),
+            transaction_slots_in_use=0,
+        )
+    _wait_for_pool(server, connected_clients=0, transaction_slots_in_use=0)
     time.sleep(args.recovery_seconds)
     report["after_disconnect"] = sample()
     return report

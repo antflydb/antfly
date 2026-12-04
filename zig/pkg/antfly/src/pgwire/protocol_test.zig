@@ -3270,6 +3270,16 @@ test "pgwire shared deadlines expire incomplete startups while an authenticated 
     for (stalled) |stream| {
         var buffer: [16]u8 = undefined;
         var stalled_reader = stream.reader(io, &buffer);
+        // A canceled startup read can surface as a transport error. The
+        // handshake may send one ErrorResponse before closing the socket.
+        if (stalled_reader.interface.peekByte()) |_| {
+            var response = try replicationRead(&stalled_reader.interface);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u8, 'E'), response.tag);
+        } else |err| switch (err) {
+            error.EndOfStream => {},
+            else => return err,
+        }
         try std.testing.expectError(error.EndOfStream, stalled_reader.interface.takeByte());
     }
     var writer = client.writer(io, &.{});
