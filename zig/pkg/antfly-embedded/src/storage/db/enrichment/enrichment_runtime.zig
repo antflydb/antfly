@@ -14386,6 +14386,9 @@ const SharedPdfWindowScheduler = struct {
         // The ordinary precommit path owns force-reprocess and unchanged-source
         // checks. Speculation must not clean replay attempts or skip that path.
         if (self.precommit != null) return false;
+        if (config.accept_page_reviews) if (self.raw_doc) |raw| {
+            if (std.mem.indexOf(u8, raw, "\"antfly_pdf_page_review\"") != null) return false;
+        };
         const alloc = self.runtime.alloc;
         const artifact = requestArtifactName(request);
         const state_key = try assetStateKeyAlloc(alloc, request.doc_key, artifact);
@@ -22529,9 +22532,11 @@ fn skipRuntimeDocumentExtractionByFingerprint(
     return true;
 }
 
+const page_reviews = @import("pdf_page_review.zig");
 const RepairPublication = @import("document_unit_payload.zig").RepairPublication;
 
-fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication) !void {
+fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication, review: ?page_reviews.Request) !void {
+    var applied = false;
     const descriptors = try documentExtractionStateUnitDescriptorsAlloc(a, state);
     defer freeDocumentExtractionUnitDescriptors(a, descriptors);
     try sink.on_begin(sink.ptr, info);
@@ -22543,8 +22548,14 @@ fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []
         defer a.free(bytes);
         var saved = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = doc_key, .producer = artifact, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint, .repair_publication = repair_publication });
         defer saved.deinit();
+        if (review) |r| if (saved.unit.page_number == r.page) {
+            if (applied) return error.InvalidDocumentExtractionState;
+            try page_reviews.apply(saved.arena.allocator(), r, &saved.unit);
+            applied = true;
+        };
         try sink.on_unit(sink.ptr, &saved.unit);
     }
+    if (review != null and !applied) return error.InvalidDocumentExtractionConfig;
     try sink.on_end(sink.ptr);
 }
 
@@ -22602,7 +22613,10 @@ fn processDocumentExtractionAsset(
     const reprocess = try runtimeDocumentExtractionReprocess(runtime, request.doc_key, artifact_name, request.producer_json, published);
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
-    const force_reprocess = reprocess.pending;
+    var parsed_review = if (config.accept_page_reviews) try page_reviews.pending(runtime.alloc, raw_doc, artifact_name, from_generation) else null;
+    defer if (parsed_review) |*review| review.deinit();
+    const review = if (parsed_review) |parsed| parsed.value.antfly_pdf_page_review else null;
+    const force_reprocess = reprocess.pending or review != null;
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
     const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
@@ -22712,7 +22726,7 @@ fn processDocumentExtractionAsset(
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, .{});
         if (!isEnrichmentControlError(err) and isRetryableEnrichmentError(err))
             noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, err, null);
-        if (pending_repair or try scope.shouldYield(runtime, err)) return err;
+        if (review != null or pending_repair or try scope.shouldYield(runtime, err)) return err;
         try writeDocumentExtractionFailureManifest(
             runtime,
             request.doc_key,
@@ -22745,9 +22759,10 @@ fn processDocumentExtractionAsset(
                 // Parking persists the deadline, so install the server hint
                 // before asking the durable scope to schedule this attempt.
                 noteExtractionRetry(runtime, requestFailureFingerprint(request), .source_fetch, error.RemoteDocumentFetchFailed, http_error.retry_after_ms);
-                if (try scope.shouldYield(runtime, error.RemoteDocumentFetchFailed)) return error.RemoteDocumentFetchFailed;
+                if (review != null or try scope.shouldYield(runtime, error.RemoteDocumentFetchFailed)) return error.RemoteDocumentFetchFailed;
             }
             if (pending_repair) return error.RemoteDocumentFetchFailed;
+            if (review != null) return error.RemoteDocumentFetchFailed;
             const message = try std.fmt.allocPrint(runtime.alloc, "{s}: HTTP {d}", .{ http_error.message, http_error.status });
             defer runtime.alloc.free(message);
             try writeDocumentExtractionFailureManifest(
@@ -22787,6 +22802,7 @@ fn processDocumentExtractionAsset(
     // here, not keep stale output alive under a digest that no longer
     // matches what is actually at the source.
     document_extraction_mod.verifyChecksumDigest(config, &prepared_source.content_sha256) catch |raw_err| {
+        if (review != null) return raw_err;
         if (pending_repair) return raw_err;
         try writeDocumentExtractionFailureManifest(
             runtime,
@@ -22852,7 +22868,8 @@ fn processDocumentExtractionAsset(
     const repair_matches = if (repair) |guard| std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) else false;
     if (pending_repair and !repair_matches and request.sequence <= reprocess.sequence)
         return error.ArtifactSeedNotAccepted;
-    const repair_retained = pending_repair and repair_matches;
+    const review_matches = if (review) |r| std.mem.eql(u8, r.source_fingerprint, source_fingerprint) and std.mem.eql(u8, r.pdf_sha256, &std.fmt.bytesToHex(prepared_source.content_sha256, .lower)) else false;
+    const repair_retained = (pending_repair and repair_matches) or review_matches;
     if (repair_retained) {
         const pages = (try extraction_completion.repairPageCount(collection_alloc, existing_manifest, source_url, source_fingerprint)) orelse return error.InvalidDocumentExtractionState;
         if (!try extraction_completion.repairStateMatches(collection_alloc, existing_state, source_fingerprint, pages)) return error.InvalidDocumentExtractionState;
@@ -23042,7 +23059,7 @@ fn processDocumentExtractionAsset(
         .owner = preparedSourceOwnerProbe(&inspection_owner),
     };
     const extraction_result = if (retained_route) |route|
-        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = route }, repaired_sink, repair_publication)
+        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = route }, repaired_sink, repair_publication, if (review_matches) review else null)
     else if (prepared_pdf_source) |source| pdf: {
         prepared_pdf_session = document_extraction_mod.PdfRenderSession.initFromFrozen(
             document_extraction_alloc,
@@ -29604,6 +29621,7 @@ fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) u
     total = addUsizeSaturating(total, unit.transcript_spans.len * @sizeOf(document_extraction_mod.TranscriptSpan));
     if (unit.reader_model) |v| total = addUsizeSaturating(total, v.len);
     if (unit.reader_revision) |v| total = addUsizeSaturating(total, v.len);
+    if (unit.page_review) |review| total = addUsizeSaturating(total, review.reviewer.len);
     if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
     total = addUsizeSaturating(total, unit.text_regions.len * @sizeOf(document_extraction_mod.TextRegion));
     total = addUsizeSaturating(total, unit.text_blocks.len * @sizeOf(document_extraction_mod.TextBlock));
@@ -29643,6 +29661,8 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (reader_revision) |value| alloc.free(value);
     var ocr_failure_stage = try cloneOptionalBytes(alloc, unit.ocr_failure_stage);
     errdefer if (ocr_failure_stage) |value| alloc.free(value);
+    const page_review = if (unit.page_review) |review| try review.clone(alloc) else null;
+    errdefer if (page_review) |review| alloc.free(review.reviewer);
     const tables_json = try cloneOptionalBytes(alloc, unit.tables_json);
     errdefer if (tables_json) |value| alloc.free(value);
     var page_label = try cloneOptionalBytes(alloc, unit.page_label);
@@ -29655,6 +29675,7 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (transcript_spans.len > 0) alloc.free(transcript_spans);
 
     const cloned = document_extraction_mod.Unit{
+        .page_review = page_review,
         .tables_json = tables_json,
         .unit_id = unit_id.?,
         .unit_type = unit_type.?,

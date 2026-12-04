@@ -1155,3 +1155,59 @@ review. Grep checks the current source revision in the same snapshot as the
 text, including when using an old binding. A changed revision asks for a
 fresh review. The extraction manifest continues to report its actual OCR
 outcome. Only a verified whole-page transcription qualifies for page repair.
+
+### Publish reviewed fragments into the native PDF text index
+
+For a table with trusted document writers, set `execution.accept_page_reviews` to
+`true` on its document extraction producer. This authorizes document writers to
+supply transcribed fragments for incomplete PDF pages. Use a conditional source
+transaction for each page. Read the current source and its converged artifact
+manifest, and review the **composited display** of the exact PDF window.
+
+```sh
+python3 examples/grepstein/review_ocr_fragments.py record.json window.pdf review.json \
+  --native-manifest manifest.json > transaction.json
+curl --fail-with-body -H "Authorization: Bearer $ANTFLY_API_KEY" \
+  -H 'Content-Type: application/json' --data-binary @transaction.json \
+  "$ANTFLY_API_URL/transactions/commit"
+```
+
+The transaction stages `antfly_pdf_page_review` on the source. Acceptance of
+the source write does not confirm publication. Check the manifest generation
+and the selected unit's `provenance.page_review.source_generation`. If replay
+has not picked up the observation, use the existing per-document artifact
+reprocess endpoint and check again. A new observation must carry the current
+manifest generation, source fingerprint and SHA-256 of the PDF. Submit reviews
+one at a time and wait for publication before revising another page.
+
+Fragment rectangles are normalized display coordinates, measured from the top
+left. The extraction unit retains the original text, failure status and warning.
+Its text field includes the reviewed lines and its regions locate them in source
+page points. Ordinary artifact full-text search and grep use the same unit.
+`coverage: partial` identifies human-reviewed evidence. Corpus no-match remains
+inconclusive while pages are incomplete. To correct a review, submit the full
+replacement list for that page against its latest manifest. An empty list
+withdraws its reviewed lines. An explicit fresh OCR run can supersede review
+output. Confirm publication again after reprocessing or replacing source bytes.
+
+### Benchmark orientation before enabling automatic OCR
+
+`benchmark_ocr_regions.py` compares the pinned local native CPU reader on
+identical crops from Poppler's display render. A private JSON array supplies
+`id`, `pdf`, `sha256`, one-based window `page`, normalized `bbox`, visually
+reviewed `expected` text, and a reviewer-selected counterclockwise `angle` in
+degrees (including small deskew angles). Freeze these inputs before the run.
+Both variants add the same white border and make one call. Order alternates.
+The reported latency includes encoding, CLI startup and model load per call.
+
+```sh
+uv run --with pillow python examples/grepstein/benchmark_ocr_regions.py cases.json \
+  --antfly /path/to/antfly --model /path/to/pinned-reader
+```
+
+On five reviewed lines and two blank controls, the pinned PaddleOCR ONNX CPU
+reader returned two exact lines with either policy. Rotation reduced the
+vertical letter's edit distance from 28 to 9, with cold call times of 2.63 s
+and 5.35 s respectively. Neither blank yielded text. The four other text crops
+used zero rotation. This measures a reviewed orientation on a small set, and
+gives no basis for automatically accepting output or changing the default.

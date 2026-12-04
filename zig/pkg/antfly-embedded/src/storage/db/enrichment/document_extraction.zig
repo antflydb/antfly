@@ -1234,7 +1234,22 @@ fn isBlankRange(text: []const u8, from: u32, to: u32) bool {
 }
 pub const RenderPolicy = pdf.RenderPolicy;
 pub const ImageSamplingPolicy = pdf.ImageSamplingPolicy;
+pub const PageReview = struct {
+    reviewer: []const u8,
+    source_generation: u64,
+    base_text_bytes: u32,
+    base_region_count: u32,
+    coverage: enum { partial } = .partial,
+
+    pub fn clone(self: PageReview, a: Allocator) !PageReview {
+        var copy = self;
+        copy.reviewer = try a.dupe(u8, self.reviewer);
+        return copy;
+    }
+};
+
 pub const Unit = struct {
+    page_review: ?PageReview = null,
     /// Canonical JSON for the native grid. Owned like the other unit payloads.
     tables_json: ?[]u8 = null,
     unit_id: []u8,
@@ -1279,6 +1294,7 @@ pub const Unit = struct {
     char_end: ?u32 = null,
 
     pub fn deinit(self: *Unit, alloc: Allocator) void {
+        if (self.page_review) |review| alloc.free(review.reviewer);
         if (self.tables_json) |bytes| alloc.free(bytes);
         alloc.free(self.unit_id);
         alloc.free(self.unit_type);
@@ -1454,6 +1470,7 @@ pub const Config = struct {
     /// True when an `ocr` block names a reader or generator.
     ocr_enabled: bool = false,
     ocr_mode: OcrMode = .auto,
+    accept_page_reviews: bool = false,
     max_ocr_recovery_regions: ?u8 = null,
     pinned_ocr_reader: bool = false,
     ocr_recovery_model: []const u8 = "",
@@ -1512,6 +1529,7 @@ pub fn applyExecutionPolicy(alloc: Allocator, config: *Config, execution_json: [
     if (!config.ocr_enabled) return;
     const execution = @import("execution_policy.zig");
     const policy = try execution.parseExecutionPolicyJson(alloc, execution_json);
+    config.accept_page_reviews = policy.accept_page_reviews orelse false;
     config.max_ocr_recovery_regions = policy.max_ocr_recovery_regions;
     if (try execution.withOutputTokenBudgetAlloc(alloc, config.ocr_config_json, policy.max_output_tokens_per_item)) |updated| {
         if (config.ocr_config_json.len > 0) alloc.free(config.ocr_config_json);

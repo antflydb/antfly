@@ -31,7 +31,7 @@ def canonical(value):
     ).encode()
 
 
-def prepare(record, review, pdf):
+def prepare(record, review, pdf, *, manifest=None):
     if set(review) != {"document", "source_version", "page", "reviewer", "fragments"}:
         raise ValueError(
             "expected document, source_version, page, reviewer and fragments"
@@ -75,8 +75,13 @@ def prepare(record, review, pdf):
             "expected the person or review process responsible for these readings"
         )
     fragments = review["fragments"]
-    if not isinstance(fragments, list) or not 1 <= len(fragments) <= 256:
-        raise ValueError("expected 1 to 256 reviewed fragments")
+    if (
+        not isinstance(fragments, list)
+        or not (0 if manifest else 1) <= len(fragments) <= 256
+    ):
+        raise ValueError(
+            "expected up to 256 reviewed fragments (withdrawal requires a native manifest)"
+        )
     lines, regions = [], []
     end = 0
     for fragment in fragments:
@@ -119,6 +124,29 @@ def prepare(record, review, pdf):
     # Revisions cannot alias, even if the source is later rolled back. The
     # transaction's read fence serializes corrections to the same page.
     path = f"ocr_reviews.v{hashlib.sha256(version.encode()).hexdigest()}.p{page}"
+    if manifest is not None:
+        if (
+            manifest.get("document_id") != key
+            or not manifest.get("artifact_name")
+            or manifest.get("merge_status") != "converged"
+            or type(manifest.get("generation")) is not int
+            or manifest["generation"] < 1
+            or not isinstance(manifest.get("source_fingerprint"), str)
+            or not manifest["source_fingerprint"]
+        ):
+            raise ValueError(
+                "expected this source's converged document artifact manifest"
+            )
+        path = "antfly_pdf_page_review"
+        value = {
+            "artifact": manifest["artifact_name"],
+            "generation": manifest["generation"],
+            "source_fingerprint": manifest["source_fingerprint"],
+            "pdf_sha256": version.split(":")[0],
+            "page": location["page_number"],
+            "reviewer": reviewer,
+            "fragments": fragments,
+        }
     batch = {
         "transforms": [
             {
@@ -189,7 +217,13 @@ def main():
         "pdf", type=Path, help="original bytes of the published PDF window"
     )
     parser.add_argument("review", type=Path)
-    parser.add_argument(
+    outputs = parser.add_mutually_exclusive_group()
+    outputs.add_argument(
+        "--native-manifest",
+        type=Path,
+        help="produce a conditional native page-review transaction for this published manifest",
+    )
+    outputs.add_argument(
         "--grep-config",
         type=Path,
         help="emit an extended binding instead of a transaction",
@@ -197,7 +231,12 @@ def main():
     args = parser.parse_args()
     try:
         record, review = (json.loads(p.read_text()) for p in (args.record, args.review))
-        batch, path = prepare(record, review, args.pdf)
+        manifest = (
+            json.loads(args.native_manifest.read_text())
+            if args.native_manifest
+            else None
+        )
+        batch, path = prepare(record, review, args.pdf, manifest=manifest)
         result = (
             with_review_binding(
                 json.loads(args.grep_config.read_text()), record, review, path

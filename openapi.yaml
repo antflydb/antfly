@@ -46443,6 +46443,11 @@ components:
             Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
             adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
             retain their own budgets. Changing this setting preserves accepted artifacts.
+        accept_page_reviews:
+          type: boolean
+          description: Enable trusted document writers to submit generation- and content-bound partial
+            PDF page reviews in antfly_pdf_page_review. Reviewed text is searchable and retains incomplete
+            OCR coverage. Omission disables review ingestion.
         max_ocr_recovery_regions:
           type: integer
           minimum: 1
