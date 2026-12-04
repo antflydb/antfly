@@ -4698,7 +4698,7 @@ test "document generated dependencies require persisted sources and unwind rejec
                 }
             };
             try Run.run(a, bytes);
-            try std.testing.checkAllAllocationFailures(a, Run.run, .{bytes});
+            try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Run.run, .{bytes});
         }
     }
 }

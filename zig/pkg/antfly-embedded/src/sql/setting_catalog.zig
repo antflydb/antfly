@@ -904,7 +904,7 @@ test "SQL native sync control shares overlays savepoints and immutable definitio
         }
     };
     try Fixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "SQL database defaults owned views retain managed role authority and reject substituted snapshots" {
