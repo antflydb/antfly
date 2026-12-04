@@ -10854,6 +10854,7 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
 
 #include "../kernels/routed_q4_q8_warp_columns.cuh"
 
+// tile-codegen:begin expert.projection.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_group_routes_u32_tile4096_pad16(const unsigned *ids, unsigned *order,
                                                                   unsigned count) {
     constexpr unsigned Tile = 4096;
@@ -10883,6 +10884,8 @@ extern "C" __global__ void antfly_group_routes_u32_tile4096_pad16(const unsigned
         order[dst + atomicAdd(offsets + ids[begin + j], 1u)] = ((begin + j) << 8) | ids[begin + j];
 }
 
+// tile-codegen:end expert.projection.direct.4 family
+// tile-codegen:begin expert.projection.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void
 antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -10891,6 +10894,8 @@ antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_
 #endif
 }
 
+// tile-codegen:end expert.projection.direct.5 family
+// tile-codegen:begin expert.projection.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void
 antfly_routed_down_q4_0_q8_1_mma16x8_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -10898,8 +10903,7 @@ antfly_routed_down_q4_0_q8_1_mma16x8_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q
                                        out_dim, top_k, down_expert_stride, 0, 0);
 #endif
 }
-
-
+// tile-codegen:end expert.projection.direct.6 family
 // tile-codegen:begin expert.projection.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
     if (blockDim.y == 4u) {
@@ -11077,6 +11081,7 @@ extern "C" __global__ void termite_gemma4_a4b_combine_rows_f32(
     }
     dst[index] = value;
 }
+
 // tile-codegen:end expert.projection.direct.3 family
 
 // tile-codegen:begin quant_cuda.q4_0_projections.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)

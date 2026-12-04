@@ -541,7 +541,8 @@
     X(interpolated_grid_pipeline, @"antfly_add_interpolated_grid_f32", precise_library, 459, 459, ALWAYS) \
     X(gated_delta_strict_columns4_pipeline, @"antfly_gated_delta_f32_strict_columns4", precise_library, 463, 463, ALWAYS) \
     X(sum_rms_rows_pipeline, @"antfly_sum_rms_rows_f32", library, 464, 464, ALWAYS) \
-    X(sdpa_f32_hd72_q8_pipeline, @"antfly_sdpa_f32_hd72_q8", precise_library, 465, 465, ALWAYS)
+    X(sdpa_f32_hd72_q8_pipeline, @"antfly_sdpa_f32_hd72_q8", precise_library, 465, 465, ALWAYS) \
+    X(sdpa_f32_hd72_q16_pipeline, @"antfly_sdpa_f32_hd72_q16", precise_library, 466, 466, ALWAYS)
 
 #define ANTFLY_METAL_PIPELINES(X) \
     ANTFLY_METAL_PIPELINE_GROUP_0(X) \

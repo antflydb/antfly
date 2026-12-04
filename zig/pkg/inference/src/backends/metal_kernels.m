@@ -17406,74 +17406,77 @@ static NSString *termite_metal_shader_source(void) {
            "    if (q0 + 32u <= p.seq_len) { for (uint qp = 0u; qp < 2u; ++qp) { const uint qgroup = qgroup_base + qp * 2u; const uint output_base = (b * p.seq_len + q0 + qgroup * 8u) * hidden + h * 64u + dslice; for (uint dt = 0u; dt < 2u; ++dt) simdgroup_store(mo[qp][dt], output + output_base + dt * 8u, hidden); } return; }\n"
            "    for (uint qp = 0u; qp < 2u; ++qp) for (uint dt = 0u; dt < 2u; ++dt) simdgroup_store(mo[qp][dt], so + (uint(sgitg) + qp * 8u) * 128u + dt * 8u, 16u); " ANTFLY_MSL_VISION64_TAIL() "\n"
            "}\n"
-           // tile-codegen:begin attention.sdpa_f32_hd72_q8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "// Each group owns eight queries. Four SIMD groups share 32 keys while\n"
-           "// accumulating nine eight-column value tiles for the 72-wide head.\n"
-           "kernel void antfly_sdpa_f32_hd72_q8(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
-           "                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
-           "                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],\n"
-           "                                    uint tid [[thread_index_in_threadgroup]],\n"
-           "                                    ushort sg [[simdgroup_index_in_threadgroup]],\n"
-           "                                    ushort lane [[thread_index_in_simdgroup]],\n"
-           "                                    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           // tile-codegen:begin attention.sdpa_f32_hd72_q8.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// Four SIMD groups accumulate each eight-query tile. Both schedules share\n"
+           "// the same 32 keys and value columns across the full threadgroup.\n"
+           "template <uint Rows> struct antfly_sdpa_hd72_workspace {\n"
+           "    float queries[Rows * 72], block[32 * 72], scores[Rows * 32], probs[Rows * 32];\n"
+           "    float diag[Rows * 8], peaks[Rows], totals[Rows];\n"
+           "};\n"
+           "\n"
+           "template <uint Rows>\n"
+           "inline void antfly_sdpa_hd72_rows(device const float *q, device const float *k,\n"
+           "                                 device const float *v, device float *out,\n"
+           "                                 constant termite_metal_sdpa_f32_params &p,\n"
+           "                                 uint tid, ushort sg, ushort lane, uint3 group,\n"
+           "                                 threadgroup antfly_sdpa_hd72_workspace<Rows> &work) {\n"
            "    constexpr uint D = 72;\n"
-           "    threadgroup float queries[8 * D], block[32 * D], scores[8 * 32], probs[8 * 32], diag[64];\n"
-           "    threadgroup float peaks[8], totals[8];\n"
-           "    const uint n = p.seq_len, heads = p.num_heads, head = group.y % heads, first = 8 * group.x;\n"
+           "    const uint n = p.seq_len, heads = p.num_heads, head = group.y % heads, first = Rows * group.x;\n"
+           "    const uint query_tile = sg / 4, column_group = sg % 4;\n"
            "    const uint batch_offset = (group.y / heads) * n * heads * D;\n"
            "    q += batch_offset;\n"
            "    k += batch_offset;\n"
            "    v += batch_offset;\n"
            "    out += batch_offset;\n"
-           "    for (uint i = tid; i < 8 * D; i += 128) {\n"
+           "    for (uint i = tid; i < Rows * D; i += Rows * 16) {\n"
            "        uint row = first + i / D;\n"
-           "        queries[i] = row < n ? q[(row * heads + head) * D + i % D] * rsqrt(float(D)) : 0.f;\n"
+           "        work.queries[i] = row < n ? q[(row * heads + head) * D + i % D] * rsqrt(float(D)) : 0.f;\n"
            "    }\n"
-           "    if (tid < 64)\n"
-           "        diag[tid] = 0.f;\n"
-           "    if (tid < 8) {\n"
-           "        peaks[tid] = -INFINITY;\n"
-           "        totals[tid] = 0.f;\n"
+           "    if (tid < Rows * 8)\n"
+           "        work.diag[tid] = 0.f;\n"
+           "    if (tid < Rows) {\n"
+           "        work.peaks[tid] = -INFINITY;\n"
+           "        work.totals[tid] = 0.f;\n"
            "    }\n"
            "    simdgroup_float8x8 result[3];\n"
            "    for (uint i = 0; i < 3; ++i)\n"
            "        result[i] = make_filled_simdgroup_matrix<float, 8>(0.f);\n"
            "    for (uint start = 0; start < n; start += 32) {\n"
-           "        for (uint i = tid; i < 32 * D; i += 128) {\n"
+           "        for (uint i = tid; i < 32 * D; i += Rows * 16) {\n"
            "            uint row = start + i / D;\n"
-           "            block[i] = row < n ? k[(row * heads + head) * D + i % D] : 0.f;\n"
+           "            work.block[i] = row < n ? k[(row * heads + head) * D + i % D] : 0.f;\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        simdgroup_float8x8 score = make_filled_simdgroup_matrix<float, 8>(0.f);\n"
            "        for (uint d = 0; d < D; d += 8) {\n"
            "            simdgroup_float8x8 a, b;\n"
-           "            simdgroup_load(a, queries + d, D);\n"
-           "            simdgroup_load(b, block + sg * 8 * D + d, D, 0, true);\n"
+           "            simdgroup_load(a, work.queries + query_tile * 8 * D + d, D);\n"
+           "            simdgroup_load(b, work.block + column_group * 8 * D + d, D, 0, true);\n"
            "            simdgroup_multiply_accumulate(score, a, b, score);\n"
            "        }\n"
-           "        simdgroup_store(score, scores + 8 * sg, 32);\n"
+           "        simdgroup_store(score, work.scores + query_tile * 8 * 32 + 8 * column_group, 32);\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        for (uint row = sg; row < 8; row += 4) {\n"
-           "            float x = start + lane < n ? scores[row * 32 + lane] : -INFINITY;\n"
-           "            float m = max(peaks[row], simd_max(x)), alpha = exp(peaks[row] - m);\n"
+           "        for (uint row = sg; row < Rows; row += Rows / 2) {\n"
+           "            float x = start + lane < n ? work.scores[row * 32 + lane] : -INFINITY;\n"
+           "            float m = max(work.peaks[row], simd_max(x)), alpha = exp(work.peaks[row] - m);\n"
            "            float weight = exp(x - m);\n"
-           "            probs[row * 32 + lane] = weight;\n"
+           "            work.probs[row * 32 + lane] = weight;\n"
            "            float sum = simd_sum(weight);\n"
            "            if (!lane) {\n"
-           "                diag[row * 9] = alpha;\n"
-           "                totals[row] = alpha * totals[row] + sum;\n"
-           "                peaks[row] = m;\n"
+           "                work.diag[(row / 8) * 64 + (row % 8) * 9] = alpha;\n"
+           "                work.totals[row] = alpha * work.totals[row] + sum;\n"
+           "                work.peaks[row] = m;\n"
            "            }\n"
            "        }\n"
-           "        for (uint i = tid; i < 32 * D; i += 128) {\n"
+           "        for (uint i = tid; i < 32 * D; i += Rows * 16) {\n"
            "            uint row = start + i / D;\n"
-           "            block[i] = row < n ? v[(row * heads + head) * D + i % D] : 0.f;\n"
+           "            work.block[i] = row < n ? v[(row * heads + head) * D + i % D] : 0.f;\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        simdgroup_float8x8 alpha;\n"
-           "        simdgroup_load(alpha, diag, 8);\n"
+           "        simdgroup_load(alpha, work.diag + query_tile * 64, 8);\n"
            "        for (uint t = 0; t < 3; ++t) {\n"
-           "            uint col = (sg + 4 * t) * 8;\n"
+           "            uint col = (column_group + 4 * t) * 8;\n"
            "            if (col >= D)\n"
            "                break;\n"
            "            simdgroup_float8x8 scaled;\n"
@@ -17481,26 +17484,50 @@ static NSString *termite_metal_shader_source(void) {
            "            result[t] = scaled;\n"
            "            for (uint r = 0; r < 32; r += 8) {\n"
            "                simdgroup_float8x8 a, b;\n"
-           "                simdgroup_load(a, probs + r, 32);\n"
-           "                simdgroup_load(b, block + r * D + col, D);\n"
+           "                simdgroup_load(a, work.probs + query_tile * 8 * 32 + r, 32);\n"
+           "                simdgroup_load(b, work.block + r * D + col, D);\n"
            "                simdgroup_multiply_accumulate(result[t], a, b, result[t]);\n"
            "            }\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
            "    for (uint t = 0; t < 3; ++t) {\n"
-           "        uint col = (sg + 4 * t) * 8;\n"
+           "        uint col = (column_group + 4 * t) * 8;\n"
            "        if (col < D)\n"
-           "            simdgroup_store(result[t], queries + col, D);\n"
+           "            simdgroup_store(result[t], work.queries + query_tile * 8 * D + col, D);\n"
            "    }\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    for (uint i = tid; i < 8 * D; i += 128) {\n"
+           "    for (uint i = tid; i < Rows * D; i += Rows * 16) {\n"
            "        uint row = first + i / D;\n"
            "        if (row < n)\n"
-           "            out[(row * heads + head) * D + i % D] = queries[i] / totals[i / D];\n"
+           "            out[(row * heads + head) * D + i % D] = work.queries[i] / work.totals[i / D];\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end attention.sdpa_f32_hd72_q8 family
+           "\n"
+           "kernel void antfly_sdpa_f32_hd72_q8(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
+           "                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
+           "                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],\n"
+           "                                    uint tid [[thread_index_in_threadgroup]],\n"
+           "                                    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                                    ushort lane [[thread_index_in_simdgroup]],\n"
+           "                                    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup antfly_sdpa_hd72_workspace<8> work;\n"
+           "    antfly_sdpa_hd72_rows<8>(q, k, v, out, p, tid, sg, lane, group, work);\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end attention.sdpa_f32_hd72_q8.0 family
+           // tile-codegen:begin attention.sdpa_f32_hd72_q8.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_sdpa_f32_hd72_q16(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
+           "                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
+           "                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],\n"
+           "                                    uint tid [[thread_index_in_threadgroup]],\n"
+           "                                    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                                    ushort lane [[thread_index_in_simdgroup]],\n"
+           "                                    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup antfly_sdpa_hd72_workspace<16> work;\n"
+           "    antfly_sdpa_hd72_rows<16>(q, k, v, out, p, tid, sg, lane, group, work);\n"
+           "}\n"
+           // tile-codegen:end attention.sdpa_f32_hd72_q8.1 family
            // tile-codegen:begin attention.vision_flash_q32.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_vision_hd64_flash_q32) "\n"
            "    threadgroup half sq[2048]; threadgroup half skv[2048]; threadgroup float ss[1024]; threadgroup half sp[1024]; threadgroup float sM[32]; threadgroup float sS[32]; threadgroup float sdiag[256]; threadgroup float so[2048];\n"
@@ -34808,7 +34835,7 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_gated_delta_strict_columns4_pipeline, 1);
         if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RETAINED_SUM_RMS")))
             termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sum_rms_rows_pipeline, 1);
-        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sdpa_f32_hd72_q8_pipeline, 1);
+        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sdpa_f32_hd72_q8_pipeline, 2);
         const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime);
         BOOL missing_requested_generated_pipeline =
             (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
@@ -35390,7 +35417,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     memset(runtime->last_frame_blit_source_counts, 0, sizeof(runtime->last_frame_blit_source_counts));
     // The runtime is calloc/free storage: ARC does not destroy its strong
     // fields automatically. Retire these optional and shared-library PSOs too.
-    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sdpa_f32_hd72_q8_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
+    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sdpa_f32_hd72_q16_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
     runtime->precise_library = nil;
     runtime->library = nil;
     runtime->queue = nil;
@@ -56695,12 +56722,15 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             runtime->sdpa_f32_vision_hd64_q32_pipeline.threadExecutionWidth == 32u &&
             runtime->sdpa_f32_vision_hd64_q32_pipeline.maxTotalThreadsPerThreadgroup >= 256u &&
             termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_VISION_SDPA_HD64_Q32"));
-        const BOOL use_hd72_q8 = qwen3vl_vision_flash == 2u && !bias_mode && !has_mask && layout == 1u &&
+        const BOOL use_hd72 = qwen3vl_vision_flash == 2u && !bias_mode && !has_mask && layout == 1u &&
             head_dim == 72u && seq_len >= 256u && seq_len <= 4096u &&
-            runtime->sdpa_f32_hd72_q8_pipeline.threadExecutionWidth == 32u &&
-            runtime->sdpa_f32_hd72_q8_pipeline.maxTotalThreadsPerThreadgroup >= 128u &&
-            runtime->sdpa_f32_hd72_q8_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength &&
             !termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SDPA_HD72_Q8"));
+        const BOOL use_hd72_q16 = use_hd72 && runtime->sdpa_f32_hd72_q16_pipeline.threadExecutionWidth == 32u &&
+            runtime->sdpa_f32_hd72_q16_pipeline.maxTotalThreadsPerThreadgroup >= 256u &&
+            runtime->sdpa_f32_hd72_q16_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength;
+        const BOOL use_hd72_q8 = use_hd72 && runtime->sdpa_f32_hd72_q8_pipeline.threadExecutionWidth == 32u &&
+            runtime->sdpa_f32_hd72_q8_pipeline.maxTotalThreadsPerThreadgroup >= 128u &&
+            runtime->sdpa_f32_hd72_q8_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength;
         const BOOL use_vision_hd64_flash_q16 = qwen3vl_vision_flash != 3u && bias_mode == 0u && has_mask == 0u && layout == 1u &&
             head_dim == 64u && seq_len > 256u && seq_len <= 4096u &&
             runtime->sdpa_f32_vision_hd64_flash_q16_pipeline != nil &&
@@ -56735,7 +56765,7 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             runtime->sdpa_f32_florence_window_parallel_pipeline != nil &&
             runtime->sdpa_f32_florence_window_parallel_pipeline.threadExecutionWidth == 32 &&
             runtime->sdpa_f32_florence_window_parallel_pipeline.maxTotalThreadsPerThreadgroup >= 32;
-        if (!use_hd72_q8 && !use_florence_window_hd32 && !use_bert_prefill_q8 && !use_vision_hd64_flash_q32 && !use_vision_hd64_flash_q16 && !use_vision_hd64_q32 && !use_vision_hd64_q8 && !use_nomic_q8 && !use_tg && getenv("TERMITE_METAL_REQUIRE_SDPA_TG") != NULL) return -18;
+        if (!use_hd72_q16 && !use_hd72_q8 && !use_florence_window_hd32 && !use_bert_prefill_q8 && !use_vision_hd64_flash_q32 && !use_vision_hd64_flash_q16 && !use_vision_hd64_q32 && !use_vision_hd64_q8 && !use_nomic_q8 && !use_tg && getenv("TERMITE_METAL_REQUIRE_SDPA_TG") != NULL) return -18;
         id<MTLComputePipelineState> pipeline = use_florence_window_hd32
             ? (use_florence_window_parallel ? runtime->sdpa_f32_florence_window_parallel_pipeline : runtime->sdpa_f32_florence_window_hd32_pipeline)
             : (use_bert_prefill_q8
@@ -56752,7 +56782,8 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             ? runtime->sdpa_f32_nomic_q8_pipeline
             : (use_tg ? runtime->sdpa_f32_tg_pipeline : runtime->sdpa_f32_pipeline)))))));
         if (use_florence_window_hd32) runtime->florence_window_sdpa_dispatches += 1;
-        if (use_hd72_q8) pipeline = runtime->sdpa_f32_hd72_q8_pipeline;
+        if (use_hd72_q16) pipeline = runtime->sdpa_f32_hd72_q16_pipeline;
+        else if (use_hd72_q8) pipeline = runtime->sdpa_f32_hd72_q8_pipeline;
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 1u) runtime->qwen3vl_vision_flash_q32_dispatches += 1;
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 3u) termite_metal_telemetry_add(TERMITE_METAL_VISION_F32_FLASH_DISPATCHES, 1);
         bool frame_owned = true;
@@ -56817,8 +56848,9 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         antfly_metal_set_compute_pipeline(encoder, (pipeline));
         termite_metal_bind_six_buffers_only(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, bias_buffer, bias_offset, mask_buffer, mask_offset, output_buffer, output_offset);
         [encoder setBytes:&params length:sizeof(params) atIndex:6];
-        if (use_hd72_q8) {
-            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((seq_len + 7u) / 8u, batch * num_heads, 1), MTLSizeMake(128u, 1, 1));
+        if (use_hd72_q16 || use_hd72_q8) {
+            const uint32_t rows = use_hd72_q16 ? 16u : 8u;
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((seq_len + rows - 1u) / rows, batch * num_heads, 1), MTLSizeMake(rows * 16u, 1, 1));
         } else if (use_florence_window_hd32) {
             [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16((seq_len + 1u) * sizeof(float)) atIndex:0];
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch * num_heads * seq_len, 1, 1), MTLSizeMake(32u, 1, 1));
