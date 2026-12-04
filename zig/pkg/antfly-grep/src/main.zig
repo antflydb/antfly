@@ -143,6 +143,7 @@ pub fn runMain(init: std.process.Init) u8 {
     return run(init) catch |err| {
         if (err != error.BrokenPipe) {
             std.debug.print("antfly-grep: {s} (see --help)\n", .{@errorName(err)});
+            if (err == error.ReservedSourceSelectorAll) std.debug.print("The catalog contains a source named 'all'. Use --source-list to inspect its identifiers, or rename it before using --source all.\n", .{});
             if (err == error.JevRequiresAntflyGateway) std.debug.print("Configure Jev as an Antfly gateway decider; use --provider antfly --model deciders/NAME.\n", .{});
             if (err == error.UseEnvironmentCredential) std.debug.print("Export OPENAI_API_KEY, ANTFLY_API_KEY, or ANTFLY_GREP_TOKEN; auth saves a profile without tokens.\n", .{});
         }
@@ -218,7 +219,7 @@ fn run(init: std.process.Init) !u8 {
     if (workspace_service and o.indexed()) return error.UnsupportedIndexedWorkspace;
     var cloud_session: ?grep.cloud.Session = null;
     defer if (cloud_session) |*session| session.deinit();
-    const catalog_output: grep.catalog.Output = if (!o.source_list) .tables else if (o.json) .json else .text;
+    const catalog_output = grep.catalog.Output.fromOptions(&o);
     if (o.sourced() and !o.help and !o.version and o.generate == null and !o.pcre2_version) {
         const discovered = if (o.source_catalog) |path|
             try grep.catalog.loadOutput(persistent, init.io, path, catalog_output)

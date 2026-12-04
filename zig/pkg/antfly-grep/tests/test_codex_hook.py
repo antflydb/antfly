@@ -80,6 +80,7 @@ class HookTests(unittest.TestCase):
             "rg --source all x",
             "rg --pre cat x",
             "rg x *.py",
+            "rg =rg",
             "rg -h",
             "echo rg",
             "antfly-grep --source all x",
@@ -92,6 +93,26 @@ class HookTests(unittest.TestCase):
         del self.env["RIPGREP_CONFIG_PATH"]
         self.env["PATH"] = str(self.root)
         self.assertIsNone(self.hook("rg x"))
+
+    def test_implicit_input_with_null_stdin_and_with_a_pipe(self):
+        (self.root / "note.txt").write_text("disk needle\n")
+        command = self.hook("rg -n needle")
+        self.assertIsNotNone(command)
+        for stdin, expected in (
+            ({"stdin": subprocess.DEVNULL}, b"note.txt:1:disk needle\n"),
+            ({"input": b"pipe needle\n"}, b"1:pipe needle\n"),
+        ):
+            result = subprocess.run(
+                command,
+                shell=True,
+                cwd=self.root,
+                env=self.env,
+                capture_output=True,
+                timeout=10,
+                **stdin,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected)
 
     def test_searches_current_files_preserving_argv_output_and_exit_status(self):
         file = self.root / "work in progress.txt"

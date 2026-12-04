@@ -25,7 +25,7 @@ import sys
 
 # Match literal shell words only. Bare expansions, operators, compound quoting,
 # escaping outside single quotes, and shell-specific syntax all pass through.
-WORD = re.compile(r"""(?:[A-Za-z0-9_./:=,@%+-]+|'[^'\r\n]*'|"[^"$`\\!\r\n]*")""")
+WORD = re.compile(r"""(?:(?!=)[A-Za-z0-9_./:=,@%+-]+|'[^'\r\n]*'|"[^"$`\\!\r\n]*")""")
 FLAGS = {
     "--files",
     "--line-number",

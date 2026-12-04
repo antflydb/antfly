@@ -590,12 +590,6 @@ fn resolveTableSelection(a: A, tables: []const Table, selectors: []const []const
     @memset(selected, selectors.len == 0);
     for (selectors) |selector| {
         if (cloud and std.mem.eql(u8, selector, "all")) {
-            // Older catalogs could use the now-reserved selector literally. Never
-            // silently broaden a search issued against one of those catalogs.
-            for (tables) |table| {
-                if (std.mem.eql(u8, table.name, "all") or std.mem.eql(u8, table.alias orelse "", "all"))
-                    return error.ReservedSourceSelectorAll;
-            }
             @memset(selected, true);
             continue;
         }

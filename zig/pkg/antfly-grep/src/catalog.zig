@@ -37,6 +37,10 @@ pub const Source = struct {
     access_id: ?[]const u8 = null,
     status: []const u8,
     valid_until: ?i64 = null,
+
+    fn legacyMedia(self: Source) bool {
+        return self.document_version == 2 and std.mem.eql(u8, self.publication, "media");
+    }
 };
 pub const Catalog = struct {
     version: u32,
@@ -44,10 +48,17 @@ pub const Catalog = struct {
     sources: []const Source,
     principals: []const []const u8 = &.{},
 };
+fn validateIdentity(source: Source) !void {
+    if (source.id.len == 0 or source.id.len > 512 or std.mem.indexOfAny(u8, source.id, "\x00\r\n") != null) return error.InvalidSourceCatalog;
+    if (source.alias) |alias| if (alias.len == 0) return error.InvalidSourceCatalog;
+    if (!std.mem.eql(u8, source.status, "searchable") and !std.mem.eql(u8, source.status, "pending") and !std.mem.eql(u8, source.status, "syncing") and !std.mem.eql(u8, source.status, "stale")) return error.InvalidSourceCatalog;
+}
+
 pub fn table(source: Source) !indexed.Table {
+    try validateIdentity(source);
     if ((source.document_version != 1 and source.document_version != 3) or (source.document_version < 3 and std.mem.eql(u8, source.publication, "media"))) return error.UnsupportedSourceKind;
     if (source.filter != .object or (source.document_version < 3 and !std.mem.eql(u8, source.document_field, "grep")) or (source.document_version == 3 and source.fields == null)) return error.InvalidSourceCatalog;
-    if (source.id.len == 0 or source.id.len > 512 or std.mem.indexOfAny(u8, source.id, "\x00\r\n") != null or source.table.len == 0 or std.mem.indexOfAny(u8, source.table, "\x00\r\n") != null or std.mem.eql(u8, source.table, ".") or std.mem.eql(u8, source.table, "..")) return error.InvalidSourceCatalog;
+    if (source.table.len == 0 or std.mem.indexOfAny(u8, source.table, "\x00\r\n") != null or std.mem.eql(u8, source.table, ".") or std.mem.eql(u8, source.table, "..")) return error.InvalidSourceCatalog;
     if (source.row_source_id) |id| {
         if (id.len != 36) return error.InvalidSourceCatalog;
         for (id, 0..) |char, i| {
@@ -69,31 +80,59 @@ pub fn table(source: Source) !indexed.Table {
         if (id.len == 0 or id.len > 128) return error.InvalidSourceCatalog;
         for (id) |char| if (!std.ascii.isAlphanumeric(char) and char != '_' and char != '-') return error.InvalidSourceCatalog;
     }
-    if (!std.mem.eql(u8, source.status, "searchable") and !std.mem.eql(u8, source.status, "pending") and !std.mem.eql(u8, source.status, "syncing") and !std.mem.eql(u8, source.status, "stale")) return error.InvalidSourceCatalog;
     return .{ .acquisition_id = source.acquisition_id, .knowledge = source.knowledge, .search_version = source.search_version, .artifacts = source.artifacts, .fields = source.fields, .streams = source.streams, .name = source.id, .alias = source.alias, .table = source.table, .source_id = source.id, .row_source_id = source.row_source_id, .document_field = source.document_field, .source_filter = source.filter, .access_id = source.access_id, .status = source.status, .valid_until = source.valid_until, .published_revision = source.published_revision };
 }
-pub const Output = enum { tables, text, json };
+pub const Output = union(enum) {
+    tables,
+    all_tables,
+    list: struct { json: bool, max_bytes: usize },
 
-fn formatCatalog(a: A, state: A, io: std.Io, endpoint: []const u8, tables: []const indexed.Table, principals: []const []const u8, output: Output) ![]const u8 {
-    if (output == .tables) {
-        if (tables.len == 0) return error.NoConnectedSources;
-        return std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 1), .endpoint = endpoint, .tables = tables, .principals = principals }, .{});
+    pub fn fromOptions(o: *const @import("options.zig").Options) Output {
+        if (o.source_list) return .{ .list = .{ .json = o.json, .max_bytes = o.max_output_bytes } };
+        for (o.sources.items) |selector| if (std.mem.eql(u8, selector, "all")) return .all_tables;
+        return .tables;
     }
-    const Row = struct {
-        id: []const u8,
-        alias: ?[]const u8,
-        status: []const u8,
+};
 
-        fn less(_: void, x: @This(), y: @This()) bool {
-            return std.mem.order(u8, x.id, y.id) == .lt;
+const Row = struct {
+    id: []const u8,
+    alias: ?[]const u8,
+    status: []const u8,
+
+    fn less(_: void, x: Row, y: Row) bool {
+        return std.mem.order(u8, x.id, y.id) == .lt;
+    }
+};
+
+fn writeRows(w: *std.Io.Writer, rows: []const Row, json: bool) !void {
+    if (json) {
+        try std.json.Stringify.value(rows, .{}, w);
+        try w.writeByte('\n');
+    } else for (rows) |row| {
+        try w.print("{f}\t{f}\t{s}\n", .{ std.zig.fmtString(row.id), std.zig.fmtString(row.alias orelse ""), row.status });
+    }
+}
+
+fn formatCatalog(a: A, state: A, io: std.Io, endpoint: []const u8, sources: []const Source, principals: []const []const u8, output: Output) ![]const u8 {
+    if (output != .list) {
+        var tables: std.ArrayList(indexed.Table) = .empty;
+        for (sources) |source| {
+            // Reserve the selector across the catalog, including publications
+            // that this client cannot scan as text.
+            if (output == .all_tables and (std.mem.eql(u8, source.id, "all") or std.mem.eql(u8, source.alias orelse "", "all")))
+                return error.ReservedSourceSelectorAll;
+            if (source.legacyMedia()) continue;
+            try tables.append(state, try table(source));
         }
-    };
-    const rows = try state.alloc(Row, tables.len);
+        if (tables.items.len == 0) return error.NoConnectedSources;
+        return std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 1), .endpoint = endpoint, .tables = tables.items, .principals = principals }, .{});
+    }
+    const rows = try state.alloc(Row, sources.len);
     const now = std.Io.Clock.real.now(io).toSeconds();
-    for (tables, rows) |item, *row| {
-        const status = item.status.?;
-        const expired = std.mem.eql(u8, status, "searchable") and if (item.valid_until) |until| now >= until else false;
-        row.* = .{ .id = item.name, .alias = item.alias, .status = if (expired) "expired" else status };
+    for (sources, rows) |source, *row| {
+        if (source.legacyMedia()) try validateIdentity(source) else _ = try table(source);
+        const expired = std.mem.eql(u8, source.status, "searchable") and if (source.valid_until) |until| now >= until else false;
+        row.* = .{ .id = source.id, .alias = source.alias, .status = if (expired) "expired" else source.status };
     }
     std.mem.sort(Row, rows, {}, Row.less);
     for (rows, 0..) |row, i| {
@@ -101,12 +140,14 @@ fn formatCatalog(a: A, state: A, io: std.Io, endpoint: []const u8, tables: []con
     }
     var result: std.Io.Writer.Allocating = .init(a);
     errdefer result.deinit();
-    if (output == .json) {
-        try std.json.Stringify.value(rows, .{}, &result.writer);
-        try result.writer.writeByte('\n');
-    } else for (rows) |row| {
-        try result.writer.print("{f}\t{f}\t{s}\n", .{ std.zig.fmtString(row.id), std.zig.fmtString(row.alias orelse ""), row.status });
+    if (output.list.max_bytes != std.math.maxInt(usize)) {
+        var buffer: [4096]u8 = undefined;
+        var count = std.Io.Writer.Discarding.init(&buffer);
+        try writeRows(&count.writer, rows, output.list.json);
+        if (count.fullCount() > output.list.max_bytes) return error.OutputBudgetExceeded;
+        try result.ensureTotalCapacityPrecise(@intCast(count.fullCount()));
     }
+    try writeRows(&result.writer, rows, output.list.json);
     return result.toOwnedSlice();
 }
 
@@ -124,12 +165,7 @@ pub fn loadOutput(a: A, io: std.Io, path: []const u8, output: Output) ![]const u
     const catalog = try std.json.parseFromSliceLeaky(Catalog, state, bytes, .{});
     if (catalog.version != 2 or catalog.sources.len > 1000 or catalog.principals.len > 262144) return error.InvalidSourceCatalog;
     try @import("providers.zig").validateCustom(catalog.endpoint);
-    var tables: std.ArrayList(indexed.Table) = .empty;
-    for (catalog.sources) |source| {
-        if (source.document_version == 2 and std.mem.eql(u8, source.publication, "media")) continue;
-        try tables.append(state, try table(source));
-    }
-    return formatCatalog(a, state, io, catalog.endpoint, tables.items, catalog.principals, output);
+    return formatCatalog(a, state, io, catalog.endpoint, catalog.sources, catalog.principals, output);
 }
 
 /// Discover ordinary catalog-table rows through the caller's data-plane identity.
@@ -155,7 +191,7 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
     const url = try std.fmt.allocPrint(state, "{s}/tables/{s}/query", .{ std.mem.trimEnd(u8, endpoint, "/"), escaped });
     var http = httpx.Client.init(a, io);
     defer http.deinit();
-    var tables: std.ArrayList(indexed.Table) = .empty;
+    var sources: std.ArrayList(Source) = .empty;
     var snapshot: ?[]const u8 = null;
     var previous: ?[]const u8 = null;
     var wire_bytes: usize = 0;
@@ -230,18 +266,17 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
             if (previous) |id| if (std.mem.order(u8, id, hit._id) != .lt) return error.InvalidSourceCatalog;
             if (std.mem.eql(u8, hit._source.source.status, "searchable") and (hit._source.source.valid_until == null or hit._source.published_revision.len == 0)) return error.InvalidSourceCatalog;
             previous = hit._id;
-            if (hit._source.document_version == 2) {
-                if (hit._source.source.document_version != 2 or !std.mem.eql(u8, hit._source.source.publication, "media")) return error.InvalidSourceCatalog;
+            if (hit._source.document_version == 2 or hit._source.source.document_version == 2) {
+                if (hit._source.document_version != 2 or !hit._source.source.legacyMedia()) return error.InvalidSourceCatalog;
                 if (source_id != null) return error.UnsupportedSourceKind;
-                continue;
             }
             var binding = hit._source.source;
             binding.published_revision = hit._source.published_revision;
-            try tables.append(state, try table(binding));
-            if (tables.items.len > 1000) return error.SourceCatalogBudgetExceeded;
+            try sources.append(state, binding);
+            if (sources.items.len > 1000) return error.SourceCatalogBudgetExceeded;
         }
         if (result.hits.hits.len < 64) {
-            return formatCatalog(a, state, io, endpoint, tables.items, principals, output);
+            return formatCatalog(a, state, io, endpoint, sources.items, principals, output);
         }
     }
     return error.SourceCatalogBudgetExceeded;

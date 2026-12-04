@@ -29,10 +29,13 @@ antfly-grep ask 'Why was this retry policy chosen?' --source engineering --model
 ```
 
 `--source-list` reports catalog ID, alias, and publication status in ID order.
-Plain output is tab-separated. With `--json` the result is an array of objects
+Plain output is tab-separated and escapes control characters, double quotes,
+and backslashes in IDs and aliases. With `--json` the result is an array of objects
 with `id`, nullable `alias`, and `status` fields. An empty catalog gives `[]`.
-Listing reads catalog metadata only. A searchable publication can still have
-incomplete artifact coverage. Inspect the search summary for coverage.
+Listing includes legacy media publications and honors `--max-output-bytes` for
+the complete response. Text search skips legacy media-only publications.
+A searchable publication can still have incomplete artifact coverage. Inspect
+the search summary for coverage.
 
 `--source all` replaces the beta `--cloud` flag. It selects every authorized
 source in the selected catalog, including when using `--source-endpoint` or
