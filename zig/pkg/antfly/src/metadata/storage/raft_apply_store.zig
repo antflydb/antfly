@@ -11770,6 +11770,13 @@ test "system catalog relation namespace transaction FK generation publication in
     try std.testing.expectEqual(@as(usize, 2), provisioning.tables.len);
     try std.testing.expectEqual(@as(usize, 2), provisioning.ranges.len);
     try std.testing.expectEqual(candidate.child_ranges.len, provisioning.initial_fk_owners.len);
+    var private = try store.captureProvisioningCatalogWithScope(alloc, group_id, .private);
+    defer private.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), private.tables.len);
+    try std.testing.expectEqual(candidate.child.table_id, private.tables[0].table_id);
+    try std.testing.expectEqual(@as(usize, 1), private.ranges.len);
+    try std.testing.expectEqual(candidate.child_ranges[0].group_id, private.ranges[0].group_id);
+    try std.testing.expectEqualDeep(provisioning.initial_fk_owners, private.initial_fk_owners);
     const decision_json = try store.fkInitialChildDecisionJson(alloc, group_id, .{
         .plan_id = id,
         .child_table_id = candidate.child.table_id,
@@ -42426,14 +42433,18 @@ pub const RaftApplyStore = struct {
     /// Only internal placement/provisioning uses this paired snapshot. Public
     /// catalog and routing projections remain strictly publication-only.
     pub fn captureProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
+        return self.captureProvisioningCatalogWithScope(alloc, group_id, .all);
+    }
+
+    pub fn captureProvisioningCatalogWithScope(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, scope: enum { all, private }) !restore_staging.ProvisioningProjection {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        var tables = std.ArrayList(metadata.TableRecord).fromOwnedSlice(try self.listTablesTxn(alloc, &txn, group_id));
+        var tables: std.ArrayList(metadata.TableRecord) = if (scope == .all) .fromOwnedSlice(try self.listTablesTxn(alloc, &txn, group_id)) else .empty;
         errdefer {
             for (tables.items) |table| metadata_table_manager.freeTable(alloc, table);
             tables.deinit(alloc);
         }
-        var ranges = std.ArrayList(metadata.RangeRecord).fromOwnedSlice(try self.listRangesTxn(alloc, &txn, group_id));
+        var ranges: std.ArrayList(metadata.RangeRecord) = if (scope == .all) .fromOwnedSlice(try self.listRangesTxn(alloc, &txn, group_id)) else .empty;
         var jobs: std.ArrayList([]const u8) = .empty;
         var initial_fk_owners: std.ArrayList(restore_staging.ProvisioningProjection.InitialFkOwner) = .empty;
         errdefer initial_fk_owners.deinit(alloc);

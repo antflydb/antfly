@@ -6008,7 +6008,7 @@ const LocalStandaloneMetadata = struct {
                 }
             }
             self.empty_provisioning_cut = null;
-            var cut = try store.captureProvisioningCatalog(self.alloc, group_ids.main_metadata_group_id);
+            var cut = try store.capturePrivateProvisioningCatalog(self.alloc, group_ids.main_metadata_group_id);
             errdefer cut.deinit(self.alloc);
             // The revision brackets capture: a concurrent publication must
             // force another capture even when this particular cut was empty.
