@@ -655,6 +655,8 @@ const RequestInterrupt = struct {
     }
 
     fn cancelH2Locked(_: *RequestInterrupt, entry: *H2PoolEntry, stream_id: u31, io: Io) void {
+        var watch = startH2CleanupWatch(entry, io);
+        defer if (watch) |*task| task.cancel(io);
         const h2 = &entry.h2;
         h2.write_mutex.lockUncancelable(io);
         const stream = h2.stream_manager.getStream(stream_id) orelse {
@@ -670,13 +672,7 @@ const RequestInterrupt = struct {
         stream.stream_error = error.Cancelled;
         stream.completed = true;
         stream.reset();
-        if (entry.is_tls) {
-            if (entry.session.getWriter()) |writer|
-                h2.sendRstStream(writer, stream_id, .cancel) catch {}
-            else |_| {}
-        } else {
-            h2.sendRstStream(&entry.socket, stream_id, .cancel) catch {};
-        }
+        resetH2Stream(entry, stream_id);
         // Posting while still holding write_mutex is paired with waiter
         // teardown below: a woken owner must acquire this mutex to unregister
         // its pointer before destroying it, so no producer can retain a raw
@@ -686,7 +682,7 @@ const RequestInterrupt = struct {
         h2.write_mutex.unlock(io);
 
         // A body blocked on flow control can now observe stream_error.
-        h2.send_window_event.set(io);
+        h2.notifySendCredit(io);
         if (!entry.recv_running) entry.socket.setRecvTimeout(1) catch {};
     }
 
@@ -724,7 +720,7 @@ fn ensureRequestDeadline(io: Io, deadline_ms: ?i64) !void {
 
 /// Busy pools apply backpressure before any request bytes are sent. Admission
 /// shares the whole-request deadline and remains cancelable without a socket.
-fn acquirePooledConnection(comptime Entry: type, pool: anytype, io: Io, host: []const u8, port: u16, deadline_ms: ?i64, interrupt: *const RequestInterrupt) !*Entry {
+fn acquirePooledConnection(comptime Entry: type, pool: anytype, client: ?*Client, io: Io, host: []const u8, port: u16, deadline_ms: ?i64, interrupt: *const RequestInterrupt) !*Entry {
     while (true) {
         try io.checkCancel();
         if (interrupt.isCancellationRequested()) return error.Cancelled;
@@ -732,7 +728,15 @@ fn acquirePooledConnection(comptime Entry: type, pool: anytype, io: Io, host: []
         // Observe before checkout so a release between failure and parking
         // changes the futex value and cannot leave the request asleep.
         const observed = pool.availability_epoch.load(.acquire);
-        return pool.getConnection(host, port) catch |err| switch (err) {
+        const checkout = if (comptime @hasDecl(@TypeOf(pool.*), "getConnectionWithSlots"))
+            pool.getConnectionWithSlots(host, port, if (client) |owner| &owner.connection_slots else null)
+        else
+            pool.getConnection(host, port);
+        return checkout catch |err| switch (@as(anyerror, err)) {
+            error.GlobalPoolExhausted => {
+                if (!client.?.evictIdleSocket()) try io.sleep(.fromMilliseconds(cancellation_poll_interval_ms), .awake);
+                continue;
+            },
             error.PoolExhausted, error.PoolExhaustedForHost => {
                 const wait_ms = if (deadline_ms) |deadline|
                     @min(@as(i64, cancellation_poll_interval_ms), @max(1, deadline - common.milliTimestamp(io)))
@@ -766,7 +770,7 @@ test "busy H1 pool admission wakes on release without increasing capacity" {
     var interrupt: RequestInterrupt = .{};
     var release = try std.testing.io.concurrent(Fixture.release, .{ &pool, std.testing.io });
     defer release.cancel(std.testing.io) catch {};
-    const entry = try acquirePooledConnection(u8, &pool, std.testing.io, "host", 443, common.milliTimestamp(std.testing.io) + 1000, &interrupt);
+    const entry = try acquirePooledConnection(u8, &pool, null, std.testing.io, "host", 443, common.milliTimestamp(std.testing.io) + 1000, &interrupt);
     try std.testing.expect(entry == &pool.entry);
     try release.await(std.testing.io);
 }
@@ -775,7 +779,7 @@ test "busy H1 pool admission uses the original deadline" {
     var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, {});
     defer pool.deinit();
     var interrupt: RequestInterrupt = .{};
-    try std.testing.expectError(error.Timeout, acquirePooledConnection(@import("pool.zig").Connection, &pool, std.testing.io, "host", 80, common.milliTimestamp(std.testing.io) + 10, &interrupt));
+    try std.testing.expectError(error.Timeout, acquirePooledConnection(@import("pool.zig").Connection, &pool, null, std.testing.io, "host", 80, common.milliTimestamp(std.testing.io) + 10, &interrupt));
 }
 
 test "busy H1 pool admission cancels before a socket exists" {
@@ -790,17 +794,17 @@ test "busy H1 pool admission cancels before a socket exists" {
     var interrupt: RequestInterrupt = .{};
     var cancel = try std.testing.io.concurrent(Cancel.run, .{ &interrupt, std.testing.io });
     defer cancel.cancel(std.testing.io) catch {};
-    try std.testing.expectError(error.Cancelled, acquirePooledConnection(@import("pool.zig").Connection, &pool, std.testing.io, "host", 80, common.milliTimestamp(std.testing.io) + 1000, &interrupt));
+    try std.testing.expectError(error.Cancelled, acquirePooledConnection(@import("pool.zig").Connection, &pool, null, std.testing.io, "host", 80, common.milliTimestamp(std.testing.io) + 1000, &interrupt));
     try cancel.await(std.testing.io);
 }
 
 // A pooled peer can reset between checkout and timeout setup. Replace at most
 // one such connection before publishing the request socket. No headers, body,
 // output or attempt-cancellation pointer have been exposed at this point.
-fn acquirePreparedConnection(comptime Entry: type, pool: anytype, io: Io, host: []const u8, port: u16, deadline_ms: ?i64, interrupt: *const RequestInterrupt, recv_ms: u64, send_ms: u64) !*Entry {
+fn acquirePreparedConnection(comptime Entry: type, pool: anytype, client: ?*Client, io: Io, host: []const u8, port: u16, deadline_ms: ?i64, interrupt: *const RequestInterrupt, recv_ms: u64, send_ms: u64) !*Entry {
     var replaced = false;
     while (true) {
-        const entry = try acquirePooledConnection(Entry, pool, io, host, port, deadline_ms, interrupt);
+        const entry = try acquirePooledConnection(Entry, pool, client, io, host, port, deadline_ms, interrupt);
         Client.applyTimeouts(&entry.socket, recv_ms, send_ms, deadline_ms) catch |err| {
             pool.evictConnection(entry);
             try io.checkCancel();
@@ -935,12 +939,45 @@ pub const Interceptor = struct {
 /// Heap-allocated for pointer stability (TlsSession stores internal pointers).
 /// When fiber support is available, a background receive-loop fiber pumps
 /// frames continuously, enabling true stream multiplexing on one connection.
+// An abandoned stream borrows its mailbox until the write lock is handed
+// back. Interrupt the socket to unblock a stalled lock owner or reset write.
+fn resetH2Stream(entry: *H2PoolEntry, stream_id: u31) void {
+    const result = if (entry.is_tls) sent: {
+        const writer = entry.session.getWriter() catch |err| break :sent @as(anyerror!void, err);
+        entry.h2.sendRstStream(writer, stream_id, .cancel) catch |err| break :sent @as(anyerror!void, err);
+        break :sent entry.session.flush();
+    } else entry.h2.sendRstStream(&entry.socket, stream_id, .cancel);
+    result catch {
+        entry.broken.store(true, .release);
+        entry.socket.shutdown();
+        entry.h2.notifySendCredit(entry.io);
+    };
+}
+
+fn watchH2Cleanup(entry: *H2PoolEntry, io: Io) void {
+    io.sleep(.fromMilliseconds(entry.cleanup_timeout_ms), .awake) catch return;
+    entry.broken.store(true, .release);
+    entry.socket.shutdown();
+    entry.h2.notifySendCredit(io);
+}
+
+fn startH2CleanupWatch(entry: *H2PoolEntry, io: Io) ?Io.Future(void) {
+    return io.concurrent(watchH2Cleanup, .{ entry, io }) catch {
+        entry.broken.store(true, .release);
+        entry.socket.shutdown();
+        entry.h2.notifySendCredit(io);
+        return null;
+    };
+}
+
 const H2PoolEntry = struct {
+    owns_slot: bool = false,
+    cleanup_timeout_ms: u32 = 1000,
     socket: Socket,
     session: TlsSession,
     h2: H2Connection,
     is_tls: bool,
-    broken: bool = false,
+    broken: std.atomic.Value(bool) = .init(false),
     /// Once removed from h2_conns, no new request may acquire this entry.
     /// Existing request leases keep it alive until they release.
     retired: bool = false,
@@ -955,7 +992,7 @@ const H2PoolEntry = struct {
     ping_group: Io.Group = Io.Group.init,
     /// Monotonic timestamp (ms) of the last received frame, updated by the
     /// receive loop fiber and read by the ping timer fiber.
-    last_frame_ts: i64 = 0,
+    last_frame_ts: std.atomic.Value(i64) = .init(0),
     /// Client config for timeout values (set during creation).
     read_idle_timeout_ms: u64 = 0,
     ping_timeout_ms: u64 = 15_000,
@@ -1176,6 +1213,9 @@ pub const Client = struct {
     /// Protects h2_conns from concurrent fiber access during connection
     /// creation (getOrCreateH2Conn yields on DNS, connect, TLS handshake).
     h2_mutex: Io.Mutex = Io.Mutex.init,
+    h2_opening: std.StringHashMapUnmanaged(void) = .empty,
+    h2_generation: std.atomic.Value(u32) = .init(0),
+    connection_slots: @import("pool.zig").ConnectionSlots,
     resolved_addresses: std.StringHashMapUnmanaged(Address) = .{},
     resolved_addresses_mutex: Io.Mutex = Io.Mutex.init,
     request_gate: RequestGate = .{},
@@ -1211,6 +1251,7 @@ pub const Client = struct {
             .allocator = allocator,
             .io = io,
             .config = config,
+            .connection_slots = .{ .limit = config.pool_max_connections },
             .pool = ConnectionPool.initWithConfig(allocator, io, pool_cfg, {}),
             .tls_pool = TlsPool.initWithConfig(allocator, io, pool_cfg, .{
                 .verify_ssl = config.verify_ssl,
@@ -1256,22 +1297,12 @@ pub const Client = struct {
         // Clean up cached HTTP/2 connections.
         var h2_it = self.h2_conns.iterator();
         while (h2_it.next()) |entry| {
-            const e = entry.value_ptr.*;
-            // Close the socket first so the receive loop's blocking read
-            // returns ConnectionClosed, allowing the fiber to exit cleanly.
-            // This also causes the ping timer's waitTimeout to fail.
-            e.socket.close();
-            // Await recv_group first: the receive loop sets entry.broken=true
-            // on exit, which causes the ping fiber's while(!broken) loop to
-            // terminate without waiting for a full ping timeout cycle.
-            e.recv_group.await(self.io) catch {};
-            e.ping_group.await(self.io) catch {};
-            e.h2.deinit();
-            e.session.deinit();
-            self.allocator.destroy(e);
+            self.destroyH2Entry(entry.value_ptr.*);
             self.allocator.free(entry.key_ptr.*);
         }
         self.h2_conns.deinit(self.allocator);
+        std.debug.assert(self.h2_opening.count() == 0);
+        self.h2_opening.deinit(self.allocator);
     }
 
     /// Closes request admission and waits until all admitted requests return.
@@ -2077,6 +2108,10 @@ pub const Client = struct {
             if (timeout_ms == 0 or remaining_ms <= timeout_ms)
                 return self.connectHostDirect(host, port);
         }
+        return self.connectHostWithTimeout(host, port, timeout_ms);
+    }
+
+    fn connectHostWithTimeout(self: *Self, host: []const u8, port: u16, timeout_ms: u64) !Socket {
         if (timeout_ms == 0) return self.connectHostDirect(host, port);
 
         const ConnectResult = anyerror!Socket;
@@ -2234,7 +2269,7 @@ pub const Client = struct {
     fn createH2ResponseStream(self: *const Self, h2: *H2Connection, req: *const Request) !*Stream {
         h2.write_mutex.lockUncancelable(self.io);
         defer h2.write_mutex.unlock(self.io);
-        if (h2.goaway_received) return error.ConnectionClosed;
+        if (h2.goaway_received.load(.acquire)) return error.ConnectionClosed;
         const stream = try h2.stream_manager.createStream();
         self.configureH2ResponseStream(stream, req);
         return stream;
@@ -2315,7 +2350,7 @@ pub const Client = struct {
         // Reuses a pooled connection per host when available.
         if (shouldUseHttp2(self.config)) {
             const is_tls = req.uri.isTls();
-            var lease = try self.getOrCreateH2Conn(host, port, is_tls);
+            var lease = try self.getOrCreateH2Conn(host, port, is_tls, deadline_ms, interrupt);
             defer lease.release();
             const entry = lease.entry;
             const result = self.executeH2OnPooled(entry, req, deadline_ms, interrupt) catch |err| {
@@ -2334,18 +2369,18 @@ pub const Client = struct {
                     error.ContentLengthMismatch,
                     error.StreamDataOverflow,
                     => {},
-                    else => entry.broken = true,
+                    else => entry.broken.store(true, .release),
                 }
                 return normalizeH2ResponseError(err);
             };
             // Mark broken if peer sent GOAWAY — next request gets a fresh connection.
-            if (entry.h2.goaway_received) entry.broken = true;
+            if (entry.h2.goaway_received.load(.acquire)) entry.broken.store(true, .release);
             return result;
         }
 
         if (req.uri.isTls()) {
             if (self.config.keep_alive and self.config.address_filter == null) {
-                var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
+                var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
                 var ok = false;
                 defer {
                     if (ok) self.tls_pool.releaseConnection(tls_conn) else self.tls_pool.evictConnection(tls_conn);
@@ -2358,6 +2393,8 @@ pub const Client = struct {
             }
 
             // Non-pooled TLS fallback (keep_alive disabled).
+            try self.reserveSocket(deadline_ms, interrupt);
+            defer self.connection_slots.release();
             var socket = try self.connectHost(host, port, deadline_ms);
             defer socket.close();
             try applyTimeouts(&socket, timeout_ms, write_timeout_ms, deadline_ms);
@@ -2368,7 +2405,7 @@ pub const Client = struct {
         }
 
         if (self.config.keep_alive and self.config.address_filter == null) {
-            var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
+            var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
             var ok = false;
             defer {
                 if (ok) self.pool.releaseConnection(conn) else self.pool.evictConnection(conn);
@@ -2380,6 +2417,8 @@ pub const Client = struct {
             return self.executeOnSocket(&conn.socket, req, deadline_ms, &ok);
         }
 
+        try self.reserveSocket(deadline_ms, interrupt);
+        defer self.connection_slots.release();
         var socket = try self.connectHost(host, port, deadline_ms);
         defer socket.close();
         try applyTimeouts(&socket, timeout_ms, write_timeout_ms, deadline_ms);
@@ -2451,7 +2490,7 @@ pub const Client = struct {
 
         if (req.uri.isTls()) {
             if (self.config.keep_alive and self.config.address_filter == null) {
-                var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
+                var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
                 var ok = false;
                 defer {
                     if (ok) self.tls_pool.releaseConnection(tls_conn) else self.tls_pool.evictConnection(tls_conn);
@@ -2463,6 +2502,8 @@ pub const Client = struct {
                 return self.executeOnTlsToWriter(&tls_conn.session, req, deadline_ms, writer, progress_cb, progress_ctx, &ok);
             }
 
+            try self.reserveSocket(deadline_ms, interrupt);
+            defer self.connection_slots.release();
             var socket = try self.connectHost(host, port, deadline_ms);
             defer socket.close();
             try applyTimeouts(&socket, timeout_ms, write_timeout_ms, deadline_ms);
@@ -2473,7 +2514,7 @@ pub const Client = struct {
         }
 
         if (self.config.keep_alive and self.config.address_filter == null) {
-            var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
+            var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
             var ok = false;
             defer {
                 if (ok) self.pool.releaseConnection(conn) else self.pool.evictConnection(conn);
@@ -2485,6 +2526,8 @@ pub const Client = struct {
             return self.executeOnSocketToWriter(&conn.socket, req, deadline_ms, writer, progress_cb, progress_ctx, &ok);
         }
 
+        try self.reserveSocket(deadline_ms, interrupt);
+        defer self.connection_slots.release();
         var socket = try self.connectHost(host, port, deadline_ms);
         defer socket.close();
         try applyTimeouts(&socket, timeout_ms, write_timeout_ms, deadline_ms);
@@ -2668,31 +2711,100 @@ pub const Client = struct {
         return self.executeOnTlsToWriter(&session, req, deadline_ms, writer, progress_cb, progress_ctx, null);
     }
 
+    fn watchH2Setup(io: Io, deadline_ms: i64, socket: *Socket) void {
+        const remaining = deadline_ms - common.milliTimestamp(io);
+        if (remaining > 0) io.sleep(.fromMilliseconds(remaining), .awake) catch return;
+        socket.shutdown();
+    }
+
+    fn finishH2Handshake(self: *Self, entry: *H2PoolEntry, host: []const u8) !void {
+        if (entry.is_tls) {
+            try entry.session.handshake(host);
+            const writer = try entry.session.getWriter();
+            try entry.h2.sendClientPreface(writer);
+            try entry.session.flush();
+            try self.exchangeH2Settings(&entry.h2, try entry.session.getReader(), writer);
+            try entry.session.flush();
+        } else {
+            try entry.h2.sendClientPreface(&entry.socket);
+            try self.exchangeH2Settings(&entry.h2, &entry.socket, &entry.socket);
+        }
+    }
+
+    fn evictIdleSocket(self: *Self) bool {
+        if (self.pool.evictOneIdle() or self.tls_pool.evictOneIdle()) return true;
+        self.h2_mutex.lockUncancelable(self.io);
+        var it = self.h2_conns.iterator();
+        const removed = while (it.next()) |item| {
+            if (item.value_ptr.*.active_requests == 0)
+                break self.h2_conns.fetchRemove(item.key_ptr.*);
+        } else null;
+        self.h2_mutex.unlock(self.io);
+        if (removed) |item| {
+            self.destroyH2Entry(item.value);
+            self.allocator.free(item.key);
+            return true;
+        }
+        return false;
+    }
+
+    fn reserveSocket(self: *Self, deadline_ms: ?i64, interrupt: *const RequestInterrupt) !void {
+        while (true) {
+            try ensureRequestDeadline(self.io, deadline_ms);
+            if (interrupt.isCancellationRequested()) return error.Cancelled;
+            if (self.request_gate.isClosed()) return error.ClientClosed;
+            if (self.connection_slots.acquire()) return;
+            if (!self.evictIdleSocket()) try self.io.sleep(.fromMilliseconds(cancellation_poll_interval_ms), .awake);
+        }
+    }
+
     /// Gets or creates a pooled HTTP/2 connection for the given host:port.
     /// The connection preface and SETTINGS exchange happen once on creation;
     /// subsequent requests reuse the same TCP/TLS + H2Connection state.
     ///
     /// The mutex is held only for map lookups and insertion — not across
     /// blocking I/O (DNS, TCP connect, TLS handshake, SETTINGS exchange).
-    /// If two fibers race to create the same host:port, the loser discards
-    /// its connection and uses the winner's.
-    fn getOrCreateH2Conn(self: *Self, host: []const u8, port: u16, is_tls: bool) !H2Lease {
+    /// Concurrent callers share one in-progress handshake per scheme, host and port.
+    fn getOrCreateH2Conn(self: *Self, host: []const u8, port: u16, is_tls: bool, request_deadline_ms: ?i64, interrupt: *RequestInterrupt) !H2Lease {
+        const deadline_ms = if (requestDeadlineMs(self.io, self.config.timeouts.connect_ms)) |setup|
+            @min(request_deadline_ms orelse setup, setup)
+        else
+            request_deadline_ms;
         var key_buf: [280]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ host, port }) catch return error.InvalidUri;
-
-        // --- Phase 1: Check map under lock ---
-        {
+        const key = std.fmt.bufPrint(&key_buf, "{s}:{s}:{d}", .{ if (is_tls) "https" else "http", host, port }) catch return error.InvalidUri;
+        while (true) {
+            try ensureRequestDeadline(self.io, deadline_ms);
+            if (interrupt.isCancellationRequested()) return error.Cancelled;
             self.h2_mutex.lockUncancelable(self.io);
             defer self.h2_mutex.unlock(self.io);
-
             if (self.h2_conns.get(key)) |entry| {
-                if (!entry.retired and !entry.broken and !entry.h2.goaway_received) {
+                if (!entry.retired and !entry.broken.load(.acquire) and !entry.h2.goaway_received.load(.acquire)) {
                     entry.active_requests += 1;
                     return .{ .client = self, .entry = entry };
                 }
-                if (entry.h2.goaway_received) entry.broken = true;
+                if (entry.h2.goaway_received.load(.acquire)) entry.broken.store(true, .release);
+            }
+            if (!self.h2_opening.contains(key)) {
+                // The elected caller owns this stack key through deferred removal.
+                try self.h2_opening.put(self.allocator, key, {});
+                break;
+            }
+            const generation = self.h2_generation.load(.acquire);
+            self.h2_mutex.unlock(self.io);
+            {
+                defer self.h2_mutex.lockUncancelable(self.io);
+                try self.io.futexWaitTimeout(u32, &self.h2_generation.raw, generation, .{ .duration = .{ .raw = .fromMilliseconds(cancellation_poll_interval_ms), .clock = .awake } });
             }
         }
+        defer {
+            self.h2_mutex.lockUncancelable(self.io);
+            _ = self.h2_opening.remove(key);
+            _ = self.h2_generation.fetchAdd(1, .release);
+            self.h2_mutex.unlock(self.io);
+            self.io.futexWake(u32, &self.h2_generation.raw, std.math.maxInt(u32));
+        }
+        try self.reserveSocket(deadline_ms, interrupt);
+        errdefer self.connection_slots.release();
 
         // --- Phase 2: Create connection without lock (blocking I/O) ---
         const entry = try self.allocator.create(H2PoolEntry);
@@ -2704,51 +2816,66 @@ pub const Client = struct {
         };
         errdefer self.allocator.destroy(entry);
 
-        entry.socket = try self.connectHost(host, port, null);
+        const connect_limit = self.config.timeouts.connect_ms;
+        const connect_timeout: u64 = if (deadline_ms) |deadline| timeout: {
+            const left = deadline - common.milliTimestamp(self.io);
+            if (left <= 0) return error.Timeout;
+            const ms: u64 = @intCast(left);
+            break :timeout if (connect_limit == 0) ms else @min(connect_limit, ms);
+        } else connect_limit;
+        entry.socket = try self.connectHostWithTimeout(host, port, connect_timeout);
         // Guard socket close only until fibers take ownership (recv_running).
-        // After fibers start, the errdefer at line ~521 handles shutdown.
+        // The receive group owns shutdown after it starts.
         errdefer if (!entry.recv_running) entry.socket.close();
+        try interrupt.publish(&entry.socket, self.io);
+        var published = true;
+        defer if (published) interrupt.clear(&entry.socket, self.io);
+        try applyTimeouts(&entry.socket, self.config.timeouts.read_ms, self.config.timeouts.write_ms, deadline_ms);
         entry.socket.setNoDelay(true) catch {};
         entry.socket.setKeepAlive(true) catch {};
 
         entry.is_tls = is_tls;
-        entry.broken = false;
+        entry.broken.store(false, .release);
 
         if (is_tls) {
             var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
             tls_cfg.ca_file = self.config.tls_ca_file;
             tls_cfg.alpn_protocols = &.{ "h2", "http/1.1" };
             entry.session = TlsSession.init(tls_cfg, self.io);
-            errdefer entry.session.deinit();
             entry.session.attachSocket(&entry.socket);
-            try entry.session.handshake(host);
         } else {
             // Initialize a dummy session (deinit is safe on un-handshaked session).
             entry.session = TlsSession.init(TlsConfig.init(self.allocator), self.io);
         }
-        // Session errdefer at function scope — the block-scoped errdefs above
-        // only cover the TLS handshake. This one covers everything after.
+        // Both cleartext and TLS entries own an initialized session here.
         errdefer entry.session.deinit();
 
         entry.h2 = H2Connection.initClient(self.allocator, self.io);
         entry.h2.max_stream_data_size = self.config.max_response_size;
         entry.io = self.io;
-        entry.last_frame_ts = common.milliTimestamp(self.io);
+        entry.last_frame_ts.store(common.milliTimestamp(self.io), .release);
         entry.read_idle_timeout_ms = self.config.h2_read_idle_timeout_ms;
         entry.ping_timeout_ms = self.config.h2_ping_timeout_ms;
         errdefer entry.h2.deinit();
 
-        // Perform h2 handshake: preface + SETTINGS exchange.
-        if (is_tls) {
-            const w = try entry.session.getWriter();
-            try entry.h2.sendClientPreface(w);
-            const r = try entry.session.getReader();
-            try self.exchangeH2Settings(&entry.h2, r, w);
-        } else {
-            try entry.h2.sendClientPreface(&entry.socket);
-            try self.exchangeH2Settings(&entry.h2, &entry.socket, &entry.socket);
+        {
+            var deadline_watch: ?Io.Future(void) = if (deadline_ms) |deadline|
+                try self.io.concurrent(watchH2Setup, .{ self.io, deadline, &entry.socket })
+            else
+                null;
+            defer if (deadline_watch) |*watch| watch.cancel(self.io);
+            self.finishH2Handshake(entry, host) catch |err| {
+                try ensureRequestDeadline(self.io, deadline_ms);
+                return err;
+            };
         }
 
+        try ensureRequestDeadline(self.io, deadline_ms);
+        interrupt.clear(&entry.socket, self.io);
+        published = false;
+        if (interrupt.isCancellationRequested()) return error.Cancelled;
+        try entry.socket.setRecvTimeout(0);
+        try entry.socket.setSendTimeout(0);
         // Spawn background fibers before taking the lock for insertion.
         if (entry.recv_group.concurrent(self.io, h2RecvLoopFiber, .{entry})) {
             entry.recv_running = true;
@@ -2758,71 +2885,53 @@ pub const Client = struct {
         } else |_| {}
 
         errdefer if (entry.recv_running) {
-            entry.socket.close();
+            entry.socket.shutdown();
             entry.recv_group.await(self.io) catch {};
-            entry.ping_group.await(self.io) catch {};
+            entry.ping_group.cancel(self.io);
+            entry.socket.close();
         };
 
-        // --- Phase 3: Re-check and insert under lock ---
-        // Collect entries to tear down outside the lock (await yields the
-        // fiber, so we must not hold h2_mutex during teardown).
-        var race_winner: ?*H2PoolEntry = null;
-        var stale_to_destroy: ?*H2PoolEntry = null;
-        errdefer if (stale_to_destroy) |stale| self.destroyRetiredH2Entry(stale);
-
-        {
-            self.h2_mutex.lockUncancelable(self.io);
+        self.h2_mutex.lockUncancelable(self.io);
+        const previous = replace: {
             defer self.h2_mutex.unlock(self.io);
-
-            // Another fiber may have raced us and inserted a connection.
-            if (self.h2_conns.get(key)) |existing| {
-                if (!existing.retired and !existing.broken and !existing.h2.goaway_received) {
-                    existing.active_requests += 1;
-                    race_winner = existing;
-                }
+            const slot = try self.h2_conns.getOrPut(self.allocator, key);
+            if (!slot.found_existing) {
+                slot.key_ptr.* = self.allocator.dupe(u8, key) catch |err| {
+                    _ = self.h2_conns.remove(key);
+                    return err;
+                };
             }
-
-            if (race_winner == null) {
-                // Remove stale/broken entry if present.
-                if (self.h2_conns.fetchRemove(key)) |removed| {
-                    const stale = removed.value;
-                    stale.retired = true;
-                    stale.retired_key = removed.key;
-                    if (stale.active_requests == 0) stale_to_destroy = stale;
-                }
-
-                const owned_key = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ host, port });
-                errdefer self.allocator.free(owned_key);
-                try self.h2_conns.put(self.allocator, owned_key, entry);
-                entry.active_requests = 1;
+            const stale = if (slot.found_existing) slot.value_ptr.* else null;
+            if (stale) |other| {
+                // The old lease must own its key independently of the new entry.
+                const replacement = try self.allocator.dupe(u8, key);
+                other.retired_key = slot.key_ptr.*;
+                slot.key_ptr.* = replacement;
+                other.retired = true;
+                other.broken.store(true, .release);
             }
-        }
-
-        if (stale_to_destroy) |stale| {
-            self.destroyRetiredH2Entry(stale);
-            stale_to_destroy = null;
-        }
-
-        if (race_winner) |existing| {
-            // Loser: tear down our connection, use the winner's.
-            self.destroyH2Entry(entry);
-            return .{ .client = self, .entry = existing };
-        }
-
+            slot.value_ptr.* = entry;
+            entry.owns_slot = true;
+            entry.active_requests = 1;
+            break :replace if (stale != null and stale.?.active_requests == 0) stale else null;
+        };
+        if (previous) |other| self.destroyRetiredH2Entry(other);
         return .{ .client = self, .entry = entry };
     }
 
     /// Tears down an H2PoolEntry that was never inserted into h2_conns.
     fn destroyH2Entry(self: *Self, entry: *H2PoolEntry) void {
         if (entry.recv_running) {
-            entry.socket.close();
+            entry.socket.shutdown();
             entry.recv_group.await(self.io) catch {};
-            entry.ping_group.await(self.io) catch {};
+            entry.ping_group.cancel(self.io);
+            entry.socket.close();
         } else {
             entry.socket.close();
         }
         entry.h2.deinit();
         entry.session.deinit();
+        if (entry.owns_slot) self.connection_slots.release();
         self.allocator.destroy(entry);
     }
 
@@ -2869,18 +2978,18 @@ pub const Client = struct {
     fn h2RecvLoopFiber(entry: *H2PoolEntry) Io.Cancelable!void {
         if (entry.is_tls) {
             const r = entry.session.getReader() catch {
-                entry.broken = true;
+                entry.broken.store(true, .release);
                 return;
             };
             const w = entry.session.getWriter() catch {
-                entry.broken = true;
+                entry.broken.store(true, .release);
                 return;
             };
             h2RecvLoop(entry, r, w);
         } else {
             h2RecvLoop(entry, &entry.socket, &entry.socket);
         }
-        // h2RecvLoop's defer already sets entry.broken = true
+        // h2RecvLoop marks the connection broken on exit.
     }
 
     fn h2RecvLoop(entry: *H2PoolEntry, reader: anytype, writer: anytype) void {
@@ -2890,9 +2999,9 @@ pub const Client = struct {
         var last_err: anyerror = error.ConnectionClosed;
         defer entry.h2.signalAllStreams(last_err);
         defer {
-            entry.broken = true;
+            entry.broken.store(true, .release);
         }
-        while (!entry.h2.goaway_received) {
+        while (!entry.h2.goaway_received.load(.acquire)) {
             _ = entry.h2.processOneFrameLocked(reader, writer) catch |err| switch (err) {
                 error.ConnectionClosed => return,
                 else => {
@@ -2902,7 +3011,7 @@ pub const Client = struct {
                     return;
                 },
             };
-            entry.last_frame_ts = common.milliTimestamp(entry.io);
+            entry.last_frame_ts.store(common.milliTimestamp(entry.io), .release);
         }
     }
 
@@ -2916,15 +3025,15 @@ pub const Client = struct {
         const ping_ms = entry.ping_timeout_ms;
         if (idle_ms == 0) return;
 
-        while (!entry.broken) {
+        while (!entry.broken.load(.acquire)) {
             // Sleep for the idle timeout period.
             entry.io.sleep(Io.Duration.fromMilliseconds(@intCast(idle_ms)), .awake) catch return;
 
-            if (entry.broken) return;
+            if (entry.broken.load(.acquire)) return;
 
             // Check if we received any frame during the sleep period.
             const now = common.milliTimestamp(entry.io);
-            const since_last = now - entry.last_frame_ts;
+            const since_last = now - entry.last_frame_ts.load(.acquire);
             if (since_last < @as(i64, @intCast(idle_ms))) continue;
 
             // No frames received — send a PING to probe liveness.
@@ -2950,12 +3059,12 @@ pub const Client = struct {
             } };
             entry.h2.ping_ack_event.waitTimeout(entry.io, timeout) catch {
                 // Timeout or canceled — connection is dead.
-                entry.broken = true;
+                entry.broken.store(true, .release);
                 entry.socket.close();
                 return;
             };
             // ACK received — connection is alive. Update timestamp.
-            entry.last_frame_ts = common.milliTimestamp(entry.io);
+            entry.last_frame_ts.store(common.milliTimestamp(entry.io), .release);
         }
     }
 
@@ -3025,7 +3134,7 @@ pub const Client = struct {
     fn executeH2OnPooled(self: *Self, entry: *H2PoolEntry, req: *Request, deadline_ms: ?i64, interrupt: *RequestInterrupt) !Response {
         const h2 = &entry.h2;
         const stream = self.createH2ResponseStream(h2, req) catch |err| {
-            if (err == error.ConnectionClosed) entry.broken = true;
+            if (err == error.ConnectionClosed) entry.broken.store(true, .release);
             return err;
         };
         const stream_id = stream.id;
@@ -3257,16 +3366,16 @@ pub const Client = struct {
         allocator: Allocator,
     ) void {
         const h2 = &entry.h2;
-        h2.write_mutex.lockUncancelable(io);
+        var watch: ?Io.Future(void) = null;
+        defer if (watch) |*task| task.cancel(io);
+        if (!h2.write_mutex.tryLock()) {
+            watch = startH2CleanupWatch(entry, io);
+            h2.write_mutex.lockUncancelable(io);
+        }
         const cancel_peer = prepareH2StreamCleanupLocked(h2, stream_id, data_event, headers_sent);
         if (cancel_peer) {
-            if (entry.is_tls) {
-                if (entry.session.getWriter()) |writer|
-                    h2.sendRstStream(writer, stream_id, .cancel) catch {}
-                else |_| {}
-            } else {
-                h2.sendRstStream(&entry.socket, stream_id, .cancel) catch {};
-            }
+            if (watch == null) watch = startH2CleanupWatch(entry, io);
+            resetH2Stream(entry, stream_id);
         }
         h2.stream_manager.removeStream(stream_id);
         h2.write_mutex.unlock(io);
@@ -3322,7 +3431,8 @@ pub const Client = struct {
         const host = req.uri.host orelse return error.InvalidUri;
         const is_tls = req.uri.isTls();
         const port = req.uri.effectivePort();
-        var lease = try self.getOrCreateH2Conn(host, port, is_tls);
+        var interrupt: RequestInterrupt = .{};
+        var lease = try self.getOrCreateH2Conn(host, port, is_tls, requestDeadlineMs(self.io, self.config.timeouts.request_ms), &interrupt);
         var lease_transferred = false;
         defer if (!lease_transferred) lease.release();
         const entry = lease.entry;
@@ -3330,7 +3440,7 @@ pub const Client = struct {
 
         const h2 = &entry.h2;
         const stream = self.createH2ResponseStream(h2, req) catch |err| {
-            if (err == error.ConnectionClosed) entry.broken = true;
+            if (err == error.ConnectionClosed) entry.broken.store(true, .release);
             return err;
         };
         const stream_id = stream.id;
@@ -5952,13 +6062,8 @@ test "request cancellation before socket publication prevents sending" {
             } else |err| {
                 try std.testing.expectEqual(error.Cancelled, err);
             }
-            // Pooled admission observes cancellation before connecting. The
-            // non-pooled path still exercises cancellation at publication.
-            if (keep_alive) {
-                serving.cancel(fixture_io) catch {};
-            } else {
-                try serving.await(fixture_io);
-            }
+            // Both the shared socket ceiling and pooled checkout reject before dialing.
+            serving.cancel(fixture_io) catch {};
             try std.testing.expectEqual(@as(usize, 0), server.routeHitCount(0));
             try std.testing.expectEqual(@as(usize, 0), client.pool.stats().total);
             try std.testing.expectEqual(@as(usize, 0), bytes.items.len);
@@ -7450,8 +7555,8 @@ test "admitted transport H2 pre-send expiry retains the cached connection and tr
         };
         defer entry.session.deinit();
         defer entry.h2.deinit();
-        try client.h2_conns.put(a, "fixture:80", &entry);
-        defer _ = client.h2_conns.remove("fixture:80");
+        try client.h2_conns.put(a, "http:fixture:80", &entry);
+        defer _ = client.h2_conns.remove("http:fixture:80");
         var req = try Request.init(a, .POST, "http://fixture/generate");
         defer req.deinit();
         req.remaining_timeout_header = "X-Remaining-Ms";
@@ -7461,11 +7566,11 @@ test "admitted transport H2 pre-send expiry retains the cached connection and tr
         Clock.reads = 0;
         Clock.expire = true;
         try std.testing.expectError(error.Timeout, client.executeRequestOnceUnobserved(&req, 1, 1, &interrupt));
-        try std.testing.expect(!entry.broken);
+        try std.testing.expect(!entry.broken.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), probe.sends);
         try std.testing.expectEqual(@as(u32, 0), entry.h2.stream_manager.activeStreamCount());
         try std.testing.expectEqual(@as(u32, 1), entry.active_requests);
-        var reused = try client.getOrCreateH2Conn("fixture", 80, false);
+        var reused = try client.getOrCreateH2Conn("fixture", 80, false, null, &interrupt);
         try std.testing.expectEqual(&entry, reused.entry);
         reused.release();
         // A transport-originated Timeout must still invalidate the connection;
@@ -7474,7 +7579,7 @@ test "admitted transport H2 pre-send expiry retains the cached connection and tr
         Clock.expire = false;
         probe.transport_timeout = true;
         try std.testing.expectError(error.Timeout, client.executeRequestOnceUnobserved(&req, 1, 1, &interrupt));
-        try std.testing.expect(entry.broken);
+        try std.testing.expect(entry.broken.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), probe.sends);
         try std.testing.expectEqual(@as(u32, 0), entry.h2.stream_manager.activeStreamCount());
         try std.testing.expectEqual(@as(u32, 1), entry.active_requests);
@@ -7971,4 +8076,131 @@ test "provider route binds buffered and streaming requests to the alternate TLS 
     client.config.verify_ssl = false;
     try std.testing.expectError(error.InvalidEquivalentRoute, client.get(logical ++ "/read", opts));
     try std.testing.expectError(error.InvalidEquivalentRoute, client.getToWriter(selected, opts, arrayListWriter(&bytes, a), null, null));
+}
+
+test "H2 setup deadline physically interrupts silent settings without published interrupter" {
+    const Server = struct {
+        fn serve(listener: *socket_mod.TcpListener, io: Io) !void {
+            var peer = try listener.accept();
+            defer peer.socket.close();
+            peer.socket.enableNativeTimeouts();
+            try peer.socket.setRecvTimeout(2_000);
+            var reader = peer.socket.reader();
+            var h2 = H2Connection.initServer(std.testing.allocator, io);
+            defer h2.deinit();
+            try h2.readClientPreface(&reader);
+            var settings = try h2.readFrame(&reader);
+            defer settings.deinit(std.testing.allocator);
+            try std.testing.expect(settings.header.frame_type == .settings);
+            // Never send server SETTINGS. The unpublished connection has no
+            // background reader or request interrupter to close it for us.
+            var bytes: [128]u8 = undefined;
+            while (true) {
+                const n = std.posix.read(peer.socket.handle, &bytes) catch |err| switch (err) {
+                    error.ConnectionResetByPeer => break,
+                    else => return err,
+                };
+                if (n == 0) break;
+            }
+        }
+    };
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+    defer listener.deinit();
+    var server = try io.concurrent(Server.serve, .{ &listener, io });
+    defer server.cancel(io) catch {};
+    var client = Client.initWithConfig(std.testing.allocator, io, .{ .http2_enabled = true, .h2_read_idle_timeout_ms = 0, .timeouts = .{ .connect_ms = 0 } });
+    defer client.deinit();
+    var interrupt = RequestInterrupt{};
+    const started = common.milliTimestamp(io);
+    try std.testing.expectError(error.Timeout, client.getOrCreateH2Conn("127.0.0.1", listener.getLocalAddress().getPort(), false, started + 300, &interrupt));
+    try server.await(io);
+    try std.testing.expect(common.milliTimestamp(io) - started < 2_000);
+    try std.testing.expectEqual(@as(usize, 0), client.connection_slots.used.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), client.h2_opening.count());
+    try std.testing.expectEqual(@as(usize, 0), client.h2_conns.count());
+    try std.testing.expect(interrupt.socket == null and interrupt.h2_entry == null);
+}
+
+test "H2 cleanup lock deadline wakes the physical holder before retirement" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+    defer listener.deinit();
+    var socket = try Socket.connect(listener.getLocalAddress(), io);
+    defer socket.close();
+    var accepted = try listener.accept();
+    defer accepted.socket.close();
+    var entry: H2PoolEntry = .{ .socket = socket, .session = undefined, .h2 = H2Connection.initClient(alloc, io), .is_tls = false, .io = io, .cleanup_timeout_ms = 30 };
+    defer entry.h2.deinit();
+    var held: Io.Event = .unset;
+    const Worker = struct {
+        fn run(target: *H2PoolEntry, ready: *Io.Event) !void {
+            target.h2.write_mutex.lockUncancelable(target.io);
+            defer target.h2.write_mutex.unlock(target.io);
+            ready.set(target.io);
+            var byte: [1]u8 = undefined;
+            _ = target.socket.recv(&byte) catch |err| switch (err) {
+                error.RecvFailed => return,
+                else => return err,
+            };
+        }
+    };
+    var holder = try io.concurrent(Worker.run, .{ &entry, &held });
+    defer holder.cancel(io) catch {};
+    try held.wait(io);
+    Client.cleanupH2Stream(&entry, 1, null, false, io, alloc);
+    try holder.await(io);
+    try std.testing.expect(entry.broken.load(.acquire));
+}
+
+test "cold H2 callers share one SETTINGS exchange and return the socket slot" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+    defer listener.deinit();
+    const port = listener.getLocalAddress().getPort();
+    var client = Client.initWithConfig(a, io, .{ .pool_max_connections = 3, .h2_read_idle_timeout_ms = 0 });
+    defer client.deinit();
+    const Worker = struct {
+        const Observer = struct {
+            polls: std.atomic.Value(u32) = .init(0),
+            waiting: Io.Event = .unset,
+            fn poll(raw: *const anyopaque) bool {
+                const self: *@This() = @constCast(@as(*const @This(), @ptrCast(@alignCast(raw))));
+                if (self.polls.fetchAdd(1, .monotonic) == 1) self.waiting.set(std.testing.io);
+                return false;
+            }
+        };
+        fn acquire(c: *Client, endpoint: u16, observer: ?*Observer) !Client.H2Lease {
+            var interrupt: RequestInterrupt = .{ .external_cancellation = if (observer) |value| .{ .ptr = value, .is_cancelled_fn = Observer.poll } else null };
+            return c.getOrCreateH2Conn("127.0.0.1", endpoint, false, common.milliTimestamp(c.io) + 3000, &interrupt);
+        }
+    };
+    var first = try io.concurrent(Worker.acquire, .{ &client, port, @as(?*Worker.Observer, null) });
+    defer if (first.cancel(io)) |v| {
+        var lease = v;
+        lease.release();
+    } else |_| {};
+    var accepted = try listener.accept();
+    defer accepted.socket.close();
+    var h2 = H2Connection.initServer(a, io);
+    defer h2.deinit();
+    var reader = accepted.socket.reader();
+    try h2.readClientPreface(&reader);
+    var observer: Worker.Observer = .{};
+    var second = try io.concurrent(Worker.acquire, .{ &client, port, @as(?*Worker.Observer, &observer) });
+    defer if (second.cancel(io)) |v| {
+        var lease = v;
+        lease.release();
+    } else |_| {};
+    try observer.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expectEqual(@as(usize, 1), client.connection_slots.used.load(.acquire));
+    try h2.sendSettings(&accepted.socket);
+    // The futures retain their active leases until the deferred joins above.
+    const one = try first.await(io);
+    const two = try second.await(io);
+    try std.testing.expectEqual(one.entry, two.entry);
+    try std.testing.expectEqual(@as(usize, 1), client.connection_slots.used.load(.acquire));
 }

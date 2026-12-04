@@ -55,7 +55,7 @@ pub const H2Connection = struct {
     peer_settings: Http2Settings,
     is_server: bool,
     goaway_sent: bool = false,
-    goaway_received: bool = false,
+    goaway_received: std.atomic.Value(bool) = .init(false),
     last_peer_stream_id: u31 = 0,
     /// Highest peer-initiated stream ID we have processed (for GOAWAY, RFC 7540 §6.8).
     last_processed_stream_id: u31 = 0,
@@ -68,7 +68,7 @@ pub const H2Connection = struct {
 
     /// Signaled when send window increases (WINDOW_UPDATE received), allowing
     /// writeDataBlocking to wake up and send more data.
-    send_window_event: Io.Event = .unset,
+    send_window_generation: std.atomic.Value(u32) = .init(0),
 
     /// Maximum bytes of DATA payload allowed per stream. 0 = unlimited.
     /// Set from ServerConfig.max_body_size or ClientConfig.max_response_size.
@@ -374,10 +374,16 @@ pub const H2Connection = struct {
     ///
     /// **Caller must hold `write_mutex`**. The mutex is temporarily released
     /// while waiting for window space so the receive loop can process frames.
+    pub fn notifySendCredit(self: *Self, io: Io) void {
+        _ = self.send_window_generation.fetchAdd(1, .release);
+        io.futexWake(u32, &self.send_window_generation.raw, std.math.maxInt(u32));
+    }
+
     pub fn writeDataBlocking(self: *Self, writer: anytype, stream_id: u31, data: []const u8, end_stream: bool) !void {
         const max_size = self.peer_settings.max_frame_size;
 
         var offset: usize = 0;
+        var stall_deadline: ?Io.Timeout = null;
         while (offset < data.len) {
             const stream = self.stream_manager.getStream(stream_id) orelse return error.InvalidStreamId;
             if (stream.responseWriteError(self.is_server)) |err| return err;
@@ -391,25 +397,21 @@ pub const H2Connection = struct {
             const chunk_size = @min(remaining, @min(window, max_size));
 
             if (chunk_size == 0) {
-                // Window exhausted — release mutex, wait for WINDOW_UPDATE, reacquire.
-                {
-                    self.write_mutex.unlock(self.io);
-                    defer self.write_mutex.lockUncancelable(self.io);
-                    self.send_window_event.reset();
-                    // Re-check after reset (receive loop may have updated between our check and reset).
-                    const s2 = self.stream_manager.getStream(stream_id) orelse return error.InvalidStreamId;
-                    if (s2.responseWriteError(self.is_server)) |err| return err;
-                    const sw2: usize = if (s2.send_window > 0) @intCast(s2.send_window) else 0;
-                    const cw2: usize = if (self.stream_manager.connection_send_window > 0) @intCast(self.stream_manager.connection_send_window) else 0;
-                    if (sw2 == 0 or cw2 == 0) {
-                        self.send_window_event.waitTimeout(self.io, self.send_window_timeout) catch |err| switch (err) {
-                            error.Timeout => return error.Timeout,
-                            error.Canceled => return error.Canceled,
-                        };
-                    }
+                if (stall_deadline == null) stall_deadline = self.send_window_timeout.toDeadline(self.io);
+                if (stall_deadline.?.toDurationFromNow(self.io)) |duration| {
+                    if (duration.raw.toNanoseconds() <= 0) return error.Timeout;
                 }
+                const generation = self.send_window_generation.load(.acquire);
+                self.write_mutex.unlock(self.io);
+                {
+                    defer self.write_mutex.lockUncancelable(self.io);
+                    try self.io.futexWaitTimeout(u32, &self.send_window_generation.raw, generation, stall_deadline.?);
+                }
+                // Spurious wakes and competing streams cannot replace the
+                // original stall deadline. State is rechecked under the lock.
                 continue;
             }
+            stall_deadline = null;
 
             const chunk_i32: i32 = @intCast(chunk_size);
             try stream.updateSendWindow(-chunk_i32);
@@ -448,6 +450,7 @@ pub const H2Connection = struct {
             return;
         }
         try self.applyPeerSettings(frame.payload);
+        self.notifySendCredit(self.io);
         try self.sendSettingsAck(writer);
     }
 
@@ -510,7 +513,7 @@ pub const H2Connection = struct {
             };
         }
         // Wake any fiber blocked in writeDataBlocking waiting for window space.
-        self.send_window_event.set(self.io);
+        self.notifySendCredit(self.io);
     }
 
     /// Handles a received GOAWAY frame. Signals streams above the peer's
@@ -519,11 +522,12 @@ pub const H2Connection = struct {
     pub fn handleGoaway(self: *Self, frame: *const Frame) !void {
         if (frame.payload.len < 8) return error.FrameSizeError;
         const received_last_stream_id: u31 = @intCast(mem.readInt(u32, frame.payload[0..4], .big) & 0x7FFFFFFF);
-        self.last_peer_stream_id = if (self.goaway_received)
+        self.last_peer_stream_id = if (self.goaway_received.load(.acquire))
             @min(self.last_peer_stream_id, received_last_stream_id)
         else
             received_last_stream_id;
-        self.goaway_received = true;
+        defer self.notifySendCredit(self.io);
+        self.goaway_received.store(true, .release);
 
         // Signal streams above last_stream_id — they were never processed.
         var it = self.stream_manager.streams.iterator();
@@ -550,7 +554,7 @@ pub const H2Connection = struct {
     pub fn peerGoawayState(self: *Self) PeerGoawayState {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
-        if (!self.goaway_received) return .none;
+        if (!self.goaway_received.load(.acquire)) return .none;
         var it = self.stream_manager.streams.iterator();
         while (it.next()) |entry| {
             const stream = entry.value_ptr.*;
@@ -571,7 +575,7 @@ pub const H2Connection = struct {
     /// Returns true if the connection is draining (GOAWAY sent or received)
     /// and no streams are still open.
     pub fn isDrained(self: *const Self) bool {
-        return (self.goaway_sent or self.goaway_received) and
+        return (self.goaway_sent or self.goaway_received.load(.acquire)) and
             self.stream_manager.activeStreamCount() == 0;
     }
 
@@ -831,7 +835,7 @@ pub const H2Connection = struct {
             if (sid <= self.stream_manager.max_closed_stream_id) return error.ClosedStream;
 
             // RFC 7540 §5.1.2: Don't create new streams after GOAWAY.
-            if (self.goaway_received) return error.ProtocolError;
+            if (self.goaway_received.load(.acquire)) return error.ProtocolError;
 
             // RFC 7540 §5.1.1: Peer stream IDs must be monotonically increasing.
             if (is_peer_initiated) {
@@ -1051,6 +1055,7 @@ pub const H2Connection = struct {
                 if (stream.state == .closed) return;
                 stream.cancellation.store(true, .release);
                 stream.stream_error = error.StreamReset;
+                self.notifySendCredit(self.io);
                 stream.completed = true;
                 stream.reset();
                 stream.completion_event.set(self.io);
@@ -1228,11 +1233,12 @@ pub const H2Connection = struct {
     pub fn signalAllStreams(self: *Self, err: anyerror) void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
+        defer self.notifySendCredit(self.io);
         var it = self.stream_manager.streams.iterator();
         while (it.next()) |entry| {
             const s = entry.value_ptr.*;
             s.cancellation.store(true, .release);
-            if (!s.completed) {
+            if (s.state != .closed) {
                 s.stream_error = err;
                 s.completed = true;
                 if (s.data_event) |ev| ev.set(self.io);
@@ -1461,7 +1467,7 @@ test "GOAWAY handling" {
     defer frame.deinit(allocator);
 
     try conn.handleGoaway(&frame);
-    try std.testing.expect(conn.goaway_received);
+    try std.testing.expect(conn.goaway_received.load(.acquire));
     try std.testing.expectEqual(@as(u31, 7), conn.last_peer_stream_id);
 }
 
@@ -2524,7 +2530,7 @@ test "deliverToMailbox refuses new streams after GOAWAY" {
     defer server.deinit();
 
     // Simulate receiving GOAWAY.
-    server.goaway_received = true;
+    server.goaway_received.store(true, .release);
 
     // Try to deliver a HEADERS frame for a new stream.
     var frame = Frame{
@@ -2537,7 +2543,7 @@ test "deliverToMailbox refuses new streams after GOAWAY" {
     // Existing stream should still work.
     const stream = try server.stream_manager.getOrCreateStream(1);
     stream.state = .open;
-    server.goaway_received = true; // re-set after getOrCreateStream
+    server.goaway_received.store(true, .release); // re-set after getOrCreateStream
 
     var data_frame = Frame{
         .header = .{ .length = 5, .frame_type = .data, .flags = 0, .stream_id = 1 },
@@ -3531,4 +3537,61 @@ test "H2 error envelopes select their bounded limit before DATA allocation" {
             try std.testing.expectEqual(@as(usize, 0), stream.data_buf.items.len);
         }
     }
+}
+
+test "H2 flow disconnect wakes credit waiters even with no DATA event" {
+    var h2 = H2Connection.initServer(std.testing.allocator, std.testing.io);
+    defer h2.deinit();
+    const stream = try h2.stream_manager.getOrCreateStream(1);
+    stream.state = .half_closed_remote;
+    stream.completed = true;
+    stream.end_stream_received = true;
+    stream.send_window = 0;
+    const generation = h2.send_window_generation.load(.acquire);
+    h2.signalAllStreams(error.ConnectionClosed);
+    try std.testing.expect(h2.send_window_generation.load(.acquire) != generation);
+    try std.testing.expectEqual(error.ConnectionClosed, stream.stream_error.?);
+    try std.testing.expectEqual(error.ConnectionClosed, stream.responseWriteError(true).?);
+    // Notification before the physical wait cannot be lost.
+    try std.testing.io.futexWaitTimeout(u32, &h2.send_window_generation.raw, generation, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } });
+}
+
+test "two H2 writers wake independently as their streams regain credit" {
+    const io = std.testing.io;
+    var h2 = H2Connection.initServer(std.testing.allocator, io);
+    defer h2.deinit();
+    for ([_]u31{ 1, 3 }) |id| {
+        const stream = try h2.stream_manager.getOrCreateStream(id);
+        stream.state = .half_closed_remote;
+        stream.send_window = 0;
+    }
+    const Worker = struct {
+        fn write(conn: *H2Connection, id: u31, ready: *Io.Event) !void {
+            var output: Io.Writer.Discarding = .init(&.{});
+            conn.write_mutex.lockUncancelable(conn.io);
+            defer conn.write_mutex.unlock(conn.io);
+            ready.set(conn.io);
+            try conn.writeDataBlocking(&output.writer, id, "x", true);
+            try std.testing.expectEqual(@as(usize, 10), output.fullCount());
+        }
+        fn grant(conn: *H2Connection, id: u31) !void {
+            conn.write_mutex.lockUncancelable(conn.io);
+            defer conn.write_mutex.unlock(conn.io);
+            var payload = [_]u8{ 0, 0, 0, 1 };
+            const frame: Frame = .{ .header = .{ .length = 4, .frame_type = .window_update, .flags = 0, .stream_id = id }, .payload = &payload };
+            try conn.handleWindowUpdate(&frame);
+        }
+    };
+    var first_ready: Io.Event = .unset;
+    var second_ready: Io.Event = .unset;
+    var first = try io.concurrent(Worker.write, .{ &h2, @as(u31, 1), &first_ready });
+    defer first.cancel(io) catch {};
+    try first_ready.wait(io);
+    var second = try io.concurrent(Worker.write, .{ &h2, @as(u31, 3), &second_ready });
+    defer second.cancel(io) catch {};
+    try second_ready.wait(io);
+    try Worker.grant(&h2, 3);
+    try second.await(io);
+    try Worker.grant(&h2, 1);
+    try first.await(io);
 }
