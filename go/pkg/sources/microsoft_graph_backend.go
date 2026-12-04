@@ -82,6 +82,16 @@ type MicrosoftGraphOptions struct {
 	Key                               []byte                `json:"-"`
 	Backend                           MicrosoftGraphBackend `json:"-"`
 }
+
+// MicrosoftResyncReason identifies why an accepted incremental graph needs a
+// fresh baseline. It contains no cursor, provider prose or document identity.
+type MicrosoftResyncReason string
+
+const (
+	MicrosoftResyncCursorExpired MicrosoftResyncReason = "cursor_expired"
+	MicrosoftResyncTopologyLimit MicrosoftResyncReason = "topology_limit"
+)
+
 type microsoftSharedGraphStore struct {
 	backend        MicrosoftGraphBackend
 	discardPending bool // Explicit restart obtains a new authoritative baseline.

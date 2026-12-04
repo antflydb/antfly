@@ -503,6 +503,99 @@ def _region_window_pdf(pages, inline_image=False, *, labeled_plate=False):
 
 
 @pytest.mark.parametrize(
+    ("finish", "reading", "complete"),
+    [
+        ("stop", "FOOTER", True),
+        ("length", "FOOTER", False),
+        ("stop", "INVENTED", False),
+    ],
+)
+def test_generator_repairs_only_corroborated_completed_crops(
+    stateful_api, pdf_ocr_e2e_server, finish, reading, complete
+):
+    server = pdf_ocr_e2e_server
+    server.recovery_crop_text = "primary truncates"
+    server.truncating_widths = {201}
+    server.generator_model = "example/vision@" + "b" * 40
+    server.generator_text = reading
+    server.generator_finish_reason = finish
+    table = f"generator_page_recovery_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    pdf = _region_window_pdf(1, labeled_plate=True)
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+        "recovery_generator": {
+            "provider": "antfly",
+            "model": server.generator_model,
+            "api_url": server.reader_api_url,
+            "max_tokens": 128,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["execution"] = {"max_ocr_recovery_regions": 2}
+    stateful_api.put(
+        f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", artifact
+    )
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "crop.pdf",
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+            }
+        },
+        sync_level="write",
+    )
+    path = (
+        f"{_document_artifact_path(table, 'pdf', DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
+    )
+
+    def ready():
+        try:
+            manifest = stateful_api.get(path)
+        except requests.HTTPError:
+            return None
+        return manifest if manifest.get("unit_count") == 1 else None
+
+    manifest = wait_until(ready, timeout_s=90, interval_s=0.25)
+    assert manifest, server.stats()
+    assert server.generator_calls, manifest
+    assert len(server.generator_calls) <= 2
+    for call in server.generator_calls:
+        assert call["model"] == server.generator_model
+        assert call["max_tokens"] == 128
+        parts = call["messages"][0]["content"]
+        images = [part for part in parts if part["type"] == "media"]
+        assert len(images) == 1 and images[0]["mime_type"] == "image/png"
+        assert base64.b64decode(images[0]["data"]).startswith(b"\x89PNG")
+    assert manifest["ocr_failed_page_numbers"] == ([] if complete else [1]), manifest
+    response = stateful_api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                }
+            },
+        },
+    )
+    unit = response["responses"][0]["hits"]["hits"][0]["_source"]
+    assert "INVENTED" not in unit["text"]
+    if complete:
+        assert unit["provenance"]["reader_revision"] == "b" * 40
+        assert unit["provenance"]["method"] == "ocr_text_regions"
+
+
+@pytest.mark.parametrize(
     ("pages", "limit", "crop_text", "failed", "inline_image"),
     [
         (1, 5, "FOOTER", [1], False),

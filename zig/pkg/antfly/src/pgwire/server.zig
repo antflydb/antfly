@@ -16,6 +16,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const backend = @import("backend.zig");
+const Pool = @import("transaction_pool.zig").Pool;
 const Budget = @import("budget.zig").Budget;
 
 const linux_host = @import("builtin").os.tag == .linux;
@@ -36,6 +37,9 @@ pub const Config = struct {
     bind_port: u16 = 5432,
     selinux_endpoint: ?SelinuxEndpoint = null,
     max_connections: u16 = 32,
+    max_transactions: u16 = 8,
+    max_transaction_waiters: u16 = 32,
+    transaction_wait_timeout_ms: u32 = 5000,
     limits: protocol.Limits = .{},
     // There is no built-in TLS termination yet. A remote bind must explicitly
     // acknowledge that TLS/authenticated private-network protection is supplied
@@ -48,6 +52,51 @@ pub const Server = struct {
 
     pub fn address(self: Server) std.Io.net.IpAddress {
         return self.state.?.listener.socket.address;
+    }
+
+    pub const Stats = struct {
+        max_connections: u16,
+        connected: u32,
+        capacity: u16,
+        in_use: u16,
+        open_transactions: u16,
+        max_waiters: u16,
+        waiting: u16,
+        rejected: u64,
+        timed_out: u64,
+
+        pub fn writePrometheus(self: Stats, writer: *std.Io.Writer) !void {
+            const append = @import("antfly_local_sources").common_prometheus.appendPromMetric;
+            try append(writer, "antfly_pgwire_connection_limit", "gauge", "Maximum authenticated connections on this listener", self.max_connections);
+            try append(writer, "antfly_pgwire_connected_clients", "gauge", "Authenticated clients on this listener", self.connected);
+            try append(writer, "antfly_pgwire_transaction_capacity", "gauge", "Concurrent SQL transaction slots on this listener", self.capacity);
+            try append(writer, "antfly_pgwire_transaction_slots_in_use", "gauge", "Slots held by explicit transactions or implicit query cycles", self.in_use);
+            try append(writer, "antfly_pgwire_open_transactions", "gauge", "Open explicit transactions including idle and failed transactions", self.open_transactions);
+            try append(writer, "antfly_pgwire_transaction_queue_capacity", "gauge", "Maximum clients waiting for a listener transaction slot", self.max_waiters);
+            try append(writer, "antfly_pgwire_transaction_waiters", "gauge", "Clients queued for a listener transaction slot", self.waiting);
+            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by the full transaction queue", self.rejected);
+            try append(writer, "antfly_pgwire_transaction_wait_timeouts_total", "counter", "Requests that exceeded the transaction wait deadline", self.timed_out);
+        }
+    };
+
+    pub fn stats(self: Server) Stats {
+        const state = self.state.?;
+        const io = state.config.io;
+        state.mutex.lockUncancelable(io);
+        defer state.mutex.unlock(io);
+        state.pool.mutex.lockUncancelable(io);
+        defer state.pool.mutex.unlock(io);
+        return .{
+            .max_connections = state.config.max_connections,
+            .connected = state.sessions.count(),
+            .capacity = state.pool.capacity,
+            .in_use = state.pool.used,
+            .open_transactions = state.pool.open_transactions,
+            .max_waiters = state.pool.max_waiters,
+            .waiting = state.pool.waiting,
+            .rejected = state.pool.rejected,
+            .timed_out = state.pool.timed_out,
+        };
     }
 
     pub fn deinit(self: *Server) void {
@@ -69,6 +118,7 @@ const State = struct {
     alloc: std.mem.Allocator,
     config: Config,
     listener: std.Io.net.Server,
+    pool: Pool,
     tasks: std.Io.Group = .init,
     active: std.atomic.Value(u32) = .init(0),
     mutex: std.Io.Mutex = .init,
@@ -147,12 +197,15 @@ const State = struct {
         defer self.mutex.unlock(self.config.io);
         const session = self.sessions.get(pid) orelse return;
         if (session.cancel_key != secret) return;
-        if (session.executing.load(.acquire)) session.cancel_requested.store(true, .release);
+        if (session.executing.load(.acquire)) {
+            session.cancel_requested.store(true, .release);
+            self.pool.interrupt(self.config.io, &session.slot);
+        }
     }
 };
 
 pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
-    if (config.max_connections == 0 or config.limits.frame_bytes < 8 or
+    if (config.max_connections == 0 or config.max_transactions == 0 or config.transaction_wait_timeout_ms == 0 or config.limits.frame_bytes < 8 or
         config.limits.frame_bytes > std.math.maxInt(i32) or
         config.limits.parameters > std.math.maxInt(i16) or config.limits.columns > std.math.maxInt(i16) or
         config.limits.connection_bytes < config.limits.frame_bytes or
@@ -171,7 +224,11 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         if (!config.allow_insecure_non_loopback and !isLoopback(address)) return error.PgwireRequiresProtectedTransport;
         break :tcp try address.listen(config.io, .{ .reuse_address = true });
     };
-    self.* = .{ .alloc = alloc, .config = config, .listener = listener };
+    self.* = .{ .alloc = alloc, .config = config, .listener = listener, .pool = .{
+        .capacity = @min(config.max_connections, config.max_transactions),
+        .max_waiters = config.max_transaction_waiters,
+        .wait_timeout_ms = config.transaction_wait_timeout_ms,
+    } };
     errdefer self.listener.deinit(config.io);
     try self.tasks.concurrent(config.io, State.acceptLoop, .{self});
     return .{ .state = self };
@@ -202,6 +259,7 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         .alloc = budget.allocator(),
         .io = io,
         .source = state.config.backend,
+        .pool = &state.pool,
         .selinux_ingress = if (selinux_connection) |*connection| connection.ingress() else null,
         .reader = &reader.interface,
         .writer = &writer.interface,

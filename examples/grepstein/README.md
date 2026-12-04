@@ -1154,31 +1154,26 @@ and `coverage: partial`. Use the combined binding as input when adding another
 review. Grep checks the current source revision in the same snapshot as the
 text, including when using an old binding. A changed revision asks for a
 fresh review. The extraction manifest continues to report its actual OCR
-outcome. Only a verified whole-page transcription qualifies for page repair.
+outcome. Only a verified whole-page transcription can establish complete page coverage.
 
 ### Publish reviewed fragments into the native PDF text index
 
-For a table with trusted document writers, set `execution.accept_page_reviews` to
-`true` on its document extraction producer. This authorizes document writers to
-supply transcribed fragments for incomplete PDF pages. Use a conditional source
-transaction for each page. Read the current source and its converged artifact
-manifest, and review the **composited display** of the exact PDF window.
+Use the artifact seed API on a local or Lite table. Read the source with its
+current row version and its converged extraction manifest. Review the
+composited display of the exact PDF window before submitting any fragments.
 
 ```sh
 python3 examples/grepstein/review_ocr_fragments.py record.json window.pdf review.json \
-  --native-manifest manifest.json > transaction.json
+  --native-manifest manifest.json > seed-batch.json
 curl --fail-with-body -H "Authorization: Bearer $ANTFLY_API_KEY" \
-  -H 'Content-Type: application/json' --data-binary @transaction.json \
-  "$ANTFLY_API_URL/transactions/commit"
+  -H 'Content-Type: application/json' --data-binary @seed-batch.json \
+  "$ANTFLY_API_URL/tables/$ANTFLY_TABLE/batch"
 ```
 
-The transaction stages `antfly_pdf_page_review` on the source. Acceptance of
-the source write does not confirm publication. Check the manifest generation
-and the selected unit's `provenance.page_review.source_generation`. If replay
-has not picked up the observation, use the existing per-document artifact
-reprocess endpoint and check again. A new observation must carry the current
-manifest generation, source fingerprint and SHA-256 of the PDF. Submit reviews
-one at a time and wait for publication before revising another page.
+The seed names the observed generation, source fingerprint and PDF digest.
+Once the batch succeeds, wait for the selected unit's
+`provenance.page_review.source_generation` and check a search for the
+reviewed text. Publication runs through normal artifact replay.
 
 Fragment rectangles are normalized display coordinates, measured from the top
 left. The extraction unit retains the original text, failure status and warning.

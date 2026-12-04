@@ -55,6 +55,8 @@ class CloudTests(unittest.TestCase):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 for key, value in headers.items():
+                    if "\r" in key or "\n" in key or "\r" in value or "\n" in value:
+                        continue
                     self.send_header(key.replace("_", "-"), value)
                 self.end_headers()
                 self.wfile.write(raw)

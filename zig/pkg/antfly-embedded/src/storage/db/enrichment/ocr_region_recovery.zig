@@ -190,6 +190,29 @@ pub const Corroboration = struct {
     }
 };
 
+/// A candidate can locate a retained phrase only when its complete words
+/// occur exactly once. UTF-8 offsets always index the original page text.
+pub fn uniqueSourceSpan(source: []const u8, candidate: []const u8) ?[2]u32 {
+    if (candidate.len == 0 or candidate.len > source.len) return null;
+    var pos: usize = 0;
+    var found: ?[2]u32 = null;
+    while (std.mem.indexOfPos(u8, source, pos, candidate)) |start| {
+        const end = start + candidate.len;
+        pos = start + 1;
+        if (start != 0 and !std.ascii.isWhitespace(source[start - 1])) continue;
+        if (end != source.len and !std.ascii.isWhitespace(source[end])) continue;
+        if (found != null) return null;
+        found = .{ std.math.cast(u32, start) orelse return null, std.math.cast(u32, end) orelse return null };
+    }
+    return found;
+}
+
+test "partial generation grounds only unique complete words in retained text" {
+    try std.testing.expectEqual([2]u32{ 3, 8 }, uniqueSourceSpan("é label later", "label").?);
+    for ([_][]const u8{ "echo", "pref", "guess", "" }) |candidate|
+        try std.testing.expect(uniqueSourceSpan("echo echo prefix", candidate) == null);
+}
+
 fn corroborated(expected: []const u8, actual: []const u8) bool {
     var check = Corroboration.init(expected);
     return check.accept(actual) and check.complete();

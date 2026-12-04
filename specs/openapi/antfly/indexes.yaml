@@ -376,6 +376,9 @@ components:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
         quality:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
+        recovery_generator:
+          $ref: '../shared/generating.yaml#/components/schemas/AntflyGeneratorConfig'
+          description: Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
         recovery_model:
           type: string
           description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
@@ -1323,9 +1326,6 @@ components:
           format: uint64
           minimum: 1
           description: "Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts."
-        accept_page_reviews:
-          type: boolean
-          description: "Enable trusted document writers to submit generation- and content-bound partial PDF page reviews in antfly_pdf_page_review. Reviewed text is searchable and retains incomplete OCR coverage. Omission disables review ingestion."
         max_ocr_recovery_regions:
           type: integer
           minimum: 1

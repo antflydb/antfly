@@ -122,6 +122,9 @@ pub const Listener = struct {
             .bind_port = config.bind_port,
             .selinux_endpoint = endpoint,
             .max_connections = config.max_connections,
+            .max_transactions = config.max_transactions,
+            .max_transaction_waiters = config.max_transaction_waiters,
+            .transaction_wait_timeout_ms = config.transaction_wait_timeout_ms,
             .allow_insecure_non_loopback = config.externally_protected_transport,
         });
         return self;

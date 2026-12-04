@@ -8901,16 +8901,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
-                    if (page.page_bbox) |expected| {
+                    if (page.page_bbox != null or page.review != null) {
                         const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
                         defer alloc.free(id);
                         const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
                         defer alloc.free(unit_key);
                         const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
                         defer alloc.free(bytes);
-                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, extraction_status: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
-                        if (!std.mem.eql(f64, &expected, &(page_header.value.provenance.page_bbox orelse return error.ArtifactSeedNotAccepted))) return error.ArtifactSeedNotAccepted;
+                        const header = page_header.value.provenance;
+                        const bounds = header.page_bbox orelse return error.ArtifactSeedNotAccepted;
+                        if (page.review != null and !std.mem.eql(u8, header.extraction_status orelse "", "failed_ocr")) return error.ArtifactSeedNotAccepted;
+                        if (page.page_bbox) |expected| if (!std.mem.eql(f64, &expected, &bounds)) return error.ArtifactSeedNotAccepted;
                     }
                 }
                 const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);

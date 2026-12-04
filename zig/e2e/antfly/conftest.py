@@ -899,7 +899,7 @@ def _e2e_backup_connections() -> dict:
 
 
 def _write_remote_content_e2e_config(
-    root: Path, *, pgwire_port: int | None = None
+    root: Path, *, pgwire_port: int | None = None, pgwire_options: dict | None = None
 ) -> Path:
     config_path = root / "antfly-e2e.json"
     config_path.write_text(
@@ -910,6 +910,7 @@ def _write_remote_content_e2e_config(
                 **(
                     {
                         "pgwire": {
+                            **(pgwire_options or {}),
                             "enabled": True,
                             "bind_host": "127.0.0.1",
                             "bind_port": pgwire_port,
@@ -937,7 +938,15 @@ def _write_remote_content_e2e_config(
 
 
 class AntflyServer:
-    def __init__(self, binary: str, host: str, port: int):
+    def __init__(
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        config_path: Path | None = None,
+        sql_worker: bool = False,
+    ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
             setup.callback(self.port_reservations.close)
@@ -949,19 +958,20 @@ class AntflyServer:
             self.log_path = root / "server.log"
             self.log_file = setup.enter_context(self.log_path.open("w"))
             env = os.environ.copy()
-            env.update(
-                {
-                    "ANTFLY_SERVERLESS_ARTIFACTS_URI": f"file://{root / 'artifacts'}",
-                    "ANTFLY_SERVERLESS_MANIFESTS_URI": f"file://{root / 'manifests'}",
-                    "ANTFLY_SERVERLESS_WAL_URI": f"file://{root / 'wal'}",
-                    "ANTFLY_SERVERLESS_PROGRESS_URI": f"file://{root / 'progress'}",
-                    "ANTFLY_SERVERLESS_CATALOG_URI": f"file://{root / 'catalog'}",
-                    "ANTFLY_SERVERLESS_QUERY_CACHE_DIR": str(root / "cache"),
-                }
-            )
+            if sql_worker:
+                env["ANTFLY_SQL_QUERY_WORKERS"] = json.dumps([self.url])
+            env["ANTFLY_SERVERLESS_QUERY_CACHE_DIR"] = str(root / "cache")
             command = _serverless_combined_command(
                 binary, host=host, port=port, root=root
             )
+            for lane in ("artifacts", "manifests", "wal", "progress", "catalog"):
+                key = f"ANTFLY_SERVERLESS_{lane.upper()}_URI"
+                if config_path is None:
+                    env[key] = (root / lane).as_uri()
+                else:
+                    env.pop(key, None)
+            if config_path is not None:
+                command.extend(["--config", str(config_path)])
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
         try:
@@ -979,8 +989,8 @@ class AntflyServer:
             self.stop()
             raise
         if not wait_for_server(self.url, processes=[("server", self.proc)]):
-            self.stop()
             out = _read_log_tail(self.log_path)
+            self.stop()
             raise RuntimeError(f"Server failed to start at {self.url}\n{out}")
 
     def debug_logs(self) -> str:
@@ -1291,8 +1301,16 @@ class StatefulAntflyServer:
                 self.metadata_config_path.write_text(
                     json.dumps(metadata_config), encoding="utf-8"
                 )
+            self.pgwire_port = None
             self.data_config_path = None
             if data_config is not None:
+                listener = data_config.get("pgwire", {})
+                if listener.get("enabled") and listener.get("bind_port") == 0:
+                    self.pgwire_port = self.port_reservations.reserve()
+                    data_config = {
+                        **data_config,
+                        "pgwire": {**listener, "bind_port": self.pgwire_port},
+                    }
                 self.data_config_path = self.root / "data-config.json"
                 self.data_config_path.write_text(
                     json.dumps(data_config), encoding="utf-8"
@@ -1309,6 +1327,9 @@ class StatefulAntflyServer:
                 self.metadata_admin_port,
                 self.data_raft_port,
             ) = self.port_reservations.reserve_many(3)
+            self.data_ports = (self.port, self.data_raft_port)
+            if self.pgwire_port is not None:
+                self.data_ports += (self.pgwire_port,)
             self.metadata_admin_url = f"http://{host}:{self.metadata_admin_port}"
             setup.pop_all()
 
@@ -1368,7 +1389,7 @@ class StatefulAntflyServer:
         if self.data_config_path is not None:
             data_command.extend(["--config", str(self.data_config_path)])
         self.data_proc = self.port_reservations.handoff_to(
-            (self.port, self.data_raft_port),
+            self.data_ports,
             lambda: subprocess.Popen(
                 data_command,
                 env=(
@@ -1441,8 +1462,7 @@ class StatefulAntflyServer:
         self.port_reservations.ensure_reserved(
             self.metadata_port,
             self.metadata_admin_port,
-            self.port,
-            self.data_raft_port,
+            *self.data_ports,
         )
 
     def resume(self) -> None:
@@ -1486,6 +1506,7 @@ class StandaloneAntflyServer:
         port: int,
         *,
         pgwire: bool = False,
+        pgwire_options: dict | None = None,
         metrics: bool = False,
         api_root: str | None = None,
         config_path: Path | None = None,
@@ -1508,7 +1529,11 @@ class StandaloneAntflyServer:
             setup.callback(self.port_reservations.close)
             port = self.port_reservations.reserve_requested(port)
             self.port = port
-            self.pgwire_port = self.port_reservations.reserve() if pgwire else None
+            self.pgwire_port = (
+                self.port_reservations.reserve()
+                if pgwire or pgwire_options is not None
+                else None
+            )
             self.health_port = self.port_reservations.reserve() if metrics else None
             self.health_url = f"http://{host}:{self.health_port}" if metrics else None
             self.url = f"http://{host}:{port}"
@@ -1520,6 +1545,16 @@ class StandaloneAntflyServer:
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
+            if pgwire_options is not None:
+                if config_path is not None:
+                    raise ValueError(
+                        "pgwire_options and config_path both supply the listener configuration"
+                    )
+                self.config_path = _write_remote_content_e2e_config(
+                    self.root,
+                    pgwire_port=self.pgwire_port,
+                    pgwire_options=pgwire_options,
+                )
             require_standalone_storage_headroom(self.root)
             self.replica_root = self.root / "replicas"
             self.log_path = self.root / "server.log"
@@ -1819,6 +1854,10 @@ class PdfOcrE2EServer:
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
         self.recovery_model: str | None = None
+        self.generator_model: str | None = None
+        self.generator_calls = []
+        self.generator_text = "FOOTER"
+        self.generator_finish_reason = "stop"
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
@@ -1869,6 +1908,19 @@ class PdfOcrE2EServer:
                             }
                         }
                     }
+                    if outer.generator_model:
+                        reader = next(iter(catalog["readers"].values()))
+                        catalog["generators"] = {
+                            outer.generator_model: {
+                                "inputs": reader["inputs"],
+                                "inference_capabilities": {
+                                    **reader["inference_capabilities"],
+                                    "task": "generate",
+                                    "output": "generated_text",
+                                    "accepted_mime_types": ["text/plain", "image/png"],
+                                },
+                            }
+                        }
                     if outer.recovery_model:
                         readers = catalog["readers"]
                         readers[outer.recovery_model] = next(iter(readers.values()))
@@ -1893,6 +1945,36 @@ class PdfOcrE2EServer:
                 self.wfile.write(pdf)
 
             def do_POST(self) -> None:  # noqa: N802
+                if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
+                    payload = json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                    )
+                    results = []
+                    for index, item in enumerate(payload["requests"]):
+                        with outer._lock:
+                            outer.generator_calls.append(item["body"])
+                        results.append(
+                            {
+                                "index": index,
+                                "response": {
+                                    "choices": [
+                                        {
+                                            "finish_reason": outer.generator_finish_reason,
+                                            "message": {
+                                                "content": outer.generator_text
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    reply = json.dumps({"data": results}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                    return
                 if self.path != f"{INFERENCE_PUBLIC_API_ROOT}/read":
                     self.send_error(404)
                     return

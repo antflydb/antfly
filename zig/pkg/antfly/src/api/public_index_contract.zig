@@ -555,7 +555,7 @@ pub fn createdFieldValueMatches(shape: CreatedObjectShape, field: []const u8, va
         .chunker_output_window => unsignedIntegerMatches(value, if (std.mem.eql(u8, field, "ordinal")) std.math.maxInt(u64) else std.math.maxInt(u32)),
         .chunker_embedding => if (std.mem.eql(u8, field, "dimensions")) isInteger(value) else if (std.mem.eql(u8, field, "execute") or std.mem.eql(u8, field, "allow_partial")) isBool(value) else isString(value),
         .index_execution => value == .object,
-        .execution_policy => if (std.mem.eql(u8, field, "accept_page_reviews")) isBool(value) else isInteger(value),
+        .execution_policy => isInteger(value),
         .enrichment_neighbor_context => enrichmentNeighborContextFieldValueMatches(field, value),
         .enrichment_seed_mapping => enrichmentSeedMappingFieldValueMatches(field, value),
     };
@@ -978,7 +978,6 @@ pub fn isAllowedIndexExecutionField(field: []const u8) bool {
 pub fn isAllowedExecutionPolicyField(field: []const u8) bool {
     return std.mem.eql(u8, field, "max_output_tokens_per_item") or
         std.mem.eql(u8, field, "max_encoded_bytes_per_attachment") or
-        std.mem.eql(u8, field, "accept_page_reviews") or
         std.mem.eql(u8, field, "max_ocr_recovery_regions") or
         std.mem.eql(u8, field, "batch_items") or
         std.mem.eql(u8, field, "batch_bytes") or

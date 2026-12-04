@@ -29,9 +29,6 @@ class ExecutionPolicy:
                 framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
                 adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own
                 budgets. Changing this setting preserves accepted artifacts.
-            accept_page_reviews (bool | Unset): Enable trusted document writers to submit generation- and content-bound
-                partial PDF page reviews in antfly_pdf_page_review. Reviewed text is searchable and retains incomplete OCR
-                coverage. Omission disables review ingestion.
             max_ocr_recovery_regions (int | Unset): Opt in to bounded region reads after a pinned PDF reader truncates a
                 page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and
                 corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing
@@ -43,7 +40,6 @@ class ExecutionPolicy:
     batch_bytes: int | Unset = UNSET
     max_document_pages: int | Unset = UNSET
     max_encoded_bytes_per_attachment: int | Unset = UNSET
-    accept_page_reviews: bool | Unset = UNSET
     max_ocr_recovery_regions: int | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
@@ -56,8 +52,6 @@ class ExecutionPolicy:
         max_document_pages = self.max_document_pages
 
         max_encoded_bytes_per_attachment = self.max_encoded_bytes_per_attachment
-
-        accept_page_reviews = self.accept_page_reviews
 
         max_ocr_recovery_regions = self.max_ocr_recovery_regions
 
@@ -74,8 +68,6 @@ class ExecutionPolicy:
             field_dict["max_document_pages"] = max_document_pages
         if max_encoded_bytes_per_attachment is not UNSET:
             field_dict["max_encoded_bytes_per_attachment"] = max_encoded_bytes_per_attachment
-        if accept_page_reviews is not UNSET:
-            field_dict["accept_page_reviews"] = accept_page_reviews
         if max_ocr_recovery_regions is not UNSET:
             field_dict["max_ocr_recovery_regions"] = max_ocr_recovery_regions
 
@@ -94,8 +86,6 @@ class ExecutionPolicy:
 
         max_encoded_bytes_per_attachment = d.pop("max_encoded_bytes_per_attachment", UNSET)
 
-        accept_page_reviews = d.pop("accept_page_reviews", UNSET)
-
         max_ocr_recovery_regions = d.pop("max_ocr_recovery_regions", UNSET)
 
         execution_policy = cls(
@@ -104,7 +94,6 @@ class ExecutionPolicy:
             batch_bytes=batch_bytes,
             max_document_pages=max_document_pages,
             max_encoded_bytes_per_attachment=max_encoded_bytes_per_attachment,
-            accept_page_reviews=accept_page_reviews,
             max_ocr_recovery_regions=max_ocr_recovery_regions,
         )
 

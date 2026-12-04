@@ -2184,6 +2184,8 @@ from .pattern_match import PatternMatch
 from .pattern_match_bindings import PatternMatchBindings
 from .pattern_match_computed import PatternMatchComputed
 from .pattern_step import PatternStep
+from .pdf_page_fragment_review import PdfPageFragmentReview
+from .pdf_page_review_fragment import PdfPageReviewFragment
 from .permission import Permission
 from .permission_type import PermissionType
 from .phrase_query import PhraseQuery
@@ -4845,6 +4847,8 @@ __all__ = (
     "PatternMatchBindings",
     "PatternMatchComputed",
     "PatternStep",
+    "PdfPageFragmentReview",
+    "PdfPageReviewFragment",
     "Permission",
     "PermissionType",
     "PhraseQuery",

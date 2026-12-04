@@ -64,7 +64,6 @@ def test_native_partial_review_search_correction_withdrawal(
                 {
                     "kind": "asset",
                     "field": "url",
-                    "execution": {"accept_page_reviews": True},
                     "content_type": "application/json",
                     "producer_json": json.dumps(
                         {
@@ -183,53 +182,48 @@ def test_native_partial_review_search_correction_withdrawal(
                     "X-Antfly-Version"
                 ]
                 review = {
-                    "artifact": artifact,
-                    "generation": generation,
                     "pdf_sha256": hashlib.sha256(pdf).hexdigest(),
-                    "source_fingerprint": original["source_fingerprint"],
-                    "page": 1,
                     "reviewer": "fixture-reviewer",
                     "fragments": [{"text": word, "bbox": [0.1, 0.2, 0.3, 0.4]}]
                     if word
                     else [],
                 }
-                put(
-                    "POST",
-                    "/transactions/commit",
-                    {
-                        "tables": {
-                            "docs": {
-                                "transforms": [
-                                    {
-                                        "key": "scan",
-                                        "upsert": False,
-                                        "operations": [
-                                            {
-                                                "op": "$set",
-                                                "path": "antfly_pdf_page_review",
-                                                "value": review,
-                                            }
-                                        ],
-                                    }
-                                ]
-                            }
+
+                def batch(page, gen):
+                    seed = {
+                        "repair": {
+                            "generation": gen,
+                            "source_fingerprint": original["source_fingerprint"],
                         },
-                        "read_set": [
-                            {"table": "docs", "key": "scan", "version": version}
-                        ],
+                        "units": [{"page_number": page, "review": review}],
+                    }
+                    return {
                         "sync_level": "write",
-                    },
-                )
-                # A metadata-only write may not schedule this producer. The existing
-                # reprocess endpoint can drive a still-pending observation.
+                        "transforms": [
+                            {
+                                "key": "scan",
+                                "expected_version": version,
+                                "operations": [
+                                    {
+                                        "op": "$set",
+                                        "path": f"_artifacts.{artifact}",
+                                        "value": {"value": seed},
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+
+                assert call(
+                    "POST", "/tables/docs/batch", json=batch(2, generation)
+                ).status_code in (400, 409)
+                put("POST", "/tables/docs/batch", batch(1, generation))
                 updated = wait_until(
-                    lambda: published(generation), timeout_s=3, interval_s=0.2
+                    lambda: published(generation), timeout_s=45, interval_s=0.2
                 )
-                if updated is None:
-                    put("POST", path.split("?")[0] + "/reprocess", {})
-                    updated = wait_until(
-                        lambda: published(generation), timeout_s=45, interval_s=0.2
-                    )
+                assert call(
+                    "POST", "/tables/docs/batch", json=batch(1, generation)
+                ).status_code in (400, 409)
                 assert updated and updated["ocr_failed_count"] == 1, updated
                 assert updated["source_fingerprint"] == original["source_fingerprint"]
                 assert pdf_ocr_e2e_server.stats()["requests"] == reads

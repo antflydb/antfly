@@ -55,6 +55,7 @@ export {
   ResearchJobAdvanceConflictError,
   type RestoreOptions,
   type SchemaMutationOptions,
+  type SourceDiagnostic,
   SQLExecutionError,
   StorageReadTemporarilyUnavailableError,
   StorageResourceExhaustedError,

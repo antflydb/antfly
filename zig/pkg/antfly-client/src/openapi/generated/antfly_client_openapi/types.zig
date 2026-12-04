@@ -14173,6 +14173,8 @@ pub const DocumentExtractionOcrConfig = struct {
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
+    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+    recovery_generator: ?AntflyGeneratorConfig = null,
     /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
 
@@ -14184,6 +14186,7 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
+        .{ "recovery_generator", "recovery_generator", true },
         .{ "recovery_model", "recovery_model", true },
     };
 
@@ -14219,6 +14222,10 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.quality) |value| {
             try jw.objectField("quality");
+            try jw.write(value);
+        }
+        if (self.recovery_generator) |value| {
+            try jw.objectField("recovery_generator");
             try jw.write(value);
         }
         if (self.recovery_model) |value| {
@@ -18686,8 +18693,6 @@ pub const ExecutionPolicy = struct {
     max_document_pages: ?u32 = null,
     /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
     max_encoded_bytes_per_attachment: ?u64 = null,
-    /// Enable trusted document writers to submit generation- and content-bound partial PDF page reviews in antfly_pdf_page_review. Reviewed text is searchable and retains incomplete OCR coverage. Omission disables review ingestion.
-    accept_page_reviews: ?bool = null,
     /// Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
     max_ocr_recovery_regions: ?i64 = null,
 
@@ -18698,7 +18703,6 @@ pub const ExecutionPolicy = struct {
         .{ "batch_bytes", "batch_bytes", true },
         .{ "max_document_pages", "max_document_pages", true },
         .{ "max_encoded_bytes_per_attachment", "max_encoded_bytes_per_attachment", true },
-        .{ "accept_page_reviews", "accept_page_reviews", true },
         .{ "max_ocr_recovery_regions", "max_ocr_recovery_regions", true },
     };
 
@@ -18730,10 +18734,6 @@ pub const ExecutionPolicy = struct {
         }
         if (self.max_encoded_bytes_per_attachment) |value| {
             try jw.objectField("max_encoded_bytes_per_attachment");
-            try jw.write(value);
-        }
-        if (self.accept_page_reviews) |value| {
-            try jw.objectField("accept_page_reviews");
             try jw.write(value);
         }
         if (self.max_ocr_recovery_regions) |value| {
@@ -21532,7 +21532,8 @@ pub const ExtractionToken = struct {
 
 /// One unit of a rich document extraction seed. Only data the caller has is recorded; nothing absent (coordinates, timing) is fabricated. Unit ids are `<unit_type>:<ordinal>`, numbered from 000001 in order. A page repair retains the published unit id and original page geometry. Its additional string fields `reader_model` and `reader_revision` name the reader that produced the replacement text.
 pub const ExtractionUnitSeed = struct {
-    text: []const u8,
+    review: ?PdfPageFragmentReview = null,
+    text: ?[]const u8 = null,
     /// Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit).
     unit_type: ?[]const u8 = null,
     page_number: ?i64 = null,
@@ -21552,7 +21553,8 @@ pub const ExtractionUnitSeed = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "text", "text", false },
+        .{ "review", "review", true },
+        .{ "text", "text", true },
         .{ "unit_type", "unit_type", true },
         .{ "page_number", "page_number", true },
         .{ "page_label", "page_label", true },
@@ -21575,8 +21577,14 @@ pub const ExtractionUnitSeed = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        try jw.objectField("text");
-        try jw.write(self.text);
+        if (self.review) |value| {
+            try jw.objectField("review");
+            try jw.write(value);
+        }
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
         if (self.unit_type) |value| {
             try jw.objectField("unit_type");
             try jw.write(value);
@@ -48035,6 +48043,20 @@ pub const PatternStep = struct {
         }
         try jw.endObject();
     }
+};
+
+/// A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text.
+pub const PdfPageFragmentReview = struct {
+    pdf_sha256: []const u8,
+    reviewer: []const u8,
+    fragments: []const PdfPageReviewFragment,
+};
+
+pub const PdfPageReviewFragment = struct {
+    /// One legible line. Combined review text including separators is limited to 64 KiB.
+    text: []const u8,
+    /// Normalized left, top, right and bottom on the displayed, composited page.
+    bbox: []const f64,
 };
 
 /// Specify exactly one of a legacy literal resource or a structured table_target; table_target requires resource_type table.

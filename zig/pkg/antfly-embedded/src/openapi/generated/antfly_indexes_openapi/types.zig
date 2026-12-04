@@ -3178,6 +3178,8 @@ pub const DocumentExtractionOcrConfig = struct {
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
+    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+    recovery_generator: ?antfly_generating_openapi.AntflyGeneratorConfig = null,
     /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
 
@@ -3189,6 +3191,7 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
+        .{ "recovery_generator", "recovery_generator", false },
         .{ "recovery_model", "recovery_model", true },
     };
 
@@ -3228,6 +3231,13 @@ pub const DocumentExtractionOcrConfig = struct {
         if (self.quality) |value| {
             try jw.objectField("quality");
             try jw.write(value);
+        }
+        if (self.recovery_generator) |value| {
+            try jw.objectField("recovery_generator");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("recovery_generator");
+            try jw.write(@as(?u8, null));
         }
         if (self.recovery_model) |value| {
             try jw.objectField("recovery_model");
@@ -5660,8 +5670,6 @@ pub const ExecutionPolicy = struct {
     max_document_pages: ?u32 = null,
     /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
     max_encoded_bytes_per_attachment: ?u64 = null,
-    /// Enable trusted document writers to submit generation- and content-bound partial PDF page reviews in antfly_pdf_page_review. Reviewed text is searchable and retains incomplete OCR coverage. Omission disables review ingestion.
-    accept_page_reviews: ?bool = null,
     /// Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
     max_ocr_recovery_regions: ?i64 = null,
 
@@ -5672,7 +5680,6 @@ pub const ExecutionPolicy = struct {
         .{ "batch_bytes", "batch_bytes", true },
         .{ "max_document_pages", "max_document_pages", true },
         .{ "max_encoded_bytes_per_attachment", "max_encoded_bytes_per_attachment", true },
-        .{ "accept_page_reviews", "accept_page_reviews", true },
         .{ "max_ocr_recovery_regions", "max_ocr_recovery_regions", true },
     };
 
@@ -5704,10 +5711,6 @@ pub const ExecutionPolicy = struct {
         }
         if (self.max_encoded_bytes_per_attachment) |value| {
             try jw.objectField("max_encoded_bytes_per_attachment");
-            try jw.write(value);
-        }
-        if (self.accept_page_reviews) |value| {
-            try jw.objectField("accept_page_reviews");
             try jw.write(value);
         }
         if (self.max_ocr_recovery_regions) |value| {

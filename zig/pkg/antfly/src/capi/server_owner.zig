@@ -1496,6 +1496,11 @@ pub fn storageSystemStoreBeginCurrentScan(
     return .ok;
 }
 
+pub fn storageSystemStoreWritesSerialized(store_ptr: ?*anyopaque) callconv(.c) u8 {
+    const handle = asSystemStore(store_ptr) orelse return 0;
+    return @intFromBool(handle.store.writeSerialization() == .intrinsic);
+}
+
 pub fn storageSystemStoreBeginWrite(
     store_ptr: ?*anyopaque,
     out_txn: *?*anyopaque,

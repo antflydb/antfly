@@ -1531,6 +1531,7 @@ def private_tls_gateway(root: Path):
         capture_output=True,
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificate, key)
     with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
         server.socket = context.wrap_socket(server.socket, server_side=True)

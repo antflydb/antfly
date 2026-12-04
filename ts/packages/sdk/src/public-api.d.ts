@@ -12111,7 +12111,8 @@ export interface components {
          *     the reader that produced the replacement text.
          */
         ExtractionUnitSeed: {
-            text: string;
+            review?: components["schemas"]["PdfPageFragmentReview"];
+            text?: string;
             /** @description Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit). */
             unit_type?: string;
             page_number?: number;
@@ -12129,6 +12130,18 @@ export interface components {
             reader_model?: string;
             /** @description Required only for page repair. Caller-asserted immutable reader revision. */
             reader_revision?: string;
+        };
+        /** @description A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text. */
+        PdfPageFragmentReview: {
+            pdf_sha256: string;
+            reviewer: string;
+            fragments: components["schemas"]["PdfPageReviewFragment"][];
+        };
+        PdfPageReviewFragment: {
+            /** @description One legible line. Combined review text including separators is limited to 64 KiB. */
+            text: string;
+            /** @description Normalized left, top, right and bottom on the displayed, composited page. */
+            bbox: number[];
         };
         /**
          * @description Geometry of a span of unit text on its page. `span` holds UTF-8 byte
@@ -19285,6 +19298,8 @@ export interface components {
             prompt?: string;
             render?: components["schemas"]["DocumentExtractionRenderConfig"];
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
+            /** @description Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
+            recovery_generator?: components["schemas"]["AntflyGeneratorConfig"];
             /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
         };
@@ -19728,8 +19743,6 @@ export interface components {
              * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
              */
             max_encoded_bytes_per_attachment?: number;
-            /** @description Enable trusted document writers to submit generation- and content-bound partial PDF page reviews in antfly_pdf_page_review. Reviewed text is searchable and retains incomplete OCR coverage. Omission disables review ingestion. */
-            accept_page_reviews?: boolean;
             /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
             max_ocr_recovery_regions?: number;
         };

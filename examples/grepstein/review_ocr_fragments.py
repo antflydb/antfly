@@ -144,16 +144,35 @@ def prepare(record, review, pdf, *, manifest=None):
             raise ValueError(
                 "expected this source's converged document artifact manifest"
             )
-        path = "antfly_pdf_page_review"
-        value = {
-            "artifact": manifest["artifact_name"],
-            "generation": manifest["generation"],
-            "source_fingerprint": manifest["source_fingerprint"],
-            "pdf_sha256": version.split(":")[0],
-            "page": location["page_number"],
-            "reviewer": reviewer,
-            "fragments": fragments,
+        path = f"_artifacts.{manifest['artifact_name']}"
+        seed = {
+            "repair": {
+                "generation": manifest["generation"],
+                "source_fingerprint": manifest["source_fingerprint"],
+            },
+            "units": [
+                {
+                    "page_number": location["page_number"],
+                    "review": {
+                        "pdf_sha256": version.split(":")[0],
+                        "reviewer": reviewer,
+                        "fragments": fragments,
+                    },
+                }
+            ],
         }
+        return {
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": key,
+                    "expected_version": record["row_version"],
+                    "operations": [
+                        {"op": "$set", "path": path, "value": {"value": seed}}
+                    ],
+                }
+            ],
+        }, path
     batch = {
         "transforms": [
             {
@@ -228,7 +247,7 @@ def main():
     outputs.add_argument(
         "--native-manifest",
         type=Path,
-        help="produce a conditional native page-review transaction for this published manifest",
+        help="produce a conditional artifact seed batch for this published manifest",
     )
     outputs.add_argument(
         "--grep-config",

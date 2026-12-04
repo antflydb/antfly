@@ -33163,8 +33163,9 @@ components:
     ExtractionUnitSeed:
       type: object
       additionalProperties: false
-      required:
+      x-antfly-exactly-one-of:
         - text
+        - review
       description: >
         One unit of a rich document extraction seed. Only data the caller has
 
@@ -33178,6 +33179,8 @@ components:
 
         the reader that produced the replacement text.
       properties:
+        review:
+          $ref: '#/components/schemas/PdfPageFragmentReview'
         text:
           type: string
         unit_type:
@@ -33230,6 +33233,48 @@ components:
           minLength: 1
           maxLength: 512
           description: Required only for page repair. Caller-asserted immutable reader revision.
+    PdfPageFragmentReview:
+      type: object
+      additionalProperties: false
+      required:
+        - pdf_sha256
+        - reviewer
+        - fragments
+      description: A partial page repair seed. Its unit contains only page_number and review. Keeps the
+        original OCR status. Empty fragments withdraw previously reviewed text.
+      properties:
+        pdf_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        reviewer:
+          type: string
+          minLength: 1
+          maxLength: 256
+        fragments:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/PdfPageReviewFragment'
+    PdfPageReviewFragment:
+      type: object
+      additionalProperties: false
+      required:
+        - text
+        - bbox
+      properties:
+        text:
+          type: string
+          minLength: 1
+          description: One legible line. Combined review text including separators is limited to 64 KiB.
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: Normalized left, top, right and bottom on the displayed, composited page.
+          items:
+            type: number
+            minimum: 0
+            maximum: 1
     TextBoxSeed:
       type: object
       additionalProperties: false
@@ -45622,6 +45667,11 @@ components:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
         quality:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
+        recovery_generator:
+          $ref: '#/components/schemas/AntflyGeneratorConfig'
+          description: Optional revision-pinned vision generator for bounded crop transcription after
+            the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
+            corroborate the source before publication.
         recovery_model:
           type: string
           description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires
@@ -46443,11 +46493,6 @@ components:
             Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
             adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
             retain their own budgets. Changing this setting preserves accepted artifacts.
-        accept_page_reviews:
-          type: boolean
-          description: Enable trusted document writers to submit generation- and content-bound partial
-            PDF page reviews in antfly_pdf_page_review. Reviewed text is searchable and retains incomplete
-            OCR coverage. Omission disables review ingestion.
         max_ocr_recovery_regions:
           type: integer
           minimum: 1

@@ -3995,6 +3995,8 @@ pub const Runtime = struct {
         const messages = [_]generating_runtime.ChatMessage{.{ .role = .user, .content = content }};
         try generating_runtime.validateGenerationMessagesTokenBudget(cfg, &messages);
         if (local_attachments) {
+            // This linked callback returns bare text without a completion reason.
+            if (request.require_complete_generation) return error.InferenceOutputIncomplete;
             if ((try provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled())
                 return error.UnsupportedLocalRateLimit;
             const local = self.antfly_provider.?;
@@ -4072,6 +4074,7 @@ pub const Runtime = struct {
             return err;
         };
         defer result.deinit();
+        if (request.require_complete_generation and result.finish_reason != .stop) return error.InferenceOutputIncomplete;
         if (parsed_cfg.tool_output == .arguments) {
             return try toolCallArgumentsOutputAlloc(alloc, result.tool_calls, parsed_cfg.tool_name);
         }
@@ -8175,7 +8178,7 @@ fn parseAntflyGenerateBatchResponseAlloc(
         if (response == .null) return error.InvalidGenerateBatchResponse;
         out[index] = .{
             .identity = identity,
-            .result = .{ .value = try generateResponseContentAlloc(alloc, response) },
+            .result = .{ .value = try generateResponseContentAlloc(alloc, response, requests[index].require_complete_generation) },
         };
         seen[index] = true;
     }
@@ -8218,12 +8221,16 @@ fn nonNegativeJsonUsize(value: ?std.json.Value) !usize {
     return std.math.cast(usize, raw.integer) orelse error.InvalidGenerateBatchExecutionReport;
 }
 
-fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value) ![]u8 {
+fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value, require_complete: bool) ![]u8 {
     if (response != .object) return error.InvalidGenerateBatchResponse;
     const choices = response.object.get("choices") orelse return error.InvalidGenerateBatchResponse;
     if (choices != .array or choices.array.items.len == 0) return error.InvalidGenerateBatchResponse;
     const choice = choices.array.items[0];
     if (choice != .object) return error.InvalidGenerateBatchResponse;
+    if (require_complete) {
+        const reason = choice.object.get("finish_reason") orelse return error.InferenceOutputIncomplete;
+        if (reason != .string or !std.mem.eql(u8, reason.string, "stop")) return error.InferenceOutputIncomplete;
+    }
     const message = choice.object.get("message") orelse return error.InvalidGenerateBatchResponse;
     if (message != .object) return error.InvalidGenerateBatchResponse;
     const content = message.object.get("content") orelse return try alloc.dupe(u8, "");

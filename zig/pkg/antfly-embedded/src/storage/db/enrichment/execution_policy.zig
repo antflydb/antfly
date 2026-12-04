@@ -22,7 +22,6 @@ pub const ExecutionPolicy = struct {
     batch_items: ?usize = null,
     batch_bytes: ?usize = null,
     max_document_pages: ?usize = null,
-    accept_page_reviews: ?bool = null,
     max_ocr_recovery_regions: ?u8 = null,
 };
 
@@ -44,10 +43,6 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
         } else if (std.mem.eql(u8, entry.key_ptr.*, "max_encoded_bytes_per_attachment")) {
             if (entry.value_ptr.* == .null) continue;
             out.max_encoded_bytes_per_attachment = try parsePositiveExecutionInteger(entry.value_ptr.*);
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "accept_page_reviews")) {
-            if (entry.value_ptr.* == .null) continue;
-            if (entry.value_ptr.* != .bool) return error.InvalidEnrichmentExecutionConfig;
-            out.accept_page_reviews = entry.value_ptr.bool;
         } else if (std.mem.eql(u8, entry.key_ptr.*, "max_ocr_recovery_regions")) {
             if (entry.value_ptr.* == .null) continue;
             const limit = try parsePositiveExecutionInteger(entry.value_ptr.*);

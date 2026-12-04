@@ -113,6 +113,8 @@ pub const RepairPagesSink = struct {
     alloc: Allocator,
     pages: std.AutoHashMapUnmanaged(u32, *const artifact_seeds.ExtractionUnit) = .empty,
     inner: document_extraction.UnitSink,
+    retained: bool,
+    pdf_sha256: [64]u8,
 
     pub fn sink(self: *@This()) document_extraction.UnitSink {
         return .{ .ptr = self, .on_begin = begin, .on_unit = accept, .on_end = end };
@@ -127,6 +129,17 @@ pub const RepairPagesSink = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const page = if (unit.page_number) |number| self.pages.fetchRemove(number) else null;
         const seed = page orelse return self.inner.on_unit(self.inner.ptr, unit);
+        if (seed.value.review) |review| {
+            // A fresh OCR pass selects its own output. Only a retained, failed
+            // page of these exact PDF bytes accepts a fragment overlay.
+            if (!self.retained or
+                !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) return self.inner.on_unit(self.inner.ptr, unit);
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            var observed = unit.*;
+            try @import("pdf_page_review.zig").apply(arena.allocator(), review.value, seed.value.review_generation, &observed);
+            return self.inner.on_unit(self.inner.ptr, &observed);
+        }
         var fixed = try repairedUnitAlloc(self.alloc, seed.value.*, unit.*);
         defer fixed.deinit(self.alloc);
         try self.inner.on_unit(self.inner.ptr, &fixed);
