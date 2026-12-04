@@ -652,7 +652,8 @@ pub const CredentialManager = struct {
     mutex: std.Io.Mutex = .init,
     sources: std.AutoHashMapUnmanaged(
         [std.crypto.hash.sha2.Sha256.digest_length]u8,
-        *CachedTokenSource,
+        // A null entry reserves this key while its owner discovers credentials.
+        ?*CachedTokenSource,
     ) = .empty,
 
     pub fn init(alloc: Allocator, io: std.Io) CredentialManager {
@@ -663,8 +664,9 @@ pub const CredentialManager = struct {
         self.mutex.lockUncancelable(self.io);
         var it = self.sources.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.*.deinit();
-            self.alloc.destroy(entry.value_ptr.*);
+            const source = entry.value_ptr.*.?;
+            source.deinit();
+            self.alloc.destroy(source);
         }
         self.sources.deinit(self.alloc);
         self.mutex.unlock(self.io);
@@ -682,47 +684,54 @@ pub const CredentialManager = struct {
     pub fn tokenSourceWithControl(self: *CredentialManager, credentials_path: ?[]const u8, scope: []const u8, control: RequestControl) !*CachedTokenSource {
         try control.check();
         const key = credentialSourceCacheKey(credentials_path, scope);
-        while (!self.mutex.tryLock()) try control.waitForRefresh(self.io);
-        const existing = self.sources.get(key);
-        self.mutex.unlock(self.io);
-        if (existing) |source| {
-            try control.check();
-            return source;
+        while (true) {
+            while (!self.mutex.tryLock()) try control.waitForRefresh(self.io);
+            if (self.sources.get(key)) |slot| {
+                self.mutex.unlock(self.io);
+                if (slot) |source| {
+                    try control.check();
+                    return source;
+                }
+                try control.waitForRefresh(self.io);
+                continue;
+            }
+            self.sources.putNoClobber(self.alloc, key, null) catch |err| {
+                self.mutex.unlock(self.io);
+                return err;
+            };
+            self.mutex.unlock(self.io);
+            break;
         }
 
-        const candidate = try self.alloc.create(CachedTokenSource);
-        var candidate_owned = true;
-        defer if (candidate_owned) self.alloc.destroy(candidate);
-        candidate.* = blk: {
-            var cfg = (if (credentials_path) |path|
-                configFromFileAlloc(self.alloc, path, scope)
-            else
-                configFromEnvAlloc(self.alloc, scope)) catch |err| {
-                try control.check();
-                return if (err == error.OutOfMemory) err else error.MissingGoogleCredentials;
-            };
-            errdefer cfg.deinit(self.alloc);
-            try control.check();
-            break :blk try CachedTokenSource.initWithIo(self.alloc, cfg, self.io);
-        };
-        defer if (candidate_owned) candidate.deinit();
-        try control.check();
-        while (!self.mutex.tryLock()) try control.waitForRefresh(self.io);
-        // Another caller may have installed the same source during I/O.
-        // Dispose the losing candidate only after releasing the mutex.
-        const winner = self.sources.get(key);
-        if (winner == null) self.sources.put(self.alloc, key, candidate) catch |err| {
+        const source = self.loadSource(credentials_path, scope, control) catch |err| {
+            self.mutex.lockUncancelable(self.io);
+            const removed = self.sources.remove(key);
+            std.debug.assert(removed);
             self.mutex.unlock(self.io);
             return err;
         };
+        self.mutex.lockUncancelable(self.io);
+        self.sources.getPtr(key).?.* = source;
         self.mutex.unlock(self.io);
-        if (winner) |source| {
-            try control.check();
-            return source;
-        }
-        candidate_owned = false;
         try control.check();
-        return candidate;
+        return source;
+    }
+
+    fn loadSource(self: *CredentialManager, credentials_path: ?[]const u8, scope: []const u8, control: RequestControl) !*CachedTokenSource {
+        try control.check();
+        var cfg = (if (credentials_path) |path|
+            configFromFileAlloc(self.alloc, path, scope)
+        else
+            configFromEnvAlloc(self.alloc, scope)) catch |err| {
+            try control.check();
+            return if (err == error.OutOfMemory) err else error.MissingGoogleCredentials;
+        };
+        errdefer cfg.deinit(self.alloc);
+        try control.check();
+        const source = try self.alloc.create(CachedTokenSource);
+        errdefer self.alloc.destroy(source);
+        source.* = try CachedTokenSource.initWithIo(self.alloc, cfg, self.io);
+        return source;
     }
 };
 
@@ -761,6 +770,47 @@ test "google credential manager releases its mutex before invalidation" {
     defer io_impl.deinit();
     var manager = CredentialManager.init(std.testing.allocator, io_impl.io());
     manager.deinit();
+}
+
+test "google credential discovery elects one loader per path and scope" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "adc.json", .data =
+        \\{"type":"authorized_user","client_id":"client","client_secret":"secret","refresh_token":"refresh"}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "adc.json", a);
+    defer a.free(path);
+    var manager = CredentialManager.init(a, io);
+    defer manager.deinit();
+
+    const Gate = struct {
+        checked: usize = 0,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn cancel(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checked += 1;
+            if (self.checked == 1) return false;
+            self.entered.set(std.testing.io);
+            self.release.waitUncancelable(std.testing.io);
+            return true;
+        }
+    };
+    var gate: Gate = .{};
+    var leader = try io.concurrent(CredentialManager.tokenSourceWithControl, .{ &manager, path, default_scope, RequestControl{
+        .cancellation = .{ .ptr = &gate, .is_cancelled_fn = Gate.cancel },
+    } });
+    defer _ = leader.cancel(io) catch {};
+    defer gate.release.set(io);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expectError(error.Timeout, manager.tokenSourceWithControl(path, default_scope, RequestControl.fromTimeout(10, null)));
+    _ = try manager.tokenSource(path, "other");
+    gate.release.set(io);
+    try std.testing.expectError(error.Cancelled, leader.await(io));
+    const retried = try manager.tokenSource(path, default_scope);
+    try std.testing.expectEqual(retried, try manager.tokenSource(path, default_scope));
 }
 
 const AccessToken = struct {
