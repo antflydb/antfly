@@ -2551,6 +2551,139 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_values_ordered(float *dst, const
         dst[(first_query * heads + row) * 72 + thread] = numerator / denominator;
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    constexpr unsigned query_tile = 2;
+    constexpr float masked_score = -3.402823466e38f;
+    const unsigned head = blockIdx.x % num_heads;
+    const unsigned first_query = query_tile * (blockIdx.x / num_heads);
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x / 32;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    unsigned begin[query_tile], end[query_tile];
+    float queries[query_tile][16];
+#pragma unroll
+    for (unsigned row = 0; row < query_tile; ++row) {
+        unsigned query_index = min(first_query + row, q_seq_len - 1);
+        unsigned position = query_position_offset + query_index;
+        begin[row] = end[row] = 0;
+        if (position >= kv_position_offset) {
+            ANTFLY_CAUSAL_KEY_WINDOW(unsigned, position, kv_seq_len, kv_position_offset, sliding_window,
+                                     begin[row], end[row])
+        }
+        size_t base = ((size_t)query_index * num_heads + head) * head_dim;
+#pragma unroll
+        for (unsigned k = 0; k < 16; ++k)
+            queries[row][k] = k * 32 < head_dim ? q[base + k * 32 + lane] : 0;
+    }
+    // Each warp reuses one key across the two query rows. Preserve the original dot-product reduction tree.
+    extern __shared__ float scores[];
+    __shared__ float maxima[query_tile][32];
+    float warp_max[query_tile];
+    for (unsigned row = 0; row < query_tile; ++row)
+        warp_max[row] = masked_score;
+    for (unsigned ki = begin[0] + warp; ki < end[query_tile - 1]; ki += warps) {
+        unsigned physical = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens,
+                                                      physical_token_capacity);
+        float key_values[16];
+        if (physical != ~0u) {
+            const half *key = (const half *)(k + (size_t)physical * key_row_bytes) + kv_head * head_dim;
+#pragma unroll
+            for (unsigned j = 0; j < 16; ++j)
+                key_values[j] = j * 32 < head_dim ? __half2float(key[j * 32 + lane]) : 0;
+        }
+#pragma unroll
+        for (unsigned row = 0; row < query_tile; ++row) {
+            if (first_query + row >= q_seq_len || ki < begin[row] || ki >= end[row])
+                continue;
+            float value = masked_score;
+            if (physical != ~0u) {
+                float partial[8];
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j) {
+                    partial[j] = __fmul_rn(queries[row][j], key_values[j]);
+                    if (head_dim == 512)
+                        partial[j] = __fadd_rn(partial[j], __fmul_rn(queries[row][j + 8], key_values[j + 8]));
+                }
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j)
+                    partial[j] += partial[j + 4];
+                partial[0] += partial[2];
+                partial[1] += partial[3];
+                value = partial[0] + partial[1];
+#pragma unroll
+                for (unsigned offset = 16; offset; offset >>= 1)
+                    value += __shfl_down_sync(~0u, value, offset);
+                value *= rsqrtf((float)head_dim);
+            }
+            if (!lane) {
+                scores[row * kv_seq_len + ki] = value;
+                warp_max[row] = fmaxf(warp_max[row], value);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned row = 0; row < query_tile; ++row)
+        if (!lane)
+            maxima[row][warp] = warp_max[row];
+    __syncthreads();
+#pragma unroll
+    for (unsigned row = 0; row < query_tile; ++row) {
+        if (first_query + row >= q_seq_len)
+            continue;
+        float maximum = masked_score;
+        for (unsigned w = 0; w < warps; ++w)
+            maximum = fmaxf(maximum, maxima[row][w]);
+        for (unsigned ki = begin[row] + threadIdx.x; ki < end[row]; ki += blockDim.x) {
+            float x = scores[row * kv_seq_len + ki];
+            scores[row * kv_seq_len + ki] = x > masked_score * .5f ? expf(x - maximum) : 0;
+        }
+    }
+    __syncthreads();
+    // Normalize after accumulating values in increasing logical key order.
+    __shared__ float denominators[query_tile];
+    if (threadIdx.x < query_tile && first_query + threadIdx.x < q_seq_len) {
+        unsigned row = threadIdx.x;
+        float sum = 0;
+        for (unsigned k = begin[row]; k < end[row]; ++k)
+            sum += scores[row * kv_seq_len + k];
+        denominators[row] = sum;
+    }
+    __syncthreads();
+    for (unsigned column = 2 * threadIdx.x; column < head_dim; column += 2 * blockDim.x) {
+        float2 acc[query_tile] = {};
+        for (unsigned base = begin[0]; base < end[query_tile - 1]; base += 32) {
+            unsigned key = base + lane,
+                     lane_token = key < end[query_tile - 1]
+                                      ? termite_tq_physical_token(key, block_table, block_count,
+                                                                  page_size_tokens, physical_token_capacity)
+                                      : ~0u;
+            for (unsigned j = 0; j < 32 && base + j < end[query_tile - 1]; ++j) {
+                unsigned physical = __shfl_sync(~0u, lane_token, j);
+                if (physical == ~0u)
+                    continue;
+                float2 value =
+                    __half22float2(*(const half2 *)(((const half *)(v + (size_t)physical * value_row_bytes)) +
+                                                    kv_head * head_dim + column));
+#pragma unroll
+                for (unsigned row = 0; row < query_tile; ++row)
+                    if (first_query + row < q_seq_len && base + j >= begin[row] && base + j < end[row]) {
+                        const float prob = scores[row * kv_seq_len + base + j];
+                        acc[row].x = __fmaf_rn(value.x, prob, acc[row].x);
+                        acc[row].y = __fmaf_rn(value.y, prob, acc[row].y);
+                    }
+            }
+        }
+#pragma unroll
+        for (unsigned row = 0; row < query_tile && first_query + row < q_seq_len; ++row) {
+            float *out = dst + ((size_t)(first_query + row) * num_heads + head) * head_dim + column;
+            out[0] = denominators[row] > 0 ? acc[row].x / denominators[row] : 0;
+            out[1] = denominators[row] > 0 ? acc[row].y / denominators[row] : 0;
+        }
+    }
+}
+#endif
 // tile-codegen:end attention.direct.36 family
 
 

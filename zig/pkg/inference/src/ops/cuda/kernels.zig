@@ -2714,6 +2714,7 @@ pub const KernelModule = struct {
     gqa_attention_decode_score_prework_consume_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_tiled64_hd256_f32: driver_mod.CUfunction = null,
     paged_score_f16_hd256_warp_per_key: driver_mod.CUfunction = null,
+    paged_attention_f16_q2_f32: driver_mod.CUfunction = null,
     paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
@@ -3028,7 +3029,7 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "rms_norm_triple_f32_register_2816") or
             std.mem.eql(u8, field, "parallel_ffn_post_residual_f32_register_2816") or
             std.mem.eql(u8, field, "top8_f32_warp_128")) return "antfly_" ++ field;
-        if (std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
@@ -3197,6 +3198,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
+        if (comptime std.mem.eql(u8, field, "paged_attention_f16_q2_f32")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
@@ -3208,7 +3210,7 @@ pub const KernelModule = struct {
     }
 
     fn loadBundledFunctions(self: *KernelModule, ctx: *context_mod.CudaContext, comptime after_profiles: bool) driver_mod.Error!void {
-        @setEvalBranchQuota(100000);
+        @setEvalBranchQuota(150000);
         const info = @typeInfo(KernelModule).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
             if (comptime isBundledFunction(T)) {
@@ -3230,7 +3232,7 @@ pub const KernelModule = struct {
     }
 
     fn clearBundledFunctions(self: *KernelModule) void {
-        @setEvalBranchQuota(100000);
+        @setEvalBranchQuota(150000);
         const info = @typeInfo(KernelModule).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
             if (comptime isBundledFunction(T)) @field(self, name) = null;
@@ -10466,6 +10468,15 @@ pub const KernelModule = struct {
             r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0)
         {
             shared_bytes = try toU32(r.kv_seq_len * @sizeOf(f32));
+            if (r.q_seq_len >= 128 and r.kv_seq_len >= 2048) {
+                if (self.paged_attention_f16_q2_f32) |paired| {
+                    const pairs = try std.math.divCeil(usize, r.q_seq_len, 2);
+                    const blocks = try toU32(try checkedTensorElements(pairs, r.num_heads));
+                    try ctx.launchKernel(paired, blocks, 1, 1, 256, 1, 1, 2 * shared_bytes, ctx.stream, &params, null);
+                    ctx.noteKernelLaunch();
+                    return .{ .kind = .prefill_fast, .splitk_online_fallback = splitk_online_fallback };
+                }
+            }
         }
         if (launch_kind == .prefill_tiled) {
             // Tiled prefill: grid = (num_heads, ceil(q_seq_len / TILE_M)), TILE_M = 16.
