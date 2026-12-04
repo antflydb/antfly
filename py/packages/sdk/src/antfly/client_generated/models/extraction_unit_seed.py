@@ -9,6 +9,7 @@ from ..models.extraction_unit_seed_page_rotation import ExtractionUnitSeedPageRo
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.pdf_page_fragment_review import PdfPageFragmentReview
     from ..models.text_box_seed import TextBoxSeed
     from ..models.transcript_span_seed import TranscriptSpanSeed
 
@@ -26,7 +27,7 @@ class ExtractionUnitSeed:
     the reader that produced the replacement text.
 
         Attributes:
-            text (str):
+            text (str | Unset):
             unit_type (str | Unset): Defaults to `page` with a page number, `transcript` with spans, else `document` (the
                 plain text route's unit).
             page_number (int | Unset):
@@ -40,9 +41,11 @@ class ExtractionUnitSeed:
                 `reading_order` must equal the position). Requires `page_bbox`.
             reader_model (str | Unset): Required only for page repair. Caller-asserted reader model.
             reader_revision (str | Unset): Required only for page repair. Caller-asserted immutable reader revision.
+            review (PdfPageFragmentReview | Unset): A partial page repair seed. Its unit contains only page_number and
+                review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text.
     """
 
-    text: str
+    text: str | Unset = UNSET
     unit_type: str | Unset = UNSET
     page_number: int | Unset = UNSET
     page_label: str | Unset = UNSET
@@ -53,6 +56,7 @@ class ExtractionUnitSeed:
     text_blocks: list[TextBoxSeed] | Unset = UNSET
     reader_model: str | Unset = UNSET
     reader_revision: str | Unset = UNSET
+    review: PdfPageFragmentReview | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         text = self.text
@@ -96,13 +100,15 @@ class ExtractionUnitSeed:
 
         reader_revision = self.reader_revision
 
+        review: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.review, Unset):
+            review = self.review.to_dict()
+
         field_dict: dict[str, Any] = {}
 
-        field_dict.update(
-            {
-                "text": text,
-            }
-        )
+        field_dict.update({})
+        if text is not UNSET:
+            field_dict["text"] = text
         if unit_type is not UNSET:
             field_dict["unit_type"] = unit_type
         if page_number is not UNSET:
@@ -123,16 +129,19 @@ class ExtractionUnitSeed:
             field_dict["reader_model"] = reader_model
         if reader_revision is not UNSET:
             field_dict["reader_revision"] = reader_revision
+        if review is not UNSET:
+            field_dict["review"] = review
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.pdf_page_fragment_review import PdfPageFragmentReview
         from ..models.text_box_seed import TextBoxSeed
         from ..models.transcript_span_seed import TranscriptSpanSeed
 
         d = dict(src_dict)
-        text = d.pop("text")
+        text = d.pop("text", UNSET)
 
         unit_type = d.pop("unit_type", UNSET)
 
@@ -180,6 +189,13 @@ class ExtractionUnitSeed:
 
         reader_revision = d.pop("reader_revision", UNSET)
 
+        _review = d.pop("review", UNSET)
+        review: PdfPageFragmentReview | Unset
+        if isinstance(_review, Unset):
+            review = UNSET
+        else:
+            review = PdfPageFragmentReview.from_dict(_review)
+
         extraction_unit_seed = cls(
             text=text,
             unit_type=unit_type,
@@ -192,6 +208,7 @@ class ExtractionUnitSeed:
             text_blocks=text_blocks,
             reader_model=reader_model,
             reader_revision=reader_revision,
+            review=review,
         )
 
         return extraction_unit_seed

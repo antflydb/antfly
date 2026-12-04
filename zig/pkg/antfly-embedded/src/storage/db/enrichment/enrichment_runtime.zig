@@ -23028,6 +23028,7 @@ fn processDocumentExtractionAsset(
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
         .unit_seeds = &unit_seeds,
         .retain_published_units = repair_retained,
+        .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) std.fmt.bytesToHex(prepared_source.content_sha256, .lower) else null,
         .runtime = runtime,
         .alloc = collection_alloc,
         .config = config,
@@ -23050,11 +23051,19 @@ fn processDocumentExtractionAsset(
     };
     defer collect_ctx.deinit();
     const page_seeds = @import("../artifact_seeds.zig");
-    const repair_pages: []page_seeds.ExtractionUnit = if (repair_matches) try page_seeds.decodeExtractionUnitsAlloc(collection_alloc, repair_parsed.?.value) else &.{};
+    const repair_pages: []page_seeds.ExtractionUnit = if (repair_matches) try page_seeds.decodeStoredRepairUnitsAlloc(collection_alloc, repair_parsed.?.value) else &.{};
     defer page_seeds.freeExtractionUnits(collection_alloc, repair_pages);
+    const pdf_sha256 = std.fmt.bytesToHex(prepared_source.content_sha256, .lower);
     var repaired_pages = @import("seeded_extraction_units.zig").RepairPagesSink{ .alloc = collection_alloc, .inner = collect_ctx.sink() };
     defer repaired_pages.pages.deinit(collection_alloc);
-    for (repair_pages) |*page| try repaired_pages.pages.put(collection_alloc, page.page_number.?, page);
+    for (repair_pages) |*page| {
+        if (page.review) |review| {
+            // Older reviews already live in the retained unit. Fresh OCR can supersede them.
+            if (!repair_retained or page.review_generation != from_generation) continue;
+            if (!std.mem.eql(u8, review.pdf_sha256, &pdf_sha256)) return error.ArtifactSeedNotAccepted;
+        }
+        try repaired_pages.pages.put(collection_alloc, page.page_number.?, page);
+    }
     const repaired_sink = if (repair_pages.len > 0) repaired_pages.sink() else collect_ctx.sink();
     var seeded_pages = @import("seeded_extraction_units.zig").SeededPagesSink{ .alloc = document_extraction_alloc, .pages = partial_pages, .inner = repaired_sink };
     const unit_sink = if (partial_pages.len != 0) seeded_pages.sink() else repaired_sink;
@@ -25566,6 +25575,7 @@ fn produceRuntimeOcrCrop(
 
 const RegionRecoveryOutcome = union(enum) {
     recovered,
+    partial,
     unpinned_reader,
     unsupported_geometry,
     missing_reference,
@@ -25615,17 +25625,32 @@ fn recoverTruncatedPdfPage(
     // The planning raster stays local. Keep small pages at their natural
     // size even when they are below the full-page reader transport floor.
     policy.min_pdf_output_dimension = 1;
+    var recovery_config = config;
+    recovery_config.ocr_config_json = recipe;
+    if (alternate != null) recovery_config.ocr_model = config.ocr_recovery_model;
+    if (config.ocr_recovery_generator_json.len != 0) {
+        recovery_config.ocr_executor = .generator;
+        recovery_config.ocr_prompt_policy = .generic;
+        recovery_config.ocr_prompt = "";
+    }
+    const producer_type = document_extraction_mod.ocrProducerType(recovery_config);
+    const output_mode = runtimeGeneratedTextOutputMode(.ocr, producer_type);
+    const prompt = document_extraction_mod.effectiveOcrPrompt(recovery_config);
+    if (recovery_config.ocr_render_sampling == .auto) recovery_config.ocr_render_sampling = .pdf;
     var req = asset_producer_mod.Request{
-        .producer_type = .reader,
+        .producer_type = producer_type,
         .config_json = recipe,
         .source_text = "",
-        .content_type = runtimeGeneratedTextContentType(.ocr, .reader),
+        .content_type = runtimeGeneratedTextContentType(.ocr, producer_type),
         .inline_media_trusted = true,
         .source_fingerprint = fingerprint,
         .page_number = unit.page_number,
         .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
     };
-    const borrowed = try assetProducerBorrowedRasterBatchAvailableGuarded(runtime, scoped, work, &.{req});
+    req.require_complete_generation = producer_type == .generator;
+    // Place generator discovery on a vision-capable route before rendering.
+    if (req.require_complete_generation) req.media = &.{.{ .bytes = "x", .mime_type = "image/png" }};
+    const borrowed = producer_type == .reader and try assetProducerBorrowedRasterBatchAvailableGuarded(runtime, scoped, work, &.{req});
     if (try assetProviderCapabilities(runtime, scoped, work, &.{req})) |caps| {
         if (!caps.supports(.{ .image = true }) or (!borrowed and !caps.acceptsMimeType("image/png"))) return .unsupported_reader_media;
         policy.max_pixels = @min(policy.max_pixels, caps.renderPixelLimit(borrowed));
@@ -25636,17 +25661,13 @@ fn recoverTruncatedPdfPage(
             policy.preferred_image_width = transform.target_width;
             policy.preferred_image_height = transform.target_height;
         }
-    }
+    } else if (producer_type == .generator) return .unsupported_reader_media;
     const page_box = unit.page_bbox.?;
     var pending = unit.*;
     pending.extraction_status = @constCast("pending_ocr");
     var stop = std.atomic.Value(bool).init(false);
     // Respect explicit sampling. On an automatic retry use PDF interpolation
     // so smoothing cannot manufacture marks between a rule and its cells.
-    var recovery_config = config;
-    recovery_config.ocr_config_json = recipe;
-    if (alternate != null) recovery_config.ocr_model = config.ocr_recovery_model;
-    if (recovery_config.ocr_render_sampling == .auto) recovery_config.ocr_render_sampling = .pdf;
     const preparer = RuntimePdfRenderWindowPreparer{
         .runtime = runtime,
         .guard = runtime.active_provider_guard,
@@ -25655,7 +25676,7 @@ fn recoverTruncatedPdfPage(
         .coordinator = coordinator,
         .config = recovery_config,
         .batch_policy = policy,
-        .producer_type = .reader,
+        .producer_type = producer_type,
         .producer_config_json = recipe,
         .route_type = "pdf",
         .source_content_type = content_type,
@@ -25678,7 +25699,12 @@ fn recoverTruncatedPdfPage(
     const form = try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner);
     const plan = form orelse
         (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return .no_supported_layout;
-    if (!plan.hasReferenceForBands(unit.text)) return .insufficient_band_reference;
+    const generator = producer_type == .generator;
+    var whole = plan.hasReferenceForBands(unit.text);
+    var truncated_crop = false;
+    if (!generator and !whole) return .insufficient_band_reference;
+    var fragments: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
+    defer fragments.deinit(work);
     req.source_parts_json = window.planned_parts_json[0];
     // Size the reader transport independently of the full planning raster.
     // The crop buffer is charged to work. Its provider borrows the idle
@@ -25737,6 +25763,12 @@ fn recoverTruncatedPdfPage(
         retry_after_ms = null;
         calls.* += 1;
         const result = produceRuntimeOcrCrop(runtime, scoped, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
+            if (generator and err == error.InferenceOutputIncomplete) {
+                try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+                truncated_crop = true;
+                whole = false;
+                continue;
+            }
             if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
             return invocation.mapError(err);
         };
@@ -25750,16 +25782,37 @@ fn recoverTruncatedPdfPage(
             },
         };
         defer invocation_alloc.free(value);
-        var output = parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
+        // The completion envelope has already been checked. A generator may
+        // transcribe literal JSON printed on the page, including a "text" key.
+        var reader_output = if (generator) null else parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
             error.InvalidReaderResponseIdentity => return .{ .failed = err },
             else => return err,
         };
-        defer output.deinit(work);
-        const line = std.mem.trim(u8, output.text, &std.ascii.whitespace);
-        if (output.warning != null) return .reader_warning;
-        if (document_extraction_mod.isOcrPromptEcho(line, document_extraction_mod.effectiveOcrPrompt(config))) return .prompt_echo;
-        if (plan.require_text_per_band and !document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
-        if (!corroboration.accept(line)) return .reference_mismatch;
+        defer if (reader_output) |*output| output.deinit(work);
+        if (reader_output) |output| if (output.warning != null) return .reader_warning;
+        const line = std.mem.trim(u8, if (reader_output) |output| output.text else value, &std.ascii.whitespace);
+        if (document_extraction_mod.isOcrPromptEcho(line, prompt)) return .prompt_echo;
+        if (plan.require_text_per_band and !document_extraction_mod.hasMeaningfulOcrContent(line)) {
+            if (!generator) return .empty_band_result;
+            whole = false;
+            continue;
+        }
+        if (generator and document_extraction_mod.hasMeaningfulOcrContent(line)) {
+            if (try recovery.uniqueSourceSpan(work, unit.text, line)) |span| {
+                const candidate = document_extraction_mod.TextRegion{ .span = span, .bbox = source_box };
+                for (unit.text_regions) |prior| {
+                    if (recovery.conflictsWithRegion(candidate, prior)) {
+                        whole = false;
+                        break;
+                    }
+                } else try fragments.append(work, candidate);
+            }
+        }
+        if (!corroboration.accept(line)) {
+            if (!generator) return .reference_mismatch;
+            whole = false;
+        }
+        if (!whole) continue;
         if (line.len == 0) continue;
         if (text.items.len +| line.len > 1024 +| (unit.text.len *| 2)) return .output_limit;
         if (evidence_count != 0) try text.append(work, '\n');
@@ -25768,8 +25821,35 @@ fn recoverTruncatedPdfPage(
         evidence[evidence_count] = .{ .span = .{ std.math.cast(u32, from) orelse return .output_limit, std.math.cast(u32, text.items.len) orelse return .output_limit }, .bbox = source_box };
         evidence_count += 1;
     }
-    if (!corroboration.complete()) return .reference_mismatch;
     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+    if (!whole or !corroboration.complete()) {
+        if (!generator or fragments.items.len == 0) return if (truncated_crop) .output_limit else .reference_mismatch;
+        var merged: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
+        defer merged.deinit(alloc);
+        try merged.appendSlice(alloc, unit.text_regions);
+        for (fragments.items, 0..) |region, n| {
+            for (fragments.items, 0..) |other, m| {
+                if (n != m and (std.meta.eql(region.span, other.span) or recovery.conflictsWithRegion(region, other))) break;
+            } else {
+                for (unit.text_regions) |prior| {
+                    if (std.meta.eql(region.span, prior.span)) break;
+                } else try merged.append(alloc, region);
+            }
+        }
+        if (merged.items.len == unit.text_regions.len) return .reference_mismatch;
+        const Order = struct {
+            fn less(_: void, a: document_extraction_mod.TextRegion, b: document_extraction_mod.TextRegion) bool {
+                return a.span[0] < b.span[0] or (a.span[0] == b.span[0] and a.span[1] < b.span[1]);
+            }
+        };
+        std.mem.sort(document_extraction_mod.TextRegion, merged.items, {}, Order.less);
+        const regions = try merged.toOwnedSlice(alloc);
+        errdefer alloc.free(regions);
+        try recordRecoveryModel(alloc, unit, recovery_config.ocr_model);
+        if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
+        unit.text_regions = regions;
+        return .partial;
+    }
     var replacement = try cloneDocumentExtractionUnit(alloc, unit.*);
     errdefer replacement.deinit(alloc);
     if (replacement.extraction_warning) |msg| alloc.free(msg);
@@ -25778,13 +25858,25 @@ fn recoverTruncatedPdfPage(
     try recordRuntimePdfOcrPage(alloc, &replacement, page);
     var validated = RuntimeParsedGeneratedUnitText{ .text = try alloc.dupe(u8, text.items) };
     defer validated.deinit(alloc);
-    try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, "ocr_text_regions", "completed", .ocr, .structured_reader, config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(config), .corroborated);
+    try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, "ocr_text_regions", "completed", .ocr, output_mode, config.ocr_quality, prompt, .corroborated);
     const regions = try alloc.dupe(document_extraction_mod.TextRegion, evidence[0..evidence_count]);
     if (replacement.text_regions.len > 0) alloc.free(replacement.text_regions);
     replacement.text_regions = regions;
+    if (alternate != null) try recordRecoveryModel(alloc, &replacement, recovery_config.ocr_model);
     unit.deinit(alloc);
     unit.* = replacement;
     return .recovered;
+}
+
+fn recordRecoveryModel(a: Allocator, unit: *document_extraction_mod.Unit, reference: []const u8) !void {
+    const split = std.mem.lastIndexOfScalar(u8, reference, '@') orelse unreachable;
+    const model = try a.dupe(u8, reference[0..split]);
+    errdefer a.free(model);
+    const revision = try a.dupe(u8, reference[split + 1 ..]);
+    if (unit.reader_model) |prior| a.free(prior);
+    if (unit.reader_revision) |prior| a.free(prior);
+    unit.reader_model = model;
+    unit.reader_revision = revision;
 }
 
 fn regionEncodeCancelled(context: ?*const anyopaque) bool {
@@ -29629,6 +29721,7 @@ fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) u
     total = addUsizeSaturating(total, unit.transcript_spans.len * @sizeOf(document_extraction_mod.TranscriptSpan));
     if (unit.reader_model) |v| total = addUsizeSaturating(total, v.len);
     if (unit.reader_revision) |v| total = addUsizeSaturating(total, v.len);
+    if (unit.page_review) |review| total = addUsizeSaturating(total, review.reviewer.len);
     if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
     total = addUsizeSaturating(total, unit.text_regions.len * @sizeOf(document_extraction_mod.TextRegion));
     total = addUsizeSaturating(total, unit.text_blocks.len * @sizeOf(document_extraction_mod.TextBlock));
@@ -29668,6 +29761,8 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (reader_revision) |value| alloc.free(value);
     var ocr_failure_stage = try cloneOptionalBytes(alloc, unit.ocr_failure_stage);
     errdefer if (ocr_failure_stage) |value| alloc.free(value);
+    const page_review = if (unit.page_review) |review| try review.clone(alloc) else null;
+    errdefer if (page_review) |review| alloc.free(review.reviewer);
     const tables_json = try cloneOptionalBytes(alloc, unit.tables_json);
     errdefer if (tables_json) |value| alloc.free(value);
     var page_label = try cloneOptionalBytes(alloc, unit.page_label);
@@ -29680,6 +29775,7 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (transcript_spans.len > 0) alloc.free(transcript_spans);
 
     const cloned = document_extraction_mod.Unit{
+        .page_review = page_review,
         .tables_json = tables_json,
         .unit_id = unit_id.?,
         .unit_type = unit_type.?,
@@ -29760,6 +29856,7 @@ fn runtimeGeneratedTextKind(config: document_extraction_mod.Config, route_type: 
 
 const RuntimeDocumentExtractionCollectContext = struct {
     retain_published_units: bool = false,
+    fresh_pdf_sha256: ?[64]u8 = null,
     runtime: *EnrichmentRuntime,
     unit_seeds: *const ExtractionUnitSeeds,
     /// Owns every retained collection allocation and charges its actual
@@ -29899,9 +29996,13 @@ const RuntimeDocumentExtractionCollectContext = struct {
         self.resolved_char_cursor = std.math.add(usize, self.resolved_char_cursor, unit.text.len) catch
             return error.DocumentExtractionOffsetOverflow;
         unit.char_end = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
-        try self.recordOcrSummary(unit.*);
-        if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, unit.*);
-        try self.collectUnit(unit.*, generated);
+        var resolved = unit.*;
+        if (self.fresh_pdf_sha256) |*digest| {
+            if (std.mem.eql(u8, resolved.extraction_status orelse "", "failed_ocr")) resolved.source_sha256 = digest;
+        }
+        try self.recordOcrSummary(resolved);
+        if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, resolved);
+        try self.collectUnit(resolved, generated);
     }
 
     fn onEnd(ptr: *anyopaque) anyerror!void {

@@ -19,6 +19,8 @@ test {
     _ = @import("storage/db/enrichment/document_unit_payload.zig");
     _ = @import("storage/db/artifact_seed_chunks.zig");
     _ = @import("storage/db/artifact_seeds.zig");
+    _ = @import("storage/db/enrichment/pdf_page_review.zig");
+    _ = @import("storage/db/enrichment/ocr_region_recovery.zig");
 }
 
 test "document table publication round trips native cells and the shared OCR fixture" {

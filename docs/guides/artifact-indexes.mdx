@@ -645,6 +645,42 @@ a printed character. Adjacent ink bands are kept in separate crops and all
 crops must corroborate the embedded text in reading order. Changing the
 recovery model changes the recipe identity.
 
+Alternatively, configure `ocr.recovery_generator` with `provider: antfly` and
+an immutable vision model reference. Use one recovery model per recipe.
+After the primary reader truncates, the generator receives bounded image crops.
+The region budget limits calls per page. A crop must finish normally. A page
+can recover completely only when the crops corroborate the retained text in
+reading order. A uniquely corroborated fragment can add location evidence to
+an incomplete page. A generator guess cannot fill a gap in the search index.
+
+For reviewed transcriptions on local and Lite tables, use the existing artifact
+seed transform. Read the source row version and the current extraction manifest.
+POST a seed-only batch to `/db/v1/tables/{table}/batch` with the row version
+as `expected_version`. Set `_artifacts.<extraction-name>` to:
+
+```json
+{
+  "value": {
+    "repair": {"generation": 3, "source_fingerprint": "<from the manifest>"},
+    "units": [{
+      "page_number": 2,
+      "review": {
+        "pdf_sha256": "<lowercase SHA-256 of the PDF>",
+        "reviewer": "records-team",
+        "fragments": [{"text": "Reviewed line", "bbox": [0.12, 0.25, 0.48, 0.31]}]
+      }
+    }]
+  }
+}
+```
+
+Page numbers start at one within the PDF. Measure rectangles on the visible
+composited page, normalized to 0–1 from the top left. An accepted write queues
+publication. Check the published unit for `provenance.page_review`. Its
+searchable text includes the retained native text and the reviewed lines.
+Coverage stays partial. To correct a review, replace its fragment list using
+the latest row version and manifest. An empty list withdraws the review.
+
 Inspect the published units and the manifest together:
 
 - `method=pdf_text` and `ocr_attempted=false` identifies native extraction.

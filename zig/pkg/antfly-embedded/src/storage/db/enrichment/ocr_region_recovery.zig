@@ -190,6 +190,62 @@ pub const Corroboration = struct {
     }
 };
 
+/// A candidate can locate a retained phrase only when its complete words
+/// occur exactly once. UTF-8 offsets always index the original page text.
+pub fn uniqueSourceSpan(alloc: std.mem.Allocator, source: []const u8, candidate: []const u8) !?[2]u32 {
+    if (candidate.len == 0 or candidate.len > source.len or candidate.len > std.math.maxInt(u32)) return null;
+    // Reuse matched prefixes when a repeated phrase overlaps itself. Even
+    // matches inside long unbroken words must cost only one page scan.
+    var short: [128]u32 = undefined;
+    const prefix = if (candidate.len <= short.len) short[0..candidate.len] else try alloc.alloc(u32, candidate.len);
+    defer if (candidate.len > short.len) alloc.free(prefix);
+    prefix[0] = 0;
+    var matched: u32 = 0;
+    for (candidate[1..], 1..) |byte, i| {
+        while (matched > 0 and byte != candidate[matched]) matched = prefix[matched - 1];
+        if (byte == candidate[matched]) matched += 1;
+        prefix[i] = matched;
+    }
+    matched = 0;
+    var found: ?[2]u32 = null;
+    for (source, 0..) |byte, i| {
+        while (matched > 0 and byte != candidate[matched]) matched = prefix[matched - 1];
+        if (byte == candidate[matched]) matched += 1;
+        if (matched < candidate.len) continue;
+        matched = prefix[matched - 1];
+        const end = i + 1;
+        const start = end - candidate.len;
+        if (start != 0 and !std.ascii.isWhitespace(source[start - 1])) continue;
+        if (end != source.len and !std.ascii.isWhitespace(source[end])) continue;
+        if (found != null) return null;
+        const to = std.math.cast(u32, end) orelse return null;
+        found = .{ @intCast(start), to };
+    }
+    return found;
+}
+
+/// The same source bytes cannot belong to two disjoint locations.
+pub fn conflictsWithRegion(candidate: anytype, observed: @TypeOf(candidate)) bool {
+    if (candidate.span[1] <= observed.span[0] or observed.span[1] <= candidate.span[0]) return false;
+    const c = candidate.bbox;
+    const o = observed.bbox;
+    return c[2] <= o[0] or o[2] <= c[0] or c[3] <= o[1] or o[3] <= c[1];
+}
+
+test "partial generation grounds only unique complete words in retained text" {
+    const region: struct { span: [2]u32, bbox: [4]f64 } = .{ .span = .{ 2, 7 }, .bbox = .{ 0, 10, 20, 20 } };
+    try std.testing.expect(conflictsWithRegion(region, .{ .span = .{ 0, 8 }, .bbox = .{ 0, 50, 20, 60 } }));
+    try std.testing.expect(!conflictsWithRegion(region, .{ .span = .{ 7, 8 }, .bbox = .{ 0, 50, 20, 60 } }));
+    try std.testing.expect(!conflictsWithRegion(region, .{ .span = .{ 0, 8 }, .bbox = .{ 0, 9, 30, 21 } }));
+    try std.testing.expectEqual([2]u32{ 3, 8 }, (try uniqueSourceSpan(std.testing.allocator, "é label later", "label")).?);
+    for ([_][]const u8{ "echo", "pref", "guess", "" }) |candidate|
+        try std.testing.expect((try uniqueSourceSpan(std.testing.allocator, "echo echo prefix", candidate)) == null);
+    try std.testing.expect((try uniqueSourceSpan(std.testing.allocator, "a a a", "a a")) == null);
+    const repeated: [256]u8 = @splat('a');
+    const source = repeated ++ repeated ++ " " ++ repeated;
+    try std.testing.expectEqual([2]u32{ 513, 769 }, (try uniqueSourceSpan(std.testing.allocator, source, &repeated)).?);
+}
+
 fn corroborated(expected: []const u8, actual: []const u8) bool {
     var check = Corroboration.init(expected);
     return check.accept(actual) and check.complete();

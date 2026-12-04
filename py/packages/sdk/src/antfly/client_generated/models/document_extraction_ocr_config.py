@@ -10,6 +10,7 @@ from ..models.document_extraction_ocr_config_mode import DocumentExtractionOcrCo
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.antfly_generator_config import AntflyGeneratorConfig
     from ..models.document_extraction_reader_config import DocumentExtractionReaderConfig
     from ..models.document_extraction_render_config import DocumentExtractionRenderConfig
     from ..models.document_extraction_text_quality_config import DocumentExtractionTextQualityConfig
@@ -40,6 +41,8 @@ class DocumentExtractionOcrConfig:
             recovery_model (str | Unset): Immutable Antfly reader model for bounded PDF OCR recovery after truncation.
                 Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the
                 primary endpoint and effective request settings. Part of the extraction recipe.
+            recovery_generator (AntflyGeneratorConfig | Unset): Configuration for the Antfly inference generative AI
+                provider.
     """
 
     reader: DocumentExtractionReaderConfig | Unset = UNSET
@@ -49,6 +52,7 @@ class DocumentExtractionOcrConfig:
     render: DocumentExtractionRenderConfig | Unset = UNSET
     quality: DocumentExtractionTextQualityConfig | Unset = UNSET
     recovery_model: str | Unset = UNSET
+    recovery_generator: AntflyGeneratorConfig | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,6 +80,10 @@ class DocumentExtractionOcrConfig:
 
         recovery_model = self.recovery_model
 
+        recovery_generator: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.recovery_generator, Unset):
+            recovery_generator = self.recovery_generator.to_dict()
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -93,11 +101,14 @@ class DocumentExtractionOcrConfig:
             field_dict["quality"] = quality
         if recovery_model is not UNSET:
             field_dict["recovery_model"] = recovery_model
+        if recovery_generator is not UNSET:
+            field_dict["recovery_generator"] = recovery_generator
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.antfly_generator_config import AntflyGeneratorConfig
         from ..models.document_extraction_reader_config import DocumentExtractionReaderConfig
         from ..models.document_extraction_render_config import DocumentExtractionRenderConfig
         from ..models.document_extraction_text_quality_config import DocumentExtractionTextQualityConfig
@@ -143,6 +154,13 @@ class DocumentExtractionOcrConfig:
 
         recovery_model = d.pop("recovery_model", UNSET)
 
+        _recovery_generator = d.pop("recovery_generator", UNSET)
+        recovery_generator: AntflyGeneratorConfig | Unset
+        if isinstance(_recovery_generator, Unset):
+            recovery_generator = UNSET
+        else:
+            recovery_generator = AntflyGeneratorConfig.from_dict(_recovery_generator)
+
         document_extraction_ocr_config = cls(
             reader=reader,
             generator=generator,
@@ -151,6 +169,7 @@ class DocumentExtractionOcrConfig:
             render=render,
             quality=quality,
             recovery_model=recovery_model,
+            recovery_generator=recovery_generator,
         )
 
         document_extraction_ocr_config.additional_properties = d
