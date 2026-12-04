@@ -7685,11 +7685,20 @@ pub const ApiHttpServer = struct {
                         continue;
                     } else null;
                     defer if (legacy_view) |*view| view.deinit();
+                    // Only a server-sealed plan can restore trigger authority.
+                    // Legacy public input has no authenticated trigger receipts.
+                    const execution_tables = if (execution_plan) |plan|
+                        @import("sql/triggers/authority.zig").attachMinters(self, plan.arena.allocator(), .{}, plan.value) catch |err| {
+                            std.log.warn("stable transaction trigger authority unavailable txn_id={x} err={s}", .{ txn_id, @errorName(err) });
+                            continue;
+                        }
+                    else
+                        legacy_view.?.tables;
                     const outcome = (source.commitTransactionWithId(
                         self.alloc,
                         txn_id,
                         commit.begin_timestamp,
-                        if (execution_plan) |plan| plan.value else legacy_view.?.tables,
+                        execution_tables,
                         // Proposal-only delivery is insufficient for recovery:
                         // a new leader may discard it before apply. Upgrade
                         // only the weakest level, preserving stronger caller

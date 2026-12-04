@@ -8071,11 +8071,13 @@ pub const AntflyApiHandler = struct {
                 }
             }.check,
         };
+        const execution_tables = @import("sql/triggers/authority.zig").attachMinters(self.api_server, execution_plan.?.arena.allocator(), commit_request, execution_plan.?.value) catch
+            return textResponse(ctx, 503, "transaction authority unavailable; reconcile this transaction id");
         const outcome = (source.commitTransactionAttempt(
             alloc,
             txn_id,
             session.begin_timestamp,
-            execution_plan.?.value,
+            execution_tables,
             session.sync_level,
             execution_plan.?.firstAttempt(),
             admission_token,
@@ -8705,7 +8707,11 @@ pub const AntflyApiHandler = struct {
                 const connection = self.connection_owned.?.value;
                 try http_server_mod.requireSqlPrincipalInstance(self.adapter.server, self.adapter.identity.*, connection.principal_instance);
                 self.adapter.context = try self.adapter.context.platformDeadline();
-                self.adapter.context.deadline_ns = connection.statementDeadline(self.statement_start_ns, self.adapter.context.deadline_ns);
+                // A durable connection can outlive its requesting client. Give
+                // an unbudgeted statement the same bounded lifetime as pgwire
+                // so blocked locks reach the normal statement cleanup path.
+                const default_deadline = self.statement_start_ns +| (@as(u64, (@import("../pgwire/protocol.zig").Limits{}).statement_timeout_ms) * std.time.ns_per_ms);
+                self.adapter.context.deadline_ns = connection.statementDeadline(self.statement_start_ns, self.adapter.context.deadline_ns) orelse default_deadline;
                 try self.adapter.context.ensureActive();
                 if (connection.state == .beginning) return error.SqlConnectionBusy;
                 if ((!self.adapter.inherit_session_database and !std.mem.eql(u8, self.adapter.database, connection.database)) or

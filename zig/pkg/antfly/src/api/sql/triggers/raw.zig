@@ -262,14 +262,18 @@ pub const Owner = struct {
             const graph_admission = if (graph_names.len != 0) try self.broker.?.ensureGraphPreparation(record, graph_names) else null;
             var effective_owner_keys: std.StringHashMapUnmanaged(void) = .empty;
             for (effective.writes) |write| try effective_owner_keys.put(a, write.key, {});
-            for (table.graph_writes) |write| if (!effective_owner_keys.contains(write.producingDocument())) return error.InvalidPreparedGraphEffects;
-            for (table.graph_deletes) |remove| if (!effective_owner_keys.contains(remove.producingDocument())) return error.InvalidPreparedGraphEffects;
+            if (!table.normalized_graph_rows) {
+                for (table.graph_writes) |write| if (!effective_owner_keys.contains(write.producingDocument())) return error.InvalidPreparedGraphEffects;
+                for (table.graph_deletes) |remove| if (!effective_owner_keys.contains(remove.producingDocument())) return error.InvalidPreparedGraphEffects;
+            }
             var writes: std.ArrayList(types.TransactionWrite) = .empty;
             var deletes: std.ArrayList([]const u8) = .empty;
             var predicates: std.ArrayList(types.TransactionVersionPredicate) = .empty;
             try predicates.appendSlice(a, table.predicates);
             var insert_event = false;
-            var update_event = false;
+            // A relationship-only mutation updates the table's graph index. It
+            // participates in statement preparation without inventing row writes.
+            var update_event = table.normalized_graph_rows and (table.graph_writes.len != 0 or table.graph_deletes.len != 0) and effective.writes.len == 0 and effective.deletes.len == 0;
             const delete_event = effective.deletes.len != 0;
             var updated: std.StringHashMapUnmanaged(void) = .empty;
             var provenance: std.StringHashMapUnmanaged(?types.DocumentTransform) = .empty;
@@ -314,7 +318,9 @@ pub const Owner = struct {
             for (writes.items) |write| try accepted.put(a, write.key, {});
             var graph_writes: std.ArrayList(types.GraphEdgeWrite) = .empty;
             var graph_deletes: std.ArrayList(types.GraphEdgeDelete) = .empty;
-            for (table.graph_writes) |write| if (accepted.contains(write.producingDocument())) {
+            for (table.graph_writes) |write| if (accepted.contains(write.producingDocument()) or
+                (table.normalized_graph_rows and !effective_owner_keys.contains(write.producingDocument())))
+            {
                 try self.charge(write.retainedBytes());
                 try graph_writes.append(a, write);
             };
@@ -322,7 +328,9 @@ pub const Owner = struct {
                 try self.charge(write.retainedBytes());
                 try graph_writes.append(a, write);
             };
-            for (table.graph_deletes) |remove| if (accepted.contains(remove.producingDocument())) {
+            for (table.graph_deletes) |remove| if (accepted.contains(remove.producingDocument()) or
+                (table.normalized_graph_rows and !effective_owner_keys.contains(remove.producingDocument())))
+            {
                 try self.charge(remove.retainedBytes());
                 try graph_deletes.append(a, remove);
             };
@@ -434,10 +442,20 @@ pub const Owner = struct {
             if (table.graph_writes.len != 0 or table.graph_deletes.len != 0) {
                 var owners: std.StringHashMapUnmanaged(void) = .empty;
                 for (table.writes) |write| try owners.put(a, write.key, {});
+                // Normalized Cypher edges have independent guarded intents. Only
+                // effects attached to a removed row replacement follow that row.
+                var prior_writes: std.StringHashMapUnmanaged(void) = .empty;
+                if (table.normalized_graph_rows) {
+                    for (self.tables) |prior| {
+                        if (!std.mem.eql(u8, prior.table_name, table.table_name)) continue;
+                        for (prior.writes) |write| try prior_writes.put(a, write.key, {});
+                        break;
+                    }
+                }
                 var graph_writes: std.ArrayList(types.GraphEdgeWrite) = .empty;
                 var graph_deletes: std.ArrayList(types.GraphEdgeDelete) = .empty;
-                for (table.graph_writes) |write| if (owners.contains(write.producingDocument())) try graph_writes.append(a, write);
-                for (table.graph_deletes) |remove| if (owners.contains(remove.producingDocument())) try graph_deletes.append(a, remove);
+                for (table.graph_writes) |write| if (owners.contains(write.producingDocument()) or (table.normalized_graph_rows and !prior_writes.contains(write.producingDocument()))) try graph_writes.append(a, write);
+                for (table.graph_deletes) |remove| if (owners.contains(remove.producingDocument()) or (table.normalized_graph_rows and !prior_writes.contains(remove.producingDocument()))) try graph_deletes.append(a, remove);
                 table.graph_writes = try graph_writes.toOwnedSlice(a);
                 table.graph_deletes = try graph_deletes.toOwnedSlice(a);
             }
