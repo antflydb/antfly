@@ -51,7 +51,7 @@ pub fn registry() error{OutOfMemory}!*Registry {
     @atomicStore(?*Registry, &shared_registry, r, .release);
     // Storage mechanisms (the algebraic index) report hook inputs through the
     // engine's observer slot; until a registry exists they report nothing.
-    @import("antfly_local_sources").storage_engine.setPolicyObserver(observeFromStorage);
+    @import("antfly_local_sources").storage_engine.setPolicyObserver(&storage_observer);
     return r;
 }
 
@@ -63,6 +63,16 @@ pub fn observe(hook: u8, inputs: []const i64) void {
     const reg = registry() catch return;
     if (inputs.len != reg.hook(id).def.schema.fields.len) return;
     reg.observe(id, inputs);
+}
+
+const storage_observer: policy.observer.Observer = .{ .configured = configuredForStorage, .observe = observeFromStorage };
+
+/// Cheap probe for storage mechanisms: false until a policy is installed for
+/// the hook, so they skip building inputs. Never creates the registry.
+fn configuredForStorage(hook: u8) callconv(.c) bool {
+    if (hook >= hooks.count) return false;
+    const reg = @atomicLoad(?*Registry, &shared_registry, .acquire) orelse return false;
+    return reg.configured(@fromBackingInt(@intCast(hook)));
 }
 
 fn observeFromStorage(hook: u8, inputs: [*]const i64, len: usize) callconv(.c) void {
@@ -240,6 +250,7 @@ test "agent policy receives storage mechanism reports once a registry exists" {
     const before = reg.hook(id).counters.snapshot();
     // What the algebraic index reports for a shape seen twice of three.
     const inputs = hooks.Materialize.T.encode(.{ .observations = 2, .progress_pct = 66, .lazy = false });
+    try std.testing.expect(policy.observer.wanted(id));
     policy.observer.observe(id, &inputs);
     const after = reg.hook(id).counters.snapshot();
     try std.testing.expectEqual(before.shadow_evaluations + 1, after.shadow_evaluations);

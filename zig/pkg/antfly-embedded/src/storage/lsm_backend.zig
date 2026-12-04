@@ -3514,7 +3514,7 @@ pub const Backend = struct {
     /// Reports this step's level-0 state to `storage.l0_compaction` for
     /// shadow evaluation. The maintenance score still decides.
     fn observeL0CompactionPolicyLocked(self: *Backend) void {
-        if (!policy_observer.installed()) return;
+        if (!policy_observer.wanted(.storage_l0_compaction)) return;
         const input = policy_hooks.L0Compaction.input(
             self.runs.l0Files(),
             self.effectiveL0SoftLimitRuns(),

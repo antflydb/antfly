@@ -2588,8 +2588,8 @@ fn getDescriptor() callconv(.c) *const engine.Descriptor {
 }
 const pipeline_metrics = @import("antfly_platform").document_pipeline_metrics;
 
-fn setPolicyObserver(callback: ?@import("../policy/observer.zig").Callback) callconv(.c) void {
-    @import("../policy/observer.zig").set(callback);
+fn setPolicyObserver(table: ?*const @import("../policy/observer.zig").Observer) callconv(.c) void {
+    @import("../policy/observer.zig").set(table);
 }
 
 fn pipelineMetricsSnapshot(out: *pipeline_metrics.Snapshot) callconv(.c) void {

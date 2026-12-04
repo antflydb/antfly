@@ -210,6 +210,9 @@ pub const Registry = struct {
     gpa: Allocator,
     hooks: [hooks.count]runtime.Hook,
     slots: [hooks.count]Slot = @splat(.{}),
+    /// Bit per hook with an active or shadow policy, kept in step with `slots`
+    /// under the lock so `configured` can be read without it.
+    configured_mask: std.atomic.Value(u64) = .init(0),
     lock: std.atomic.Mutex = .unlocked,
     check_options: checker.Options = .{},
     cache: [cache_size]?*Cached = @splat(null),
@@ -309,11 +312,23 @@ pub const Registry = struct {
     }
 
     /// Whether an active or shadow policy is installed for `id`.
-    pub fn configured(r: *Registry, id: hooks.Id) bool {
-        r.acquire();
-        defer r.lock.unlock();
+    /// Lock-free: mechanisms ask this on hot paths before building inputs.
+    pub fn configured(r: *const Registry, id: hooks.Id) bool {
+        return r.configured_mask.load(.acquire) & (@as(u64, 1) << @intCast(@backingInt(id))) != 0;
+    }
+
+    /// Called with the lock held after a slot changes.
+    fn refreshConfigured(r: *Registry, id: hooks.Id) void {
         const slot = r.slots[@backingInt(id)];
-        return slot.active != null or slot.shadow != null;
+        const bit = @as(u64, 1) << @intCast(@backingInt(id));
+        if (slot.active != null or slot.shadow != null)
+            _ = r.configured_mask.fetchOr(bit, .release)
+        else
+            _ = r.configured_mask.fetchAnd(~bit, .release);
+    }
+
+    comptime {
+        std.debug.assert(hooks.count <= 64);
     }
 
     /// Like `compileChecked`, but shares results across calls with the same
@@ -387,6 +402,7 @@ pub const Registry = struct {
                 r.hook(id).counters.resetShadow();
             },
         }
+        r.refreshConfigured(id);
         r.lock.unlock();
         if (previous) |p| p.release(r.gpa);
         report.setMessage("installed {s} policy {s} for {s}", .{ @tagName(mode), name, hooks.definition(id).name });
@@ -405,6 +421,7 @@ pub const Registry = struct {
             .active => slot.active = null,
             .shadow => slot.shadow = null,
         }
+        r.refreshConfigured(id);
         r.lock.unlock();
         if (previous) |p| {
             p.release(r.gpa);
@@ -428,6 +445,7 @@ pub const Registry = struct {
         slot.active = shadow;
         slot.shadow = null;
         r.hook(id).counters.resetShadow();
+        r.refreshConfigured(id);
         r.lock.unlock();
         if (previous) |p| p.release(r.gpa);
         return .promoted;

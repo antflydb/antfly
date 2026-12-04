@@ -13547,7 +13547,7 @@ pub const Index = struct {
         const next_count = prior.count + 1;
         const adaptive_policy = self.config().adaptive.policy();
         const lifecycle = adaptive_mod.nextLifecycle(adaptive_policy, next_count, prior.lifecycle);
-        const hook_input = adaptive_mod.materializeHookInput(adaptive_policy, next_count, prior.lifecycle);
+        const hook_input = if (policy_observer.wanted(.storage_materialize)) adaptive_mod.materializeHookInput(adaptive_policy, next_count, prior.lifecycle) else null;
         const encoded = try self.encodePersistedObservationAlloc(shape, next_count, reason, recommendation, lifecycle);
         defer self.alloc.free(encoded);
         try txn.put(key, encoded);
