@@ -631,6 +631,16 @@ pub const Search = struct {
         if (self.options.json) try self.json(.{ .type = "error", .path = path, .message = @errorName(err) });
         if (!self.options.no_messages) std.debug.print("antfly-grep: {s}: {s}\n", .{ path, @errorName(err) });
     }
+    fn useImplicitStdin(self: *Search) !bool {
+        const input = std.Io.File.stdin();
+        if (@import("builtin").os.tag == .windows or self.options.ask != null) return !try input.isTty(self.io);
+        // Shell tools often start with /dev/null as stdin. Like rg, only
+        // select implicit POSIX input that can contain search records.
+        return switch ((try input.stat(self.io)).kind) {
+            .file, .named_pipe, .unix_domain_socket => true,
+            else => false,
+        };
+    }
     pub fn run(self: *Search) !u8 {
         var phases = @import("workspace_profile.zig").Phases.init(self.io, "run");
         defer phases.finish();
@@ -767,7 +777,7 @@ pub const Search = struct {
             if (self.options.paths.items.len == 0 and self.options.indexed()) {
                 // A table-only invocation never consumes ambient stdin.
             } else if (self.options.paths.items.len == 0) {
-                if (!self.options.files and !try std.Io.File.stdin().isTty(self.io)) self.stdin() catch |err| {
+                if (!self.options.files and try self.useImplicitStdin()) self.stdin() catch |err| {
                     try self.reportError("<stdin>", err);
                 } else self.searchPath(".") catch |err| {
                     try self.reportError(".", err);

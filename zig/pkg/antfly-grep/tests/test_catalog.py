@@ -176,6 +176,9 @@ class CatalogTests(unittest.TestCase):
         self.thread.join()
 
     def search(self, *flags):
+        return self.invoke("--source", "manuals", *flags, "retry budget")
+
+    def invoke(self, *flags):
         env = {
             key: value
             for key, value in os.environ.items()
@@ -195,15 +198,68 @@ class CatalogTests(unittest.TestCase):
                     if self.file_catalog
                     else ["--source-endpoint", self.endpoint]
                 ),
-                "--source",
-                "manuals",
                 *flags,
-                "retry budget",
             ],
             env=env,
             capture_output=True,
             timeout=15,
         )
+
+    def test_listing_reads_the_self_hosted_catalog_snapshot_only(self):
+        result = self.invoke("--source-list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [row["id"] for row in json.loads(result.stdout)],
+            [row["_id"] for row in self.records],
+        )
+        self.assertEqual(len(self.pages), 2)
+        self.assertFalse(self.content_requests)
+
+    def test_legacy_media_identity_participates_in_listing_and_all_selection(self):
+        self.records = self.records[:2]
+        media = self.records[-1]["_source"]
+        media["document_version"] = 2
+        media["source"].update(document_version=2, publication="media", alias="all")
+        path = Path(self.temp.name) / "catalog.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "endpoint": self.endpoint,
+                    "sources": [
+                        row["_source"]["source"] for row in reversed(self.records)
+                    ],
+                }
+            )
+        )
+        for self.file_catalog in (None, path):
+            with self.subTest(catalog=self.file_catalog):
+                listing = self.invoke("--source-list", "--json")
+                self.assertEqual(listing.returncode, 0, listing.stderr)
+                self.assertEqual(
+                    [row["id"] for row in json.loads(listing.stdout)],
+                    [row["_id"] for row in self.records],
+                )
+                result = self.invoke("--source", "all", "--files")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(b"--source-list", result.stderr)
+                self.assertFalse(self.content_requests)
+
+    def test_catalog_output_limit_is_atomic_and_includes_delimiters(self):
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags):
+                args = ["--source-list", *flags]
+                full = self.invoke(*args)
+                self.assertEqual(full.returncode, 0, full.stderr)
+                size = len(full.stdout)
+                exact = self.invoke(*args, "--max-output-bytes", str(size))
+                self.assertEqual(exact.returncode, 0, exact.stderr)
+                self.assertEqual(exact.stdout, full.stdout)
+                limited = self.invoke(*args, "--max-output-bytes", str(size - 1))
+                self.assertEqual(limited.returncode, 2, limited.stderr)
+                self.assertIn(b"OutputBudgetExceeded", limited.stderr)
+                self.assertEqual(limited.stdout, b"")
+                self.assertFalse(self.content_requests)
 
     def test_discovers_complete_snapshot_without_cloud_or_file(self):
         result = self.search()

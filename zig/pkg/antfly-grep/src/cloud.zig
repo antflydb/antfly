@@ -115,8 +115,12 @@ pub const Session = struct {
         }
     }
     pub fn discover(self: *Session, a: A, timeout_ms: u64) ![]const u8 {
+        return self.discoverOutput(a, timeout_ms, .tables);
+    }
+
+    pub fn discoverOutput(self: *Session, a: A, timeout_ms: u64, output: @import("catalog.zig").Output) ![]const u8 {
         const endpoint = try std.fmt.allocPrint(a, "{s}/db/v1", .{std.mem.trimEnd(u8, self.context.url, "/")});
         defer a.free(endpoint);
-        return @import("catalog.zig").discoverWithSession(a, self.io, endpoint, "antfly_sources", null, &.{}, timeout_ms, self);
+        return @import("catalog.zig").discoverOutput(a, self.io, endpoint, "antfly_sources", null, &.{}, timeout_ms, self, output);
     }
 };

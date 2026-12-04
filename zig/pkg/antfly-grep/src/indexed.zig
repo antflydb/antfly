@@ -589,6 +589,10 @@ fn resolveTableSelection(a: A, tables: []const Table, selectors: []const []const
     errdefer a.free(selected);
     @memset(selected, selectors.len == 0);
     for (selectors) |selector| {
+        if (cloud and std.mem.eql(u8, selector, "all")) {
+            @memset(selected, true);
+            continue;
+        }
         var found: ?usize = null;
         if (!cloud) {
             for (tables, 0..) |table, i| {
