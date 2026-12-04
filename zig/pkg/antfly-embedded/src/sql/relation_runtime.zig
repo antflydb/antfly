@@ -3937,9 +3937,15 @@ fn Engine(comptime Context: type) type {
                 return self.ordinal == 0 and self.pending_failure == null and self.iterator.pages == 0 and
                     !self.iterator.apply_mode and self.iterator.recursive_id == null;
             }
+            fn hasWeightProducer(self: *const Adapter) bool {
+                for (self.engine.cursors) |cursor| {
+                    if (cursor.enable_weights != null or cursor.enable_aggregate_weights != null) return true;
+                }
+                return false;
+            }
             fn enableWeights(ptr: *anyopaque, multiplicity: catalog.Multiplicity) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or !self.hasWeightProducer()) return false;
                 const a = self.engine.context.arena;
                 const fields = self.requested_fields orelse blk: {
                     const names = try a.alloc([]const u8, self.iterator.node.columns.len);
@@ -3958,7 +3964,7 @@ fn Engine(comptime Context: type) type {
             }
             fn enableGroups(ptr: *anyopaque, requests: []const catalog.AggregateWeight, orders: []const @import("cypher").runtime.NodeCursor.GroupOrder, grouped: *operators.Grouped) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or self.engine.cursors.len == 0) return false;
                 const plan = (try @import("weighted_relation.zig").Plan.initWithParameters(self.engine.context.arena, self.iterator.node, requests, self.engine.cursors, self.engine.context.parameters)) orelse return false;
                 if (plan.terminal != .scan) return false;
                 for (plan.physical) |request| if (request.observer == null) return false;
@@ -3968,7 +3974,7 @@ fn Engine(comptime Context: type) type {
             }
             fn enableAggregateWeights(ptr: *anyopaque, requests: []const catalog.AggregateWeight) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or !self.hasWeightProducer()) return false;
                 const plan = (try @import("weighted_relation.zig").Plan.initWithParameters(self.engine.context.arena, self.iterator.node, requests, self.engine.cursors, self.engine.context.parameters)) orelse return false;
                 const reader = try WeightedReader.create(self.engine, plan);
                 if (!reader.compressed) {
