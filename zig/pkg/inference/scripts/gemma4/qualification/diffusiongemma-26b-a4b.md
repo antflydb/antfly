@@ -1,0 +1,17 @@
+# DiffusionGemma 26B-A4B native qualification
+
+The source is Google's BF16 safetensors checkpoint at revision `cd40195554d3cfcb56f34b9adfb66efc790ed5b6`. All eleven shards were downloaded and their SHA-256 digests matched the repository LFS objects. The index declares 51,647,562,456 tensor bytes, including the vision encoder and projector. [Model files](https://huggingface.co/google/diffusiongemma-26B-A4B-it/tree/cd40195554d3cfcb56f34b9adfb66efc790ed5b6)
+
+## Weights
+
+On Glowworm, the converter and quantizer from llama.cpp diffusion branch revision `1093adc1d29917ea740f5bd21cde3e0d6bda3909` produced a BF16 text GGUF and a 14,449,414,400-byte Q4_0 text GGUF. The latter has SHA-256 `c46ebc69ee5fdaeeb13a1c94e765821988070277f21f31d3928d4c6845486a7f`. Conversion preserves the decoder self-conditioning MLP and the encoder's separate per-layer scalars. The GGUF reader reports architecture `diffusion-gemma`, 423 F32 tensors, 268 Q4_0 tensors and one Q6_K tensor. All 60 fused gate/up and down expert tensors are Q4_0. The self-conditioning gate/up matrices have GGUF dimensions [2816, 2112], the down matrix [2112, 2816] and the pre-norm [2816]. The original BF16 shards supply the vision weights. Runtime loading, task accuracy and performance are separate gates. [Converter](https://github.com/danielhanchen/llama.cpp/blob/1093adc1d29917ea740f5bd21cde3e0d6bda3909/conversion/diffusion_gemma.py)
+
+## Reference refinements
+
+The [capture script](../capture_diffusiongemma_refinement.py) records the prompt, initial canvas, first-pass logits, sampled IDs, acceptance mask, renoised second canvas and second-pass logits. Its cache-length checks passed for both refinements. The BF16 Transformers 5.25.1 CPU capture on Glowworm used PyTorch 2.14.1+cu130, eager attention and seed 17. The safetensors receipt SHA-256 is `f9ca88505d2ed47431561a27e321e008703f658ec81830ad2cf214b9bc8c727c`. An earlier GPU reference load encountered a CUDA primary-context out-of-memory error.
+
+The Zig sampler consumed the real first-pass logits across all 256 positions and 262,144 vocabulary entries. Every argmax ID, accepted position and BF16 self-conditioning value matched the reference. One position was accepted on this pass. The maximum entropy difference from PyTorch's F32 categorical entropy was 0.000150204, exceeding the initial 0.00005 absolute check on 42 rows with its relative allowance. An independent F64 log-softmax calculation put the maximum absolute error at 0.000000234 for Zig and 0.000150313 for the PyTorch F32 output. These comparisons use reference decoder logits. The native forward pass and two committed blocks through the CLI remain to be qualified.
+
+## Performance gates
+
+For both CUDA and Metal, compare text, image and video separately against a verified same-model llama.cpp implementation with matching vision weights, preprocessing, canvas and sampler settings. Measure prompt and media encoding, first committed text, short and long end-to-end latency, committed throughput and peak memory. Record each engine's refinement-pass count and output quality. A missing model or modality implementation in the comparator leaves the corresponding speed gate open.

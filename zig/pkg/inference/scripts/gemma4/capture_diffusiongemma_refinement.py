@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Capture deterministic BF16 model outputs for native canvas refinement comparisons."""
+
+import argparse
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument(
+        "--prompt", default="Explain how a log-structured merge tree stores writes."
+    )
+    args = parser.parse_args()
+
+    import torch
+    import transformers
+    from safetensors.torch import save_file
+    from transformers import AutoTokenizer, DiffusionGemmaForBlockDiffusion
+
+    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
+    model = DiffusionGemmaForBlockDiffusion.from_pretrained(
+        args.checkpoint,
+        dtype=torch.bfloat16,
+        device_map=args.device,
+        attn_implementation="eager",
+        local_files_only=True,
+    ).eval()
+    prompt = tokenizer(args.prompt, return_tensors="pt").input_ids.to(args.device)
+    generator = torch.Generator().manual_seed(args.seed)
+    canvas = torch.randint(
+        model.config.text_config.vocab_size,
+        (1, model.config.canvas_length),
+        generator=generator,
+    ).to(args.device)
+    with torch.inference_mode():
+        first = model(input_ids=prompt, decoder_input_ids=canvas)
+        cache = first.cache
+        expected_length = prompt.shape[1]
+        if cache.get_seq_length() != expected_length:
+            raise RuntimeError("first canvas refinement modified the cached prefix")
+        config = model.generation_config
+        step = config.max_denoising_steps
+        processed = model._prepare_logits_processor(config)(
+            prompt, first.logits, cur_step=step
+        )
+        sampler = model._prepare_sampler(config)
+        torch.manual_seed(args.seed)
+        probs = processed.softmax(dim=-1, dtype=torch.float32)
+        sampled = torch.multinomial(probs.flatten(0, 1), 1).reshape_as(canvas)
+        accepted = sampler.accept_canvas(canvas, sampled, processed, step)
+        next_canvas = sampler.renoise_canvas(accepted, step)
+        conditioning = processed.to(model.model.decoder.embed_tokens.weight.dtype)
+        second = model(
+            cache=cache,
+            decoder_input_ids=next_canvas,
+            self_conditioning_logits=conditioning,
+        )
+        if second.cache.get_seq_length() != expected_length:
+            raise RuntimeError("self-conditioned refinement modified the cached prefix")
+        tensors = {
+            "prompt_ids": prompt,
+            "canvas_ids": canvas,
+            "first_logits": first.logits,
+            "sampled_ids": sampled,
+            "accepted_mask": sampler.accepted_token_mask,
+            "second_canvas_ids": next_canvas,
+            "second_logits": second.logits,
+        }
+        save_file(
+            {key: value.contiguous().cpu() for key, value in tensors.items()},
+            str(args.output),
+            metadata={
+                "torch": str(torch.__version__),
+                "transformers": transformers.__version__,
+                "seed": str(args.seed),
+                "prompt": args.prompt,
+                "attention": "eager",
+            },
+        )
+
+
+if __name__ == "__main__":
+    main()
