@@ -1,0 +1,256 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Admin operations for policy hooks and query statistics
+//! (`/admin/v1/policies/...`, `/admin/v1/stats/queries`). HTTP-free: each
+//! operation returns the status and the typed body, so handlers stay thin.
+const std = @import("std");
+const admin = @import("../admin/mod.zig").openapi;
+const agent_policy = @import("agent_policy.zig");
+const query_stats = @import("query_stats.zig");
+const policy = @import("antfly_local_sources").policy;
+const hooks = policy.hooks;
+const lang = policy.lang;
+
+pub const Result = struct {
+    status: u16,
+    body: ?admin.PolicyCheckResult = null,
+};
+
+pub const max_source_bytes = 16 * 1024;
+
+fn typeName(schema: *const lang.Schema, ty: lang.Type) []const u8 {
+    return switch (ty.kind) {
+        .int => "int",
+        .boolean => "bool",
+        .enumeration => schema.enums[ty.enum_id].name,
+    };
+}
+
+fn field(arena: std.mem.Allocator, schema: *const lang.Schema, name: []const u8, ty: lang.Type, min: i64, max: i64) !admin.PolicyField {
+    return .{
+        .name = name,
+        .type = typeName(schema, ty),
+        .min = if (ty.kind == .int) min else null,
+        .max = if (ty.kind == .int) max else null,
+        .values = if (ty.kind == .enumeration) try arena.dupe([]const u8, schema.enums[ty.enum_id].values) else null,
+    };
+}
+
+/// Every hook with its schema, rules, installed policies and counters.
+pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
+    const reg = try agent_policy.registry();
+    const out = try arena.alloc(admin.PolicyHook, hooks.count);
+    for (std.enums.values(hooks.Id), out) |id, *hook| {
+        const def = hooks.definition(id);
+        const schema = def.schema;
+        const inputs = try arena.alloc(admin.PolicyField, schema.fields.len);
+        for (schema.fields, inputs) |f, *dst| {
+            dst.* = try field(arena, schema, try std.fmt.allocPrint(arena, "{s}.{s}", .{ f.scope, f.name }), f.ty, f.min, f.max);
+        }
+        const info = try reg.info(arena, id);
+        var rules: std.ArrayList(admin.PolicyRule) = .empty;
+        for (def.rules) |r| try rules.append(arena, .{ .name = r.name, .source = r.source, .description = r.description, .builtin = true });
+        for (info.rule_names, info.rule_sources) |name, source| try rules.append(arena, .{ .name = name, .source = source, .builtin = false });
+        const c = info.counters;
+        hook.* = .{
+            .name = def.name,
+            .version = def.version,
+            .description = def.description,
+            .inputs = inputs,
+            .output = try field(arena, schema, "out", schema.output, schema.output_min, schema.output_max),
+            .default_policy = def.default_policy,
+            .rules = rules.items,
+            .active = if (info.active) |p| .{ .name = p.name, .source = p.source } else null,
+            .shadow = if (info.shadow) |p| .{ .name = p.name, .source = p.source } else null,
+            .counters = .{
+                .decisions = c.decisions,
+                .policy_decisions = c.policy_decisions,
+                .violations = c.violations,
+                .default_violations = c.default_violations,
+                .shadow_evaluations = c.shadow_evaluations,
+                .shadow_disagreements = c.shadow_disagreements,
+                .shadow_violations = c.shadow_violations,
+            },
+        };
+    }
+    return out;
+}
+
+pub fn reportToApi(arena: std.mem.Allocator, report: *const policy.registry.Report) !admin.PolicyCheckResult {
+    return .{
+        .status = std.meta.stringToEnum(admin.PolicyCheckStatus, @tagName(report.status)).?,
+        .message = if (report.ok()) "proven against every rule" else try arena.dupe(u8, report.message()),
+        .offset = if (report.status == .compile_error) report.offset else null,
+        .rule = if (report.rule()) |r| try arena.dupe(u8, r) else null,
+        .counterexample = if (report.counterexample()) |c| try arena.dupe(u8, c) else null,
+        .output = if (report.output()) |o| try arena.dupe(u8, o) else null,
+        .layer = if (report.layer) |l| @tagName(l) else null,
+        .evaluations = report.stats.evaluations,
+    };
+}
+
+fn parseSource(arena: std.mem.Allocator, body: []const u8) ?admin.PolicySource {
+    const parsed = std.json.parseFromSliceLeaky(admin.PolicySource, arena, body, .{ .ignore_unknown_fields = true }) catch return null;
+    if (parsed.source.len == 0 or parsed.source.len > max_source_bytes) return null;
+    if (parsed.name) |n| if (n.len > 64) return null;
+    return parsed;
+}
+
+pub fn check(arena: std.mem.Allocator, hook_name: []const u8, body: []const u8) !Result {
+    const id = hooks.byName(hook_name) orelse return .{ .status = 404 };
+    const source = parseSource(arena, body) orelse return .{ .status = 400 };
+    const reg = try agent_policy.registry();
+    const report = try reg.check(id, source.source);
+    return .{ .status = 200, .body = try reportToApi(arena, &report) };
+}
+
+fn modeOf(name: []const u8) ?policy.registry.Mode {
+    return std.meta.stringToEnum(policy.registry.Mode, name);
+}
+
+pub fn install(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, body: []const u8) !Result {
+    const id = hooks.byName(hook_name) orelse return .{ .status = 404 };
+    const mode = modeOf(mode_name) orelse return .{ .status = 404 };
+    const source = parseSource(arena, body) orelse return .{ .status = 400 };
+    const reg = try agent_policy.registry();
+    const report = try reg.install(id, mode, source.name orelse "unnamed", source.source);
+    return .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(arena, &report) };
+}
+
+pub fn uninstall(hook_name: []const u8, mode_name: []const u8) !u16 {
+    const id = hooks.byName(hook_name) orelse return 404;
+    const mode = modeOf(mode_name) orelse return 404;
+    return if ((try agent_policy.registry()).uninstall(id, mode)) 204 else 404;
+}
+
+pub fn promote(hook_name: []const u8) !u16 {
+    const id = hooks.byName(hook_name) orelse return 404;
+    return if ((try agent_policy.registry()).promote(id)) 204 else 404;
+}
+
+pub fn setRules(arena: std.mem.Allocator, hook_name: []const u8, body: []const u8) !Result {
+    const id = hooks.byName(hook_name) orelse return .{ .status = 404 };
+    const Body = struct { rules: []const admin.PolicyRule };
+    const parsed = std.json.parseFromSliceLeaky(Body, arena, body, .{ .ignore_unknown_fields = true }) catch return .{ .status = 400 };
+    if (parsed.rules.len > 32) return .{ .status = 400 };
+    const defs = try arena.alloc(policy.runtime.RuleDef, parsed.rules.len);
+    for (parsed.rules, defs) |r, *d| {
+        if (r.name.len == 0 or r.name.len > 64 or r.source.len == 0 or r.source.len > 4096) return .{ .status = 400 };
+        for (hooks.definition(id).rules) |builtin| if (std.mem.eql(u8, builtin.name, r.name)) return .{ .status = 400 };
+        d.* = .{ .name = r.name, .source = r.source, .description = r.description orelse "" };
+    }
+    const report = try (try agent_policy.registry()).setRules(id, defs);
+    return .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(arena, &report) };
+}
+
+pub fn queryStats(arena: std.mem.Allocator) !admin.QueryStats {
+    const snap = try query_stats.shared.snapshot(arena);
+    const patterns = try arena.alloc(admin.QueryPatternStats, snap.patterns.len);
+    for (snap.patterns, patterns) |p, *o| o.* = .{
+        .table = p.table,
+        .shape = try query_stats.shapeNames(arena, p.shape),
+        .count = p.count,
+        .errors = p.errors,
+        .mean_ms = p.mean_ms,
+        .p50_ms = p.p50_ms,
+        .p95_ms = p.p95_ms,
+        .p99_ms = p.p99_ms,
+        .max_ms = p.max_ms,
+        .response_bytes = p.response_bytes,
+    };
+    const slow = try arena.alloc(admin.SlowQuery, snap.slow_queries.len);
+    for (snap.slow_queries, slow) |q, *o| o.* = .{
+        .table = q.table,
+        .shape = try query_stats.shapeNames(arena, q.shape),
+        .latency_ms = q.latency_ms,
+        .status = q.status,
+        .at = q.at_unix_s,
+        .request_id = q.request_id,
+    };
+    return .{
+        .patterns = patterns,
+        .slow_queries = slow,
+        .slow_threshold_ms = snap.slow_threshold_ms,
+        .slow_queries_total = snap.slow_queries_total,
+        .overflowed = snap.overflowed,
+    };
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+test "policy admin lists hooks with schemas, checks, installs, promotes and sets rules" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const listed = try listHooks(arena);
+    try testing.expectEqual(@as(usize, hooks.count), listed.len);
+    try testing.expectEqualStrings("agent.compaction_target", listed[0].name);
+    try testing.expectEqualStrings("s.utilization_pct", listed[0].inputs[0].name);
+    try testing.expectEqual(@as(?i64, 25), listed[0].output.min);
+    try testing.expect(listed[0].rules[0].builtin.?);
+
+    const bad = try check(arena, "agent.compaction_target", "{\"source\":\"if s.messages_since_compaction >= 2 then 30 else 100\"}");
+    try testing.expectEqual(@as(u16, 200), bad.status);
+    try testing.expectEqual(admin.PolicyCheckStatus.violated, bad.body.?.status);
+    try testing.expectEqualStrings("no_thrashing", bad.body.?.rule.?);
+    try testing.expect(bad.body.?.counterexample != null);
+
+    try testing.expectEqual(@as(u16, 404), (try check(arena, "nope", "{\"source\":\"1\"}")).status);
+    try testing.expectEqual(@as(u16, 400), (try check(arena, "agent.stop_check", "{}")).status);
+
+    const refused = try install(arena, "agent.stop_check", "active", "{\"source\":\"stop\"}");
+    try testing.expectEqual(@as(u16, 422), refused.status);
+
+    const shadow = try install(arena, "agent.stop_check", "shadow", "{\"name\":\"stall\",\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}");
+    try testing.expectEqual(@as(u16, 200), shadow.status);
+    try testing.expectEqual(@as(u16, 204), try promote("agent.stop_check"));
+    const after = try listHooks(arena);
+    const stop_hook = after[@backingInt(hooks.Id.agent_stop_check)];
+    try testing.expectEqualStrings("stall", stop_hook.active.?.name);
+    try testing.expect(stop_hook.shadow == null);
+
+    // The installed policy stops after two quiet rounds; a project rule that
+    // forbids stopping before round 3 conflicts with it.
+    const conflict = try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"min_rounds\",\"source\":\"s.round < 3 => out == proceed\"}]}");
+    try testing.expectEqual(@as(u16, 422), conflict.status);
+    try testing.expectEqual(admin.PolicyCheckStatus.rule_conflict, conflict.body.?.status);
+    try testing.expectEqual(@as(u16, 204), try uninstall("agent.stop_check", "active"));
+    try testing.expectEqual(@as(u16, 404), try uninstall("agent.stop_check", "active"));
+    const accepted = try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"min_rounds\",\"source\":\"s.round < 3 => out == proceed\"}]}");
+    try testing.expectEqual(@as(u16, 200), accepted.status);
+    const with_rule = try install(arena, "agent.stop_check", "active", "{\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}");
+    try testing.expectEqual(@as(u16, 422), with_rule.status);
+    try testing.expectEqualStrings("min_rounds", with_rule.body.?.rule.?);
+    try testing.expectEqual(@as(u16, 200), (try setRules(arena, "agent.stop_check", "{\"rules\":[]}")).status);
+    try testing.expectEqual(@as(u16, 400), (try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"search_first\",\"source\":\"true\"}]}")).status);
+}
+
+test "policy admin renders query statistics" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    query_stats.shared.reset();
+    defer query_stats.shared.reset();
+    const shape = query_stats.shapeOf(testing.allocator, "{\"semantic_search\":\"x\",\"limit\":3}");
+    query_stats.shared.record("docs", shape, 2_000_000, 200, 128, "req-9", 42);
+    const stats = try queryStats(arena_impl.allocator());
+    try testing.expectEqual(@as(usize, 1), stats.patterns.len);
+    try testing.expectEqualStrings("semantic_search", stats.patterns[0].shape[0]);
+    try testing.expectEqual(@as(usize, 1), stats.slow_queries.len);
+    try testing.expectEqualStrings("req-9", stats.slow_queries[0].request_id.?);
+}

@@ -102,7 +102,7 @@ pub const Failure = struct {
 };
 pub fn failure(err: anyerror) ?Failure {
     return switch (err) {
-        error.InvalidContextPolicy => .{ .status = 400, .message = "context_management.policies failed the policy checker; check the policy with POST /policies/{hook}/check for the failing rule and a counterexample" },
+        error.InvalidContextPolicy => .{ .status = 400, .message = "context_management.policies failed the policy checker; check the policy with POST /admin/v1/policies/hooks/{hook}/check for the failing rule and a counterexample" },
         error.AgentCostUnpriced => .{ .status = 400, .message = "a cost budget needs a price for every model in the chain; add the models to agents.model_prices in the node config or use max_total_tokens" },
         error.AgentTokenBudgetExceeded => .{ .status = 422, .message = "the next model call could exceed max_total_tokens (worst case: estimated input plus the output limit); raise the budget or lower the generator's max_tokens" },
         error.AgentCostBudgetExceeded => .{ .status = 422, .message = "the next model call could exceed max_cost_micro_usd (worst case: estimated input plus the output limit at the highest chain rate); raise the budget" },

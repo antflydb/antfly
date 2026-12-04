@@ -117,6 +117,7 @@ const usermgr_server_openapi = @import("antfly_usermgr_server_openapi");
 const routes = @import("http_routes.zig").Routes;
 const request_admission_policy = @import("request_admission_policy.zig");
 const admin_routes = @import("../admin/routes.zig");
+const policy_admin = @import("policy_admin.zig");
 const internal_routes = @import("../internal/routes.zig");
 
 const ParsedGlobalQueryTable = struct {
@@ -1958,6 +1959,12 @@ pub const AntflyApiHandler = struct {
         try server.post(admin_routes.maintenance_vacuum, httpx.Handler.bind(self, vacuumStorage));
         try server.get(admin_routes.maintenance_jobs_prefix ++ "*", httpx.Handler.bind(self, getStorageMaintenanceJob));
         try self.registerRaftAdminRoutes(server);
+        try server.get(admin_routes.stats_queries, httpx.Handler.bind(self, getQueryStats));
+        try server.delete(admin_routes.stats_queries, httpx.Handler.bind(self, resetQueryStats));
+        try server.get(admin_routes.policy_hooks, httpx.Handler.bind(self, listPolicyHooks));
+        try server.post(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
+        try server.put(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
+        try server.delete(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
         try server.delete(admin_routes.maintenance_jobs_prefix ++ "*", httpx.Handler.bind(self, cancelStorageMaintenanceJob));
 
         const hot_standby_internal_paths = [_][]const u8{
@@ -2969,6 +2976,71 @@ pub const AntflyApiHandler = struct {
             .idempotency_key = ctx.header("Idempotency-Key"),
         }) catch |err| return storageMaintenanceErrorResponse(ctx, err);
         return storageMaintenanceJobResponse(ctx, 202, snapshot);
+    }
+
+    fn getQueryStats(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        return ctx.openApiJson(try policy_admin.queryStats(arena.allocator()));
+    }
+
+    fn resetQueryStats(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        @import("query_stats.zig").shared.reset();
+        _ = ctx.status(204);
+        return ctx.response.build();
+    }
+
+    fn listPolicyHooks(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        return ctx.openApiJson(.{ .hooks = try policy_admin.listHooks(arena.allocator()) });
+    }
+
+    /// `/admin/v1/policies/hooks/{hook}/{check|active|shadow|promote|rules}`.
+    fn policyHookRoute(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        const rest = ctx.request.uri.path[admin_routes.policy_hooks_prefix.len..];
+        const slash = std.mem.lastIndexOfScalar(u8, rest, '/') orelse return textResponse(ctx, 404, "not found");
+        const hook = rest[0..slash];
+        const action = rest[slash + 1 ..];
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const method = ctx.request.method;
+        if (method == .DELETE) {
+            const status = try policy_admin.uninstall(hook, action);
+            if (status != 204) return textResponse(ctx, status, "not found");
+            _ = ctx.status(204);
+            return ctx.response.build();
+        }
+        if (method == .POST and std.mem.eql(u8, action, "promote")) {
+            const status = try policy_admin.promote(hook);
+            if (status != 204) return textResponse(ctx, status, "no shadow policy installed");
+            _ = ctx.status(204);
+            return ctx.response.build();
+        }
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing body");
+        const result = if (method == .POST and std.mem.eql(u8, action, "check"))
+            try policy_admin.check(a, hook, body)
+        else if (method == .PUT and std.mem.eql(u8, action, "rules"))
+            try policy_admin.setRules(a, hook, body)
+        else if (method == .PUT)
+            try policy_admin.install(a, hook, action, body)
+        else
+            return textResponse(ctx, 405, "method not allowed");
+        const value = result.body orelse return textResponse(ctx, result.status, if (result.status == 404) "not found" else "invalid policy request");
+        return ctx.status(result.status).openApiJson(value);
     }
 
     fn checkStorage(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -11675,7 +11747,13 @@ pub const AntflyApiHandler = struct {
         defer ctx.allocator.free(logical);
         var cancellation = requestCancellation(ctx);
         var delivery: QueryDelivery = .{ .ctx = ctx };
-        var resp = self.api_server.handleAdmittedPublicTableQueryWithDelivery(logical, body_data, ctx.header("content-type"), authenticated_identity, &cancellation, delivery.sink(), ctx.header("x-request-id") orelse "") catch |err| return err;
+        const query_started_ns = platform_time.monotonicNs();
+        const request_id = ctx.header("x-request-id") orelse "";
+        var resp = self.api_server.handleAdmittedPublicTableQueryWithDelivery(logical, body_data, ctx.header("content-type"), authenticated_identity, &cancellation, delivery.sink(), request_id) catch |err| {
+            recordQueryStats(ctx.allocator, logical, body_data, query_started_ns, 0, 0, request_id);
+            return err;
+        };
+        recordQueryStats(ctx.allocator, logical, body_data, query_started_ns, resp.status, resp.body.len, request_id);
         if (delivery.writer) |*writer| {
             defer resp.deinit(self.api_server.alloc);
             // A post-commit error closes the stream; never send a second status.
@@ -11684,6 +11762,14 @@ pub const AntflyApiHandler = struct {
             return ctx.response.build();
         }
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
+    }
+
+    /// Pattern statistics and the slow query log (`/admin/v1/stats/queries`).
+    fn recordQueryStats(alloc: std.mem.Allocator, table: []const u8, body: []const u8, started_ns: u64, status: u16, response_bytes: usize, request_id: []const u8) void {
+        const query_stats = @import("query_stats.zig");
+        const elapsed_us = (platform_time.monotonicNs() -| started_ns) / std.time.ns_per_us;
+        const now_s: i64 = @intCast(@divTrunc(platform_time.realtimeNs(), std.time.ns_per_s));
+        query_stats.shared.record(table, query_stats.shapeOf(alloc, body), elapsed_us, status, response_bytes, request_id, now_s);
     }
 
     pub fn batchWrite(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {

@@ -143,6 +143,11 @@ pub const FenceAcquireRequest = struct {
     }
 };
 
+pub const InstalledPolicy = struct {
+    name: []const u8,
+    source: []const u8,
+};
+
 pub const OwnerJobCheckRequest = struct {
     role: []const u8,
     kind: []const u8,
@@ -173,6 +178,333 @@ pub const OwnerJobCheckRequest = struct {
             try jw.objectField("expected_identity");
             try jw.write(value);
         }
+        try jw.endObject();
+    }
+};
+
+pub const PolicyCheckResult = struct {
+    status: PolicyCheckStatus,
+    message: []const u8,
+    /// Byte offset of a compile error.
+    offset: ?i64 = null,
+    /// The rule broken or not proven; output_range for the hook's output bounds.
+    rule: ?[]const u8 = null,
+    /// Inputs on which the policy breaks the rule.
+    counterexample: ?[]const u8 = null,
+    /// The policy's output on the counterexample.
+    output: ?[]const u8 = null,
+    /// Checker layer that found the violation (sampling
+    layer: ?[]const u8 = null,
+    evaluations: ?u64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "status", "status", false },
+        .{ "message", "message", false },
+        .{ "offset", "offset", true },
+        .{ "rule", "rule", true },
+        .{ "counterexample", "counterexample", true },
+        .{ "output", "output", true },
+        .{ "layer", "layer", true },
+        .{ "evaluations", "evaluations", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("status");
+        try jw.write(self.status);
+        try jw.objectField("message");
+        try jw.write(self.message);
+        if (self.offset) |value| {
+            try jw.objectField("offset");
+            try jw.write(value);
+        }
+        if (self.rule) |value| {
+            try jw.objectField("rule");
+            try jw.write(value);
+        }
+        if (self.counterexample) |value| {
+            try jw.objectField("counterexample");
+            try jw.write(value);
+        }
+        if (self.output) |value| {
+            try jw.objectField("output");
+            try jw.write(value);
+        }
+        if (self.layer) |value| {
+            try jw.objectField("layer");
+            try jw.write(value);
+        }
+        if (self.evaluations) |value| {
+            try jw.objectField("evaluations");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const PolicyCheckStatus = enum {
+    ok,
+    compile_error,
+    violated,
+    unproven,
+    rule_conflict,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .ok => "ok",
+            .compile_error => "compile_error",
+            .violated => "violated",
+            .unproven => "unproven",
+            .rule_conflict => "rule_conflict",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "ok", .ok },
+            .{ "compile_error", .compile_error },
+            .{ "violated", .violated },
+            .{ "unproven", .unproven },
+            .{ "rule_conflict", .rule_conflict },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+pub const PolicyCounters = struct {
+    decisions: u64,
+    /// Decisions made by an installed policy.
+    policy_decisions: u64,
+    /// Runtime rule violations by an installed policy; the default decided. Non-zero means a checker bug.
+    violations: u64,
+    default_violations: u64,
+    shadow_evaluations: u64,
+    shadow_disagreements: u64,
+    shadow_violations: u64,
+};
+
+pub const PolicyField = struct {
+    /// Reference as written in a policy, for example "s.utilization_pct".
+    name: []const u8,
+    /// int
+    type: []const u8,
+    min: ?i64 = null,
+    max: ?i64 = null,
+    /// Enum values.
+    values: ?[]const []const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "name", "name", false },
+        .{ "type", "type", false },
+        .{ "min", "min", true },
+        .{ "max", "max", true },
+        .{ "values", "values", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("type");
+        try jw.write(self.type);
+        if (self.min) |value| {
+            try jw.objectField("min");
+            try jw.write(value);
+        }
+        if (self.max) |value| {
+            try jw.objectField("max");
+            try jw.write(value);
+        }
+        if (self.values) |value| {
+            try jw.objectField("values");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const PolicyHook = struct {
+    name: []const u8,
+    version: i64,
+    description: []const u8,
+    inputs: []const PolicyField,
+    output: PolicyField,
+    default_policy: []const u8,
+    rules: []const PolicyRule,
+    active: ?InstalledPolicy = null,
+    shadow: ?InstalledPolicy = null,
+    counters: PolicyCounters,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "name", "name", false },
+        .{ "version", "version", false },
+        .{ "description", "description", false },
+        .{ "inputs", "inputs", false },
+        .{ "output", "output", false },
+        .{ "default_policy", "default_policy", false },
+        .{ "rules", "rules", false },
+        .{ "active", "active", true },
+        .{ "shadow", "shadow", true },
+        .{ "counters", "counters", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("version");
+        try jw.write(self.version);
+        try jw.objectField("description");
+        try jw.write(self.description);
+        try jw.objectField("inputs");
+        try jw.write(self.inputs);
+        try jw.objectField("output");
+        try jw.write(self.output);
+        try jw.objectField("default_policy");
+        try jw.write(self.default_policy);
+        try jw.objectField("rules");
+        try jw.write(self.rules);
+        if (self.active) |value| {
+            try jw.objectField("active");
+            try jw.write(value);
+        }
+        if (self.shadow) |value| {
+            try jw.objectField("shadow");
+            try jw.write(value);
+        }
+        try jw.objectField("counters");
+        try jw.write(self.counters);
+        try jw.endObject();
+    }
+};
+
+pub const PolicyMode = enum {
+    active,
+    shadow,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .active => "active",
+            .shadow => "shadow",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "active", .active },
+            .{ "shadow", .shadow },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+pub const PolicyRule = struct {
+    name: []const u8,
+    /// Boolean rule over the inputs and `out`, for example `s.utilization_pct < 75 => out == 100`.
+    source: []const u8,
+    description: ?[]const u8 = null,
+    /// Part of the hook definition; cannot be removed.
+    builtin: ?bool = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "name", "name", false },
+        .{ "source", "source", false },
+        .{ "description", "description", true },
+        .{ "builtin", "builtin", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("source");
+        try jw.write(self.source);
+        if (self.description) |value| {
+            try jw.objectField("description");
+            try jw.write(value);
+        }
+        if (self.builtin) |value| {
+            try jw.objectField("builtin");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const PolicySource = struct {
+    /// Label for an installed policy.
+    name: ?[]const u8 = null,
+    /// Policy source in the policy language.
+    source: []const u8,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "name", "name", true },
+        .{ "source", "source", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.name) |value| {
+            try jw.objectField("name");
+            try jw.write(value);
+        }
+        try jw.objectField("source");
+        try jw.write(self.source);
         try jw.endObject();
     }
 };
@@ -211,6 +543,33 @@ pub const PromotionAssessRequest = struct {
         try jw.write(self.use_current_fence);
         try jw.endObject();
     }
+};
+
+pub const QueryPatternStats = struct {
+    /// Table name, or "other" for the overflow pattern.
+    table: []const u8,
+    /// Top-level query features used; ["overflow"] for patterns past the node's capacity.
+    shape: []const []const u8,
+    count: u64,
+    /// Queries answered with status 400 or above
+    errors: u64,
+    mean_ms: f64,
+    /// Upper bound of the power-of-two latency bucket.
+    p50_ms: u64,
+    p95_ms: u64,
+    p99_ms: u64,
+    max_ms: f64,
+    response_bytes: u64,
+};
+
+pub const QueryStats = struct {
+    patterns: []const QueryPatternStats,
+    /// Most recent slow queries, newest first (at most 64).
+    slow_queries: []const SlowQuery,
+    slow_threshold_ms: u64,
+    slow_queries_total: u64,
+    /// Some patterns were folded into the overflow pattern.
+    overflowed: bool,
 };
 
 pub const ReadCheckRequest = struct {
@@ -373,6 +732,54 @@ pub const SeededSlotActivateRequest = struct {
     capture_receipt_sha256: []const u8,
     manifest_sha256: []const u8,
     aggregate_sha256: []const u8,
+};
+
+pub const SlowQuery = struct {
+    table: []const u8,
+    shape: []const []const u8,
+    latency_ms: f64,
+    /// HTTP status; 0 when the query failed before a response.
+    status: i64,
+    /// Unix seconds.
+    at: i64,
+    request_id: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "table", "table", false },
+        .{ "shape", "shape", false },
+        .{ "latency_ms", "latency_ms", false },
+        .{ "status", "status", false },
+        .{ "at", "at", false },
+        .{ "request_id", "request_id", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("table");
+        try jw.write(self.table);
+        try jw.objectField("shape");
+        try jw.write(self.shape);
+        try jw.objectField("latency_ms");
+        try jw.write(self.latency_ms);
+        try jw.objectField("status");
+        try jw.write(self.status);
+        try jw.objectField("at");
+        try jw.write(self.at);
+        if (self.request_id) |value| {
+            try jw.objectField("request_id");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const StandbyActionReceipt = struct {

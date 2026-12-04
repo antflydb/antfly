@@ -20,6 +20,16 @@ tags:
   - name: standby
     x-displayName: Hot Standby
     description: Hot-standby status and replication-slot management.
+  - name: stats
+    x-displayName: Statistics
+    description: Node-local query-pattern statistics and the slow query log.
+  - name: policies
+    x-displayName: Policy Hooks
+    description: |
+      Checked policies for the hook points of agents and storage. Every policy
+      is proven against its hook's rules before it is installed; see
+      `zig/POLICY_HOOKS.md`. Installed policies are node-local and do not
+      survive a restart.
 paths:
   /maintenance/check:
     post:
@@ -832,6 +842,159 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "409":
           $ref: "#/components/responses/Conflict"
+  /stats/queries:
+    get:
+      tags: [stats]
+      operationId: getQueryStats
+      summary: Query-pattern statistics and slow queries
+      description: |
+        Per (table, shape) counts, errors and latency for public table queries
+        served by this node since it started, ordered by total time, plus the
+        most recent queries over the slow threshold. A shape is the set of
+        top-level query features used. Query bodies and results are never kept.
+      responses:
+        "200":
+          description: Statistics snapshot.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueryStats" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [stats]
+      operationId: resetQueryStats
+      summary: Reset query-pattern statistics and the slow query log
+      responses:
+        "204":
+          description: Statistics cleared.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /policies/hooks:
+    get:
+      tags: [policies]
+      operationId: listPolicyHooks
+      summary: List policy hooks
+      description: Every hook with its typed inputs, output, default policy, rules, installed policies and decision counters.
+      responses:
+        "200":
+          description: Hooks.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hooks]
+                properties:
+                  hooks:
+                    type: array
+                    items: { $ref: "#/components/schemas/PolicyHook" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /policies/hooks/{hook}/check:
+    parameters:
+      - $ref: "#/components/parameters/HookName"
+    post:
+      tags: [policies]
+      operationId: checkPolicy
+      summary: Check a policy without installing it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PolicySource" }
+      responses:
+        "200":
+          description: Check result; `status` is `ok` when the policy is proven against every rule.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyCheckResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /policies/hooks/{hook}/{mode}:
+    parameters:
+      - $ref: "#/components/parameters/HookName"
+      - name: mode
+        in: path
+        required: true
+        description: "`active` decides; `shadow` is evaluated next to the active policy and only counted."
+        schema: { $ref: "#/components/schemas/PolicyMode" }
+    put:
+      tags: [policies]
+      operationId: installPolicy
+      summary: Check and install a policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PolicySource" }
+      responses:
+        "200":
+          description: Installed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyCheckResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422":
+          description: The policy failed the checker; nothing was installed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyCheckResult" }
+    delete:
+      tags: [policies]
+      operationId: uninstallPolicy
+      summary: Remove an installed policy; the hook falls back to its default
+      responses:
+        "204":
+          description: Removed.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /policies/hooks/{hook}/promote:
+    parameters:
+      - $ref: "#/components/parameters/HookName"
+    post:
+      tags: [policies]
+      operationId: promotePolicy
+      summary: Make the shadow policy active
+      responses:
+        "204":
+          description: Promoted.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /policies/hooks/{hook}/rules:
+    parameters:
+      - $ref: "#/components/parameters/HookName"
+    put:
+      tags: [policies]
+      operationId: setPolicyRules
+      summary: Replace a hook's project rules
+      description: |
+        Project rules add to the hook's built-in rules. They are refused when
+        the default policy or an installed policy breaks them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rules]
+              properties:
+                rules:
+                  type: array
+                  maxItems: 32
+                  items: { $ref: "#/components/schemas/PolicyRule" }
+      responses:
+        "200":
+          description: Rules replaced.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyCheckResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422":
+          description: A rule does not compile or an installed or default policy breaks it; nothing changed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyCheckResult" }
 components:
   securitySchemes:
     BearerAuth:
@@ -862,6 +1025,14 @@ components:
       description: Stable standby replication slot name. Path values are percent-encoded; names must be hot-standby identifiers.
       schema:
         $ref: "#/components/schemas/StandbySlotName"
+    HookName:
+      name: hook
+      in: path
+      required: true
+      description: Hook name, for example `agent.compaction_target`.
+      schema:
+        type: string
+        maxLength: 64
   responses:
     BadRequest:
       description: Invalid admin request.
@@ -2848,3 +3019,125 @@ components:
         dropped:
           type: boolean
           nullable: true
+    QueryPatternStats:
+      type: object
+      required: [table, shape, count, errors, mean_ms, p50_ms, p95_ms, p99_ms, max_ms, response_bytes]
+      properties:
+        table: { type: string, description: 'Table name, or "other" for the overflow pattern.' }
+        shape:
+          type: array
+          description: Top-level query features used; ["overflow"] for patterns past the node's capacity.
+          items: { type: string }
+        count: { type: integer, format: uint64, minimum: 0 }
+        errors: { type: integer, format: uint64, minimum: 0, description: Queries answered with status 400 or above, or that failed before a response. }
+        mean_ms: { type: number, format: double }
+        p50_ms: { type: integer, format: uint64, minimum: 0, description: Upper bound of the power-of-two latency bucket. }
+        p95_ms: { type: integer, format: uint64, minimum: 0 }
+        p99_ms: { type: integer, format: uint64, minimum: 0 }
+        max_ms: { type: number, format: double }
+        response_bytes: { type: integer, format: uint64, minimum: 0 }
+    SlowQuery:
+      type: object
+      required: [table, shape, latency_ms, status, at]
+      properties:
+        table: { type: string }
+        shape:
+          type: array
+          items: { type: string }
+        latency_ms: { type: number, format: double }
+        status: { type: integer, description: HTTP status; 0 when the query failed before a response. }
+        at: { type: integer, format: int64, description: Unix seconds. }
+        request_id: { type: string }
+    QueryStats:
+      type: object
+      required: [patterns, slow_queries, slow_threshold_ms, slow_queries_total, overflowed]
+      properties:
+        patterns:
+          type: array
+          items: { $ref: "#/components/schemas/QueryPatternStats" }
+        slow_queries:
+          type: array
+          description: Most recent slow queries, newest first (at most 64).
+          items: { $ref: "#/components/schemas/SlowQuery" }
+        slow_threshold_ms: { type: integer, format: uint64, minimum: 0 }
+        slow_queries_total: { type: integer, format: uint64, minimum: 0 }
+        overflowed: { type: boolean, description: Some patterns were folded into the overflow pattern. }
+    PolicyMode:
+      type: string
+      enum: [active, shadow]
+    PolicySource:
+      type: object
+      required: [source]
+      properties:
+        name: { type: string, maxLength: 64, description: Label for an installed policy. }
+        source: { type: string, maxLength: 16384, description: Policy source in the policy language. }
+    PolicyRule:
+      type: object
+      required: [name, source]
+      properties:
+        name: { type: string, maxLength: 64 }
+        source: { type: string, maxLength: 4096, description: "Boolean rule over the inputs and `out`, for example `s.utilization_pct < 75 => out == 100`." }
+        description: { type: string }
+        builtin: { type: boolean, description: Part of the hook definition; cannot be removed. }
+    PolicyCheckStatus:
+      type: string
+      enum: [ok, compile_error, violated, unproven, rule_conflict]
+    PolicyCheckResult:
+      type: object
+      required: [status, message]
+      properties:
+        status: { $ref: "#/components/schemas/PolicyCheckStatus" }
+        message: { type: string }
+        offset: { type: integer, description: Byte offset of a compile error. }
+        rule: { type: string, description: The rule broken or not proven; output_range for the hook's output bounds. }
+        counterexample: { type: string, description: Inputs on which the policy breaks the rule. }
+        output: { type: string, description: The policy's output on the counterexample. }
+        layer: { type: string, description: Checker layer that found the violation (sampling, intervals, exhaustive). }
+        evaluations: { type: integer, format: uint64, minimum: 0 }
+    PolicyField:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string, description: 'Reference as written in a policy, for example "s.utilization_pct".' }
+        type: { type: string, description: int, bool or the enum name. }
+        min: { type: integer, format: int64 }
+        max: { type: integer, format: int64 }
+        values:
+          type: array
+          description: Enum values.
+          items: { type: string }
+    InstalledPolicy:
+      type: object
+      required: [name, source]
+      properties:
+        name: { type: string }
+        source: { type: string }
+    PolicyCounters:
+      type: object
+      required: [decisions, policy_decisions, violations, default_violations, shadow_evaluations, shadow_disagreements, shadow_violations]
+      properties:
+        decisions: { type: integer, format: uint64, minimum: 0 }
+        policy_decisions: { type: integer, format: uint64, minimum: 0, description: Decisions made by an installed policy. }
+        violations: { type: integer, format: uint64, minimum: 0, description: Runtime rule violations by an installed policy; the default decided. Non-zero means a checker bug. }
+        default_violations: { type: integer, format: uint64, minimum: 0 }
+        shadow_evaluations: { type: integer, format: uint64, minimum: 0 }
+        shadow_disagreements: { type: integer, format: uint64, minimum: 0 }
+        shadow_violations: { type: integer, format: uint64, minimum: 0 }
+    PolicyHook:
+      type: object
+      required: [name, version, description, inputs, output, default_policy, rules, counters]
+      properties:
+        name: { type: string }
+        version: { type: integer }
+        description: { type: string }
+        inputs:
+          type: array
+          items: { $ref: "#/components/schemas/PolicyField" }
+        output: { $ref: "#/components/schemas/PolicyField" }
+        default_policy: { type: string }
+        rules:
+          type: array
+          items: { $ref: "#/components/schemas/PolicyRule" }
+        active: { $ref: "#/components/schemas/InstalledPolicy" }
+        shadow: { $ref: "#/components/schemas/InstalledPolicy" }
+        counters: { $ref: "#/components/schemas/PolicyCounters" }

@@ -33560,6 +33560,8 @@ pub fn requiresAdminPermission(path: []const u8) bool {
     if (isStorageMaintenancePath(path)) return true;
     if (std.mem.eql(u8, path, admin_routes.raft) or std.mem.startsWith(u8, path, admin_routes.raft ++ "/")) return true;
     if (isExtensionPath(path)) return true;
+    if (std.mem.eql(u8, path, admin_routes.stats_queries)) return true;
+    if (std.mem.eql(u8, path, admin_routes.policies) or std.mem.startsWith(u8, path, admin_routes.policies ++ "/")) return true;
     if (std.mem.eql(u8, path, routes.Routes.transactions_cleanup)) return true;
     if (std.mem.eql(u8, path, routes.Routes.secrets) or std.mem.startsWith(u8, path, routes.Routes.secrets_prefix)) return true;
     if (std.mem.eql(u8, path, routes.Routes.backup) or std.mem.eql(u8, path, routes.Routes.restore) or std.mem.eql(u8, path, routes.Routes.backups)) return true;

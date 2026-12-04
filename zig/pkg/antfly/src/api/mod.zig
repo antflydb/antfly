@@ -43,6 +43,8 @@ pub const cluster_api_http = @import("cluster_api_http.zig");
 pub const agent_context = @import("agent_context.zig");
 pub const agent_policy = @import("agent_policy.zig");
 pub const agent_usage = @import("agent_usage.zig");
+pub const query_stats = @import("query_stats.zig");
+pub const policy_admin = @import("policy_admin.zig");
 pub const retrieval_agent = @import("retrieval_agent.zig");
 pub const research_agent = @import("research_agent.zig");
 pub const research_jobs = @import("research_jobs.zig");
@@ -281,6 +283,8 @@ test "api module compiles" {
     _ = agent_context;
     _ = agent_policy;
     _ = agent_usage;
+    _ = query_stats;
+    _ = policy_admin;
     _ = retrieval_agent;
     _ = research_agent;
     _ = research_jobs;

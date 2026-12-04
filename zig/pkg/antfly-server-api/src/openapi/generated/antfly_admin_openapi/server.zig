@@ -16,6 +16,55 @@ pub const CancelStorageMaintenanceJobPathParams = struct {
     job_id: []const u8,
 };
 
+/// Check a policy without installing it
+pub const CheckPolicyPathParams = struct {
+    /// Hook name, for example `agent.compaction_target`.
+    hook: []const u8,
+};
+
+/// Parse the JSON request body for checkPolicy.
+pub fn parseCheckPolicyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.PolicySource) {
+    return std.json.parseFromSlice(types.PolicySource, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
+/// Make the shadow policy active
+pub const PromotePolicyPathParams = struct {
+    /// Hook name, for example `agent.compaction_target`.
+    hook: []const u8,
+};
+
+/// Replace a hook's project rules
+pub const SetPolicyRulesPathParams = struct {
+    /// Hook name, for example `agent.compaction_target`.
+    hook: []const u8,
+};
+
+/// Parse the JSON request body for setPolicyRules.
+pub fn parseSetPolicyRulesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
+/// Check and install a policy
+pub const InstallPolicyPathParams = struct {
+    /// Hook name, for example `agent.compaction_target`.
+    hook: []const u8,
+    /// `active` decides; `shadow` is evaluated next to the active policy and only counted.
+    mode: []const u8,
+};
+
+/// Parse the JSON request body for installPolicy.
+pub fn parseInstallPolicyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.PolicySource) {
+    return std.json.parseFromSlice(types.PolicySource, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
+/// Remove an installed policy; the hook falls back to its default
+pub const UninstallPolicyPathParams = struct {
+    /// Hook name, for example `agent.compaction_target`.
+    hook: []const u8,
+    /// `active` decides; `shadow` is evaluated next to the active policy and only counted.
+    mode: []const u8,
+};
+
 /// Parse the JSON request body for beginHABaseBackup.
 pub fn parseBeginHABaseBackupBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BaseBackupStartRequest) {
     return std.json.parseFromSlice(types.BaseBackupStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
@@ -172,6 +221,12 @@ pub const routes = [_]Route{
     .{ .method = "GET", .path = "/maintenance/jobs/{job_id}", .operation_id = "getStorageMaintenanceJob", .request_body = .none, .streaming_response = false },
     .{ .method = "DELETE", .path = "/maintenance/jobs/{job_id}", .operation_id = "cancelStorageMaintenanceJob", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/maintenance/vacuum", .operation_id = "startStorageVacuum", .request_body = .none, .streaming_response = false },
+    .{ .method = "GET", .path = "/policies/hooks", .operation_id = "listPolicyHooks", .request_body = .none, .streaming_response = false },
+    .{ .method = "POST", .path = "/policies/hooks/{hook}/check", .operation_id = "checkPolicy", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "POST", .path = "/policies/hooks/{hook}/promote", .operation_id = "promotePolicy", .request_body = .none, .streaming_response = false },
+    .{ .method = "PUT", .path = "/policies/hooks/{hook}/rules", .operation_id = "setPolicyRules", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "PUT", .path = "/policies/hooks/{hook}/{mode}", .operation_id = "installPolicy", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "DELETE", .path = "/policies/hooks/{hook}/{mode}", .operation_id = "uninstallPolicy", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/standby/base-backups", .operation_id = "beginHABaseBackup", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/standby/base-backups/activate", .operation_id = "activateHASeededSlot", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/standby/base-backups/capture", .operation_id = "captureHASeedArtifact", .request_body = .buffered, .streaming_response = false },
@@ -200,6 +255,8 @@ pub const routes = [_]Route{
     .{ .method = "POST", .path = "/standby/upstream", .operation_id = "setHAStandbyUpstream", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/standby/watchdog-proof", .operation_id = "getHAWatchdogProof", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/standby/write/check", .operation_id = "checkHAWrite", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "GET", .path = "/stats/queries", .operation_id = "getQueryStats", .request_body = .none, .streaming_response = false },
+    .{ .method = "DELETE", .path = "/stats/queries", .operation_id = "resetQueryStats", .request_body = .none, .streaming_response = false },
 };
 
 /// Generated server router for httpx. Register routes on an httpx.Server
@@ -218,6 +275,12 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "getStorageMaintenanceJob")) @compileError("ServerRouter: Impl missing required method 'getStorageMaintenanceJob'");
         if (!@hasDecl(Impl, "cancelStorageMaintenanceJob")) @compileError("ServerRouter: Impl missing required method 'cancelStorageMaintenanceJob'");
         if (!@hasDecl(Impl, "startStorageVacuum")) @compileError("ServerRouter: Impl missing required method 'startStorageVacuum'");
+        if (!@hasDecl(Impl, "listPolicyHooks")) @compileError("ServerRouter: Impl missing required method 'listPolicyHooks'");
+        if (!@hasDecl(Impl, "checkPolicy")) @compileError("ServerRouter: Impl missing required method 'checkPolicy'");
+        if (!@hasDecl(Impl, "promotePolicy")) @compileError("ServerRouter: Impl missing required method 'promotePolicy'");
+        if (!@hasDecl(Impl, "setPolicyRules")) @compileError("ServerRouter: Impl missing required method 'setPolicyRules'");
+        if (!@hasDecl(Impl, "installPolicy")) @compileError("ServerRouter: Impl missing required method 'installPolicy'");
+        if (!@hasDecl(Impl, "uninstallPolicy")) @compileError("ServerRouter: Impl missing required method 'uninstallPolicy'");
         if (!@hasDecl(Impl, "beginHABaseBackup")) @compileError("ServerRouter: Impl missing required method 'beginHABaseBackup'");
         if (!@hasDecl(Impl, "activateHASeededSlot")) @compileError("ServerRouter: Impl missing required method 'activateHASeededSlot'");
         if (!@hasDecl(Impl, "captureHASeedArtifact")) @compileError("ServerRouter: Impl missing required method 'captureHASeedArtifact'");
@@ -246,6 +309,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "setHAStandbyUpstream")) @compileError("ServerRouter: Impl missing required method 'setHAStandbyUpstream'");
         if (!@hasDecl(Impl, "getHAWatchdogProof")) @compileError("ServerRouter: Impl missing required method 'getHAWatchdogProof'");
         if (!@hasDecl(Impl, "checkHAWrite")) @compileError("ServerRouter: Impl missing required method 'checkHAWrite'");
+        if (!@hasDecl(Impl, "getQueryStats")) @compileError("ServerRouter: Impl missing required method 'getQueryStats'");
+        if (!@hasDecl(Impl, "resetQueryStats")) @compileError("ServerRouter: Impl missing required method 'resetQueryStats'");
     }
 
     return struct {
@@ -262,6 +327,12 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.get("/maintenance/jobs/:job_id", httpx.Handler.bind(self.impl, getStorageMaintenanceJob));
             try server.delete("/maintenance/jobs/:job_id", httpx.Handler.bind(self.impl, cancelStorageMaintenanceJob));
             try server.post("/maintenance/vacuum", httpx.Handler.bind(self.impl, startStorageVacuum));
+            try server.get("/policies/hooks", httpx.Handler.bind(self.impl, listPolicyHooks));
+            try server.post("/policies/hooks/:hook/check", httpx.Handler.bind(self.impl, checkPolicy));
+            try server.post("/policies/hooks/:hook/promote", httpx.Handler.bind(self.impl, promotePolicy));
+            try server.put("/policies/hooks/:hook/rules", httpx.Handler.bind(self.impl, setPolicyRules));
+            try server.put("/policies/hooks/:hook/:mode", httpx.Handler.bind(self.impl, installPolicy));
+            try server.delete("/policies/hooks/:hook/:mode", httpx.Handler.bind(self.impl, uninstallPolicy));
             try server.post("/standby/base-backups", httpx.Handler.bind(self.impl, beginHABaseBackup));
             try server.post("/standby/base-backups/activate", httpx.Handler.bind(self.impl, activateHASeededSlot));
             try server.post("/standby/base-backups/capture", httpx.Handler.bind(self.impl, captureHASeedArtifact));
@@ -290,6 +361,8 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/standby/upstream", httpx.Handler.bind(self.impl, setHAStandbyUpstream));
             try server.get("/standby/watchdog-proof", httpx.Handler.bind(self.impl, getHAWatchdogProof));
             try server.post("/standby/write/check", httpx.Handler.bind(self.impl, checkHAWrite));
+            try server.get("/stats/queries", httpx.Handler.bind(self.impl, getQueryStats));
+            try server.delete("/stats/queries", httpx.Handler.bind(self.impl, resetQueryStats));
         }
 
         /// Start a coordinated storage integrity check
@@ -322,6 +395,49 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// POST /maintenance/vacuum
         fn startStorageVacuum(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             return impl.startStorageVacuum(ctx);
+        }
+
+        /// List policy hooks
+        /// GET /policies/hooks
+        fn listPolicyHooks(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            return impl.listPolicyHooks(ctx);
+        }
+
+        /// Check a policy without installing it
+        /// POST /policies/hooks/{hook}/check
+        fn checkPolicy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
+            return impl.checkPolicy(ctx, hook);
+        }
+
+        /// Make the shadow policy active
+        /// POST /policies/hooks/{hook}/promote
+        fn promotePolicy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
+            return impl.promotePolicy(ctx, hook);
+        }
+
+        /// Replace a hook's project rules
+        /// PUT /policies/hooks/{hook}/rules
+        fn setPolicyRules(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
+            return impl.setPolicyRules(ctx, hook);
+        }
+
+        /// Check and install a policy
+        /// PUT /policies/hooks/{hook}/{mode}
+        fn installPolicy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
+            const mode = ctx.param("mode") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: mode" });
+            return impl.installPolicy(ctx, hook, mode);
+        }
+
+        /// Remove an installed policy; the hook falls back to its default
+        /// DELETE /policies/hooks/{hook}/{mode}
+        fn uninstallPolicy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
+            const mode = ctx.param("mode") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: mode" });
+            return impl.uninstallPolicy(ctx, hook, mode);
         }
 
         /// Begin a hot-standby base backup and reserve its replication slot
@@ -512,6 +628,18 @@ pub fn ServerRouter(comptime Impl: type) type {
         fn checkHAWrite(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             return impl.checkHAWrite(ctx);
         }
+
+        /// Query-pattern statistics and slow queries
+        /// GET /stats/queries
+        fn getQueryStats(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            return impl.getQueryStats(ctx);
+        }
+
+        /// Reset query-pattern statistics and the slow query log
+        /// DELETE /stats/queries
+        fn resetQueryStats(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            return impl.resetQueryStats(ctx);
+        }
     };
 }
 
@@ -522,6 +650,12 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn getStorageMaintenanceJob(self: *Impl, ctx: *httpx.Context, job_id: []const u8) !httpx.Response
 //   fn cancelStorageMaintenanceJob(self: *Impl, ctx: *httpx.Context, job_id: []const u8) !httpx.Response
 //   fn startStorageVacuum(self: *Impl, ctx: *httpx.Context) !httpx.Response
+//   fn listPolicyHooks(self: *Impl, ctx: *httpx.Context) !httpx.Response
+//   fn checkPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
+//   fn promotePolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
+//   fn setPolicyRules(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
+//   fn installPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8) !httpx.Response
+//   fn uninstallPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8) !httpx.Response
 //   fn beginHABaseBackup(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn activateHASeededSlot(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn captureHASeedArtifact(self: *Impl, ctx: *httpx.Context) !httpx.Response
@@ -550,3 +684,5 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn setHAStandbyUpstream(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn getHAWatchdogProof(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn checkHAWrite(self: *Impl, ctx: *httpx.Context) !httpx.Response
+//   fn getQueryStats(self: *Impl, ctx: *httpx.Context) !httpx.Response
+//   fn resetQueryStats(self: *Impl, ctx: *httpx.Context) !httpx.Response
