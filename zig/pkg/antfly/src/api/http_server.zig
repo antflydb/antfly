@@ -7156,7 +7156,7 @@ pub const ApiHttpServer = struct {
         try request.validate(group);
         if (table.len == 0) return error.InvalidCatalogRecord;
         const port = self.cfg.table_retirement_preparation orelse return error.GenerationAdmissionPending;
-        const bytes = try port.prepare_fn(port.ptr, a, group, table, request, context);
+        const bytes = try port.prepare(a, group, table, request, context);
         if (bytes.len == 0 or bytes.len > preparation.max_response_bytes) {
             a.free(bytes);
             return error.InvalidResponse;
