@@ -61,6 +61,44 @@ def capture_decoder_attention(directory):
         raise RuntimeError(f"incomplete decoder attention capture: {captured}")
 
 
+@contextmanager
+def capture_decoder_projections(directory):
+    if directory is None:
+        yield
+        return
+
+    from safetensors.torch import save_file
+    from transformers.models.diffusion_gemma import modeling_diffusion_gemma as model
+
+    directory.mkdir(parents=True, exist_ok=True)
+    attention = model.DiffusionGemmaDecoderTextAttention
+    forward = attention.forward
+    captured = set()
+
+    def record(layer, hidden_states, position_embeddings, *args, **kwargs):
+        result = forward(layer, hidden_states, position_embeddings, *args, **kwargs)
+        if layer.layer_type not in captured:
+            cos, sin = position_embeddings
+            tensors = {
+                "hidden": hidden_states[0],
+                "cos": cos[0],
+                "sin": sin[0],
+                "projected": result[0][0],
+            }
+            save_file(
+                {k: v.float().cpu().contiguous() for k, v in tensors.items()},
+                str(directory / (layer.layer_type + ".safetensors")),
+                metadata={"layer": str(layer.layer_idx)},
+            )
+            captured.add(layer.layer_type)
+        return result
+
+    with patch.object(attention, "forward", record):
+        yield
+    if captured != {"full_attention", "sliding_attention"}:
+        raise RuntimeError(f"incomplete decoder projection capture: {captured}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -75,6 +113,11 @@ def main():
         "--attention-output-dir",
         type=Path,
         help="Capture the first sliding and full decoder attention operations",
+    )
+    parser.add_argument(
+        "--projection-output-dir",
+        type=Path,
+        help="Save each attention type's hidden input, rotary tables and output projection",
     )
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
@@ -116,7 +159,10 @@ def main():
 
         handle = module.register_forward_hook(capture_conditioning)
     with torch.inference_mode():
-        with capture_decoder_attention(args.attention_output_dir):
+        with (
+            capture_decoder_attention(args.attention_output_dir),
+            capture_decoder_projections(args.projection_output_dir),
+        ):
             first = model(input_ids=prompt, decoder_input_ids=canvas)
         cache = first.cache
         expected_length = prompt.shape[1]

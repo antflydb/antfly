@@ -120,6 +120,20 @@ pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?Layer
     return attendJoined(cb, query, key, value);
 }
 
+/// Return token-major hidden states ready for the decoder's post-attention norm.
+pub fn decoderAttentionProjected(cb: *const ops.ComputeBackend, query: CT, prefix: ?LayerKv, canvas: LayerKv, output_weight: CT) !CT {
+    const query_shape = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    const weight_shape = (try cb.tensorShapeFixed(2, output_weight)) orelse return error.InvalidShape;
+    if (query_shape[0] <= 0 or query_shape[1] <= 0 or query_shape[2] <= 0 or weight_shape[0] <= 0) return error.InvalidShape;
+    const width = try std.math.mul(i64, query_shape[0], query_shape[2]);
+    if (width != weight_shape[1]) return error.InvalidShape;
+    const mixed = try decoderAttention(cb, query, prefix, canvas);
+    defer cb.free(mixed);
+    const flat = try cb.primReshape(mixed, &.{ query_shape[1], width });
+    defer cb.free(flat);
+    return cb.linearNoBias(flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0]));
+}
+
 fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
@@ -250,9 +264,34 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
     defer cb.free(cv);
     const result = try decoderAttention(cb, q, .{ .key = pk, .value = pv }, .{ .key = ck, .value = cv });
     defer cb.free(result);
+    try compareAttentionOutput(cb, result, &reader, "expected");
+    const env = @import("antfly_platform").env;
+    if (env.getenv("ANTFLY_DIFFUSIONGEMMA_PROJECTION_FIXTURE")) |projection_path| {
+        const gguf_path = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+        const gguf = try stores.GgufStore.initAbsolute(allocator, gguf_path);
+        defer gguf.tensorStore().deinit();
+        gguf.tensorStore().preserveFileCacheOnDeinit();
+        const source = (try gguf.tensorStore().weightSource()) orelse return error.InvalidCheckpoint;
+        const name = switch (q_shape[2]) {
+            256 => "blk.0.attn_output.weight",
+            512 => "blk.5.attn_output.weight",
+            else => return error.InvalidFixture,
+        };
+        const weight = try loadDeviceWeight(cb, allocator, source, name, &.{ 2816, q_shape[0] * q_shape[2] });
+        defer cb.free(weight);
+        const projected = try decoderAttentionProjected(cb, q, .{ .key = pk, .value = pv }, .{ .key = ck, .value = cv }, weight);
+        defer cb.free(projected);
+        var projection_reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, projection_path);
+        defer projection_reader.deinit();
+        try compareAttentionOutput(cb, projected, &projection_reader, "projected");
+    }
+}
+
+fn compareAttentionOutput(cb: *const ops.ComputeBackend, result: CT, reader: anytype, name: []const u8) !void {
+    const allocator = std.testing.allocator;
     const data = try cb.toFloat32(result, allocator);
     defer allocator.free(data);
-    var expected = try reader.readTensor("expected");
+    var expected = try reader.readTensor(name);
     defer expected.deinit();
     try std.testing.expectEqual(expected.asFloat32().len, data.len);
     var delta: f64 = 0;
@@ -263,7 +302,7 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
         norm += @as(f64, y) * y;
     }
     const relative = @sqrt(delta / norm);
-    std.debug.print("DiffusionGemma {s} decoder attention relative_l2={d:.6}\n", .{ @tagName(cb.kind()), relative });
+    std.debug.print("DiffusionGemma {s} decoder attention {s} relative_l2={d:.6}\n", .{ @tagName(cb.kind()), name, relative });
     try std.testing.expect(relative < 0.02);
 }
 
