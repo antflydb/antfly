@@ -96,6 +96,9 @@ pub const Request = struct {
     /// the describe/execute arena; backend-owned execution scratch/results can
     /// release memory independently instead of nesting under that arena.
     scratch_allocator: ?std.mem.Allocator = null,
+    /// Independently owned native results held by a portal or SQL cursor
+    /// must share its retained budget, including nested SQL EXECUTE.
+    retained_result_allocator: ?std.mem.Allocator = null,
     parameters: []const std.json.Value = &.{},
     parameter_cells: ?[]const @import("antfly_local_sources").sql_scalar.Datum = null,
     parameter_owner: ?@import("antfly_local_sources").sql_parameter_frame.PayloadLease = null,

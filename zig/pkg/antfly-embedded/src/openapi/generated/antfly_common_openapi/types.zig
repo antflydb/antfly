@@ -2324,6 +2324,10 @@ pub const PgwireConfig = struct {
     max_transactions: ?i64 = null,
     /// Maximum clients queued for a transaction slot on this listener. Zero rejects excess work immediately.
     max_transaction_waiters: ?i64 = null,
+    /// Maximum aggregate session bytes including session structures from startup onward, I/O buffers, protocol heap and cleanup reserves.
+    max_session_bytes: ?i64 = null,
+    /// Maximum aggregate heap bytes retained by prepared statements, portals and cursors within the session budget.
+    max_retained_bytes: ?i64 = null,
     /// Maximum time in milliseconds to wait for a transaction slot, also bounded by the statement timeout.
     transaction_wait_timeout_ms: ?i64 = null,
     /// Maximum time in milliseconds between messages while a transaction holds a slot, including failed transactions and implicit extended-query cycles. The ordinary connection idle timeout also applies.
@@ -2343,6 +2347,8 @@ pub const PgwireConfig = struct {
         .{ "max_connections", "max_connections", true },
         .{ "max_transactions", "max_transactions", true },
         .{ "max_transaction_waiters", "max_transaction_waiters", true },
+        .{ "max_session_bytes", "max_session_bytes", true },
+        .{ "max_retained_bytes", "max_retained_bytes", true },
         .{ "transaction_wait_timeout_ms", "transaction_wait_timeout_ms", true },
         .{ "idle_transaction_timeout_ms", "idle_transaction_timeout_ms", true },
         .{ "externally_protected_transport", "externally_protected_transport", true },
@@ -2382,6 +2388,14 @@ pub const PgwireConfig = struct {
         }
         if (self.max_transaction_waiters) |value| {
             try jw.objectField("max_transaction_waiters");
+            try jw.write(value);
+        }
+        if (self.max_session_bytes) |value| {
+            try jw.objectField("max_session_bytes");
+            try jw.write(value);
+        }
+        if (self.max_retained_bytes) |value| {
+            try jw.objectField("max_retained_bytes");
             try jw.write(value);
         }
         if (self.transaction_wait_timeout_ms) |value| {

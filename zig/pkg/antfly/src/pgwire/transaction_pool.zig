@@ -28,6 +28,8 @@ pub const Pool = struct {
     open_transactions: u16 = 0,
     rejected: u64 = 0,
     timed_out: u64 = 0,
+    waits: u64 = 0,
+    wait_ns: u64 = 0,
 
     pub const Slot = struct {
         node: std.DoublyLinkedList.Node = .{},
@@ -62,9 +64,12 @@ pub const Pool = struct {
             self.rejected += 1;
             return error.TransactionPoolFull;
         }
+        const start = std.Io.Clock.awake.now(io);
         self.queue.append(&slot.node);
         self.waiting += 1;
         defer {
+            self.wait_ns +|= @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds));
+            self.waits +|= 1;
             self.queue.remove(&slot.node);
             self.waiting -= 1;
             self.wakeNext(io);

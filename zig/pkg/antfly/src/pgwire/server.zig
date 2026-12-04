@@ -18,6 +18,8 @@ const protocol = @import("protocol.zig");
 const backend = @import("backend.zig");
 const deadlines = @import("deadlines.zig");
 const Pool = @import("transaction_pool.zig").Pool;
+const completion_wire = @import("completion.zig");
+const Shared = @import("budget.zig").Shared;
 const Budget = @import("budget.zig").Budget;
 
 const linux_host = @import("builtin").os.tag == .linux;
@@ -41,6 +43,8 @@ pub const Config = struct {
     max_transactions: u16 = 8,
     max_transaction_waiters: u16 = 32,
     transaction_wait_timeout_ms: u32 = 5000,
+    max_session_bytes: u32 = 256 << 20,
+    max_retained_bytes: u32 = 128 << 20,
     limits: protocol.Limits = .{},
     // There is no built-in TLS termination yet. A remote bind must explicitly
     // acknowledge that TLS/authenticated private-network protection is supplied
@@ -64,6 +68,16 @@ pub const Server = struct {
         max_waiters: u16,
         waiting: u16,
         rejected: u64,
+        session_bytes: u64 = 0,
+        session_limit_bytes: u64 = 0,
+        retained_bytes: u64 = 0,
+        retained_limit_bytes: u64 = 0,
+        transaction_waits_total: u64 = 0,
+        transaction_wait_nanoseconds_total: u64 = 0,
+        expired_startup_total: u64 = 0,
+        expired_execution_total: u64 = 0,
+        expired_idle_total: u64 = 0,
+        expired_idle_transaction_total: u64 = 0,
         timed_out: u64,
 
         pub fn writePrometheus(self: Stats, writer: *std.Io.Writer) !void {
@@ -76,6 +90,16 @@ pub const Server = struct {
             try append(writer, "antfly_pgwire_transaction_queue_capacity", "gauge", "Maximum clients waiting for a listener transaction slot", self.max_waiters);
             try append(writer, "antfly_pgwire_transaction_waiters", "gauge", "Clients queued for a listener transaction slot", self.waiting);
             try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by the full transaction queue", self.rejected);
+            try append(writer, "antfly_pgwire_session_bytes", "gauge", "Charged session heap, session structures and socket buffer bytes", self.session_bytes);
+            try append(writer, "antfly_pgwire_session_limit_bytes", "gauge", "Maximum session bytes including reserved cleanup capacity", self.session_limit_bytes);
+            try append(writer, "antfly_pgwire_retained_bytes", "gauge", "Charged prepared statement, portal and cursor bytes", self.retained_bytes);
+            try append(writer, "antfly_pgwire_retained_limit_bytes", "gauge", "Maximum retained state bytes", self.retained_limit_bytes);
+            try append(writer, "antfly_pgwire_transaction_waits_total", "counter", "Completed transaction queue waits", self.transaction_waits_total);
+            try append(writer, "antfly_pgwire_transaction_wait_nanoseconds_total", "counter", "Total residence time of completed transaction queue waits", self.transaction_wait_nanoseconds_total);
+            try append(writer, "antfly_pgwire_expired_startup_total", "counter", "Connections that exceeded the startup watchdog", self.expired_startup_total);
+            try append(writer, "antfly_pgwire_expired_execution_total", "counter", "Connections that exceeded the execution watchdog", self.expired_execution_total);
+            try append(writer, "antfly_pgwire_expired_idle_total", "counter", "Connections that exceeded the idle watchdog", self.expired_idle_total);
+            try append(writer, "antfly_pgwire_expired_idle_transaction_total", "counter", "Connections that exceeded the idle transaction watchdog", self.expired_idle_transaction_total);
             try append(writer, "antfly_pgwire_transaction_wait_timeouts_total", "counter", "Requests that exceeded the transaction wait deadline", self.timed_out);
         }
     };
@@ -96,6 +120,16 @@ pub const Server = struct {
             .max_waiters = state.pool.max_waiters,
             .waiting = state.pool.waiting,
             .rejected = state.pool.rejected,
+            .session_bytes = state.memory.used.load(.monotonic) - state.reserved_control + state.memory.control_used.load(.monotonic),
+            .session_limit_bytes = state.config.max_session_bytes,
+            .retained_bytes = state.retained.used.load(.monotonic),
+            .retained_limit_bytes = state.retained.limit,
+            .transaction_waits_total = state.pool.waits,
+            .transaction_wait_nanoseconds_total = state.pool.wait_ns,
+            .expired_startup_total = state.deadlines.expiries.getPtr(.startup).load(.monotonic),
+            .expired_execution_total = state.deadlines.expiries.getPtr(.execution).load(.monotonic),
+            .expired_idle_total = state.deadlines.expiries.getPtr(.idle).load(.monotonic),
+            .expired_idle_transaction_total = state.deadlines.expiries.getPtr(.idle_transaction).load(.monotonic),
             .timed_out = state.pool.timed_out,
         };
     }
@@ -109,17 +143,28 @@ pub const Server = struct {
         state.tasks.cancel(state.config.io);
         state.listener.deinit(state.config.io);
         std.debug.assert(state.active.load(.acquire) == 0);
+        std.debug.assert(state.cancel_probes.load(.acquire) == 0);
         std.debug.assert(state.sessions.count() == 0);
+        std.debug.assert(state.memory.used.load(.monotonic) == 0 and state.memory.control_used.load(.monotonic) == 0);
+        std.debug.assert(state.retained.used.load(.monotonic) == 0);
         state.sessions.deinit(state.alloc);
         state.alloc.destroy(state);
     }
 };
+
+const io_buffer_bytes = 8192;
+const fixed_session_bytes = @sizeOf(protocol.Session) + 2 * io_buffer_bytes;
 
 const State = struct {
     alloc: std.mem.Allocator,
     config: Config,
     listener: std.Io.net.Server,
     pool: Pool,
+    memory: Shared,
+    retained: Shared,
+    control_bytes: usize,
+    reserved_control: usize = 0,
+    cancel_probes: std.atomic.Value(u32) = .init(0),
     idle_cleanup: std.Io.Semaphore,
     deadlines: deadlines.Queue = .{},
     tasks: std.Io.Group = .init,
@@ -146,10 +191,23 @@ const State = struct {
                 stream.close(io);
                 continue;
             }
-            self.tasks.concurrent(io, serveConnection, .{ self, stream }) catch {
+            if (self.memory.reserve(fixed_session_bytes)) {
+                self.tasks.concurrent(io, serveConnection, .{ self, stream }) catch {
+                    self.memory.release(fixed_session_bytes);
+                    _ = self.active.fetchSub(1, .release);
+                    stream.close(io);
+                };
+            } else if (self.cancel_probes.fetchAdd(1, .acq_rel) < 4) {
+                self.tasks.concurrent(io, serveCancelProbe, .{ self, stream }) catch {
+                    _ = self.cancel_probes.fetchSub(1, .release);
+                    _ = self.active.fetchSub(1, .release);
+                    stream.close(io);
+                };
+            } else {
+                _ = self.cancel_probes.fetchSub(1, .release);
                 _ = self.active.fetchSub(1, .release);
                 stream.close(io);
-            };
+            }
         }
     }
 
@@ -158,10 +216,16 @@ const State = struct {
         try self.mutex.lock(self.config.io);
         defer self.mutex.unlock(self.config.io);
         if (self.sessions.count() >= self.config.max_connections) return error.TooManyConnections;
+        // Every admitted client must be able to make progress on cleanup,
+        // even when a large configured connection limit is sparsely occupied.
+        if (!self.memory.reserve(self.control_bytes)) return error.OutOfMemory;
+        errdefer self.memory.release(self.control_bytes);
         const pid = try self.availablePid();
         var secret_bytes: [4]u8 = undefined;
         try self.config.io.randomSecure(&secret_bytes);
         try self.sessions.put(self.alloc, pid, session);
+        self.reserved_control += self.control_bytes;
+        session.connection_budget.?.control_limit = self.control_bytes;
         session.backend_pid = pid;
         session.cancel_key = std.mem.readInt(i32, &secret_bytes, .big);
     }
@@ -208,7 +272,7 @@ const State = struct {
 };
 
 pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
-    if (config.max_connections == 0 or config.max_transactions == 0 or config.transaction_wait_timeout_ms == 0 or config.limits.frame_bytes < 8 or
+    if (config.max_session_bytes == 0 or config.max_retained_bytes == 0 or config.max_connections == 0 or config.max_transactions == 0 or config.transaction_wait_timeout_ms == 0 or config.limits.frame_bytes < 8 or
         config.limits.frame_bytes > std.math.maxInt(i32) or
         config.limits.parameters > std.math.maxInt(i16) or config.limits.columns > std.math.maxInt(i16) or
         config.limits.connection_bytes < config.limits.frame_bytes or
@@ -232,6 +296,9 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         .alloc = alloc,
         .config = config,
         .listener = listener,
+        .memory = .{ .limit = config.max_session_bytes },
+        .retained = .{ .limit = @min(config.max_retained_bytes, config.max_session_bytes) },
+        .control_bytes = @min(64 << 10, config.limits.connection_bytes / 8),
         .pool = .{
             .capacity = capacity,
             .max_waiters = config.max_transaction_waiters,
@@ -253,13 +320,56 @@ fn isLoopback(address: std.Io.net.IpAddress) bool {
     };
 }
 
+// At memory saturation, up to four small startup readers can still route a
+// CancelRequest. They cannot authenticate, allocate frame bodies or run SQL.
+fn serveCancelProbe(state: *State, stream: std.Io.net.Stream) void {
+    const io = state.config.io;
+    defer _ = state.active.fetchSub(1, .release);
+    defer _ = state.cancel_probes.fetchSub(1, .release);
+    defer stream.close(io);
+    var timer = deadlines.Timer{ .queue = &state.deadlines };
+    const now: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+    timer.arm(io, now +| @as(i64, state.config.limits.startup_timeout_ms) * std.time.ns_per_ms, .startup);
+    defer timer.remove(io);
+    var task = io.concurrent(readCancelProbe, .{ state, stream, &timer.finished }) catch return;
+    defer _ = task.cancel(io) catch {};
+    timer.finished.wait(io) catch {};
+}
+
+fn readCancelProbe(state: *State, stream: std.Io.net.Stream, done: *std.Io.Event) !void {
+    const io = state.config.io;
+    defer done.set(io);
+    var input: [64]u8 = undefined;
+    var output: [128]u8 = undefined;
+    var reader = stream.reader(io, &input);
+    var writer = stream.writer(io, &output);
+    const limit = state.config.limits.frame_bytes;
+    switch (try protocol.readStartupHeader(&reader.interface, &writer.interface, limit)) {
+        .cancel => |cancel| State.cancel(state, cancel.pid, cancel.key),
+        .login => |length| {
+            try reader.interface.discardAll(length);
+            try protocol.writeErrorResponse(&writer.interface, limit, "53200", "pgwire listener memory exhausted");
+            try writer.interface.flush();
+        },
+    }
+}
+
 fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
     const io = state.config.io;
     defer _ = state.active.fetchSub(1, .release);
     defer stream.close(io);
-    var budget = Budget{ .child = state.alloc, .limit = state.config.limits.connection_bytes };
-    var read_buffer: [8192]u8 = undefined;
-    var write_buffer: [8192]u8 = undefined;
+    defer state.memory.release(fixed_session_bytes);
+    var budget = Budget{ .child = state.alloc, .limit = state.config.limits.connection_bytes, .shared = &state.memory };
+    defer if (budget.control_limit != 0) {
+        state.mutex.lockUncancelable(io);
+        defer state.mutex.unlock(io);
+        std.debug.assert(budget.used == 0 and budget.control_used == 0);
+        state.reserved_control -= budget.control_limit;
+        state.memory.release(budget.control_limit);
+    };
+    var retained = Budget{ .child = budget.allocator(), .limit = state.retained.limit, .shared = &state.retained };
+    var read_buffer: [io_buffer_bytes]u8 = undefined;
+    var write_buffer: [io_buffer_bytes]u8 = undefined;
     var reader = stream.reader(io, &read_buffer);
     var writer = stream.writer(io, &write_buffer);
     var selinux_connection: ?LinuxPolicy.Connection = if (comptime linux_host) if (state.config.selinux_endpoint) |endpoint| .{
@@ -270,6 +380,8 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
     var timer = deadlines.Timer{ .queue = &state.deadlines };
     var session = protocol.Session{
         .timer = &timer,
+        .retained_allocator = retained.allocator(),
+        .connection_budget = &budget,
         .alloc = budget.allocator(),
         .io = io,
         .source = state.config.backend,
@@ -284,6 +396,7 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
     // Emit the private receipt only after structured cancellation has joined
     // every execution owner and teardown has released transaction/portal state.
     defer {
+        budget.control.store(true, .release);
         const renewable = if (session.identity) |identity| identity.renewable else false;
         var completion: @import("completion.zig").Completion = .{};
         session.completion_destination = &completion;
@@ -299,17 +412,13 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         }
         defer completion.deinit(session.alloc);
         if (renewable and session.source.vtable.completion_safe != null) {
-            const encoded = completion.encode(state.alloc) catch null;
-            if (encoded) |bytes| {
-                defer state.alloc.free(bytes);
-                // Completion delivery has its own watchdog after execution
-                // ownership has joined; a stalled reader cannot pin a slot.
-                deliverCompletion(io, &writer.interface, bytes) catch {};
-            }
+            // The receipt already owns its data. Stream it under the delivery
+            // watchdog even when the listener has no remaining heap credit.
+            deliverCompletion(io, &writer.interface, completion.receipt()) catch {};
         }
     }
 
-    session.setDeadline(session.limits.startup_timeout_ms);
+    session.armDeadline(session.limits.startup_timeout_ms, .startup);
     defer timer.remove(io);
     var protocol_done = std.atomic.Value(bool).init(false);
     var protocol_task = io.concurrent(runProtocol, .{ &session, &timer.finished, &protocol_done }) catch return;
@@ -335,18 +444,22 @@ fn runProtocol(session: *protocol.Session, finished: *std.Io.Event, done: *std.a
     session.run() catch {};
 }
 
-fn writeCompletion(io: std.Io, writer: *std.Io.Writer, bytes: []const u8, done: *std.Io.Event) !void {
+fn writeCompletion(io: std.Io, writer: *std.Io.Writer, receipt: completion_wire.Receipt, done: *std.Io.Event) !void {
     defer done.set(io);
+    var size = std.Io.Writer.Discarding.init(&.{});
+    try std.json.Stringify.value(receipt, .{}, &size.writer);
+    const length = std.math.cast(u32, size.fullCount()) orelse return error.ReceiptTooLarge;
+    const frame_length = try std.math.add(u32, length, 4);
     try writer.writeByte('y');
-    try writer.writeInt(u32, @intCast(bytes.len + 4), .big);
-    try writer.writeAll(bytes);
+    try writer.writeInt(u32, frame_length, .big);
+    try std.json.Stringify.value(receipt, .{}, writer);
     try writer.flush();
 }
 
-fn deliverCompletion(io: std.Io, writer: *std.Io.Writer, bytes: []const u8) !void {
+fn deliverCompletion(io: std.Io, writer: *std.Io.Writer, receipt: completion_wire.Receipt) !void {
     const deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromSeconds(5) });
     var done: std.Io.Event = .unset;
-    var write = try io.concurrent(writeCompletion, .{ io, writer, bytes, &done });
+    var write = try io.concurrent(writeCompletion, .{ io, writer, receipt, &done });
     defer _ = write.cancel(io) catch {};
     while (!done.isSet()) {
         done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
@@ -361,15 +474,25 @@ test "pgwire completion delivery needs only one worker and fails promptly at cap
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
     defer threaded.deinit();
     const io = threaded.io();
-    var storage: [64]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&storage);
-    try deliverCompletion(io, &writer, "ok");
-    try std.testing.expectEqualSlices(u8, "y\x00\x00\x00\x06ok", writer.buffered());
+    const ddl = try std.testing.allocator.alloc(u8, 70 << 10);
+    defer std.testing.allocator.free(ddl);
+    @memset(ddl, '"'); // Escaping doubles the payload, beyond a full cleanup reserve.
+    const storage = try std.testing.allocator.alloc(u8, 2 * ddl.len + 512);
+    defer std.testing.allocator.free(storage);
+    var writer = std.Io.Writer.fixed(storage);
+    const receipt = completion_wire.Receipt{ .outcomes = &.{.{ .ddl_receipt_json = ddl }} };
+    try deliverCompletion(io, &writer, receipt);
+    const expected = try std.json.Stringify.valueAlloc(std.testing.allocator, receipt, .{});
+    defer std.testing.allocator.free(expected);
+    var frame = std.Io.Reader.fixed(writer.buffered());
+    try std.testing.expectEqual(@as(u8, 'y'), try frame.takeByte());
+    try std.testing.expectEqual(expected.len + 4, try frame.takeInt(u32, .big));
+    try std.testing.expectEqualSlices(u8, expected, try frame.take(expected.len));
 
     var hold: std.Io.Event = .unset;
     var worker = try io.concurrent(std.Io.Event.wait, .{ &hold, io });
     defer _ = worker.cancel(io) catch {};
-    try std.testing.expectError(error.ConcurrencyUnavailable, deliverCompletion(io, &writer, "busy"));
+    try std.testing.expectError(error.ConcurrencyUnavailable, deliverCompletion(io, &writer, receipt));
 }
 
 test "pgwire remote plaintext binding fails closed" {
