@@ -172,3 +172,20 @@ After the rotary and routing changes, the M4 Max complete-layer replay from refe
 A longer chat on Glowworm asked for a 500-word explanation of LSM writes, flushes, compaction, reads and tombstones. The pinned tokenizer supplied 45 prompt IDs. With seed 17, the default refinement schedule and EOS enabled, the native BF16 request published two 256-token blocks across 36 decoder passes and stopped at the 512-token output limit. The checkpoint tokenizer decoded an empty thought channel followed by connected prose about the WAL, memtable, SSTables, compaction, Bloom filters and sparse indexes. The response ended mid-sentence before covering tombstones. Committed ID SHA-256 (little-endian u32) was `0ba9663728db0420c2849b0dea32bad1b947bfcac5d278b1667e00d0085a3d58`.
 
 Loaded request latency was 1,547.752 s, whole-process wall time was 1,552.02 s and maximum RSS was 42,602,336 KiB. Host compilation overlapped the run. The timer covered the whole request and did not record the first commit separately. This run exercised the native request API using reference-tokenized input.
+
+### Same-prompt CUDA comparator
+
+The pinned llama.cpp fork's standard chat wrapper produced 29 / 52 prompt tokens where the checkpoint template produced 22 / 45. For the comparison below, a driver linked to the same fork libraries consumed the exact 22 / 45 IDs given to Antfly and stopped on the checkpoint's EOS IDs 1, 106 and 50. The original visual-server source matched upstream SHA-256 `8684bafd43d0fb6e77761012852bacee525c4b553e36da72206c4bef49ae8ce1`. The driver recorded the first cumulative committed answer from the fork's `C` event. Each engine used the same BF16 GGUF, default entropy-bound parameters and request seed 17. The fork seeds each block separately and uses its GPU sampler. Antfly carries its native random state across blocks.
+
+| Request | Native loaded time, one run | llama.cpp loaded time, median of three | llama.cpp first commit | Passes, native / llama.cpp |
+|---|---:|---:|---:|---:|
+| Paris, 5 output tokens | 51.937 s | 1.155 s | 1.155 s | 2 / 2 |
+| LSM, 512 output tokens | 1,547.752 s | 9.629 s | 4.877 s | 36 / 29 |
+
+Both engines answered Paris and produced two committed blocks for the LSM prompt. Their long answers differ. These timings used loaded engines under concurrent host compilation. Native and llama.cpp timings came from separate runs. [Six llama.cpp requests, prompt IDs and output text digests](diffusiongemma-cuda-llama-exact-chat.csv)
+
+### Bounded Metal expert reads
+
+The 60 expert banks occupy 45,675,970,560 bytes in the BF16 GGUF. On Darwin the native path now reads the active projection from the open checkpoint descriptor into a request-local buffer. The remaining 4,864,865,536 bytes of the GGUF count toward mapped source residency. Dense device weights, upload staging, expert scratch and KV are accounted for separately.
+
+Three alternating pairs of checkpoint-backed complete-layer replays on M4 Max reduced median peak process RSS from 2.271 GiB to 0.654 GiB. Median wall time increased from 4.102 s to 4.237 s. Encoder and decoder relative errors for layers 0 and 5 agreed to six decimals in all six runs. This measures a two-layer fixture. [Paired memory, time and reference errors](diffusiongemma-metal-expert-read-memory.csv)

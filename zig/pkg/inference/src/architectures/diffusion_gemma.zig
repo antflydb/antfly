@@ -155,6 +155,8 @@ const GptConfig = @import("../models/gpt.zig").Config;
 const ExpertMatrix = struct {
     bytes: []const u8,
     mapping: ?[]const u8,
+    fd: ?std.posix.fd_t,
+    file_offset: u64,
     dtype: @import("../gguf/tensor_types.zig").TensorType,
     columns: u32,
     rows: u32,
@@ -167,7 +169,7 @@ const ExpertMatrix = struct {
         const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
         const end = try std.math.add(u64, t.data_offset, length);
         if (end > bytes.len) return error.InvalidCheckpoint;
-        return .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .dtype = t.tensor_type, .columns = columns, .rows = rows };
+        return .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .fd = store.metalGgufDescriptor(), .file_offset = t.data_offset, .dtype = t.tensor_type, .columns = columns, .rows = rows };
     }
 
     fn projection(self: ExpertMatrix, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, expert: usize, experts: usize, part: usize, parts: usize) !CT {
@@ -176,7 +178,14 @@ const ExpertMatrix = struct {
         const rows = @divExact(self.rows, @as(u32, @intCast(parts)));
         const start = expert * stride + part * length;
         const shape = [2]i64{ rows, self.columns };
-        const raw = self.bytes[start..][0..length];
+        // A positional read keeps the much larger expert bank out of this
+        // process's mapped resident set on unified-memory Macs.
+        const staging = if (self.fd != null) try allocator.alloc(u8, length) else null;
+        defer if (staging) |owned| allocator.free(owned);
+        const raw = if (staging) |owned| blk: {
+            try @import("../util/c_file.zig").readRegionFromFd(self.fd.?, owned, try std.math.add(u64, self.file_offset, start));
+            break :blk owned;
+        } else self.bytes[start..][0..length];
         const Tensor = @import("../backends/tensor.zig").Tensor;
         // Convert BF16 directly from the selected mapped extent. denseF32View
         // restores sequential readahead for that extent while it expands it.
