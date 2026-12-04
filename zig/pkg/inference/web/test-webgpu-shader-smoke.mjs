@@ -24,6 +24,7 @@ import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)));
+const embeddedRoot = resolve(root, '../../antfly-embedded');
 const page = '/test-webgpu-shader-smoke.html';
 
 const contentTypes = new Map([
@@ -70,9 +71,11 @@ function createStaticServer() {
   return createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://localhost');
     const requested = url.pathname === '/' ? page : decodeURIComponent(url.pathname);
-    const filePath = normalize(join(root, requested));
+    const embedded = requested.startsWith('/embedded/');
+    const staticRoot = embedded ? embeddedRoot : root;
+    const filePath = normalize(join(staticRoot, embedded ? requested.slice('/embedded/'.length) : requested));
 
-    if (!filePath.startsWith(root)) {
+    if (!filePath.startsWith(`${staticRoot}/`)) {
       send(res, 403, 'Forbidden\n', { 'Content-Type': 'text/plain; charset=utf-8' });
       return;
     }

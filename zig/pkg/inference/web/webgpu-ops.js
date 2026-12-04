@@ -1451,11 +1451,14 @@ export class WebGPUOps {
     const qBuf = this.buffers.get(qId);
     const kBuf = this.buffers.get(kId);
     const vBuf = this.buffers.get(vId);
-    const maskBuf = this.buffers.get(maskId);
+    const maskBuf = maskId === 0 ? qBuf : this.buffers.get(maskId);
     const outBuf = this.buffers.get(outId);
     if (!qBuf || !kBuf || !vBuf || !maskBuf || !outBuf) return;
+    if (maskId !== 0 && maskBuf.size < batch * seqLen * Uint32Array.BYTES_PER_ELEMENT) {
+      throw new RangeError(`attention mask requires ${batch * seqLen} u32 entries`);
+    }
 
-    // Params: seq_len, num_heads, head_dim, scale (16 bytes, matches Params struct)
+    // Params: seq_len, num_heads, head_dim, scale, window, has_mask, padding.
     const scale = 1.0 / Math.sqrt(headDim);
     const paramsAB = new ArrayBuffer(32);
     const paramsU32 = new Uint32Array(paramsAB);
@@ -1465,6 +1468,7 @@ export class WebGPUOps {
     paramsU32[2] = headDim;
     paramsF32[3] = scale;
     paramsU32[4] = window;
+    paramsU32[5] = maskId !== 0 ? 1 : 0;
 
     const paramsBuffer = this.device.createBuffer({
       size: 32,

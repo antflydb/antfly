@@ -1666,6 +1666,7 @@ pub const WasmCompute = struct {
         const K = toBuf(K_ct);
         const V = toBuf(V_ct);
         const total = batch * seq_len;
+        if (mask.len != 0 and mask.len < total) return error.InvalidAttentionMask;
         const out_len = total * num_heads * head_dim;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
         const attn_bias_view = if (attn_bias_ct) |ab| try toBuf(ab).viewF32(self.allocator) else null;
@@ -1718,11 +1719,13 @@ pub const WasmCompute = struct {
                     }
                 }
 
-                // Apply mask: set masked positions to -inf
-                for (0..seq_len) |qi| {
-                    for (0..seq_len) |ki| {
-                        if (mask[b * seq_len + ki] == 0) {
-                            scores[qi * seq_len + ki] = -std.math.inf(f32);
+                // An empty mask leaves every key visible.
+                if (mask.len != 0) {
+                    for (0..seq_len) |qi| {
+                        for (0..seq_len) |ki| {
+                            if (mask[b * seq_len + ki] == 0) {
+                                scores[qi * seq_len + ki] = -std.math.inf(f32);
+                            }
                         }
                     }
                 }
@@ -1766,8 +1769,10 @@ pub const WasmCompute = struct {
 
     fn slidingWindowAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, mask: []const i64, batch: usize, seq: usize, heads: usize, dim: usize, half: usize) anyerror!?CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        const total = batch * seq;
+        if (mask.len != 0 and mask.len < total) return error.InvalidAttentionMask;
         if (!build_options.enable_webgpu or !self.use_gpu or !self.resident_dense_gpu or seq > WEBGPU_ATTN_MAX_SEQ) return null;
-        const out = try self.allocator.alloc(f32, batch * seq * heads * dim);
+        const out = try self.allocator.alloc(f32, total * heads * dim);
         var out_owned = true;
         errdefer if (out_owned) self.allocator.free(out);
         var q_gpu = GpuInputTensor.fromBuf(toBuf(q));
@@ -1781,7 +1786,7 @@ pub const WasmCompute = struct {
         const buf = WasmBuf.fromSliceWithGpu(self.allocator, out, true, result.detach(), true);
         out_owned = false;
         errdefer buf.deinit();
-        return fromBuf(try setBufShape2D(buf, batch * seq, heads * dim));
+        return fromBuf(try setBufShape2D(buf, total, heads * dim));
     }
 
     fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
@@ -2708,6 +2713,9 @@ pub const WasmCompute = struct {
             var out_gpu = gpuCausalAttention(batch, seq_len, num_heads, head_dim, q_gpu.id, k_gpu.id, v_gpu.id, out);
             return fromBuf(try setBufShape2D(WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true), batch * seq_len, H));
         }
+        try Q.ensureHostData();
+        try K.ensureHostData();
+        try V.ensureHostData();
         const output = try linalg.flashCausalAttentionHost(self.allocator, Q.data, K.data, V.data, attn_bias, null, 0, batch, seq_len, seq_len, 0, 0, num_heads, num_heads, head_dim);
         return fromBuf(try setBufShape2D(WasmBuf.fromSlice(self.allocator, output, true), batch * seq_len, H));
     }
@@ -2749,6 +2757,7 @@ pub const WasmCompute = struct {
             var out_gpu = try gpuCrossAttention(self.allocator, batch, dec_seq, enc_seq, num_heads, head_dim, q_gpu.id, k_gpu.id, v_gpu.id, enc_mask, data);
             out.gpu_tensor = out_gpu.detach();
             out.gpu_tensor_owned = true;
+            out.host_data_valid = false;
             return fromBuf(out);
         }
 
@@ -3996,7 +4005,7 @@ pub const WasmCompute = struct {
     }
 
     /// Dispatch fused attention to WebGPU compute shader.
-    /// Uploads Q, K, V, mask; runs fused QK^T+softmax+V shader; downloads result.
+    /// Uploads an optional mask; runs the fused QK^T+softmax+V shader.
     fn gpuAttention(
         batch: usize,
         seq_len: usize,
@@ -4013,19 +4022,22 @@ pub const WasmCompute = struct {
         if (!build_options.enable_webgpu) unreachable;
 
         const total = batch * seq_len;
-        const mask_elems = total;
-        const mask_bytes: u32 = @intCast(mask_elems * 4);
+        var mask_buf = wasm_extern.invalid_buffer;
+        defer if (mask_buf != wasm_extern.invalid_buffer) wasm_extern.freeBuffer(mask_buf);
         const out_bytes: u32 = @intCast(total * num_heads * head_dim * 4);
 
-        const mask_buf = wasm_extern.createBuffer(mask_bytes);
         const out_buf = GpuTensor.create(out_bytes);
 
-        // Convert i64 mask to u32 for GPU (reuse out buffer as scratch since it's uninitialized)
-        const mask_u32: [*]u32 = @ptrCast(@alignCast(out.ptr));
-        for (0..mask_elems) |i| {
-            mask_u32[i] = if (mask[i] != 0) 1 else 0;
+        if (mask.len != 0) {
+            const mask_bytes: u32 = @intCast(total * @sizeOf(u32));
+            mask_buf = wasm_extern.createBuffer(mask_bytes);
+            // Reuse the uninitialized host output as conversion scratch.
+            const mask_u32: [*]u32 = @ptrCast(@alignCast(out.ptr));
+            for (0..total) |i| {
+                mask_u32[i] = if (mask[i] != 0) 1 else 0;
+            }
+            wasm_extern.upload(mask_buf, @as([*]const u8, @ptrCast(mask_u32))[0..mask_bytes]);
         }
-        wasm_extern.upload(mask_buf, @as([*]const u8, @ptrCast(mask_u32))[0..mask_bytes]);
 
         // Scale is baked into the params uniform on the JS side
         _ = scale;
@@ -4035,7 +4047,6 @@ pub const WasmCompute = struct {
             wasm_extern.gpu_attention_local(q_buf, k_buf, v_buf, mask_buf, out_buf.id, @intCast(batch), @intCast(seq_len), @intCast(num_heads), @intCast(head_dim), @intCast(window));
         }
 
-        wasm_extern.freeBuffer(mask_buf);
         return out_buf;
     }
 
@@ -4945,7 +4956,9 @@ pub const WasmCompute = struct {
 
     fn primTransposeOp(ctx: *anyopaque, input: CT, perm: []const u8, input_shape: []const i64) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
-        const in_data = toBuf(input).data;
+        const buf = toBuf(input);
+        try buf.ensureHostData();
+        const in_data = buf.data;
         const rank = input_shape.len;
         const numel = shapeNumel(input_shape);
 
@@ -5529,6 +5542,72 @@ test "wasm compute graph plan reservation reports unavailable without webgpu" {
     }
 }
 
+test "wasm_compute: attention optional masks preserve unmasked and batched means" {
+    const allocator = std.testing.allocator;
+    var compute = WasmCompute.init(allocator);
+    compute.use_gpu = false;
+    const cb = compute.computeBackend();
+    defer cb.deinit();
+    const qk = try cb.fromFloat32(&@as([12]f32, @splat(0)));
+    defer cb.free(qk);
+    const v = try cb.fromFloat32(&.{ 2, 4, 8, 16, 20, 40, 3, 6, 9, 18, 24, 48 });
+    defer cb.free(v);
+    const cases = [_]struct { mask: []const i64, expected: []const f32 }{
+        .{ .mask = &.{}, .expected = &.{ 10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24 } },
+        .{ .mask = &.{ 1, 1, 1, 1, 1, 1 }, .expected = &.{ 10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24 } },
+        .{ .mask = &.{ 1, 0, -7, 0, 2, 1 }, .expected = &.{ 11, 22, 11, 22, 11, 22, 16.5, 33, 16.5, 33, 16.5, 33 } },
+    };
+    for (cases) |case| {
+        // Whisper reaches the empty-mask operation through this adapter.
+        const result = if (case.mask.len == 0)
+            try cb.scaledDotProductAttentionQwen3VlVision(qk, qk, v, 2, 3, 1, 2)
+        else
+            try cb.scaledDotProductAttention(qk, qk, v, case.mask, null, 2, 3, 1, 2);
+        defer cb.free(result);
+        const values = try cb.toFloat32(result, allocator);
+        defer allocator.free(values);
+        try std.testing.expectEqualSlices(i64, &.{ 6, 2 }, toBuf(result).shape.?);
+        for (case.expected, values) |expected, actual| {
+            try std.testing.expectApproxEqAbs(expected, actual, 1e-5);
+        }
+    }
+}
+
+test "wasm_compute: unmasked attention preserves positional bias" {
+    const allocator = std.testing.allocator;
+    var compute = WasmCompute.init(allocator);
+    compute.use_gpu = false;
+    const cb = compute.computeBackend();
+    defer cb.deinit();
+    const qk = try cb.fromFloat32(&.{ 0, 0, 0 });
+    defer cb.free(qk);
+    const v = try cb.fromFloat32(&.{ 2, 8, 20 });
+    defer cb.free(v);
+    const log_two = @log(@as(f32, 2));
+    const bias = try cb.fromFloat32(&.{ log_two, 0, 0, log_two, 0, 0, log_two, 0, 0 });
+    defer cb.free(bias);
+    const result = try cb.scaledDotProductAttention(qk, qk, v, &.{}, bias, 1, 3, 1, 1);
+    defer cb.free(result);
+    const values = try cb.toFloat32(result, allocator);
+    defer allocator.free(values);
+    for (values) |actual| try std.testing.expectApproxEqAbs(@as(f32, 8), actual, 1e-5);
+}
+
+test "wasm_compute: attention rejects truncated masks before CPU or GPU routing" {
+    const allocator = std.testing.allocator;
+    var compute = WasmCompute.init(allocator);
+    const cb = compute.computeBackend();
+    defer cb.deinit();
+    const input = try cb.fromFloat32(&@as([12]f32, @splat(0)));
+    defer cb.free(input);
+    for ([_]bool{ false, true }) |use_gpu| {
+        compute.use_gpu = use_gpu;
+        compute.resident_dense_gpu = use_gpu;
+        try std.testing.expectError(error.InvalidAttentionMask, cb.scaledDotProductAttention(input, input, input, &.{ 1, 1, 1, 1, 1 }, null, 2, 3, 1, 2));
+        try std.testing.expectError(error.InvalidAttentionMask, cb.vtable.slidingWindowAttention.?(cb.ptr, input, input, input, &.{ 1, 1, 1, 1, 1 }, 2, 3, 1, 2, 1));
+    }
+}
+
 test "wasm_compute: runAttention includes attention sink probability mass" {
     const allocator = std.testing.allocator;
     var compute = WasmCompute.init(allocator);
@@ -5899,6 +5978,8 @@ test "wasm_compute: ModernBERT CPU fallbacks reject unavailable host mirrors" {
     const input = fromBuf(&stale);
     try std.testing.expectError(error.HostTensorUnavailable, WasmCompute.ropeOp(&compute, input, 1, 2, 2, 10000, 1, 0, false));
     try std.testing.expectError(error.HostTensorUnavailable, WasmCompute.scaledDotProductAttentionOp(&compute, input, input, input, &.{1}, null, 1, 1, 1, 2));
+    try std.testing.expectError(error.HostTensorUnavailable, WasmCompute.causalSelfAttentionOp(&compute, input, input, input, null, 1, 1, 1, 2));
+    try std.testing.expectError(error.HostTensorUnavailable, WasmCompute.primTransposeOp(&compute, input, &.{ 1, 0 }, &.{ 1, 2 }));
     try std.testing.expectError(error.HostTensorUnavailable, WasmCompute.linearNoBiasOp(&compute, input, input, 1, 2, 1));
 }
 

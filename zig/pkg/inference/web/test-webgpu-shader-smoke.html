@@ -25,6 +25,7 @@
 
   <script type="module">
     import { WebGPUOps } from './webgpu-ops.js';
+    import { WebGPUOps as EmbeddedWebGPUOps } from '/embedded/webgpu_ops.mjs';
 
     const logEl = document.getElementById('log');
     const memory = new WebAssembly.Memory({ initial: 1 });
@@ -219,6 +220,51 @@
       imports.gpu_download(id, scratchPtr, len * Float32Array.BYTES_PER_ELEMENT);
       await gpu.flush();
       return readF32(scratchPtr, len);
+    }
+
+    async function runAttention(gpu, imports, name) {
+      const ids = [];
+      try {
+        const qk = await uploadF32(gpu, imports, new Array(12).fill(0));
+        ids.push(qk);
+        const v = await uploadF32(gpu, imports, [2, 4, 8, 16, 20, 40, 3, 6, 9, 18, 24, 48]);
+        ids.push(v);
+        const out = gpu.createBuffer(12 * Float32Array.BYTES_PER_ELEMENT);
+        ids.push(out);
+        const cases = [
+          ['no mask', null, [10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24]],
+          ['all visible', [1, 1, 1, 1, 1, 1], [10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24]],
+          ['one masked key per batch', [1, 0, 7, 0, 2, 1], [11, 22, 11, 22, 11, 22, 16.5, 33, 16.5, 33, 16.5, 33]],
+        ];
+        for (const [label, mask, expected] of cases) {
+          const maskId = mask ? await uploadBytes(gpu, imports, new Uint8Array(Uint32Array.from(mask).buffer)) : 0;
+          if (maskId) ids.push(maskId);
+          imports.gpu_attention(qk, qk, v, maskId, out, 2, 3, 1, 2);
+          expectClose(`${name} ${label}`, await downloadF32(gpu, imports, out, 12), expected);
+        }
+        if (imports.gpu_attention_local) {
+          imports.gpu_attention_local(qk, qk, v, 0, out, 2, 3, 1, 2, 2);
+          expectClose(`${name} unmasked local window`, await downloadF32(gpu, imports, out, 12),
+            [5, 10, 10, 20, 14, 28, 6, 12, 12, 24, 16.5, 33]);
+        }
+
+        const truncatedMask = await uploadBytes(gpu, imports, new Uint8Array(Uint32Array.of(1, 1, 1, 1, 1).buffer));
+        ids.push(truncatedMask);
+        const sentinel = new Array(12).fill(-123);
+        writeF32(scratchPtr, sentinel);
+        imports.gpu_upload(out, scratchPtr, sentinel.length * Float32Array.BYTES_PER_ELEMENT);
+        let rejected = false;
+        try {
+          imports.gpu_attention(qk, qk, v, truncatedMask, out, 2, 3, 1, 2);
+        } catch (err) {
+          if (!(err instanceof RangeError) || !/attention mask requires 6 u32 entries/.test(err.message)) throw err;
+          rejected = true;
+        }
+        if (!rejected) throw new Error(`${name} accepted a truncated mask`);
+        expectClose(`${name} truncated mask leaves output untouched`, await downloadF32(gpu, imports, out, 12), sentinel, 0);
+      } finally {
+        for (const id of ids) gpu.freeBuffer(id);
+      }
     }
 
     async function runCrossAttention(gpu, imports) {
@@ -430,7 +476,20 @@
         await runBinary(gpu, imports, 'div scalar', 'gpu_div', [4, 9, 16, 25], [2], [2, 4.5, 8, 12.5]);
         await runBinary(gpu, imports, 'less_than broadcast', 'gpu_less_than', [0, 3, 2, 8], [1, 2], [1, 0, 0, 0]);
         await runWhereSelect(gpu, imports);
+        await runAttention(gpu, imports, 'attention');
         await runCrossAttention(gpu, imports);
+        const embeddedGpu = new EmbeddedWebGPUOps();
+        try {
+          if (!(await embeddedGpu.init())) throw new Error('embedded WebGPU init failed');
+          const embeddedImports = embeddedGpu.getImports(memory);
+          await runAttention({
+            createBuffer: embeddedImports.gpu_create_buffer,
+            freeBuffer: embeddedImports.gpu_free_buffer,
+            flush: () => embeddedGpu.flush(),
+          }, embeddedImports, 'embedded attention');
+        } finally {
+          embeddedGpu.destroy();
+        }
 
         const unaryInput = [-1.5, -0.25, 0.25, 2.0];
         await runUnary(gpu, imports, 'neg', 'gpu_neg', unaryInput, unaryInput.map((v) => -v));

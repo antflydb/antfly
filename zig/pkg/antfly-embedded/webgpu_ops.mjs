@@ -388,14 +388,17 @@ export class WebGPUOps {
 
   _dispatchAttention(qId, kId, vId, maskId, outId, batch, seqLen, numHeads, headDim) {
     const qBuf = this.buffers.get(qId), kBuf = this.buffers.get(kId);
-    const vBuf = this.buffers.get(vId), maskBuf = this.buffers.get(maskId);
+    const vBuf = this.buffers.get(vId), maskBuf = maskId === 0 ? qBuf : this.buffers.get(maskId);
     const outBuf = this.buffers.get(outId);
     if (!qBuf || !kBuf || !vBuf || !maskBuf || !outBuf) return;
+    if (maskId !== 0 && maskBuf.size < batch * seqLen * Uint32Array.BYTES_PER_ELEMENT) {
+      throw new RangeError(`attention mask requires ${batch * seqLen} u32 entries`);
+    }
 
-    const ab = new ArrayBuffer(16);
-    new Uint32Array(ab).set([seqLen, numHeads, headDim, 0]);
+    const ab = new ArrayBuffer(32);
+    new Uint32Array(ab).set([seqLen, numHeads, headDim, 0, maskId !== 0 ? 1 : 0, 0, 0, 0]);
     new Float32Array(ab)[3] = 1.0 / Math.sqrt(headDim);
-    const paramsBuffer = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const paramsBuffer = this.device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(paramsBuffer, 0, ab);
 
     const bindGroup = this.device.createBindGroup({
