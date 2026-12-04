@@ -49239,7 +49239,7 @@ pub const QueryHitHierarchy = struct {
     position: ?[]const u8 = null,
     /// Composite source hierarchy revision to which the position and cursor are bound.
     revision: ?[]const u8 = null,
-    /// Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
+    /// Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches for grouped results.
     chunks: ?[]const HierarchyMatchHit = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.

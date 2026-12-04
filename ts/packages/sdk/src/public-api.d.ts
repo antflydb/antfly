@@ -16104,7 +16104,7 @@ export interface components {
             revision?: string;
             /**
              * @deprecated
-             * @description Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
+             * @description Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches for grouped results.
              */
             chunks?: components["schemas"]["HierarchyMatchHit"][];
         };

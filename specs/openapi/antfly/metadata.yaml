@@ -12599,7 +12599,7 @@ components:
         chunks:
           type: array
           deprecated: true
-          description: Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
+          description: Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches for grouped results.
           items:
             $ref: "#/components/schemas/HierarchyMatchHit"
 
