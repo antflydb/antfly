@@ -385,3 +385,16 @@ Glowworm ran the public `antfly inference generate` binary with the BF16 decoder
 With BF16 expert banks resident on Glowworm, the native trial packed input rows once, ran the gate/up projections for all active experts, applied the activation across those rows, then ran the down projections. Each expert still used a separate cuBLAS GEMM. The full first-pass logit buffer matched the resident control bit for bit. Both Paris runs preserved all five IDs and both LSM runs preserved all 512 IDs. Median loaded-request time fell from 4.959 to 4.807 s for Paris and from 71.762 to 69.231 s for LSM. The two-phase LSM median remains 7.2× the separately measured 9.629 s llama.cpp diffusion-fork median. This trial used the resident-BF16 development path. [All eight request timings, output hashes and peak RSS](diffusion-cuda-two-phase-experts.csv)
 
 The same public CUDA binary read invoice 12345 and identified the four colors in both clip orders. The invoice reached EOS after 15 tokens and two refinement passes in 39.351 s. Forward and reverse clips each took three passes and 27 tokens, in 50.741 and 49.680 s respectively. Each request emitted a single finalized block. The 287 invoice and 307 video prompt IDs and all output IDs matched the corresponding development CLI runs. Peak process RSS ranged from 42,905,976 to 43,168,160 KiB. These are individual CLI runs. [All three public modality results](diffusion-cuda-public-cli-media.csv)
+
+### Resident BF16 expert banks through the CUDA development CLI
+
+On Glowworm, the same development binary ran each request once per mode. It read resident expert banks directly from their file ranges into a staging buffer before uploading them. Admission charged the resident weights to the backend and the largest staging buffer to the host. The trial requested host, backend and combined limits of 64, 80 and 96 GiB respectively.
+
+| Input | First committed text, packed → resident (s) | Loaded request, packed → resident (s) | Total including startup, packed → resident (s) |
+|---|---:|---:|---:|
+| LSM, two blocks | 197.450 → 83.754 | 399.090 → 73.405 | 406.534 → 119.095 |
+| Invoice | 37.835 → 38.043 | 26.570 → 11.147 | 37.835 → 38.043 |
+| Forward video | 48.970 → 32.757 | 37.284 → 8.575 | 48.970 → 32.757 |
+| Reverse video | 46.428 → 32.270 | 35.462 → 8.676 | 46.428 → 32.270 |
+
+Every packed output reproduced the public CLI token IDs. Resident mode reproduced every image and video output ID. Its LSM output shared the first 42 tokens with packed mode and matched all 512 IDs from the earlier resident run, completing in 27 versus 36 refinement passes. The 73.405 s loaded LSM request still exceeds the separate diffusion-fork median of 9.629 s. On the three media requests, sampled GPU allocation rose from about 15,100 MiB to 56,100–56,500 MiB while peak process RSS fell from about 41 GiB to 7.1 GiB. These metrics cover different allocations on unified memory. GPU samples are lower bounds and resident LSM telemetry was unavailable. [Per-launch data, hashes and memory samples](diffusion-cuda-resident-bank-cli.csv)
