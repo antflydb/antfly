@@ -39,6 +39,10 @@ from test_grep_indexed import logical_process_reader
 from test_pgwire_transactions import _wait_for_pool
 
 
+PORTAL_BODY = b"x" * 16384
+DENSITY_ROWS = 32
+
+
 def thread_count(pid):
     if sys.platform == "linux":
         return len(list(Path(f"/proc/{pid}/task").iterdir()))
@@ -102,7 +106,7 @@ def read_portal(reader, stop):
             if columns != 2 or size < 0:
                 raise ValueError("expected two non-null text fields")
             tail = payload[6 + size :]
-            if tail != struct.pack("!I", 4096) + b"x" * 4096:
+            if tail != struct.pack("!I", len(PORTAL_BODY)) + PORTAL_BODY:
                 raise ValueError("slow reader lost row payload")
             rows.append(payload[6 : 6 + size].decode())
         if tag == stop:
@@ -125,7 +129,7 @@ def open_portal(wire, reader):
 def drain_slow_portal(wire, reader, delay):
     wire.sendall(frame(b"E", b"density\0" + struct.pack("!I", 0)) + frame(b"S"))
     time.sleep(delay)
-    if read_portal(reader, b"Z") != [f"{i:02}" for i in range(1, 32)]:
+    if read_portal(reader, b"Z") != [f"{i:02}" for i in range(1, DENSITY_ROWS)]:
         raise ValueError("resumed portal returned incorrect remaining rows")
 
 
@@ -174,9 +178,21 @@ def measure(server, args, report):
             portal = clients.enter_context(connect())
             cursor = clients.enter_context(psycopg.ClientCursor(held))
             cursor.execute("CREATE TABLE density_rows (id TEXT PRIMARY KEY, body TEXT)")
-            body = "x" * 4096
-            rows = ",".join(f"('{i:02}','{body}')" for i in range(32))
-            cursor.execute(f"INSERT INTO density_rows VALUES {rows}")
+            body = PORTAL_BODY.decode()
+            for offset in range(0, DENSITY_ROWS, 4):
+                rows = ",".join(
+                    f"('{i:02}','{body}')" for i in range(offset, offset + 4)
+                )
+                # Catalog publication can overlap fixture setup on a fresh node.
+                # Retry only a serialization failure that aborted the statement.
+                for attempt in range(5):
+                    try:
+                        cursor.execute(f"INSERT INTO density_rows VALUES {rows}")
+                        break
+                    except psycopg.errors.SerializationFailure:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05 * 2**attempt)
             wire = clients.enter_context(
                 socket.fromfd(portal.fileno(), socket.AF_INET, socket.SOCK_STREAM)
             )
@@ -237,7 +253,9 @@ def measure(server, args, report):
                 if args.mixed:
                     slow.result()
                     cursor.execute("FETCH ALL FROM held")
-                    if cursor.fetchall() != [(f"{i:02}",) for i in range(1, 32)]:
+                    if cursor.fetchall() != [
+                        (f"{i:02}",) for i in range(1, DENSITY_ROWS)
+                    ]:
                         raise ValueError(
                             "held cursor returned incorrect remaining rows after commit"
                         )
