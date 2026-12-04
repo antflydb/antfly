@@ -180,8 +180,9 @@ pub fn parseArtifactEnrichment(alloc: std.mem.Allocator, item: std.json.Value, e
     }
     if (owned.kind == .embedding) {
         if (embedding_producer_json) |raw| {
+            const replacement = try alloc.dupe(u8, raw);
             if (owned.producer_json.len > 0) alloc.free(owned.producer_json);
-            owned.producer_json = try alloc.dupe(u8, raw);
+            owned.producer_json = replacement;
         }
     }
     return owned;

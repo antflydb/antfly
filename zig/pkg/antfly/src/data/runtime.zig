@@ -7382,7 +7382,7 @@ pub const DataServer = struct {
         try cancellation.check();
         const catalog = self.write_source.catalog;
         const deadline = catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-        const snapshot = try @import("../api/table_catalog.zig").routedGroupIdSnapshotUntil(self.alloc, catalog, table_name, group_id, catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+        const snapshot = try @import("../api/table_catalog.zig").routedGroupIdSnapshotUntil(self.alloc, catalog, table_name, group_id, deadline);
         const fence = snapshot.fence() orelse return error.TopologyChanged;
         const identity = fence.route.identity_namespace;
         var namespace: [24]u8 = undefined;
@@ -17403,7 +17403,7 @@ pub const DataServer = struct {
             _ = try DagInventory.planDagActivationPublication(scratch, manifest, catalog, targets, progress.owner_epoch);
             const source_catalog = self.write_source.catalog;
             const deadline = source_catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-            var footprint = try @import("../api/table_catalog.zig").routedSpanSnapshotUntil(scratch, source_catalog, table_name, "", "", source_catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+            var footprint = try @import("../api/table_catalog.zig").routedSpanSnapshotUntil(scratch, source_catalog, table_name, "", "", deadline);
             defer footprint.deinit(scratch);
             if (footprint.table_id != route.fence.table_id or footprint.topology_epoch != route.fence.topology_epoch or
                 footprint.catalog_revision != route.fence.catalog_revision or footprint.metadata_group_id != route.fence.metadata_group_id or

@@ -8938,6 +8938,21 @@ fn consumerTests() type {
             );
         }
 
+        test "embedding enrichment replacement retains ownership through allocation failures" {
+            const Run = struct {
+                fn run(alloc: std.mem.Allocator, item: std.json.Value) !void {
+                    var config = try @import("antfly_local_sources").api_local_indexes.parseArtifactEnrichment(alloc, item, "effective");
+                    defer config.deinit(alloc);
+                    try std.testing.expectEqualStrings("effective", config.producer_json);
+                }
+            };
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+                \\{"name":"vectors","kind":"embedding","producer_json":"stored"}
+            , .{});
+            defer parsed.deinit();
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{parsed.value});
+        }
+
         test "multi-source embedding enrichments receive a shared semantic producer identity" {
             const configs = try collectArtifactEnrichmentsFromTableIndexesJson(std.testing.allocator,
                 \\{"vectors":{"type":"embeddings","dimension":3,"embedder":{"provider":"openai","model":"embed-v1","url":"https://models.example/v1","api_key":"secret"},"sources":[{"artifact":"title_dense_v1"},{"artifact":"body_dense_v1"}],"enrichments":[{"name":"title_dense_v1","kind":"embedding","field":"title"},{"name":"body_dense_v1","kind":"embedding","field":"body"}]}}

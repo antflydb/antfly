@@ -701,14 +701,7 @@ pub fn validate_create_index_request_relationships(
         }
         Some("embeddings") => {
             if has_sources {
-                for field in [
-                    "external",
-                    "field",
-                    "template",
-                    "chunker",
-                    "embedding_name",
-                    "source_artifact_name",
-                ] {
+                for field in ["external", "field", "template", "chunker"] {
                     if relationship_field_active(object, field) {
                         return Err(IndexConfigError(format!(
                             "index sources cannot be combined with {field}"
@@ -953,8 +946,7 @@ mod tests {
         GraphTemplateOrNumber, antfly_embedder, artifact_embedding_index_config,
         artifact_full_text_index_config, artifact_full_text_index_config_for_sources,
         artifact_full_text_index_config_with_options, graph_index_sources, normalize_base_url,
-        types, validate_create_index_request_relationships,
-        validate_create_table_request_relationships,
+        types, validate_create_table_request_relationships,
     };
 
     #[test]

@@ -1848,6 +1848,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "single embeddings index encoder keeps retrying coverage gaps catch-up coherent",
             "single embeddings index encoder scopes isolated enrichment failure to one index",
             "published embeddings snapshot remains queryable after isolated source failure",
+            "embedding enrichment replacement retains ownership through allocation failures",
             "multi-source embedding enrichments receive a shared semantic producer identity",
             "transcriber enrichment shorthand expands into a document extraction producer",
             "asset enrichment may consume another asset artifact",
