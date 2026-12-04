@@ -407,7 +407,10 @@ pub const ShardedIndex = struct {
             const tensor_name = try allocator.dupe(u8, entry.key_ptr.*);
             errdefer allocator.free(tensor_name);
             const filename = switch (entry.value_ptr.*) {
-                .string => |s| try allocator.dupe(u8, s),
+                .string => |name| blk: {
+                    try validateShardPath(name);
+                    break :blk try allocator.dupe(u8, name);
+                },
                 else => return error.InvalidWeightMap,
             };
             errdefer allocator.free(filename);
@@ -554,7 +557,6 @@ pub fn inspectArtifactDependencies(
     var index_it = index.weight_map.iterator();
     while (index_it.next()) |entry| {
         const shard_name = entry.value_ptr.*;
-        try validateShardPath(shard_name);
         if (seen_shards.contains(shard_name)) continue;
         try seen_shards.put(allocator, shard_name, {});
         const shard_path = try std.fs.path.join(allocator, &.{ model_dir, shard_name });
@@ -617,7 +619,6 @@ pub fn validateArtifactSetWithOptions(allocator: std.mem.Allocator, single_path:
     while (index_it.next()) |entry| {
         try control.check();
         const shard_name = entry.value_ptr.*;
-        try validateShardPath(shard_name);
         if (plans.getPtr(shard_name)) |plan| {
             try plan.tensor_names.append(allocator, entry.key_ptr.*);
             continue;
@@ -900,6 +901,7 @@ test "artifact validation rejects shard path traversal" {
         error.InvalidShardPath,
         validateArtifactSet(allocator, null, index_path),
     );
+    try std.testing.expectError(error.InvalidShardPath, ShardedReader.initAbsolute(allocator, index_path));
 }
 
 pub const ShardedReader = struct {
