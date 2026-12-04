@@ -19,6 +19,13 @@
 //! optional project rules. Installing anything runs the checker first; nothing
 //! that fails is installed. Readers take reference-counted snapshots under a
 //! short spin lock, so replacing a policy never invalidates one in use.
+//!
+//! Policies may also be installed for one table or one agent kind, where the
+//! hook's mechanism knows it (`Definition.scopes`), and by extensions as well
+//! as operators. A decision resolves its active and its shadow policy each to
+//! the most specific installation: agent, then table, then cluster, with an
+//! operator's policy ahead of an extension's at the same scope. Project rules
+//! stay per hook.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lang = @import("lang.zig");
@@ -39,6 +46,55 @@ pub const Status = enum {
     rule_conflict,
     /// The hook accepts shadow policies only.
     shadow_only,
+    /// The hook does not offer this scope, or the scope is malformed.
+    unsupported_scope,
+};
+
+pub const ScopeKind = enum { cluster, table, agent };
+pub const Origin = enum { operator, extension };
+
+pub const max_scope_name = 128;
+/// Bound on table, agent and extension installations across all hooks.
+pub const max_scoped_slots = 1024;
+
+/// Where a policy is installed.
+pub const Scope = struct {
+    kind: ScopeKind = .cluster,
+    /// Table or agent name; empty for the cluster.
+    name: []const u8 = "",
+    origin: Origin = .operator,
+    /// Installing extension when `origin` is `extension`.
+    extension: []const u8 = "",
+
+    pub const cluster: Scope = .{};
+
+    pub fn isClusterOperator(s: Scope) bool {
+        return s.kind == .cluster and s.origin == .operator;
+    }
+
+    /// Null when `id` offers the scope and its names are well formed.
+    pub fn problem(s: Scope, id: hooks.Id) ?[]const u8 {
+        const offered = hooks.definition(id).scopes;
+        switch (s.kind) {
+            .cluster => if (s.name.len != 0) return "a cluster policy has no scope name",
+            .table => if (!offered.table) return "this hook does not take table policies",
+            .agent => if (!offered.agent) return "this hook does not take agent policies",
+        }
+        if (s.kind != .cluster and (s.name.len == 0 or s.name.len > max_scope_name)) return "scope name must be 1-128 bytes";
+        switch (s.origin) {
+            .operator => if (s.extension.len != 0) return "an operator policy names no extension",
+            .extension => if (s.extension.len == 0 or s.extension.len > max_scope_name) return "extension name must be 1-128 bytes",
+        }
+        return null;
+    }
+};
+
+/// What a mechanism knows about one decision.
+pub const Context = struct {
+    table: ?[]const u8 = null,
+    /// Agent kinds running the hook, innermost first (a retrieval run inside
+    /// a research run is `{"retrieval", "research"}`).
+    agents: []const []const u8 = &.{},
 };
 
 /// Outcome of a check or install, with a human-readable explanation and, for
@@ -163,6 +219,43 @@ const Slot = struct {
     rules: ?*RuleSet = null,
 };
 
+/// A table, agent or extension installation. Allocated once and kept until
+/// the registry is destroyed, so its counters outlive any decision using them.
+const ScopedSlot = struct {
+    id: hooks.Id,
+    kind: ScopeKind,
+    origin: Origin,
+    name_buf: [max_scope_name]u8 = undefined,
+    name_len: u8 = 0,
+    extension_buf: [max_scope_name]u8 = undefined,
+    extension_len: u8 = 0,
+    active: ?*Installed = null,
+    shadow: ?*Installed = null,
+    counters: runtime.Counters = .{},
+
+    fn name(s: *const ScopedSlot) []const u8 {
+        return s.name_buf[0..s.name_len];
+    }
+    fn extension(s: *const ScopedSlot) []const u8 {
+        return s.extension_buf[0..s.extension_len];
+    }
+    fn empty(s: *const ScopedSlot) bool {
+        return s.active == null and s.shadow == null;
+    }
+    fn matches(s: *const ScopedSlot, id: hooks.Id, where: Scope) bool {
+        return s.id == id and s.kind == where.kind and s.origin == where.origin and
+            std.mem.eql(u8, s.name(), where.name) and std.mem.eql(u8, s.extension(), where.extension);
+    }
+};
+
+/// One installation at a non-default scope, as `scopedInfo` lists it.
+pub const ScopedInfo = struct {
+    scope: Scope,
+    active: ?PolicyInfo,
+    shadow: ?PolicyInfo,
+    counters: runtime.Counters.Snapshot,
+};
+
 pub const PolicyInfo = struct {
     name: []const u8,
     source: []const u8,
@@ -219,6 +312,9 @@ pub const Registry = struct {
     cache_next: usize = 0,
     /// Bumped whenever project rules change, invalidating cached checks.
     rules_epoch: u64 = 0,
+    scoped: std.ArrayList(*ScopedSlot) = .empty,
+    /// Scoped installations holding a policy, per hook.
+    scoped_live: [hooks.count]u32 = @splat(0),
 
     pub fn init(gpa: Allocator) !Registry {
         var r: Registry = .{ .gpa = gpa, .hooks = undefined };
@@ -242,6 +338,12 @@ pub const Registry = struct {
             if (slot.shadow) |p| p.release(r.gpa);
             if (slot.rules) |p| p.release(r.gpa);
         }
+        for (r.scoped.items) |slot| {
+            if (slot.active) |p| p.release(r.gpa);
+            if (slot.shadow) |p| p.release(r.gpa);
+            r.gpa.destroy(slot);
+        }
+        r.scoped.deinit(r.gpa);
         for (&r.hooks) |*h| h.deinit(r.gpa);
         r.* = undefined;
     }
@@ -258,6 +360,9 @@ pub const Registry = struct {
         active: ?*Installed,
         shadow: ?*Installed,
         rules: ?*RuleSet,
+        /// Where decisions are counted: the installation of the shadow
+        /// policy if any, else of the active one, else the hook's.
+        counters: ?*runtime.Counters = null,
 
         fn release(s: Snapshot, gpa: Allocator) void {
             if (s.active) |p| p.release(gpa);
@@ -276,15 +381,83 @@ pub const Registry = struct {
         return .{ .active = slot.active, .shadow = slot.shadow, .rules = slot.rules };
     }
 
+    /// Resolves the active and the shadow policy for `ctx`, each to its most
+    /// specific installation. Takes references like `snapshot`.
+    fn snapshotIn(r: *Registry, id: hooks.Id, ctx: Context) Snapshot {
+        r.acquire();
+        defer r.lock.unlock();
+        const cluster = r.slots[@backingInt(id)];
+        var snap: Snapshot = .{ .active = cluster.active, .shadow = cluster.shadow, .rules = cluster.rules };
+        if (r.scoped_live[@backingInt(id)] != 0) {
+            var active_from: ?*ScopedSlot = null;
+            var shadow_from: ?*ScopedSlot = null;
+            var active_rank: u32 = rank_cluster_operator;
+            var shadow_rank: u32 = rank_cluster_operator;
+            if (cluster.active == null) active_rank = std.math.maxInt(u32);
+            if (cluster.shadow == null) shadow_rank = std.math.maxInt(u32);
+            for (r.scoped.items) |slot| {
+                if (slot.id != id or slot.empty()) continue;
+                const rank = rankIn(slot, ctx) orelse continue;
+                if (slot.active != null and better(rank, slot, active_rank, active_from)) {
+                    active_rank = rank;
+                    active_from = slot;
+                }
+                if (slot.shadow != null and better(rank, slot, shadow_rank, shadow_from)) {
+                    shadow_rank = rank;
+                    shadow_from = slot;
+                }
+            }
+            if (active_from) |slot| snap.active = slot.active;
+            if (shadow_from) |slot| snap.shadow = slot.shadow;
+            snap.counters = if (snap.shadow != null)
+                (if (shadow_from) |slot| &slot.counters else null)
+            else if (active_from) |slot| &slot.counters else null;
+        }
+        if (snap.active) |p| _ = p.refs.fetchAdd(1, .monotonic);
+        if (snap.shadow) |p| _ = p.refs.fetchAdd(1, .monotonic);
+        if (snap.rules) |p| _ = p.refs.fetchAdd(1, .monotonic);
+        return snap;
+    }
+
+    // Lower is more specific. Agents rank by position in the context.
+    const rank_cluster_operator: u32 = 2 * (max_context_agents + 1);
+    const max_context_agents = 8;
+
+    fn rankIn(slot: *const ScopedSlot, ctx: Context) ?u32 {
+        const origin: u32 = @backingInt(slot.origin);
+        switch (slot.kind) {
+            .agent => for (ctx.agents[0..@min(ctx.agents.len, max_context_agents)], 0..) |agent, i| {
+                if (std.mem.eql(u8, agent, slot.name())) return @as(u32, @intCast(i)) * 2 + origin;
+            },
+            .table => if (ctx.table) |table| if (std.mem.eql(u8, table, slot.name())) return 2 * max_context_agents + origin,
+            .cluster => return rank_cluster_operator + origin,
+        }
+        return null;
+    }
+
+    /// Strictly more specific, or as specific from an extension whose name
+    /// sorts first, so the choice among extensions is deterministic.
+    fn better(rank: u32, slot: *const ScopedSlot, best_rank: u32, best: ?*const ScopedSlot) bool {
+        if (rank != best_rank) return rank < best_rank;
+        const current = best orelse return false;
+        return std.mem.order(u8, slot.extension(), current.extension()) == .lt;
+    }
+
     /// Decides with the installed policies. `override`, when given, replaces
     /// the active policy for this call (a request-scoped policy that already
     /// passed `compileChecked`).
     pub fn decide(r: *Registry, id: hooks.Id, input: []const Value, override: ?*const Program) runtime.Decision {
-        const snap = r.snapshot(id);
+        return r.decideIn(id, input, override, .{});
+    }
+
+    /// Like `decide`, with table and agent policies that match `ctx`.
+    pub fn decideIn(r: *Registry, id: hooks.Id, input: []const Value, override: ?*const Program, ctx: Context) runtime.Decision {
+        const snap = r.snapshotIn(id, ctx);
         defer snap.release(r.gpa);
         const active: ?*const Program = override orelse if (snap.active) |p| &p.program else null;
         const shadow: ?*const Program = if (snap.shadow) |p| &p.program else null;
-        return r.hook(id).decide(input, active, shadow, RuleSet.programSlice(snap.rules));
+        const h = r.hook(id);
+        return h.decideCounting(snap.counters orelse &h.counters, input, active, shadow, RuleSet.programSlice(snap.rules));
     }
 
     /// Compiles and checks a policy against the built-in and current project
@@ -321,7 +494,10 @@ pub const Registry = struct {
     fn refreshConfigured(r: *Registry, id: hooks.Id) void {
         const slot = r.slots[@backingInt(id)];
         const bit = @as(u64, 1) << @intCast(@backingInt(id));
-        if (slot.active != null or slot.shadow != null)
+        var live: u32 = 0;
+        for (r.scoped.items) |scoped| live += @intFromBool(scoped.id == id and !scoped.empty());
+        r.scoped_live[@backingInt(id)] = live;
+        if (slot.active != null or slot.shadow != null or live != 0)
             _ = r.configured_mask.fetchOr(bit, .release)
         else
             _ = r.configured_mask.fetchAnd(~bit, .release);
@@ -374,7 +550,17 @@ pub const Registry = struct {
 
     /// Checks and, on success, installs a policy as active or shadow.
     pub fn install(r: *Registry, id: hooks.Id, mode: Mode, name: []const u8, source: []const u8) Allocator.Error!Report {
+        return r.installIn(.cluster, id, mode, name, source);
+    }
+
+    /// Like `install`, at `scope`.
+    pub fn installIn(r: *Registry, scope: Scope, id: hooks.Id, mode: Mode, name: []const u8, source: []const u8) Allocator.Error!Report {
         var report: Report = .{};
+        if (scope.problem(id)) |problem| {
+            report.status = .unsupported_scope;
+            report.setMessage("{s}: {s}", .{ hooks.definition(id).name, problem });
+            return report;
+        }
         if (mode == .active and hooks.definition(id).shadow_only) {
             report.status = .shadow_only;
             report.setMessage("{s} accepts shadow policies only", .{hooks.definition(id).name});
@@ -389,17 +575,28 @@ pub const Registry = struct {
             return err;
         }, .program = program };
         r.acquire();
-        const slot = &r.slots[@backingInt(id)];
+        const place = (r.placeFor(scope, id, true) catch |err| {
+            r.lock.unlock();
+            installed.release(r.gpa);
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooManyScopedPolicies => {
+                    report.status = .unsupported_scope;
+                    report.setMessage("at most {d} table, agent and extension policies may be installed", .{max_scoped_slots});
+                    return report;
+                },
+            }
+        }).?;
         const previous = switch (mode) {
-            .active => slot.active,
-            .shadow => slot.shadow,
+            .active => place.active.*,
+            .shadow => place.shadow.*,
         };
         switch (mode) {
-            .active => slot.active = installed,
+            .active => place.active.* = installed,
             .shadow => {
-                slot.shadow = installed;
+                place.shadow.* = installed;
                 // Counters describe the shadow policy now installed.
-                r.hook(id).counters.resetShadow();
+                place.counters.resetShadow();
             },
         }
         r.refreshConfigured(id);
@@ -409,17 +606,56 @@ pub const Registry = struct {
         return report;
     }
 
+    const Place = struct {
+        active: *?*Installed,
+        shadow: *?*Installed,
+        counters: *runtime.Counters,
+    };
+
+    /// The slot for `scope`, created when `create`. Called with the lock held.
+    fn placeFor(r: *Registry, scope: Scope, id: hooks.Id, create: bool) error{ OutOfMemory, TooManyScopedPolicies }!?Place {
+        if (scope.isClusterOperator()) {
+            const slot = &r.slots[@backingInt(id)];
+            return .{ .active = &slot.active, .shadow = &slot.shadow, .counters = &r.hook(id).counters };
+        }
+        var reusable: ?*ScopedSlot = null;
+        for (r.scoped.items) |slot| {
+            if (slot.matches(id, scope)) return .{ .active = &slot.active, .shadow = &slot.shadow, .counters = &slot.counters };
+            if (reusable == null and slot.empty()) reusable = slot;
+        }
+        if (!create) return null;
+        const slot = if (r.scoped.items.len < max_scoped_slots) blk: {
+            try r.scoped.ensureUnusedCapacity(r.gpa, 1);
+            const fresh = try r.gpa.create(ScopedSlot);
+            r.scoped.appendAssumeCapacity(fresh);
+            break :blk fresh;
+        } else reusable orelse return error.TooManyScopedPolicies;
+        slot.* = .{ .id = id, .kind = scope.kind, .origin = scope.origin };
+        @memcpy(slot.name_buf[0..scope.name.len], scope.name);
+        slot.name_len = @intCast(scope.name.len);
+        @memcpy(slot.extension_buf[0..scope.extension.len], scope.extension);
+        slot.extension_len = @intCast(scope.extension.len);
+        return .{ .active = &slot.active, .shadow = &slot.shadow, .counters = &slot.counters };
+    }
+
     /// Removes the active or shadow policy. Returns whether one was installed.
     pub fn uninstall(r: *Registry, id: hooks.Id, mode: Mode) bool {
+        return r.uninstallIn(.cluster, id, mode);
+    }
+
+    pub fn uninstallIn(r: *Registry, scope: Scope, id: hooks.Id, mode: Mode) bool {
         r.acquire();
-        const slot = &r.slots[@backingInt(id)];
+        const place = (r.placeFor(scope, id, false) catch unreachable) orelse {
+            r.lock.unlock();
+            return false;
+        };
         const previous = switch (mode) {
-            .active => slot.active,
-            .shadow => slot.shadow,
+            .active => place.active.*,
+            .shadow => place.shadow.*,
         };
         switch (mode) {
-            .active => slot.active = null,
-            .shadow => slot.shadow = null,
+            .active => place.active.* = null,
+            .shadow => place.shadow.* = null,
         }
         r.refreshConfigured(id);
         r.lock.unlock();
@@ -434,17 +670,24 @@ pub const Registry = struct {
 
     /// Makes the shadow policy active.
     pub fn promote(r: *Registry, id: hooks.Id) Promotion {
+        return r.promoteIn(.cluster, id);
+    }
+
+    pub fn promoteIn(r: *Registry, scope: Scope, id: hooks.Id) Promotion {
         if (hooks.definition(id).shadow_only) return .shadow_only;
         r.acquire();
-        const slot = &r.slots[@backingInt(id)];
-        const shadow = slot.shadow orelse {
+        const place = (r.placeFor(scope, id, false) catch unreachable) orelse {
             r.lock.unlock();
             return .no_shadow;
         };
-        const previous = slot.active;
-        slot.active = shadow;
-        slot.shadow = null;
-        r.hook(id).counters.resetShadow();
+        const shadow = place.shadow.* orelse {
+            r.lock.unlock();
+            return .no_shadow;
+        };
+        const previous = place.active.*;
+        place.active.* = shadow;
+        place.shadow.* = null;
+        place.counters.resetShadow();
         r.refreshConfigured(id);
         r.lock.unlock();
         if (previous) |p| p.release(r.gpa);
@@ -455,8 +698,12 @@ pub const Registry = struct {
     /// installed, evaluates the hook so shadow counters record agreement with
     /// the default, which mirrors the mechanism. The result is never used.
     pub fn observe(r: *Registry, id: hooks.Id, input: []const Value) void {
+        r.observeIn(id, input, .{});
+    }
+
+    pub fn observeIn(r: *Registry, id: hooks.Id, input: []const Value, ctx: Context) void {
         if (!r.configured(id)) return;
-        _ = r.decide(id, input, null);
+        _ = r.decideIn(id, input, null, ctx);
     }
 
     /// Replaces the project rules. The default policy and every installed
@@ -515,16 +762,20 @@ pub const Registry = struct {
             report.status = .rule_conflict;
             return report;
         }
-        const snap = r.snapshot(id);
-        defer snap.release(r.gpa);
-        for ([_]?*Installed{ snap.active, snap.shadow }) |maybe| if (maybe) |p| {
+        var installed: std.ArrayList(*Installed) = .empty;
+        defer {
+            for (installed.items) |p| p.release(r.gpa);
+            installed.deinit(r.gpa);
+        }
+        try r.collectInstalled(id, &installed);
+        for (installed.items) |p| {
             const result = try h.check(r.gpa, &p.program, set.programs, r.check_options);
             if (!result.ok()) {
                 report.fromCheck(h, result, @ptrCast(set.names), "installed policy");
                 report.status = .rule_conflict;
                 return report;
             }
-        };
+        }
         r.acquire();
         const slot = &r.slots[@backingInt(id)];
         const previous = slot.rules;
@@ -535,6 +786,52 @@ pub const Registry = struct {
         if (previous) |p| p.release(r.gpa);
         report.setMessage("set {d} project rules for {s}", .{ defs.len, hooks.definition(id).name });
         return report;
+    }
+
+    /// References to every policy installed for `id`, at any scope.
+    fn collectInstalled(r: *Registry, id: hooks.Id, out: *std.ArrayList(*Installed)) Allocator.Error!void {
+        r.acquire();
+        defer r.lock.unlock();
+        try out.ensureUnusedCapacity(r.gpa, 2 + 2 * r.scoped.items.len);
+        const cluster = r.slots[@backingInt(id)];
+        for ([_]?*Installed{ cluster.active, cluster.shadow }) |maybe| if (maybe) |p| {
+            _ = p.refs.fetchAdd(1, .monotonic);
+            out.appendAssumeCapacity(p);
+        };
+        for (r.scoped.items) |slot| if (slot.id == id) {
+            for ([_]?*Installed{ slot.active, slot.shadow }) |maybe| if (maybe) |p| {
+                _ = p.refs.fetchAdd(1, .monotonic);
+                out.appendAssumeCapacity(p);
+            };
+        };
+    }
+
+    /// Table, agent and extension installations of `id`, operators' first.
+    /// Strings are copied into `arena`.
+    pub fn scopedInfo(r: *Registry, arena: Allocator, id: hooks.Id) Allocator.Error![]ScopedInfo {
+        var out: std.ArrayList(ScopedInfo) = .empty;
+        r.acquire();
+        defer r.lock.unlock();
+        for ([_]Origin{ .operator, .extension }) |origin| for (r.scoped.items) |slot| {
+            if (slot.id != id or slot.origin != origin or slot.empty()) continue;
+            try out.append(arena, .{
+                .scope = .{
+                    .kind = slot.kind,
+                    .name = try arena.dupe(u8, slot.name()),
+                    .origin = slot.origin,
+                    .extension = try arena.dupe(u8, slot.extension()),
+                },
+                .active = try copyInfo(arena, slot.active),
+                .shadow = try copyInfo(arena, slot.shadow),
+                .counters = slot.counters.snapshot(),
+            });
+        };
+        return out.items;
+    }
+
+    fn copyInfo(a: Allocator, p: ?*Installed) Allocator.Error!?PolicyInfo {
+        const installed = p orelse return null;
+        return .{ .name = try a.dupe(u8, installed.name), .source = try a.dupe(u8, installed.program.source) };
     }
 
     /// Describes one hook. Strings are copied into `arena`.
@@ -697,4 +994,102 @@ test "shadow-only hooks refuse active policies and count shadow disagreements" {
     try testing.expectEqual(@as(u64, 1), c.shadow_disagreements);
     try testing.expectEqual(@as(u64, 0), c.shadow_violations);
     try testing.expectEqual(@as(u64, 0), c.policy_decisions);
+}
+
+test "scoped policies resolve agent before table before cluster, operator before extension" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const T = hooks.CompactionTarget.T;
+    const id = hooks.Id.agent_compaction_target;
+    const in = T.encode(.{ .utilization_pct = 95, .growth_pct = 50, .messages_since_compaction = 5, .compactable_units = 3 });
+    const at = struct {
+        fn src(comptime target: []const u8) []const u8 {
+            return "if s.utilization_pct >= 90 and s.messages_since_compaction >= 2 then " ++ target ++ " else 100";
+        }
+    }.src;
+
+    // Scopes the hook does not offer, and malformed names, are refused.
+    try testing.expectEqual(Status.unsupported_scope, (try r.installIn(.{ .kind = .table, .name = "docs" }, id, .active, "t", at("60"))).status);
+    try testing.expectEqual(Status.unsupported_scope, (try r.installIn(.{ .kind = .agent }, id, .active, "t", at("60"))).status);
+    try testing.expectEqual(Status.unsupported_scope, (try r.installIn(.{ .origin = .extension }, id, .active, "t", at("60"))).status);
+    // Scoped installs are checked like cluster ones.
+    try testing.expectEqual(Status.violated, (try r.installIn(.{ .kind = .agent, .name = "research" }, id, .active, "t", "if s.messages_since_compaction >= 2 then 30 else 100")).status);
+
+    try testing.expect((try r.installIn(.{ .origin = .extension, .extension = "ext-b" }, id, .active, "ext-b", at("80"))).ok());
+    try testing.expect((try r.installIn(.{ .origin = .extension, .extension = "ext-a" }, id, .active, "ext-a", at("75"))).ok());
+    try testing.expect(r.configured(id));
+    // Among extensions at one scope, the first name wins.
+    try testing.expectEqual(@as(i64, 75), r.decide(id, &in, null).value);
+    // An operator policy beats extensions at the same scope.
+    try testing.expect((try r.install(id, .active, "cluster", at("70"))).ok());
+    try testing.expectEqual(@as(i64, 70), r.decide(id, &in, null).value);
+
+    const research = Scope{ .kind = .agent, .name = "research" };
+    const retrieval = Scope{ .kind = .agent, .name = "retrieval" };
+    try testing.expect((try r.installIn(research, id, .active, "research", at("65"))).ok());
+    try testing.expect((try r.installIn(retrieval, id, .active, "retrieval", at("60"))).ok());
+    try testing.expect((try r.installIn(.{ .kind = .agent, .name = "retrieval", .origin = .extension, .extension = "ext-a" }, id, .active, "x", at("55"))).ok());
+
+    // The innermost agent wins; operator before extension.
+    try testing.expectEqual(@as(i64, 70), r.decideIn(id, &in, null, .{ .agents = &.{"query_builder"} }).value);
+    try testing.expectEqual(@as(i64, 65), r.decideIn(id, &in, null, .{ .agents = &.{"research"} }).value);
+    try testing.expectEqual(@as(i64, 60), r.decideIn(id, &in, null, .{ .agents = &.{ "retrieval", "research" } }).value);
+    try testing.expectEqual(@as(i64, 65), r.decideIn(id, &in, null, .{ .agents = &.{ "query_builder", "research" } }).value);
+    try testing.expect(r.uninstallIn(retrieval, id, .active));
+    try testing.expect(!r.uninstallIn(retrieval, id, .active));
+    try testing.expectEqual(@as(i64, 55), r.decideIn(id, &in, null, .{ .agents = &.{ "retrieval", "research" } }).value);
+
+    // A scoped decision counts against the scoped installation.
+    const before = r.hook(id).counters.snapshot().decisions;
+    _ = r.decideIn(id, &in, null, .{ .agents = &.{"research"} });
+    try testing.expectEqual(before, r.hook(id).counters.snapshot().decisions);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const listed = try r.scopedInfo(arena.allocator(), id);
+    try testing.expectEqual(@as(usize, 4), listed.len);
+    try testing.expectEqual(Origin.operator, listed[0].scope.origin);
+    try testing.expectEqualStrings("research", listed[0].scope.name);
+    try testing.expect(listed[0].counters.decisions >= 2);
+    try testing.expectEqual(Origin.extension, listed[3].scope.origin);
+
+    // Project rules cover scoped installations too.
+    const conflict = try r.setRules(id, &.{.{ .name = "floor_62", .source = "out >= 62" }});
+    try testing.expectEqual(Status.rule_conflict, conflict.status);
+}
+
+test "scoped shadow policies resolve independently of the active policy and promote in place" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const T = hooks.SplitShard.T;
+    const id = hooks.Id.storage_split_shard;
+    const docs = Scope{ .kind = .table, .name = "docs" };
+    const eager = "if s.size_pct > 80 and s.shards_left > 0 then split else keep";
+    try testing.expectEqual(Status.shadow_only, (try r.installIn(docs, id, .active, "eager", eager)).status);
+    try testing.expect((try r.installIn(docs, id, .shadow, "eager", eager)).ok());
+    try testing.expectEqual(Registry.Promotion.shadow_only, r.promoteIn(docs, id));
+    try testing.expect(r.configured(id));
+
+    const near = T.encode(.{ .size_pct = 90, .shards = 2, .shards_left = 6, .kdocs = 10 });
+    r.observeIn(id, &near, .{ .table = "logs" });
+    try testing.expectEqual(@as(u64, 0), r.hook(id).counters.snapshot().shadow_evaluations);
+    r.observeIn(id, &near, .{ .table = "docs" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const listed = try r.scopedInfo(arena.allocator(), id);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqual(@as(u64, 1), listed[0].counters.shadow_disagreements);
+
+    // Promotion moves a scoped shadow to the scoped active slot.
+    const ct = hooks.Id.agent_compaction_target;
+    const research = Scope{ .kind = .agent, .name = "research" };
+    try testing.expect((try r.installIn(research, ct, .shadow, "s", "if s.utilization_pct >= 90 and s.messages_since_compaction >= 2 then 60 else 100")).ok());
+    const in = hooks.CompactionTarget.T.encode(.{ .utilization_pct = 95, .growth_pct = 50, .messages_since_compaction = 5, .compactable_units = 3 });
+    try testing.expectEqual(@as(i64, 100), r.decideIn(ct, &in, null, .{ .agents = &.{"research"} }).value);
+    try testing.expectEqual(Registry.Promotion.promoted, r.promoteIn(research, ct));
+    try testing.expectEqual(Registry.Promotion.no_shadow, r.promoteIn(research, ct));
+    try testing.expectEqual(@as(i64, 60), r.decideIn(ct, &in, null, .{ .agents = &.{"research"} }).value);
+    try testing.expectEqual(@as(i64, 100), r.decide(ct, &in, null).value);
+    try testing.expect(r.uninstallIn(research, ct, .active));
+    try testing.expect(!r.configured(ct));
 }

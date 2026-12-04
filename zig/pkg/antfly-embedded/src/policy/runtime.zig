@@ -47,6 +47,16 @@ pub const Definition = struct {
     /// mechanism keeps deciding and the shadow policy's disagreements are
     /// counted. Storage hooks start here until their mechanisms consult them.
     shadow_only: bool = false,
+    /// Narrower scopes a policy may be installed at, besides the cluster.
+    /// A scope is offered only where the mechanism knows it at decision time.
+    scopes: Scopes = .{},
+};
+
+pub const Scopes = struct {
+    /// Per table: the mechanism decides for one table.
+    table: bool = false,
+    /// Per agent kind (retrieval, research, ...): the hook runs inside an agent.
+    agent: bool = false,
 };
 
 pub const Source = enum(u8) {
@@ -194,32 +204,37 @@ pub const Hook = struct {
     /// default decides when the policy breaks one. `shadow` is evaluated for
     /// comparison only.
     pub fn decide(h: *Hook, input: []const Value, active: ?*const Program, shadow: ?*const Program, extra: []const Program) Decision {
-        Counters.bump(&h.counters.decisions);
+        return h.decideCounting(&h.counters, input, active, shadow, extra);
+    }
+
+    /// Like `decide`, counting into `counters` (a scoped policy's own).
+    pub fn decideCounting(h: *Hook, counters: *Counters, input: []const Value, active: ?*const Program, shadow: ?*const Program, extra: []const Program) Decision {
+        Counters.bump(&counters.decisions);
         var decision: Decision = undefined;
         decided: {
             if (active) |p| {
                 std.debug.assert(p.schema == h.def.schema);
                 const v = p.eval(input, 0);
                 if (h.satisfies(input, v, extra)) {
-                    Counters.bump(&h.counters.policy_decisions);
+                    Counters.bump(&counters.policy_decisions);
                     decision = .{ .value = v, .source = .policy };
                     break :decided;
                 }
-                Counters.bump(&h.counters.violations);
+                Counters.bump(&counters.violations);
                 decision = .{ .value = h.default.eval(input, 0), .source = .fallback_violation };
             } else {
                 decision = .{ .value = h.default.eval(input, 0), .source = .default };
             }
             // The default is checked when the hook is defined; a runtime
             // violation is a checker or definition bug worth counting.
-            if (!h.satisfies(input, decision.value, extra)) Counters.bump(&h.counters.default_violations);
+            if (!h.satisfies(input, decision.value, extra)) Counters.bump(&counters.default_violations);
         }
         if (shadow) |p| {
             std.debug.assert(p.schema == h.def.schema);
-            Counters.bump(&h.counters.shadow_evaluations);
+            Counters.bump(&counters.shadow_evaluations);
             const v = p.eval(input, 0);
-            if (!h.satisfies(input, v, extra)) Counters.bump(&h.counters.shadow_violations);
-            if (v != decision.value) Counters.bump(&h.counters.shadow_disagreements);
+            if (!h.satisfies(input, v, extra)) Counters.bump(&counters.shadow_violations);
+            if (v != decision.value) Counters.bump(&counters.shadow_disagreements);
         }
         return decision;
     }

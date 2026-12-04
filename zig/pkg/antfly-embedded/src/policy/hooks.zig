@@ -55,6 +55,7 @@ pub const CompactionTarget = struct {
     pub const T = Typed(Input, i64, .{ 25, 100 });
     pub const definition: Definition = .{
         .name = "agent.compaction_target",
+        .scopes = .{ .agent = true },
         .description = "Percentage of target_input_tokens to compact down to before a model call (25-100). 100 keeps the default: compact only when over the target.",
         .schema = &T.schema,
         .default_policy = "100",
@@ -106,6 +107,7 @@ pub const ContextUnitAction = struct {
     pub const T = Typed(Input, UnitAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "agent.unit_action",
+        .scopes = .{ .agent = true },
         .description = "Whether to reduce (summarize or drop) or keep one eligible exchange while the prompt is above its goal.",
         .schema = &T.schema,
         .default_policy = "reduce",
@@ -144,6 +146,7 @@ pub const ToolOutput = struct {
     pub const T = Typed(Input, i64, .{ 10, 100 });
     pub const definition: Definition = .{
         .name = "agent.tool_output",
+        .scopes = .{ .agent = true },
         .description = "Percentage of the remaining tool context (10-100) one tool result may use; the result is shrunk to fit, keeping at least one hit.",
         .schema = &T.schema,
         .default_policy = "100",
@@ -183,6 +186,7 @@ pub const StopCheck = struct {
     pub const T = Typed(Input, StopAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "agent.stop_check",
+        .scopes = .{ .agent = true },
         .description = "Whether the model-directed retrieval loop proceeds to another model round or stops with the evidence it has.",
         .schema = &T.schema,
         .default_policy = "proceed",
@@ -218,6 +222,7 @@ pub const ModelTier = struct {
     pub const T = Typed(Input, i64, .{ 0, 7 });
     pub const definition: Definition = .{
         .name = "agent.model_tier",
+        .scopes = .{ .agent = true },
         .description = "Index of the first chain link to try for an agent model call (0-7); earlier links are skipped.",
         .schema = &T.schema,
         .default_policy = "0",
@@ -256,6 +261,7 @@ pub const ResearchShare = struct {
     pub const T = Typed(Input, i64, .{ 25, 100 });
     pub const definition: Definition = .{
         .name = "research.allocate_budget",
+        .scopes = .{ .agent = true },
         .description = "Percentage (25-100) of the equal per-researcher share of remaining model calls each researcher gets this round.",
         .schema = &T.schema,
         .default_policy = "100",
@@ -298,6 +304,7 @@ pub const VerifyFocus = struct {
     pub const T = Typed(Input, VerifyAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "research.verify_focus",
+        .scopes = .{ .agent = true },
         .description = "Whether the verifier checks one report section.",
         .schema = &T.schema,
         .default_policy = "verify",
@@ -340,6 +347,7 @@ pub const SplitShard = struct {
     pub const T = Typed(Input, SplitAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "storage.split_shard",
+        .scopes = .{ .table = true },
         .description = "Whether the shard reconciler splits a shard that passed its safety checks. Shadow only.",
         .schema = &T.schema,
         .default_policy = "if s.size_pct > 100 and s.shards_left > 0 then split else keep",
@@ -423,6 +431,7 @@ pub const MergeShards = struct {
     pub const T = Typed(Input, MergeAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "storage.merge_shards",
+        .scopes = .{ .table = true },
         .description = "Whether the shard reconciler merges two adjacent shards that passed its safety checks. Shadow only.",
         .schema = &T.schema,
         .default_policy = "if s.small_pct < 100 and s.combined_pct < 100 then merge else keep",
@@ -585,6 +594,7 @@ pub const LakeMaintenance = struct {
 
     pub const definition: Definition = .{
         .name = "storage.lake_maintenance",
+        .scopes = .{ .table = true },
         .description = "Whether scheduled lake maintenance runs a stage now. Shadow only.",
         .schema = &T.schema,
         .default_policy = "run",
