@@ -142,9 +142,9 @@ const OpaqueApiHttpServer = struct {
 
     /// Records a mechanism's decision input against the API kernel's policy
     /// registry; installed shadow policies count their disagreements.
-    pub fn observePolicy(self: *const OpaqueApiHttpServer, hook: u8, inputs: []const i64) void {
+    pub fn observePolicy(self: *const OpaqueApiHttpServer, hook: u8, inputs: []const i64, table: []const u8) void {
         if (!abi.validFunctionTable(self.functions, abi.Capability.policy_hooks)) return;
-        const value: abi.PolicyObservation = .{ .hook = hook, .inputs = inputs };
+        const value: abi.PolicyObservation = .{ .hook = hook, .inputs = inputs, .table = table };
         callFallible(abi.PolicyObservation, void, self.functions.policy_observe, self.opaque_handle, &value, null) catch {};
     }
 

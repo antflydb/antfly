@@ -33,6 +33,13 @@ pub const PromotePolicyPathParams = struct {
     hook: []const u8,
 };
 
+pub const PromotePolicyParams = struct {
+    /// Install, remove or promote the policy for this table only. Offered by hooks whose `scopes` include `table`. Not combined with `agent`.
+    table: ?[]const u8 = null,
+    /// Install, remove or promote the policy for this agent kind only (`retrieval`, `research`, `query_builder` or `policy_optimizer`). Offered by hooks whose `scopes` include `agent`. Not combined with `table`.
+    agent: ?[]const u8 = null,
+};
+
 /// Replace a hook's project rules
 pub const SetPolicyRulesPathParams = struct {
     /// Hook name, for example `agent.compaction_target`.
@@ -52,6 +59,13 @@ pub const InstallPolicyPathParams = struct {
     mode: []const u8,
 };
 
+pub const InstallPolicyParams = struct {
+    /// Install, remove or promote the policy for this table only. Offered by hooks whose `scopes` include `table`. Not combined with `agent`.
+    table: ?[]const u8 = null,
+    /// Install, remove or promote the policy for this agent kind only (`retrieval`, `research`, `query_builder` or `policy_optimizer`). Offered by hooks whose `scopes` include `agent`. Not combined with `table`.
+    agent: ?[]const u8 = null,
+};
+
 /// Parse the JSON request body for installPolicy.
 pub fn parseInstallPolicyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.PolicySource) {
     return std.json.parseFromSlice(types.PolicySource, allocator, body, .{ .ignore_unknown_fields = true });
@@ -63,6 +77,13 @@ pub const UninstallPolicyPathParams = struct {
     hook: []const u8,
     /// `active` decides; `shadow` is evaluated next to the active policy and only counted.
     mode: []const u8,
+};
+
+pub const UninstallPolicyParams = struct {
+    /// Install, remove or promote the policy for this table only. Offered by hooks whose `scopes` include `table`. Not combined with `agent`.
+    table: ?[]const u8 = null,
+    /// Install, remove or promote the policy for this agent kind only (`retrieval`, `research`, `query_builder` or `policy_optimizer`). Offered by hooks whose `scopes` include `agent`. Not combined with `table`.
+    agent: ?[]const u8 = null,
 };
 
 /// Parse the JSON request body for optimizePolicies.
@@ -422,7 +443,11 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// POST /policies/hooks/{hook}/promote
         fn promotePolicy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
-            return impl.promotePolicy(ctx, hook);
+            const query_params = PromotePolicyParams{
+                .table = try ctx.queryDecoded("table"),
+                .agent = try ctx.queryDecoded("agent"),
+            };
+            return impl.promotePolicy(ctx, hook, query_params);
         }
 
         /// Replace a hook's project rules
@@ -437,7 +462,11 @@ pub fn ServerRouter(comptime Impl: type) type {
         fn installPolicy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
             const mode = ctx.param("mode") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: mode" });
-            return impl.installPolicy(ctx, hook, mode);
+            const query_params = InstallPolicyParams{
+                .table = try ctx.queryDecoded("table"),
+                .agent = try ctx.queryDecoded("agent"),
+            };
+            return impl.installPolicy(ctx, hook, mode, query_params);
         }
 
         /// Remove an installed policy; the hook falls back to its default
@@ -445,7 +474,11 @@ pub fn ServerRouter(comptime Impl: type) type {
         fn uninstallPolicy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
             const mode = ctx.param("mode") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: mode" });
-            return impl.uninstallPolicy(ctx, hook, mode);
+            const query_params = UninstallPolicyParams{
+                .table = try ctx.queryDecoded("table"),
+                .agent = try ctx.queryDecoded("agent"),
+            };
+            return impl.uninstallPolicy(ctx, hook, mode, query_params);
         }
 
         /// Run the policy optimizer agent
@@ -666,10 +699,10 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn startStorageVacuum(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn listPolicyHooks(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn checkPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
-//   fn promotePolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
+//   fn promotePolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, params: PromotePolicyParams) !httpx.Response
 //   fn setPolicyRules(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
-//   fn installPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8) !httpx.Response
-//   fn uninstallPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8) !httpx.Response
+//   fn installPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8, params: InstallPolicyParams) !httpx.Response
+//   fn uninstallPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8, params: UninstallPolicyParams) !httpx.Response
 //   fn optimizePolicies(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn beginHABaseBackup(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn activateHASeededSlot(self: *Impl, ctx: *httpx.Context) !httpx.Response

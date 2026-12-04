@@ -20187,15 +20187,7 @@ pub const HBCIndex = struct {
     /// for shadow evaluation. The search keeps its width.
     fn observeSearchWidthPolicy(self: *HBCIndex, req: SearchRequest) void {
         if (!policy_observer.wanted(.storage_hbc_search_width) or vectorindex_search_types.requiresExhaustiveCoverage(req)) return;
-        const filtered = req.filter_prefix.len != 0 or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
-            req.distance_over != null or req.distance_under != null or req.key_predicate != null;
-        const input = policy_hooks.HbcSearchWidth.input(
-            req.search_width orelse self.config.search_width,
-            req.search_width != null or req.search_effort != null,
-            req.k,
-            self.publishedActiveCount(),
-            filtered,
-        );
+        const input = policy_hooks.HbcSearchWidth.fromRequest(req, self.config.search_width, self.publishedActiveCount());
         policy_observer.observe(.storage_hbc_search_width, &policy_hooks.HbcSearchWidth.T.encode(input));
     }
 

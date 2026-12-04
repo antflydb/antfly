@@ -1,6 +1,6 @@
 # Policy Hooks
 
-Status: implemented, cluster scope only. [Implementation status](#implementation-status) says what exists and where it
+Status: implemented. [Implementation status](#implementation-status) says what exists and where it
 differs from the proposal below; where they disagree, that section describes the code.
 
 Antfly makes many tuning decisions with fixed heuristics: when an agent compacts its context, how a research run
@@ -75,7 +75,9 @@ status the table APIs already report. All of it is per node.
 
 **API** (admin listener, storage-maintenance permission): `GET`/`DELETE /admin/v1/stats/queries`,
 `GET /admin/v1/policies/hooks`, and under `/admin/v1/policies/hooks/{hook}/`: `POST check`,
-`PUT`/`DELETE active|shadow`, `POST promote`, `PUT rules`. Policy counters are exported as
+`PUT`/`DELETE active|shadow`, `POST promote`, `PUT rules`. The install, remove and promote operations take a
+`table` or an `agent` query parameter to act at that scope (see [Scopes](#scopes)); the hook listing reports each
+hook's `scopes` and its `scoped` installations with their own counters. Policy counters are exported as
 `antfly_policy_{decisions,active_decisions,violations,default_violations,shadow_evaluations,shadow_disagreements,shadow_violations}_total{hook}`.
 
 **Optimizer agent** (`api/policy_optimizer.zig`, `POST /admin/v1/policies/optimize`). Without a chain it only
@@ -86,8 +88,8 @@ model one repair round with the checker's counterexample; and installs proven pr
 with no shadow experiment. It never installs or promotes an active policy, and it never runs SQL itself, so it
 reads no table data with its own authority.
 
-**Replication** (`api/policy_store.zig`). Policies are cluster-scoped. Each hook's active policy, shadow
-policy and rules are one JSON row `policies/<hook>` in the metadata group's replicated job-state store. Only the
+**Replication** (`api/policy_store.zig`). Each hook's active policy, shadow policy, rules and operator table and
+agent policies (`scoped`, at most 256 per hook) are one JSON row `policies/<hook>` in the metadata group's replicated job-state store. Only the
 metadata leader accepts a change (others return 503 with the not-leader header): it applies the change locally,
 writes the row with compare-and-swap against the row it last applied, and reverts on a lost race (409, "retry").
 A new leader loads every row before serving. Every metadata node re-reads the rows from its local replica once a
@@ -95,7 +97,32 @@ second and replays changed ones into its registry, re-running the checker; a row
 the node's hook version (after an upgrade changed a hook) is not installed and is reported as the hook's
 `replication_error`, which is how hook version changes are rechecked. Counters stay per node. API servers on
 data-only processes do not receive replicated policies, so storage and agent hooks there run their defaults.
-Table and agent scopes and the extension `policy` object kind are not implemented.
+Extension policies are not in the row; see below.
+
+<a id="scopes"></a>**Scopes** (`policy/registry.zig`). Besides the cluster-wide pair, a hook may hold an active
+and a shadow policy per table and per agent kind, from an operator or from an extension. Each hook says which
+scopes it takes (`Definition.scopes`): the agent and research hooks take agent policies (`retrieval`, `research`,
+`query_builder`, `policy_optimizer`); `storage.split_shard`, `storage.merge_shards` and `storage.lake_maintenance`
+take table policies. `storage.materialize`, `storage.l0_compaction` and `storage.hbc_search_width` run inside the
+storage engine without a table name and stay cluster-only. A mechanism passes what it knows as a `Context`:
+agents pass their ledger chain, innermost first (a retrieval run inside a research run is `retrieval`, then
+`research`); the reconciler passes the table through the observation ABI; the lake scheduler passes its table.
+The decision uses the most specific matching installation, the innermost agent first, then the table, then the
+cluster; at each level an operator policy before an extension's, and among extensions the first by name. Active
+and shadow resolve independently, so a table shadow experiment runs next to the cluster's active policy. A
+scoped installation keeps its own counters, which count the decisions it shadowed or made. Project rules stay per
+hook and bind every installation at every scope. The registry holds at most 1,024 scoped installations.
+
+**Extension policies** (`extensions/policy_member.zig`, `api/extension_policies.zig`). A package may declare
+objects of kind `policy` whose `config_json` is `{"hook", "mode", "source", "agent"?}` (`mode` defaults to
+`shadow`). Installing the extension resolves the scope (cluster, or the extension's table, or the named agent
+with a cluster install), refuses active policies on shadow-only hooks, and runs the checker against the built-in
+rules; a refusal fails the install with 400. The members replicate with the extension catalog, so nothing else
+is written: every API server reconciles its registry with the `policy` members of its cached catalog snapshot on
+its maintenance tick (every 5 seconds at most), installing them with extension origin under the name
+`<extension>/<object>` and removing those of dropped or updated extensions. Project rules are checked again then;
+a policy they refuse is logged and not retried until the rules or the extension change. Because the catalog
+reaches every node, including data-only processes, extension policies do too.
 
 **Checker tests** (`policy/property_tests.zig`). Random policies drawn from every hook's schema and every
 single-token mutant of every default policy (swapped comparison or connective, a literal moved by one, another
@@ -104,7 +131,10 @@ every rule on 2,000 sampled and boundary inputs, and a counterexample really vio
 interleaves random installs, promotions, uninstalls and decisions and requires that no decision breaks a rule
 and no fallback or default violation is ever counted.
 
-**Not done.** Table and agent policy scopes, and the extension `policy` object kind.
+**Test coverage.** The registry, replication, admin API, agent chain, extension resolution and sync, and the
+lake scheduler's observation have unit tests. The HBC adapter's call site and the algebraic index's call site
+are covered through the pure input builders they call (`HbcSearchWidth.fromRequest`, `materializeHookInput`);
+the suites that build a real dense or algebraic index need more memory than a development container has.
 
 ## Background
 
@@ -340,8 +370,8 @@ scope; the simulation harnesses are the better use of verification effort.
 
 ### Storage and Raft
 
-- Policies and project rules are metadata, replicated through Raft. A `policy` object kind next to
-  `maintenance_task` and `auth_policy` in `zig/pkg/antfly/src/extensions/mod.zig` lets extensions ship policies.
+- Policies and project rules are metadata, replicated through Raft. A `policy` object kind in
+  `zig/pkg/antfly/src/extensions/mod.zig` lets extensions ship policies.
 - Storage hooks that drive reconciliation or background mutation are evaluated only by the active Raft leader, in
   line with the ownership rule in `CLAUDE.md`. Changing the installed policy does not change ownership.
 - Policies are pure functions of their input, so the Zig simulation harnesses can replay decisions. Agent hooks

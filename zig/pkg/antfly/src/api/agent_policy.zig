@@ -22,6 +22,34 @@ const std = @import("std");
 const api = @import("antfly_metadata_openapi");
 const policy = @import("antfly_local_sources").policy;
 const preparation = @import("antfly_generating").context_management.preparation;
+const agent_usage = @import("agent_usage.zig");
+
+/// What a mechanism knows about a decision, for table and agent policies.
+pub const Context = policy.registry.Context;
+
+/// The agent kinds a ledger chain runs under, innermost first, as table
+/// and agent policies match them.
+pub const Agents = struct {
+    names: [max][]const u8 = undefined,
+    len: usize = 0,
+
+    const max = 8;
+
+    pub fn of(ledger: ?*const agent_usage.Ledger) Agents {
+        var out: Agents = .{};
+        var next = ledger;
+        while (next) |l| : (next = l.parent) {
+            if (out.len == max) break;
+            out.names[out.len] = @tagName(l.agent);
+            out.len += 1;
+        }
+        return out;
+    }
+
+    pub fn context(self: *const Agents) Context {
+        return .{ .agents = self.names[0..self.len] };
+    }
+};
 
 pub const Registry = policy.Registry;
 pub const Report = policy.registry.Report;
@@ -58,11 +86,16 @@ pub fn registry() error{OutOfMemory}!*Registry {
 /// Shadow-evaluates a mechanism's report for `hook`. Unknown hooks and inputs
 /// of the wrong arity are ignored: reports cross archive boundaries.
 pub fn observe(hook: u8, inputs: []const i64) void {
+    observeIn(hook, inputs, .{});
+}
+
+/// Like `observe`, with table and agent policies that match `ctx`.
+pub fn observeIn(hook: u8, inputs: []const i64, ctx: Context) void {
     if (hook >= hooks.count) return;
     const id: hooks.Id = @fromBackingInt(@intCast(hook));
     const reg = registry() catch return;
     if (inputs.len != reg.hook(id).def.schema.fields.len) return;
-    reg.observe(id, inputs);
+    reg.observeIn(id, inputs, ctx);
 }
 
 const storage_observer: policy.observer.Observer = .{ .configured = configuredForStorage, .observe = observeFromStorage };
@@ -85,12 +118,13 @@ fn OutputOf(comptime H: type) type {
 
 /// Decides with the installed policy for hook `H` (one of `hooks.*`), or
 /// returns null when none is installed so the mechanism keeps its own
-/// default path untouched.
-pub fn installed(comptime H: type, id: hooks.Id, input: H.Input) ?OutputOf(H) {
+/// default path untouched. Table and agent policies that match `ctx` take
+/// precedence over cluster ones.
+pub fn installed(comptime H: type, id: hooks.Id, input: H.Input, ctx: Context) ?OutputOf(H) {
     const reg = registry() catch return null;
     if (!reg.configured(id)) return null;
     const encoded = H.T.encode(input);
-    return H.T.decode(reg.decide(id, &encoded, null).value);
+    return H.T.decode(reg.decideIn(id, &encoded, null, ctx).value);
 }
 
 /// Clamps a count into a policy input's u32 range.
@@ -110,6 +144,8 @@ pub fn pctOf(part: anytype, whole: anytype) u32 {
 /// request-scoped policies it decided with; call `deinit` afterwards.
 pub const ContextHooks = struct {
     reg: *Registry,
+    /// Agent kinds preparing the context, for agent policies. Borrowed.
+    ctx: Context = .{},
     target: ?policy.registry.Checked = null,
     unit: ?policy.registry.Checked = null,
     /// The failed check for an invalid request policy.
@@ -117,9 +153,9 @@ pub const ContextHooks = struct {
 
     /// Returns null when no request policy is given and no policy is
     /// installed, so the default path is unchanged.
-    pub fn init(config: api.AgentContextManagement, out: *ContextHooks) error{ OutOfMemory, InvalidContextPolicy }!bool {
+    pub fn init(config: api.AgentContextManagement, ctx: Context, out: *ContextHooks) error{ OutOfMemory, InvalidContextPolicy }!bool {
         const reg = try registry();
-        out.* = .{ .reg = reg };
+        out.* = .{ .reg = reg, .ctx = ctx };
         const requested = config.policies orelse api.AgentContextPolicies{};
         errdefer out.deinit();
         if (requested.compaction_target) |source| {
@@ -152,7 +188,7 @@ pub const ContextHooks = struct {
             .messages_since_compaction = input.messages_since_compaction,
             .compactable_units = input.compactable_units,
         });
-        const d = self.reg.decide(.agent_compaction_target, &encoded, if (self.target) |c| c.program() else null);
+        const d = self.reg.decideIn(.agent_compaction_target, &encoded, if (self.target) |c| c.program() else null, self.ctx);
         return @intCast(std.math.clamp(d.value, 25, 100));
     }
 
@@ -170,7 +206,7 @@ pub const ContextHooks = struct {
                 .has_tool_results = input.has_tool_results,
             },
         });
-        const d = self.reg.decide(.agent_unit_action, &encoded, if (self.unit) |c| c.program() else null);
+        const d = self.reg.decideIn(.agent_unit_action, &encoded, if (self.unit) |c| c.program() else null, self.ctx);
         return switch (T.decode(d.value)) {
             .reduce => .reduce,
             .skip => .skip,
@@ -206,7 +242,7 @@ pub fn appendMetrics(writer: *std.Io.Writer) !void {
 
 test "agent policy context hooks are inert without policies" {
     var h: ContextHooks = undefined;
-    try std.testing.expect(!try ContextHooks.init(.{ .context_window_tokens = 1000 }, &h));
+    try std.testing.expect(!try ContextHooks.init(.{ .context_window_tokens = 1000 }, .{}, &h));
     h.deinit();
 }
 
@@ -216,7 +252,7 @@ test "agent policy context hooks check request policies once and decide with the
         .compaction_target = "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100",
         .unit_action = "if unit.age == 0 and unit.has_tool_results then skip else reduce",
     } };
-    try std.testing.expect(try ContextHooks.init(config, &h));
+    try std.testing.expect(try ContextHooks.init(config, .{}, &h));
     defer h.deinit();
     const hv = h.hooksValue();
     try std.testing.expectEqual(@as(u32, 60), hv.target_pct_fn.?(hv.ptr, .{ .utilization_pct = 90, .growth_pct = 1000, .messages_since_compaction = 4, .compactable_units = 2 }));
@@ -226,18 +262,31 @@ test "agent policy context hooks check request policies once and decide with the
     var bad: ContextHooks = undefined;
     try std.testing.expectError(error.InvalidContextPolicy, ContextHooks.init(.{ .context_window_tokens = 1000, .policies = .{
         .compaction_target = "if s.messages_since_compaction >= 2 then 30 else 100",
-    } }, &bad));
+    } }, .{}, &bad));
     try std.testing.expectEqualStrings("no_thrashing", bad.report.rule().?);
 }
 
 test "agent policy installed hooks decide only when installed" {
     const reg = try registry();
     const input: hooks.StopCheck.Input = .{ .round = 3, .rounds_left = 2, .searches = 2, .hits = 5, .new_hits = 0, .spend_room_pct = 100 };
-    try std.testing.expect(installed(hooks.StopCheck, .agent_stop_check, input) == null);
+    try std.testing.expect(installed(hooks.StopCheck, .agent_stop_check, input, .{}) == null);
     const report = try reg.install(.agent_stop_check, .active, "stall", "if s.searches > 0 and s.new_hits == 0 then stop else proceed");
     try std.testing.expect(report.ok());
     defer _ = reg.uninstall(.agent_stop_check, .active);
-    try std.testing.expectEqual(hooks.StopAction.stop, installed(hooks.StopCheck, .agent_stop_check, input).?);
+    try std.testing.expectEqual(hooks.StopAction.stop, installed(hooks.StopCheck, .agent_stop_check, input, .{}).?);
+
+    // A research policy applies to a retrieval run inside a research run.
+    const research: policy.registry.Scope = .{ .kind = .agent, .name = "research" };
+    try std.testing.expect((try reg.installIn(research, .agent_stop_check, .active, "patient", "if s.searches > 0 and s.round >= 5 and s.new_hits == 0 then stop else proceed")).ok());
+    defer _ = reg.uninstallIn(research, .agent_stop_check, .active);
+    var parent: agent_usage.Ledger = .{ .agent = .research };
+    var child: agent_usage.Ledger = .{ .agent = .retrieval, .parent = &parent };
+    const agents = Agents.of(&child);
+    try std.testing.expectEqual(@as(usize, 2), agents.len);
+    try std.testing.expectEqualStrings("retrieval", agents.names[0]);
+    try std.testing.expectEqual(hooks.StopAction.proceed, installed(hooks.StopCheck, .agent_stop_check, input, agents.context()).?);
+    const alone = Agents.of(&.{ .agent = .retrieval });
+    try std.testing.expectEqual(hooks.StopAction.stop, installed(hooks.StopCheck, .agent_stop_check, input, alone.context()).?);
     try std.testing.expectEqual(@as(u32, 50), pctOf(@as(usize, 5), @as(i64, 10)));
 }
 

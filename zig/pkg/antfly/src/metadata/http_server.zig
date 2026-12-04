@@ -3536,6 +3536,7 @@ pub const MetadataHttpServer = struct {
             error.InvalidCreateIndexRequest,
             error.InvalidTableIndexMetadata,
             error.InvalidExtensionEnrichment,
+            error.InvalidExtensionPolicy,
             error.InvalidEnrichmentConfig,
             error.ConflictingEnrichmentConfig,
             error.UnrequestedCapabilityGrant,

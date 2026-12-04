@@ -324,6 +324,7 @@ pub const PolicyCheckStatus = enum {
     unproven,
     rule_conflict,
     shadow_only,
+    unsupported_scope,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         const s = switch (self) {
@@ -333,6 +334,7 @@ pub const PolicyCheckStatus = enum {
             .unproven => "unproven",
             .rule_conflict => "rule_conflict",
             .shadow_only => "shadow_only",
+            .unsupported_scope => "unsupported_scope",
         };
         try jw.write(s);
     }
@@ -349,6 +351,7 @@ pub const PolicyCheckStatus = enum {
             .{ "unproven", .unproven },
             .{ "rule_conflict", .rule_conflict },
             .{ "shadow_only", .shadow_only },
+            .{ "unsupported_scope", .unsupported_scope },
         });
         return map.get(s) orelse error.UnexpectedToken;
     }
@@ -459,6 +462,10 @@ pub const PolicyHook = struct {
     active: ?InstalledPolicy = null,
     shadow: ?InstalledPolicy = null,
     counters: PolicyCounters,
+    /// Scopes besides `cluster` the hook accepts policies at.
+    scopes: ?[]const PolicyScopeKind = null,
+    /// Table, agent and extension installations. A decision uses the most specific installation that matches it: the innermost agent, then the table, then the cluster; at each level an operator policy before an extension's. Active and shadow resolve separately.
+    scoped: ?[]const ScopedPolicy = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -474,6 +481,8 @@ pub const PolicyHook = struct {
         .{ "active", "active", true },
         .{ "shadow", "shadow", true },
         .{ "counters", "counters", false },
+        .{ "scopes", "scopes", true },
+        .{ "scoped", "scoped", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -518,6 +527,14 @@ pub const PolicyHook = struct {
         }
         try jw.objectField("counters");
         try jw.write(self.counters);
+        if (self.scopes) |value| {
+            try jw.objectField("scopes");
+            try jw.write(value);
+        }
+        if (self.scoped) |value| {
+            try jw.objectField("scoped");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -844,6 +861,34 @@ pub const PolicyRule = struct {
     }
 };
 
+pub const PolicyScopeKind = enum {
+    cluster,
+    table,
+    agent,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .cluster => "cluster",
+            .table => "table",
+            .agent => "agent",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "cluster", .cluster },
+            .{ "table", .table },
+            .{ "agent", .agent },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
 pub const PolicySource = struct {
     /// Label for an installed policy.
     name: ?[]const u8 = null,
@@ -1120,6 +1165,64 @@ pub const ReplicationSlotCreateRequest = struct {
                 try jw.write(value);
             },
         }
+        try jw.endObject();
+    }
+};
+
+pub const ScopedPolicy = struct {
+    scope: PolicyScopeKind,
+    /// Table or agent name; absent for the cluster.
+    name: ?[]const u8 = null,
+    origin: []const u8,
+    /// The extension that ships the policy.
+    extension: ?[]const u8 = null,
+    active: ?InstalledPolicy = null,
+    shadow: ?InstalledPolicy = null,
+    counters: PolicyCounters,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "scope", "scope", false },
+        .{ "name", "name", true },
+        .{ "origin", "origin", false },
+        .{ "extension", "extension", true },
+        .{ "active", "active", true },
+        .{ "shadow", "shadow", true },
+        .{ "counters", "counters", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("scope");
+        try jw.write(self.scope);
+        if (self.name) |value| {
+            try jw.objectField("name");
+            try jw.write(value);
+        }
+        try jw.objectField("origin");
+        try jw.write(self.origin);
+        if (self.extension) |value| {
+            try jw.objectField("extension");
+            try jw.write(value);
+        }
+        if (self.active) |value| {
+            try jw.objectField("active");
+            try jw.write(value);
+        }
+        if (self.shadow) |value| {
+            try jw.objectField("shadow");
+            try jw.write(value);
+        }
+        try jw.objectField("counters");
+        try jw.write(self.counters);
         try jw.endObject();
     }
 };

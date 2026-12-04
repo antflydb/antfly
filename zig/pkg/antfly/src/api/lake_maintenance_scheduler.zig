@@ -59,11 +59,11 @@ fn backlog(result: std.json.Value) bool {
 }
 /// Reports a stage about to be planned to `storage.lake_maintenance` for
 /// shadow evaluation. The scheduler still runs it.
-fn observePolicy(state: State, now_ms: u64, interval_ms: u64) void {
+fn observePolicy(state: State, now_ms: u64, interval_ms: u64, table_name: []const u8) void {
     const agent_policy = @import("agent_policy.zig");
     const H = agent_policy.hooks.LakeMaintenance;
     const input = H.input(state.stage, now_ms, state.next_ms, interval_ms, state.failures);
-    agent_policy.observe(@backingInt(agent_policy.hooks.Id.storage_lake_maintenance), &H.T.encode(input));
+    agent_policy.observeIn(@backingInt(agent_policy.hooks.Id.storage_lake_maintenance), &H.T.encode(input), .{ .table = table_name });
 }
 
 fn beginClaim(state: *State, io: std.Io, now: u64) void {
@@ -140,7 +140,7 @@ pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local
             state.sequence = try std.math.add(u64, state.sequence, 1);
             state.next_ms = now +| policy.interval_ms;
         } else {
-            observePolicy(state, now, policy.interval_ms);
+            observePolicy(state, now, policy.interval_ms, table.name);
             const action = switch (state.stage) {
                 0 => "compact",
                 1 => "wal_gc",
@@ -279,4 +279,35 @@ test "external lake scheduler continues a vacuum backlog only after a clean boun
     try std.testing.expect(!backlog(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"complete\":true,\"remaining_snapshots\":0}", .{})));
     try std.testing.expect(!backlog(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"complete\":true,\"conflicted\":true,\"remaining_snapshots\":3}", .{})));
     try std.testing.expect(!backlog(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"complete\":true}", .{})));
+}
+
+test "external lake scheduler reports stages to storage.lake_maintenance policies for its table" {
+    const agent_policy = @import("agent_policy.zig");
+    const reg = try agent_policy.registry();
+    const id = agent_policy.hooks.Id.storage_lake_maintenance;
+    const lazy = "if s.overdue_pct < 50 then skip else run";
+    try std.testing.expect((try reg.install(id, .shadow, "lazy", lazy)).ok());
+    defer _ = reg.uninstall(id, .shadow);
+    const events: @import("antfly_local_sources").policy.registry.Scope = .{ .kind = .table, .name = "events" };
+    try std.testing.expect((try reg.installIn(events, id, .shadow, "events", "if s.overdue_pct < 10 then skip else run")).ok());
+    defer _ = reg.uninstallIn(events, id, .shadow);
+
+    const before = reg.hook(id).counters.snapshot();
+    // Due an hour ago on a four-hour interval: 25% overdue.
+    const hour = std.time.ms_per_hour;
+    const state: State = .{ .stage = 1, .next_ms = 10 * hour, .failures = 0 };
+    observePolicy(state, 11 * hour, 4 * hour, "orders");
+    const after = reg.hook(id).counters.snapshot();
+    try std.testing.expectEqual(before.shadow_evaluations + 1, after.shadow_evaluations);
+    // The cluster shadow skips where the scheduler runs.
+    try std.testing.expectEqual(before.shadow_disagreements + 1, after.shadow_disagreements);
+
+    // The events table's own shadow decides for it, and agrees.
+    observePolicy(state, 11 * hour, 4 * hour, "events");
+    try std.testing.expectEqual(after.shadow_evaluations, reg.hook(id).counters.snapshot().shadow_evaluations);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scoped = try reg.scopedInfo(arena.allocator(), id);
+    try std.testing.expectEqual(@as(u64, 1), scoped[0].counters.shadow_evaluations);
+    try std.testing.expectEqual(@as(u64, 0), scoped[0].counters.shadow_disagreements);
 }

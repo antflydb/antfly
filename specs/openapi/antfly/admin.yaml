@@ -952,6 +952,8 @@ paths:
         required: true
         description: "`active` decides; `shadow` is evaluated next to the active policy and only counted."
         schema: { $ref: "#/components/schemas/PolicyMode" }
+      - $ref: "#/components/parameters/PolicyTable"
+      - $ref: "#/components/parameters/PolicyAgent"
     put:
       tags: [policies]
       operationId: installPolicy
@@ -987,6 +989,8 @@ paths:
   /policies/hooks/{hook}/promote:
     parameters:
       - $ref: "#/components/parameters/HookName"
+      - $ref: "#/components/parameters/PolicyTable"
+      - $ref: "#/components/parameters/PolicyAgent"
     post:
       tags: [policies]
       operationId: promotePolicy
@@ -1078,6 +1082,30 @@ components:
       schema:
         type: string
         maxLength: 64
+    PolicyTable:
+      name: table
+      in: query
+      required: false
+      description: |
+        Install, remove or promote the policy for this table only. Offered by
+        hooks whose `scopes` include `table`. Not combined with `agent`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    PolicyAgent:
+      name: agent
+      in: query
+      required: false
+      description: |
+        Install, remove or promote the policy for this agent kind only
+        (`retrieval`, `research`, `query_builder` or `policy_optimizer`).
+        Offered by hooks whose `scopes` include `agent`. Not combined with
+        `table`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
   responses:
     BadRequest:
       description: Invalid admin request.
@@ -3171,7 +3199,7 @@ components:
         builtin: { type: boolean, description: Part of the hook definition; cannot be removed. }
     PolicyCheckStatus:
       type: string
-      enum: [ok, compile_error, violated, unproven, rule_conflict, shadow_only]
+      enum: [ok, compile_error, violated, unproven, rule_conflict, shadow_only, unsupported_scope]
     PolicyCheckResult:
       type: object
       required: [status, message]
@@ -3341,6 +3369,39 @@ components:
         rules:
           type: array
           items: { $ref: "#/components/schemas/PolicyRule" }
+        active: { $ref: "#/components/schemas/InstalledPolicy" }
+        shadow: { $ref: "#/components/schemas/InstalledPolicy" }
+        counters: { $ref: "#/components/schemas/PolicyCounters" }
+        scopes:
+          type: array
+          description: Scopes besides `cluster` the hook accepts policies at.
+          items: { $ref: "#/components/schemas/PolicyScopeKind" }
+        scoped:
+          type: array
+          description: |
+            Table, agent and extension installations. A decision uses the
+            most specific installation that matches it: the innermost agent,
+            then the table, then the cluster; at each level an operator
+            policy before an extension's. Active and shadow resolve
+            separately.
+          items: { $ref: "#/components/schemas/ScopedPolicy" }
+    PolicyScopeKind:
+      type: string
+      enum: [cluster, table, agent]
+    ScopedPolicy:
+      type: object
+      required: [scope, origin, counters]
+      properties:
+        scope: { $ref: "#/components/schemas/PolicyScopeKind" }
+        name:
+          type: string
+          description: Table or agent name; absent for the cluster.
+        origin:
+          type: string
+          enum: [operator, extension]
+        extension:
+          type: string
+          description: The extension that ships the policy.
         active: { $ref: "#/components/schemas/InstalledPolicy" }
         shadow: { $ref: "#/components/schemas/InstalledPolicy" }
         counters: { $ref: "#/components/schemas/PolicyCounters" }

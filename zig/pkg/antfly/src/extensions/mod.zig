@@ -19,6 +19,11 @@ const schema_mod = @import("antfly_local_sources").schema_mod;
 
 pub const wasmtime_runtime = @import("wasmtime_runtime.zig");
 pub const sql_package = @import("sql_package.zig");
+pub const policy_member = @import("policy_member.zig");
+
+test {
+    _ = policy_member;
+}
 
 pub const manifest_api_version_v1 = "extensions/v1";
 pub const package_manifest_filename = "extension.json";
@@ -136,6 +141,8 @@ pub const ExtensionObjectKind = enum {
     provider_adapter,
     connector,
     index_backend,
+    /// A policy for one hook; see `policy_member.zig`.
+    policy,
 };
 
 pub fn objectKindV1(kind: ExtensionObjectKind) bool {
@@ -150,6 +157,7 @@ pub fn objectKindV1(kind: ExtensionObjectKind) bool {
         .mcp_tool,
         .skill,
         .agent,
+        .policy,
         => true,
         else => false,
     };
@@ -1291,6 +1299,7 @@ pub fn planManifestOnlyInstallAlloc(
     }
     for (package.install.objects) |object| {
         if (!objectKindV1(object.kind)) return error.UnsupportedObjectKindForV1;
+        if (object.kind == .policy) try validatePolicyObject(alloc, extension_name, request.scope, object);
         try members.append(alloc, try memberFromObjectAlloc(alloc, extension_name, request.scope, package.install, object));
     }
     try validateUniqueExtensionMemberIdentities(members.items);
@@ -1484,6 +1493,17 @@ fn validateUniqueExtensionMemberIdentities(members: []const ExtensionMember) !vo
             }
         }
     }
+}
+
+fn validatePolicyObject(alloc: std.mem.Allocator, extension_name: []const u8, scope: ExtensionScope, object: ExtensionObjectDecl) !void {
+    if (scope.kind == .table and object.table_name.len != 0 and
+        !std.mem.eql(u8, scope.table_name, object.table_name)) return error.MemberTableOutsideScope;
+    const install_scope: policy_member.InstallScope = switch (scope.kind) {
+        .cluster => .cluster,
+        .table => .table,
+        .embedded_db => .embedded_db,
+    };
+    try policy_member.validate(alloc, extension_name, install_scope, scope.table_name, object.config_json);
 }
 
 fn memberFromObjectAlloc(
@@ -2308,6 +2328,35 @@ test "manifest-only install rejects v2 object kinds in v1 plan" {
         .{ .scope = .{ .kind = .cluster } },
         1234,
     ));
+}
+
+test "manifest-only install validates extension policy objects" {
+    const stall = "{\"hook\":\"agent.stop_check\",\"agent\":\"research\",\"source\":\"if s.searches > 0 and s.round >= 3 and s.new_hits == 0 then stop else proceed\"}";
+    const package = PackageManifest{
+        .name = "tuning",
+        .version = "1.0.0",
+        .digest = "sha256:abc",
+        .install = .{
+            .scopes_supported = &.{.cluster},
+            .objects = &.{.{ .kind = .policy, .name = "research_stall", .config_json = stall }},
+        },
+    };
+    var plan = try planManifestOnlyInstallAlloc(std.testing.allocator, "tuning", package, .{ .scope = .{ .kind = .cluster } }, 1234);
+    defer plan.deinit(std.testing.allocator);
+    try std.testing.expectEqual(ExtensionObjectKind.policy, plan.members[0].object_kind);
+    try std.testing.expectEqualStrings(stall, plan.members[0].owner_metadata_json);
+
+    // A policy the checker refuses is not installed.
+    const eager = PackageManifest{
+        .name = "tuning",
+        .version = "1.0.0",
+        .digest = "sha256:abc",
+        .install = .{
+            .scopes_supported = &.{.cluster},
+            .objects = &.{.{ .kind = .policy, .name = "eager", .config_json = "{\"hook\":\"agent.stop_check\",\"source\":\"stop\"}" }},
+        },
+    };
+    try std.testing.expectError(error.InvalidExtensionPolicy, planManifestOnlyInstallAlloc(std.testing.allocator, "tuning", eager, .{ .scope = .{ .kind = .cluster } }, 1234));
 }
 
 test "manifest-only table install rejects document shapes that are not table schemas" {

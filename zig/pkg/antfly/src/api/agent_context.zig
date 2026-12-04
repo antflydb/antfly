@@ -42,11 +42,13 @@ fn positive(value: anytype) !usize {
 
 pub const Prepared = struct { messages: []const g.ChatMessage, next: context.State, event: api.AgentContextEvent };
 
-pub fn prepare(a: std.mem.Allocator, runner: anytype, config: api.AgentContextManagement, chain: []const g.ChainLink, messages: []const g.ChatMessage, previous: context.State, control: context.preparation.Control) !Prepared {
-    return prepareWithSources(a, runner, config, chain, messages, previous, control, &.{});
+/// `scope` names the agents preparing the context, for agent policies on
+/// the context hooks.
+pub fn prepare(a: std.mem.Allocator, runner: anytype, config: api.AgentContextManagement, chain: []const g.ChainLink, messages: []const g.ChatMessage, previous: context.State, control: context.preparation.Control, scope: agent_policy.Context) !Prepared {
+    return prepareWithSources(a, runner, config, chain, messages, previous, control, &.{}, scope);
 }
 
-pub fn prepareWithSources(a: std.mem.Allocator, runner: anytype, config: api.AgentContextManagement, chain: []const g.ChainLink, messages: []const g.ChatMessage, previous: context.State, control: context.preparation.Control, explicit: []const context.SourceBinding) !Prepared {
+pub fn prepareWithSources(a: std.mem.Allocator, runner: anytype, config: api.AgentContextManagement, chain: []const g.ChainLink, messages: []const g.ChatMessage, previous: context.State, control: context.preparation.Control, explicit: []const context.SourceBinding, scope: agent_policy.Context) !Prepared {
     const started = time.monotonicNs();
     var resolved = try configFromPublic(a, config);
     var sources: std.ArrayListUnmanaged(context.SourceBinding) = .empty;
@@ -60,7 +62,7 @@ pub fn prepareWithSources(a: std.mem.Allocator, runner: anytype, config: api.Age
     try sources.appendSlice(a, explicit);
     resolved.sources = sources.items;
     var policy_hooks: agent_policy.ContextHooks = undefined;
-    if (try agent_policy.ContextHooks.init(config, &policy_hooks)) resolved.hooks = policy_hooks.hooksValue();
+    if (try agent_policy.ContextHooks.init(config, scope, &policy_hooks)) resolved.hooks = policy_hooks.hooksValue();
     defer policy_hooks.deinit();
     const result = try context.prepare(a, runner, resolved, chain, messages, previous, control);
     const encoded = try std.json.Stringify.valueAlloc(a, .{

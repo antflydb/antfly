@@ -303,7 +303,9 @@ pub const ReconciliationPlan = struct {
 /// policies can be compared with the mechanism. It never changes a decision.
 pub const PolicyObserver = struct {
     ctx: *anyopaque,
-    observe: *const fn (ctx: *anyopaque, hook: u8, inputs: []const i64) void,
+    /// `table` names the table the decision is about, so table policies
+    /// apply to it.
+    observe: *const fn (ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) void,
 };
 
 /// `storage.split_shard` input for a shard that passed every safety check.
@@ -1167,7 +1169,7 @@ pub const Reconciler = struct {
                             self.config.max_shard_size_bytes,
                             left_status.doc_count +| right_status.doc_count,
                         ));
-                        observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_merge_shards), &encoded);
+                        observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_merge_shards), &encoded, table.name);
                     }
                     if (!(left_size < min_shard_size_bytes or right_size < min_shard_size_bytes)) continue;
                     const combined = std.math.add(u64, left_size, right_size) catch
@@ -1248,7 +1250,7 @@ pub const Reconciler = struct {
                         planned_shards,
                         max_shards_per_table,
                     ));
-                    observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_split_shard), &encoded);
+                    observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_split_shard), &encoded, table.name);
                 }
                 if (status.disk_bytes <= self.config.max_shard_size_bytes) continue;
                 const lookup = self.config.median_key_lookup orelse {
@@ -6985,12 +6987,12 @@ test "metadata reconciler plans an automatic split from fresh group status" {
         registry: *policy.Registry,
         calls: usize = 0,
         last: [policy_hooks.SplitShard.T.field_count]i64 = undefined,
-        fn observe(ctx: *anyopaque, hook: u8, inputs: []const i64) void {
+        fn observe(ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (hook != @backingInt(policy_hooks.Id.storage_split_shard)) return;
             self.calls += 1;
             @memcpy(&self.last, inputs);
-            self.registry.observe(@fromBackingInt(@intCast(hook)), inputs);
+            self.registry.observeIn(@fromBackingInt(@intCast(hook)), inputs, .{ .table = table });
         }
     };
     var observer: Observer = .{ .registry = &registry };

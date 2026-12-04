@@ -65,7 +65,23 @@ pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
         var rules: std.ArrayList(admin.PolicyRule) = .empty;
         for (def.rules) |r| try rules.append(arena, .{ .name = r.name, .source = r.source, .description = r.description, .builtin = true });
         for (info.rule_names, info.rule_sources) |name, source| try rules.append(arena, .{ .name = name, .source = source, .builtin = false });
-        const c = info.counters;
+        var scopes: std.ArrayList(admin.PolicyScopeKind) = .empty;
+        if (def.scopes.table) try scopes.append(arena, .table);
+        if (def.scopes.agent) try scopes.append(arena, .agent);
+        var scoped: std.ArrayList(admin.ScopedPolicy) = .empty;
+        for (try reg.scopedInfo(arena, id)) |entry| try scoped.append(arena, .{
+            .scope = switch (entry.scope.kind) {
+                .cluster => .cluster,
+                .table => .table,
+                .agent => .agent,
+            },
+            .name = if (entry.scope.name.len > 0) entry.scope.name else null,
+            .origin = @tagName(entry.scope.origin),
+            .extension = if (entry.scope.extension.len > 0) entry.scope.extension else null,
+            .active = if (entry.active) |p| .{ .name = p.name, .source = p.source } else null,
+            .shadow = if (entry.shadow) |p| .{ .name = p.name, .source = p.source } else null,
+            .counters = countersToApi(entry.counters),
+        });
         hook.* = .{
             .name = def.name,
             .version = def.version,
@@ -78,18 +94,45 @@ pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
             .rules = rules.items,
             .active = if (info.active) |p| .{ .name = p.name, .source = p.source } else null,
             .shadow = if (info.shadow) |p| .{ .name = p.name, .source = p.source } else null,
-            .counters = .{
-                .decisions = c.decisions,
-                .policy_decisions = c.policy_decisions,
-                .violations = c.violations,
-                .default_violations = c.default_violations,
-                .shadow_evaluations = c.shadow_evaluations,
-                .shadow_disagreements = c.shadow_disagreements,
-                .shadow_violations = c.shadow_violations,
-            },
+            .counters = countersToApi(info.counters),
+            .scopes = scopes.items,
+            .scoped = scoped.items,
         };
     }
     return out;
+}
+
+fn countersToApi(c: policy.runtime.Counters.Snapshot) admin.PolicyCounters {
+    return .{
+        .decisions = c.decisions,
+        .policy_decisions = c.policy_decisions,
+        .violations = c.violations,
+        .default_violations = c.default_violations,
+        .shadow_evaluations = c.shadow_evaluations,
+        .shadow_disagreements = c.shadow_disagreements,
+        .shadow_violations = c.shadow_violations,
+    };
+}
+
+/// The `table` and `agent` query parameters of a mutation.
+pub const ScopeParams = struct {
+    table: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
+
+    /// The operator scope, or null when both are given or one is empty.
+    pub fn scope(p: ScopeParams) ?policy.registry.Scope {
+        if (p.table != null and p.agent != null) return null;
+        if (p.table) |t| return if (t.len == 0) null else .{ .kind = .table, .name = t };
+        if (p.agent) |a| return if (a.len == 0) null else .{ .kind = .agent, .name = a };
+        return .cluster;
+    }
+};
+
+/// The scope for `id`, or null when malformed or not offered by the hook.
+fn scopeFor(id: hooks.Id, params: ScopeParams) ?policy.registry.Scope {
+    const scope = params.scope() orelse return null;
+    if (scope.problem(id) != null) return null;
+    return scope;
 }
 
 pub fn reportToApi(arena: std.mem.Allocator, report: *const policy.registry.Report) !admin.PolicyCheckResult {
@@ -164,10 +207,20 @@ fn mutate(arena: std.mem.Allocator, id: hooks.Id, ctx: anytype, comptime op: fn 
 /// Installs a checked policy; replicated to every metadata node when the
 /// cluster replicates policies. Used by the HTTP route and the optimizer.
 pub fn installPolicy(arena: std.mem.Allocator, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8) !Result {
-    const Ctx = struct { arena: std.mem.Allocator, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8 };
-    return mutate(arena, id, Ctx{ .arena = arena, .id = id, .mode = mode, .name = name, .source = source }, struct {
+    return installPolicyIn(arena, .cluster, id, mode, name, source);
+}
+
+/// Like `installPolicy`, at an operator table or agent scope.
+pub fn installPolicyIn(arena: std.mem.Allocator, scope: policy.registry.Scope, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8) !Result {
+    const Ctx = struct { arena: std.mem.Allocator, scope: policy.registry.Scope, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8 };
+    return mutate(arena, id, Ctx{ .arena = arena, .scope = scope, .id = id, .mode = mode, .name = name, .source = source }, struct {
         fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
-            const report = try reg.install(c.id, c.mode, c.name, c.source);
+            if (!c.scope.isClusterOperator() and !try hasScope(c.arena, reg, c.id, c.scope) and
+                try policy_store.scopedCount(c.arena, reg, c.id) >= policy_store.max_scoped_per_hook)
+            {
+                return .{ .changed = false, .result = .{ .status = 400 } };
+            }
+            const report = try reg.installIn(c.scope, c.id, c.mode, c.name, c.source);
             return .{ .changed = report.ok(), .result = .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(c.arena, &report) } };
         }
     }.op);
@@ -175,31 +228,43 @@ pub fn installPolicy(arena: std.mem.Allocator, id: hooks.Id, mode: policy.regist
 
 const MutationOutcome = struct { changed: bool, result: Result };
 
-pub fn install(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, body: []const u8) !Result {
+fn hasScope(arena: std.mem.Allocator, reg: *agent_policy.Registry, id: hooks.Id, scope: policy.registry.Scope) !bool {
+    for (try reg.scopedInfo(arena, id)) |entry| {
+        if (entry.scope.origin == .operator and entry.scope.kind == scope.kind and std.mem.eql(u8, entry.scope.name, scope.name)) return true;
+    }
+    return false;
+}
+
+pub fn install(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, body: []const u8, params: ScopeParams) !Result {
     const id = hooks.byName(hook_name) orelse return .{ .status = 404 };
     const mode = modeOf(mode_name) orelse return .{ .status = 404 };
     const source = parseSource(arena, body) orelse return .{ .status = 400 };
-    return installPolicy(arena, id, mode, source.name orelse "unnamed", source.source);
+    const scope = params.scope() orelse return .{ .status = 400 };
+    // A scope the hook does not offer is reported by the registry (422).
+    return installPolicyIn(arena, scope, id, mode, source.name orelse "unnamed", source.source);
 }
 
-pub fn uninstall(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8) !u16 {
+pub fn uninstall(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, params: ScopeParams) !u16 {
     const id = hooks.byName(hook_name) orelse return 404;
     const mode = modeOf(mode_name) orelse return 404;
-    const Ctx = struct { id: hooks.Id, mode: policy.registry.Mode };
-    const result = try mutate(arena, id, Ctx{ .id = id, .mode = mode }, struct {
+    const scope = scopeFor(id, params) orelse return 400;
+    const Ctx = struct { id: hooks.Id, mode: policy.registry.Mode, scope: policy.registry.Scope };
+    const result = try mutate(arena, id, Ctx{ .id = id, .mode = mode, .scope = scope }, struct {
         fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
-            const removed = reg.uninstall(c.id, c.mode);
+            const removed = reg.uninstallIn(c.scope, c.id, c.mode);
             return .{ .changed = removed, .result = .{ .status = if (removed) 204 else 404 } };
         }
     }.op);
     return result.status;
 }
 
-pub fn promote(arena: std.mem.Allocator, hook_name: []const u8) !u16 {
+pub fn promote(arena: std.mem.Allocator, hook_name: []const u8, params: ScopeParams) !u16 {
     const id = hooks.byName(hook_name) orelse return 404;
-    const result = try mutate(arena, id, id, struct {
-        fn op(i: hooks.Id, reg: *agent_policy.Registry) !MutationOutcome {
-            return switch (reg.promote(i)) {
+    const scope = scopeFor(id, params) orelse return 400;
+    const Ctx = struct { id: hooks.Id, scope: policy.registry.Scope };
+    const result = try mutate(arena, id, Ctx{ .id = id, .scope = scope }, struct {
+        fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
+            return switch (reg.promoteIn(c.scope, c.id)) {
                 .promoted => .{ .changed = true, .result = .{ .status = 204 } },
                 .no_shadow => .{ .changed = false, .result = .{ .status = 404 } },
                 .shadow_only => .{ .changed = false, .result = .{ .status = 409 } },
@@ -303,12 +368,12 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     try testing.expectEqual(@as(u16, 404), (try check(arena, "nope", "{\"source\":\"1\"}")).status);
     try testing.expectEqual(@as(u16, 400), (try check(arena, "agent.stop_check", "{}")).status);
 
-    const refused = try install(arena, "agent.stop_check", "active", "{\"source\":\"stop\"}");
+    const refused = try install(arena, "agent.stop_check", "active", "{\"source\":\"stop\"}", .{});
     try testing.expectEqual(@as(u16, 422), refused.status);
 
-    const shadow = try install(arena, "agent.stop_check", "shadow", "{\"name\":\"stall\",\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}");
+    const shadow = try install(arena, "agent.stop_check", "shadow", "{\"name\":\"stall\",\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}", .{});
     try testing.expectEqual(@as(u16, 200), shadow.status);
-    try testing.expectEqual(@as(u16, 204), try promote(arena, "agent.stop_check"));
+    try testing.expectEqual(@as(u16, 204), try promote(arena, "agent.stop_check", .{}));
     const after = try listHooks(arena);
     const stop_hook = after[@backingInt(hooks.Id.agent_stop_check)];
     try testing.expectEqualStrings("stall", stop_hook.active.?.name);
@@ -319,11 +384,11 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     const conflict = try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"min_rounds\",\"source\":\"s.round < 3 => out == proceed\"}]}");
     try testing.expectEqual(@as(u16, 422), conflict.status);
     try testing.expectEqual(admin.PolicyCheckStatus.rule_conflict, conflict.body.?.status);
-    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "agent.stop_check", "active"));
-    try testing.expectEqual(@as(u16, 404), try uninstall(arena, "agent.stop_check", "active"));
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "agent.stop_check", "active", .{}));
+    try testing.expectEqual(@as(u16, 404), try uninstall(arena, "agent.stop_check", "active", .{}));
     const accepted = try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"min_rounds\",\"source\":\"s.round < 3 => out == proceed\"}]}");
     try testing.expectEqual(@as(u16, 200), accepted.status);
-    const with_rule = try install(arena, "agent.stop_check", "active", "{\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}");
+    const with_rule = try install(arena, "agent.stop_check", "active", "{\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}", .{});
     try testing.expectEqual(@as(u16, 422), with_rule.status);
     try testing.expectEqualStrings("min_rounds", with_rule.body.?.rule.?);
     try testing.expectEqual(@as(u16, 200), (try setRules(arena, "agent.stop_check", "{\"rules\":[]}")).status);
@@ -331,13 +396,13 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
 
     // Storage hooks accept shadow policies only.
     const split_source = "{\"source\":\"if s.size_pct > 80 and s.shards_left > 0 then split else keep\"}";
-    const active_split = try install(arena, "storage.split_shard", "active", split_source);
+    const active_split = try install(arena, "storage.split_shard", "active", split_source, .{});
     try testing.expectEqual(@as(u16, 422), active_split.status);
     try testing.expectEqual(admin.PolicyCheckStatus.shadow_only, active_split.body.?.status);
-    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source)).status);
-    try testing.expectEqual(@as(u16, 409), try promote(arena, "storage.split_shard"));
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source, .{})).status);
+    try testing.expectEqual(@as(u16, 409), try promote(arena, "storage.split_shard", .{}));
     try testing.expect(after[@backingInt(hooks.Id.storage_split_shard)].shadow_only.?);
-    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "shadow"));
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "shadow", .{}));
 }
 
 test "policy admin renders query statistics" {
@@ -352,4 +417,32 @@ test "policy admin renders query statistics" {
     try testing.expectEqualStrings("semantic_search", stats.patterns[0].shape[0]);
     try testing.expectEqual(@as(usize, 1), stats.slow_queries.len);
     try testing.expectEqualStrings("req-9", stats.slow_queries[0].request_id.?);
+}
+
+test "policy admin installs, lists, promotes and removes table and agent policies" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const split_source = "{\"source\":\"if s.size_pct > 80 and s.shards_left > 0 then split else keep\"}";
+    // Scoped installs: agent hooks take agent policies, storage hooks table ones.
+    const research = ScopeParams{ .agent = "research" };
+    const agent_policy_body = "{\"name\":\"r\",\"source\":\"if s.searches > 0 and s.round >= 3 and s.new_hits == 0 then stop else proceed\"}";
+    try testing.expectEqual(@as(u16, 400), (try install(arena, "agent.stop_check", "active", agent_policy_body, .{ .agent = "research", .table = "docs" })).status);
+    const wrong_scope = try install(arena, "agent.stop_check", "active", agent_policy_body, .{ .table = "docs" });
+    try testing.expectEqual(@as(u16, 422), wrong_scope.status);
+    try testing.expectEqual(admin.PolicyCheckStatus.unsupported_scope, wrong_scope.body.?.status);
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "agent.stop_check", "shadow", agent_policy_body, research)).status);
+    try testing.expectEqual(@as(u16, 204), try promote(arena, "agent.stop_check", research));
+    try testing.expectEqual(@as(u16, 400), try promote(arena, "agent.stop_check", .{ .table = "docs" }));
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source, .{ .table = "docs" })).status);
+    const scoped_list = try listHooks(arena);
+    const stop_scoped = scoped_list[@backingInt(hooks.Id.agent_stop_check)];
+    try testing.expectEqual(@as(usize, 1), stop_scoped.scoped.?.len);
+    try testing.expectEqualStrings("research", stop_scoped.scoped.?[0].name.?);
+    try testing.expectEqualStrings("operator", stop_scoped.scoped.?[0].origin);
+    try testing.expectEqualStrings("r", stop_scoped.scoped.?[0].active.?.name);
+    try testing.expectEqual(admin.PolicyScopeKind.agent, stop_scoped.scopes.?[0]);
+    try testing.expectEqual(admin.PolicyScopeKind.table, scoped_list[@backingInt(hooks.Id.storage_split_shard)].scoped.?[0].scope);
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "agent.stop_check", "active", research));
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "shadow", .{ .table = "docs" }));
 }

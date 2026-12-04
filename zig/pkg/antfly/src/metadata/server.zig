@@ -2557,7 +2557,7 @@ fn reconcilerConfigWithPolicyObserver(
     return out;
 }
 
-fn observePolicy(ctx: *anyopaque, hook: u8, inputs: []const i64) void {
+fn observePolicy(ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) void {
     const server: *public_api_kernel.ApiHttpServer = @ptrCast(@alignCast(ctx));
-    server.observePolicy(hook, inputs);
+    server.observePolicy(hook, inputs, table);
 }

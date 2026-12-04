@@ -24,6 +24,11 @@
 //! metadata node applies committed rows to its own registry (`sync`), so
 //! policies survive restarts and reach every node that serves agents.
 //!
+//! The row also holds the hook's operator-installed table and agent
+//! policies (`scoped`), since the job-state scan only walks the schedule
+//! index and cannot list per-scope rows. Extension policies are not stored
+//! here: every node derives them from the replicated extension catalog.
+//!
 //! Applying a row re-runs the checker. A row written for an older hook
 //! definition that no longer proves is not installed; the hook reports a
 //! replication error until an operator replaces or removes the policy.
@@ -44,10 +49,29 @@ pub const Record = struct {
     active: ?Installed = null,
     shadow: ?Installed = null,
     rules: []const Rule = &.{},
+    scoped: []const Scoped = &.{},
 
     pub const Installed = struct { name: []const u8, source: []const u8 };
     pub const Rule = struct { name: []const u8, source: []const u8 };
+    /// An operator policy at table or agent scope.
+    pub const Scoped = struct {
+        kind: ScopedKind,
+        name: []const u8,
+        active: ?Installed = null,
+        shadow: ?Installed = null,
+    };
+    pub const ScopedKind = enum { table, agent };
 };
+
+/// Bound on table and agent installations in one hook's row.
+pub const max_scoped_per_hook = 256;
+
+pub fn scopeOf(s: Record.Scoped) policy.registry.Scope {
+    return .{ .kind = switch (s.kind) {
+        .table => .table,
+        .agent => .agent,
+    }, .name = s.name };
+}
 
 pub const Row = hooks.ReplicatedRow;
 
@@ -234,19 +258,59 @@ pub fn encode(arena: std.mem.Allocator, reg: *Registry, id: hooks.Id) ![]u8 {
     const info = try reg.info(arena, id);
     const rules = try arena.alloc(Record.Rule, info.rule_names.len);
     for (info.rule_names, info.rule_sources, rules) |n, s, *r| r.* = .{ .name = n, .source = s };
+    var scoped: std.ArrayList(Record.Scoped) = .empty;
+    for (try reg.scopedInfo(arena, id)) |entry| {
+        if (entry.scope.origin != .operator) continue;
+        const kind: Record.ScopedKind = switch (entry.scope.kind) {
+            .table => .table,
+            .agent => .agent,
+            .cluster => continue,
+        };
+        try scoped.append(arena, .{
+            .kind = kind,
+            .name = entry.scope.name,
+            .active = if (entry.active) |p| .{ .name = p.name, .source = p.source } else null,
+            .shadow = if (entry.shadow) |p| .{ .name = p.name, .source = p.source } else null,
+        });
+    }
     const record: Record = .{
         .hook_version = hooks.definition(id).version,
         .active = if (info.active) |p| .{ .name = p.name, .source = p.source } else null,
         .shadow = if (info.shadow) |p| .{ .name = p.name, .source = p.source } else null,
         .rules = rules,
+        .scoped = scoped.items,
     };
-    return std.json.Stringify.valueAlloc(arena, record, .{});
+    return std.json.Stringify.valueAlloc(arena, record, .{ .emit_null_optional_fields = false });
+}
+
+/// Number of operator table and agent installations of `id`.
+pub fn scopedCount(arena: std.mem.Allocator, reg: *Registry, id: hooks.Id) !usize {
+    var n: usize = 0;
+    for (try reg.scopedInfo(arena, id)) |entry| {
+        if (entry.scope.origin == .operator) n += 1;
+    }
+    return n;
 }
 
 fn resetHook(reg: *Registry, id: hooks.Id) !void {
+    var arena_impl = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_impl.deinit();
     _ = reg.uninstall(id, .active);
     _ = reg.uninstall(id, .shadow);
+    for (try reg.scopedInfo(arena_impl.allocator(), id)) |entry| {
+        if (entry.scope.origin != .operator) continue;
+        _ = reg.uninstallIn(entry.scope, id, .active);
+        _ = reg.uninstallIn(entry.scope, id, .shadow);
+    }
     _ = try reg.setRules(id, &.{});
+}
+
+fn findScoped(record: Record, scope: policy.registry.Scope) ?Record.Scoped {
+    for (record.scoped) |entry| {
+        const s = scopeOf(entry);
+        if (s.kind == scope.kind and std.mem.eql(u8, s.name, scope.name)) return entry;
+    }
+    return null;
 }
 
 /// The first reason a replicated row could not be applied in full.
@@ -287,11 +351,28 @@ fn applyRecordBytes(arena: std.mem.Allocator, reg: *Registry, id: hooks.Id, valu
     };
     if (record.v != record_version) return error.InvalidPolicyRecord;
     const def = hooks.definition(id);
+    if (record.scoped.len > max_scoped_per_hook) return error.InvalidPolicyRecord;
     const info = try reg.info(arena, id);
     const rules_same = sameRules(record.rules, info.rule_names, info.rule_sources);
     // Remove what changes first, so new rules are checked against what stays.
     if (!rules_same or !samePolicy(record.active, info.active)) _ = reg.uninstall(id, .active);
     if (!rules_same or !samePolicy(record.shadow, info.shadow)) _ = reg.uninstall(id, .shadow);
+    for (try reg.scopedInfo(arena, id)) |entry| {
+        if (entry.scope.origin == .extension) {
+            // New rules are checked against extension policies too; the
+            // extension sync reinstalls them under the new rules.
+            if (!rules_same) {
+                _ = reg.uninstallIn(entry.scope, id, .active);
+                _ = reg.uninstallIn(entry.scope, id, .shadow);
+            }
+            continue;
+        }
+        const wanted = findScoped(record, entry.scope);
+        const want_active = if (wanted) |w| w.active else null;
+        const want_shadow = if (wanted) |w| w.shadow else null;
+        if (!rules_same or !samePolicy(want_active, entry.active)) _ = reg.uninstallIn(entry.scope, id, .active);
+        if (!rules_same or !samePolicy(want_shadow, entry.shadow)) _ = reg.uninstallIn(entry.scope, id, .shadow);
+    }
     if (!rules_same) {
         const defs = try arena.alloc(policy.runtime.RuleDef, record.rules.len);
         for (record.rules, defs) |r, *d| d.* = .{ .name = r.name, .source = r.source };
@@ -308,6 +389,24 @@ fn applyRecordBytes(arena: std.mem.Allocator, reg: *Registry, id: hooks.Id, valu
             const report = try reg.install(id, mode, p.name, p.source);
             if (!report.ok()) rejection.set("replicated {s} policy {s} no longer proves against {s} v{d}: {s}", .{ @tagName(mode), p.name, def.name, def.version, report.message() });
         };
+    }
+    const present = try reg.scopedInfo(arena, id);
+    for (record.scoped) |entry| {
+        const scope = scopeOf(entry);
+        var have_active: ?policy.registry.PolicyInfo = null;
+        var have_shadow: ?policy.registry.PolicyInfo = null;
+        for (present) |p| if (p.scope.origin == .operator and p.scope.kind == scope.kind and std.mem.eql(u8, p.scope.name, scope.name)) {
+            have_active = p.active;
+            have_shadow = p.shadow;
+        };
+        inline for (.{ .active, .shadow }) |mode| {
+            const wanted = @field(entry, @tagName(mode));
+            const have = if (mode == .active) have_active else have_shadow;
+            if (wanted) |p| if (!samePolicy(p, have)) {
+                const report = try reg.installIn(scope, id, mode, p.name, p.source);
+                if (!report.ok()) rejection.set("replicated {s} {s} policy {s} for {s} was refused: {s}", .{ @tagName(entry.kind), @tagName(mode), p.name, entry.name, report.message() });
+            };
+        }
     }
     // A row from another hook version was rechecked above like any other;
     // `hook_version` only explains a refusal.
@@ -455,4 +554,54 @@ test "policy store reverts a lost race and reports rows that no longer prove" {
     // A follower's prepare reports the leader is elsewhere.
     meta.leader = false;
     try testing.expectEqual(Mutation.not_leader, try store.prepare(&reg, arena, .agent_tool_output));
+}
+
+test "policy store replicates table and agent policies and leaves extension policies alone" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var meta: FakeMetadata = .{};
+    defer meta.deinit();
+    var leader_reg = try Registry.init(testing.allocator);
+    defer leader_reg.deinit();
+    var leader: Store = .{};
+    leader.attach(meta.persistence());
+    leader.setLeadership(2);
+
+    const id = hooks.Id.agent_compaction_target;
+    const research: policy.registry.Scope = .{ .kind = .agent, .name = "research" };
+    const docs: policy.registry.Scope = .{ .kind = .table, .name = "docs" };
+    try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, id));
+    try testing.expect((try leader_reg.installIn(research, id, .active, "r", "if s.utilization_pct >= 90 and s.messages_since_compaction >= 2 then 60 else 100")).ok());
+    try testing.expect((try leader_reg.installIn(research, id, .shadow, "r2", "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100")).ok());
+    try testing.expectEqual(Commit.committed, try leader.commit(&leader_reg, arena, id));
+    try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, .storage_split_shard));
+    try testing.expect((try leader_reg.installIn(docs, .storage_split_shard, .shadow, "late", "if s.size_pct > 200 and s.shards_left > 0 then split else keep")).ok());
+    try testing.expectEqual(Commit.committed, try leader.commit(&leader_reg, arena, .storage_split_shard));
+
+    var follower_reg = try Registry.init(testing.allocator);
+    defer follower_reg.deinit();
+    // An extension policy on the follower survives replication.
+    const ext: policy.registry.Scope = .{ .origin = .extension, .extension = "tuning" };
+    try testing.expect((try follower_reg.installIn(ext, id, .active, "ext", "if s.utilization_pct >= 95 and s.messages_since_compaction >= 2 then 70 else 100")).ok());
+    var follower: Store = .{};
+    follower.sync(&follower_reg, try meta.rowList(arena));
+    const listed = try follower_reg.scopedInfo(arena, id);
+    try testing.expectEqual(@as(usize, 2), listed.len);
+    try testing.expectEqualStrings("research", listed[0].scope.name);
+    try testing.expectEqualStrings("r", listed[0].active.?.name);
+    try testing.expectEqualStrings("r2", listed[0].shadow.?.name);
+    try testing.expectEqual(policy.registry.Origin.extension, listed[1].scope.origin);
+    try testing.expectEqualStrings("late", (try follower_reg.scopedInfo(arena, .storage_split_shard))[0].shadow.?.name);
+    try testing.expect((try follower.replicationError(arena, id)) == null);
+
+    // Removing the agent policy on the leader removes it on the follower.
+    try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, id));
+    _ = leader_reg.uninstallIn(research, id, .active);
+    _ = leader_reg.uninstallIn(research, id, .shadow);
+    try testing.expectEqual(Commit.committed, try leader.commit(&leader_reg, arena, id));
+    follower.sync(&follower_reg, try meta.rowList(arena));
+    const after = try follower_reg.scopedInfo(arena, id);
+    try testing.expectEqual(@as(usize, 1), after.len);
+    try testing.expectEqual(policy.registry.Origin.extension, after[0].scope.origin);
 }

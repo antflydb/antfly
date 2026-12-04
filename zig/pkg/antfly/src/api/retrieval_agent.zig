@@ -392,12 +392,13 @@ pub const GenerationRunner = struct {
     fn firstLink(self: GenerationRunner, links: usize) usize {
         if (links < 2) return 0;
         const totals = if (self.ledger) |l| l.snapshot() else agent_usage.Counts{};
+        const agents = agent_policy.Agents.of(self.ledger);
         const tier = agent_policy.installed(policy_hooks.ModelTier, .agent_model_tier, .{
             .role = std.meta.stringToEnum(policy_hooks.ModelRole, @tagName(self.role)).?,
             .chain_links = agent_policy.clampU32(links),
             .calls = agent_policy.clampU32(totals.llm_calls),
             .spend_room_pct = if (self.ledger) |l| l.spendRoomPct() else 100,
-        }) orelse return 0;
+        }, agents.context()) orelse return 0;
         return @intCast(std.math.clamp(tier, 0, @as(i64, @intCast(links - 1))));
     }
 
@@ -1672,8 +1673,9 @@ fn executeInternal(
             if (summary_limit < 1 or summary_limit > 32) return error.InvalidContextRequest;
             var summarizer = exec;
             summarizer.role = .summary;
+            const summary_agents = agent_policy.Agents.of(summarizer.ledger);
             var budget = AgentGenerationBudget{ .runner = summarizer, .used = 1, .limit = exec_options.budget.max_model_calls orelse (summary_limit + 1) };
-            const prepared = agent_context.prepareWithSources(arena, &budget, config, cfg.chain, source, .{}, exec.control(), &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = selected_source_ids }}) catch |err| {
+            const prepared = agent_context.prepareWithSources(arena, &budget, config, cfg.chain, source, .{}, exec.control(), &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = selected_source_ids }}, summary_agents.context()) catch |err| {
                 // Preserve transport cancellation and provider-specific HTTP
                 // handling; only classified context errors become SSE payloads.
                 if (agent_context.failure(err) == null) return err;
@@ -2246,6 +2248,7 @@ fn executeModelTools(
     while (budget.used < budget.limit) {
         @memset(navigation_advanced, false);
         if (budget.used > 0) {
+            const stop_agents = agent_policy.Agents.of(budget.runner.ledger);
             const stop = agent_policy.installed(policy_hooks.StopCheck, .agent_stop_check, .{
                 .round = agent_policy.clampU32(budget.used),
                 .rounds_left = agent_policy.clampU32(budget.limit - budget.used),
@@ -2253,7 +2256,7 @@ fn executeModelTools(
                 .hits = agent_policy.clampU32(hits.items.len),
                 .new_hits = agent_policy.clampU32(hits.items.len -| hits_at_round_start),
                 .spend_room_pct = if (budget.runner.ledger) |l| l.spendRoomPct() else 100,
-            }) orelse .proceed;
+            }, stop_agents.context()) orelse .proceed;
             if (stop == .stop) {
                 try appendStep(arena, steps, live, .{ .kind = .planning, .name = "stop_check", .action = "stopped retrieval by the agent.stop_check policy", .status = .skipped });
                 outcome.rounds = budget.used;
@@ -2267,7 +2270,8 @@ fn executeModelTools(
         if (request.context_management) |config| {
             budget.reserved_destination_calls = 1;
             budget.runner.role = .summary;
-            const prepared = agent_context.prepare(arena, &budget, config, chain, history.messages.items, context_state, budget.runner.control()) catch |err| switch (err) {
+            const context_agents = agent_policy.Agents.of(budget.runner.ledger);
+            const prepared = agent_context.prepare(arena, &budget, config, chain, history.messages.items, context_state, budget.runner.control(), context_agents.context()) catch |err| switch (err) {
                 error.AgentToolLimitExceeded, error.AgentTokenBudgetExceeded, error.AgentCostBudgetExceeded => {
                     outcome.rounds = budget.used;
                     outcome.exhausted = true;
@@ -2731,13 +2735,14 @@ fn hasQuerySummaryEvidence(summaries: []const metadata_openapi.QueryResult) bool
 fn shapedToolLimit(request: RetrievalAgentRequest, used: usize, payload: []const u8, tool: policy_hooks.ToolKind, round: i64, ledger: ?*agent_usage.Ledger) usize {
     const limit = toolContextLimit(request);
     const remaining = limit -| used;
+    const agents = agent_policy.Agents.of(ledger);
     const pct = agent_policy.installed(policy_hooks.ToolOutput, .agent_tool_output, .{
         .tool = tool,
         .size_pct = agent_policy.pctOf(agent_tools.estimateTokens(payload), remaining),
         .context_used_pct = @min(100, agent_policy.pctOf(used, limit)),
         .round = agent_policy.clampU32(round),
         .spend_room_pct = if (ledger) |l| l.spendRoomPct() else 100,
-    }) orelse return remaining;
+    }, agents.context()) orelse return remaining;
     return remaining * @as(usize, @intCast(std.math.clamp(pct, 10, 100))) / 100;
 }
 

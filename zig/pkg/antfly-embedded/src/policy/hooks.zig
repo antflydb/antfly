@@ -526,6 +526,22 @@ pub const HbcSearchWidth = struct {
     };
     pub const T = Typed(Input, i64, .{ 25, 400 });
 
+    /// The input for one HBC search request (`SearchRequest` or anything
+    /// with its fields), given the index's configured width and its
+    /// published vector count. A search is filtered when anything besides
+    /// the query restricts its candidates.
+    pub fn fromRequest(req: anytype, default_width: u64, active_vectors: u64) Input {
+        const filtered = req.filter_prefix.len != 0 or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
+            req.distance_over != null or req.distance_under != null or req.key_predicate != null;
+        return input(
+            req.search_width orelse default_width,
+            req.search_width != null or req.search_effort != null,
+            req.k,
+            active_vectors,
+            filtered,
+        );
+    }
+
     pub fn input(width: u64, explicit: bool, k: u64, active_vectors: u64, filtered: bool) Input {
         return .{
             .width = @intCast(std.math.clamp(width, 1, 65_535)),
@@ -785,4 +801,36 @@ test "agent loop and storage hooks reject policies that break their rules" {
         if (!r.ok()) std.debug.print("{s}: {any}\n", .{ c.source, r.outcome });
         try testing.expect(r.ok());
     }
+}
+
+test "hbc search width input from a request" {
+    const Req = struct {
+        k: usize = 10,
+        search_width: ?usize = null,
+        search_effort: ?f32 = null,
+        filter_prefix: []const u8 = "",
+        filter_ids: []const u64 = &.{},
+        exclude_ids: []const u64 = &.{},
+        distance_over: ?f32 = null,
+        distance_under: ?f32 = null,
+        key_predicate: ?*const anyopaque = null,
+    };
+    const plain = HbcSearchWidth.fromRequest(Req{}, 64, 250_000);
+    try std.testing.expectEqual(@as(u32, 64), plain.width);
+    try std.testing.expect(!plain.explicit and !plain.filtered);
+    try std.testing.expectEqual(@as(u32, 10), plain.k);
+    try std.testing.expectEqual(@as(u32, 250), plain.kvectors);
+
+    const explicit = HbcSearchWidth.fromRequest(Req{ .search_width = 200 }, 64, 0);
+    try std.testing.expectEqual(@as(u32, 200), explicit.width);
+    try std.testing.expect(explicit.explicit);
+    try std.testing.expect(HbcSearchWidth.fromRequest(Req{ .search_effort = 0.5 }, 64, 0).explicit);
+
+    inline for (.{ Req{ .filter_prefix = "a" }, Req{ .filter_ids = &.{1} }, Req{ .exclude_ids = &.{2} }, Req{ .distance_over = 0.1 }, Req{ .distance_under = 0.9 }, Req{ .key_predicate = @ptrFromInt(8) } }) |req| {
+        try std.testing.expect(HbcSearchWidth.fromRequest(req, 64, 0).filtered);
+    }
+    // A filtered search is one the built-in rule never lets a policy narrow.
+    const T = HbcSearchWidth.T;
+    const encoded = T.encode(HbcSearchWidth.fromRequest(Req{ .filter_prefix = "a" }, 64, 0));
+    try std.testing.expectEqual(@as(i64, 1), encoded[T.field_count - 1]);
 }

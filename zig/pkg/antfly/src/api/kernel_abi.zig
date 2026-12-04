@@ -237,6 +237,8 @@ pub const Capability = struct {
 pub const PolicyObservation = struct {
     hook: u8,
     inputs: []const i64,
+    /// Table the decision is about, for table policies; empty when none.
+    table: []const u8 = "",
 };
 
 /// Replicated policy rows (`policies/<hook>`) read from a metadata replica.

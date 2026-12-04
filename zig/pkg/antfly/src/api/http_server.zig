@@ -4863,8 +4863,8 @@ pub const ApiHttpServer = struct {
     /// Evaluates a mechanism-owned hook against this process's policy
     /// registry so installed shadow policies count disagreements. Hooks not
     /// in the catalog and malformed inputs are ignored.
-    pub fn observePolicy(_: *const ApiHttpServer, hook: u8, inputs: []const i64) void {
-        @import("agent_policy.zig").observe(hook, inputs);
+    pub fn observePolicy(_: *const ApiHttpServer, hook: u8, inputs: []const i64, table: []const u8) void {
+        @import("agent_policy.zig").observeIn(hook, inputs, .{ .table = if (table.len > 0) table else null });
     }
 
     pub fn pgwireStats(self: *ApiHttpServer) ?PgwireStats {
@@ -8153,6 +8153,18 @@ pub const ApiHttpServer = struct {
         }
     };
 
+    /// Installs the policies extensions ship from the catalog this node
+    /// sees, and removes those of dropped extensions. Runs on every node, on
+    /// the maintenance tick; see `extension_policies.zig`.
+    fn syncExtensionPolicies(self: *ApiHttpServer, now_ns: u64) void {
+        const extension_policies = @import("extension_policies.zig");
+        if (!extension_policies.due(now_ns)) return;
+        var snapshot = (self.source.cachedAdminSnapshot() catch return) orelse return;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const reg = @import("agent_policy.zig").registry() catch return;
+        extension_policies.shared.sync(reg, snapshot.extension_members);
+    }
+
     pub fn scheduleSessionMaintenance(self: *ApiHttpServer) !void {
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (!self.cfg.session_maintenance_local_only) try self.scheduleLakeArtifactCollection();
@@ -8166,6 +8178,7 @@ pub const ApiHttpServer = struct {
         const previous_ns = self.last_session_maintenance_schedule_ns.load(.acquire);
         if (previous_ns != 0 and now_ns -| previous_ns < min_schedule_interval_ns) return;
         if (self.last_session_maintenance_schedule_ns.cmpxchgStrong(previous_ns, now_ns, .acq_rel, .acquire) != null) return;
+        self.syncExtensionPolicies(now_ns);
         // Upkeep admission failures must not suppress independent transaction
         // recovery. Scoped requests still require successful upkeep admission.
         self.maybeStartSqlCommandUpkeep();
@@ -33075,6 +33088,7 @@ fn extensionLifecycleContextualResponse(alloc: std.mem.Allocator, err: anyerror)
         error.InvalidCreateIndexRequest,
         error.InvalidTableIndexMetadata,
         error.InvalidExtensionEnrichment,
+        error.InvalidExtensionPolicy,
         error.InvalidEnrichmentConfig,
         error.ConflictingEnrichmentConfig,
         error.InvalidExtensionLifecycleRequest,

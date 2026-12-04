@@ -614,7 +614,8 @@ const Run = struct {
                 },
                 else => {},
             }
-            const prepared = try agent_context.prepareWithSources(self.arena, &runner, config, chain, evidence, .{}, .{ .ptr = self, .check_fn = BudgetedRunner.check }, &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = ids.items.items }});
+            const research_agents = agent_policy.Agents.of(&self.usage);
+            const prepared = try agent_context.prepareWithSources(self.arena, &runner, config, chain, evidence, .{}, .{ .ptr = self, .check_fn = BudgetedRunner.check }, &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = ids.items.items }}, research_agents.context());
             try self.context_events.append(self.arena, prepared.event);
             try self.live.value("context_management", prepared.event);
             messages = prepared.messages;
@@ -886,13 +887,14 @@ const Run = struct {
         const equal_iterations = if (funded.len == 0) 0 else @min(self.budget.researcher_iterations, @divTrunc(@max(available_llm, 0), @as(i64, @intCast(funded.len))));
         // The research.allocate_budget policy may hold part of each share
         // back for later rounds; a funded researcher keeps two calls.
+        const agents = agent_policy.Agents.of(&self.usage);
         const share_pct: i64 = if (funded.len == 0) 100 else agent_policy.installed(policy_hooks.ResearchShare, .research_allocate_budget, .{
             .round = agent_policy.clampU32(self.round),
             .rounds_left = agent_policy.clampU32(self.budget.max_rounds -| (self.round + 1)),
             .researchers = agent_policy.clampU32(funded.len),
             .share_calls = agent_policy.clampU32(equal_iterations),
             .spend_room_pct = self.usage.spendRoomPct(),
-        }) orelse 100;
+        }, agents.context()) orelse 100;
         const per_iterations = @max(@min(2, equal_iterations), @divTrunc(equal_iterations * std.math.clamp(share_pct, 25, 100), 100));
         const per_tools = if (funded.len == 0) 0 else @min(self.budget.researcher_tool_calls, @divTrunc(@max(available_tools, 0), @as(i64, @intCast(funded.len))));
         for (pending.items[funded.len..]) |i| self.sub_questions.items[i].status = "skipped";
@@ -1259,6 +1261,7 @@ const Run = struct {
             if (citation.section_index == @as(i64, @intCast(index))) citations += @intCast(@max(1, citation.count orelse 1));
         }
         const unresolved = if (self.verification) |v| if (v.unresolved_markers) |m| m.len else 0 else 0;
+        const verify_agents = agent_policy.Agents.of(&self.usage);
         const action = agent_policy.installed(policy_hooks.VerifyFocus, .research_verify_focus, .{
             .sections = agent_policy.clampU32(count),
             .unresolved_markers = agent_policy.clampU32(unresolved),
@@ -1268,7 +1271,7 @@ const Run = struct {
                 .uncited = citations == 0,
                 .kbytes = agent_policy.clampU32(section.markdown.len / 1024),
             },
-        }) orelse return true;
+        }, verify_agents.context()) orelse return true;
         return action == .verify;
     }
 

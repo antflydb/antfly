@@ -3059,16 +3059,19 @@ pub const AntflyApiHandler = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const method = ctx.request.method;
+        const scope: policy_admin.ScopeParams = .{ .table = ctx.query("table"), .agent = ctx.query("agent") };
         if (method == .DELETE) {
-            const status = try policy_admin.uninstall(a, hook, action);
+            const status = try policy_admin.uninstall(a, hook, action, scope);
             if (try policyReplicationResponse(ctx, status)) |response| return response;
+            if (status == 400) return textResponse(ctx, status, "invalid policy scope");
             if (status != 204) return textResponse(ctx, status, "not found");
             _ = ctx.status(204);
             return ctx.response.build();
         }
         if (method == .POST and std.mem.eql(u8, action, "promote")) {
-            const status = try policy_admin.promote(a, hook);
+            const status = try policy_admin.promote(a, hook, scope);
             if (try policyReplicationResponse(ctx, status)) |response| return response;
+            if (status == 400) return textResponse(ctx, status, "invalid policy scope");
             if (status == 409) return textResponse(ctx, status, "hook accepts shadow policies only");
             if (status != 204) return textResponse(ctx, status, "no shadow policy installed");
             _ = ctx.status(204);
@@ -3080,7 +3083,7 @@ pub const AntflyApiHandler = struct {
         else if (method == .PUT and std.mem.eql(u8, action, "rules"))
             try policy_admin.setRules(a, hook, body)
         else if (method == .PUT)
-            try policy_admin.install(a, hook, action, body)
+            try policy_admin.install(a, hook, action, body, scope)
         else
             return textResponse(ctx, 405, "method not allowed");
         if (try policyReplicationResponse(ctx, result.status)) |response| return response;
