@@ -99,10 +99,10 @@ pub const Listener = struct {
         const self = try api.owner_alloc.create(Listener);
         errdefer api.owner_alloc.destroy(self);
         self.alloc = api.owner_alloc;
-        // Listener, connection, session, and watchdog tasks are long-lived.
+        // Accept and deadline monitoring are shared. Each connection owns a protocol task.
         // CopyBoth adds an input reader, poll timer, and publication worker.
         // Give those tasks separate capacity from API and durable storage I/O.
-        const workers = 1 + 6 * (@as(u32, config.max_connections) + 4);
+        const workers = 2 + 5 * (@as(u32, config.max_connections) + 4);
         self.network = .init(self.alloc, .{
             .async_limit = .nothing,
             .concurrent_limit = .limited(@min(workers, @import("antfly_runtime_fs").threaded_io_limits.service)),

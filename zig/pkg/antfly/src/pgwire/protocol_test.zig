@@ -3242,6 +3242,42 @@ fn sendQuery(stream: std.Io.net.Stream) !void {
     try writer.interface.flush();
 }
 
+test "pgwire shared deadlines expire incomplete startups while an authenticated client stays usable" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_connections = 1,
+        .limits = .{ .startup_timeout_ms = 300, .idle_timeout_ms = 10000 },
+    });
+    defer listener.deinit();
+    const address = listener.address();
+    const client = try address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var client_buffer: [1024]u8 = undefined;
+    var reader = client.reader(io, &client_buffer);
+    _ = try clientStartup(client, &reader.interface);
+
+    var stalled: [4]std.Io.net.Stream = undefined;
+    var opened: usize = 0;
+    defer for (stalled[0..opened]) |stream| stream.close(io);
+    for (&stalled) |*stream| {
+        stream.* = try address.connect(io, .{ .mode = .stream });
+        opened += 1;
+    }
+    for (stalled) |stream| {
+        var buffer: [16]u8 = undefined;
+        var stalled_reader = stream.reader(io, &buffer);
+        try std.testing.expectError(error.EndOfStream, stalled_reader.interface.takeByte());
+    }
+    var writer = client.writer(io, &.{});
+    try frame(&writer.interface, 'Q', "BEGIN\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'T', null);
+}
+
 test "pgwire structured shutdown cancels and joins active backend before releasing identity" {
     const server = @import("server.zig");
     var entered: std.Io.Event = .unset;

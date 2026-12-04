@@ -16,6 +16,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const backend = @import("backend.zig");
+const deadlines = @import("deadlines.zig");
 const Pool = @import("transaction_pool.zig").Pool;
 const Budget = @import("budget.zig").Budget;
 
@@ -102,7 +103,7 @@ pub const Server = struct {
     pub fn deinit(self: *Server) void {
         const state = self.state orelse return;
         self.state = null;
-        // Structured cancellation joins accept, watchdogs and every connection
+        // Structured cancellation joins accept, the timer and every connection
         // before freeing callbacks, sockets or registry entries. No detached
         // thread, timed leak, or shared-state use-after-free during shutdown.
         state.tasks.cancel(state.config.io);
@@ -119,6 +120,7 @@ const State = struct {
     config: Config,
     listener: std.Io.net.Server,
     pool: Pool,
+    deadlines: deadlines.Queue = .{},
     tasks: std.Io.Group = .init,
     active: std.atomic.Value(u32) = .init(0),
     mutex: std.Io.Mutex = .init,
@@ -230,6 +232,8 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         .wait_timeout_ms = config.transaction_wait_timeout_ms,
     } };
     errdefer self.listener.deinit(config.io);
+    try self.tasks.concurrent(config.io, deadlines.Queue.run, .{ &self.deadlines, config.io });
+    errdefer self.tasks.cancel(config.io);
     try self.tasks.concurrent(config.io, State.acceptLoop, .{self});
     return .{ .state = self };
 }
@@ -255,7 +259,9 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         .socket = stream.socket.handle,
         .key = endpoint.key,
     } else null else null;
+    var timer = deadlines.Timer{ .queue = &state.deadlines };
     var session = protocol.Session{
+        .timer = &timer,
         .alloc = budget.allocator(),
         .io = io,
         .source = state.config.backend,
@@ -304,41 +310,18 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
     }
 
     session.setDeadline(session.limits.startup_timeout_ms);
-    const Outcome = union(enum) { session: anyerror!void, deadline: std.Io.Cancelable!void };
-    var outcomes: [2]Outcome = undefined;
-    var select = std.Io.Select(Outcome).init(io, &outcomes);
+    defer timer.remove(io);
+    var protocol_task = io.concurrent(runProtocol, .{ &session, &timer.finished }) catch return;
     defer {
-        // Also wake request-owned native checkpoints. A storage mutation job
-        // may deliberately join uncancelably after durable admission instead
-        // of abandoning its response/identity memory when a socket closes.
         session.cancel_requested.store(true, .release);
-        select.cancelDiscard();
+        protocol_task.cancel(io);
     }
-    select.concurrent(.session, protocol.Session.run, .{&session}) catch return;
-    select.concurrent(.deadline, watchDeadline, .{&session}) catch return;
-    const outcome = select.await() catch return;
-    switch (outcome) {
-        .session => |result| result catch {},
-        // Closing a timed-out connection communicates an uncertain outcome for
-        // in-flight mutations; never fabricate a retry-safe backend error.
-        .deadline => {},
-    }
+    timer.finished.wait(io) catch return;
 }
 
-fn watchDeadline(session: *protocol.Session) std.Io.Cancelable!void {
-    while (true) {
-        // Reset before loading: a concurrent deadline update is either included
-        // in this load or leaves the event set. A newly shortened statement
-        // deadline must wake a watchdog waiting on the former idle deadline.
-        session.deadline_changed.reset();
-        const raw = session.deadline_ns.load(.acquire);
-        const deadline = std.Io.Clock.Timestamp{ .clock = .awake, .raw = .{ .nanoseconds = raw } };
-        session.deadline_changed.waitTimeout(session.io, .{ .deadline = deadline }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.Timeout => {},
-        };
-        if (session.deadline_ns.load(.acquire) <= std.Io.Clock.awake.now(session.io).nanoseconds) return;
-    }
+fn runProtocol(session: *protocol.Session, finished: *std.Io.Event) void {
+    defer finished.set(session.io);
+    session.run() catch {};
 }
 
 test "pgwire remote plaintext binding fails closed" {
@@ -364,37 +347,4 @@ test "pgwire listener owner joins idle accept and releases its bound port" {
     listener.deinit();
     var rebound = try address.listen(std.testing.io, .{ .reuse_address = true });
     rebound.deinit(std.testing.io);
-}
-
-test "pgwire shortening an idle deadline wakes its owner IO watchdog" {
-    const io = std.testing.io;
-    var session = protocol.Session{
-        .alloc = std.testing.allocator,
-        .io = io,
-        .source = undefined,
-        .reader = undefined,
-        .writer = undefined,
-    };
-    session.setDeadline(60_000);
-    const Outcome = union(enum) { watchdog: std.Io.Cancelable!void, guard: std.Io.Cancelable!void };
-    var outcomes: [2]Outcome = undefined;
-    var select = std.Io.Select(Outcome).init(io, &outcomes);
-    defer select.cancelDiscard();
-    try select.concurrent(.watchdog, watchDeadline, .{&session});
-    // Observe that the watcher consumed the old deadline notification before
-    // shortening it; otherwise the test could pass by starting after the update.
-    var retries: usize = 0;
-    while (session.deadline_changed.isSet() and retries < 3000) : (retries += 1)
-        try io.sleep(.fromMilliseconds(1), .awake);
-    try std.testing.expect(!session.deadline_changed.isSet());
-    session.setDeadline(1);
-    const guard = struct {
-        fn wait(clock_io: std.Io) std.Io.Cancelable!void {
-            try clock_io.sleep(.fromSeconds(10), .awake);
-        }
-    };
-    try select.concurrent(.guard, guard.wait, .{io});
-    const result = try select.await();
-    try std.testing.expect(result == .watchdog);
-    try result.watchdog;
 }

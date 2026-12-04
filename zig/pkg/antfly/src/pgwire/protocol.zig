@@ -193,7 +193,7 @@ pub const Session = struct {
     executing: std.atomic.Value(bool) = .init(false),
     // Listener watchdog uses the same owner clock as backend requests.
     deadline_ns: std.atomic.Value(i64) = .init(0),
-    deadline_changed: std.Io.Event = .unset,
+    timer: ?*@import("deadlines.zig").Timer = null,
     diagnostic: backend.Diagnostic = .{},
     mutation_ack_pending: bool = false,
     replication_administration: bool = false,
@@ -260,8 +260,12 @@ pub const Session = struct {
 
     pub fn setDeadline(self: *Session, ms: u32) void {
         const now: i64 = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
-        self.deadline_ns.store(now +| @as(i64, ms) * std.time.ns_per_ms, .release);
-        self.deadline_changed.set(self.io);
+        self.setAbsoluteDeadline(now +| @as(i64, ms) * std.time.ns_per_ms);
+    }
+
+    fn setAbsoluteDeadline(self: *Session, ns: i64) void {
+        self.deadline_ns.store(ns, .release);
+        if (self.timer) |timer| timer.update(self.io, ns);
     }
 
     pub fn run(self: *Session) !void {
@@ -1313,10 +1317,6 @@ pub const Session = struct {
     fn replicationNow(self: *Session) i64 {
         return @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
     }
-    fn replicationDeadline(self: *Session, deadline: i64) void {
-        self.deadline_ns.store(deadline, .release);
-        self.deadline_changed.set(self.io);
-    }
     fn replicationRequest(self: *Session, statement: []const u8, deadline: i64) backend.Request {
         var request_value = self.request(statement, &.{}, &.{});
         request_value.deadline.raw.nanoseconds = @min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_callback_ms) * std.time.ns_per_ms);
@@ -1326,10 +1326,10 @@ pub const Session = struct {
         try io.sleep(.fromMilliseconds(ms), .awake);
     }
     fn replicationWrite(self: *Session, bytes: []const u8, deadline: i64) !void {
-        self.replicationDeadline(@min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_write_ms) * std.time.ns_per_ms));
+        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_write_ms) * std.time.ns_per_ms));
         try self.writer.writeAll(bytes);
         try self.writer.flush();
-        self.replicationDeadline(deadline);
+        self.setAbsoluteDeadline(deadline);
     }
     fn replicationKeepalive(self: *Session, a: std.mem.Allocator, end: pgoutput.Lsn, reply: bool, deadline: i64) !void {
         const bytes = try pgoutput.copyData(a, .{ .keepalive = .{ .end = end, .server_time = try pgoutput.postgresTime(std.Io.Clock.real.now(self.io).nanoseconds), .request_reply = reply } }, replication_frame_bytes);
@@ -1365,7 +1365,7 @@ pub const Session = struct {
         try select.concurrent(.input, replication_input.read, .{ self.alloc, self.reader, self.identity.?.renewable });
         try select.concurrent(.tick, replicationTick, .{ self.io, @as(u32, 0) });
         self.replication_copy_active = true;
-        self.replicationDeadline(deadline);
+        self.setAbsoluteDeadline(deadline);
         // Text format, no ordinary COPY column descriptors.
         try self.message('W', &.{ 0, 0, 0 });
         try self.writer.flush();
@@ -1395,7 +1395,7 @@ pub const Session = struct {
                             if (@backingInt(feedback.flushed) > @backingInt(feedback_ceiling) or @backingInt(feedback.written) > @backingInt(feedback_ceiling) or @backingInt(feedback.applied) > @backingInt(feedback_ceiling)) return error.ProtocolViolation;
                             var scratch = std.heap.ArenaAllocator.init(self.alloc);
                             defer scratch.deinit();
-                            self.replicationDeadline(deadline);
+                            self.setAbsoluteDeadline(deadline);
                             try owner.authorizeRequest(scratch.allocator(), request_value, command_value);
                             stream.applyFeedback(scratch.allocator(), self.replicationRequest(statement, deadline), feedback) catch |err| {
                                 if (err != error.ReplicationFeedbackDeferred or self.cancel_requested.load(.acquire) or self.replicationNow() >= deadline) return err;
@@ -1404,7 +1404,7 @@ pub const Session = struct {
                             };
                             try owner.authorizeRequest(scratch.allocator(), self.replicationRequest(statement, deadline), command_value);
                             deadline = self.replicationNow() +| @as(i64, limits.replication_timeout_ms) * std.time.ns_per_ms;
-                            self.replicationDeadline(deadline);
+                            self.setAbsoluteDeadline(deadline);
                             if (feedback.request_reply) {
                                 try self.replicationKeepalive(scratch.allocator(), sent, false, deadline);
                                 last_keepalive = self.replicationNow();
@@ -1420,14 +1420,14 @@ pub const Session = struct {
                     // The read has a cooperative callback budget. Timing it
                     // out must not trigger the connection watchdog before the
                     // reader can report a retryable result.
-                    self.replicationDeadline(deadline);
+                    self.setAbsoluteDeadline(deadline);
                     try owner.authorizeRequest(scratch.allocator(), request_value, command_value);
                     var poll = stream.readMessage(scratch.allocator(), self.replicationRequest(statement, deadline), sent, pgoutput.max_message_bytes) catch |err| {
                         if (err == error.ReplicationReadDeferred and !self.cancel_requested.load(.acquire) and self.replicationNow() < deadline) {
                             // The backend guarantees that this failure moved
                             // no cursor. Require a fresh authorized read before
                             // emitting data or a keepalive for this position.
-                            self.replicationDeadline(deadline);
+                            self.setAbsoluteDeadline(deadline);
                             try select.concurrent(.tick, replicationTick, .{ self.io, deferred_poll_ms });
                             deferred_poll_ms = @min(deferred_poll_ms *| 2, max_idle_poll_ms);
                             continue;
@@ -1440,7 +1440,7 @@ pub const Session = struct {
                     if (@backingInt(poll.end_lsn) < @backingInt(observed_end)) return error.InvalidResult;
                     observed_end = poll.end_lsn;
                     try owner.authorizeRequest(scratch.allocator(), self.replicationRequest(statement, deadline), command_value);
-                    self.replicationDeadline(deadline);
+                    self.setAbsoluteDeadline(deadline);
                     if (poll.chunk != null and poll.chunks.len != 0) return error.InvalidResult;
                     const chunks = if (poll.chunk) |chunk| &[_]backend.ReplicationChunk{chunk} else poll.chunks;
                     for (chunks) |chunk| {
@@ -1448,11 +1448,11 @@ pub const Session = struct {
                         const next = std.math.add(u64, @backingInt(sent), chunk.bytes.len) catch return error.InvalidResult;
                         if (next > @backingInt(observed_end)) return error.InvalidResult;
                         const header = try pgoutput.walHeader(.{ .start = chunk.start_lsn, .end = observed_end, .server_time = try pgoutput.postgresTime(std.Io.Clock.real.now(self.io).nanoseconds), .payload = chunk.bytes });
-                        self.replicationDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
+                        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
                         try self.writer.writeAll(&header);
                         try self.writer.writeAll(chunk.bytes);
                         try self.writer.flush();
-                        self.replicationDeadline(deadline);
+                        self.setAbsoluteDeadline(deadline);
                         sent = @fromBackingInt(next);
                         if (next > @backingInt(feedback_ceiling)) feedback_ceiling = sent;
                     }
@@ -1478,7 +1478,7 @@ pub const Session = struct {
             },
             .tick => {},
         };
-        self.replicationDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
+        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
         try self.message('c', "");
         try self.command("COPY 0");
         try self.command("START_REPLICATION");
@@ -1558,15 +1558,13 @@ pub const Session = struct {
         const queue_deadline = @min(deadline, std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, pool.wait_timeout_ms) * std.time.ns_per_ms);
         // Bound the watchdog by the effective wait and one output deadline.
         // A large configured queue timeout must not pin a failed response.
-        self.deadline_ns.store(@as(i64, @intCast(queue_deadline)) +| @as(i64, self.limits.statement_timeout_ms) * std.time.ns_per_ms, .release);
-        self.deadline_changed.set(self.io);
+        self.setAbsoluteDeadline(@as(i64, @intCast(queue_deadline)) +| @as(i64, self.limits.statement_timeout_ms) * std.time.ns_per_ms);
         try pool.wait(self.io, &self.slot, &self.cancel_requested, .{ .clock = .awake, .raw = .{ .nanoseconds = queue_deadline } });
         if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) {
             pool.release(self.io, &self.slot);
             return error.QueryCanceled;
         }
-        self.deadline_ns.store(deadline, .release);
-        self.deadline_changed.set(self.io);
+        self.setAbsoluteDeadline(deadline);
     }
 
     fn dispatch(self: *Session, tag: u8, payload: []const u8) !void {
