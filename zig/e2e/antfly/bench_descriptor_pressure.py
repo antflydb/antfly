@@ -498,7 +498,7 @@ def wait_visible(
         if state.get("total_indexed") == count and (
             state.get("query_visible_doc_count") == count
             if require_query_visible_count
-            else state.get("readiness", {}).get("complete") is True
+            else state.get("milestones", {}).get("complete", {}).get("reached") is True
         ):
             return state
         failure_event.wait(min(0.25, remaining))

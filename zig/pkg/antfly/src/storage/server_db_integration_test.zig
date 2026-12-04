@@ -4318,7 +4318,7 @@ test "server index status reports ready for converged plural-source dense artifa
             const encoded = try @import("../api/indexes.zig").encodeSingleIndexLookup(alloc, "dv_document_chunks", config, &local_statuses);
             defer alloc.free(encoded);
             try @import("antfly-json").testing.expectSubsetJsonText(alloc,
-                \\{"status":{"backfill_state":"ready","backfill_active":false,"backfill_progress":1.0,"rebuilding":false,"dense_publish_pending":false,"publication":{"complete":true},"coverage":{"complete":true,"healthy":true},"readiness":{"state":"ready","pending_reasons":[],"sources":[{"artifact":"document_chunk_dense_v1","state":"ready","pending_reasons":[]}]},"milestones":{"complete":{"reached":true}}}}
+                \\{"status":{"backfill_state":"ready","backfill_active":false,"backfill_progress":1.0,"rebuilding":false,"dense_publish_pending":false,"publication":{"complete":true},"coverage":{"complete":true,"healthy":true},"milestones":{"complete":{"reached":true}},"readiness_state":"ready","pending_reasons":[],"sources":[{"artifact":"document_chunk_dense_v1","state":"ready","pending_reasons":[]}]}}
             , encoded);
         }
     };

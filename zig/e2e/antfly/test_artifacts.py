@@ -1268,8 +1268,8 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
         response.raise_for_status()
 
         def rebuilt():
-            status = stateful_api.get(path + "/indexes/pages")["status"]["readiness"]
-            return status["complete"] and status["queryable"]
+            status = stateful_api.get(path + "/indexes/pages")["status"]["milestones"]
+            return status["complete"]["reached"] and status["queryable"]["reached"]
 
         assert wait_until(rebuilt, timeout_s=90), stateful_api.get(
             path + "/indexes/pages"
@@ -1909,7 +1909,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert before_restart is not None, json.dumps(text_observation, indent=2)
-    text_incarnation = before_restart["detail"]["status"]["readiness"]["incarnation"]
+    text_incarnation = before_restart["detail"]["status"]["incarnation"]
 
     stateful_api.restart_server()
     baseline_restart = wait_until(
@@ -1918,10 +1918,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert baseline_restart is not None, json.dumps(text_observation, indent=2)
-    assert (
-        baseline_restart["detail"]["status"]["readiness"]["incarnation"]
-        == text_incarnation
-    )
+    assert baseline_restart["detail"]["status"]["incarnation"] == text_incarnation
 
     stateful_api.create_index(
         table_name,
@@ -1953,8 +1950,9 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
             detail
             if (detail := stateful_api.get_index(table_name, "document_vectors"))
             .get("status", {})
-            .get("readiness", {})
-            .get("queryable")
+            .get("milestones", {})
+            .get("queryable", {})
+            .get("reached")
             is True
             and detail["status"].get("doc_count") == 1
             else None
@@ -1999,10 +1997,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert after_embedding_add is not None, json.dumps(text_observation, indent=2)
-    assert (
-        after_embedding_add["detail"]["status"]["readiness"]["incarnation"]
-        == text_incarnation
-    )
+    assert after_embedding_add["detail"]["status"]["incarnation"] == text_incarnation
 
     stateful_api.restart_server()
     after_final_restart = wait_until(
@@ -2011,10 +2006,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert after_final_restart is not None, json.dumps(text_observation, indent=2)
-    assert (
-        after_final_restart["detail"]["status"]["readiness"]["incarnation"]
-        == text_incarnation
-    )
+    assert after_final_restart["detail"]["status"]["incarnation"] == text_incarnation
 
 
 def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
@@ -2155,12 +2147,12 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             def published():
                 detail = stateful_api.get_index(owner_table, index_name)
                 status = detail.get("status", {})
-                readiness = status.get("readiness", {})
-                sources = readiness.get("sources", [])
+                sources = status.get("sources", [])
                 if (
                     status.get("total_indexed") == 1
                     and status.get("query_visible_doc_count") == 1
-                    and readiness.get("complete") is True
+                    and status.get("milestones", {}).get("complete", {}).get("reached")
+                    is True
                     and len(sources) == 1
                     and sources[0].get("artifact") == "document_dense_v1"
                     and sources[0].get("complete") is True
@@ -2183,12 +2175,8 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             # The per-group and aggregate projections must retain the same
             # source publication proof through owner and cache snapshot copies.
             for shard in detail["shard_status"].values():
-                shard_readiness = shard["readiness"]
-                assert shard_readiness["complete"] is True, shard
-                assert (
-                    shard_readiness["sources"]
-                    == detail["status"]["readiness"]["sources"]
-                )
+                assert shard["milestones"]["complete"]["reached"] is True, shard
+                assert shard["sources"] == detail["status"]["sources"]
             response = stateful_api.query_table(
                 owner_table,
                 {
@@ -2654,7 +2642,7 @@ def test_artifact_chunk_embeddings_complete_background_publication(
         status = detail.get("status", {})
         if (
             status.get("backfill_state") == "ready"
-            and status.get("readiness", {}).get("state") == "ready"
+            and status.get("readiness_state") == "ready"
             and status.get("searchable_vectors") == expected_vectors
         ):
             return detail
@@ -2680,9 +2668,9 @@ def test_artifact_chunk_embeddings_complete_background_publication(
     assert status["coverage"]["healthy"] is True
     assert status["coverage"]["source_total"] == len(rows)
     assert status["coverage"]["covered"] == len(rows)
-    assert status["readiness"]["pending_reasons"] == []
+    assert status["pending_reasons"] == []
     assert status["milestones"]["complete"]["reached"] is True
-    sources = status["readiness"]["sources"]
+    sources = status["sources"]
     assert len(sources) == 1
     assert sources[0]["artifact"] == embedding_name
     assert sources[0]["state"] == "ready"

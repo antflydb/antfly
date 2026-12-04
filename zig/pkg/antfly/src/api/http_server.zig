@@ -19732,13 +19732,10 @@ pub const ApiHttpServer = struct {
         if (!status.found_existing or status.value_ptr.* != .object) status.value_ptr.* = .{ .object = .empty };
         const fields = &status.value_ptr.object;
         const cyclic = observed == .graph_cycle;
-        const readiness = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{
-            .state = if (cyclic) @as([]const u8, "failed") else "pending",
-            .queryable = false,
-            .complete = false,
-            .pending_reasons = [_][]const u8{if (cyclic) "load_failure" else "publication"},
-        }, .{}), .{});
-        try fields.put(a, "readiness", readiness);
+        try fields.put(a, "readiness_state", .{ .string = if (cyclic) "failed" else "pending" });
+        var reasons = std.json.Array.init(a);
+        try reasons.append(.{ .string = if (cyclic) "load_failure" else "publication" });
+        try fields.put(a, "pending_reasons", .{ .array = reasons });
         const milestone = .{ .reached = false, .blockers = [_][]const u8{if (cyclic) "graph_cycle" else "dag_activation"} };
         try fields.put(a, "milestones", try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .queryable = milestone, .complete = milestone }, .{}), .{}));
         if (cyclic) try fields.put(a, "error", .{ .string = "graph_cycle: existing relationships violate the declared DAG constraint" });
@@ -27872,7 +27869,7 @@ pub const ApiHttpServer = struct {
                 false,
             ),
             error.QueryEmbeddingInputTooLarge => try contextualQueryDependencyErrorResponse(self.alloc, 413, "query_embedding_input_too_large", "query embedding input too large", false),
-            error.DocumentArtifactPublicationFailed => try contextualQueryDependencyErrorResponse(self.alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false),
+            error.DocumentArtifactPublicationFailed => try contextualCodedErrorResponse(true, self.alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false),
             error.EmbeddingIndexNotFound => try contextualQueryDependencyErrorResponse(self.alloc, 422, "embedding_index_not_found", "embedding index not found", false),
             error.QueryEmbeddingOverloaded => try contextualQueryDependencyErrorResponse(self.alloc, 429, "query_embedding_overloaded", "query embedding overloaded", true),
             error.EmbedRateLimited => try contextualQueryDependencyErrorResponse(self.alloc, 429, "query_embedding_rate_limited", "query embedding rate limited", true),
@@ -27885,7 +27882,7 @@ pub const ApiHttpServer = struct {
             error.DecisionProviderUnavailable, error.MissingDecisionApiKey => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .decision_provider_unavailable),
             error.DecisionRateLimited => try contextualQueryDependencyErrorResponse(self.alloc, 429, "decision_rate_limited", "decision provider rate limited", true),
             error.DecisionUpstreamFailure, error.DecisionUnauthorized, error.InvalidDecisionOutput => try contextualQueryDependencyErrorResponse(self.alloc, 502, "decision_upstream_failure", "decision provider failed", false),
-            error.InferenceAttributionDenied => try contextualQueryDependencyErrorResponse(self.alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
+            error.InferenceAttributionDenied => try contextualCodedErrorResponse(true, self.alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.RerankRateLimited => try contextualQueryDependencyErrorResponse(self.alloc, 429, "reranker_rate_limited", "reranker rate limited", true),
             error.RerankTransientFailure => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .reranker_temporarily_unavailable),
             error.RerankUpstreamFailure => try contextualQueryDependencyErrorResponse(self.alloc, 502, "reranker_upstream_failure", "reranker provider failed", false),
@@ -27895,8 +27892,8 @@ pub const ApiHttpServer = struct {
             error.ModelNotFound => contextual_operations.json(try self.alloc.dupe(u8, "{\"error\":\"MODEL_NOT_FOUND\",\"message\":\"model not found\"}"), false),
             error.DocIdentityNamespaceMismatch => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .doc_identity_unavailable),
             error.IndexRebuilding => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
-            error.ReembedBudgetExceeded => try contextualQueryDependencyErrorResponse(self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
-            error.ReembedSetupRetry => try contextualQueryDependencyErrorResponse(self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
+            error.ReembedBudgetExceeded => try contextualCodedErrorResponse(true, self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
+            error.ReembedSetupRetry => try contextualCodedErrorResponse(true, self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
             error.MetricNotReady => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .metric_not_ready),
             error.MetricStale => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .metric_stale),
@@ -32687,7 +32684,18 @@ fn contextualQueryDependencyErrorResponse(
     message: []const u8,
     retryable: bool,
 ) !contextual_operations.OwnedResponse {
-    var response = try public_table_http.queryDependencyErrorOwnedResponse(alloc, status, code, message, retryable);
+    return contextualCodedErrorResponse(false, alloc, status, code, message, retryable);
+}
+
+fn contextualCodedErrorResponse(
+    comptime include_error: bool,
+    alloc: std.mem.Allocator,
+    status: u16,
+    code: []const u8,
+    message: []const u8,
+    retryable: bool,
+) !contextual_operations.OwnedResponse {
+    var response = try public_table_http.codedErrorOwnedResponse(include_error, alloc, status, code, message, retryable);
     defer response.deinit(alloc);
     return try contextualResponseFromPublicTable(alloc, response);
 }
@@ -50567,9 +50575,9 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.StorageBusy, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.IndexRebuilding, .status = 503, .body = "", .json = true, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .query_error = error.EmbedTransientFailure, .status = 503, .body = "", .json = true, .unavailable_code = "query_embedding_temporarily_unavailable", .unavailable_message = "query embedding temporarily unavailable" },
-        .{ .query_error = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"error\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after = true },
+        .{ .query_error = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after = true },
         .{ .query_error = error.RerankTransientFailure, .status = 503, .body = "", .json = true, .unavailable_code = "reranker_temporarily_unavailable", .unavailable_message = "reranker temporarily unavailable" },
-        .{ .query_error = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"error\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
+        .{ .query_error = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
         .{ .query_error = error.TableNotFound, .status = 404, .body = "not found" },
         .{ .query_error = error.InvalidManifest, .status = 500, .body = "{\"code\":\"table_storage_unreadable\",\"error\":\"InvalidManifest\",\"message\":\"table storage unreadable\",\"retryable\":false}", .json = true },
         .{ .query_error = error.ReembedBudgetExceeded, .status = 422, .body = "{\"code\":\"reembed_budget_exceeded\",\"error\":\"reembed_budget_exceeded\",\"message\":\"re-embedding budget exceeded; increase reembed_budget_ms or set it to zero\",\"retryable\":false}", .json = true },

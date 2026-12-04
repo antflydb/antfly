@@ -517,9 +517,22 @@ class IndexReadinessProtocolError(AssertionError):
 
 
 def _canonical_index_readiness(status: dict[str, Any]) -> dict[str, Any] | None:
-    if "readiness" not in status:
+    if "readiness_state" in status:
+        milestones = status.get("milestones")
+        if not isinstance(milestones, dict):
+            raise IndexReadinessProtocolError("status.milestones must be an object")
+        readiness = {**status, "state": status["readiness_state"]}
+        for field in ("queryable", "complete"):
+            milestone = milestones.get(field)
+            if not isinstance(milestone, dict):
+                raise IndexReadinessProtocolError(
+                    f"status.milestones.{field} must be an object"
+                )
+            readiness[field] = milestone.get("reached")
+    elif "readiness" in status:
+        readiness = status["readiness"]
+    else:
         return None
-    readiness = status["readiness"]
     if not isinstance(readiness, dict):
         raise IndexReadinessProtocolError(
             "status.readiness must be an object when present, "
@@ -576,7 +589,6 @@ def ready_index_status(
     # Current status owns readiness through milestone-specific facts. Once the
     # requested milestone is reached, background work belonging only to a
     # later milestone must not be reinterpreted as a blocker by this client.
-    # Absence of `milestones` identifies the released v0.2.0 fallback below.
     if isinstance(status.get("milestones"), dict):
         milestone = status["milestones"].get(until)
         readiness = _canonical_index_readiness(status)
@@ -595,29 +607,23 @@ def ready_index_status(
             return None
         return status
 
-    # v0.2.0 has no milestone contract. Its only safe interpretation is the
-    # historical fully-settled state for either requested milestone.
+    # Released v0.3.x lake and serverless observations may lack milestones.
     readiness = _canonical_index_readiness(status)
-    if readiness is not None:
-        if readiness.get("state") != "ready":
-            return None
-        if (
-            readiness.get("queryable") is not True
-            or readiness.get("complete") is not True
-        ):
-            return None
-        published_revision = readiness.get("published_revision")
-        target_revision = readiness.get("target_revision")
-        # Revision receipts are optional for immutable serverless artifacts
-        # that do not expose a replay domain. When a receipt is present, the
-        # parser above guarantees a complete integer pair and readiness must
-        # still fail closed until the published revision reaches its target.
-        if published_revision is not None and published_revision < target_revision:
-            return None
+    if readiness is None:
+        return None
+    if readiness.get("state") != "ready":
+        return None
+    if readiness.get("queryable") is not True or readiness.get("complete") is not True:
+        return None
+    published_revision = readiness.get("published_revision")
+    target_revision = readiness.get("target_revision")
+    # Revision receipts are optional for immutable serverless artifacts
+    # that do not expose a replay domain. When a receipt is present, the
+    # parser above guarantees a complete integer pair and readiness must
+    # still fail closed until the published revision reaches its target.
+    if published_revision is not None and published_revision < target_revision:
+        return None
     if "backfill_state" in status and status.get("backfill_state") != "ready":
-        # v0.2.0 exposes this field without canonical readiness. Current
-        # serverless artifacts can expose both, so neither signal may weaken
-        # the other when milestones are absent.
         return None
     if status.get("materialization_blocked", False):
         return None

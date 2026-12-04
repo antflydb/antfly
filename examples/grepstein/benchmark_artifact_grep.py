@@ -274,8 +274,8 @@ def trial(binary, grep, texts, substring, previous_server=None):
                 end = time.monotonic() + 120
                 while time.monotonic() < end:
                     info = api("GET", "/indexes/" + name)
-                    ready = info.get("status", {}).get("readiness", {})
-                    if ready.get("complete"):
+                    ready = info.get("status", {}).get("milestones", {})
+                    if ready.get("complete", {}).get("reached"):
                         break
                     time.sleep(0.1)
                 else:

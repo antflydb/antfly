@@ -349,7 +349,7 @@ func TestQualificationDispatchUsesSavedProfile(t *testing.T) {
 				if !strings.Contains(r.URL.Path, "/indexes/") {
 					t.Errorf("mismatched profile reached extraction: %s", r.URL.Path)
 				}
-				fmt.Fprint(w, `{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":true}}}}`)
+				fmt.Fprint(w, `{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
 			}))
 			defer server.Close()
 			q, err := qualifyCorpus(server.Client(), server.URL+"/tables/pictures", state)

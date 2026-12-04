@@ -183,7 +183,9 @@ def main():
                             )
                             status = index.get("status") or {}
                             if (
-                                not status.get("readiness", {}).get("complete")
+                                not status.get("milestones", {})
+                                .get("complete", {})
+                                .get("reached")
                                 or status.get("searchable_vectors") != expected
                                 or status.get("rebuilding")
                             ):

@@ -89,3 +89,24 @@ Colony object listings return `objects`, `prefixes` and `truncated`. Authenticat
 invitation lists return `invitation_id`. Emailed links use the issued bearer token.
 The metering scheduler uses `cloud_meter_resources`. The queue migration renames
 outstanding `cloud_meter_node_hours` jobs before the new workers start.
+
+## Index observations and query errors
+
+Full-text, embeddings, algebraic and graph index stats expose serving and convergence through
+`status.milestones.queryable.reached` and `status.milestones.complete.reached`.
+Read `readiness_state`, `pending_reasons`, `sources` and revision fields directly from
+`status`. The same fields apply to shard observations. An index alias keeps its
+`readiness` receipt, which records the evidence that admitted the swap. Colony and
+the source SDK can read released v0.3.x observations during an upgrade.
+
+Query dependency failures identify their cause with `code`. Use `message` for
+display and `retryable` and `Retry-After` for retry decisions. A document artifact
+publication conflict still carries its `error` discriminator on HTTP 409. In
+TypeScript catch `QueryTemporarilyUnavailableError` and inspect `code` to
+identify a temporarily unavailable storage read.
+
+Use `SearchStream` and `SearchStreamBoundary` in source clients. Version 1
+stream payloads continue to work. Colony proxy route discovery returns namespace
+and pool name together in `PoolTargets`. Configure spooling with `SpoolDir`
+and `MaxSpooledBytes`. Opening an old email-change link shows that email changes
+are disabled and leaves the token unused.

@@ -43,7 +43,7 @@ from run_posting_locality_ab import (
 def ready(payload):
     status = payload.get("status", {})
     return (
-        status.get("readiness", {}).get("state") == "ready"
+        status.get("readiness_state") == "ready"
         and not status.get("backfill_active", True)
         and not status.get("dense_publish_pending", True)
         and not status.get("dense_vector_projection_pending", False)

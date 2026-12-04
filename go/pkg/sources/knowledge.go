@@ -389,29 +389,8 @@ func QueryKnowledge(ctx context.Context, p KnowledgeQueryClient, b Binding, requ
 		if !idx.Status.Readiness.Complete || !idx.Status.Readiness.Queryable {
 			return [32]byte{}, fmt.Errorf("native graph is incomplete")
 		}
-		// Preserve native incarnation and exact u64 generation/revision values.
-		// The compatibility decoder intentionally ignores some status fields;
-		// hashing its reduced view would miss a same-config index replacement.
-		var wire struct {
-			Config json.RawMessage `json:"config"`
-			Status struct {
-				Readiness      json.RawMessage `json:"readiness"`
-				ResolverReplay struct {
-					Resolvers json.RawMessage `json:"resolvers"`
-				} `json:"resolver_replay"`
-			} `json:"status"`
-		}
-		if err = json.Unmarshal(raw, &wire); err != nil {
-			return [32]byte{}, err
-		}
-		// Fence only consumers of this graph's artifact set. Table-wide
-		// diagnostics also contain unrelated resolvers; their creation or
-		// observation order must not invalidate an otherwise stable query.
-		wire.Status.ResolverReplay.Resolvers, err = json.Marshal(nativeGraphResolvers(selected, idx))
-		if err != nil {
-			return [32]byte{}, err
-		}
-		encoded, err := json.Marshal(wire)
+		// Unrelated resolvers may advance independently of this query.
+		encoded, err := json.Marshal([]any{idx.Config, idx.Status.fence, nativeGraphResolvers(selected, idx)})
 
 		return sha256.Sum256(encoded), err
 	}

@@ -615,13 +615,13 @@ def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
             return None
         response.raise_for_status()
         status = response.json()["status"]
-        if status["readiness"]["state"] == "failed":
+        if status["readiness_state"] == "failed":
             return status
         return None
 
     status = wait_until(failure, timeout_s=120, interval_s=0.5)
     assert status is not None
-    assert not status["readiness"]["queryable"]
+    assert not status["milestones"]["queryable"]["reached"]
     assert "graph_cycle" in status["error"]
     assert "00-node" not in status["error"]
     assert "f0-node" not in status["error"]
@@ -630,7 +630,7 @@ def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
     taxonomy = next(
         index for index in listed.json() if index["config"]["name"] == "taxonomy"
     )
-    assert taxonomy["status"]["readiness"] == status["readiness"]
+    assert taxonomy["status"]["milestones"] == status["milestones"]
     assert taxonomy["status"]["error"] == status["error"]
 
 

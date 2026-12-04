@@ -821,7 +821,10 @@ def test_lexical_visibility_waits_for_completion_within_shared_deadline(monkeypa
         return {
             "status": {
                 "total_indexed": 256,
-                "readiness": {"queryable": True, "complete": len(requests) > 1},
+                "milestones": {
+                    "queryable": {"reached": True},
+                    "complete": {"reached": len(requests) > 1},
+                },
             }
         }
 
@@ -841,7 +844,7 @@ def test_lexical_visibility_waits_for_completion_within_shared_deadline(monkeypa
         check_health=lambda: None,
         failure_event=SimpleNamespace(wait=wait),
     )
-    assert status["readiness"]["complete"]
+    assert status["milestones"]["complete"]["reached"]
     assert requests == [
         ("/tables/documents/indexes/lexical", 3.0),
         ("/tables/documents/indexes/lexical", 2.75),

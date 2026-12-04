@@ -2269,10 +2269,17 @@ components:
           enum:
             - full_text
           description: "Discriminator for the index stats variant."
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: "Deprecated compatibility projection. Use milestones and revision fields."
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -2993,10 +3000,17 @@ components:
           enum:
             - embeddings
           description: "Discriminator for the index stats variant."
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: "Deprecated compatibility projection. Use milestones and the explicit status dimensions."
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -3496,10 +3510,17 @@ components:
           enum:
             - algebraic
           description: "Discriminator for the index stats variant."
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: "Deprecated compatibility projection. Use milestones and revision fields."
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -4153,10 +4174,17 @@ components:
           enum:
             - graph
           description: "Discriminator for the index stats variant."
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: "Deprecated compatibility projection. Use milestones and revision fields."
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string

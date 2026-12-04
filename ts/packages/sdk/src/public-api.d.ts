@@ -8726,8 +8726,6 @@ export interface components {
         QueryDependencyError: {
             /** @enum {string} */
             code: "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
-            /** @description Legacy alias of code. Use code for programmatic handling. */
-            error: string;
             message: string;
             retryable: boolean;
         };
@@ -21627,29 +21625,6 @@ export interface components {
             /** @description Stable, machine-readable blockers or failure reasons for this source. Empty when state is ready. */
             pending_reasons: components["schemas"]["IndexSourceReadinessReason"][];
         };
-        IndexReadinessStatus: {
-            state: components["schemas"]["IndexReadinessState"];
-            /** @description Whether the current index runtime can safely answer queries. Full-text extraction gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable or incompatible serving state still does. */
-            queryable: boolean;
-            /** @description Whether the desired incarnation has complete coverage and publication at the captured target according to its configured policies and producer revision fences. Later writes can reopen completion. This observation is not a coverage certificate for an arbitrary retained query snapshot. */
-            complete: boolean;
-            /** @description Opaque identity for the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
-            incarnation?: string;
-            /**
-             * Format: uint64
-             * @description Highest captured source/replay revision required by this readiness observation.
-             */
-            target_revision?: number;
-            /**
-             * Format: uint64
-             * @description Highest revision published to the query-visible index represented by this observation.
-             */
-            published_revision?: number;
-            /** @description Stable, machine-readable blockers or failure reasons. Empty when state is ready. */
-            pending_reasons: components["schemas"]["IndexReadinessReason"][];
-            /** @description Operational readiness for each configured artifact stream. Present only for artifact-backed indexes, in configuration order. */
-            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
-        };
         IndexMilestoneStatus: {
             /** @description Whether this milestone is satisfied by the observed index incarnation. */
             reached: boolean;
@@ -21682,11 +21657,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "full_text";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and revision fields.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -22106,11 +22080,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "embeddings";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and the explicit status dimensions.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -22397,11 +22370,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "graph";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and revision fields.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -22555,11 +22527,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "algebraic";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and revision fields.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -25047,6 +25018,29 @@ export interface components {
             context?: Record<string, never>[];
             /** @description IDs of retrieved documents (for retrieval metrics) */
             retrieved_ids?: string[];
+        };
+        IndexReadinessStatus: {
+            state: components["schemas"]["IndexReadinessState"];
+            /** @description Whether the current index runtime can safely answer queries. Full-text extraction gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable or incompatible serving state still does. */
+            queryable: boolean;
+            /** @description Whether the desired incarnation has complete coverage and publication at the captured target according to its configured policies and producer revision fences. Later writes can reopen completion. This observation is not a coverage certificate for an arbitrary retained query snapshot. */
+            complete: boolean;
+            /** @description Opaque identity for the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
+            incarnation?: string;
+            /**
+             * Format: uint64
+             * @description Highest captured source/replay revision required by this readiness observation.
+             */
+            target_revision?: number;
+            /**
+             * Format: uint64
+             * @description Highest revision published to the query-visible index represented by this observation.
+             */
+            published_revision?: number;
+            /** @description Stable, machine-readable blockers or failure reasons. Empty when state is ready. */
+            pending_reasons: components["schemas"]["IndexReadinessReason"][];
+            /** @description Operational readiness for each configured artifact stream. Present only for artifact-backed indexes, in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
         };
         IndexAlias: {
             index: string;

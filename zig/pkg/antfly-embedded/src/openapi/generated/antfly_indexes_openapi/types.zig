@@ -130,8 +130,10 @@ pub const AlgebraicIndexStatsIndexType = enum {
 pub const AlgebraicIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: AlgebraicIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and revision fields.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -231,7 +233,9 @@ pub const AlgebraicIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
@@ -317,8 +321,16 @@ pub const AlgebraicIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {
@@ -4201,8 +4213,10 @@ pub const EmbeddingsIndexStatsIndexType = enum {
 pub const EmbeddingsIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: EmbeddingsIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and the explicit status dimensions.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -4303,7 +4317,9 @@ pub const EmbeddingsIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
@@ -4386,8 +4402,16 @@ pub const EmbeddingsIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {
@@ -5798,8 +5822,10 @@ pub const FullTextIndexStatsIndexType = enum {
 pub const FullTextIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: FullTextIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and revision fields.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -5876,7 +5902,9 @@ pub const FullTextIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
@@ -5939,8 +5967,16 @@ pub const FullTextIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {
@@ -7318,8 +7354,10 @@ pub const GraphIndexStatsIndexType = enum {
 pub const GraphIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: GraphIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and revision fields.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -7400,7 +7438,9 @@ pub const GraphIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
@@ -7467,8 +7507,16 @@ pub const GraphIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {

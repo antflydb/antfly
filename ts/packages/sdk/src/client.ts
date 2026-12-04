@@ -354,16 +354,6 @@ export class StorageResourceExhaustedError extends Error {
   }
 }
 
-/** @deprecated Catch QueryTemporarilyUnavailableError to handle every retryable query 503. */
-export class StorageReadTemporarilyUnavailableError extends QueryTemporarilyUnavailableError {
-  declare readonly code: "storage_read_temporarily_unavailable";
-
-  constructor(message: string, retryAfterSeconds: number | undefined) {
-    super(message, "storage_read_temporarily_unavailable", retryAfterSeconds);
-    this.name = "StorageReadTemporarilyUnavailableError";
-  }
-}
-
 /** Another advance call already holds the lease for this research job. */
 export class ResearchJobAdvanceConflictError extends Error {
   readonly status = 409 as const;
@@ -506,9 +496,6 @@ function queryError(prefix: string, error: unknown, response: Response | undefin
     const retryAfter = Number.parseInt(response?.headers.get("Retry-After") ?? "", 10);
     const retryAfterSeconds =
       Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined;
-    if (code === "storage_read_temporarily_unavailable") {
-      return new StorageReadTemporarilyUnavailableError(message, retryAfterSeconds);
-    }
     return new QueryTemporarilyUnavailableError(
       message,
       code as QueryTemporarilyUnavailableCode,

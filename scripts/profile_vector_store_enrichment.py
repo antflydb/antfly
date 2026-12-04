@@ -128,7 +128,7 @@ def main():
                     response.raise_for_status()
                     statuses[name] = response.json().get("status", {})
                 if all(
-                    status.get("readiness", {}).get("complete")
+                    status.get("milestones", {}).get("complete", {}).get("reached")
                     and not status.get("backfill_active", True)
                     for status in statuses.values()
                 ):
@@ -182,7 +182,9 @@ def main():
                         and status.get("total_indexed") == args.rows
                         and text_status.get("total_indexed") == args.rows
                         and all(
-                            current.get("readiness", {}).get("complete")
+                            current.get("milestones", {})
+                            .get("complete", {})
+                            .get("reached")
                             and not current.get("backfill_active", True)
                             and not current.get("repair")
                             for current in (status, text_status)

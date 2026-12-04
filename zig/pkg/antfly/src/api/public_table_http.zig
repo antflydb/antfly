@@ -988,14 +988,24 @@ pub fn queryDependencyErrorOwnedResponse(
     message: []const u8,
     retryable: bool,
 ) !OwnedResponse {
+    return codedErrorOwnedResponse(false, alloc, status, code, message, retryable);
+}
+
+pub fn codedErrorOwnedResponse(
+    comptime include_error: bool,
+    alloc: std.mem.Allocator,
+    status: u16,
+    code: []const u8,
+    message: []const u8,
+    retryable: bool,
+) !OwnedResponse {
+    const body = if (include_error)
+        try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .@"error" = code, .message = message, .retryable = retryable }, .{})
+    else
+        try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .message = message, .retryable = retryable }, .{});
     return .{
         .status = status,
-        .body = try std.json.Stringify.valueAlloc(alloc, .{
-            .code = code,
-            .@"error" = code,
-            .message = message,
-            .retryable = retryable,
-        }, .{}),
+        .body = body,
         .json = true,
         .retry_after_seconds = if (retryable) 1 else null,
     };
@@ -1018,14 +1028,17 @@ test "query dependency errors expose a stable JSON retry contract" {
 
     const Parsed = struct {
         code: []const u8,
-        @"error": []const u8,
         message: []const u8,
         retryable: bool,
     };
     var parsed = try std.json.parseFromSlice(Parsed, alloc, response.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("reranker_rate_limited", parsed.value.code);
-    try std.testing.expectEqualStrings(parsed.value.code, parsed.value.@"error");
+    var conflict = try codedErrorOwnedResponse(true, alloc, 409, "document_artifact_publication_failed", "publication failed", false);
+    defer conflict.deinit(alloc);
+    var envelope = try std.json.parseFromSlice(std.json.Value, alloc, conflict.body, .{});
+    defer envelope.deinit();
+    try std.testing.expectEqualStrings("document_artifact_publication_failed", envelope.value.object.get("error").?.string);
     try std.testing.expectEqualStrings("reranker rate limited", parsed.value.message);
     try std.testing.expect(parsed.value.retryable);
 }
@@ -2137,7 +2150,7 @@ pub fn handleTableQueryRequest(
                 return try queryDependencyErrorOwnedResponse(alloc, 413, "query_embedding_input_too_large", "query embedding input too large", false);
             },
             error.DocumentArtifactPublicationFailed => {
-                return try queryDependencyErrorOwnedResponse(alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false);
+                return try codedErrorOwnedResponse(true, alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false);
             },
             error.EmbeddingIndexNotFound => {
                 return try queryDependencyErrorOwnedResponse(alloc, 422, "embedding_index_not_found", "embedding index not found", false);
@@ -2163,7 +2176,7 @@ pub fn handleTableQueryRequest(
             error.ValueSearchRequiresScan => return try queryDependencyErrorOwnedResponse(alloc, 422, "value_verification_requires_scan", "no compatible indexed candidate plan; explicitly permit scans with execution.value_verification.allow_scan", false),
             error.ValueSearchLimitExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "value_verification_limit_exceeded", "logical value search exceeded its verification budget", false),
             error.DecisionLimitExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "decision_limit_exceeded", "decision evaluation budget exceeded", false),
-            error.InferenceAttributionDenied => return try queryDependencyErrorOwnedResponse(alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
+            error.InferenceAttributionDenied => return try codedErrorOwnedResponse(true, alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.RerankRateLimited => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "reranker_rate_limited", "reranker rate limited", true);
             },
@@ -2178,8 +2191,8 @@ pub fn handleTableQueryRequest(
             error.Timeout => {
                 return try queryDependencyErrorOwnedResponse(alloc, 504, "query_timeout", "query timed out", true);
             },
-            error.ReembedBudgetExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
-            error.ReembedSetupRetry => return try queryDependencyErrorOwnedResponse(alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
+            error.ReembedBudgetExceeded => return try codedErrorOwnedResponse(true, alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
+            error.ReembedSetupRetry => return try codedErrorOwnedResponse(true, alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => {
                 std.log.warn("public table query detected incomplete index generation table={s}", .{table_name});
                 return try queryTemporarilyUnavailableOwnedResponse(alloc, .index_rebuilding);
@@ -4621,16 +4634,16 @@ test "public table query handler preserves retryable failure status" {
     const cases = [_]Case{
         .{ .err = error.MetricNotReady, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "metric_not_ready", .unavailable_message = "graph metric has no published generation" },
         .{ .err = error.MetricStale, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "metric_stale", .unavailable_message = "graph metric is awaiting a fresh generation" },
-        .{ .err = error.QueryEmbeddingInputTooLarge, .status = 413, .body = "{\"code\":\"query_embedding_input_too_large\",\"error\":\"query_embedding_input_too_large\",\"message\":\"query embedding input too large\",\"retryable\":false}", .json = true },
+        .{ .err = error.QueryEmbeddingInputTooLarge, .status = 413, .body = "{\"code\":\"query_embedding_input_too_large\",\"message\":\"query embedding input too large\",\"retryable\":false}", .json = true },
         .{ .err = error.RerankTransientFailure, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "reranker_temporarily_unavailable", .unavailable_message = "reranker temporarily unavailable" },
-        .{ .err = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"error\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
-        .{ .err = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"error\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
-        .{ .err = error.QueryEmbeddingOverloaded, .status = 429, .body = "{\"code\":\"query_embedding_overloaded\",\"error\":\"query_embedding_overloaded\",\"message\":\"query embedding overloaded\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
-        .{ .err = error.EmbedRateLimited, .status = 429, .body = "{\"code\":\"query_embedding_rate_limited\",\"error\":\"query_embedding_rate_limited\",\"message\":\"query embedding rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
+        .{ .err = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
+        .{ .err = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
+        .{ .err = error.QueryEmbeddingOverloaded, .status = 429, .body = "{\"code\":\"query_embedding_overloaded\",\"message\":\"query embedding overloaded\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
+        .{ .err = error.EmbedRateLimited, .status = 429, .body = "{\"code\":\"query_embedding_rate_limited\",\"message\":\"query embedding rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
         .{ .err = error.EmbedTransientFailure, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "query_embedding_temporarily_unavailable", .unavailable_message = "query embedding temporarily unavailable" },
         .{ .err = error.DistributedQueryUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
-        .{ .err = error.DecisionLimitExceeded, .status = 422, .body = "{\"code\":\"decision_limit_exceeded\",\"error\":\"decision_limit_exceeded\",\"message\":\"decision evaluation budget exceeded\",\"retryable\":false}", .json = true },
-        .{ .err = error.EmbedUpstreamFailure, .status = 502, .body = "{\"code\":\"query_embedding_upstream_failure\",\"error\":\"query_embedding_upstream_failure\",\"message\":\"query embedding provider failed\",\"retryable\":false}", .json = true },
+        .{ .err = error.DecisionLimitExceeded, .status = 422, .body = "{\"code\":\"decision_limit_exceeded\",\"message\":\"decision evaluation budget exceeded\",\"retryable\":false}", .json = true },
+        .{ .err = error.EmbedUpstreamFailure, .status = 502, .body = "{\"code\":\"query_embedding_upstream_failure\",\"message\":\"query embedding provider failed\",\"retryable\":false}", .json = true },
         .{ .err = error.IndexRebuilding, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .err = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .err = error.RetainedQuerySnapshotUnavailable, .status = 409, .body = "{\"error\":\"retained_query_snapshot_unavailable\"}", .json = true },

@@ -75,18 +75,16 @@ func TestNativeMemberNavigationIntegration(t *testing.T) {
 			last = string(raw)
 			var body struct {
 				Status struct {
-					Readiness struct {
-						Complete bool `json:"complete"`
-					} `json:"readiness"`
+					Milestones struct{ Complete struct{ Reached bool } }
 				} `json:"status"`
 			}
-			return json.Unmarshal(raw, &body) == nil && body.Status.Readiness.Complete
+			return json.Unmarshal(raw, &body) == nil && body.Status.Milestones.Complete.Reached
 		}, 30*time.Second, 50*time.Millisecond)
 	}
-	for _, stream := range []TextStream{{Name: "copy", Artifact: "copied", Index: "copies", Field: "$", Default: true}, {Name: "chunks", Artifact: "pieces", Index: "pieces", Field: "text", Default: true}} {
+	for _, stream := range []SearchStream{{Name: "copy", Artifact: "copied", Index: "copies", Field: "$", Default: true}, {Name: "chunks", Artifact: "pieces", Index: "pieces", Field: "text", Default: true}} {
 		t.Run(stream.Name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "grep.json")
-			config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "page_size": 1, "tables": []any{map[string]any{"name": "selected", "table": table, "fields": CanonicalDocumentFields(), "source_filter": map[string]any{"equals": "selected", "field": "source_id"}, "streams": []TextStream{stream}}}}
+			config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "page_size": 1, "tables": []any{map[string]any{"name": "selected", "table": table, "fields": CanonicalDocumentFields(), "source_filter": map[string]any{"equals": "selected", "field": "source_id"}, "streams": []SearchStream{stream}}}}
 			require.NoError(t, writeJSON(file, config, 1<<20))
 			output, err := exec.CommandContext(t.Context(), binary, "--table-config", file, "--json", "needle").CombinedOutput()
 			require.NoError(t, err, string(output))
@@ -201,15 +199,13 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 	require.NoError(t, err)
 	var initial struct {
 		Status struct {
-			Readiness struct {
-				Complete    bool   `json:"complete"`
-				Incarnation string `json:"incarnation"`
-			} `json:"readiness"`
+			Incarnation string
+			Milestones  struct{ Complete struct{ Reached bool } }
 		} `json:"status"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &initial))
-	require.False(t, initial.Status.Readiness.Complete)
-	incarnation := initial.Status.Readiness.Incarnation
+	require.False(t, initial.Status.Milestones.Complete.Reached)
+	incarnation := initial.Status.Incarnation
 	raw, err = publisher.call(t.Context(), "POST", tablePath(table)+"/query", map[string]any{"query": map[string]any{"match_all": map[string]any{}}, "fields": []string{}, "order_by": []any{map[string]any{"field": "_id"}}, "limit": 1})
 	require.NoError(t, err)
 	var captured struct {
@@ -228,13 +224,11 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 		}
 		var body struct {
 			Status struct {
-				Readiness struct {
-					Complete    bool   `json:"complete"`
-					Incarnation string `json:"incarnation"`
-				} `json:"readiness"`
+				Incarnation string
+				Milestones  struct{ Complete struct{ Reached bool } }
 			} `json:"status"`
 		}
-		return json.Unmarshal(raw, &body) == nil && body.Status.Readiness.Complete && body.Status.Readiness.Incarnation == incarnation
+		return json.Unmarshal(raw, &body) == nil && body.Status.Milestones.Complete.Reached && body.Status.Incarnation == incarnation
 	}, 60*time.Second, 50*time.Millisecond)
 	query := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"parent": map[string]any{"level": "source", "id": "source-doc"}, "level": "member", "artifact": "summary"}}, "fields": []string{"text"}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 1, "remote_snapshot": captured.Responses[0].Snapshot}
 	raw, err = publisher.call(t.Context(), "POST", tablePath(table)+"/query", query)
@@ -279,15 +273,13 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 		readiness = string(raw)
 		var body struct {
 			Status struct {
-				Readiness struct {
-					Complete bool `json:"complete"`
-				} `json:"readiness"`
+				Milestones struct{ Complete struct{ Reached bool } }
 			} `json:"status"`
 		}
-		return json.Unmarshal(raw, &body) == nil && body.Status.Readiness.Complete
+		return json.Unmarshal(raw, &body) == nil && body.Status.Milestones.Complete.Reached
 	}, time.Minute, 100*time.Millisecond, "producer did not complete: %s", readiness)
 	file := filepath.Join(t.TempDir(), "grep.json")
-	config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{}, "page_size": 100, "tables": []any{map[string]any{"name": table, "fields": CanonicalDocumentFields(), "candidate_index": map[string]any{"version": 1, "field": "grep_trigrams"}, "streams": []TextStream{{Name: "summary", Artifact: "summary", Index: "summary_text", Field: "$", Generated: true, Default: true}}}}}
+	config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{}, "page_size": 100, "tables": []any{map[string]any{"name": table, "fields": CanonicalDocumentFields(), "candidate_index": map[string]any{"version": 1, "field": "grep_trigrams"}, "streams": []SearchStream{{Name: "summary", Artifact: "summary", Index: "summary_text", Field: "$", Generated: true, Default: true}}}}}
 	require.NoError(t, writeJSON(file, config, 1<<20))
 	// Plain output enables optional trigram pruning. Source trigrams certify
 	// Monday, whereas the selected artifact contains Tuesday.
@@ -397,12 +389,10 @@ func TestNativeMemberSourceAuthorityIntegration(t *testing.T) {
 		raw, err := p.call(t.Context(), "GET", tablePath(table)+"/indexes/copies", nil)
 		var body struct {
 			Status struct {
-				Readiness struct {
-					Complete bool `json:"complete"`
-				} `json:"readiness"`
+				Milestones struct{ Complete struct{ Reached bool } }
 			} `json:"status"`
 		}
-		return err == nil && json.Unmarshal(raw, &body) == nil && body.Status.Readiness.Complete
+		return err == nil && json.Unmarshal(raw, &body) == nil && body.Status.Milestones.Complete.Reached
 	}, 30*time.Second, 50*time.Millisecond)
 	raw, err := p.call(t.Context(), "POST", tablePath(table)+"/query", map[string]any{"full_text_index": "copies", "full_text_search": map[string]any{"match_all": map[string]any{}}, "filter_query": map[string]any{"bool": true, "field": "permissions.public"}, "execution": map[string]any{"value_verification": map[string]any{"allow_scan": true}}, "hierarchy": map[string]any{"ancestors": map[string]any{"source": map[string]any{"fields": []string{"marker", "permissions"}}}}, "fields": []string{"text"}, "limit": 10})
 	require.NoError(t, err)
@@ -429,8 +419,8 @@ func TestNativeMemberSourceAuthorityIntegration(t *testing.T) {
 	require.Equal(t, 200, result.Responses[0].Status, string(raw))
 	require.Len(t, result.Responses[0].Hits.Hits, 1, string(raw))
 	require.Equal(t, "allowed", result.Responses[0].Hits.Hits[0].Hierarchy.Ancestors.Source.Document.Marker, string(raw))
-	source := TextStream{Name: "source", Field: "content.text", Default: true}
-	for _, streams := range [][]TextStream{
+	source := SearchStream{Name: "source", Field: "content.text", Default: true}
+	for _, streams := range [][]SearchStream{
 		{source, {Name: "extracted", Artifact: "copied", Index: "copies", Field: "text", Default: true}},
 		{source},
 		{source, {Name: "title", Field: "metadata.title", Default: false}},
@@ -514,12 +504,10 @@ func TestNativeIndexedCertificateIntegration(t *testing.T) {
 		raw, err := p.call(t.Context(), "GET", tablePath(table)+"/indexes/full_text_index_v0", nil)
 		var body struct {
 			Status struct {
-				Readiness struct {
-					Complete bool `json:"complete"`
-				} `json:"readiness"`
+				Milestones struct{ Complete struct{ Reached bool } }
 			} `json:"status"`
 		}
-		return err == nil && json.Unmarshal(raw, &body) == nil && body.Status.Readiness.Complete
+		return err == nil && json.Unmarshal(raw, &body) == nil && body.Status.Milestones.Complete.Reached
 	}, 30*time.Second, 50*time.Millisecond)
 	var baseline []byte
 	for _, accelerated := range []bool{false, true} {
@@ -595,12 +583,10 @@ func TestNativeCandidateBoundIntegration(t *testing.T) {
 		raw, err := p.call(t.Context(), "GET", tablePath(table)+"/indexes/full_text_index_v0", nil)
 		var body struct {
 			Status struct {
-				Readiness struct {
-					Complete bool `json:"complete"`
-				} `json:"readiness"`
+				Milestones struct{ Complete struct{ Reached bool } }
 			} `json:"status"`
 		}
-		return err == nil && json.Unmarshal(raw, &body) == nil && body.Status.Readiness.Complete
+		return err == nil && json.Unmarshal(raw, &body) == nil && body.Status.Milestones.Complete.Reached
 	}, 30*time.Second, 50*time.Millisecond)
 	file := filepath.Join(t.TempDir(), "grep.json")
 	// Explicit inline scope isolates text acceleration from the separate

@@ -261,18 +261,18 @@ func TestExplorerHasFixedReadOnlyQueryBoundary(t *testing.T) {
 func TestCompleteReadinessRequiresEveryShardAndServingMilestone(t *testing.T) {
 	for _, payload := range []string{
 		`{}`,
-		`{"status":{"readiness":{"complete":true,"queryable":true}}}`,
-		`{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":false}}}}`,
+		`{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}`,
+		`{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":false}}}}}`,
 	} {
 		if ready, err := indexComplete([]byte(payload)); err != nil || ready {
 			t.Fatalf("incomplete readiness accepted: %s %v", payload, err)
 		}
 	}
-	complete := []byte(`{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":true}}}}`)
+	complete := []byte(`{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
 	if ready, err := indexComplete(complete); err != nil || !ready {
 		t.Fatal("complete readiness rejected")
 	}
-	if _, err := indexComplete([]byte(`{"status":{"readiness":{"state":"failed","pending_reasons":["provider_failed"]}}}`)); err == nil {
+	if _, err := indexComplete([]byte(`{"status":{"readiness_state":"failed","pending_reasons":["provider_failed"]}}`)); err == nil {
 		t.Fatal("terminal provider failure was hidden")
 	}
 }

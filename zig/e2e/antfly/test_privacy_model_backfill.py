@@ -199,7 +199,7 @@ def test_protected_model_backfill_batches(
         status_calls += 1
         coverage = value["coverage"]
         return (
-            value["readiness"]["complete"]
+            value["milestones"]["complete"]["reached"]
             and coverage["observation_complete"]
             and coverage["source_total"] == coverage["produced"] == document_count
         )

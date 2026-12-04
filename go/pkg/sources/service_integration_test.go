@@ -154,13 +154,15 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 				return false
 			}
 			var status struct {
-				Status struct{ Readiness struct{ Complete bool } }
+				Status struct {
+					Milestones struct{ Complete struct{ Reached bool } }
+				}
 			}
-			return json.Unmarshal(raw, &status) == nil && status.Status.Readiness.Complete
+			return json.Unmarshal(raw, &status) == nil && status.Status.Milestones.Complete.Reached
 		}, 90*time.Second, 250*time.Millisecond)
 		config := map[string]any{"version": 1, "endpoint": endpoint, "page_size": 1, "principals": []string{"user:self"}, "tables": []any{map[string]any{
 			"name": "native-pdfs", "table": table, "fields": CanonicalDocumentFields(), "source_filter": json.RawMessage(SourceFilter(source.ID)),
-			"streams": []TextStream{{Name: "pages", Artifact: "document_units_v1", Index: "source_units", Field: "text", Purpose: "extraction", Default: true, Boundary: "unit", LocationField: "provenance"}},
+			"streams": []SearchStream{{Name: "pages", Artifact: "document_units_v1", Index: "source_units", Field: "text", Purpose: "extraction", Default: true, Boundary: "unit", LocationField: "provenance"}},
 		}}}
 		file := filepath.Join(t.TempDir(), "grep.json")
 		require.NoError(t, writeJSON(file, config, 1<<20))

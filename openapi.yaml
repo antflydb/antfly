@@ -27652,7 +27652,6 @@ components:
         decision dependencies.
       required:
         - code
-        - error
         - message
         - retryable
       properties:
@@ -27674,9 +27673,6 @@ components:
             - decision_rate_limited
             - decision_upstream_failure
             - query_timeout
-        error:
-          type: string
-          description: Legacy alias of code. Use code for programmatic handling.
         message:
           type: string
         retryable:
@@ -50498,51 +50494,6 @@ components:
             $ref: '#/components/schemas/IndexSourceReadinessReason'
           description: Stable, machine-readable blockers or failure reasons for this source. Empty when
             state is ready.
-    IndexReadinessStatus:
-      type: object
-      additionalProperties: false
-      required:
-        - state
-        - queryable
-        - complete
-        - pending_reasons
-      properties:
-        state:
-          $ref: '#/components/schemas/IndexReadinessState'
-        queryable:
-          type: boolean
-          description: Whether the current index runtime can safely answer queries. Full-text extraction
-            gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable
-            or incompatible serving state still does.
-        complete:
-          type: boolean
-          description: Whether the desired incarnation has complete coverage and publication at the captured
-            target according to its configured policies and producer revision fences. Later writes can
-            reopen completion. This observation is not a coverage certificate for an arbitrary retained
-            query snapshot.
-        incarnation:
-          type: string
-          description: Opaque identity for the desired index incarnation. Clients may compare it for equality
-            but must not interpret its contents.
-        target_revision:
-          type: integer
-          format: uint64
-          description: Highest captured source/replay revision required by this readiness observation.
-        published_revision:
-          type: integer
-          format: uint64
-          description: Highest revision published to the query-visible index represented by this observation.
-        pending_reasons:
-          type: array
-          items:
-            $ref: '#/components/schemas/IndexReadinessReason'
-          description: Stable, machine-readable blockers or failure reasons. Empty when state is ready.
-        sources:
-          type: array
-          description: Operational readiness for each configured artifact stream. Present only for artifact-backed
-            indexes, in configuration order.
-          items:
-            $ref: '#/components/schemas/IndexSourceReadinessStatus'
     IndexMilestoneStatus:
       type: object
       additionalProperties: false
@@ -50613,10 +50564,17 @@ components:
           enum:
             - full_text
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and revision fields.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -51325,10 +51283,17 @@ components:
           enum:
             - embeddings
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and the explicit status dimensions.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -51778,10 +51743,17 @@ components:
           enum:
             - graph
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and revision fields.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -52026,10 +51998,17 @@ components:
           enum:
             - algebraic
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and revision fields.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -56840,6 +56819,51 @@ components:
           items:
             type: string
           description: IDs of retrieved documents (for retrieval metrics)
+    IndexReadinessStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - state
+        - queryable
+        - complete
+        - pending_reasons
+      properties:
+        state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        queryable:
+          type: boolean
+          description: Whether the current index runtime can safely answer queries. Full-text extraction
+            gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable
+            or incompatible serving state still does.
+        complete:
+          type: boolean
+          description: Whether the desired incarnation has complete coverage and publication at the captured
+            target according to its configured policies and producer revision fences. Later writes can
+            reopen completion. This observation is not a coverage certificate for an arbitrary retained
+            query snapshot.
+        incarnation:
+          type: string
+          description: Opaque identity for the desired index incarnation. Clients may compare it for equality
+            but must not interpret its contents.
+        target_revision:
+          type: integer
+          format: uint64
+          description: Highest captured source/replay revision required by this readiness observation.
+        published_revision:
+          type: integer
+          format: uint64
+          description: Highest revision published to the query-visible index represented by this observation.
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+          description: Stable, machine-readable blockers or failure reasons. Empty when state is ready.
+        sources:
+          type: array
+          description: Operational readiness for each configured artifact stream. Present only for artifact-backed
+            indexes, in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
     IndexAlias:
       type: object
       required:

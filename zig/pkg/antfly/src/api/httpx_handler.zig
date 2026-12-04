@@ -2210,7 +2210,7 @@ pub const AntflyApiHandler = struct {
         if (normalized == error.RetainedQuerySnapshotUnavailable) return try respondJsonErrorBody(ctx, 409, public_table_http.retained_snapshot_unavailable_body);
         var response = switch (normalized) {
             error.QueryEmbeddingInputTooLarge => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 413, "query_embedding_input_too_large", "query embedding input too large", false),
-            error.InferenceAttributionDenied => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),
+            error.InferenceAttributionDenied => try public_table_http.codedErrorOwnedResponse(true, ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.QueryEmbeddingOverloaded => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_overloaded", "query embedding overloaded", true),
             error.EmbedRateLimited => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_rate_limited", "query embedding rate limited", true),
             error.EmbedTransientFailure => try public_table_http.queryTemporarilyUnavailableOwnedResponse(ctx.allocator, .query_embedding_temporarily_unavailable),

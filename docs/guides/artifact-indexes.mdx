@@ -240,18 +240,16 @@ Implicit relationships retain their existing keys. Explicit identities use a ver
 
 Portable backups preserve each explicit relationship’s owner, logical endpoints, ID, weight, timestamps, and metadata in a dedicated relationship block. Such archives require AFB reader version 6 or later; older readers reject them before import. Backups containing only implicit relationships retain the legacy edge blocks and reader version 2 requirement. Archives containing durable endpoint retirements require reader version 7. Explicit relationships use derived journal version 8 and data-Raft protocol version 21; existing owner and TTL journals remain readable.
 
-## Readiness Is Two Flags, Not One
+## Index readiness milestones
 
-Creation starts materialization and replay; it does not mean coverage is complete. Poll `GET /db/v1/tables/{table}/indexes/{index}`:
+Poll `GET /db/v1/tables/{table}/indexes/{index}` after creating an index. Its `status` object reports two milestones.
 
-- `readiness.queryable` is the serving authority: the index can answer queries.
-- `readiness.complete` is convergence at the captured target revision: required source production and index publication have completed according to the configured policies. It is not a promise about future writes.
-- `readiness.pending_reasons` gives typed aggregate blockers or failure reasons.
-- `readiness.sources` lists each artifact stream in configuration order with its state, completeness, and typed blockers, so document-vector lag and chunk-vector lag show up separately.
+- `milestones.queryable.reached` means the index can safely serve queries.
+- `milestones.complete.reached` means required source production and index publication have converged at the captured target revision. Later writes can reopen completion.
 
-Every index kind also reports a catalog-assigned `incarnation`, at the status root and inside `readiness`. A waiter succeeds only on a runtime observation of that same definition, so dropping and recreating an index under the same name cannot reuse stale readiness or searchable counts.
+Each milestone lists its own `blockers`. For diagnostics, read `readiness_state` and `pending_reasons`. Artifact-backed indexes also report `sources` in configuration order, including each artifact’s state, completeness and blockers. Embedding indexes additionally report document-level `coverage`.
 
-The document-level `coverage` object belongs to embedding indexes. Full-text and graph indexes report completion through `readiness`, including `readiness.sources` for artifact-backed projections, and replay status. They do not publish embedding producer counters: an absent counter cannot distinguish unfinished extraction from an intentional empty output. Source extraction failures remain visible in source readiness and repair status, including after restart.
+Compare the top-level `incarnation` across observations. Recreating an index under the same name gives it a new identity and invalidates earlier observations.
 
 Artifact source readiness also waits for verified completion of that source's producer dependencies. A caught-up replay cursor cannot mark unfinished OCR, transcription, chunking, or relation extraction complete before its output is published. Producer work uses durable, revision-fenced summaries; status polling does not scan documents. Each source is checked independently, so relation extraction debt does not block a text stream that has finished. Intentional empty outputs can complete; extraction failures remain unhealthy.
 

@@ -9881,8 +9881,6 @@ pub const QueryConflictError = union(enum) {
 /// A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
 pub const QueryDependencyError = struct {
     code: []const u8,
-    /// Legacy alias of code. Use code for programmatic handling.
-    @"error": []const u8,
     message: []const u8,
     retryable: bool,
 };
@@ -11294,7 +11292,6 @@ pub const QueryUnprocessableError = union(enum) {
         }
         if (objectHasAnyKey(source.object, &.{
             "code",
-            "error",
             "message",
             "retryable",
         })) {

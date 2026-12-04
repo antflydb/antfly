@@ -2493,7 +2493,7 @@ components:
       type: object
       additionalProperties: false
       description: A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
-      required: [code, error, message, retryable]
+      required: [code, message, retryable]
       properties:
         code:
           type: string
@@ -2513,9 +2513,6 @@ components:
             - decision_rate_limited
             - decision_upstream_failure
             - query_timeout
-        error:
-          type: string
-          description: Legacy alias of code. Use code for programmatic handling.
         message:
           type: string
         retryable:

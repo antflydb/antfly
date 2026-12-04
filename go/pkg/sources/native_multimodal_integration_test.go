@@ -173,7 +173,7 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(detail.ManifestJSON), &state))
 				require.Equal(t, 1, state.IncompleteUnits)
 				file := filepath.Join(t.TempDir(), "grep.json")
-				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "streams": []TextStream{{Name: test.name, Artifact: "native_units", Index: "unit_text", Field: "text", Default: true}}}}}
+				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "streams": []SearchStream{{Name: test.name, Artifact: "native_units", Index: "unit_text", Field: "text", Default: true}}}}}
 				require.NoError(t, writeJSON(file, config, 1<<20))
 				if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
 					output, err := exec.CommandContext(t.Context(), binary, "--table-config", file, "--json", test.term).CombinedOutput()
@@ -189,9 +189,11 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 					return false
 				}
 				var status struct {
-					Status struct{ Readiness struct{ Complete bool } }
+					Status struct {
+						Milestones struct{ Complete struct{ Reached bool } }
+					}
 				}
-				return json.Unmarshal(raw, &status) == nil && status.Status.Readiness.Complete
+				return json.Unmarshal(raw, &status) == nil && status.Status.Milestones.Complete.Reached
 			}, 90*time.Second, 250*time.Millisecond)
 			if test.name == "summary" {
 				require.Positive(t, summaries.Load(), "native generation must actually run")
@@ -199,7 +201,7 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 
 			if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
 				file := filepath.Join(t.TempDir(), "grep.json")
-				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "page_size": 1, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "source_filter": json.RawMessage(SourceFilter(source.ID)), "streams": []TextStream{{Name: test.name, Artifact: artifact, Index: "unit_text", Field: "text", Purpose: test.purpose, Default: true, Generated: test.name == "image" || test.name == "summary", Boundary: "unit", LocationField: "provenance"}}}}}
+				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "page_size": 1, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "source_filter": json.RawMessage(SourceFilter(source.ID)), "streams": []SearchStream{{Name: test.name, Artifact: artifact, Index: "unit_text", Field: "text", Purpose: test.purpose, Default: true, Generated: test.name == "image" || test.name == "summary", Boundary: "unit", LocationField: "provenance"}}}}}
 				require.NoError(t, writeJSON(file, config, 1<<20))
 				output, err := exec.CommandContext(t.Context(), binary, "--table-config", file, "--json", test.term).CombinedOutput()
 				require.NoError(t, err, string(output))

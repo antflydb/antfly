@@ -1200,7 +1200,12 @@ class Run:
                 - before_burst["snapshots"],
             }
             deadline = min(self.deadline, time.monotonic() + 600)
-            while not self.index_status().get("readiness", {}).get("queryable"):
+            while (
+                not self.index_status()
+                .get("milestones", {})
+                .get("queryable", {})
+                .get("reached")
+            ):
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         "initial indexed publication did not become ready"

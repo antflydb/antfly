@@ -39,7 +39,7 @@ type Binding struct {
 	SearchVersion     int                   `json:"search_version,omitempty"`
 	Artifacts         []ArtifactBinding     `json:"artifacts,omitempty"`
 	Fields            *DocumentFields       `json:"fields,omitempty"`
-	Streams           []TextStream          `json:"streams,omitempty"`
+	Streams           []SearchStream        `json:"streams,omitempty"`
 	Publication       string                `json:"publication,omitempty"`
 	DocumentVersion   int                   `json:"document_version,omitempty"`
 	PublishedRevision string                `json:"published_revision,omitempty"`

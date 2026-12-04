@@ -42,7 +42,6 @@ const {
   IndexMutationTemporarilyUnavailableError,
   QueryTemporarilyUnavailableError,
   StorageResourceExhaustedError,
-  StorageReadTemporarilyUnavailableError,
   normalizeBaseUrl,
   readLimitedResponseBytes,
   readLimitedResponseText,
@@ -1150,14 +1149,14 @@ describe("AntflyClient", () => {
 
       const promise = client.query({ table: "products", limit: 10 });
       await expect(promise).rejects.toMatchObject({
-        name: "StorageReadTemporarilyUnavailableError",
+        name: "QueryTemporarilyUnavailableError",
         status: 503,
         code: "storage_read_temporarily_unavailable",
         retryable: true,
         retryAfterSeconds: 3,
       });
       await promise.catch((error: unknown) => {
-        expect(error).toBeInstanceOf(StorageReadTemporarilyUnavailableError);
+        expect(error).toBeInstanceOf(QueryTemporarilyUnavailableError);
       });
     });
 
@@ -1220,7 +1219,6 @@ describe("AntflyClient", () => {
       });
       await promise.catch((error: unknown) => {
         expect(error).toBeInstanceOf(QueryTemporarilyUnavailableError);
-        expect(error).not.toBeInstanceOf(StorageReadTemporarilyUnavailableError);
       });
     });
   });

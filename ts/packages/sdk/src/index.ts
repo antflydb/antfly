@@ -57,7 +57,6 @@ export {
   type SchemaMutationOptions,
   type SourceDiagnostic,
   SQLExecutionError,
-  StorageReadTemporarilyUnavailableError,
   StorageResourceExhaustedError,
 } from "./client.js";
 export {

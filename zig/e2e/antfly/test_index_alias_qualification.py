@@ -262,7 +262,8 @@ def test_index_alias_object_runtime_cutover_and_cold_restart(tmp_path, monkeypat
             listed = checked(session.get(f"{base}/tables/{table}/indexes", timeout=30))
             statuses = {entry["config"]["name"]: entry["status"] for entry in listed}
             assert all(
-                statuses[name]["readiness"]["queryable"] is True for name in INDEXES
+                statuses[name]["milestones"]["queryable"]["reached"] is True
+                for name in INDEXES
             ), listed
             physical = checked(
                 session.get(
