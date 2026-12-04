@@ -451,3 +451,11 @@ The invoice had faster loaded generation and slower median total latency. Startu
 With the same executable on M4 Max, gathering all routed activations on-device changed the full first-pass logit digest. Grouped execution matched 82/256 reference argmax positions (relative L2 0.296518), while the control reproduced the frozen ungrouped digest and matched 112/256 (0.283810). These single launches took 84.59 and 78.53 s of process time. Both exceeded the 0.03 tolerance. The production Metal path retains its original expert ordering and execution.
 
 A real Metal cancellation test with the parallel host sampler stopped after the first committed block, with exactly one callback and the initial prompt length in every encoder cache. A one-token retry on the same loaded weights completed with one callback and the requested length. Its token was 236772, while the cancelled request’s first ID was 1. Deterministic retry on Metal remains open.
+
+### Metal cancellation and retry with streamed experts
+
+On the M4 Max, the original BF16 runtime twice committed token 1 on the first request and token 236772 on its seeded retry. Serial and parallel sampling agreed on every actual pass. At encoder layer zero the request and retry had identical input embeddings, attention output, residual, router logits and shared feed-forward output. The routed expert output already differed.
+
+Streamed expert projections now bypass the Metal prepared linear slot pool. An isolated run and a repeat both retained 239 prepared slots and produced token 1 on both requests. Forcing all prepared linears to F32 also restored agreement but occupied 1,024 slots. The scoped production change passed the full-checkpoint cancellation test in 183.05 s. Cancellation followed one 256-token callback. The retry reused the loaded weights, honored a one-token limit and emitted the original first token. Cache lengths on both requests remained at the prompt length.
+
+On the frozen 11-token prompt and 256-position canvas, the scoped change matched 165 reference argmax IDs versus 112 previously. Full-logit relative L2 improved from 0.283810 to 0.215644. The independent 0.03 numerical gate still fails.

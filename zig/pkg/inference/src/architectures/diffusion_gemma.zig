@@ -210,7 +210,10 @@ const ExpertMatrix = struct {
             break :blk (try @import("../gguf/quant_codec.zig").materializeDense(allocator, "expert", self.dtype, &shape, raw)) orelse return error.UnsupportedTensorType;
         };
         defer tensor.deinit();
-        return uploadWeightF32(cb, allocator, &tensor);
+        const weight = try uploadWeightF32(cb, allocator, &tensor);
+        if (@import("build_options").enable_metal and cb.kind() == .metal)
+            @import("../ops/metal_compute.zig").MetalCompute.markStreamedProjection(weight);
+        return weight;
     }
 };
 
