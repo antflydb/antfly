@@ -851,7 +851,8 @@ test "sql adapter lexer returns structured source-aware diagnostics" {
     try expectLexDiagnostic(alloc, "SELECT $tag$unterminated", .unterminated_dollar_quote, 7, 24);
     try expectLexDiagnostic(alloc, "SELECT 1e+", .malformed_numeric_literal, 7, 10);
     try expectLexDiagnostic(alloc, "SELECT $name", .invalid_placeholder, 7, 8);
-    try expectLexDiagnostic(alloc, "SELECT @", .invalid_operator, 7, 8);
+    const overlong: [64]u8 = @splat('@');
+    try expectLexDiagnostic(alloc, "SELECT " ++ overlong, .invalid_operator, 7, 71);
     try expectLexDiagnostic(alloc, "SELECT \\", .invalid_character, 7, 8);
 }
 

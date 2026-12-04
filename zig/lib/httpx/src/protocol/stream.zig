@@ -251,6 +251,9 @@ pub const StreamManager = struct {
     /// Whether this is a client (initiates odd stream IDs) or server (even).
     is_client: bool = true,
 
+    /// Peer SETTINGS_INITIAL_WINDOW_SIZE for streams opened after negotiation.
+    initial_send_window: i32 = 65535,
+
     /// Connection-level send window.
     connection_send_window: i32 = 65535,
     /// Connection-level receive window.
@@ -315,6 +318,7 @@ pub const StreamManager = struct {
 
         const stream = try self.allocator.create(Stream);
         stream.* = Stream.init(id);
+        stream.send_window = self.initial_send_window;
         stream.state = .open;
         errdefer self.allocator.destroy(stream);
         try self.streams.put(self.allocator, id, stream);
@@ -361,6 +365,7 @@ pub const StreamManager = struct {
 
         const stream = try self.allocator.create(Stream);
         stream.* = Stream.init(id);
+        stream.send_window = self.initial_send_window;
         errdefer self.allocator.destroy(stream);
         try self.streams.put(self.allocator, id, stream);
         return stream;
@@ -396,6 +401,7 @@ pub const StreamManager = struct {
     /// irrelevant. Individual stream overflow is a stream error, not connection error.
     pub fn applyInitialWindowSizeChange(self: *Self, io: Io, old_size: u32, new_size: u32) !void {
         if (new_size > std.math.maxInt(i32) or old_size > std.math.maxInt(i32)) return error.FlowControlError;
+        self.initial_send_window = @intCast(new_size);
         const delta = @as(i32, @intCast(new_size)) - @as(i32, @intCast(old_size));
         var it = self.streams.iterator();
         while (it.next()) |entry| {

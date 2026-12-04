@@ -95,9 +95,11 @@ class EchoGenerator:
             }
         ).encode()
 
-    def calls_for(self, needle: str) -> int:
+    def calls_for(self, source_body: str) -> int:
         with self.lock:
-            return sum(needle in value for value in self.inputs)
+            # The first line is the source body. Appended context can itself
+            # contain another producer's echoed body.
+            return sum(value.partition("\n")[0] == source_body for value in self.inputs)
 
     def stop(self) -> None:
         self.server.shutdown()
@@ -397,6 +399,7 @@ def test_cross_table_context_sources_follow_source_changes(
 
     # An unrelated row does not rebuild person:1; the related dependent does.
     acme_calls = echo_generator.calls_for("person one")
+    assert acme_calls > 0
     stateful_api.batch_write(
         orgs,
         inserts={"org:globex": {"org": "globex", "title": "Globex Two"}},

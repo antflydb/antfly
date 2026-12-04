@@ -68,6 +68,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const test_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
     const antfly_test_mod = options.antfly_test_mod;
     const run_lib_usermgr_tests = options.run_lib_usermgr_tests;
+    const lake_store_opening_root = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/lake_store_opening_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configureConsumer(b, lake_store_opening_root);
+    lake_store_opening_root.addImport("antfly_source_root", lake_store_opening_root);
+    const lake_store_opening_tests = b.addTest(.{
+        .name = "lake-store-opening-tests",
+        .root_module = lake_store_opening_root,
+        .filters = &.{ "lake store opening", "statistics ownership", "statistics frequency" },
+        .max_rss = 3 * 1024 * 1024 * 1024,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const lake_store_opening_run = b.addRunArtifact(lake_store_opening_tests);
+    lake_store_opening_run.addArg("--require-no-skips");
+    b.step("antfly-lake-store-opening-test", "Verify lake provider and partial allocation ownership on opening failure")
+        .dependOn(&lake_store_opening_run.step);
     const privacy_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/privacy_test_root.zig"),
         .target = target,
@@ -289,8 +307,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx FK source control rejects missing service token in legacy internal mode",
         "hidden generation handoff receipt requires exact scoped read-index request",
         "hidden generation handoff identity requires exact scoped read-index request",
-        "api.sql_execution",
-        "api.sql_pgwire",
+        "api.sql.execution.execution.",
+        "api.sql.transport.pgwire.",
         "api.sql_session",
         "api.sql_prepared",
         "HTTP connection record",

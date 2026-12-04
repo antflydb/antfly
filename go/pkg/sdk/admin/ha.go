@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/admin/oapi"
+	"github.com/antflydb/antfly/go/pkg/sdk/admission"
 )
 
 const (
@@ -337,13 +338,13 @@ const (
 // StandbyClient uses the standby admin routes.
 type StandbyClient struct {
 	client     *oapi.ClientWithResponses
+	admission  *admission.Client
 	editors    []oapi.RequestEditorFn
 	authEditor oapi.RequestEditorFn
 }
 
 // rebuildEditors recomputes the request editor chain from the client's
-// current auth and path-style configuration. It must be called whenever
-// either changes.
+// current authentication configuration.
 func (c *StandbyClient) rebuildEditors() {
 	editors := []oapi.RequestEditorFn{acceptJSONEditor}
 	if c.authEditor != nil {
@@ -2612,25 +2613,52 @@ func StandbyIsRetryable(err error) bool {
 // server root, an explicit /admin/v1 admin API root, or the /admin/v1/standby HA
 // root advertised to operators.
 func NewStandbyClient(baseURL string, httpClient *http.Client) (*StandbyClient, error) {
-	var doer oapi.HttpRequestDoer = http.DefaultClient
-	if httpClient != nil {
-		doer = httpClient
-	}
-	return newStandbyClientWithDoer(baseURL, doer)
+	return NewStandbyClientWithAdmission(baseURL, httpClient, nil)
 }
 
-func newStandbyClientWithDoer(baseURL string, doer oapi.HttpRequestDoer) (*StandbyClient, error) {
+// NewStandbyClientWithAdmission bounds complete standby HTTP operations,
+// including response decoding. A nil policy leaves local bounds
+// disabled unless the supplied client already owns an admission policy.
+func NewStandbyClientWithAdmission(baseURL string, doer HTTPRequestDoer, policy *admission.Config) (*StandbyClient, error) {
 	normalizedBaseURL, err := normalizeAdminBaseURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	client, err := oapi.NewClientWithResponses(normalizedBaseURL, oapi.WithHTTPClient(doer))
+	standard, isStandard := doer.(*http.Client)
+	owned := doer == nil || (isStandard && standard == nil)
+	if owned && policy == nil {
+		// Retain the default client's timeout and transport for long-running standby calls.
+		client := *http.DefaultClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		doer = &client
+	}
+	bounded, err := admission.Optional(doer, policy)
 	if err != nil {
 		return nil, err
 	}
-	c := &StandbyClient{client: client}
+	client, err := oapi.NewClientWithResponses(normalizedBaseURL, oapi.WithHTTPClient(bounded))
+	if err != nil {
+		if owned {
+			_ = bounded.Close()
+		}
+		return nil, err
+	}
+	c := &StandbyClient{client: client, admission: bounded}
 	c.rebuildEditors()
 	return c, nil
+}
+
+func newStandbyClientWithDoer(baseURL string, doer oapi.HttpRequestDoer) (*StandbyClient, error) {
+	return NewStandbyClientWithAdmission(baseURL, doer, nil)
+}
+
+// Close stops admission and wakes waiters. A shared admission owner closes for
+// every user; the caller retains ownership of any supplied HTTP transport.
+func (c *StandbyClient) Close() error {
+	if c == nil {
+		return nil
+	}
+	return c.admission.Close()
 }
 
 // WithToken configures bearer-token authentication for standby admin requests.

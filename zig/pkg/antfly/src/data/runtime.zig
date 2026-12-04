@@ -7155,7 +7155,7 @@ pub const DataServer = struct {
         if (self.group_source_running.swap(true, .acq_rel)) return;
         var scheduled = false;
         defer if (!scheduled) self.group_source_running.store(false, .release);
-        const deadline = self.write_source.catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.group_source_sweep.roundDeadline(self.write_source.catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.group_source_sweep.next(self.alloc, self.write_source.catalog, deadline)) orelse {
                 self.group_source_retry_at_ns.store(self.backgroundMonotonicNs() +| std.time.ns_per_s, .release);
@@ -7312,7 +7312,7 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.graph_cleanup_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.graph_cleanup_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.graph_cleanup_sweep.next(self.alloc, catalog, deadline)) orelse {
                 // An empty/completed pass is not a request to reopen the same
@@ -8749,7 +8749,7 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.context_maintenance_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.context_maintenance_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.context_maintenance_sweep.next(self.alloc, catalog, deadline)) orelse {
                 if (self.context_idle_sweep) self.context_sweep_needed = false;
@@ -8853,7 +8853,7 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.leann_replication_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.leann_replication_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.leann_replication_sweep.next(self.alloc, catalog, deadline)) orelse return;
             lockAtomic(&self.data_raft_mutex);
@@ -9261,6 +9261,7 @@ pub const DataServer = struct {
         // the owner stores a value copy, not a reference to read_source.
         if (comptime linked_storage) {
             const owner_source = try self.ensureKernelOwnerSource();
+            owner_source.standalone_snapshot_owner = self.data_raft == null and api_server_cfg.deployment_mode == .standalone and self.hotStandbyReadGate() == null;
             _ = owner_source.withReadSafetyBarrier(self.read_source.read_safety_barrier);
             // TableReadSource snapshots its remote-fence capability when it
             // is constructed. The owner was first created before startup

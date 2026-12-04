@@ -36429,6 +36429,12 @@ test "recursive topology rebuild atomically replaces a live external-vector tree
     const LoaderCtx = struct {
         vectors: *const [18][2]f32,
 
+        fn loadVector(ctx_ptr: *anyopaque, allocator: Allocator, id: u64, _: []const u8) ![]f32 {
+            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (id == 0 or id > ctx.vectors.len) return error.NotFound;
+            return allocator.dupe(f32, &ctx.vectors[id - 1]);
+        }
+
         fn load(
             ctx_ptr: *anyopaque,
             vector_ids: []const u64,
@@ -36476,6 +36482,9 @@ test "recursive topology rebuild atomically replaces a live external-vector tree
     try idx.batchInsertWithMetadata(&items);
 
     var loader_ctx = LoaderCtx{ .vectors = &vectors };
+    // Rebuilding consumes transformed matrices. Exact query reranking reads
+    // individual source vectors, as it does for a published external index.
+    idx.setExternalVectorLoader(&loader_ctx, LoaderCtx.loadVector);
     idx.setExternalVectorBatchTransformedMatrixLoader(&loader_ctx, LoaderCtx.load);
     const required = idx.topologyRebuildWorkspaceBytes(.recursive) orelse return error.TestUnexpectedResult;
     const old_root = idx.stats().root_node;

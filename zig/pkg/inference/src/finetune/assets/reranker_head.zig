@@ -20,7 +20,7 @@ const compat = @import("../../io/compat.zig");
 const Tensor = @import("../../backends/tensor.zig").Tensor;
 const manifest_mod = @import("../../models/manifest.zig");
 const tensor_access = @import("../../models/tensor_access.zig");
-const weight_source = @import("../../models/weight_source.zig");
+const dense_weight = @import("../../models/dense_weight.zig");
 
 pub const head_checkpoint_file_name = "legacy_reranker_head.safetensors";
 
@@ -200,7 +200,7 @@ fn loadTensorAsF32(allocator: std.mem.Allocator, access: tensor_access.TensorAcc
     defer record.deinit();
     var tensor = (try record.materializeDense(allocator)) orelse return error.UnsupportedTensorEncoding;
     if (tensor.dtype == .f16 or tensor.dtype == .bf16) {
-        const converted = try weight_source.convertToF32(allocator, &tensor);
+        const converted = try dense_weight.convertToF32(allocator, &tensor);
         tensor.deinit();
         return converted;
     }

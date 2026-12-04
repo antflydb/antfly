@@ -4269,6 +4269,7 @@ pub const TextMergeStats = struct {
     enabled: bool = false,
     active_indexes: u64 = 0,
     active_segments: u64 = 0,
+    active_level0_segments: u64 = 0,
     max_active_segments_per_index: u64 = 0,
     pending_indexes: u64 = 0,
     pending_segments: u64 = 0,
@@ -4421,6 +4422,7 @@ pub fn accumulateTextMergeStats(dst: *TextMergeStats, src: TextMergeStats) void 
     dst.enabled = dst.enabled or src.enabled;
     dst.active_indexes +|= src.active_indexes;
     dst.active_segments +|= src.active_segments;
+    dst.active_level0_segments +|= src.active_level0_segments;
     dst.max_active_segments_per_index = @max(dst.max_active_segments_per_index, src.max_active_segments_per_index);
     dst.pending_indexes +|= src.pending_indexes;
     dst.pending_segments +|= src.pending_segments;

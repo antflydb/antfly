@@ -4970,13 +4970,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if ((primary_ticket != null or txn_ticket != null) and !commits_after_wait) {
                 if (opts.writer_lane_release_before_wait) |hook| hook.release(hook.ptr);
             }
-            var indexed_lane_yielded = false;
+            var finish_indexed_wait: ?execution_resources.WriterLaneReleaseHook.FinishIndexedWait = null;
+            defer if (finish_indexed_wait) |finish| finish(opts.writer_lane_release_before_wait.?.ptr);
             if (primary_ticket != null and (inline_text_publication_count != 0 or inline_graph_publication != null or
                 inline_sparse_publication != null or inline_dense_publication != null))
             {
                 if (opts.writer_lane_release_before_wait) |hook| {
                     if (hook.resume_after_indexed_wait != null) {
-                        if (hook.release_for_indexed_wait) |release| indexed_lane_yielded = release(hook.ptr);
+                        if (hook.release_for_indexed_wait) |release| finish_indexed_wait = release(hook.ptr);
                     }
                 }
             }
@@ -5111,8 +5112,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             snapshot_mutation.release();
             // The inline publications retain shared catalog guards until
             // cleanup. DDL may already own the lane and be waiting for them.
-            if (indexed_lane_yielded) {
+            if (finish_indexed_wait) |finish| {
                 const hook = opts.writer_lane_release_before_wait.?;
+                finish(hook.ptr);
+                finish_indexed_wait = null;
                 // A fully inline publication can finish its bookkeeping on the
                 // pinned runtime without checking out the writer lane again.
                 // Visibility work that can write must run under the lease.

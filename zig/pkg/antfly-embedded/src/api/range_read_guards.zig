@@ -221,5 +221,5 @@ test "distributed txn SQL range observations retain first snapshot and reject ow
             try std.testing.expectEqual(span, routed.value[1].proofs[0].index.?);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

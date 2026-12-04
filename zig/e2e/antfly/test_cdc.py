@@ -3260,17 +3260,7 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
             headers = {"Idempotency-Key": table}
 
             def call(method, url, **options):
-                expires = time.monotonic() + 30
-                while True:
-                    reply = client.request(method, url, timeout=15, **options)
-                    retryable = reply.status_code == 503 or (
-                        reply.status_code == 409
-                        and "changefeed_retry_required" in reply.text
-                    )
-                    if not retryable or time.monotonic() >= expires:
-                        reply.raise_for_status()
-                        return reply
-                    time.sleep(0.2)
+                return _changefeed_call(client, method, url, **options)
 
             enrollment = call("POST", feeds, headers=headers, json=definition).json()
             assert (
@@ -3446,8 +3436,23 @@ def test_public_changefeed_multiple_tables_use_independent_row_filters():
 
 def _changefeed_call(client, method, url, *, timeout=15, **options):
     deadline = time.monotonic() + max(30, timeout)
+    replay_safe = method == "GET" or (
+        method == "POST" and options.get("headers", {}).get("Idempotency-Key")
+    )
     while True:
-        reply = client.request(method, url, timeout=timeout, **options)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{method} {url} exceeded the changefeed retry deadline")
+        try:
+            reply = client.request(
+                method, url, timeout=min(timeout, remaining), **options
+            )
+        except requests.ReadTimeout:
+            # Enrollment may already have committed. Reuse the exact key and
+            # definition so the server returns its original receipt.
+            if not replay_safe or time.monotonic() >= deadline:
+                raise
+            continue
         retryable = reply.status_code == 503 or (
             reply.status_code == 409 and "changefeed_retry_required" in reply.text
         )

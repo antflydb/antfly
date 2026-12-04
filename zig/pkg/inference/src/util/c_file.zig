@@ -369,6 +369,12 @@ pub fn readFileMax(allocator: std.mem.Allocator, path: []const u8, max_size: usi
     return buf;
 }
 
+/// Checkpoint implementation for callers performing ordinary local file reads.
+pub const Uncontrolled = struct {
+    io: ?std.Io = null,
+    pub fn check(_: @This()) !void {}
+};
+
 /// Read a bounded metadata file with checkpoints between positional reads.
 pub fn readFileWithControl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, control: anytype) ![]u8 {
     try control.check();

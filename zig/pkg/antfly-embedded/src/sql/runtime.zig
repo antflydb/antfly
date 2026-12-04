@@ -1137,7 +1137,12 @@ pub const Context = struct {
                         // Non-finite and other temporal domains cannot be
                         // represented by the legacy native timestamp envelope.
                         const nanos = if (temporal.kind() == .timestamp_tz) temporal.timestamp_tz.unixNanoseconds() else null;
-                        if (nanos == null or nanos.? < 0 or nanos.? > std.math.maxInt(u64)) {
+                        // The lake scan envelope accepts signed RFC3339 times.
+                        // Document storage uses unsigned epoch nanoseconds.
+                        if (nanos == null or (table_def.external_base_source == null and
+                            (nanos.? < 0 or nanos.? > std.math.maxInt(u64))) or
+                            !@import("../datetime.zig").isSupportedDateTimeNs(nanos.?))
+                        {
                             output.complete = false;
                             return;
                         }

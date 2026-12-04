@@ -20,36 +20,58 @@ import { AntflyClient } from "@antfly/sdk";
 import { normalTestSuite, testAdapter } from "@better-auth/test-utils/adapter";
 import { getSchema } from "better-auth/db";
 import { organization } from "better-auth/plugins";
-import { afterAll, beforeAll } from "vitest";
+import { afterAll, beforeAll, beforeEach } from "vitest";
 import { antflyAdapter } from "../src/adapter.js";
 import { getDatabase } from "../src/embedded.js";
 import { remoteDatabase } from "../src/remote.js";
 import { prepareAuthSchema } from "../src/schema.js";
-import { type AuthDatabase, execute, identifier } from "../src/transport.js";
+import type { AuthDatabase } from "../src/transport.js";
 import { createRemoteServer } from "./remote-server.js";
 
 const directory = await mkdtemp(join(tmpdir(), "antfly-upstream-"));
-const remoteServer = process.env.ANTFLY_AUTH_TEST_BINARY
-  ? await createRemoteServer(process.env.ANTFLY_AUTH_TEST_BINARY)
-  : undefined;
-const remoteClient = remoteServer ? new AntflyClient({ baseUrl: remoteServer.url }) : undefined;
-let native = remoteClient ? undefined : await getDatabase(join(directory, "initial.aflite"));
-let db: AuthDatabase = remoteClient ? remoteDatabase(remoteClient) : native!;
-
+const binary = process.env.ANTFLY_AUTH_TEST_BINARY;
+let native = binary ? undefined : await getDatabase(join(directory, "initial.aflite"));
+let db: AuthDatabase;
+if (native) db = native;
 let generation = 0;
-const remoteSchemas = new Map<string, AuthDatabase>();
-const remoteServers = remoteServer ? [remoteServer] : [];
+let activeServer: Awaited<ReturnType<typeof createRemoteServer>> | undefined;
+let activeBaseline: string | undefined;
+const baselines = new Map<string, string>();
+
+async function schemaBaseline(binary: string, options: Parameters<typeof prepareAuthSchema>[1]) {
+  const signature = JSON.stringify(getSchema(options));
+  const existing = baselines.get(signature);
+  if (existing) return existing;
+  const baseline = join(directory, `schema-${baselines.size}`);
+  const builder = await createRemoteServer(binary);
+  try {
+    await prepareAuthSchema(remoteDatabase(new AntflyClient({ baseUrl: builder.url })), options);
+    await builder.saveBaseline(baseline);
+  } finally {
+    await builder.close();
+  }
+  baselines.set(signature, baseline);
+  return baseline;
+}
+
+async function restoreSchema(binary: string, baseline: string) {
+  await activeServer?.close();
+  activeServer = await createRemoteServer(binary, baseline);
+  db = remoteDatabase(new AntflyClient({ baseUrl: activeServer.url }));
+  activeBaseline = baseline;
+}
+
 beforeAll(async () => {
-  if (!remoteServer) return;
-  // The upstream mixed-join case creates the full organization schema inside a
-  // fixed 30-second test. Provision its many durable tables in fixture setup;
-  // runMigrations still validates and clears them before the unchanged test.
-  const options = { plugins: [organization({ teams: { enabled: true } })] };
-  await prepareAuthSchema(db, options);
-  remoteSchemas.set(JSON.stringify(getSchema(options)), db);
+  if (binary)
+    await schemaBaseline(binary, { plugins: [organization({ teams: { enabled: true } })] });
+}, 60000);
+beforeEach(async () => {
+  // Upstream groups many cases under one migration. Give each case its own
+  // writable copy so its timing and cleanup are independent of earlier writes.
+  if (binary && activeBaseline) await restoreSchema(binary, activeBaseline);
 }, 60000);
 afterAll(async () => {
-  await Promise.all(remoteServers.map((server) => server.close()));
+  await activeServer?.close();
   await native?.close();
   await rm(directory, { recursive: true, force: true });
 }, 60000);
@@ -65,23 +87,9 @@ afterAll(async () => {
         })
       ),
     runMigrations: async (options) => {
-      if (remoteServer) {
-        const schema = getSchema(options);
-        const signature = JSON.stringify(schema);
-        const existing = remoteSchemas.get(signature);
-        if (existing) {
-          db = existing;
-          for (const table of Object.keys(schema))
-            await execute(db, `DELETE FROM ${identifier(table)}`);
-        } else {
-          const server =
-            remoteSchemas.size === 0
-              ? remoteServer
-              : await createRemoteServer(process.env.ANTFLY_AUTH_TEST_BINARY!);
-          if (server !== remoteServer) remoteServers.push(server);
-          db = remoteDatabase(new AntflyClient({ baseUrl: server.url }));
-          remoteSchemas.set(signature, db);
-        }
+      if (binary) {
+        await restoreSchema(binary, await schemaBaseline(binary, options));
+        return;
       } else {
         await native?.close();
         native = await getDatabase(join(directory, `${++generation}.aflite`));

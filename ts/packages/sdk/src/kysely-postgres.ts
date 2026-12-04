@@ -8,18 +8,19 @@ import {
   AntflyPersistentMigrationLock,
 } from "./kysely-migration-lock.js";
 import { createMigrationBootstrap, prepareKyselyMigrationTables } from "./kysely-migrations.js";
-import { type AntflyMigrationLock, AntflyPostgresDialect } from "./kysely-postgres-dialect.js";
+import {
+  type AntflyMigrationLock,
+  AntflyPostgresDialect,
+  discardPostgresClient,
+  postgresIntrospector,
+} from "./kysely-postgres-dialect.js";
 import { createManagedPostgresTypes } from "./kysely-postgres-policy.js";
 import {
   type AntflyConfigurablePostgresCursor,
   type AntflyPostgresTypes,
   createAntflyPostgresCursor,
 } from "./kysely-postgres-types.js";
-import {
-  type AntflyKyselyClient,
-  createAntflyIntrospector,
-  generateKyselyTypes,
-} from "./kysely-schema.js";
+import { type AntflyKyselyClient, generateKyselyTypes } from "./kysely-schema.js";
 /** Owned pg pool, including its asynchronous idle-client error channel. */
 export interface AntflyPostgresPool extends PostgresPool {
   on(event: "error", listener: (error: Error) => void): unknown;
@@ -43,7 +44,8 @@ export interface AntflyPostgresOptions {
     connectionTimeoutMillis?: number;
   };
   cursor?: AntflyConfigurablePostgresCursor;
-  client: AntflyKyselyClient;
+  /** Optional for source compatibility. PostgreSQL introspection uses the pool. */
+  client?: AntflyKyselyClient;
   /** Ordered namespace lookup, pinned whenever a pooled connection is reserved. */
   searchPath?: readonly string[];
   /** Shared claim storage for every migration runner in this database. Defaults to public. */
@@ -111,9 +113,6 @@ export function createAntflyPostgres<DB>(
     if (!/^[_a-zA-Z][_a-zA-Z0-9-]{0,127}$/.test(name))
       throw new TypeError("Invalid Antfly search-path namespace");
   }
-  const introspector = createAntflyIntrospector(options.client, { database });
-  if (!options.client.api && searchPath.some((name) => name !== "public"))
-    throw new TypeError("Scoped introspection requires the Antfly client's catalog API");
   const pathStatement = CompiledQuery.raw(
     `SET search_path TO ${searchPath.map((name) => `"${name}"`).join(", ")}`
   );
@@ -149,7 +148,7 @@ export function createAntflyPostgres<DB>(
         await connection.query(pathStatement.sql, []);
         return connection;
       } catch (error) {
-        connection.release();
+        discardPostgresClient(connection);
         throw error;
       }
     },
@@ -159,12 +158,12 @@ export function createAntflyPostgres<DB>(
   };
   const makeDb = (
     lock: AntflyMigrationLock = new AntflyPersistentMigrationLock({ namespace: lockNamespace }),
-    metadata: DatabaseIntrospector = introspector
+    metadata?: (db: Kysely<unknown>) => DatabaseIntrospector
   ) =>
     new Kysely<DB>({
       dialect: new AntflyPostgresDialect({
         pool: borrowed,
-        introspector: metadata,
+        ...(metadata ? { introspector: metadata } : {}),
         migrationLock: lock,
         ...(options.cursor ? { cursor: createAntflyPostgresCursor(options.cursor, types) } : {}),
       }),
@@ -202,13 +201,9 @@ export function createAntflyPostgres<DB>(
       });
       // The outer claim covers bootstrap and Kysely's pre-lock bookkeeping too.
       // This private adapter is used only inside the already-locked connection.
-      let migrationMetadata = introspector;
-      const migrationDb = makeDb(
-        { acquire: async () => {}, release: async () => {} },
-        {
-          getSchemas: () => migrationMetadata.getSchemas(),
-          getTables: (options) => migrationMetadata.getTables(options),
-        }
+      const bootstrap = createMigrationBootstrap(props);
+      const migrationDb = makeDb({ acquire: async () => {}, release: async () => {} }, (handle) =>
+        bootstrap.introspector(handle, postgresIntrospector(handle))
       );
       try {
         return await migrationDb.connection().execute(async (connection) => {
@@ -216,8 +211,6 @@ export function createAntflyPostgres<DB>(
           let result: MigrationResultSet;
           try {
             await prepareKyselyMigrationTables(connection, props);
-            const bootstrap = createMigrationBootstrap(introspector, connection, props);
-            migrationMetadata = bootstrap.introspector;
             result = await action(
               new Migrator({ db: connection, ...props, provider: bootstrap.provider })
             );
@@ -249,7 +242,7 @@ export function createAntflyPostgres<DB>(
     db,
     generateTypes: () =>
       track(async () =>
-        generateKyselyTypes(await introspector.getTables(), {
+        generateKyselyTypes(await db.introspection.getTables(), {
           integerMode: "string",
           searchPath,
           numericArrayMode: values === "exact" ? "string" : "number",

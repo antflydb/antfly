@@ -38,6 +38,7 @@ const typed_dv = @import("../../../section/typed_doc_values.zig");
 const roaring = @import("../../../encoding/roaring.zig");
 const snappy = @import("../../../encoding/snappy.zig");
 const distributed_stats_mod = @import("../../../search/distributed_stats.zig");
+const text_stats_ownership = @import("../../../search/text_stats_ownership.zig");
 const runtime_preflight = @import("../runtime_preflight.zig");
 const control_contract = @import("control_contract.zig");
 const analysis_mod = @import("../../../search/analysis.zig");
@@ -2052,6 +2053,18 @@ pub const StructuredFilterResolverExecutor = struct {
     control: query_mod.ExecutionControl = .{},
     apply_live_all_docs: bool = false,
     identity_read_generation: ?u64 = null,
+    /// A local text search pins this entry's analysis for its entire snapshot.
+    /// Re-entering reader admission after a mapper writer queues would wait
+    /// for that writer while still holding the lease it needs to proceed.
+    pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null,
+
+    fn lockAnalysis(self: @This(), entry: *index_manager_mod.IndexManager.TextIndex) void {
+        if (self.pinned_analysis == entry) {
+            entry.analysis_mutex.retainShared();
+        } else {
+            entry.lockAnalysisShared();
+        }
+    }
 };
 
 pub fn resolveStructuredDocFilterForComposedAlloc(
@@ -2903,7 +2916,7 @@ fn collectFullTextResolvedDocSetAlloc(
     text_query: types.TextQuery,
 ) !?doc_set.ResolvedDocSet {
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -11601,7 +11614,7 @@ pub fn graphIndexedPredicateAlloc(
     const control = query_mod.ExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     try control.check();
     const entry = (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) orelse return error.UnsupportedQueryRequest;
-    entry.lockAnalysisShared();
+    executor.lockAnalysis(entry);
     defer entry.unlockAnalysisShared();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -12003,7 +12016,7 @@ fn collectStructuredFilterResolvedDocSetAlloc(
     if (patternFilterValueHasRole(parsed)) return null;
     const has_match = try patternFilterContainsMatch(parsed, 0);
     if (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) |text_entry| {
-        text_entry.lockAnalysisShared();
+        executor.lockAnalysis(text_entry);
         defer text_entry.unlockAnalysisShared();
         const query = patternFilterValueToSearchQuery(scratch, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch null;
         if (query) |search_query| {
@@ -12973,7 +12986,7 @@ fn collectStructuredFilterTextDocNumsAlloc(
     filter_query_json: []const u8,
 ) !?TextDocNumSet {
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -13065,7 +13078,7 @@ fn collectStructuredFilterDocIdsAlloc(
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -16841,11 +16854,13 @@ pub fn searchTextQuery(
     const collect_score_profile = collect_sort_profile and textQueryIsScoreBearing(text_query);
     const collect_score_timing = bench_query_profile or collect_score_profile;
     const total_start_ns = if (bench_query_profile or collect_score_profile) platform_time.monotonicNs() else 0;
+    var pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null;
     var text_source = (if (executor.acquire_text_source) |acquire|
         try acquire(executor.ctx, effective_req.index_name)
     else local_source: {
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
         entry.lockAnalysisShared();
+        pinned_analysis = entry;
         break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
     }) orelse return switch (text_query) {
         .match_all => executor.search_match_all(executor.ctx, alloc, effective_req),
@@ -17024,6 +17039,7 @@ pub fn searchTextQuery(
         .load_stored = executor.load_stored,
         .load_many_stored_values = executor.load_many_stored_values,
         .ctx = executor.ctx,
+        .pinned_analysis = pinned_analysis,
         .text_index_entry = executor.text_index_entry,
         .exact_doc_id_filters = executor.exact_doc_id_filters,
         .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
@@ -17057,6 +17073,7 @@ pub fn searchTextQuery(
     } else if (if (resolved_ordinal_filter_handled or shared_legacy) null else resolvedDocFilterFromRequest(effective_req)) |filter| {
         try applyResolvedDocFilterToTextDocNumsAlloc(alloc, snapshot, &native_constraints, filter, .{
             .ctx = executor.ctx,
+            .pinned_analysis = pinned_analysis,
             .text_index_entry = executor.text_index_entry,
             .exact_doc_id_filters = executor.exact_doc_id_filters,
             .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
@@ -17955,34 +17972,11 @@ pub fn collectSearchRequestTextStats(
 
     if (stats_map.count() == 0) return &.{};
 
-    var requests = try alloc.alloc(ExplicitTextStatRequest, stats_map.count());
-    defer {
-        for (requests) |request| {
-            for (request.terms) |term| alloc.free(term);
-            if (request.terms.len > 0) alloc.free(request.terms);
-        }
-        alloc.free(requests);
+    const requests = try text_stats_ownership.requestsFromMap(ExplicitTextStatRequest, alloc, &stats_map);
+    defer text_stats_ownership.freeRequests(alloc, requests, requests.len);
+    if (req.resolved_doc_filter) |raw| {
+        for (requests) |*request| request.resolved_doc_filter = @ptrCast(@alignCast(raw));
     }
-
-    var request_index: usize = 0;
-    var it = stats_map.iterator();
-    while (it.next()) |entry| {
-        const terms = try alloc.alloc([]const u8, entry.value_ptr.terms.count());
-        var term_index: usize = 0;
-        var term_it = entry.value_ptr.terms.keyIterator();
-        while (term_it.next()) |term| {
-            terms[term_index] = try alloc.dupe(u8, term.*);
-            term_index += 1;
-        }
-        requests[request_index] = .{
-            .index_name = entry.value_ptr.index_name,
-            .field = entry.value_ptr.field,
-            .terms = terms,
-            .resolved_doc_filter = if (req.resolved_doc_filter) |raw| @ptrCast(@alignCast(raw)) else null,
-        };
-        request_index += 1;
-    }
-
     return try collectExplicitTextStats(alloc, requests, executor);
 }
 
@@ -18015,10 +18009,7 @@ pub fn collectExplicitTextStats(
             if (term_doc_freqs.len > 0) alloc.free(term_doc_freqs);
         }
         for (request.terms, 0..) |term, term_index| {
-            term_doc_freqs[term_index] = .{
-                .term = try alloc.dupe(u8, term),
-                .doc_freq = try snapshot.termDocFreq(alloc, request.field, term),
-            };
+            term_doc_freqs[term_index] = try text_stats_ownership.termDocFreq(alloc, snapshot, request.field, term);
             initialized_terms += 1;
         }
         out[i] = .{
@@ -18463,22 +18454,7 @@ fn appendFieldTerm(
     term: []const u8,
 ) !void {
     const map_key = try textStatsMapKeyAlloc(alloc, index_name, field);
-    errdefer alloc.free(map_key);
-
-    const gop = try stats_map.getOrPut(alloc, map_key);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = map_key;
-        gop.value_ptr.* = .{
-            .field = try alloc.dupe(u8, field),
-            .index_name = index_name,
-        };
-    } else {
-        alloc.free(map_key);
-    }
-    const term_gop = try gop.value_ptr.terms.getOrPut(alloc, term);
-    if (!term_gop.found_existing) {
-        term_gop.key_ptr.* = try alloc.dupe(u8, term);
-    }
+    try text_stats_ownership.appendTerm(SearchRequestTextStatEntry, alloc, stats_map, map_key, index_name, field, term);
 }
 
 fn textStatsMapKeyAlloc(alloc: Allocator, index_name: ?[]const u8, field: []const u8) ![]u8 {
@@ -34217,6 +34193,10 @@ test "text ordered query rejects unresolved stored pattern filters" {
     try std.testing.expectEqualStrings("missing_native_filter_coverage", diagnostic.reason);
     try std.testing.expectEqualStrings("filter_query_json_unresolved", diagnostic.detail);
     try std.testing.expectEqual(@as(usize, 0), harness.postprocess_count);
+    // A queued mapper writer would block a second admission on this entry.
+    try std.testing.expectEqual(@as(u64, 1), text_entry.analysis_mutex.snapshot().shared_lock_calls);
+    try std.testing.expect(text_entry.analysis_mutex.tryLockExclusive());
+    text_entry.analysis_mutex.unlockExclusive();
 }
 
 test "text field sort uses sorted segment membership path when index sort matches" {
@@ -39227,15 +39207,24 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
     const a = std.testing.allocator;
     var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
     defer manager.deinit(a);
-    // This resolver uses the persistent writer, analysis settings, and revisions.
-    var entry: index_manager_mod.IndexManager.TextIndex = undefined;
-    entry.instance_id = 1;
-    entry.projection_revision = 1;
-    entry.text_analysis = .{};
-    entry.runtime_schema = null;
-    entry.persistent.writer = try index_mod.IndexWriter.init(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/ordinal-membership", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var mutex = std.atomic.Mutex.unlocked;
+    var entry: index_manager_mod.IndexManager.TextIndex = .{
+        .instance_id = 1,
+        .io = std.testing.io,
+        .apply_mutex = &mutex,
+        .config = .{ .name = "ft", .kind = .full_text, .config_json = "{}" },
+        .chunk_name = null,
+        .text_analysis = .{},
+        .runtime_schema = null,
+        .rebuild_root_path = "",
+        .persistent = try persistent_mod.PersistentIndex.open(a, .{ .path = path.ptr, .main_backend = .lsm_memory }),
+    };
+    defer entry.persistent.close();
     const writer = &entry.persistent.writer;
-    defer writer.deinit();
     writer.attachResourceManager(&manager);
     var seg = segment_mod.SegmentWriter.init(a);
     defer seg.deinit();

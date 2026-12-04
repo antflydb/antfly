@@ -22,6 +22,19 @@ import uuid
 import psycopg
 
 
+def execute_autocommit_write(executor, statement, *args, **kwargs):
+    """Replay the complete statement only after a guaranteed transaction abort."""
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            executor.execute(statement, *args, **kwargs)
+            return
+        except psycopg.errors.SerializationFailure:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def exercise_sql_cached_plans(conn):
     # Use a connection with no driver-managed cache: psycopg DEALLOCATE ALL on
     # ALTER would otherwise also remove this manually managed SQL statement.
@@ -29,7 +42,9 @@ def exercise_sql_cached_plans(conn):
         cursor.execute(
             "CREATE TABLE cached_sql (id TEXT PRIMARY KEY, n BIGINT NOT NULL)"
         )
-        cursor.execute("INSERT INTO cached_sql (id, n) VALUES ('a', 1)")
+        execute_autocommit_write(
+            cursor, "INSERT INTO cached_sql (id, n) VALUES ('a', 1)"
+        )
         cursor.execute(
             "PREPARE cached_sql_plan AS SELECT id, n FROM cached_sql WHERE n = $1"
         )
@@ -57,7 +72,7 @@ def exercise_sql_cached_plans(conn):
 
 def exercise_cached_plans(conn, migrator):
     conn.execute("CREATE TABLE cached_python (id TEXT PRIMARY KEY, n BIGINT NOT NULL)")
-    conn.execute("INSERT INTO cached_python (id, n) VALUES ('a', 1)")
+    execute_autocommit_write(conn, "INSERT INTO cached_python (id, n) VALUES ('a', 1)")
     query = "SELECT id, n FROM cached_python WHERE n = %s"
     assert conn.execute(query, (1,), prepare=True).fetchone() == ("a", 1)
     migrator.execute("ALTER TABLE cached_python ADD COLUMN note TEXT")
@@ -65,12 +80,18 @@ def exercise_cached_plans(conn, migrator):
     migrator.execute("CREATE INDEX cached_python_n ON cached_python(n)")
     assert conn.execute(query, (1,), prepare=True).fetchone() == ("a", 1)
     # Rebinding writes is pre-admission; each EXECUTE still performs one write.
-    conn.execute(
-        "UPDATE cached_python SET n = n + %s WHERE id = %s", (1, "a"), prepare=True
+    execute_autocommit_write(
+        conn,
+        "UPDATE cached_python SET n = n + %s WHERE id = %s",
+        (1, "a"),
+        prepare=True,
     )
     migrator.execute("ALTER TABLE cached_python ADD COLUMN another TEXT")
-    conn.execute(
-        "UPDATE cached_python SET n = n + %s WHERE id = %s", (1, "a"), prepare=True
+    execute_autocommit_write(
+        conn,
+        "UPDATE cached_python SET n = n + %s WHERE id = %s",
+        (1, "a"),
+        prepare=True,
     )
     assert conn.execute("SELECT n FROM cached_python").fetchone() == (3,)
     print("psycopg cached plans survive migrations: PASS", flush=True)
@@ -110,10 +131,14 @@ def exercise_ddl(conn):
                 return
             except psycopg.Error as exc:
                 if (
-                    exc.sqlstate not in ("42P01", "55000", "53300")
+                    exc.sqlstate not in ("42P01", "55000", "53300", "40001")
                     or time.monotonic() >= deadline
                 ):
                     raise
+                # A pending FK publication can change the schema during this
+                # read-only probe. Recapture it on the next autocommit SELECT.
+                if exc.sqlstate == "40001":
+                    assert json.loads(exc.diag.message_detail)["retryable"] is True
                 time.sleep(0.1)
 
     parent = prefix + "_parent"
@@ -122,30 +147,41 @@ def exercise_ddl(conn):
     visible(parent)
     admit(f"CREATE TABLE {second} (id TEXT PRIMARY KEY)")
     visible(second)
-    conn.execute(f"INSERT INTO {parent} (id, n) VALUES ('p', 7)")
-    conn.execute(f"INSERT INTO {second} (id) VALUES ('p')")
+    execute_autocommit_write(conn, f"INSERT INTO {parent} (id, n) VALUES ('p', 7)")
+    execute_autocommit_write(conn, f"INSERT INTO {second} (id) VALUES ('p')")
     index = prefix + "_n"
     admit(f"CREATE INDEX IF NOT EXISTS {index} ON {parent}(n)", simple=True)
     # The index namespace must be republished after every schema mutation.
     admit(f"DROP INDEX {index}", simple=True)
     admit(f"CREATE INDEX {index} ON {parent}(n)")
 
-    # Generated backing indexes must avoid existing namespace objects and
-    # explicit names later in the declaration. Exercise the FK plan path too.
+    # The primary key takes the first available relation name. PostgreSQL
+    # rejects a later explicit constraint requesting the same backing index.
     collision = prefix + "_collision"
     for suffix in ("_pkey", "_pkey1"):
         admit(f"CREATE INDEX {collision + suffix} ON {parent}(n)")
-    admit(
+    declaration = (
         f"CREATE TABLE {collision} (id TEXT PRIMARY KEY, p TEXT REFERENCES {parent}(id), "
-        f"n BIGINT, CONSTRAINT {collision}_pkey2 UNIQUE(n))"
+        f"n BIGINT, CONSTRAINT {collision}_pkey"
     )
+    try:
+        admit(declaration + "2 UNIQUE(n))")
+    except psycopg.errors.DuplicateTable:
+        pass
+    else:
+        raise AssertionError(
+            "a later explicit constraint took the primary-key index name"
+        )
+    admit(declaration + "3 UNIQUE(n))")
     visible(collision)
-    conn.execute(f"INSERT INTO {collision} (id, p, n) VALUES ('c', 'p', 1)")
+    execute_autocommit_write(
+        conn, f"INSERT INTO {collision} (id, p, n) VALUES ('c', 'p', 1)"
+    )
     conn.execute(f"SELECT id FROM {collision}").fetchone()
     conn.execute(f"DELETE FROM {collision} WHERE id = 'c'")
     admit(f"CREATE TABLE IF NOT EXISTS {collision} (id TEXT PRIMARY KEY)")
     try:
-        admit(f"CREATE INDEX {collision}_pkey3 ON {parent}(n)")
+        admit(f"CREATE INDEX {collision}_pkey2 ON {parent}(n)")
     except psycopg.Error as exc:
         assert exc.sqlstate == "42P07", exc
     else:
@@ -156,7 +192,7 @@ def exercise_ddl(conn):
         long_table = long_prefix + ending
         admit(f"CREATE TABLE {long_table} (id TEXT PRIMARY KEY)", simple=True)
         visible(long_table)
-        conn.execute(f"INSERT INTO {long_table} (id) VALUES ('c')")
+        execute_autocommit_write(conn, f"INSERT INTO {long_table} (id) VALUES ('c')")
 
     explicit = prefix + "_explicit"
     try:
@@ -180,7 +216,9 @@ def exercise_ddl(conn):
         ] + [f"c{i} TEXT" for i in range(columns - 3)]
         admit(f"CREATE TABLE {child} (" + ", ".join(fields) + ")", simple=columns == 50)
         visible(child)
-        conn.execute(f"INSERT INTO {child} (id, p1, p2) VALUES ('c', 'p', 'p')")
+        execute_autocommit_write(
+            conn, f"INSERT INTO {child} (id, p1, p2) VALUES ('c', 'p', 'p')"
+        )
         assert conn.execute(
             f"SELECT p1, p2 FROM {child} WHERE id = 'c'"
         ).fetchone() == ("p", "p")
@@ -191,7 +229,9 @@ def exercise_ddl(conn):
         f"CREATE TABLE {partial_parent} (id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, UNIQUE(a,b))"
     )
     visible(partial_parent)
-    conn.execute(f"INSERT INTO {partial_parent} (id,a,b) VALUES ('p','a','b')")
+    execute_autocommit_write(
+        conn, f"INSERT INTO {partial_parent} (id,a,b) VALUES ('p','a','b')"
+    )
     # The first publication installs parent witnesses. The second reuses them.
     for suffix in ("install", "reuse"):
         child = prefix + "_partial_" + suffix
@@ -200,7 +240,7 @@ def exercise_ddl(conn):
             f"FOREIGN KEY (a,b) REFERENCES {partial_parent}(a,b) MATCH PARTIAL)"
         )
         visible(child)
-        conn.execute(f"INSERT INTO {child} (id,a) VALUES ('c','a')")
+        execute_autocommit_write(conn, f"INSERT INTO {child} (id,a) VALUES ('c','a')")
         assert conn.execute(f"SELECT a FROM {child} WHERE id = 'c'").fetchone() == (
             "a",
         )
@@ -219,7 +259,7 @@ def exercise_ddl(conn):
         f"CREATE TABLE {recovery} (id TEXT PRIMARY KEY, p TEXT REFERENCES {parent}(id) ON DELETE SET NULL)"
     )
     visible(recovery)
-    conn.execute(f"INSERT INTO {recovery} (id, p) VALUES ('c', 'p')")
+    execute_autocommit_write(conn, f"INSERT INTO {recovery} (id, p) VALUES ('c', 'p')")
     conn.execute(f"DELETE FROM {parent} WHERE id = 'p'")
     assert conn.execute(f"SELECT p FROM {recovery} WHERE id = 'c'").fetchone() == (
         None,

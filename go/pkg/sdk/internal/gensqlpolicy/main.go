@@ -85,6 +85,12 @@ func main() {
 		updated = append(updated, replacement...)
 		source = append(updated, source[end:]...)
 	}
+	// Each generated transport method constructs the URL/body before Do.
+	method := regexp.MustCompile(`(?m)^(func \(c \*Client\) \w+\(ctx context\.Context[^\n]+\(\*http\.Response, error\) \{\n)`)
+	if len(method.FindAllIndex(source, -1)) == 0 {
+		panic("no SDK request methods found")
+	}
+	source = method.ReplaceAll(source, []byte("${1}\tctx, abandon, err := PrepareRequest(ctx, c.Client)\n\tif err != nil { return nil, err }; defer abandon()\n"))
 	source, err = format.Source(source)
 	if err != nil {
 		panic(err)

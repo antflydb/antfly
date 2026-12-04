@@ -2195,7 +2195,8 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .provisioning_catalog => blk: {
-            var value = handle.store.captureProvisioningCatalog(alloc, request.group_id) catch |err| break :blk storageOwnerStatusFromError(err);
+            if (request.arg0 > 1) break :blk .invalid_argument;
+            var value = handle.store.captureProvisioningCatalogWithScope(alloc, request.group_id, if (request.arg0 == 0) .all else .private) catch |err| break :blk storageOwnerStatusFromError(err);
             defer value.deinit(alloc);
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
@@ -3335,6 +3336,11 @@ pub fn metadataApplyStoreProjection(
                 break :blk metadataProjectionStatusFromError(err);
             defer handle.store.freeRanges(alloc, value);
             break :blk metadataProjectionJson(alloc, out_json, value);
+        },
+        .verify_query_catalog_indexes => blk: {
+            handle.store.ensureQueryCatalogIndexes(request.group_id) catch |err|
+                break :blk storageOwnerStatusFromError(err);
+            break :blk metadataProjectionJson(alloc, out_json, true);
         },
         .ensure_derived_catalog_indexes => blk: {
             handle.store.ensureDerivedCatalogIndexes(request.group_id) catch |err|

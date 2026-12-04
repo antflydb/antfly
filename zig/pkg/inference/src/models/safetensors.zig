@@ -24,7 +24,7 @@
 //   { "tensor_name": { "dtype": "F32", "shape": [768, 512], "data_offsets": [0, 1572864] } }
 
 const std = @import("std");
-const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
+const Uncontrolled = c_file.Uncontrolled;
 const Tensor = @import("../backends/tensor.zig").Tensor;
 const DType = @import("../backends/tensor.zig").DType;
 
@@ -407,7 +407,10 @@ pub const ShardedIndex = struct {
             const tensor_name = try allocator.dupe(u8, entry.key_ptr.*);
             errdefer allocator.free(tensor_name);
             const filename = switch (entry.value_ptr.*) {
-                .string => |s| try allocator.dupe(u8, s),
+                .string => |name| blk: {
+                    try validateShardPath(name);
+                    break :blk try allocator.dupe(u8, name);
+                },
                 else => return error.InvalidWeightMap,
             };
             errdefer allocator.free(filename);
@@ -440,10 +443,10 @@ fn tensorIntervalLessThan(_: void, lhs: TensorInterval, rhs: TensorInterval) boo
 /// materializing tensor payloads. The file is mmap'd, so only the bounded JSON
 /// header and filesystem pages needed by the kernel are touched.
 pub fn validateReader(allocator: std.mem.Allocator, reader: *const MMapReader) !void {
-    return validateReaderWithControl(allocator, reader, .{});
+    return validateReaderWithControl(allocator, reader, Uncontrolled{});
 }
 
-fn validateReaderWithControl(allocator: std.mem.Allocator, reader: *const MMapReader, control: ExecutionControl) !void {
+fn validateReaderWithControl(allocator: std.mem.Allocator, reader: *const MMapReader, control: anytype) !void {
     try control.check();
     if (reader.header.tensors.count() == 0) return error.EmptyTensorSet;
     const data_bytes: u64 = @intCast(reader.file_bytes.len - @as(usize, @intCast(reader.data_offset)));
@@ -554,7 +557,6 @@ pub fn inspectArtifactDependencies(
     var index_it = index.weight_map.iterator();
     while (index_it.next()) |entry| {
         const shard_name = entry.value_ptr.*;
-        try validateShardPath(shard_name);
         if (seen_shards.contains(shard_name)) continue;
         try seen_shards.put(allocator, shard_name, {});
         const shard_path = try std.fs.path.join(allocator, &.{ model_dir, shard_name });
@@ -577,14 +579,14 @@ pub fn validateArtifactSet(
     single_path: ?[]const u8,
     index_path: ?[]const u8,
 ) !void {
-    return validateArtifactSetWithControl(allocator, single_path, index_path, .{});
+    return validateArtifactSetWithControl(allocator, single_path, index_path, Uncontrolled{});
 }
 
-pub fn validateArtifactSetWithControl(allocator: std.mem.Allocator, single_path: ?[]const u8, index_path: ?[]const u8, control: ExecutionControl) !void {
+pub fn validateArtifactSetWithControl(allocator: std.mem.Allocator, single_path: ?[]const u8, index_path: ?[]const u8, control: anytype) !void {
     return validateArtifactSetWithOptions(allocator, single_path, index_path, control, .{});
 }
 
-pub fn validateArtifactSetWithOptions(allocator: std.mem.Allocator, single_path: ?[]const u8, index_path: ?[]const u8, control: ExecutionControl, options: HeaderOptions) !void {
+pub fn validateArtifactSetWithOptions(allocator: std.mem.Allocator, single_path: ?[]const u8, index_path: ?[]const u8, control: anytype, options: HeaderOptions) !void {
     try control.check();
     if (single_path) |path| {
         var reader = try MMapReader.openFileAbsoluteWithOptions(allocator, path, std.math.maxInt(usize), max_header_size, options);
@@ -617,7 +619,6 @@ pub fn validateArtifactSetWithOptions(allocator: std.mem.Allocator, single_path:
     while (index_it.next()) |entry| {
         try control.check();
         const shard_name = entry.value_ptr.*;
-        try validateShardPath(shard_name);
         if (plans.getPtr(shard_name)) |plan| {
             try plan.tensor_names.append(allocator, entry.key_ptr.*);
             continue;
@@ -900,4 +901,90 @@ test "artifact validation rejects shard path traversal" {
         error.InvalidShardPath,
         validateArtifactSet(allocator, null, index_path),
     );
+    try std.testing.expectError(error.InvalidShardPath, ShardedReader.initAbsolute(allocator, index_path));
 }
+
+pub const ShardedReader = struct {
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    index: ShardedIndex,
+    readers: std.StringHashMapUnmanaged(*MMapReader),
+
+    pub fn initAbsolute(allocator: std.mem.Allocator, index_path: []const u8) !*ShardedReader {
+        const self = try allocator.create(ShardedReader);
+        errdefer allocator.destroy(self);
+
+        const index_bytes = try c_file.readFile(allocator, index_path);
+        defer allocator.free(index_bytes);
+
+        const model_dir_slice = std.fs.path.dirname(index_path) orelse return error.InvalidPath;
+        const model_dir = try allocator.dupe(u8, model_dir_slice);
+        errdefer allocator.free(model_dir);
+        self.* = .{
+            .allocator = allocator,
+            .model_dir = model_dir,
+            .index = try ShardedIndex.load(allocator, index_bytes),
+            .readers = .{},
+        };
+        return self;
+    }
+
+    pub fn findTensorMeta(self: *ShardedReader, name: []const u8) !struct {
+        reader: *MMapReader,
+        meta: TensorMeta,
+    } {
+        const resolved = try self.findTensorMetaWithShard(name);
+        return .{ .reader = resolved.reader, .meta = resolved.meta };
+    }
+
+    pub fn findTensorMetaWithShard(self: *ShardedReader, name: []const u8) !struct {
+        shard_name: []const u8,
+        reader: *MMapReader,
+        meta: TensorMeta,
+    } {
+        const shard_name = self.index.weight_map.get(name) orelse return error.TensorNotFound;
+        const reader = try self.getOrOpenReader(shard_name);
+        const meta = reader.header.tensors.get(name) orelse return error.TensorNotFound;
+        return .{ .shard_name = shard_name, .reader = reader, .meta = meta };
+    }
+
+    fn getOrOpenReader(self: *ShardedReader, shard_name: []const u8) !*MMapReader {
+        if (self.readers.get(shard_name)) |reader| return reader;
+
+        const shard_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.model_dir, shard_name });
+        defer self.allocator.free(shard_path);
+
+        const reader = try self.allocator.create(MMapReader);
+        errdefer self.allocator.destroy(reader);
+        reader.* = try MMapReader.openFileAbsolute(self.allocator, shard_path);
+        errdefer reader.deinit();
+
+        const key = try self.allocator.dupe(u8, shard_name);
+        errdefer self.allocator.free(key);
+        try self.readers.put(self.allocator, key, reader);
+        return reader;
+    }
+
+    pub fn listNames(self: *ShardedReader, allocator: std.mem.Allocator) ![][]const u8 {
+        var names = std.ArrayListUnmanaged([]const u8).empty;
+        errdefer names.deinit(allocator);
+        var it = self.index.weight_map.iterator();
+        while (it.next()) |entry| {
+            try names.append(allocator, entry.key_ptr.*);
+        }
+        return try names.toOwnedSlice(allocator);
+    }
+
+    pub fn deinit(self: *ShardedReader) void {
+        var reader_it = self.readers.iterator();
+        while (reader_it.next()) |entry| {
+            entry.value_ptr.*.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.readers.deinit(self.allocator);
+        self.index.deinit();
+        self.allocator.free(self.model_dir);
+        self.allocator.destroy(self);
+    }
+};

@@ -129,5 +129,5 @@ test "SQL native index analyzer overrides remain authoritative across schema obs
         }
     };
     try T.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, T.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, T.run, .{});
 }
