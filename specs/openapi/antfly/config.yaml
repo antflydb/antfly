@@ -365,6 +365,12 @@ components:
           maximum: 4294967295
           default: 5000
           description: Maximum time in milliseconds to wait for a transaction slot, also bounded by the statement timeout.
+        idle_transaction_timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+          default: 60000
+          description: Maximum idle time between messages in an open or failed transaction, in milliseconds. The ordinary connection idle timeout also applies.
         externally_protected_transport:
           type: boolean
           default: false

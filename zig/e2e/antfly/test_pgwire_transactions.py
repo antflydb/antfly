@@ -353,6 +353,40 @@ def test_pgwire_transaction_pool(storage_engine):
         server.stop()
 
 
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_idle_transaction_expiry_hands_off_after_rollback():
+    psycopg = pytest.importorskip("psycopg")
+    server = harness.StandaloneAntflyServer(
+        harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        ),
+        "127.0.0.1",
+        0,
+        pgwire_options={"max_transactions": 1, "idle_transaction_timeout_ms": 1000},
+    )
+    try:
+        with (
+            _pool_client(psycopg, server.pgwire_port) as peer,
+            _pool_client(psycopg, server.pgwire_port) as idle,
+        ):
+            peer.execute("CREATE TABLE expiry (id TEXT PRIMARY KEY)")
+            for fail in (False, True):
+                with _pool_client(psycopg, server.pgwire_port) as owner:
+                    owner.execute("BEGIN")
+                    owner.execute("INSERT INTO expiry (id) VALUES ('pending')")
+                    if fail:
+                        with pytest.raises(psycopg.Error):
+                            owner.execute("SELECT * FROM missing_expiry_table")
+                    # This statement needs the only slot. It can return only
+                    # after the idle owner's transaction has been cleaned up.
+                    assert peer.execute("SELECT id FROM expiry").fetchall() == []
+                    with pytest.raises(psycopg.OperationalError):
+                        owner.execute("SELECT 1")
+                assert idle.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        server.stop()
+
+
 def _check_no_queue_handoff(psycopg, port):
     with _pool_client(psycopg, port) as owner, _pool_client(psycopg, port) as peer:
         owner.execute("BEGIN")

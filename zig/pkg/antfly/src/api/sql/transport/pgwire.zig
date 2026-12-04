@@ -125,6 +125,7 @@ pub const Listener = struct {
             .max_transactions = config.max_transactions,
             .max_transaction_waiters = config.max_transaction_waiters,
             .transaction_wait_timeout_ms = config.transaction_wait_timeout_ms,
+            .limits = .{ .idle_transaction_timeout_ms = config.idle_transaction_timeout_ms },
             .allow_insecure_non_loopback = config.externally_protected_transport,
         });
         return self;

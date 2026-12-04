@@ -211,7 +211,7 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         config.limits.frame_bytes > std.math.maxInt(i32) or
         config.limits.parameters > std.math.maxInt(i16) or config.limits.columns > std.math.maxInt(i16) or
         config.limits.connection_bytes < config.limits.frame_bytes or
-        config.limits.startup_timeout_ms == 0 or config.limits.idle_timeout_ms == 0 or
+        config.limits.startup_timeout_ms == 0 or config.limits.idle_timeout_ms == 0 or config.limits.idle_transaction_timeout_ms == 0 or
         config.limits.statement_timeout_ms == 0 or config.limits.result_rows == 0)
         return error.InvalidPgwireConfig;
     const self = try alloc.create(State);

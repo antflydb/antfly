@@ -47,6 +47,7 @@ pub const Limits = struct {
     cursor_bytes: usize = 8 << 20,
     startup_timeout_ms: u32 = 5000,
     idle_timeout_ms: u32 = 60000,
+    idle_transaction_timeout_ms: u32 = 60000,
     statement_timeout_ms: u32 = 30000,
     replication_timeout_ms: u32 = 60000,
     replication_keepalive_ms: u32 = 10000,
@@ -383,7 +384,10 @@ pub const Session = struct {
                 pool.observeTransaction(self.io, &self.slot, self.status != .idle);
             };
             try self.writer.flush();
-            self.setDeadline(self.limits.idle_timeout_ms);
+            self.setDeadline(if (self.status == .idle)
+                self.limits.idle_timeout_ms
+            else
+                @min(self.limits.idle_timeout_ms, self.limits.idle_transaction_timeout_ms));
         }
     }
 
