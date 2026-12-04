@@ -323,3 +323,13 @@ A CUDA trial uploaded the expert banks in BF16 once and used cuBLAS BF16 matrix 
 The resident path improved generation time in both pairs. Loading the full expert banks made both fresh-process requests slower. The checkpoint's first CUDA refinement with resident BF16 produced relative L2 0.224400 against the frozen CPU reference and matched 138 of 256 argmax IDs. The packed F32 result was 0.250035 and 178 of 256. Both exceed the 0.03 error limit. Process RSS does not cover all device allocations. [Raw CUDA measurements](diffusiongemma-cuda-bf16-expert-banks.csv)
 
 The refinement capture's `--router-output-dir` option saves the probabilities, selected expert IDs and scaled weights from every encoder and decoder layer on the reference device. A two-layer BF16 Transformers model executed both attention types and produced four verified tables. Hooked and unhooked logits matched bit for bit. These tables let us compare native routing and reference top-eight selection for identical scores.
+
+### Same-device first-pass reference
+
+The official BF16 Transformers model on Glowworm CUDA and the frozen CPU reference received identical prompt and canvas IDs. Their first-pass logits differed by 0.253635 relative L2 and agreed at 152 of 256 argmax positions. Packed native CUDA against Transformers CUDA measured 0.260621 relative L2 and 159 of 256 argmax matches. Same-device evaluation still fails the 0.03 limit.
+
+To isolate expert selection, CPU and CUDA PyTorch received bit-identical FP32 probabilities from four frozen checkpoint layers. In 53 of 534 rows they selected different sets of eight experts. All 53 differences occurred at a tie across the eighth and ninth positions. Selecting lower expert indices first on ties reproduced CUDA's **set** on all 534 rows. That rule reproduced its exact **order** on 293 rows. This separates tie handling from upstream projection drift and leaves their full-model contributions to be measured. [Per-layer results](diffusiongemma-cpu-cuda-router-ties.csv)
+
+### Repeated Metal diffusion baseline
+
+The pinned llama.cpp diffusion fork completed three trials per prompt on the local Mac. It produced the same final callback text in every repetition of each prompt. After load, median latency was 68.235 s for the five-token Paris answer and 494.783 s for the 512-token LSM response. All LSM requests took 24 passes, with a median 233.240 s to the first committed block. Long-request latency ranged from 476.357 to 558.765 s. [All six timings and final callback hashes](diffusiongemma-metal-fork-bf16.csv)

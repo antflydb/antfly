@@ -1,0 +1,5 @@
+fixture,rows,boundary_tie_rows,cpu_cuda_set_changes,cpu_cuda_order_changes,cpu_reference_set_changes
+decoder_full_attention,256,64,33,128,0
+decoder_sliding_attention,256,43,19,95,0
+encoder_full_attention,11,0,0,3,0
+encoder_sliding_attention,11,1,1,2,0
