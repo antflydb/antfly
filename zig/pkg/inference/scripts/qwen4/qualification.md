@@ -18,7 +18,7 @@ The BF16 GGUF header reports `qwen4exp`. The table pins files from ggml-org revi
 | Q4_K_M GGUF | 36,007,915,136 | `064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea` |
 | BF16 vision projector | 902,822,368 | `1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab` |
 
-The projector downloaded on Glowworm matched the published SHA-256.
+Both the 111,092,612,832-byte BF16 decoder and the 902,822,368-byte vision projector downloaded on Glowworm matched the published SHA-256 digests above.
 
 The custom Q4_0 target uses the pinned BF16 source, Q4_0 routed expert matrices, Q5_0 n-gram embeddings and high-precision hyper-connection, SSM gate and PLE convolution tensors. The recipe verifies the input digest, checks output tensor types and computes an output SHA-256 before publication. Use the quantizer and gguf-py from llama.cpp commit `74e7f44650e264c311e777cd894e24f9847dc050`. The custom artifact awaits conversion and numerical qualification. [Recipe](prepare_q4_0.py) · [Qwen4-capable llama.cpp revision](https://github.com/ggml-org/llama.cpp/commit/74e7f44650e264c311e777cd894e24f9847dc050)
 
