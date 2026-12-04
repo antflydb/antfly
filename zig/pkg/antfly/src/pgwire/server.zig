@@ -363,6 +363,13 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         }
     }
 
+    if (std.c.getenv("ANTFLY_EXPERIMENT_DIRECT_PGWIRE") != null) {
+        timer.stream = stream;
+        timer.canceled = &session.cancel_requested;
+        defer timer.remove(io);
+        session.run() catch {};
+        return;
+    }
     session.armDeadline(session.limits.startup_timeout_ms, .startup);
     defer timer.remove(io);
     var protocol_done = std.atomic.Value(bool).init(false);

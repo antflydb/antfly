@@ -33,6 +33,8 @@ pub const Phase = enum { startup, idle, idle_transaction, execution };
 pub const Timer = struct {
     phase: Phase = .startup,
     queue: *Queue,
+    stream: ?std.Io.net.Stream = null,
+    canceled: ?*std.atomic.Value(bool) = null,
     finished: std.Io.Event = .unset,
     node: Tree.Node = undefined,
     state: enum { inactive, armed, expired } = .inactive,
@@ -103,6 +105,8 @@ pub const Queue = struct {
                 timer.state = .expired;
                 _ = self.expiries.getPtr(timer.phase).fetchAdd(1, .monotonic);
                 timer.finished.set(io);
+                if (timer.canceled) |canceled| canceled.store(true, .release);
+                if (timer.stream) |stream| stream.shutdown(io, .both) catch {};
             }
             self.mutex.unlock(io);
             self.changed.waitTimeout(io, timeout) catch |err| switch (err) {
