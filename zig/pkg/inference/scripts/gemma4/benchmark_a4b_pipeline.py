@@ -52,7 +52,9 @@ async def send(proc, data):
     await proc.stdin.drain()
 
 
-async def relay_stage(workers, idx, width, prompt_len, chunk, tokens):
+async def relay_stage(
+    workers, idx, width, prompt_len, chunk, tokens, stage_seconds, boundaries
+):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
     position = 0
@@ -69,17 +71,26 @@ async def relay_stage(workers, idx, width, prompt_len, chunk, tokens):
             while remaining:
                 size = min(remaining, 64 * 1024)
                 data = await proc.stdout.readexactly(size)
+                if position > prompt_len and remaining == size:
+                    arrived = time.monotonic()
+                    stage_seconds[idx] += arrived - boundaries[idx - 1]
+                    boundaries[idx] = arrived
                 await send(following, header + data)
                 header = b""
                 remaining -= size
         elif position >= prompt_len:
             token = await proc.stdout.readexactly(4)
+            arrived = time.monotonic()
             generated.append(struct.unpack("<I", token)[0])
             if first_token is None:
-                first_token = time.monotonic()
+                first_token = arrived
+            else:
+                stage_seconds[idx] += arrived - boundaries[idx - 1]
+            # The token starts the next autoregressive step on the first worker.
+            boundaries[idx] = arrived
             if len(generated) < tokens and len(workers) > 1:
                 await send(workers[0], token)
-    return generated, first_token, time.monotonic()
+    return generated, first_token
 
 
 async def benchmark(args):
@@ -163,9 +174,20 @@ async def benchmark(args):
         await asyncio.gather(*(send(p, b"RUN1") for p in workers))
         # Each link can accept the next prefill chunk while later stages
         # process earlier chunks. A sampled token still gates every decode step.
+        stage_seconds = [0.0] * len(workers)
+        boundaries = [0.0] * len(workers)
         links = [
             asyncio.create_task(
-                relay_stage(workers, idx, width, prompt_len, chunk, tokens)
+                relay_stage(
+                    workers,
+                    idx,
+                    width,
+                    prompt_len,
+                    chunk,
+                    tokens,
+                    stage_seconds,
+                    boundaries,
+                )
             )
             for idx in range(len(workers))
         ]
@@ -175,7 +197,8 @@ async def benchmark(args):
             for link in links:
                 link.cancel()
             await asyncio.gather(*links, return_exceptions=True)
-        generated, first_token, finished = results[-1]
+        generated, first_token = results[-1]
+        finished = boundaries[-1]
         for proc in workers:
             proc.stdin.close()
         if any(await asyncio.gather(*(p.wait() for p in workers))):
@@ -191,7 +214,10 @@ async def benchmark(args):
             "startup_seconds": ready - verified,
             "prefill_seconds": first_token - ready,
             "decode_seconds": finished - first_token,
-            "decode_tok_s": (tokens - 1) / (finished - first_token),
+            "decode_stage_and_transport_seconds": stage_seconds,
+            "decode_tok_s": (tokens - 1) / (finished - first_token)
+            if tokens > 1
+            else 0.0,
         }
     finally:
         for proc in workers:

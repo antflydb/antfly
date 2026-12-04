@@ -80,6 +80,10 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
             result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
             self.assertEqual(result["token_ids"], [1, 2, 3])
             self.assertEqual(result["prefill_chunk"], 7)
+            stages = result["decode_stage_and_transport_seconds"]
+            self.assertEqual(len(stages), 2)
+            self.assertTrue(all(value > 0 for value in stages))
+            self.assertAlmostEqual(sum(stages), result["decode_seconds"])
 
 
 if __name__ == "__main__":
