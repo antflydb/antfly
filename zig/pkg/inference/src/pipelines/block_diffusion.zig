@@ -148,6 +148,126 @@ pub const Refinement = struct {
     }
 };
 
+pub const Pass = struct {
+    entropy: Entropies,
+    argmax: Tokens,
+    sampled: Tokens,
+    noise: Tokens,
+};
+
+pub const Generation = struct {
+    emitted_tokens: usize = 0,
+    committed_blocks: usize = 0,
+    decoder_passes: usize = 0,
+    reason: enum { length, eos } = .length,
+};
+
+/// The request owns its encoder cache and conditioning scratch until return.
+/// encodePrompt may include projected media. Only encodeBlock extends that
+/// cache after prefill. beginCanvas resets previous-pass conditioning.
+pub fn generate(request: anytype, max_new_tokens: usize, eos_ids: []const u32, config: Refinement.Config) !Generation {
+    if (config.max_steps == 0 or !std.math.isFinite(config.temperature_max) or
+        !std.math.isFinite(config.temperature_min) or config.temperature_min <= 0 or
+        config.temperature_max < config.temperature_min or !std.math.isFinite(config.entropy_bound) or
+        config.entropy_bound < 0 or !std.math.isFinite(config.confidence_threshold) or
+        config.confidence_threshold < 0) return error.InvalidSamplingParameters;
+    var result: Generation = .{};
+    try request.check();
+    if (max_new_tokens == 0) return result;
+    try request.encodePrompt();
+    var canvas: Tokens = undefined;
+    var pass: Pass = undefined;
+    while (result.emitted_tokens < max_new_tokens) {
+        try request.check();
+        try request.beginCanvas(&canvas);
+        var refinement: Refinement = .{};
+        while (true) {
+            try request.check();
+            try request.decodePass(&canvas, refinement.temperature(config), &pass);
+            result.decoder_passes += 1;
+            if (try refinement.advance(config, &pass.entropy, &pass.argmax, &pass.sampled, &pass.noise, &canvas) == .commit) break;
+        }
+        try request.check();
+        const remaining = max_new_tokens - result.emitted_tokens;
+        var count: usize = @min(remaining, canvas_length);
+        for (canvas[0..count], 0..) |token, i| {
+            if (std.mem.indexOfScalar(u32, eos_ids, token) != null) {
+                count = i;
+                result.reason = .eos;
+                break;
+            }
+        }
+        if (count != 0) try request.emitCommitted(canvas[0..count]);
+        result.emitted_tokens += count;
+        result.committed_blocks += 1;
+        if (result.reason == .eos or result.emitted_tokens == max_new_tokens) break;
+        try request.check();
+        try request.encodeBlock(&canvas);
+    }
+    return result;
+}
+
+test "generation encodes committed context once and only publishes final bounded tokens" {
+    const Fixture = struct {
+        prompt: bool = false,
+        cached_blocks: usize = 0,
+        canvases: usize = 0,
+        passes: usize = 0,
+        published: usize = 0,
+        eos: bool = false,
+        cancel: bool = false,
+
+        fn check(self: *@This()) !void {
+            if (self.cancel and self.passes == 1) return error.Cancelled;
+        }
+        fn encodePrompt(self: *@This()) !void {
+            try std.testing.expect(!self.prompt);
+            self.prompt = true;
+        }
+        fn beginCanvas(self: *@This(), canvas: *Tokens) !void {
+            try std.testing.expect(self.prompt);
+            try std.testing.expectEqual(self.canvases, self.cached_blocks);
+            self.canvases += 1;
+            canvas.* = @splat(0);
+        }
+        fn decodePass(self: *@This(), canvas: *const Tokens, _: f32, pass: *Pass) !void {
+            try std.testing.expectEqual(self.cached_blocks * canvas_length, self.published);
+            if (self.passes % 2 == 0) try std.testing.expectEqual(0, canvas[0]);
+            self.passes += 1;
+            const token: u32 = @intCast(10 + self.cached_blocks);
+            pass.* = .{ .entropy = @splat(1), .argmax = @splat(token), .sampled = @splat(99), .noise = @splat(88) };
+            if (self.eos and self.cached_blocks == 1) pass.argmax[2] = 3;
+        }
+        fn emitCommitted(self: *@This(), ids: []const u32) !void {
+            for (ids) |id| try std.testing.expectEqual(10 + self.cached_blocks, id);
+            self.published += ids.len;
+        }
+        fn encodeBlock(self: *@This(), ids: *const Tokens) !void {
+            for (ids) |id| try std.testing.expectEqual(10 + self.cached_blocks, id);
+            self.cached_blocks += 1;
+            try std.testing.expectEqual(self.cached_blocks * canvas_length, self.published);
+        }
+    };
+    const cfg: Refinement.Config = .{ .max_steps = 2 };
+    var request: Fixture = .{};
+    const two = try generate(&request, 512, &.{3}, cfg);
+    try std.testing.expectEqual(512, two.emitted_tokens);
+    try std.testing.expectEqual(4, two.decoder_passes);
+    try std.testing.expectEqual(2, two.committed_blocks);
+    try std.testing.expectEqual(1, request.cached_blocks);
+    request = .{ .eos = true };
+    const stopped = try generate(&request, 512, &.{ 1, 3 }, cfg);
+    try std.testing.expectEqual(.eos, stopped.reason);
+    try std.testing.expectEqual(258, request.published);
+    request = .{};
+    try std.testing.expectEqual(1, (try generate(&request, 1, &.{}, cfg)).emitted_tokens);
+    try std.testing.expectEqual(0, request.cached_blocks);
+    request = .{ .cancel = true };
+    try std.testing.expectError(error.Cancelled, generate(&request, 512, &.{}, cfg));
+    try std.testing.expectEqual(0, request.published);
+    try std.testing.expectEqual(0, request.cached_blocks);
+}
+
 test "entropy bound, stability and final argmax govern canvas refinement" {
     const sampled = @as(Tokens, @splat(10));
     const noise = @as(Tokens, @splat(20));
