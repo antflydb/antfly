@@ -176,13 +176,18 @@ pub const FsStore = struct {
         var locked = try LockedNamespace.open(self, io, namespace);
         defer locked.close(io);
         const dir = locked.dir;
-        const next_state = try readNextState(self.alloc, io, dir);
         const file = dir.openFile(io, "wal.log", .{}) catch |err| switch (err) {
-            error.FileNotFound => return if (next_state) |state| state.next_lsn -| 1 else 0,
+            error.FileNotFound => return if (try readNextState(self.alloc, io, dir)) |state| state.next_lsn -| 1 else 0,
             else => return err,
         };
         defer file.close(io);
         const length = try file.length(io);
+        // An existing log can reconstruct a malformed or stale cache. After
+        // full truncation the marker alone preserves LSN continuity.
+        const next_state = readNextState(self.alloc, io, dir) catch |err| switch (err) {
+            error.InvalidWal, error.StreamTooLong => null,
+            else => return err,
+        };
         if (next_state) |state| if (state.log_byte_len == length) return state.next_lsn -| 1;
         var scan: LogScanner = .{ .file = file, .io = io, .length = length };
         var latest: u64 = 0;
@@ -377,6 +382,9 @@ const LogScanner = struct {
         if (try self.next()) |next_record| {
             if (try self.matches(next_record.operation_id_offset, next_record.operation_id_len, id)) return error.WalIdempotencyConflict;
         }
+        // A retry acknowledges an operation in the authoritative log. Verify
+        // its remaining record boundaries before reporting success.
+        while (try self.next() != null) {}
         return .{ .start_lsn = first.lsn, .end_lsn = record.lsn };
     }
 
@@ -507,8 +515,9 @@ fn readNextState(alloc: Allocator, io: std.Io, dir: std.Io.Dir) !?NextState {
     };
     defer alloc.free(raw);
     var fields = std.mem.tokenizeAny(u8, raw, " \t\r\n");
-    const next_lsn = try std.fmt.parseInt(u64, fields.next() orelse return error.InvalidWal, 10);
-    const log_byte_len = if (fields.next()) |value| try std.fmt.parseInt(u64, value, 10) else null;
+    const next_lsn = std.fmt.parseInt(u64, fields.next() orelse return error.InvalidWal, 10) catch return error.InvalidWal;
+    if (next_lsn == 0) return error.InvalidWal;
+    const log_byte_len = if (fields.next()) |value| std.fmt.parseInt(u64, value, 10) catch return error.InvalidWal else null;
     if (fields.next() != null) return error.InvalidWal;
     return .{ .next_lsn = next_lsn, .log_byte_len = log_byte_len };
 }
@@ -854,6 +863,44 @@ test "fs wal streaming scanner rejects malformed records without replacing the l
         defer a.free(unchanged);
         try std.testing.expectEqualSlices(u8, raw, unchanged);
     }
+}
+
+test "fs wal reconstructs a malformed marker only while the log exists" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try FsStore.init(a, root);
+    defer store.deinit();
+    _ = try store.appendIdempotent("docs", 1, "first", "op");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "docs/NEXT_LSN", .data = "invalid" });
+    try std.testing.expectEqual(@as(u64, 1), try store.appendIdempotent("docs", 1, "first", "op"));
+    try std.testing.expectEqual(@as(u64, 1), try store.latestLsn("docs"));
+    _ = try store.truncatePrefix("docs", 2);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "docs/NEXT_LSN", .data = "invalid" });
+    try std.testing.expectError(error.InvalidWal, store.latestLsn("docs"));
+    try std.testing.expectError(error.InvalidWal, store.append("docs", 2, "next"));
+}
+
+test "fs wal retries reject a malformed suffix beyond the replayed operation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try FsStore.init(a, root);
+    defer store.deinit();
+    _ = try store.appendIdempotent("docs", 1, "first", "op");
+    _ = try store.append("docs", 2, "second");
+    const log = try tmp.dir.openFile(std.testing.io, "docs/wal.log", .{ .mode = .read_write });
+    defer log.close(std.testing.io);
+    const length = try log.length(std.testing.io);
+    try log.writePositionalAll(std.testing.io, "short", length);
+    try std.testing.expectError(error.InvalidWal, store.appendIdempotent("docs", 1, "first", "op"));
+    try std.testing.expectError(error.InvalidWal, store.appendIdempotentIfLatest("docs", 1, "first", "op", 0));
+    try std.testing.expectError(error.InvalidWal, store.appendBatchIdempotentIfLatest("docs", 1, &.{"first"}, "op", 0));
+    try std.testing.expectEqual(length + 5, try log.length(std.testing.io));
 }
 
 test "fs wal streaming operations keep heap independent of existing log size" {

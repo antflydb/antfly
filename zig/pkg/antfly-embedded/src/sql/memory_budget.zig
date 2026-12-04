@@ -358,15 +358,29 @@ fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?
     return allocate(false, ptr, len, alignment, ra);
 }
 fn allocate(comptime scratch: bool, ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-    return allocateChecked(scratch, ptr, len, alignment, ra) catch null;
+    return allocateMode(scratch, false, ptr, len, alignment, ra) catch null;
 }
 
 pub fn createChecked(self: *Budget, comptime T: type) error{ OutOfMemory, MemoryBudgetExceeded }!*T {
     if (@sizeOf(T) == 0) return self.allocator().create(T);
-    return @ptrCast(@alignCast(try allocateChecked(false, self, @sizeOf(T), .of(T), @returnAddress())));
+    return @ptrCast(@alignCast(try allocateMode(false, true, self, @sizeOf(T), .of(T), @returnAddress())));
 }
 
-fn allocateChecked(comptime scratch: bool, ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) error{ OutOfMemory, MemoryBudgetExceeded }![*]u8 {
+pub const AllocationError = error{ OutOfMemory, MemoryBudgetExceeded };
+
+/// Carry the current admission result through the SQL allocator chain. Keep
+/// synchronizing wrappers in the path so their locks and reclamation still run.
+pub fn rawAllocChecked(a: std.mem.Allocator, len: usize, alignment: std.mem.Alignment, ra: usize) AllocationError![*]u8 {
+    if (a.vtable.alloc == alloc) return allocateMode(false, true, a.ptr, len, alignment, ra);
+    if (a.vtable.alloc == scratchAlloc) return allocateMode(true, true, a.ptr, len, alignment, ra);
+    if (@import("parallel_scheduler.zig").LockedAllocator.parentAllocator(a) != null)
+        return @import("parallel_scheduler.zig").LockedAllocator.allocateMode(true, a.ptr, len, alignment, ra);
+    if (@import("spill.zig").Manager.parentAllocator(a) != null)
+        return @import("spill.zig").Manager.allocateMode(true, a.ptr, len, alignment, ra);
+    return a.rawAlloc(len, alignment, ra) orelse error.OutOfMemory;
+}
+
+fn allocateMode(comptime scratch: bool, comptime checked: bool, ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) AllocationError![*]u8 {
     const self: *Budget = @ptrCast(@alignCast(ptr));
     @import("spill.zig").Manager.prepareAllocator(if (scratch) reclaimingAllocator(self.allocator()) else self.allocator(), len);
     AllocationGuard.enter(&self.mutex);
@@ -381,15 +395,9 @@ fn allocateChecked(comptime scratch: bool, ptr: *anyopaque, len: usize, alignmen
         return error.MemoryBudgetExceeded;
     }
     errdefer self.releaseAdmission(len);
-    const result = if (backing.vtable.alloc == alloc or backing.vtable.alloc == scratchAlloc) blk: {
-        const nested = if (backing.vtable.alloc == alloc)
-            allocateChecked(false, backing.ptr, len, alignment, ra)
-        else
-            allocateChecked(true, backing.ptr, len, alignment, ra);
-        break :blk nested catch |err| {
-            self.backing_allocation_failed = true;
-            return err;
-        };
+    const result = if (checked) rawAllocChecked(backing, len, alignment, ra) catch |err| {
+        self.backing_allocation_failed = true;
+        return err;
     } else backing.rawAlloc(len, alignment, ra) orelse {
         self.backing_allocation_failed = true;
         return error.OutOfMemory;
@@ -659,7 +667,16 @@ test "SQL checked budget creation carries only the current allocation cause" {
     var credit: Credit = .{};
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var parent: Budget = .{ .backing = failing.allocator(), .limit = 32 };
-    var child: Budget = .{ .backing = parent.allocator(), .limit = 64, .admission = .{ .ptr = &credit, .reserve = Credit.reserve, .release = Credit.release } };
+    var locked: @import("parallel_scheduler.zig").LockedAllocator = .{ .backing = parent.allocator() };
+    var spill: @import("spill.zig").Manager = .{
+        .alloc = locked.allocator(),
+        .io = std.testing.io,
+        .context = &credit,
+        .checkpoint = struct {
+            fn check(_: *anyopaque) !void {}
+        }.check,
+    };
+    var child: Budget = .{ .backing = spill.allocator(), .limit = 64, .admission = .{ .ptr = &credit, .reserve = Credit.reserve, .release = Credit.release } };
     // An optional oversized allocation was refused and recovered earlier.
     try std.testing.expectError(error.OutOfMemory, parent.allocator().alloc(u8, 33));
     try std.testing.expect(parent.isExhausted());

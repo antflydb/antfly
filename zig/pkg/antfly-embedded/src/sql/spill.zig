@@ -370,13 +370,18 @@ pub const Manager = struct {
         }
     }
     fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return allocateMode(false, raw, len, alignment, ra) catch null;
+    }
+
+    pub fn allocateMode(comptime checked: bool, raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) @import("memory_budget.zig").AllocationError![*]u8 {
         const self: *Manager = @ptrCast(@alignCast(raw));
         prepareAllocator(self.allocator(), len);
         @import("memory_budget.zig").AllocationGuard.enter(&self.allocation_mutex);
         defer @import("memory_budget.zig").AllocationGuard.leave();
         self.allocationLock();
         defer self.allocation_mutex.unlock();
-        return self.alloc.rawAlloc(len, alignment, ra);
+        if (checked) return @import("memory_budget.zig").rawAllocChecked(self.alloc, len, alignment, ra);
+        return self.alloc.rawAlloc(len, alignment, ra) orelse error.OutOfMemory;
     }
     fn resizeAllocation(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *Manager = @ptrCast(@alignCast(raw));

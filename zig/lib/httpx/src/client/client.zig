@@ -3049,7 +3049,10 @@ pub const Client = struct {
             const since_last = now - entry.last_frame_ts.load(.acquire);
             if (since_last < @as(i64, @intCast(idle_ms))) continue;
 
-            h2PingProbe(entry) catch return;
+            h2PingProbe(entry) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => continue,
+                else => return,
+            };
             // ACK received — connection is alive. Update timestamp.
             entry.last_frame_ts.store(common.milliTimestamp(entry.io), .release);
         }
@@ -3075,19 +3078,19 @@ pub const Client = struct {
         const io = entry.io;
         const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromNanoseconds(@as(i96, entry.ping_timeout_ms) * std.time.ns_per_ms), .clock = .awake });
         var done: Io.Event = .unset;
-        var exchange: ?Io.Future(anyerror!void) = null;
+        // Failure to schedule a probe says nothing about a live connection.
+        var exchange = try io.concurrent(exchangeH2Ping, .{ entry, &done });
         // Interrupt the physical write before joining the worker. Only the
         // connection owner closes the descriptor after its leases drain.
         errdefer {
             entry.broken.store(true, .release);
             entry.socket.shutdown();
             entry.h2.notifySendCredit(io);
-            if (exchange) |*task| task.cancel(io) catch {};
+            exchange.cancel(io) catch {};
         }
-        exchange = try io.concurrent(exchangeH2Ping, .{ entry, &done });
         try done.waitTimeout(io, .{ .deadline = deadline });
         if (Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.Timeout;
-        try exchange.?.await(io);
+        try exchange.await(io);
     }
 
     /// Caller holds the connection write lock. Refresh only after all setup
@@ -8410,7 +8413,7 @@ test "exclusive inline H2 uploads pump peer credit and cancellation retires a si
 
 test "H2 health probe bounds physical lock wire and ACK waits with one deadline" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const Mode = enum { healthy, held_lock, blocked_wire, missing_ack, expired };
+    const Mode = enum { healthy, held_lock, blocked_wire, missing_ack, expired, no_worker };
     const Probe = struct {
         entry: *H2PoolEntry,
         done: Io.Event = .unset,
@@ -8464,6 +8467,18 @@ test "H2 health probe bounds physical lock wire and ACK waits with one deadline"
         }
         var entry: H2PoolEntry = .{ .socket = socket, .session = undefined, .h2 = H2Connection.initClient(alloc, io), .is_tls = false, .io = io, .ping_timeout_ms = if (mode == .healthy) 500 else if (mode == .expired) 0 else 30 };
         defer entry.h2.deinit();
+        if (mode == .no_worker) {
+            var threaded = Io.Threaded.init(alloc, .{ .concurrent_limit = .limited(0) });
+            defer threaded.deinit();
+            entry.io = threaded.io();
+            try std.testing.expectError(error.ConcurrencyUnavailable, Client.h2PingProbe(&entry));
+            try std.testing.expect(!entry.broken.load(.acquire));
+            try std.testing.expectEqual(1, try socket.send("x"));
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(1, try accepted.socket.recv(&byte));
+            try std.testing.expectEqualStrings("x", &byte);
+            continue;
+        }
         // A stale ready event cannot rescue a missing or expired ACK.
         entry.h2.ping_ack_event.set(io);
         var locked = mode == .held_lock;
