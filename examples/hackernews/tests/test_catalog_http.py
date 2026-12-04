@@ -1518,7 +1518,10 @@ def test_native_catalog_file_commit_read_and_restart(
                 assert recreated["source_id"] != source_id
                 with pytest.raises(HTTPError) as source_conflict:
                     call("POST", "/query", recreated_cursor)
-                assert source_conflict.value.code == 409
+                assert source_conflict.value.code == 409, (
+                    source_conflict.value.code,
+                    source_conflict.value.read(),
+                )
             changed = dict(batch, changes=[{"op": "delete", "row": {"amount": 1}}])
             with pytest.raises(HTTPError) as conflict:
                 call("POST", "/tables/hn/lake/changes", changed)
