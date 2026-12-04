@@ -118,3 +118,11 @@ Glowworm replayed the experts for sliding layer 0 and full-attention layer 5 usi
 | Expert-only Q4_0 GGUF | 0.06704 | 0.07677 | 0.04353 | 0.04480 |
 
 These differences arise with identical routing decisions and measure one branch before the shared FFN and residual addition. The BF16 replay provides a layer-level reference for native execution. Whole-model output quality still requires qualification.
+
+### Native complete encoder and decoder layers
+
+The Zig layer now computes input normalization, attention, both FFN branches, route selection, residual and output scaling directly from the BF16 GGUF. The bounded expert implementation uploads the selected expert slices, executes the three projections on the GPU and accumulates the weighted outputs on the host. The encoder publishes updated layer KV after the complete layer succeeds. Refinement borrows that prefix.
+
+On Glowworm each test started from the Transformers layer-input hidden states. The 11-position encoder populated an empty layer cache, then the 256-position decoder used that native cache and left the committed length at 11. Full output relative L2 on sliding layer 0 was 0.014319 for the encoder and 0.018349 for the decoder. Global layer 5 measured 0.004556 and 0.020216. All four passed the complete-layer check. This run sampled two of the thirty layers.
+
+A separate check provided the reference attention output while computing the routed and shared branches in Zig. All four BF16 layer outputs passed the existing 0.02 limit. The expert-only Q4_0 checkpoint exceeded it at encoder layer 0, with 0.074354 relative L2 for the routed output and 0.027264 for the complete feed-forward result. BF16 remains the reference for the first native refinement pass.
