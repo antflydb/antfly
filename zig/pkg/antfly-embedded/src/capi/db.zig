@@ -1009,6 +1009,9 @@ pub const HandleGuard = struct {
     /// the lease to someone else, exactly as it always has.
     fn releaseWriterLaneForIndexedWait(self: *HandleGuard) bool {
         if (!self.lane_managed or !self.connection_gate_held or self.writer_lane_released) return false;
+        // A foreign writer cannot join this native commit group. Finish the
+        // indexed publication before handing that writer the kernel lease.
+        if (!self.connection.?.owner.writer_lane.pinForIndexedWait()) return false;
         self.releaseWriterLaneBeforeWait();
         return true;
     }
@@ -1367,9 +1370,13 @@ pub fn writerLaneHookFromGuard(guard: *HandleGuard) @import("../storage/db/execu
             }
         }.run,
         .release_for_indexed_wait = struct {
-            fn run(ptr: *anyopaque) bool {
+            fn run(ptr: *anyopaque) ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook.FinishIndexedWait {
                 const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
-                return typed.releaseWriterLaneForIndexedWait();
+                return if (typed.releaseWriterLaneForIndexedWait()) finish else null;
+            }
+            fn finish(ptr: *anyopaque) void {
+                const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
+                typed.connection.?.owner.writer_lane.unpinLocalLease();
             }
         }.run,
         .resume_after_indexed_wait = struct {

@@ -1106,7 +1106,9 @@ pub const CheckedNativeAtomic = struct {
 pub const WriterLaneReleaseHook = struct {
     ptr: *anyopaque,
     release: *const fn (ptr: *anyopaque) void,
-    release_for_indexed_wait: ?*const fn (ptr: *anyopaque) bool = null,
+    /// A successful local handoff retains the kernel lease until the caller
+    /// finishes installing its durable index publication or unwinds.
+    release_for_indexed_wait: ?*const fn (ptr: *anyopaque) ?FinishIndexedWait = null,
     /// Takes the lane back after an indexed wait. False when it came back on
     /// a newer runtime than the write ran on, which `allow_new_runtime`
     /// permits only for a write with nothing left to do on its own runtime.
@@ -1114,6 +1116,8 @@ pub const WriterLaneReleaseHook = struct {
     /// can finish it (`ReplacementContinuation`, borrowed for the call);
     /// null when it cannot.
     resume_after_indexed_wait: ?*const fn (ptr: *anyopaque, allow_new_runtime: bool, continuation: ?*const ReplacementContinuation) anyerror!bool = null,
+
+    pub const FinishIndexedWait = *const fn (ptr: *anyopaque) void;
 };
 
 /// Test hook: runs on a writer just before it takes the lane back after an
