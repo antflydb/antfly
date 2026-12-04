@@ -10,6 +10,7 @@ from ..models.agent_context_management_mode import AgentContextManagementMode
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.agent_context_policies import AgentContextPolicies
     from ..models.generator_config import GeneratorConfig
 
 
@@ -47,6 +48,14 @@ class AgentContextManagement:
             summary_output_tokens (int | Unset):  Default: 1024.
             max_summary_batches (int | Unset): Maximum summary calls per preparation. No automatic retries or provider
                 fallback. Default: 8.
+            policies (AgentContextPolicies | Unset): Request-scoped policies for the context hooks (see
+                zig/POLICY_HOOKS.md).
+                Each is checked against the hook's built-in and project rules before
+                use; one that fails is rejected with 400, naming the rule and a
+                counterexample input. An omitted hook uses the cluster's installed
+                policy, or the default. Policies only choose among actions the
+                mechanism allows: the prompt still fits target_input_tokens or the
+                request fails as before.
     """
 
     context_window_tokens: int
@@ -58,6 +67,7 @@ class AgentContextManagement:
     summarizer_context_window_tokens: int | Unset = 8192
     summary_output_tokens: int | Unset = 1024
     max_summary_batches: int | Unset = 8
+    policies: AgentContextPolicies | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,6 +93,10 @@ class AgentContextManagement:
 
         max_summary_batches = self.max_summary_batches
 
+        policies: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.policies, Unset):
+            policies = self.policies.to_dict()
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -106,11 +120,14 @@ class AgentContextManagement:
             field_dict["summary_output_tokens"] = summary_output_tokens
         if max_summary_batches is not UNSET:
             field_dict["max_summary_batches"] = max_summary_batches
+        if policies is not UNSET:
+            field_dict["policies"] = policies
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.agent_context_policies import AgentContextPolicies
         from ..models.generator_config import GeneratorConfig
 
         d = dict(src_dict)
@@ -142,6 +159,13 @@ class AgentContextManagement:
 
         max_summary_batches = d.pop("max_summary_batches", UNSET)
 
+        _policies = d.pop("policies", UNSET)
+        policies: AgentContextPolicies | Unset
+        if isinstance(_policies, Unset):
+            policies = UNSET
+        else:
+            policies = AgentContextPolicies.from_dict(_policies)
+
         agent_context_management = cls(
             context_window_tokens=context_window_tokens,
             mode=mode,
@@ -152,6 +176,7 @@ class AgentContextManagement:
             summarizer_context_window_tokens=summarizer_context_window_tokens,
             summary_output_tokens=summary_output_tokens,
             max_summary_batches=max_summary_batches,
+            policies=policies,
         )
 
         agent_context_management.additional_properties = d

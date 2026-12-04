@@ -27,6 +27,13 @@ class ResearchBudget:
             max_tool_calls (int | Unset): Hard cap on tool calls across every researcher in the run. Default: 120.
             max_evidence (int | Unset): Maximum distinct evidence items retained in the registry. Default: 80.
             max_report_tokens (int | Unset): Output token budget for the report writer. Default: 4000.
+            max_total_tokens (int | Unset): Optional cap on input plus output tokens across every model call in
+                the run, researchers included. Each call reserves its worst case
+                (estimated input plus its output limit) before it is sent; a call
+                that would exceed the cap is not sent.
+            max_cost_micro_usd (int | Unset): Optional cap on model cost in micro-USD, priced from the node's
+                agents.model_prices table at the highest rate of any chain link.
+                Rejected with 400 when a model in a chain has no configured price.
             deadline_ms (int | Unset): Wall-clock budget for a synchronous run or a single job advance. Default: 600000.
     """
 
@@ -39,6 +46,8 @@ class ResearchBudget:
     max_tool_calls: int | Unset = 120
     max_evidence: int | Unset = 80
     max_report_tokens: int | Unset = 4000
+    max_total_tokens: int | Unset = UNSET
+    max_cost_micro_usd: int | Unset = UNSET
     deadline_ms: int | Unset = 600000
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -60,6 +69,10 @@ class ResearchBudget:
         max_evidence = self.max_evidence
 
         max_report_tokens = self.max_report_tokens
+
+        max_total_tokens = self.max_total_tokens
+
+        max_cost_micro_usd = self.max_cost_micro_usd
 
         deadline_ms = self.deadline_ms
 
@@ -84,6 +97,10 @@ class ResearchBudget:
             field_dict["max_evidence"] = max_evidence
         if max_report_tokens is not UNSET:
             field_dict["max_report_tokens"] = max_report_tokens
+        if max_total_tokens is not UNSET:
+            field_dict["max_total_tokens"] = max_total_tokens
+        if max_cost_micro_usd is not UNSET:
+            field_dict["max_cost_micro_usd"] = max_cost_micro_usd
         if deadline_ms is not UNSET:
             field_dict["deadline_ms"] = deadline_ms
 
@@ -110,6 +127,10 @@ class ResearchBudget:
 
         max_report_tokens = d.pop("max_report_tokens", UNSET)
 
+        max_total_tokens = d.pop("max_total_tokens", UNSET)
+
+        max_cost_micro_usd = d.pop("max_cost_micro_usd", UNSET)
+
         deadline_ms = d.pop("deadline_ms", UNSET)
 
         research_budget = cls(
@@ -122,6 +143,8 @@ class ResearchBudget:
             max_tool_calls=max_tool_calls,
             max_evidence=max_evidence,
             max_report_tokens=max_report_tokens,
+            max_total_tokens=max_total_tokens,
+            max_cost_micro_usd=max_cost_micro_usd,
             deadline_ms=deadline_ms,
         )
 

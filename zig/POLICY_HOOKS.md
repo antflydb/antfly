@@ -132,9 +132,10 @@ interleaves random installs, promotions, uninstalls and decisions and requires t
 and no fallback or default violation is ever counted.
 
 **Test coverage.** The registry, replication, admin API, agent chain, extension resolution and sync, and the
-lake scheduler's observation have unit tests. The HBC adapter's call site and the algebraic index's call site
-are covered through the pure input builders they call (`HbcSearchWidth.fromRequest`, `materializeHookInput`);
-the suites that build a real dense or algebraic index need more memory than a development container has.
+lake scheduler's observation have unit tests. Each storage mechanism's call site is tested through the policy
+observer with a real index: `storage.hbc_search_width` from HBC searches, `storage.materialize` from persisted
+algebraic query-shape observations, the split and merge hooks from the reconciler. The storage, lake and metadata
+suites build within 10 GiB per compiler process with `-Dstrip=true`.
 
 ## Background
 

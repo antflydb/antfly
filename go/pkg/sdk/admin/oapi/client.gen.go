@@ -137,6 +137,99 @@ func (e OwnerJobCheckRequestRole) Valid() bool {
 	}
 }
 
+// Defines values for PolicyCheckStatus.
+const (
+	PolicyCheckStatusCompileError     PolicyCheckStatus = "compile_error"
+	PolicyCheckStatusOk               PolicyCheckStatus = "ok"
+	PolicyCheckStatusRuleConflict     PolicyCheckStatus = "rule_conflict"
+	PolicyCheckStatusShadowOnly       PolicyCheckStatus = "shadow_only"
+	PolicyCheckStatusUnproven         PolicyCheckStatus = "unproven"
+	PolicyCheckStatusUnsupportedScope PolicyCheckStatus = "unsupported_scope"
+	PolicyCheckStatusViolated         PolicyCheckStatus = "violated"
+)
+
+// Valid indicates whether the value is a known member of the PolicyCheckStatus enum.
+func (e PolicyCheckStatus) Valid() bool {
+	switch e {
+	case PolicyCheckStatusCompileError:
+		return true
+	case PolicyCheckStatusOk:
+		return true
+	case PolicyCheckStatusRuleConflict:
+		return true
+	case PolicyCheckStatusShadowOnly:
+		return true
+	case PolicyCheckStatusUnproven:
+		return true
+	case PolicyCheckStatusUnsupportedScope:
+		return true
+	case PolicyCheckStatusViolated:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PolicyMode.
+const (
+	PolicyModeActive PolicyMode = "active"
+	PolicyModeShadow PolicyMode = "shadow"
+)
+
+// Valid indicates whether the value is a known member of the PolicyMode enum.
+func (e PolicyMode) Valid() bool {
+	switch e {
+	case PolicyModeActive:
+		return true
+	case PolicyModeShadow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PolicyRecommendationAction.
+const (
+	PolicyRecommendationActionKeepShadow      PolicyRecommendationAction = "keep_shadow"
+	PolicyRecommendationActionPromote         PolicyRecommendationAction = "promote"
+	PolicyRecommendationActionUninstallShadow PolicyRecommendationAction = "uninstall_shadow"
+)
+
+// Valid indicates whether the value is a known member of the PolicyRecommendationAction enum.
+func (e PolicyRecommendationAction) Valid() bool {
+	switch e {
+	case PolicyRecommendationActionKeepShadow:
+		return true
+	case PolicyRecommendationActionPromote:
+		return true
+	case PolicyRecommendationActionUninstallShadow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PolicyScopeKind.
+const (
+	PolicyScopeKindAgent   PolicyScopeKind = "agent"
+	PolicyScopeKindCluster PolicyScopeKind = "cluster"
+	PolicyScopeKindTable   PolicyScopeKind = "table"
+)
+
+// Valid indicates whether the value is a known member of the PolicyScopeKind enum.
+func (e PolicyScopeKind) Valid() bool {
+	switch e {
+	case PolicyScopeKindAgent:
+		return true
+	case PolicyScopeKindCluster:
+		return true
+	case PolicyScopeKindTable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ReadCheckRequestConsistency.
 const (
 	ReadCheckRequestConsistencyAtLeastLsn ReadCheckRequestConsistency = "at_least_lsn"
@@ -152,6 +245,24 @@ func (e ReadCheckRequestConsistency) Valid() bool {
 	case ReadCheckRequestConsistencyPrimary:
 		return true
 	case ReadCheckRequestConsistencyStaleOk:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ScopedPolicyOrigin.
+const (
+	ScopedPolicyOriginExtension ScopedPolicyOrigin = "extension"
+	ScopedPolicyOriginOperator  ScopedPolicyOrigin = "operator"
+)
+
+// Valid indicates whether the value is a known member of the ScopedPolicyOrigin enum.
+func (e ScopedPolicyOrigin) Valid() bool {
+	switch e {
+	case ScopedPolicyOriginExtension:
+		return true
+	case ScopedPolicyOriginOperator:
 		return true
 	default:
 		return false
@@ -986,6 +1097,40 @@ type FenceAcquireRequest struct {
 	RequiredLsn    uint64        `json:"required_lsn"`
 }
 
+// IndexQueryStats defines model for IndexQueryStats.
+type IndexQueryStats struct {
+	// Count Queries that named the index. A query naming several indexes counts for each.
+	Count  uint64 `json:"count"`
+	Errors uint64 `json:"errors"`
+
+	// Index Index named by the queries, or "other".
+	Index string `json:"index"`
+
+	// LastRecall Recall@k of the most recent run.
+	LastRecall float64 `json:"last_recall,omitempty,omitzero"`
+
+	// MeanMs Mean latency of the whole query.
+	MeanMs float64 `json:"mean_ms"`
+
+	// MeanRecall Mean recall@k over those runs.
+	MeanRecall float64 `json:"mean_recall,omitempty,omitzero"`
+	P50Ms      uint64  `json:"p50_ms"`
+	P95Ms      uint64  `json:"p95_ms"`
+	P99Ms      uint64  `json:"p99_ms"`
+
+	// RecallSamples Retrieval-agent eval runs with ground truth whose queries named the index.
+	RecallSamples uint64 `json:"recall_samples"`
+
+	// Table Table name, or "other" past the node's capacity.
+	Table string `json:"table"`
+}
+
+// InstalledPolicy defines model for InstalledPolicy.
+type InstalledPolicy struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+}
+
 // OwnerJobCheckRequest defines model for OwnerJobCheckRequest.
 type OwnerJobCheckRequest struct {
 	ExpectedIdentity StandbyIdentity          `json:"expected_identity,omitempty,omitzero"`
@@ -999,12 +1144,242 @@ type OwnerJobCheckRequestKind string
 // OwnerJobCheckRequestRole defines model for OwnerJobCheckRequest.Role.
 type OwnerJobCheckRequestRole string
 
+// PolicyCheckResult defines model for PolicyCheckResult.
+type PolicyCheckResult struct {
+	// Counterexample Inputs on which the policy breaks the rule.
+	Counterexample string `json:"counterexample,omitempty,omitzero"`
+	Evaluations    uint64 `json:"evaluations,omitempty,omitzero"`
+
+	// Layer Checker layer that found the violation (sampling
+	Layer   string `json:"layer,omitempty,omitzero"`
+	Message string `json:"message"`
+
+	// Offset Byte offset of a compile error.
+	Offset int `json:"offset,omitempty,omitzero"`
+
+	// Output The policy's output on the counterexample.
+	Output string `json:"output,omitempty,omitzero"`
+
+	// Rule The rule broken or not proven; output_range for the hook's output bounds.
+	Rule   string            `json:"rule,omitempty,omitzero"`
+	Status PolicyCheckStatus `json:"status"`
+}
+
+// PolicyCheckStatus defines model for PolicyCheckStatus.
+type PolicyCheckStatus string
+
+// PolicyCounters defines model for PolicyCounters.
+type PolicyCounters struct {
+	Decisions         uint64 `json:"decisions"`
+	DefaultViolations uint64 `json:"default_violations"`
+
+	// PolicyDecisions Decisions made by an installed policy.
+	PolicyDecisions     uint64 `json:"policy_decisions"`
+	ShadowDisagreements uint64 `json:"shadow_disagreements"`
+	ShadowEvaluations   uint64 `json:"shadow_evaluations"`
+	ShadowViolations    uint64 `json:"shadow_violations"`
+
+	// Violations Runtime rule violations by an installed policy; the default decided. Non-zero means a checker bug.
+	Violations uint64 `json:"violations"`
+}
+
+// PolicyExplainAnalyze defines model for PolicyExplainAnalyze.
+type PolicyExplainAnalyze struct {
+	// Plan The EXPLAIN ANALYZE result (any JSON); at most 16 KiB once serialized.
+	Plan      interface{} `json:"plan"`
+	Statement string      `json:"statement"`
+}
+
+// PolicyField defines model for PolicyField.
+type PolicyField struct {
+	Max int64 `json:"max,omitempty,omitzero"`
+	Min int64 `json:"min,omitempty,omitzero"`
+
+	// Name Reference as written in a policy, for example "s.utilization_pct".
+	Name string `json:"name"`
+
+	// Type int
+	Type string `json:"type"`
+
+	// Values Enum values.
+	Values []string `json:"values,omitempty,omitzero"`
+}
+
+// PolicyHook defines model for PolicyHook.
+type PolicyHook struct {
+	Active        InstalledPolicy `json:"active,omitempty,omitzero"`
+	Counters      PolicyCounters  `json:"counters"`
+	DefaultPolicy string          `json:"default_policy"`
+	Description   string          `json:"description"`
+	Inputs        []PolicyField   `json:"inputs"`
+	Name          string          `json:"name"`
+	Output        PolicyField     `json:"output"`
+
+	// ReplicationError Why this node could not apply the hook's replicated policies or
+	// rules, for example a policy written for an older hook definition
+	// that no longer proves. The node runs without what it refused.
+	ReplicationError string       `json:"replication_error,omitempty,omitzero"`
+	Rules            []PolicyRule `json:"rules"`
+
+	// Scoped Table, agent and extension installations. A decision uses the
+	// most specific installation that matches it: the innermost agent,
+	// then the table, then the cluster; at each level an operator
+	// policy before an extension's. Active and shadow resolve
+	// separately.
+	Scoped []ScopedPolicy `json:"scoped,omitempty,omitzero"`
+
+	// Scopes Scopes besides `cluster` the hook accepts policies at.
+	Scopes []PolicyScopeKind `json:"scopes,omitempty,omitzero"`
+	Shadow InstalledPolicy   `json:"shadow,omitempty,omitzero"`
+
+	// ShadowOnly Policies may only be installed in shadow mode; the mechanism keeps deciding.
+	ShadowOnly bool `json:"shadow_only,omitempty,omitzero"`
+	Version    int  `json:"version"`
+}
+
+// PolicyMode defines model for PolicyMode.
+type PolicyMode string
+
+// PolicyOptimizeRequest defines model for PolicyOptimizeRequest.
+type PolicyOptimizeRequest struct {
+	// Chain Generation chain (the agents' ChainLink objects). Without it the optimizer only recommends.
+	Chain []map[string]interface{} `json:"chain,omitempty,omitzero"`
+
+	// ExplainAnalyze EXPLAIN ANALYZE output of representative queries, as returned by the
+	// SQL endpoint, for the model to read alongside the statistics. The
+	// optimizer never runs SQL itself, so it reads no table data with its
+	// own authority.
+	ExplainAnalyze []PolicyExplainAnalyze `json:"explain_analyze,omitempty,omitzero"`
+
+	// Hooks Hooks to propose policies for. Defaults to every hook without a shadow policy.
+	Hooks []string `json:"hooks,omitempty,omitzero"`
+
+	// InstallShadow Install proven proposals in shadow mode.
+	InstallShadow   bool  `json:"install_shadow,omitempty,omitzero"`
+	MaxCostMicroUsd int64 `json:"max_cost_micro_usd,omitempty,omitzero"`
+	MaxProposals    int   `json:"max_proposals,omitempty,omitzero"`
+	MaxTotalTokens  int64 `json:"max_total_tokens,omitempty,omitzero"`
+
+	// MinShadowEvaluations Shadow evaluations a policy needs before the optimizer recommends promoting it.
+	MinShadowEvaluations int `json:"min_shadow_evaluations,omitempty,omitzero"`
+}
+
+// PolicyOptimizeResult defines model for PolicyOptimizeResult.
+type PolicyOptimizeResult struct {
+	Proposals       []PolicyProposal       `json:"proposals"`
+	Recommendations []PolicyRecommendation `json:"recommendations"`
+
+	// Stopped Why proposing stopped early (a usage budget or an unparseable model reply).
+	Stopped string              `json:"stopped,omitempty,omitzero"`
+	Usage   PolicyOptimizeUsage `json:"usage,omitempty,omitzero"`
+}
+
+// PolicyOptimizeUsage defines model for PolicyOptimizeUsage.
+type PolicyOptimizeUsage struct {
+	// CostMicroUsd Present only when every call was priced.
+	CostMicroUsd int64 `json:"cost_micro_usd,omitempty,omitzero"`
+	InputTokens  int64 `json:"input_tokens"`
+	LlmCalls     int64 `json:"llm_calls"`
+	OutputTokens int64 `json:"output_tokens"`
+}
+
+// PolicyProposal defines model for PolicyProposal.
+type PolicyProposal struct {
+	// Attempts 2 when the proposal was repaired after a failed check.
+	Attempts int               `json:"attempts"`
+	Check    PolicyCheckResult `json:"check"`
+	Hook     string            `json:"hook"`
+
+	// Installed Installed in shadow mode.
+	Installed bool   `json:"installed"`
+	Name      string `json:"name"`
+	Rationale string `json:"rationale,omitempty,omitzero"`
+	Source    string `json:"source"`
+}
+
+// PolicyRecommendation defines model for PolicyRecommendation.
+type PolicyRecommendation struct {
+	Action              PolicyRecommendationAction `json:"action"`
+	Hook                string                     `json:"hook"`
+	Reason              string                     `json:"reason"`
+	ShadowDisagreements int64                      `json:"shadow_disagreements"`
+	ShadowEvaluations   int64                      `json:"shadow_evaluations"`
+	ShadowPolicy        string                     `json:"shadow_policy,omitempty,omitzero"`
+	ShadowViolations    int64                      `json:"shadow_violations"`
+}
+
+// PolicyRecommendationAction defines model for PolicyRecommendation.Action.
+type PolicyRecommendationAction string
+
+// PolicyRule defines model for PolicyRule.
+type PolicyRule struct {
+	// Builtin Part of the hook definition; cannot be removed.
+	Builtin     bool   `json:"builtin,omitempty,omitzero"`
+	Description string `json:"description,omitempty,omitzero"`
+	Name        string `json:"name"`
+
+	// Source Boolean rule over the inputs and `out`, for example `s.utilization_pct < 75 => out == 100`.
+	Source string `json:"source"`
+}
+
+// PolicyScopeKind defines model for PolicyScopeKind.
+type PolicyScopeKind string
+
+// PolicySource defines model for PolicySource.
+type PolicySource struct {
+	// Name Label for an installed policy.
+	Name string `json:"name,omitempty,omitzero"`
+
+	// Source Policy source in the policy language.
+	Source string `json:"source"`
+}
+
 // PromotionAssessRequest defines model for PromotionAssessRequest.
 type PromotionAssessRequest struct {
 	FencingConfirmed bool   `json:"fencing_confirmed"`
 	Force            bool   `json:"force"`
 	RequiredLsn      uint64 `json:"required_lsn"`
 	UseCurrentFence  bool   `json:"use_current_fence"`
+}
+
+// QueryPatternStats defines model for QueryPatternStats.
+type QueryPatternStats struct {
+	Count uint64 `json:"count"`
+
+	// Errors Queries answered with status 400 or above
+	Errors uint64  `json:"errors"`
+	MaxMs  float64 `json:"max_ms"`
+	MeanMs float64 `json:"mean_ms"`
+
+	// P50Ms Upper bound of the power-of-two latency bucket.
+	P50Ms         uint64 `json:"p50_ms"`
+	P95Ms         uint64 `json:"p95_ms"`
+	P99Ms         uint64 `json:"p99_ms"`
+	ResponseBytes uint64 `json:"response_bytes"`
+
+	// Shape Top-level query features used; ["overflow"] for patterns past the node's capacity.
+	Shape []string `json:"shape"`
+
+	// Table Table name, or "other" for the overflow pattern.
+	Table string `json:"table"`
+}
+
+// QueryStats defines model for QueryStats.
+type QueryStats struct {
+	// Compaction LSM compaction debt of tables with storage status on this node. Absent when unavailable.
+	Compaction []TableCompactionDebt `json:"compaction,omitempty,omitzero"`
+
+	// Indexes Per (table, index) latency and eval recall, ordered by total time.
+	Indexes []IndexQueryStats `json:"indexes,omitempty,omitzero"`
+
+	// Overflowed Some patterns were folded into the overflow pattern.
+	Overflowed bool                `json:"overflowed"`
+	Patterns   []QueryPatternStats `json:"patterns"`
+
+	// SlowQueries Most recent slow queries, newest first (at most 64).
+	SlowQueries      []SlowQuery `json:"slow_queries"`
+	SlowQueriesTotal uint64      `json:"slow_queries_total"`
+	SlowThresholdMs  uint64      `json:"slow_threshold_ms"`
 }
 
 // ReadCheckRequest defines model for ReadCheckRequest.
@@ -1043,6 +1418,24 @@ type ReplicationSlotCreateRequest struct {
 	SlotName StandbySlotName `json:"slot_name"`
 }
 
+// ScopedPolicy defines model for ScopedPolicy.
+type ScopedPolicy struct {
+	Active   InstalledPolicy `json:"active,omitempty,omitzero"`
+	Counters PolicyCounters  `json:"counters"`
+
+	// Extension The extension that ships the policy.
+	Extension string `json:"extension,omitempty,omitzero"`
+
+	// Name Table or agent name; absent for the cluster.
+	Name   string             `json:"name,omitempty,omitzero"`
+	Origin ScopedPolicyOrigin `json:"origin"`
+	Scope  PolicyScopeKind    `json:"scope"`
+	Shadow InstalledPolicy    `json:"shadow,omitempty,omitzero"`
+}
+
+// ScopedPolicyOrigin defines model for ScopedPolicy.Origin.
+type ScopedPolicyOrigin string
+
 // SeedArtifactCaptureRequest defines model for SeedArtifactCaptureRequest.
 type SeedArtifactCaptureRequest struct {
 	Generation string `json:"generation"`
@@ -1071,6 +1464,19 @@ type SeededSlotActivateRequest struct {
 	// SlotName Stable standby replication slot name.
 	SlotName   StandbySlotName `json:"slot_name"`
 	TimelineId uint64          `json:"timeline_id"`
+}
+
+// SlowQuery defines model for SlowQuery.
+type SlowQuery struct {
+	// At Unix seconds.
+	At        int64    `json:"at"`
+	LatencyMs float64  `json:"latency_ms"`
+	RequestId string   `json:"request_id,omitempty,omitzero"`
+	Shape     []string `json:"shape"`
+
+	// Status HTTP status; 0 when the query failed before a response.
+	Status int    `json:"status"`
+	Table  string `json:"table"`
 }
 
 // StandbyActionReceipt defines model for StandbyActionReceipt.
@@ -1828,6 +2234,21 @@ type StorageMaintenanceResult struct {
 // StorageMaintenanceState defines model for StorageMaintenanceState.
 type StorageMaintenanceState string
 
+// TableCompactionDebt defines model for TableCompactionDebt.
+type TableCompactionDebt struct {
+	// L0Runs Level-0 runs across the table's local shards.
+	L0Runs uint64 `json:"l0_runs"`
+
+	// MaintenanceDebtHint Highest cached maintenance debt hint of the table's shards.
+	MaintenanceDebtHint uint64 `json:"maintenance_debt_hint"`
+
+	// MaintenanceScore Highest LSM maintenance score of the table's shards; 0 means no pending maintenance.
+	MaintenanceScore uint64 `json:"maintenance_score"`
+	RunBytes         uint64 `json:"run_bytes"`
+	Runs             uint64 `json:"runs"`
+	Table            string `json:"table"`
+}
+
 // WriteCheckRequest defines model for WriteCheckRequest.
 type WriteCheckRequest struct {
 	ExpectedIdentity StandbyIdentity       `json:"expected_identity,omitempty,omitzero"`
@@ -1837,8 +2258,17 @@ type WriteCheckRequest struct {
 // WriteCheckRequestRole defines model for WriteCheckRequest.Role.
 type WriteCheckRequestRole string
 
+// HookName defines model for HookName.
+type HookName = string
+
 // IdempotencyKey defines model for IdempotencyKey.
 type IdempotencyKey = string
+
+// PolicyAgent defines model for PolicyAgent.
+type PolicyAgent = string
+
+// PolicyTable defines model for PolicyTable.
+type PolicyTable = string
 
 // SlotName Stable standby replication slot name.
 type SlotName = StandbySlotName
@@ -1859,6 +2289,50 @@ type StartStorageCompactParams struct {
 type StartStorageVacuumParams struct {
 	// IdempotencyKey Stable caller key used to return the original job on safe retries. Completed keys are retained for at least 24 hours within one server process. Job IDs are opaque 63-bit process-seeded values with retained history collision checks; callers must treat them as non-sequential.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key,omitempty,omitzero"`
+}
+
+// PromotePolicyParams defines parameters for PromotePolicy.
+type PromotePolicyParams struct {
+	// Table Install, remove or promote the policy for this table only. Offered by
+	// hooks whose `scopes` include `table`. Not combined with `agent`.
+	Table PolicyTable `form:"table,omitempty" json:"table,omitempty,omitzero"`
+
+	// Agent Install, remove or promote the policy for this agent kind only
+	// (`retrieval`, `research`, `query_builder` or `policy_optimizer`).
+	// Offered by hooks whose `scopes` include `agent`. Not combined with
+	// `table`.
+	Agent PolicyAgent `form:"agent,omitempty" json:"agent,omitempty,omitzero"`
+}
+
+// SetPolicyRulesJSONBody defines parameters for SetPolicyRules.
+type SetPolicyRulesJSONBody struct {
+	Rules []PolicyRule `json:"rules"`
+}
+
+// UninstallPolicyParams defines parameters for UninstallPolicy.
+type UninstallPolicyParams struct {
+	// Table Install, remove or promote the policy for this table only. Offered by
+	// hooks whose `scopes` include `table`. Not combined with `agent`.
+	Table PolicyTable `form:"table,omitempty" json:"table,omitempty,omitzero"`
+
+	// Agent Install, remove or promote the policy for this agent kind only
+	// (`retrieval`, `research`, `query_builder` or `policy_optimizer`).
+	// Offered by hooks whose `scopes` include `agent`. Not combined with
+	// `table`.
+	Agent PolicyAgent `form:"agent,omitempty" json:"agent,omitempty,omitzero"`
+}
+
+// InstallPolicyParams defines parameters for InstallPolicy.
+type InstallPolicyParams struct {
+	// Table Install, remove or promote the policy for this table only. Offered by
+	// hooks whose `scopes` include `table`. Not combined with `agent`.
+	Table PolicyTable `form:"table,omitempty" json:"table,omitempty,omitzero"`
+
+	// Agent Install, remove or promote the policy for this agent kind only
+	// (`retrieval`, `research`, `query_builder` or `policy_optimizer`).
+	// Offered by hooks whose `scopes` include `agent`. Not combined with
+	// `table`.
+	Agent PolicyAgent `form:"agent,omitempty" json:"agent,omitempty,omitzero"`
 }
 
 // GetHAPrimaryStatusParams defines parameters for GetHAPrimaryStatus.
@@ -1914,6 +2388,18 @@ type GetHAStandbyStatusParams struct {
 	// UpstreamLsn Current upstream primary LSN used to compute standby lag.
 	UpstreamLsn uint64 `form:"upstream_lsn,omitempty" json:"upstream_lsn,omitempty,omitzero"`
 }
+
+// CheckPolicyJSONRequestBody defines body for CheckPolicy for application/json ContentType.
+type CheckPolicyJSONRequestBody = PolicySource
+
+// SetPolicyRulesJSONRequestBody defines body for SetPolicyRules for application/json ContentType.
+type SetPolicyRulesJSONRequestBody SetPolicyRulesJSONBody
+
+// InstallPolicyJSONRequestBody defines body for InstallPolicy for application/json ContentType.
+type InstallPolicyJSONRequestBody = PolicySource
+
+// OptimizePoliciesJSONRequestBody defines body for OptimizePolicies for application/json ContentType.
+type OptimizePoliciesJSONRequestBody = PolicyOptimizeRequest
 
 // BeginHABaseBackupJSONRequestBody defines body for BeginHABaseBackup for application/json ContentType.
 type BeginHABaseBackupJSONRequestBody = BaseBackupStartRequest
@@ -2069,6 +2555,106 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /maintenance/vacuum (the `StartStorageVacuum` operationId).
 	StartStorageVacuum(ctx context.Context, params *StartStorageVacuumParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ListPolicyHooks List policy hooks
+	//
+	// Every hook with its typed inputs, output, default policy, rules, installed policies and decision counters.
+	//
+	// Corresponds with GET /policies/hooks (the `ListPolicyHooks` operationId).
+	ListPolicyHooks(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CheckPolicyWithBody Check a policy without installing it
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+	CheckPolicyWithBody(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CheckPolicy Check a policy without installing it
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+	CheckPolicy(ctx context.Context, hook HookName, body CheckPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PromotePolicy Make the shadow policy active
+	//
+	// Refused with 409 for shadow-only hooks (`shadow_only: true`), whose
+	// mechanisms keep deciding while shadow disagreements are counted.
+	//
+	// Corresponds with POST /policies/hooks/{hook}/promote (the `PromotePolicy` operationId).
+	PromotePolicy(ctx context.Context, hook HookName, params *PromotePolicyParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// SetPolicyRulesWithBody Replace a hook's project rules
+	//
+	// Project rules add to the hook's built-in rules. They are refused when
+	// the default policy or an installed policy breaks them.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+	SetPolicyRulesWithBody(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// SetPolicyRules Replace a hook's project rules
+	//
+	// Project rules add to the hook's built-in rules. They are refused when
+	// the default policy or an installed policy breaks them.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+	SetPolicyRules(ctx context.Context, hook HookName, body SetPolicyRulesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// UninstallPolicy Remove an installed policy; the hook falls back to its default
+	//
+	// Corresponds with DELETE /policies/hooks/{hook}/{mode} (the `UninstallPolicy` operationId).
+	UninstallPolicy(ctx context.Context, hook HookName, mode PolicyMode, params *UninstallPolicyParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// InstallPolicyWithBody Check and install a policy
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+	InstallPolicyWithBody(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// InstallPolicy Check and install a policy
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+	InstallPolicy(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, body InstallPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// OptimizePoliciesWithBody Run the policy optimizer agent
+	//
+	// Recommends promotions for installed shadow policies from their
+	// counters. With a generation `chain`, the optimizer also asks the model
+	// for new policies from the hook catalog, query statistics and hook
+	// counters. Every proposal goes through the checker (with one repair
+	// round that shows the model the checker's counterexample) and, when
+	// proven and `install_shadow` is set, is installed in shadow mode on a
+	// hook that has no shadow policy. The optimizer never installs or
+	// promotes an active policy: promotion stays an operator decision.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+	OptimizePoliciesWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// OptimizePolicies Run the policy optimizer agent
+	//
+	// Recommends promotions for installed shadow policies from their
+	// counters. With a generation `chain`, the optimizer also asks the model
+	// for new policies from the hook catalog, query statistics and hook
+	// counters. Every proposal goes through the checker (with one repair
+	// round that shows the model the checker's counterexample) and, when
+	// proven and `install_shadow` is set, is installed in shadow mode on a
+	// hook that has no shadow policy. The optimizer never installs or
+	// promotes an active policy: promotion stays an operator decision.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+	OptimizePolicies(ctx context.Context, body OptimizePoliciesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// BeginHABaseBackupWithBody Begin a hot-standby base backup and reserve its replication slot
 	//
@@ -2394,6 +2980,23 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /standby/write/check (the `CheckHAWrite` operationId).
 	CheckHAWrite(ctx context.Context, body CheckHAWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ResetQueryStats Reset query-pattern statistics and the slow query log
+	//
+	// Corresponds with DELETE /stats/queries (the `ResetQueryStats` operationId).
+	ResetQueryStats(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetQueryStats Query-pattern statistics and slow queries
+	//
+	// Per (table, shape) counts, errors and latency for public table queries
+	// served by this node since it started, ordered by total time, plus the
+	// most recent queries over the slow threshold. A shape is the set of
+	// top-level query features used. Query bodies and results are never kept.
+	// Also per (table, index) latency and eval recall, and per-table LSM
+	// compaction debt.
+	//
+	// Corresponds with GET /stats/queries (the `GetQueryStats` operationId).
+	GetQueryStats(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 }
 
 // StartStorageCheck Start a coordinated storage integrity check
@@ -2463,6 +3066,216 @@ func (c *Client) GetStorageMaintenanceJob(ctx context.Context, jobId uint64, req
 // Corresponds with POST /maintenance/vacuum (the `StartStorageVacuum` operationId).
 func (c *Client) StartStorageVacuum(ctx context.Context, params *StartStorageVacuumParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewStartStorageVacuumRequest(c.Server, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ListPolicyHooks List policy hooks
+//
+// Every hook with its typed inputs, output, default policy, rules, installed policies and decision counters.
+//
+// Corresponds with GET /policies/hooks (the `ListPolicyHooks` operationId).
+func (c *Client) ListPolicyHooks(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewListPolicyHooksRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CheckPolicyWithBody Check a policy without installing it
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+func (c *Client) CheckPolicyWithBody(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCheckPolicyRequestWithBody(c.Server, hook, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CheckPolicy Check a policy without installing it
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+func (c *Client) CheckPolicy(ctx context.Context, hook HookName, body CheckPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCheckPolicyRequest(c.Server, hook, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// PromotePolicy Make the shadow policy active
+//
+// Refused with 409 for shadow-only hooks (`shadow_only: true`), whose
+// mechanisms keep deciding while shadow disagreements are counted.
+//
+// Corresponds with POST /policies/hooks/{hook}/promote (the `PromotePolicy` operationId).
+func (c *Client) PromotePolicy(ctx context.Context, hook HookName, params *PromotePolicyParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPromotePolicyRequest(c.Server, hook, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// SetPolicyRulesWithBody Replace a hook's project rules
+//
+// Project rules add to the hook's built-in rules. They are refused when
+// the default policy or an installed policy breaks them.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+func (c *Client) SetPolicyRulesWithBody(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSetPolicyRulesRequestWithBody(c.Server, hook, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// SetPolicyRules Replace a hook's project rules
+//
+// Project rules add to the hook's built-in rules. They are refused when
+// the default policy or an installed policy breaks them.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+func (c *Client) SetPolicyRules(ctx context.Context, hook HookName, body SetPolicyRulesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSetPolicyRulesRequest(c.Server, hook, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// UninstallPolicy Remove an installed policy; the hook falls back to its default
+//
+// Corresponds with DELETE /policies/hooks/{hook}/{mode} (the `UninstallPolicy` operationId).
+func (c *Client) UninstallPolicy(ctx context.Context, hook HookName, mode PolicyMode, params *UninstallPolicyParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUninstallPolicyRequest(c.Server, hook, mode, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// InstallPolicyWithBody Check and install a policy
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+func (c *Client) InstallPolicyWithBody(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInstallPolicyRequestWithBody(c.Server, hook, mode, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// InstallPolicy Check and install a policy
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+func (c *Client) InstallPolicy(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, body InstallPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInstallPolicyRequest(c.Server, hook, mode, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// OptimizePoliciesWithBody Run the policy optimizer agent
+//
+// Recommends promotions for installed shadow policies from their
+// counters. With a generation `chain`, the optimizer also asks the model
+// for new policies from the hook catalog, query statistics and hook
+// counters. Every proposal goes through the checker (with one repair
+// round that shows the model the checker's counterexample) and, when
+// proven and `install_shadow` is set, is installed in shadow mode on a
+// hook that has no shadow policy. The optimizer never installs or
+// promotes an active policy: promotion stays an operator decision.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+func (c *Client) OptimizePoliciesWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewOptimizePoliciesRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// OptimizePolicies Run the policy optimizer agent
+//
+// Recommends promotions for installed shadow policies from their
+// counters. With a generation `chain`, the optimizer also asks the model
+// for new policies from the hook catalog, query statistics and hook
+// counters. Every proposal goes through the checker (with one repair
+// round that shows the model the checker's counterexample) and, when
+// proven and `install_shadow` is set, is installed in shadow mode on a
+// hook that has no shadow policy. The optimizer never installs or
+// promotes an active policy: promotion stays an operator decision.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+func (c *Client) OptimizePolicies(ctx context.Context, body OptimizePoliciesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewOptimizePoliciesRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -3258,6 +4071,43 @@ func (c *Client) CheckHAWrite(ctx context.Context, body CheckHAWriteJSONRequestB
 	return c.Client.Do(req)
 }
 
+// ResetQueryStats Reset query-pattern statistics and the slow query log
+//
+// Corresponds with DELETE /stats/queries (the `ResetQueryStats` operationId).
+func (c *Client) ResetQueryStats(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewResetQueryStatsRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetQueryStats Query-pattern statistics and slow queries
+//
+// Per (table, shape) counts, errors and latency for public table queries
+// served by this node since it started, ordered by total time, plus the
+// most recent queries over the slow threshold. A shape is the set of
+// top-level query features used. Query bodies and results are never kept.
+// Also per (table, index) latency and eval recall, and per-table LSM
+// compaction debt.
+//
+// Corresponds with GET /stats/queries (the `GetQueryStats` operationId).
+func (c *Client) GetQueryStats(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetQueryStatsRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // NewStartStorageCheckRequest constructs an http.Request for the StartStorageCheck method
 func NewStartStorageCheckRequest(server string, params *StartStorageCheckParams) (*http.Request, error) {
 	var err error
@@ -3442,6 +4292,389 @@ func NewStartStorageVacuumRequest(server string, params *StartStorageVacuumParam
 		req.Header.Set("Idempotency-Key", headerParam0)
 
 	}
+
+	return req, nil
+}
+
+// NewListPolicyHooksRequest constructs an http.Request for the ListPolicyHooks method
+func NewListPolicyHooksRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/policies/hooks")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewCheckPolicyRequest calls the generic CheckPolicy builder with application/json body
+func NewCheckPolicyRequest(server string, hook HookName, body CheckPolicyJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewCheckPolicyRequestWithBody(server, hook, "application/json", bodyReader)
+}
+
+// NewCheckPolicyRequestWithBody constructs an http.Request for the CheckPolicy method, with any body, and a specified content type
+func NewCheckPolicyRequestWithBody(server string, hook HookName, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "hook", hook, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/policies/hooks/%s/check", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewPromotePolicyRequest constructs an http.Request for the PromotePolicy method
+func NewPromotePolicyRequest(server string, hook HookName, params *PromotePolicyParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "hook", hook, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/policies/hooks/%s/promote", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "table", params.Table, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "agent", params.Agent, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewSetPolicyRulesRequest calls the generic SetPolicyRules builder with application/json body
+func NewSetPolicyRulesRequest(server string, hook HookName, body SetPolicyRulesJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewSetPolicyRulesRequestWithBody(server, hook, "application/json", bodyReader)
+}
+
+// NewSetPolicyRulesRequestWithBody constructs an http.Request for the SetPolicyRules method, with any body, and a specified content type
+func NewSetPolicyRulesRequestWithBody(server string, hook HookName, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "hook", hook, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/policies/hooks/%s/rules", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewUninstallPolicyRequest constructs an http.Request for the UninstallPolicy method
+func NewUninstallPolicyRequest(server string, hook HookName, mode PolicyMode, params *UninstallPolicyParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "hook", hook, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "mode", mode, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/policies/hooks/%s/%s", pathParam0, pathParam1)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "table", params.Table, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "agent", params.Agent, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewInstallPolicyRequest calls the generic InstallPolicy builder with application/json body
+func NewInstallPolicyRequest(server string, hook HookName, mode PolicyMode, params *InstallPolicyParams, body InstallPolicyJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewInstallPolicyRequestWithBody(server, hook, mode, params, "application/json", bodyReader)
+}
+
+// NewInstallPolicyRequestWithBody constructs an http.Request for the InstallPolicy method, with any body, and a specified content type
+func NewInstallPolicyRequestWithBody(server string, hook HookName, mode PolicyMode, params *InstallPolicyParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "hook", hook, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "mode", mode, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/policies/hooks/%s/%s", pathParam0, pathParam1)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "table", params.Table, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "agent", params.Agent, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewOptimizePoliciesRequest calls the generic OptimizePolicies builder with application/json body
+func NewOptimizePoliciesRequest(server string, body OptimizePoliciesJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewOptimizePoliciesRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewOptimizePoliciesRequestWithBody constructs an http.Request for the OptimizePolicies method, with any body, and a specified content type
+func NewOptimizePoliciesRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/policies/optimize")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
 
 	return req, nil
 }
@@ -4602,6 +5835,60 @@ func NewCheckHAWriteRequestWithBody(server string, contentType string, body io.R
 	return req, nil
 }
 
+// NewResetQueryStatsRequest constructs an http.Request for the ResetQueryStats method
+func NewResetQueryStatsRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/stats/queries")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewGetQueryStatsRequest constructs an http.Request for the GetQueryStats method
+func NewGetQueryStatsRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/stats/queries")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 func (c *Client) applyEditors(ctx context.Context, req *http.Request, additionalEditors []RequestEditorFn) error {
 	for _, r := range c.RequestEditors {
 		if err := r(ctx, req); err != nil {
@@ -4682,6 +5969,112 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /maintenance/vacuum (the `StartStorageVacuum` operationId).
 	StartStorageVacuumWithResponse(ctx context.Context, params *StartStorageVacuumParams, reqEditors ...RequestEditorFn) (*StartStorageVacuumResponse, error)
+
+	// ListPolicyHooksWithResponse List policy hooks
+	//
+	// Every hook with its typed inputs, output, default policy, rules, installed policies and decision counters.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /policies/hooks (the `ListPolicyHooks` operationId).
+	ListPolicyHooksWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListPolicyHooksResponse, error)
+
+	// CheckPolicyWithBodyWithResponse Check a policy without installing it
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+	CheckPolicyWithBodyWithResponse(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CheckPolicyResponse, error)
+
+	// CheckPolicyWithResponse Check a policy without installing it
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+	CheckPolicyWithResponse(ctx context.Context, hook HookName, body CheckPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*CheckPolicyResponse, error)
+
+	// PromotePolicyWithResponse Make the shadow policy active
+	//
+	// Refused with 409 for shadow-only hooks (`shadow_only: true`), whose
+	// mechanisms keep deciding while shadow disagreements are counted.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /policies/hooks/{hook}/promote (the `PromotePolicy` operationId).
+	PromotePolicyWithResponse(ctx context.Context, hook HookName, params *PromotePolicyParams, reqEditors ...RequestEditorFn) (*PromotePolicyResponse, error)
+
+	// SetPolicyRulesWithBodyWithResponse Replace a hook's project rules
+	//
+	// Project rules add to the hook's built-in rules. They are refused when
+	// the default policy or an installed policy breaks them.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+	SetPolicyRulesWithBodyWithResponse(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SetPolicyRulesResponse, error)
+
+	// SetPolicyRulesWithResponse Replace a hook's project rules
+	//
+	// Project rules add to the hook's built-in rules. They are refused when
+	// the default policy or an installed policy breaks them.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+	SetPolicyRulesWithResponse(ctx context.Context, hook HookName, body SetPolicyRulesJSONRequestBody, reqEditors ...RequestEditorFn) (*SetPolicyRulesResponse, error)
+
+	// UninstallPolicyWithResponse Remove an installed policy; the hook falls back to its default
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with DELETE /policies/hooks/{hook}/{mode} (the `UninstallPolicy` operationId).
+	UninstallPolicyWithResponse(ctx context.Context, hook HookName, mode PolicyMode, params *UninstallPolicyParams, reqEditors ...RequestEditorFn) (*UninstallPolicyResponse, error)
+
+	// InstallPolicyWithBodyWithResponse Check and install a policy
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+	InstallPolicyWithBodyWithResponse(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InstallPolicyResponse, error)
+
+	// InstallPolicyWithResponse Check and install a policy
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+	InstallPolicyWithResponse(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, body InstallPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*InstallPolicyResponse, error)
+
+	// OptimizePoliciesWithBodyWithResponse Run the policy optimizer agent
+	//
+	// Recommends promotions for installed shadow policies from their
+	// counters. With a generation `chain`, the optimizer also asks the model
+	// for new policies from the hook catalog, query statistics and hook
+	// counters. Every proposal goes through the checker (with one repair
+	// round that shows the model the checker's counterexample) and, when
+	// proven and `install_shadow` is set, is installed in shadow mode on a
+	// hook that has no shadow policy. The optimizer never installs or
+	// promotes an active policy: promotion stays an operator decision.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+	OptimizePoliciesWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*OptimizePoliciesResponse, error)
+
+	// OptimizePoliciesWithResponse Run the policy optimizer agent
+	//
+	// Recommends promotions for installed shadow policies from their
+	// counters. With a generation `chain`, the optimizer also asks the model
+	// for new policies from the hook catalog, query statistics and hook
+	// counters. Every proposal goes through the checker (with one repair
+	// round that shows the model the checker's counterexample) and, when
+	// proven and `install_shadow` is set, is installed in shadow mode on a
+	// hook that has no shadow policy. The optimizer never installs or
+	// promotes an active policy: promotion stays an operator decision.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+	OptimizePoliciesWithResponse(ctx context.Context, body OptimizePoliciesJSONRequestBody, reqEditors ...RequestEditorFn) (*OptimizePoliciesResponse, error)
 
 	// BeginHABaseBackupWithBodyWithResponse Begin a hot-standby base backup and reserve its replication slot
 	//
@@ -5027,6 +6420,27 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /standby/write/check (the `CheckHAWrite` operationId).
 	CheckHAWriteWithResponse(ctx context.Context, body CheckHAWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*CheckHAWriteResponse, error)
+
+	// ResetQueryStatsWithResponse Reset query-pattern statistics and the slow query log
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with DELETE /stats/queries (the `ResetQueryStats` operationId).
+	ResetQueryStatsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ResetQueryStatsResponse, error)
+
+	// GetQueryStatsWithResponse Query-pattern statistics and slow queries
+	//
+	// Per (table, shape) counts, errors and latency for public table queries
+	// served by this node since it started, ordered by total time, plus the
+	// most recent queries over the slow threshold. A shape is the set of
+	// top-level query features used. Query bodies and results are never kept.
+	// Also per (table, index) latency and eval recall, and per-table LSM
+	// compaction debt.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /stats/queries (the `GetQueryStats` operationId).
+	GetQueryStatsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetQueryStatsResponse, error)
 }
 
 type StartStorageCheckResponse struct {
@@ -5228,6 +6642,297 @@ func (r StartStorageVacuumResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r StartStorageVacuumResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type ListPolicyHooksResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *struct {
+		Hooks []PolicyHook `json:"hooks"`
+	}
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ListPolicyHooksResponse) GetJSON200() *struct {
+	Hooks []PolicyHook `json:"hooks"`
+} {
+	return r.JSON200
+}
+
+// GetBody returns the raw response body bytes
+func (r ListPolicyHooksResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ListPolicyHooksResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ListPolicyHooksResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ListPolicyHooksResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type CheckPolicyResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PolicyCheckResult
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r CheckPolicyResponse) GetJSON200() *PolicyCheckResult {
+	return r.JSON200
+}
+
+// GetBody returns the raw response body bytes
+func (r CheckPolicyResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r CheckPolicyResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CheckPolicyResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r CheckPolicyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type PromotePolicyResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+}
+
+// GetBody returns the raw response body bytes
+func (r PromotePolicyResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r PromotePolicyResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r PromotePolicyResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r PromotePolicyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type SetPolicyRulesResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PolicyCheckResult
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *PolicyCheckResult
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r SetPolicyRulesResponse) GetJSON200() *PolicyCheckResult {
+	return r.JSON200
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r SetPolicyRulesResponse) GetJSON422() *PolicyCheckResult {
+	return r.JSON422
+}
+
+// GetBody returns the raw response body bytes
+func (r SetPolicyRulesResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r SetPolicyRulesResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r SetPolicyRulesResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r SetPolicyRulesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type UninstallPolicyResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+}
+
+// GetBody returns the raw response body bytes
+func (r UninstallPolicyResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r UninstallPolicyResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r UninstallPolicyResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r UninstallPolicyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type InstallPolicyResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PolicyCheckResult
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *PolicyCheckResult
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r InstallPolicyResponse) GetJSON200() *PolicyCheckResult {
+	return r.JSON200
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r InstallPolicyResponse) GetJSON422() *PolicyCheckResult {
+	return r.JSON422
+}
+
+// GetBody returns the raw response body bytes
+func (r InstallPolicyResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r InstallPolicyResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r InstallPolicyResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r InstallPolicyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type OptimizePoliciesResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PolicyOptimizeResult
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r OptimizePoliciesResponse) GetJSON200() *PolicyOptimizeResult {
+	return r.JSON200
+}
+
+// GetBody returns the raw response body bytes
+func (r OptimizePoliciesResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r OptimizePoliciesResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r OptimizePoliciesResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r OptimizePoliciesResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -6382,6 +8087,81 @@ func (r CheckHAWriteResponse) ContentType() string {
 	return ""
 }
 
+type ResetQueryStatsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+}
+
+// GetBody returns the raw response body bytes
+func (r ResetQueryStatsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ResetQueryStatsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ResetQueryStatsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ResetQueryStatsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type GetQueryStatsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *QueryStats
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetQueryStatsResponse) GetJSON200() *QueryStats {
+	return r.JSON200
+}
+
+// GetBody returns the raw response body bytes
+func (r GetQueryStatsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetQueryStatsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetQueryStatsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetQueryStatsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // StartStorageCheckWithResponse Start a coordinated storage integrity check
 //
 // Returns a wrapper object for the known response body format(s).
@@ -6447,6 +8227,178 @@ func (c *ClientWithResponses) StartStorageVacuumWithResponse(ctx context.Context
 		return nil, err
 	}
 	return ParseStartStorageVacuumResponse(rsp)
+}
+
+// ListPolicyHooksWithResponse List policy hooks
+//
+// Every hook with its typed inputs, output, default policy, rules, installed policies and decision counters.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /policies/hooks (the `ListPolicyHooks` operationId).
+func (c *ClientWithResponses) ListPolicyHooksWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListPolicyHooksResponse, error) {
+	rsp, err := c.ListPolicyHooks(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseListPolicyHooksResponse(rsp)
+}
+
+// CheckPolicyWithBodyWithResponse Check a policy without installing it
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+func (c *ClientWithResponses) CheckPolicyWithBodyWithResponse(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CheckPolicyResponse, error) {
+	rsp, err := c.CheckPolicyWithBody(ctx, hook, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCheckPolicyResponse(rsp)
+}
+
+// CheckPolicyWithResponse Check a policy without installing it
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /policies/hooks/{hook}/check (the `CheckPolicy` operationId).
+func (c *ClientWithResponses) CheckPolicyWithResponse(ctx context.Context, hook HookName, body CheckPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*CheckPolicyResponse, error) {
+	rsp, err := c.CheckPolicy(ctx, hook, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCheckPolicyResponse(rsp)
+}
+
+// PromotePolicyWithResponse Make the shadow policy active
+//
+// Refused with 409 for shadow-only hooks (`shadow_only: true`), whose
+// mechanisms keep deciding while shadow disagreements are counted.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /policies/hooks/{hook}/promote (the `PromotePolicy` operationId).
+func (c *ClientWithResponses) PromotePolicyWithResponse(ctx context.Context, hook HookName, params *PromotePolicyParams, reqEditors ...RequestEditorFn) (*PromotePolicyResponse, error) {
+	rsp, err := c.PromotePolicy(ctx, hook, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePromotePolicyResponse(rsp)
+}
+
+// SetPolicyRulesWithBodyWithResponse Replace a hook's project rules
+//
+// Project rules add to the hook's built-in rules. They are refused when
+// the default policy or an installed policy breaks them.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+func (c *ClientWithResponses) SetPolicyRulesWithBodyWithResponse(ctx context.Context, hook HookName, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SetPolicyRulesResponse, error) {
+	rsp, err := c.SetPolicyRulesWithBody(ctx, hook, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSetPolicyRulesResponse(rsp)
+}
+
+// SetPolicyRulesWithResponse Replace a hook's project rules
+//
+// Project rules add to the hook's built-in rules. They are refused when
+// the default policy or an installed policy breaks them.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /policies/hooks/{hook}/rules (the `SetPolicyRules` operationId).
+func (c *ClientWithResponses) SetPolicyRulesWithResponse(ctx context.Context, hook HookName, body SetPolicyRulesJSONRequestBody, reqEditors ...RequestEditorFn) (*SetPolicyRulesResponse, error) {
+	rsp, err := c.SetPolicyRules(ctx, hook, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSetPolicyRulesResponse(rsp)
+}
+
+// UninstallPolicyWithResponse Remove an installed policy; the hook falls back to its default
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with DELETE /policies/hooks/{hook}/{mode} (the `UninstallPolicy` operationId).
+func (c *ClientWithResponses) UninstallPolicyWithResponse(ctx context.Context, hook HookName, mode PolicyMode, params *UninstallPolicyParams, reqEditors ...RequestEditorFn) (*UninstallPolicyResponse, error) {
+	rsp, err := c.UninstallPolicy(ctx, hook, mode, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUninstallPolicyResponse(rsp)
+}
+
+// InstallPolicyWithBodyWithResponse Check and install a policy
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+func (c *ClientWithResponses) InstallPolicyWithBodyWithResponse(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InstallPolicyResponse, error) {
+	rsp, err := c.InstallPolicyWithBody(ctx, hook, mode, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInstallPolicyResponse(rsp)
+}
+
+// InstallPolicyWithResponse Check and install a policy
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /policies/hooks/{hook}/{mode} (the `InstallPolicy` operationId).
+func (c *ClientWithResponses) InstallPolicyWithResponse(ctx context.Context, hook HookName, mode PolicyMode, params *InstallPolicyParams, body InstallPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*InstallPolicyResponse, error) {
+	rsp, err := c.InstallPolicy(ctx, hook, mode, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInstallPolicyResponse(rsp)
+}
+
+// OptimizePoliciesWithBodyWithResponse Run the policy optimizer agent
+//
+// Recommends promotions for installed shadow policies from their
+// counters. With a generation `chain`, the optimizer also asks the model
+// for new policies from the hook catalog, query statistics and hook
+// counters. Every proposal goes through the checker (with one repair
+// round that shows the model the checker's counterexample) and, when
+// proven and `install_shadow` is set, is installed in shadow mode on a
+// hook that has no shadow policy. The optimizer never installs or
+// promotes an active policy: promotion stays an operator decision.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+func (c *ClientWithResponses) OptimizePoliciesWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*OptimizePoliciesResponse, error) {
+	rsp, err := c.OptimizePoliciesWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseOptimizePoliciesResponse(rsp)
+}
+
+// OptimizePoliciesWithResponse Run the policy optimizer agent
+//
+// Recommends promotions for installed shadow policies from their
+// counters. With a generation `chain`, the optimizer also asks the model
+// for new policies from the hook catalog, query statistics and hook
+// counters. Every proposal goes through the checker (with one repair
+// round that shows the model the checker's counterexample) and, when
+// proven and `install_shadow` is set, is installed in shadow mode on a
+// hook that has no shadow policy. The optimizer never installs or
+// promotes an active policy: promotion stays an operator decision.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /policies/optimize (the `OptimizePolicies` operationId).
+func (c *ClientWithResponses) OptimizePoliciesWithResponse(ctx context.Context, body OptimizePoliciesJSONRequestBody, reqEditors ...RequestEditorFn) (*OptimizePoliciesResponse, error) {
+	rsp, err := c.OptimizePolicies(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseOptimizePoliciesResponse(rsp)
 }
 
 // BeginHABaseBackupWithBodyWithResponse Begin a hot-standby base backup and reserve its replication slot
@@ -7070,6 +9022,39 @@ func (c *ClientWithResponses) CheckHAWriteWithResponse(ctx context.Context, body
 	return ParseCheckHAWriteResponse(rsp)
 }
 
+// ResetQueryStatsWithResponse Reset query-pattern statistics and the slow query log
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with DELETE /stats/queries (the `ResetQueryStats` operationId).
+func (c *ClientWithResponses) ResetQueryStatsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ResetQueryStatsResponse, error) {
+	rsp, err := c.ResetQueryStats(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseResetQueryStatsResponse(rsp)
+}
+
+// GetQueryStatsWithResponse Query-pattern statistics and slow queries
+//
+// Per (table, shape) counts, errors and latency for public table queries
+// served by this node since it started, ordered by total time, plus the
+// most recent queries over the slow threshold. A shape is the set of
+// top-level query features used. Query bodies and results are never kept.
+// Also per (table, index) latency and eval recall, and per-table LSM
+// compaction debt.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /stats/queries (the `GetQueryStats` operationId).
+func (c *ClientWithResponses) GetQueryStatsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetQueryStatsResponse, error) {
+	rsp, err := c.GetQueryStats(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetQueryStatsResponse(rsp)
+}
+
 // ParseStartStorageCheckResponse parses an HTTP response from a StartStorageCheckWithResponse call
 func ParseStartStorageCheckResponse(rsp *http.Response) (*StartStorageCheckResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -7194,6 +9179,184 @@ func ParseStartStorageVacuumResponse(rsp *http.Response) (*StartStorageVacuumRes
 			return nil, err
 		}
 		response.JSON202 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseListPolicyHooksResponse parses an HTTP response from a ListPolicyHooksWithResponse call
+func ParseListPolicyHooksResponse(rsp *http.Response) (*ListPolicyHooksResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ListPolicyHooksResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest struct {
+			Hooks []PolicyHook `json:"hooks"`
+		}
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseCheckPolicyResponse parses an HTTP response from a CheckPolicyWithResponse call
+func ParseCheckPolicyResponse(rsp *http.Response) (*CheckPolicyResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CheckPolicyResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PolicyCheckResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParsePromotePolicyResponse parses an HTTP response from a PromotePolicyWithResponse call
+func ParsePromotePolicyResponse(rsp *http.Response) (*PromotePolicyResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &PromotePolicyResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	return response, nil
+}
+
+// ParseSetPolicyRulesResponse parses an HTTP response from a SetPolicyRulesWithResponse call
+func ParseSetPolicyRulesResponse(rsp *http.Response) (*SetPolicyRulesResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &SetPolicyRulesResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PolicyCheckResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest PolicyCheckResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseUninstallPolicyResponse parses an HTTP response from a UninstallPolicyWithResponse call
+func ParseUninstallPolicyResponse(rsp *http.Response) (*UninstallPolicyResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &UninstallPolicyResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	return response, nil
+}
+
+// ParseInstallPolicyResponse parses an HTTP response from a InstallPolicyWithResponse call
+func ParseInstallPolicyResponse(rsp *http.Response) (*InstallPolicyResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &InstallPolicyResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PolicyCheckResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest PolicyCheckResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseOptimizePoliciesResponse parses an HTTP response from a OptimizePoliciesWithResponse call
+func ParseOptimizePoliciesResponse(rsp *http.Response) (*OptimizePoliciesResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &OptimizePoliciesResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PolicyOptimizeResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
 
 	}
 
@@ -7931,175 +10094,293 @@ func ParseCheckHAWriteResponse(rsp *http.Response) (*CheckHAWriteResponse, error
 	return response, nil
 }
 
+// ParseResetQueryStatsResponse parses an HTTP response from a ResetQueryStatsWithResponse call
+func ParseResetQueryStatsResponse(rsp *http.Response) (*ResetQueryStatsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ResetQueryStatsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	return response, nil
+}
+
+// ParseGetQueryStatsResponse parses an HTTP response from a GetQueryStatsWithResponse call
+func ParseGetQueryStatsResponse(rsp *http.Response) (*GetQueryStatsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetQueryStatsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest QueryStats
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	}
+
+	return response, nil
+}
+
 // Base64 encoded, compressed with deflate, json marshaled OpenAPI spec.
 // Stored as a slice of fixed-width chunks rather than one concatenated
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"PfkrZZlnyOj20+3/DAA=",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

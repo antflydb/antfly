@@ -13734,6 +13734,18 @@ export interface components {
             resources_retrieved?: number;
             /** @description Token pruning statistics, present when max_context_tokens was configured */
             prune_stats?: components["schemas"]["PruneStats"];
+            /**
+             * Format: int64
+             * @description Model calls whose usage the provider did not report; their input tokens are estimates.
+             */
+            estimated_calls?: number;
+            /**
+             * Format: int64
+             * @description Model cost in micro-USD from the node's agents.model_prices table; present only when every call was priced.
+             */
+            cost_micro_usd?: number;
+            /** @description Usage by role. */
+            roles?: components["schemas"]["AgentRoleUsage"][];
         };
         /**
          * @description Configuration for the retrieval step. Retrieval tools are constrained by
@@ -13815,6 +13827,77 @@ export interface components {
             summary_input_tokens?: number;
             /** Format: int64 */
             summary_output_tokens?: number;
+            /**
+             * Format: int64
+             * @description Goal chosen by the agent.compaction_target policy, as a percentage of target_input_tokens; 100 without a policy.
+             */
+            policy_target_pct?: number;
+            /**
+             * Format: int64
+             * @description Exchanges the agent.unit_action policy kept verbatim.
+             */
+            policy_skipped_units?: number;
+            /**
+             * Format: int64
+             * @description Kept exchanges reduced anyway so the prompt fits target_input_tokens.
+             */
+            policy_overridden_units?: number;
+        };
+        /**
+         * @description Optional token and cost caps for one agent request. Every model call
+         *     reserves its worst case (estimated input plus its output limit, at the
+         *     highest rate of any chain link) before it is sent and settles to the
+         *     provider's reported usage afterwards, so spent plus reserved never
+         *     exceeds a cap. A tool loop that reaches a cap stops like one that
+         *     exhausts its call budget.
+         */
+        AgentUsageBudget: {
+            /**
+             * Format: int64
+             * @description Cap on input plus output tokens across the request's model calls.
+             */
+            max_total_tokens?: number;
+            /**
+             * Format: int64
+             * @description Cap on model cost in micro-USD from the node's agents.model_prices table. Rejected with 400 when a model in the chain has no configured price.
+             */
+            max_cost_micro_usd?: number;
+        };
+        /** @description Model usage for one role of an agent run. */
+        AgentRoleUsage: {
+            /** @enum {string} */
+            role: "generation" | "tool_loop" | "summary" | "classification" | "planner" | "reflection" | "writer" | "verifier" | "query_builder" | "other";
+            /** Format: int64 */
+            llm_calls?: number;
+            /**
+             * Format: int64
+             * @description Calls whose usage the provider did not report; their input tokens are estimates.
+             */
+            estimated_calls?: number;
+            /** Format: int64 */
+            input_tokens?: number;
+            /** Format: int64 */
+            output_tokens?: number;
+            /**
+             * Format: int64
+             * @description Present only when every call of the role was priced.
+             */
+            cost_micro_usd?: number;
+        };
+        /**
+         * @description Request-scoped policies for the context hooks (see zig/POLICY_HOOKS.md).
+         *     Each is checked against the hook's built-in and project rules before
+         *     use; one that fails is rejected with 400, naming the rule and a
+         *     counterexample input. An omitted hook uses the cluster's installed
+         *     policy, or the default. Policies only choose among actions the
+         *     mechanism allows: the prompt still fits target_input_tokens or the
+         *     request fails as before.
+         */
+        AgentContextPolicies: {
+            /** @description Policy for agent.compaction_target, returning the percentage (25-100) of target_input_tokens to compact down to. */
+            compaction_target?: string;
+            /** @description Policy for agent.unit_action, returning reduce or skip for one eligible exchange. */
+            unit_action?: string;
         };
         /**
          * @description Opt-in conversation/evidence preparation before agent model calls. The
@@ -13863,6 +13946,7 @@ export interface components {
              * @default 8
              */
             max_summary_batches?: number;
+            policies?: components["schemas"]["AgentContextPolicies"];
         };
         /**
          * @description Request for the retrieval agent. Queries define which tables and indexes
@@ -13884,6 +13968,7 @@ export interface components {
          */
         RetrievalAgentRequest: {
             context_management?: components["schemas"]["AgentContextManagement"];
+            usage_budget?: components["schemas"]["AgentUsageBudget"];
             /**
              * @description User's natural language query
              * @example How do I configure OAuth?
@@ -14142,6 +14227,21 @@ export interface components {
              */
             max_report_tokens?: number;
             /**
+             * Format: int64
+             * @description Optional cap on input plus output tokens across every model call in
+             *     the run, researchers included. Each call reserves its worst case
+             *     (estimated input plus its output limit) before it is sent; a call
+             *     that would exceed the cap is not sent.
+             */
+            max_total_tokens?: number;
+            /**
+             * Format: int64
+             * @description Optional cap on model cost in micro-USD, priced from the node's
+             *     agents.model_prices table at the highest rate of any chain link.
+             *     Rejected with 400 when a model in a chain has no configured price.
+             */
+            max_cost_micro_usd?: number;
+            /**
              * @description Wall-clock budget for a synchronous run or a single job advance.
              * @default 600000
              */
@@ -14365,6 +14465,26 @@ export interface components {
              * @description Wall-clock time consumed so far.
              */
             elapsed_ms?: number;
+            /**
+             * Format: int64
+             * @description Input tokens across every model call, researchers included.
+             */
+            input_tokens?: number;
+            /** Format: int64 */
+            output_tokens?: number;
+            /** Format: int64 */
+            total_tokens?: number;
+            /**
+             * Format: int64
+             * @description Model calls whose usage the provider did not report; their input tokens are estimates.
+             */
+            estimated_calls?: number;
+            /**
+             * Format: int64
+             * @description Model cost in micro-USD from the node's agents.model_prices table; present only when every call was priced.
+             */
+            cost_micro_usd?: number;
+            roles?: components["schemas"]["AgentRoleUsage"][];
         };
         /**
          * @description Client-carried continuation state. Sending it back resumes the run at
@@ -14400,6 +14520,7 @@ export interface components {
              * @description Why the run stopped:
              *     - max_rounds: research rounds were exhausted before the reflector was satisfied (the report is still written)
              *     - max_llm_calls / max_tool_calls: a hard budget was exhausted
+             *     - max_total_tokens / max_cost_micro_usd: the next model call could exceed the usage budget
              *     - deadline: the wall-clock budget elapsed
              *     - no_evidence: researchers found no evidence to write from
              *     - clarification_required: the planner needs a user decision
@@ -14407,7 +14528,7 @@ export interface components {
              *     - phase_limit: a job advance stopped after its requested number of phases
              * @enum {string}
              */
-            reason: "max_rounds" | "max_llm_calls" | "max_tool_calls" | "deadline" | "no_evidence" | "clarification_required" | "cancelled" | "phase_limit";
+            reason: "max_rounds" | "max_llm_calls" | "max_tool_calls" | "max_total_tokens" | "max_cost_micro_usd" | "deadline" | "no_evidence" | "clarification_required" | "cancelled" | "phase_limit";
             /** @description Human-readable detail. */
             message?: string;
         };
@@ -28029,8 +28150,16 @@ export interface components {
              */
             schema_json?: string;
         };
-        /** @enum {string} */
-        ExtensionObjectKind: "data_shape" | "table_schema" | "extension_relation" | "generated_artifact" | "index" | "enrichment" | "resolver" | "mcp_tool" | "skill" | "agent" | "query_function" | "api_endpoint" | "a2a_agent" | "auth_policy" | "workflow" | "maintenance_task" | "provider_config" | "text_analyzer" | "text_tokenizer" | "provider_adapter" | "connector" | "index_backend";
+        /**
+         * @description `policy` ships a checked policy for one hook. Its `config_json` is
+         *     `{"hook": "...", "mode": "shadow"|"active", "source": "...", "agent": "..."}`
+         *     (`mode` defaults to `shadow`; `agent` is optional and only with a
+         *     cluster install). Install fails when the checker cannot prove the
+         *     policy against the hook's built-in rules. Operator policies at the same
+         *     scope take precedence.
+         * @enum {string}
+         */
+        ExtensionObjectKind: "data_shape" | "table_schema" | "extension_relation" | "generated_artifact" | "index" | "enrichment" | "resolver" | "mcp_tool" | "skill" | "agent" | "query_function" | "api_endpoint" | "a2a_agent" | "auth_policy" | "workflow" | "maintenance_task" | "provider_config" | "text_analyzer" | "text_tokenizer" | "provider_adapter" | "connector" | "index_backend" | "policy";
         ExtensionObjectDecl: {
             kind: components["schemas"]["ExtensionObjectKind"];
             name: components["schemas"]["ExtensionIdentifier"];

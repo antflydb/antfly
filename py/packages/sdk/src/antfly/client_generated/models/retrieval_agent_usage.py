@@ -9,6 +9,7 @@ from attrs import field as _attrs_field
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.agent_role_usage import AgentRoleUsage
     from ..models.prune_stats import PruneStats
 
 
@@ -27,6 +28,11 @@ class RetrievalAgentUsage:
         llm_calls (int | Unset): Number of LLM invocations made
         resources_retrieved (int | Unset): Total resources found across all search queries
         prune_stats (PruneStats | Unset): Statistics from token-based document pruning
+        estimated_calls (int | Unset): Model calls whose usage the provider did not report; their input tokens are
+            estimates.
+        cost_micro_usd (int | Unset): Model cost in micro-USD from the node's agents.model_prices table; present only
+            when every call was priced.
+        roles (list[AgentRoleUsage] | Unset): Usage by role.
     """
 
     input_tokens: int | Unset = UNSET
@@ -36,6 +42,9 @@ class RetrievalAgentUsage:
     llm_calls: int | Unset = UNSET
     resources_retrieved: int | Unset = UNSET
     prune_stats: PruneStats | Unset = UNSET
+    estimated_calls: int | Unset = UNSET
+    cost_micro_usd: int | Unset = UNSET
+    roles: list[AgentRoleUsage] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -55,6 +64,17 @@ class RetrievalAgentUsage:
         if not isinstance(self.prune_stats, Unset):
             prune_stats = self.prune_stats.to_dict()
 
+        estimated_calls = self.estimated_calls
+
+        cost_micro_usd = self.cost_micro_usd
+
+        roles: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.roles, Unset):
+            roles = []
+            for roles_item_data in self.roles:
+                roles_item = roles_item_data.to_dict()
+                roles.append(roles_item)
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -72,11 +92,18 @@ class RetrievalAgentUsage:
             field_dict["resources_retrieved"] = resources_retrieved
         if prune_stats is not UNSET:
             field_dict["prune_stats"] = prune_stats
+        if estimated_calls is not UNSET:
+            field_dict["estimated_calls"] = estimated_calls
+        if cost_micro_usd is not UNSET:
+            field_dict["cost_micro_usd"] = cost_micro_usd
+        if roles is not UNSET:
+            field_dict["roles"] = roles
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.agent_role_usage import AgentRoleUsage
         from ..models.prune_stats import PruneStats
 
         d = dict(src_dict)
@@ -99,6 +126,19 @@ class RetrievalAgentUsage:
         else:
             prune_stats = PruneStats.from_dict(_prune_stats)
 
+        estimated_calls = d.pop("estimated_calls", UNSET)
+
+        cost_micro_usd = d.pop("cost_micro_usd", UNSET)
+
+        _roles = d.pop("roles", UNSET)
+        roles: list[AgentRoleUsage] | Unset = UNSET
+        if _roles is not UNSET:
+            roles = []
+            for roles_item_data in _roles:
+                roles_item = AgentRoleUsage.from_dict(roles_item_data)
+
+                roles.append(roles_item)
+
         retrieval_agent_usage = cls(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -107,6 +147,9 @@ class RetrievalAgentUsage:
             llm_calls=llm_calls,
             resources_retrieved=resources_retrieved,
             prune_stats=prune_stats,
+            estimated_calls=estimated_calls,
+            cost_micro_usd=cost_micro_usd,
+            roles=roles,
         )
 
         retrieval_agent_usage.additional_properties = d

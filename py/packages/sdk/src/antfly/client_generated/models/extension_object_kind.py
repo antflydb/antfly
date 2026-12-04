@@ -15,6 +15,7 @@ class ExtensionObjectKind(StrEnum):
     INDEX_BACKEND = "index_backend"
     MAINTENANCE_TASK = "maintenance_task"
     MCP_TOOL = "mcp_tool"
+    POLICY = "policy"
     PROVIDER_ADAPTER = "provider_adapter"
     PROVIDER_CONFIG = "provider_config"
     QUERY_FUNCTION = "query_function"

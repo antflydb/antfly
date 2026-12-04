@@ -23,7 +23,12 @@ class ExtensionMember:
     Attributes:
         extension_name (str): Path-safe extension or package identifier.
         scope (ExtensionScope):
-        object_kind (ExtensionObjectKind):
+        object_kind (ExtensionObjectKind): `policy` ships a checked policy for one hook. Its `config_json` is
+            `{"hook": "...", "mode": "shadow"|"active", "source": "...", "agent": "..."}`
+            (`mode` defaults to `shadow`; `agent` is optional and only with a
+            cluster install). Install fails when the checker cannot prove the
+            policy against the hook's built-in rules. Operator policies at the same
+            scope take precedence.
         object_name (str): Path-safe extension or package identifier.
         table_name (str | Unset):
         shape_kind (DataShapeKind | Unset):

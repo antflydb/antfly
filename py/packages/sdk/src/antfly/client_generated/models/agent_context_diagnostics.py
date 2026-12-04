@@ -25,6 +25,10 @@ class AgentContextDiagnostics:
         retries (int | Unset):
         summary_input_tokens (int | Unset):
         summary_output_tokens (int | Unset):
+        policy_target_pct (int | Unset): Goal chosen by the agent.compaction_target policy, as a percentage of
+            target_input_tokens; 100 without a policy.
+        policy_skipped_units (int | Unset): Exchanges the agent.unit_action policy kept verbatim.
+        policy_overridden_units (int | Unset): Kept exchanges reduced anyway so the prompt fits target_input_tokens.
     """
 
     contract_version: int | Unset = UNSET
@@ -36,6 +40,9 @@ class AgentContextDiagnostics:
     retries: int | Unset = UNSET
     summary_input_tokens: int | Unset = UNSET
     summary_output_tokens: int | Unset = UNSET
+    policy_target_pct: int | Unset = UNSET
+    policy_skipped_units: int | Unset = UNSET
+    policy_overridden_units: int | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -56,6 +63,12 @@ class AgentContextDiagnostics:
         summary_input_tokens = self.summary_input_tokens
 
         summary_output_tokens = self.summary_output_tokens
+
+        policy_target_pct = self.policy_target_pct
+
+        policy_skipped_units = self.policy_skipped_units
+
+        policy_overridden_units = self.policy_overridden_units
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -78,6 +91,12 @@ class AgentContextDiagnostics:
             field_dict["summary_input_tokens"] = summary_input_tokens
         if summary_output_tokens is not UNSET:
             field_dict["summary_output_tokens"] = summary_output_tokens
+        if policy_target_pct is not UNSET:
+            field_dict["policy_target_pct"] = policy_target_pct
+        if policy_skipped_units is not UNSET:
+            field_dict["policy_skipped_units"] = policy_skipped_units
+        if policy_overridden_units is not UNSET:
+            field_dict["policy_overridden_units"] = policy_overridden_units
 
         return field_dict
 
@@ -102,6 +121,12 @@ class AgentContextDiagnostics:
 
         summary_output_tokens = d.pop("summary_output_tokens", UNSET)
 
+        policy_target_pct = d.pop("policy_target_pct", UNSET)
+
+        policy_skipped_units = d.pop("policy_skipped_units", UNSET)
+
+        policy_overridden_units = d.pop("policy_overridden_units", UNSET)
+
         agent_context_diagnostics = cls(
             contract_version=contract_version,
             original_input_tokens=original_input_tokens,
@@ -112,6 +137,9 @@ class AgentContextDiagnostics:
             retries=retries,
             summary_input_tokens=summary_input_tokens,
             summary_output_tokens=summary_output_tokens,
+            policy_target_pct=policy_target_pct,
+            policy_skipped_units=policy_skipped_units,
+            policy_overridden_units=policy_overridden_units,
         )
 
         agent_context_diagnostics.additional_properties = d

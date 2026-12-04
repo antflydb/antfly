@@ -19,6 +19,7 @@ class ResearchIncompleteDetails:
         reason (ResearchIncompleteDetailsReason): Why the run stopped:
             - max_rounds: research rounds were exhausted before the reflector was satisfied (the report is still written)
             - max_llm_calls / max_tool_calls: a hard budget was exhausted
+            - max_total_tokens / max_cost_micro_usd: the next model call could exceed the usage budget
             - deadline: the wall-clock budget elapsed
             - no_evidence: researchers found no evidence to write from
             - clarification_required: the planner needs a user decision

@@ -11,6 +11,7 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.agent_context_management import AgentContextManagement
     from ..models.agent_decision import AgentDecision
+    from ..models.agent_usage_budget import AgentUsageBudget
     from ..models.chain_link import ChainLink
     from ..models.chat_message import ChatMessage
     from ..models.chat_tools_config import ChatToolsConfig
@@ -70,6 +71,12 @@ class RetrievalAgentRequest:
                 Failure returns a typed error without replacing authoritative history.
                 Derived memory is request-local; continuations supply authoritative
                 history/research_state and are prepared again. This does not alter KV caches.
+            usage_budget (AgentUsageBudget | Unset): Optional token and cost caps for one agent request. Every model call
+                reserves its worst case (estimated input plus its output limit, at the
+                highest rate of any chain link) before it is sent and settles to the
+                provider's reported usage afterwards, so spent plus reserved never
+                exceeds a cap. A tool loop that reaches a cap stops like one that
+                exhausts its call budget.
             messages (list[ChatMessage] | Unset): Optional conversational context for the current turn. Decisions remain the
                 authoritative continuation input for bounded agent interactions.
             agent_knowledge (str | Unset): Domain-specific knowledge to include in the agent's system prompt.
@@ -140,6 +147,7 @@ class RetrievalAgentRequest:
     query: str
     queries: list[QueryRequest]
     context_management: AgentContextManagement | Unset = UNSET
+    usage_budget: AgentUsageBudget | Unset = UNSET
     messages: list[ChatMessage] | Unset = UNSET
     agent_knowledge: str | Unset = UNSET
     accumulated_filters: list[FilterSpec] | Unset = UNSET
@@ -170,6 +178,10 @@ class RetrievalAgentRequest:
         context_management: dict[str, Any] | Unset = UNSET
         if not isinstance(self.context_management, Unset):
             context_management = self.context_management.to_dict()
+
+        usage_budget: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.usage_budget, Unset):
+            usage_budget = self.usage_budget.to_dict()
 
         messages: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.messages, Unset):
@@ -241,6 +253,8 @@ class RetrievalAgentRequest:
         )
         if context_management is not UNSET:
             field_dict["context_management"] = context_management
+        if usage_budget is not UNSET:
+            field_dict["usage_budget"] = usage_budget
         if messages is not UNSET:
             field_dict["messages"] = messages
         if agent_knowledge is not UNSET:
@@ -282,6 +296,7 @@ class RetrievalAgentRequest:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.agent_context_management import AgentContextManagement
         from ..models.agent_decision import AgentDecision
+        from ..models.agent_usage_budget import AgentUsageBudget
         from ..models.chain_link import ChainLink
         from ..models.chat_message import ChatMessage
         from ..models.chat_tools_config import ChatToolsConfig
@@ -306,6 +321,13 @@ class RetrievalAgentRequest:
             context_management = UNSET
         else:
             context_management = AgentContextManagement.from_dict(_context_management)
+
+        _usage_budget = d.pop("usage_budget", UNSET)
+        usage_budget: AgentUsageBudget | Unset
+        if isinstance(_usage_budget, Unset):
+            usage_budget = UNSET
+        else:
+            usage_budget = AgentUsageBudget.from_dict(_usage_budget)
 
         _messages = d.pop("messages", UNSET)
         messages: list[ChatMessage] | Unset = UNSET
@@ -388,6 +410,7 @@ class RetrievalAgentRequest:
             query=query,
             queries=queries,
             context_management=context_management,
+            usage_budget=usage_budget,
             messages=messages,
             agent_knowledge=agent_knowledge,
             accumulated_filters=accumulated_filters,

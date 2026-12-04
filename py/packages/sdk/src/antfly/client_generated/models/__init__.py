@@ -9,14 +9,18 @@ from .agent_context_diagnostics import AgentContextDiagnostics
 from .agent_context_event import AgentContextEvent
 from .agent_context_management import AgentContextManagement
 from .agent_context_management_mode import AgentContextManagementMode
+from .agent_context_policies import AgentContextPolicies
 from .agent_decision import AgentDecision
 from .agent_question import AgentQuestion
 from .agent_question_kind import AgentQuestionKind
+from .agent_role_usage import AgentRoleUsage
+from .agent_role_usage_role import AgentRoleUsageRole
 from .agent_status import AgentStatus
 from .agent_step import AgentStep
 from .agent_step_details import AgentStepDetails
 from .agent_step_kind import AgentStepKind
 from .agent_step_status import AgentStepStatus
+from .agent_usage_budget import AgentUsageBudget
 from .aggregation_bucket import AggregationBucket
 from .aggregation_bucket_sub_aggregations import AggregationBucketSubAggregations
 from .aggregation_date_range import AggregationDateRange
@@ -2894,14 +2898,18 @@ __all__ = (
     "AgentContextEvent",
     "AgentContextManagement",
     "AgentContextManagementMode",
+    "AgentContextPolicies",
     "AgentDecision",
     "AgentQuestion",
     "AgentQuestionKind",
+    "AgentRoleUsage",
+    "AgentRoleUsageRole",
     "AgentStatus",
     "AgentStep",
     "AgentStepDetails",
     "AgentStepKind",
     "AgentStepStatus",
+    "AgentUsageBudget",
     "AggregationBucket",
     "AggregationBucketSubAggregations",
     "AggregationDateRange",
