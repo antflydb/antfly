@@ -30,9 +30,11 @@ import struct
 import subprocess
 import sys
 import time
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Condition
 from urllib.parse import urlsplit
 
 import conftest as harness
@@ -233,6 +235,101 @@ class HttpPressure:
             raise RuntimeError("an unfinished upload was answered or closed early")
 
 
+def query_one(client):
+    if client.execute("SELECT 1").fetchone() != (1,):
+        raise RuntimeError("unexpected SELECT result")
+
+
+def run_open_loop(workers, clients, queries, interval_ms, capacity):
+    """Offer queries independently of replies. One worker owns each connection."""
+    pending = deque()
+    ready = Condition()
+    finished = False
+
+    def consume(client):
+        waits, service, completions = [], [], []
+        refused = Counter()
+        last_reply = 0.0
+        while True:
+            with ready:
+                ready.wait_for(lambda: pending or finished)
+                if not pending:
+                    return waits, service, completions, refused, last_reply
+                offered_at, queued_at = pending.popleft()
+            started = time.perf_counter()
+            waits.append(started - queued_at)
+            accepted = True
+            try:
+                query_one(client)
+            except psycopg.Error as exc:
+                if exc.sqlstate not in {"53300", "57014"}:
+                    raise
+                refused[exc.sqlstate] += 1
+                accepted = False
+            last_reply = time.perf_counter()
+            if accepted:
+                completions.append(last_reply - offered_at)
+            service.append(last_reply - started)
+
+    jobs = []
+    offered = len(clients) * queries
+    dropped = 0
+    high_water = 0
+    max_offer_lag = 0.0
+    try:
+        for client in clients:
+            jobs.append(workers.submit(consume, client))
+        origin = time.perf_counter()
+        interval = interval_ms / (1000 * len(clients))
+        for index in range(offered):
+            offered_at = origin + interval * index
+            remaining = offered_at - time.perf_counter()
+            if remaining > 0:
+                time.sleep(remaining)
+            with ready:
+                queued_at = time.perf_counter()
+                max_offer_lag = max(max_offer_lag, queued_at - offered_at)
+                if len(pending) == capacity:
+                    dropped += 1
+                else:
+                    pending.append((offered_at, queued_at))
+                    high_water = max(high_water, len(pending))
+                    ready.notify()
+    finally:
+        with ready:
+            finished = True
+            ready.notify_all()
+
+    waits, service, completed = [], [], []
+    refused = Counter()
+    drained_at = offered_at
+    for job in jobs:
+        queue_times, reply_times, completions, refusals, last_reply = job.result()
+        waits.extend(queue_times)
+        service.extend(reply_times)
+        completed.extend(completions)
+        refused.update(refusals)
+        drained_at = max(drained_at, last_reply)
+    started = len(waits)
+    if started + dropped != offered or len(completed) + refused.total() != started:
+        raise RuntimeError("open-loop query counts do not reconcile")
+    return {
+        "offered": offered,
+        "started": started,
+        "completed": len(completed),
+        "refused": refused.total(),
+        "refused_by_sqlstate": dict(refused),
+        "dropped": dropped,
+        "queue_capacity": capacity,
+        "peak_queued": high_water,
+        "client_queue": distribution(waits) if waits else None,
+        "start_to_reply": distribution(service) if service else None,
+        "offer_to_completion": distribution(completed) if completed else None,
+        "max_offer_lag_ms": 1000 * max_offer_lag,
+        "last_offer_to_drain_ms": 1000 * (drained_at - offered_at),
+    }
+
+
 def measure(server, args, report):
     pid = server.proc.pid
     memory = logical_process_reader(pid)
@@ -253,18 +350,11 @@ def measure(server, args, report):
             connect_timeout=5,
         )
 
-    def queries(client, offered=None):
+    def queries(client):
         latencies = []
-        for index in range(args.queries):
-            start = (
-                time.perf_counter()
-                if offered is None
-                else offered + index * args.offer_interval_ms / 1000
-            )
-            if offered is not None:
-                time.sleep(max(0, start - time.perf_counter()))
-            if client.execute("SELECT 1").fetchone() != (1,):
-                raise RuntimeError("unexpected SELECT result")
+        for _ in range(args.queries):
+            start = time.perf_counter()
+            query_one(client)
             latencies.append(time.perf_counter() - start)
         return latencies
 
@@ -303,7 +393,9 @@ def measure(server, args, report):
             reader = clients.enter_context(wire.makefile("rb"))
         idle = []
         report["before_idle"] = sample()
-        with ThreadPoolExecutor(args.active + int(args.mixed)) as workers:
+        with ThreadPoolExecutor(
+            args.active + int(args.mixed) + int(args.open_loop)
+        ) as workers:
             for count in args.idle:
                 try:
                     while len(idle) < count:
@@ -330,11 +422,17 @@ def measure(server, args, report):
                     retained_sample = retained_snapshot(
                         server, wire, count + len(active) + 2
                     )
-                offered = time.perf_counter()
-                jobs = [
-                    workers.submit(queries, client, offered if args.mixed else None)
-                    for client in active
-                ]
+                if args.open_loop:
+                    arrivals = workers.submit(
+                        run_open_loop,
+                        workers,
+                        active,
+                        args.queries,
+                        args.offer_interval_ms,
+                        args.offer_queue,
+                    )
+                else:
+                    jobs = [workers.submit(queries, client) for client in active]
                 if args.mixed:
                     # Keep the suspended portal's slot occupied while work is offered.
                     time.sleep(args.reader_delay_ms / 1000)
@@ -355,13 +453,18 @@ def measure(server, args, report):
                         f"{server.health_url}/healthz", timeout=5
                     ).raise_for_status()
                     health.append(time.perf_counter() - start)
-                sql = [latency for job in jobs for latency in job.result()]
                 level = {
                     "idle_clients": count,
-                    **sample(),
-                    "query": distribution(sql),
                     "health": distribution(health),
                 }
+                if args.open_loop:
+                    level["open_loop"] = arrivals.result()
+                    level["offered_query"] = level["open_loop"]["offer_to_completion"]
+                else:
+                    level["query"] = distribution(
+                        [latency for job in jobs for latency in job.result()]
+                    )
+                level.update(sample())
                 if args.mixed:
                     level["foreground_write_ms"] = write_ms
                     with http_reader:
@@ -383,8 +486,14 @@ def measure(server, args, report):
                             "held cursor returned incorrect remaining rows after commit"
                         )
                     cursor.execute("CLOSE held")
-                    level["offered_query"] = level.pop("query")
                     level["pool_during_retention"] = retained_sample
+                if args.open_loop:
+                    recovery = []
+                    for client in active:
+                        started = time.perf_counter()
+                        query_one(client)
+                        recovery.append(time.perf_counter() - started)
+                    level["recovery_query"] = distribution(recovery)
                 # Prove every counted idle socket still belongs to a live session.
                 for client in idle:
                     if client.execute("SELECT 1").fetchone() != (1,):
@@ -456,9 +565,28 @@ def main():
         default=4 << 20,
         help="Declared size of each unfinished upload",
     )
-    parser.add_argument("--offer-interval-ms", type=float, default=5)
+    parser.add_argument(
+        "--open-loop",
+        action="store_true",
+        help="Offer work independently of replies (also enabled by --mixed)",
+    )
+    parser.add_argument(
+        "--offer-queue",
+        type=int,
+        default=32,
+        help="Maximum number of queries waiting for a client worker",
+    )
+    parser.add_argument(
+        "--offer-interval-ms",
+        type=float,
+        default=5,
+        help="Interval per active client; arrivals are staggered across clients",
+    )
     parser.add_argument("--reader-delay-ms", type=float, default=75)
     args = parser.parse_args()
+    args.open_loop = args.open_loop or args.mixed
+    if args.offer_queue < 1:
+        parser.error("offer queue capacity must be positive")
     if not all(
         math.isfinite(x) and x > 0
         for x in (args.offer_interval_ms, args.reader_delay_ms)
@@ -497,7 +625,8 @@ def main():
         "transaction_slots": args.slots,
         "levels": [],
         "mixed": args.mixed,
-        "offer_interval_ms": args.offer_interval_ms if args.mixed else None,
+        "open_loop": args.open_loop,
+        "offer_interval_ms": args.offer_interval_ms if args.open_loop else None,
         "reader_delay_ms": args.reader_delay_ms if args.mixed else None,
     }
     try:

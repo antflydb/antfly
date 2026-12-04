@@ -145,3 +145,22 @@ test "statistics frequency result retires on allocation denial" {
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
+
+pub fn backgroundLabels(alloc: std.mem.Allocator, aggregation_name: []const u8, field: []const u8) !struct { aggregation_name: []const u8, field: []const u8 } {
+    const owned_name = try alloc.dupe(u8, aggregation_name);
+    errdefer alloc.free(owned_name);
+    return .{ .aggregation_name = owned_name, .field = try alloc.dupe(u8, field) };
+}
+
+test "statistics background labels retire every partial allocation" {
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const labels = try ownership.backgroundLabels(alloc, "significant_terms", "body");
+            defer alloc.free(labels.aggregation_name);
+            defer alloc.free(labels.field);
+            try std.testing.expectEqualStrings("significant_terms", labels.aggregation_name);
+            try std.testing.expectEqualStrings("body", labels.field);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}

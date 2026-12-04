@@ -282,7 +282,7 @@ pub const ClientConfig = struct {
     /// Send a PING health check after this many ms of no frames received on
     /// an H2 connection. 0 = disabled. Similar to Go's http2.Transport.ReadIdleTimeout.
     h2_read_idle_timeout_ms: u64 = 30_000,
-    /// How long to wait for a PING ACK before declaring the connection dead (ms).
+    /// Total time for the PING writer lock, frame write and ACK (ms).
     /// Similar to Go's http2.Transport.PingTimeout. Only used when read_idle_timeout > 0.
     h2_ping_timeout_ms: u64 = 15_000,
 };
@@ -3032,11 +3032,10 @@ pub const Client = struct {
     /// PING health-check fiber. Runs alongside the receive loop.
     /// Sleeps for `read_idle_timeout_ms`, then checks if any frames were
     /// received since the last check. If not, sends a PING and waits for
-    /// ACK within `ping_timeout_ms`. On timeout, closes the socket to
+    /// ACK within `ping_timeout_ms`. On timeout, shuts down the socket to
     /// tear down the connection (similar to Go's http2.Transport health check).
     fn h2PingTimerFiber(entry: *H2PoolEntry) Io.Cancelable!void {
         const idle_ms = entry.read_idle_timeout_ms;
-        const ping_ms = entry.ping_timeout_ms;
         if (idle_ms == 0) return;
 
         while (!entry.broken.load(.acquire)) {
@@ -3050,34 +3049,48 @@ pub const Client = struct {
             const since_last = now - entry.last_frame_ts.load(.acquire);
             if (since_last < @as(i64, @intCast(idle_ms))) continue;
 
-            // No frames received — send a PING to probe liveness.
-            {
-                entry.h2.write_mutex.lockUncancelable(entry.io);
-                defer entry.h2.write_mutex.unlock(entry.io);
-                // Reset inside mutex so a stale ACK from a prior cycle
-                // (processed between reset and send) can't satisfy this wait.
-                entry.h2.ping_ack_event.reset();
-                if (entry.is_tls) {
-                    entry.h2.sendPing(H2TlsWriter{ .session = &entry.session }, .{ 0x68, 0x32, 0x70, 0x69, 0x6e, 0x67, 0x00, 0x00 }) catch {};
-                } else {
-                    entry.h2.sendPing(&entry.socket, .{ 0x68, 0x32, 0x70, 0x69, 0x6e, 0x67, 0x00, 0x00 }) catch {};
-                }
-            }
-
-            // Wait for PING ACK with timeout.
-            const timeout: Io.Timeout = .{ .duration = .{
-                .raw = Io.Duration.fromMilliseconds(@intCast(ping_ms)),
-                .clock = .awake,
-            } };
-            entry.h2.ping_ack_event.waitTimeout(entry.io, timeout) catch {
-                // Timeout or canceled — connection is dead.
-                entry.broken.store(true, .release);
-                entry.socket.shutdown();
-                return;
+            h2PingProbe(entry) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => continue,
+                else => return,
             };
             // ACK received — connection is alive. Update timestamp.
             entry.last_frame_ts.store(common.milliTimestamp(entry.io), .release);
         }
+    }
+
+    fn exchangeH2Ping(entry: *H2PoolEntry, done: *Io.Event) anyerror!void {
+        defer done.set(entry.io);
+        {
+            try entry.h2.write_mutex.lock(entry.io);
+            defer entry.h2.write_mutex.unlock(entry.io);
+            entry.h2.ping_ack_event.reset();
+            const payload = "h2ping\x00\x00".*;
+            if (entry.is_tls) {
+                try entry.h2.sendPing(H2TlsWriter{ .session = &entry.session }, payload);
+            } else {
+                try entry.h2.sendPing(&entry.socket, payload);
+            }
+        }
+        try entry.h2.ping_ack_event.wait(entry.io);
+    }
+
+    fn h2PingProbe(entry: *H2PoolEntry) !void {
+        const io = entry.io;
+        const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromNanoseconds(@as(i96, entry.ping_timeout_ms) * std.time.ns_per_ms), .clock = .awake });
+        var done: Io.Event = .unset;
+        // Failure to schedule a probe says nothing about a live connection.
+        var exchange = try io.concurrent(exchangeH2Ping, .{ entry, &done });
+        // Interrupt the physical write before joining the worker. Only the
+        // connection owner closes the descriptor after its leases drain.
+        errdefer {
+            entry.broken.store(true, .release);
+            entry.socket.shutdown();
+            entry.h2.notifySendCredit(io);
+            exchange.cancel(io) catch {};
+        }
+        try done.waitTimeout(io, .{ .deadline = deadline });
+        if (Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.Timeout;
+        try exchange.await(io);
     }
 
     /// Caller holds the connection write lock. Refresh only after all setup
@@ -8396,4 +8409,130 @@ test "exclusive inline H2 uploads pump peer credit and cancellation retires a si
     try cancel.await(io);
     try std.testing.expect(entry.broken.load(.acquire));
     try std.testing.expect(interrupt.socket == null and interrupt.h2_entry == null);
+}
+
+test "H2 health probe bounds physical lock wire and ACK waits with one deadline" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Mode = enum { healthy, held_lock, blocked_wire, missing_ack, expired, no_worker };
+    const Probe = struct {
+        entry: *H2PoolEntry,
+        done: Io.Event = .unset,
+        result: anyerror!void = undefined,
+        fn run(self: *@This()) void {
+            self.result = Client.h2PingProbe(self.entry);
+            self.done.set(self.entry.io);
+        }
+    };
+    const Peer = struct {
+        fn run(socket: *Socket, io: Io) anyerror!void {
+            var server = H2Connection.initServer(std.testing.allocator, io);
+            defer server.deinit();
+            var frame = try server.readFrame(socket);
+            defer frame.deinit(std.testing.allocator);
+            try std.testing.expectEqual(@as(u8, 6), @backingInt(frame.header.frame_type));
+            try std.testing.expectEqualStrings("h2ping\x00\x00", frame.payload);
+            try server.handlePing(&frame, socket);
+        }
+        fn receive(entry: *H2PoolEntry) anyerror!void {
+            _ = try entry.h2.processOneFrameLocked(&entry.socket, &entry.socket);
+        }
+    };
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    for (std.enums.values(Mode)) |mode| {
+        var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+        defer listener.deinit();
+        var socket = try Socket.connect(listener.getLocalAddress(), io);
+        defer socket.close();
+        var accepted = try listener.accept();
+        defer accepted.socket.close();
+        if (!socket.native_timeouts) return error.SkipZigTest;
+        try socket.setRecvTimeout(500);
+        try accepted.socket.setRecvTimeout(500);
+        if (mode == .blocked_wire) {
+            const receive_size: u32 = 4096;
+            try std.posix.setsockopt(accepted.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&receive_size));
+            try socket.setSendTimeout(10);
+            var payload: [64 * 1024]u8 = @splat('p');
+            var saturated = false;
+            for (0..4096) |_| {
+                _ = socket.send(&payload) catch |err| {
+                    if (err != error.Timeout) return err;
+                    saturated = true;
+                    break;
+                };
+            }
+            try std.testing.expect(saturated);
+            try socket.setSendTimeout(0);
+        }
+        var entry: H2PoolEntry = .{ .socket = socket, .session = undefined, .h2 = H2Connection.initClient(alloc, io), .is_tls = false, .io = io, .ping_timeout_ms = if (mode == .healthy) 500 else if (mode == .expired) 0 else 30 };
+        defer entry.h2.deinit();
+        if (mode == .no_worker) {
+            var threaded = Io.Threaded.init(alloc, .{ .concurrent_limit = .limited(0) });
+            defer threaded.deinit();
+            entry.io = threaded.io();
+            try std.testing.expectError(error.ConcurrencyUnavailable, Client.h2PingProbe(&entry));
+            try std.testing.expect(!entry.broken.load(.acquire));
+            try std.testing.expectEqual(1, try socket.send("x"));
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(1, try accepted.socket.recv(&byte));
+            try std.testing.expectEqualStrings("x", &byte);
+            continue;
+        }
+        // A stale ready event cannot rescue a missing or expired ACK.
+        entry.h2.ping_ack_event.set(io);
+        var locked = mode == .held_lock;
+        if (locked) try std.testing.expect(entry.h2.write_mutex.tryLock());
+        defer if (locked) entry.h2.write_mutex.unlock(io);
+        var peer: ?Io.Future(anyerror!void) = null;
+        defer if (peer) |*task| task.cancel(io) catch {};
+        var receive: ?Io.Future(anyerror!void) = null;
+        defer if (receive) |*task| task.cancel(io) catch {};
+        if (mode == .healthy) {
+            peer = try io.concurrent(Peer.run, .{ &accepted.socket, io });
+            receive = try io.concurrent(Peer.receive, .{&entry});
+        }
+        var probe: Probe = .{ .entry = &entry };
+        var task = try io.concurrent(Probe.run, .{&probe});
+        defer {
+            // Even a broken implementation must relinquish the injected holder
+            // before joining its task; observation never retires entry ownership.
+            if (locked) {
+                entry.h2.write_mutex.unlock(io);
+                locked = false;
+            }
+            task.cancel(io);
+        }
+        try probe.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+        task.await(io);
+        if (mode == .healthy) {
+            try probe.result;
+            try peer.?.await(io);
+            peer = null;
+            try receive.?.await(io);
+            receive = null;
+            try std.testing.expect(!entry.broken.load(.acquire));
+        } else {
+            try std.testing.expectError(error.Timeout, probe.result);
+            try std.testing.expect(entry.broken.load(.acquire));
+        }
+        if (locked) {
+            try std.testing.expect(!entry.h2.write_mutex.tryLock());
+        } else {
+            try std.testing.expect(entry.h2.write_mutex.tryLock());
+            entry.h2.write_mutex.unlock(io);
+        }
+        try std.testing.expectEqual(@as(usize, 0), entry.h2.stream_manager.activeStreamCount());
+        if (mode == .missing_ack) {
+            var frame: [17]u8 = undefined;
+            var received: usize = 0;
+            while (received < frame.len) {
+                const n = try accepted.socket.recv(frame[received..]);
+                if (n == 0) return error.TestUnexpectedResult;
+                received += n;
+            }
+            try std.testing.expectEqual(@as(u8, 6), frame[3]);
+            try std.testing.expectEqualStrings("h2ping\x00\x00", frame[9..]);
+        }
+    }
 }

@@ -8247,17 +8247,21 @@ const Evaluator = struct {
         if (regexFunction(function)) |regex| {
             const lease = if (self.limits.regex_execution) |owner| try owner.acquire() else null;
             defer if (lease) |owned| owned.deinit();
-            var fallback: regex_functions.Session = undefined;
-            const session = if (lease) |owned| owned.session() else self.limits.regex_session orelse blk: {
-                fallback = regex_functions.Session.init(self.alloc, .{}, 16 * 1024 * 1024);
-                break :blk &fallback;
-            };
-            defer if (lease == null and self.limits.regex_session == null) fallback.deinit();
             var budget: regex_functions.Budget = .{ .remaining = self.limits.pattern_steps -| self.pattern_steps, .checkpoint = self.limits.regex_checkpoint, .ptr = self.limits.regex_context, .checkpoint_interval = 256 };
             const initial = budget.remaining;
             defer self.pattern_steps += initial - budget.remaining;
-            const value = regex_functions.evaluate(self.alloc, session, regex, values[0..args.len], self.limits.output_bytes -| self.outputBytes().*, &budget) catch |err|
-                return if (self.limits.regex_execution) |owner| owner.mapError(err) else err;
+            const maximum = self.limits.output_bytes -| self.outputBytes().*;
+            const value = if (lease) |owned|
+                try owned.evaluate(self.alloc, regex, values[0..args.len], maximum, &budget)
+            else blk: {
+                var fallback: regex_functions.Session = undefined;
+                const session = self.limits.regex_session orelse init: {
+                    fallback = regex_functions.Session.init(self.alloc, .{}, 16 * 1024 * 1024);
+                    break :init &fallback;
+                };
+                defer if (self.limits.regex_session == null) fallback.deinit();
+                break :blk try regex_functions.evaluate(self.alloc, session, regex, values[0..args.len], maximum, &budget);
+            };
             if (value == .string) try self.charge(value.string.len);
             return value;
         }

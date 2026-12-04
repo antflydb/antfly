@@ -19,16 +19,50 @@ const std = @import("std");
 const native = @import("antfly_sql_regex");
 const MemoryBudget = @import("memory_budget.zig");
 const Owner = @This();
+const functions = @import("regex_functions.zig");
+const Allocator = std.mem.Allocator;
 
 budget: MemoryBudget,
 mutex: std.atomic.Mutex = .unlocked,
 lanes: ?*Lane = null,
 stats: Stats = .{},
 
+// Native regex uses the nullable Allocator vtable. Capture the reason for a
+// failed allocation on the exclusively leased lane, including caller-owned
+// outputs. A different worker's refusal cannot affect this evaluation.
+const RegexAllocator = struct {
+    backing: Allocator,
+    quota_denied: *bool,
+
+    fn allocator(self: *RegexAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *RegexAllocator = @ptrCast(@alignCast(ptr));
+        return MemoryBudget.rawAllocChecked(self.backing, len, alignment, ra) catch |err| {
+            self.quota_denied.* = err == error.MemoryBudgetExceeded;
+            return null;
+        };
+    }
+    fn resize(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        const self: *RegexAllocator = @ptrCast(@alignCast(ptr));
+        return self.backing.rawResize(bytes, alignment, len, ra);
+    }
+    fn remap(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const self: *RegexAllocator = @ptrCast(@alignCast(ptr));
+        return self.backing.rawRemap(bytes, alignment, len, ra);
+    }
+    fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *RegexAllocator = @ptrCast(@alignCast(ptr));
+        self.backing.rawFree(bytes, alignment, ra);
+    }
+};
 const Lane = struct {
     next: ?*Lane = null,
     busy: bool = true,
     session: native.Session,
+    memory: RegexAllocator,
+    quota_denied: bool = false,
     compilations: u64 = 0,
     hits: u64 = 0,
     replacement_preparations: u64 = 0,
@@ -40,6 +74,14 @@ pub const Lease = struct {
     lane: *Lane,
     pub fn session(self: Lease) *native.Session {
         return &self.lane.session;
+    }
+    pub fn evaluate(self: Lease, result_allocator: Allocator, function: functions.Function, values: []const std.json.Value, maximum: usize, budget: *native.Budget) !std.json.Value {
+        self.lane.quota_denied = false;
+        var result_memory: RegexAllocator = .{ .backing = result_allocator, .quota_denied = &self.lane.quota_denied };
+        return functions.evaluate(result_memory.allocator(), self.session(), function, values, maximum, budget) catch |err| {
+            if (err == error.OutOfMemory and self.lane.quota_denied) return error.SqlProgramLimitExceeded;
+            return err;
+        };
     }
     pub fn deinit(self: Lease) void {
         self.owner.lock();
@@ -82,9 +124,13 @@ pub fn acquire(self: *Owner) !Lease {
     // Allocation and native execution never hold the lane bookkeeping lock.
     // All lanes, including retained idle ones, share actual-byte admission.
     const a = self.budget.allocator();
-    const lane = a.create(Lane) catch |err| return self.mapError(err);
+    const lane = self.budget.createChecked(Lane) catch |err| return switch (err) {
+        error.MemoryBudgetExceeded => error.SqlProgramLimitExceeded,
+        error.OutOfMemory => error.OutOfMemory,
+    };
     const heap = @min(8 * 1024 * 1024, self.budget.limit / 4);
-    lane.* = .{ .session = native.Session.init(a, .{ .heap_bytes = heap }, @min(16 * 1024 * 1024, self.budget.limit / 2)) };
+    lane.* = .{ .memory = .{ .backing = a, .quota_denied = &lane.quota_denied }, .session = undefined };
+    lane.session = native.Session.init(lane.memory.allocator(), .{ .heap_bytes = heap }, @min(16 * 1024 * 1024, self.budget.limit / 2));
     self.lock();
     defer self.mutex.unlock();
     lane.next = self.lanes;
@@ -97,9 +143,6 @@ pub fn snapshot(self: *Owner) Stats {
     self.lock();
     defer self.mutex.unlock();
     return self.stats;
-}
-pub fn mapError(self: *Owner, err: anyerror) anyerror {
-    return if (err == error.OutOfMemory and self.budget.isExhausted()) error.SqlProgramLimitExceeded else err;
 }
 /// Quiesce all evaluation lanes before closing. No row/result bytes borrow a
 /// session, and no native program retains request checkpoints or budgets.
@@ -204,4 +247,48 @@ test "SQL regex execution releases partially admitted lanes on allocation failur
     defer owner.deinit();
     try std.testing.expectError(error.SqlProgramLimitExceeded, owner.acquire());
     try std.testing.expectEqual(@as(usize, 0), owner.snapshot().active);
+}
+
+test "SQL regex lane creation preserves physical OOM after recovered quota refusal" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var owner = init(failing.allocator(), 1024 * 1024);
+    defer owner.deinit();
+    try std.testing.expectError(error.OutOfMemory, owner.budget.allocator().alloc(u8, owner.budget.limit + 1));
+    try std.testing.expect(owner.budget.isExhausted());
+    try std.testing.expectError(error.OutOfMemory, owner.acquire());
+    try std.testing.expectEqual(@as(usize, 0), owner.snapshot().lanes);
+    try std.testing.expectEqual(@as(usize, 0), owner.budget.live);
+    failing.fail_index = std.math.maxInt(usize);
+    const lane = try owner.acquire();
+    lane.deinit();
+    try std.testing.expectEqual(@as(usize, 1), owner.snapshot().lanes);
+    var limited = init(std.testing.allocator, 1);
+    defer limited.deinit();
+    try std.testing.expectError(error.SqlProgramLimitExceeded, limited.acquire());
+    try std.testing.expectEqual(@as(usize, 0), limited.budget.live);
+}
+
+test "SQL regex execution attributes current matcher and result allocation failures" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var owner = init(failing.allocator(), 1024 * 1024);
+    defer owner.deinit();
+    const lease = try owner.acquire();
+    defer lease.deinit();
+    const args = &[_]std.json.Value{ .{ .string = "abc" }, .{ .string = "a" } };
+    var steps: native.Budget = .{};
+    const limit = owner.budget.limit;
+    owner.budget.limit = owner.budget.live;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, lease.evaluate(std.testing.allocator, .regexp_like, args, 64, &steps));
+    owner.budget.limit = limit;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, lease.evaluate(std.testing.allocator, .regexp_like, args, 64, &steps));
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expect((try lease.evaluate(std.testing.allocator, .regexp_like, args, 64, &steps)).bool);
+
+    var result_budget: MemoryBudget = .{ .backing = failing.allocator(), .limit = 0 };
+    try std.testing.expectError(error.SqlProgramLimitExceeded, lease.evaluate(result_budget.allocator(), .regexp_like, args, 64, &steps));
+    result_budget.limit = limit;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, lease.evaluate(result_budget.allocator(), .regexp_like, args, 64, &steps));
+    try std.testing.expectEqual(@as(usize, 0), result_budget.live);
 }

@@ -14702,12 +14702,8 @@ fn collectProvisionedAlgebraicDistributedPartials(
     if (searchRequestHasResolvedDocFilter(req)) return null;
     try validateRequiredIdentityGenerations(group_ids.len, required_identity_generations);
     var partials = std.ArrayListUnmanaged(db_mod.algebraic.distributed.Partial).empty;
-    errdefer {
-        for (partials.items) |partial| {
-            alloc.free(@constCast(partial.canonical_axis));
-            if (partial.metric.len > 0) alloc.free(@constCast(partial.metric));
-            alloc.free(@constCast(partial.value));
-        }
+    defer {
+        for (partials.items) |partial| partial.deinit(alloc);
         partials.deinit(alloc);
     }
 
@@ -14742,13 +14738,10 @@ fn collectProvisionedAlgebraicDistributedPartials(
             error.HllCardinalityUnavailable => return null,
             else => return err,
         };
-        defer if (shard_partials.len > 0) alloc.free(shard_partials);
-        for (shard_partials) |partial| try partials.append(alloc, partial);
+        try db_mod.algebraic.distributed.appendOwnedPartials(alloc, &partials, shard_partials);
     }
 
-    const partial_slice = try partials.toOwnedSlice(alloc);
-    defer db_mod.algebraic.distributed.freePartials(alloc, partial_slice);
-    return try db_mod.algebraic.distributed.mergePartialsAlloc(alloc, partial_slice);
+    return try db_mod.algebraic.distributed.mergePartialsAlloc(alloc, partials.items);
 }
 
 fn applyHostedProvisionedQueryAggregations(
@@ -15827,12 +15820,8 @@ fn collectHostedAlgebraicDistributedPartials(
     if (searchRequestHasResolvedDocFilter(req)) return null;
     try validateRequiredIdentityGenerations(group_ids.len, required_identity_generations);
     var partials = std.ArrayListUnmanaged(db_mod.algebraic.distributed.Partial).empty;
-    errdefer {
-        for (partials.items) |partial| {
-            alloc.free(@constCast(partial.canonical_axis));
-            if (partial.metric.len > 0) alloc.free(@constCast(partial.metric));
-            alloc.free(@constCast(partial.value));
-        }
+    defer {
+        for (partials.items) |partial| partial.deinit(alloc);
         partials.deinit(alloc);
     }
 
@@ -15856,13 +15845,10 @@ fn collectHostedAlgebraicDistributedPartials(
                 break :blk try parseAlgebraicPartialsResponse(alloc, response.json);
             },
         };
-        defer if (shard_partials.len > 0) alloc.free(shard_partials);
-        for (shard_partials) |partial| try partials.append(alloc, partial);
+        try db_mod.algebraic.distributed.appendOwnedPartials(alloc, &partials, shard_partials);
     }
 
-    const partial_slice = try partials.toOwnedSlice(alloc);
-    defer db_mod.algebraic.distributed.freePartials(alloc, partial_slice);
-    return try db_mod.algebraic.distributed.mergePartialsAlloc(alloc, partial_slice);
+    return try db_mod.algebraic.distributed.mergePartialsAlloc(alloc, partials.items);
 }
 
 fn queryNeedsDistributedTextStats(req: db_mod.types.SearchRequest) bool {

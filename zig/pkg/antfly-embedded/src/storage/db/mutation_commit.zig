@@ -5206,7 +5206,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // satisfied durability and the final authority recheck. Keep
                     // the cleanup atomic with other local DB mutations without
                     // retaining the apply lock across the remote wait above.
-                    lockApply(self);
+                    try lockApplyForOutboxRetirement(self);
                     defer S.ownerField(self, "core").*.unlockApply();
                     if (opts.transaction_resolution) |resolution| {
                         if (transaction_replication_batch_payload != null)
@@ -5405,8 +5405,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             S.ownerField(self, "bulk_identity").*.reset(S.ownerField(self, "alloc").*);
         }
 
-        pub fn clearDurableReplicationOutbox(self: anytype, key: []const u8) !void {
+        fn lockApplyForOutboxRetirement(self: anytype) !void {
             try self.lockApplyForPortableRuntime();
+            errdefer S.ownerField(self, "core").*.unlockApply();
+            // Delivery can finish before this lock is granted. A former writer
+            // must leave the obligation for recovery. Recovery itself may run
+            // while an append is pending and foreground writes are suspended.
+            try enforceReplicationWriteGateOptional(S.ownerField(self, "local_execution").*.replication_write_gate);
+        }
+
+        pub fn clearDurableReplicationOutbox(self: anytype, key: []const u8) !void {
+            try lockApplyForOutboxRetirement(self);
             defer S.ownerField(self, "core").*.unlockApply();
             try durable_outbox_store.clearPublished(S.ownerField(self, "core").*.store, key);
         }
@@ -5822,13 +5831,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             if (outbox.batch_payload) |payload| {
                 try self.mirrorReplicationEncodedBatchMutationCommit(payload);
-                try self.lockApplyForPortableRuntime();
+                try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .batch);
             }
             if (outbox.replay_payload) |payload| {
                 try self.mirrorReplicationReplayPayloadCommit(payload);
-                try self.lockApplyForPortableRuntime();
+                try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .replay);
             }

@@ -21178,3 +21178,56 @@ test "index alias standalone protected migration commits authored DDL through de
     try std.testing.expect(!parsed.object.contains("a"));
     try std.testing.expectEqualStrings("b", try aliases.resolve(parsed, "live"));
 }
+
+test "standalone inference response cancellation retires host ownership" {
+    const Consumer = struct {
+        fn invoke(handle: *anyopaque, cancellation: runtime_http_abi.CancellationView) !void {
+            var lifetime = EmbeddedInferenceProviderLifetime{ .handle = handle };
+            defer std.debug.assert(lifetime.activeCallCount() == 0);
+            const response = try inference_provider.invokeEmbeddedInferenceRoute(&lifetime, std.testing.allocator, .post, "generate", "{}", 0, cancellation, .{});
+            defer std.testing.allocator.free(response.body);
+        }
+    };
+    try inference_host.testCanceledHttpResponseConsumer(Consumer.invoke);
+}
+
+test "standalone provider adapters carry caller progress and document storage" {
+    const adapter = @import("antfly_local_sources").storage_inference_provider;
+    const Observer = struct {
+        updates: usize = 0,
+        deadline: u64,
+        fn update(raw: ?*anyopaque, progress: antfly.inference.request_context.Progress) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (progress.phase == .serializing and progress.deadline_ns == self.deadline) self.updates += 1;
+        }
+        fn inspect(ctx: *const inference_bridge.ProviderInvokeContext) anyerror {
+            const self: *@This() = @ptrCast(@alignCast(ctx.document_store.context orelse return error.MissingDocumentStore));
+            try std.testing.expectEqual(self.deadline, ctx.deadline_ns);
+            ctx.progress.update(@backingInt(antfly.inference.request_context.Phase.serializing), 1, 1, "", "");
+            return error.ContextObserved;
+        }
+    };
+    var observer: Observer = .{ .deadline = std.math.maxInt(u64) };
+    var lifetime = EmbeddedInferenceProviderLifetime{ .handle = &observer, .test_dispatch = Observer.inspect };
+    const context: antfly.inference.RequestContext = .{
+        .io = std.testing.io,
+        .deadline_ns = observer.deadline,
+        .progress = .{ .ptr = &observer, .update_fn = Observer.update },
+        .document_store = .{ .context = &observer },
+    };
+    const alloc = std.testing.allocator;
+    const embedding: antfly.inference.managed_embedder.EmbeddingRequestContext = .{ .request = context };
+    const parts = [_]antfly.template.ContentPart{.{ .binary = .{ .mime_type = "image/png", .data = &.{1} } }};
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDenseTextsWithContext(&lifetime, alloc, "model", &.{"text"}, embedding));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDensePartsWithContext(&lifetime, alloc, "model", &parts, embedding));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDenseGroupWithContext(&lifetime, alloc, "model", &parts, embedding));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderRerankTextsWithContext(&lifetime, alloc, "model", "q", &.{"text"}, context));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderRerankDocumentsWithContext(&lifetime, alloc, "model", "q", &.{&parts}, context));
+    const rasters = [_]antfly.readers.RasterImage{.{ .bytes = &.{ 1, 2, 3, 255 }, .width = 1, .height = 1, .stride_bytes = 4, .item_id = "page:1" }};
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDenseRasters(&lifetime, alloc, "model", &rasters, embedding));
+    const config = chunking_types.Config{ .provider = .antfly };
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderChunkInputWithContext(&lifetime, alloc, "model", .{ .text = "text" }, config, context));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderChunkPageWithContext(&lifetime, alloc, "model", .{ .binary = .{ .data = &.{1}, .mime_type = "audio/wav" } }, config, context));
+    try std.testing.expectEqual(@as(usize, 8), observer.updates);
+    try std.testing.expectEqual(@as(usize, 0), lifetime.activeCallCount());
+}

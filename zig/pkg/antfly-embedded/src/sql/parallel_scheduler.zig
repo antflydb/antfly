@@ -39,13 +39,18 @@ pub const LockedAllocator = struct {
         (self.shared_mutex orelse &self.mutex).unlock();
     }
     fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return allocateMode(false, raw, len, alignment, ra) catch null;
+    }
+
+    pub fn allocateMode(comptime checked: bool, raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) @import("memory_budget.zig").AllocationError![*]u8 {
         const self: *LockedAllocator = @ptrCast(@alignCast(raw));
         @import("spill.zig").Manager.prepareAllocator(self.allocator(), len);
         @import("memory_budget.zig").AllocationGuard.enter(self.shared_mutex orelse &self.mutex);
         defer @import("memory_budget.zig").AllocationGuard.leave();
         self.lock();
         defer self.unlock();
-        return self.backing.rawAlloc(len, alignment, ra);
+        if (checked) return @import("memory_budget.zig").rawAllocChecked(self.backing, len, alignment, ra);
+        return self.backing.rawAlloc(len, alignment, ra) orelse error.OutOfMemory;
     }
     fn resize(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *LockedAllocator = @ptrCast(@alignCast(raw));

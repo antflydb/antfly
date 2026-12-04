@@ -27,15 +27,25 @@ pub const Partial = struct {
     metric: []const u8 = "",
     law_id: law.Id,
     value: []const u8,
+
+    pub fn deinit(self: Partial, alloc: Allocator) void {
+        alloc.free(self.canonical_axis);
+        alloc.free(self.metric);
+        alloc.free(self.value);
+    }
 };
 
 pub fn freePartials(alloc: Allocator, partials: []Partial) void {
-    for (partials) |partial| {
-        alloc.free(@constCast(partial.canonical_axis));
-        if (partial.metric.len > 0) alloc.free(@constCast(partial.metric));
-        alloc.free(@constCast(partial.value));
-    }
+    for (partials) |partial| partial.deinit(alloc);
     if (partials.len > 0) alloc.free(partials);
+}
+
+/// Consume a shard batch even if growing the destination fails. appendSlice
+/// reserves space for the whole batch before transferring any entry.
+pub fn appendOwnedPartials(alloc: Allocator, destination: *std.ArrayList(Partial), shard: []Partial) !void {
+    defer alloc.free(shard);
+    errdefer for (shard) |partial| partial.deinit(alloc);
+    try destination.appendSlice(alloc, shard);
 }
 
 pub const Merged = struct {
@@ -690,4 +700,47 @@ test "distributed bucket response merge rejects conflicting key json" {
         .{ .canonical_axis = axis, .key_json = "\"ALICE\"", .count = 4 },
     };
     try std.testing.expectError(error.InvalidDistributedAlgebraicMerge, mergeBucketCountsAlloc(alloc, partials[0..]));
+}
+
+test "algebraic partial ownership survives failure during a shard transfer" {
+    const Case = struct {
+        fn make(alloc: std.mem.Allocator, i: usize) !Partial {
+            const axis = try std.fmt.allocPrint(alloc, "{d}", .{i});
+            errdefer alloc.free(axis);
+            const metric = if (i % 2 == 0) try alloc.dupe(u8, "count") else "";
+            errdefer if (metric.len > 0) alloc.free(metric);
+            return .{ .law_id = .sum, .canonical_axis = axis, .metric = metric, .value = try alloc.dupe(u8, "payload") };
+        }
+        fn run(alloc: std.mem.Allocator) !void {
+            var destination: std.ArrayListUnmanaged(Partial) = .empty;
+            defer {
+                for (destination.items) |item| item.deinit(alloc);
+                destination.deinit(alloc);
+            }
+            const first = try make(alloc, 99);
+            destination.append(alloc, first) catch |err| {
+                first.deinit(alloc);
+                return err;
+            };
+            const shard = try alloc.alloc(Partial, 23);
+            var initialized: usize = 0;
+            var transferred = false;
+            defer if (!transferred) {
+                for (shard[0..initialized]) |partial| partial.deinit(alloc);
+                alloc.free(shard);
+            };
+            for (shard, 0..) |*partial, i| {
+                partial.* = try make(alloc, i);
+                initialized += 1;
+            }
+            // Transfer consumes the input even when a later growth fails.
+            transferred = true;
+            try appendOwnedPartials(alloc, &destination, shard);
+            try std.testing.expectEqual(@as(usize, 24), destination.items.len);
+            try std.testing.expectEqualStrings("99", destination.items[0].canonical_axis);
+            try std.testing.expectEqualStrings("22", destination.items[23].canonical_axis);
+            for (destination.items) |partial| try std.testing.expectEqualStrings("payload", partial.value);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
