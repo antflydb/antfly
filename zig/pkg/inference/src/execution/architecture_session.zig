@@ -10543,6 +10543,41 @@ fn isPackedLaya(self: *const ArchSession) bool {
     return self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null and self.arch_config.modern_bert.laya.?.packing.enabled();
 }
 
+const text_encoder_inputs = [_]TensorInfo{
+    .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
+    .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } },
+};
+
+/// Native CLIP and CLAP dispatch text and media as separate invocations.
+/// inputInfo advertises both so callers can discover every modality.
+pub fn textInvocationInputs(session: Session) []const TensorInfo {
+    if (session.vtable == &arch_vtable) {
+        const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+        switch (self.arch_config) {
+            .clip, .clap => return &text_encoder_inputs,
+            else => {},
+        }
+    }
+    return session.inputInfo();
+}
+
+test "native CLIP and CLAP expose separate text invocation and modality discovery inputs" {
+    for ([_]ArchConfig{ .{ .clip = .{} }, .{ .clap = .{} } }) |config| {
+        var owner = ArchSession{
+            .allocator = std.testing.allocator,
+            .arch_config = config,
+            .backend_type = .native,
+            .backend_data = undefined,
+        };
+        const session = Session{ .ptr = &owner, .vtable = &arch_vtable };
+        const plan = try @import("text_inputs.zig").Plan.init(textInvocationInputs(session), &.{ 1, 77 }, .{});
+        try std.testing.expectEqual(2, plan.len);
+        try std.testing.expectEqualStrings("input_ids", plan.specs[0].name);
+        try std.testing.expectEqualStrings("attention_mask", plan.specs[1].name);
+        try std.testing.expectEqualStrings(if (config == .clip) "pixel_values" else "input_features", session.inputInfo()[2].name);
+    }
+}
+
 fn archInputInfo(ptr: *anyopaque) []const TensorInfo {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
     if (self.glide_head != null) return &.{
@@ -10558,17 +10593,13 @@ fn archInputInfo(ptr: *anyopaque) []const TensorInfo {
         .{ .name = "marker_pos", .dtype = .i64, .shape = &.{ -1, -1 } },
     };
     return switch (self.arch_config) {
-        .clip => &.{
-            .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
-            .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } },
+        .clip => &(text_encoder_inputs ++ [_]TensorInfo{
             .{ .name = "pixel_values", .dtype = .f32, .shape = &.{ -1, 3, -1, -1 } },
-        },
-        .clap => &.{
-            .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
-            .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } },
+        }),
+        .clap => &(text_encoder_inputs ++ [_]TensorInfo{
             .{ .name = "input_features", .dtype = .f32, .shape = &.{ -1, -1, -1, -1 } },
             .{ .name = "is_longer", .dtype = .bool_, .shape = &.{ -1, 1 } },
-        },
+        }),
         .layoutlmv3 => &.{
             .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
             .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } },
