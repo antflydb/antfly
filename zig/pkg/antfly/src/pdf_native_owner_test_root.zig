@@ -43,6 +43,16 @@ test "compiled PDF native retained analysis and fork cache" {
     try std.testing.expectEqualStrings(text.text, child_text);
     try std.testing.expectError(error.PageOutOfRange, doc.extractPageTextAlloc(99));
 }
+test "compiled PDF native transfers glyph mapping diagnostics" {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/pdf/testdata/xref-incremental.pdf", a, .limited(1024 * 1024));
+    defer a.free(bytes);
+    var doc = try pdf.reader.Reader.init(a, bytes);
+    defer doc.deinit();
+    var page = try doc.extractPageTextAnalysisAlloc(1);
+    defer page.deinit(a);
+    try std.testing.expectEqual(pdf.reader.GlyphMappings{ .fallback = 7 }, page.diagnostics.glyph_mappings.?);
+}
 test "compiled PDF native batch PNG raster and prepared plans" {
     const a = std.testing.allocator;
     const bytes = try fixture(a);
