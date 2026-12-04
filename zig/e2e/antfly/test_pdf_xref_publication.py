@@ -42,7 +42,13 @@ def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path
             "kind": "asset",
             "field": "url",
             "content_type": "application/json",
-            "producer_json": json.dumps({"type": "document_extraction", "config": {}}),
+            "producer_json": json.dumps(
+                {
+                    "type": "document_extraction",
+                    # The complete expected page is the single seven-letter fixture word.
+                    "config": {"native_text": {"quality": {"min_chars": 7}}},
+                }
+            ),
         },
     )
     api.post(
@@ -91,6 +97,7 @@ def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path
                         "level": "unit",
                     }
                 },
+                "order_by": [{"field": "_hierarchy.position"}, {"field": "_id"}],
                 "limit": 2,
             },
         )["responses"][0]["hits"]["hits"]
