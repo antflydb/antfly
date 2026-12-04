@@ -19,14 +19,13 @@ import base64
 import hashlib
 import json
 import os
-import re
 import subprocess
-from pathlib import Path
 
 import conftest as harness
 import pytest
 import requests
 from helpers import wait_until
+from test_artifacts import _pdf_from_objects
 from test_grep_indexed import grep_binary
 
 
@@ -35,7 +34,6 @@ from test_grep_indexed import grep_binary
 def test_native_partial_review_search_correction_withdrawal(
     tmp_path, storage_engine, pdf_ocr_e2e_server
 ):
-
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -56,7 +54,8 @@ def test_native_partial_review_search_correction_withdrawal(
                 assert response.ok, response.text
                 return response.json()
 
-            pdf_ocr_e2e_server.truncate_reads = True
+            pdf_ocr_e2e_server.recovery_crop_text = "unverified crop"
+            pdf_ocr_e2e_server.truncating_widths = {201}
             artifact = "document_units_v1"
             put("POST", "/tables/docs", {"num_shards": 1})
             put(
@@ -73,6 +72,7 @@ def test_native_partial_review_search_correction_withdrawal(
                             "config": {
                                 "ocr": {
                                     "mode": "always",
+                                    "render": {"dpi": 72},
                                     "reader": {
                                         "provider": "antfly",
                                         "model": "antflydb/Florence-2-base",
@@ -92,15 +92,27 @@ def test_native_partial_review_search_correction_withdrawal(
                     "sources": [{"artifact": artifact, "field": "text"}],
                 },
             )
-            pdf = (
-                Path(__file__).resolve().parents[2]
-                / "lib/pdf/testdata/two_page_text_fixture.pdf"
-            ).read_bytes()
-            # Preserve the original PDF object offsets while removing both pages' text.
-            blank, count = re.subn(
-                rb"\(([^()]*)\)\s*Tj", lambda m: b" " * len(m[0]), pdf
-            )
-            assert count >= 2
+            # A solid plate with a native footer has visible material that a
+            # truncated reader cannot certify. Page two is a healthy control.
+            objects = [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            ]
+            for page in (1, 2):
+                stream = b"q 0.1 0.6 0.2 rg 0 80 201 100 re f Q BT /F1 18 Tf 20 50 Td (FOOTER) Tj ET"
+                objects.extend(
+                    [
+                        (
+                            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {200 + page} 180] "
+                            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {2 * page + 3} 0 R >>"
+                        ).encode(),
+                        f"<< /Length {len(stream)} >>\nstream\n".encode()
+                        + stream
+                        + b"\nendstream",
+                    ]
+                )
+            pdf = _pdf_from_objects(objects)
             put(
                 "POST",
                 "/tables/docs/batch",
@@ -108,7 +120,7 @@ def test_native_partial_review_search_correction_withdrawal(
                     "inserts": {
                         "scan": {
                             "url": "data:application/pdf;base64,"
-                            + base64.b64encode(blank).decode(),
+                            + base64.b64encode(pdf).decode(),
                             "filename": "scan.pdf",
                             "permissions": {"public": False, "readers": ["user:test"]},
                             "indexed_at": 1700000000,
@@ -161,10 +173,10 @@ def test_native_partial_review_search_correction_withdrawal(
 
             original = wait_until(lambda: published(0), timeout_s=60, interval_s=0.2)
             before = pages()
-            assert original["ocr_failed_count"] == 2, original
+            assert original["ocr_failed_count"] == 1, original
             reads = pdf_ocr_e2e_server.stats()["requests"]
             assert reads
-            assert before[2]["provenance"]["extraction_status"] == "failed_ocr"
+            assert before[2]["provenance"]["extraction_status"] != "failed_ocr"
 
             def submit(generation, word):
                 version = call("GET", "/tables/docs/documents/scan").headers[
@@ -173,7 +185,7 @@ def test_native_partial_review_search_correction_withdrawal(
                 review = {
                     "artifact": artifact,
                     "generation": generation,
-                    "pdf_sha256": hashlib.sha256(blank).hexdigest(),
+                    "pdf_sha256": hashlib.sha256(pdf).hexdigest(),
                     "source_fingerprint": original["source_fingerprint"],
                     "page": 1,
                     "reviewer": "fixture-reviewer",
@@ -218,7 +230,7 @@ def test_native_partial_review_search_correction_withdrawal(
                     updated = wait_until(
                         lambda: published(generation), timeout_s=45, interval_s=0.2
                     )
-                assert updated and updated["ocr_failed_count"] == 2, updated
+                assert updated and updated["ocr_failed_count"] == 1, updated
                 assert updated["source_fingerprint"] == original["source_fingerprint"]
                 assert pdf_ocr_e2e_server.stats()["requests"] == reads
                 return updated["generation"]
