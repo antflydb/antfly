@@ -96,7 +96,7 @@ export type QueryResult = components["schemas"]["QueryResult"];
 export type QueryHit = components["schemas"]["QueryHit"];
 export type QueryHitsTotal = components["schemas"]["QueryHitsTotal"];
 export type QueryResponses = components["schemas"]["QueryResponses"];
-/** Stateful transport response; legacy graph values appear only for old graph_searches clients. */
+/** Responses from the stateful query endpoint. */
 export type StatefulQueryResponses = components["schemas"]["StatefulQueryResponses"];
 
 export interface QueryHitsTotalFormatOptions {
