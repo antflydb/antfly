@@ -8272,6 +8272,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native datetime sort",
             "text doc values sort",
             "text field sort",
+            "text ordered query rejects unresolved stored pattern filters",
             "match_all native",
             "schema keyword doc values",
             "schema numeric",
