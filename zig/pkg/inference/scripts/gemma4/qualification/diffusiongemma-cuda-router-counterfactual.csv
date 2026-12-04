@@ -1,0 +1,4 @@
+comparison,relative_l2,matching_argmax,rows
+cuda_vs_cpu,0.2536351978778839,152,256
+cuda_cpu_topk_vs_cpu,0.3911016881465912,138,256
+cuda_cpu_topk_vs_cuda,0.3485506474971771,108,256

@@ -1,0 +1,9 @@
+fixture,device,rows,router_logits_relative_l2_vs_frozen_cpu,changed_logit_elements,rows_different_expert_set_vs_frozen_cpu,rows_changed_by_selection_on_identical_probs
+decoder_full_attention,cpu,256,5.951876300969161e-05,6,31,0
+decoder_full_attention,mps,256,5.951876300969161e-05,6,33,36
+decoder_sliding_attention,cpu,256,6.913855759194121e-05,5,22,0
+decoder_sliding_attention,mps,256,6.593474972760305e-05,7,19,27
+encoder_full_attention,cpu,11,0.0,0,0,0
+encoder_full_attention,mps,11,0.0,0,0,0
+encoder_sliding_attention,cpu,11,0.0,0,0,0
+encoder_sliding_attention,mps,11,0.0,0,1,1

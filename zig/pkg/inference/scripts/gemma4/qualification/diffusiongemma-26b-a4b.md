@@ -333,3 +333,15 @@ To isolate expert selection, CPU and CUDA PyTorch received bit-identical FP32 pr
 ### Repeated Metal diffusion baseline
 
 The pinned llama.cpp diffusion fork completed three trials per prompt on the local Mac. It produced the same final callback text in every repetition of each prompt. After load, median latency was 68.235 s for the five-token Paris answer and 494.783 s for the 512-token LSM response. All LSM requests took 24 passes, with a median 233.240 s to the first committed block. Long-request latency ranged from 476.357 to 558.765 s. [All six timings and final callback hashes](diffusiongemma-metal-fork-bf16.csv)
+
+### Expert selection across 60 CUDA router calls
+
+On the official CUDA first refinement, applying CPU and CUDA top-eight selection to the same CUDA probabilities changed expert membership on 21 of 330 encoder rows and 636 of 7,680 decoder rows. Comparing the actual CPU and CUDA model runs, which also accumulate different hidden states, gave 169 and 4,898 changed rows respectively. [Per-layer counts](diffusiongemma-cuda-routing-layers.csv)
+
+Running the full CUDA model again with CPU-selected indices at each router changed the CUDA output substantially. Against the original CUDA run, relative L2 was 0.348551, with 108 of 256 argmax matches. Against the frozen CPU run, error rose from 0.253635 to 0.391102 and argmax agreement fell from 152 to 138. The intervention gathered and renormalized weights on CUDA. Porting CPU selection alone did not reproduce the CPU execution trajectory. [Full-model selector intervention](diffusiongemma-cuda-router-counterfactual.csv)
+
+Spiderbeetle ran PyTorch 2.14.1 on MPS using byte-identical probabilities from the four earlier frozen CPU layers. MPS selected the lower expert indices at the cutoff in all 534 rows, reproducing the CUDA **membership** on this fixture. MPS and the frozen CPU reference selected different sets in 53 rows. Replaying the checkpoint router modules in BF16 on MPS with the original residuals gave relative logit errors of 0.000060 and 0.000066 in the full and sliding decoder layers. Both encoder samples matched the frozen router logits exactly. These measurements cover the four router calls. [Selection on frozen probabilities](diffusiongemma-metal-router-ties.csv) · [Checkpoint module replay](diffusiongemma-metal-router-model.csv)
+
+### Native two-block Metal request
+
+The local Metal development CLI completed the LSM request with the same 45 prompt IDs as all three fork runs. It streamed two finalized blocks, produced 512 output IDs in 25 passes and stopped at the length limit. The native request took 933.615 s after loading and prompt preparation, against the fork median of 494.783 s in 24 passes. The first native block was committed at 586.581 s after preparation, versus 233.240 s for the fork. From CLI entry the first commit was 600.903 s, the first visible text was 600.928 s, and completion was 947.938 s. The process reached 30,058,719,360 bytes of physical footprint and 5,390,745,600 bytes of RSS. The native Metal and CUDA token hashes differ on this prompt. [Native timings and hashes](diffusiongemma-metal-native-two-block.csv)
