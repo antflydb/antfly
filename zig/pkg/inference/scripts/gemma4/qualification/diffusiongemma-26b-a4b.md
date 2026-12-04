@@ -431,3 +431,23 @@ On Glowworm, keeping the rounded conditioning scores on the GPU and returning on
 The shared block decoder now samples eight disjoint ranges of the 256-position canvas. The calling thread produces each uniform and noise ID in its original order. Each worker reuses its owned logits rows for the categorical distribution. This removes one 1 MiB host scratch allocation per request at this vocabulary size. The calling thread retains cancellation checks and joins all workers before publishing any results.
 
 On the local M4 Max CPU, the full first-pass checkpoint logits (256 × 262,144 F32 values) took a median 171.174 ms in the original serial sampler and 25.726 ms in the production sampling routine across four runs each. Every argmax, sampled ID, entropy bit and BF16 conditioning value matched across all eight launches. The timer covers host sampling after logits are available, with temperature 0.75 and deterministic position quantiles. The earlier Glowworm loaded-request trials measured the same eight-way sampling strategy in the experimental resident path. [M4 Max canvas checks](diffusion-metal-host-canvas.csv) · [Glowworm loaded requests](diffusion-cuda-parallel-sampling.csv)
+
+
+### Combined CUDA device sampling and fused expert reduction through the CLI
+
+Glowworm ran the same experimental resident BF16 executable with the fused expert reduction and device sampler enabled or disabled together. Each input ran twice per configuration in candidate, control, control, candidate order. All 16 runs matched the earlier resident CLI’s complete prompt and output IDs. The invoice response contained 12345, and both video responses named all four colors in playback order. Both 512-token text runs per configuration committed two blocks in 27 passes.
+
+| Input | Loaded request, control / candidate (s) | First visible text, control / candidate (s) | Total, control / candidate (s) |
+|---|---:|---:|---:|
+| Invoice | 9.865 / 6.164 | 44.309 / 49.262 | 44.309 / 49.267 |
+| Forward video | 7.467 / 4.337 | 32.245 / 29.226 | 32.245 / 29.226 |
+| Reverse video | 7.463 / 4.305 | 31.710 / 28.832 | 31.710 / 28.832 |
+| Two-block LSM explanation | 67.314 / 42.754 | 62.000 / 45.483 | 94.011 / 65.592 |
+
+The invoice had faster loaded generation and slower median total latency. Startup varied across repetitions. Another native CUDA benchmark overlapped part of the text comparison. The separately measured pinned fork completed the same two-block text prompt in a median 9.629 s after preparation. The CUDA CLI data includes peak process RSS for each launch. [All timings and digests](diffusion-cuda-combined-resident-cli.csv)
+
+### Metal expert grouping and request retry
+
+With the same executable on M4 Max, gathering all routed activations on-device changed the full first-pass logit digest. Grouped execution matched 82/256 reference argmax positions (relative L2 0.296518), while the control reproduced the frozen ungrouped digest and matched 112/256 (0.283810). These single launches took 84.59 and 78.53 s of process time. Both exceeded the 0.03 tolerance. The production Metal path retains its original expert ordering and execution.
+
+A real Metal cancellation test with the parallel host sampler stopped after the first committed block, with exactly one callback and the initial prompt length in every encoder cache. A one-token retry on the same loaded weights completed with one callback and the requested length. Its token was 236772, while the cancelled request’s first ID was 1. Deterministic retry on Metal remains open.
