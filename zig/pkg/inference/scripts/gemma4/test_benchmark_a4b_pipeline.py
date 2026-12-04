@@ -37,6 +37,14 @@ import struct
 import sys
 
 reader, writer = sys.stdin.buffer, sys.stdout.buffer
+if '--image' in sys.argv or '--video' in sys.argv:
+    from pathlib import Path
+    kind = '--image' if '--image' in sys.argv else '--video'
+    assert Path(sys.argv[sys.argv.index(kind) + 1]).read_bytes() == b'same-media'
+    assert Path(sys.argv[2]).is_dir() and '--disable-thinking' in sys.argv
+    assert '--raw-prompt' not in sys.argv
+else:
+    assert '--raw-prompt' in sys.argv
 assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
 assert sys.argv[sys.argv.index('--prefill-chunk-size') + 1] == '7'
 begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
@@ -75,6 +83,9 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
                 budget_mb=14500,
                 kv_budget_mb=5120,
                 prefill_chunk_size=7,
+                prefill_read_ahead=True,
+                image=None,
+                video=None,
                 tokens=3,
             )
             result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
@@ -99,6 +110,34 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
             self.assertEqual(len(stages), 2)
             self.assertTrue(all(value > 0 for value in stages))
             self.assertAlmostEqual(sum(stages), result["decode_seconds"])
+
+            media = [root / "first-copy", root / "second-copy"]
+            for f in media:
+                f.write_bytes(b"same-media")
+            for kind in ("image", "video"):
+                with self.subTest(kind=kind):
+                    args.out_dir = root / kind
+                    args.out_dir.mkdir()
+                    setattr(args, kind, list(map(str, media)))
+                    result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
+                    self.assertEqual(result["token_ids"], [1, 2, 3])
+                    self.assertEqual(
+                        result["media_sha256"],
+                        hashlib.sha256(b"same-media").hexdigest(),
+                    )
+                    self.assertGreaterEqual(
+                        result["end_to_end_seconds"],
+                        result["time_to_last_token_seconds"],
+                    )
+                    self.assertGreaterEqual(
+                        result["time_to_last_token_seconds"],
+                        result["time_to_first_token_seconds"],
+                    )
+                    setattr(args, kind, None)
+            media[1].write_bytes(b"different-media")
+            args.image = list(map(str, media))
+            with self.assertRaisesRegex(ValueError, "media bytes differ"):
+                asyncio.run(benchmark(args))
 
 
 if __name__ == "__main__":

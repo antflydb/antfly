@@ -29,6 +29,7 @@ pub fn run(
     cfg: model.Config,
     layers: [2]u16,
     prompt: []const i32,
+    prepared_embeddings: ?ops.CT,
     tokens: usize,
     prefill_chunk: usize,
     state: *generation.NativeDecodeState,
@@ -72,6 +73,9 @@ pub fn run(
         const seq = state.total_tokens;
         var context = state.gptDecodeContext(seq, rows);
         const hidden = if (embedding) |weight| blk: {
+            if (prefill) {
+                if (prepared_embeddings) |prepared| break :blk try cb.sliceRows2D(allocator, prepared, consumed, rows, cfg.hidden_size);
+            }
             if (!prefill and !last) previous = try r.takeInt(u32, .little);
             if (!prefill and previous >= cfg.vocab_size) return error.InvalidTokenId;
             const step_ids: []const i64 = if (prefill) ids[consumed..][0..rows] else &.{previous};

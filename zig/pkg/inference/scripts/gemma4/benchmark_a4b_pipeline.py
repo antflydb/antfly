@@ -32,15 +32,16 @@ def on_host(host, command):
     return ["ssh", "-T", "-o", "BatchMode=yes", "--", host, shlex.join(command)]
 
 
-async def verify_model(host, path, expected):
+async def file_digest(host, path):
     proc = await asyncio.create_subprocess_exec(
         *on_host(host, ["/usr/bin/openssl", "dgst", "-sha256", "-r", path]),
         stdout=asyncio.subprocess.PIPE,
     )
     try:
         output, _ = await proc.communicate()
-        if proc.returncode or output.split()[:1] != [expected.encode()]:
-            raise ValueError(f"checkpoint verification failed on {host}")
+        if proc.returncode or not output.split():
+            raise ValueError(f"could not hash {path} on {host}")
+        return output.split()[0].decode("ascii")
     finally:
         if proc.returncode is None:
             proc.kill()
@@ -130,12 +131,25 @@ async def benchmark(args):
     logs = []
     started = time.monotonic()
     try:
-        await asyncio.gather(
-            *(
-                verify_model(host, model, args.sha256)
-                for host, _, model, _ in args.worker
-            )
+        checkpoints = await asyncio.gather(
+            *(file_digest(host, model) for host, _, model, _ in args.worker)
         )
+        if any(digest != args.sha256 for digest in checkpoints):
+            raise ValueError("checkpoint verification failed")
+        media = args.image or args.video
+        media_digest = None
+        if media:
+            if len(media) != len(args.worker):
+                raise ValueError("provide one media path per worker in stage order")
+            digests = await asyncio.gather(
+                *(
+                    file_digest(worker[0], path)
+                    for worker, path in zip(args.worker, media)
+                )
+            )
+            if len(set(digests)) != 1:
+                raise ValueError("media bytes differ across workers")
+            media_digest = digests[0]
         verified = time.monotonic()
         begin = 0
         for idx, (host, binary, model, end) in enumerate(args.worker):
@@ -147,7 +161,7 @@ async def benchmark(args):
                 "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE=1",
                 binary,
                 "generate",
-                model,
+                str(Path(model).parent) if media else model,
                 args.prompt,
                 "--backend",
                 "metal",
@@ -155,7 +169,15 @@ async def benchmark(args):
                 "eager",
                 "--cache-dtype",
                 "f16",
-                "--raw-prompt",
+                *(
+                    [
+                        "--image" if args.image else "--video",
+                        media[idx],
+                        "--disable-thinking",
+                    ]
+                    if media
+                    else ["--raw-prompt"]
+                ),
                 "--ignore-eos",
                 "--temperature",
                 "0",
@@ -242,6 +264,11 @@ async def benchmark(args):
             "model_sha256": args.sha256,
             "prompt": args.prompt,
             "prompt_tokens": prompt_len,
+            "prompt_sha256_le_i32": headers[0][-32:].hex(),
+            "media_sha256": media_digest,
+            "time_to_first_token_seconds": first_token - verified,
+            "time_to_last_token_seconds": finished - verified,
+            "end_to_end_seconds": time.monotonic() - verified,
             "prefill_chunk": chunk,
             "prefill_read_ahead": args.prefill_read_ahead,
             "token_ids": generated,
@@ -300,6 +327,19 @@ def main():
         help="Buffer one activation frame per link during prefill",
     )
     parser.add_argument("--timeout", type=float, default=600)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument(
+        "--image",
+        nargs="+",
+        metavar="PATH",
+        help="Image path on each worker, in stage order",
+    )
+    inputs.add_argument(
+        "--video",
+        nargs="+",
+        metavar="PATH",
+        help="Video path on each worker, in stage order",
+    )
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()

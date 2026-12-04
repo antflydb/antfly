@@ -306,10 +306,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.raw_decode_bench and (opts.image_count > 0 or opts.audio_count > 0 or opts.video_path != null)) return error.RawDecodeBenchRequiresTextOnly;
     if (opts.raw_decode_bench and opts.draft_model != null and opts.speculation_policy != .off) return error.RawDecodeBenchSpeculationUnsupported;
     if (opts.raw_decode_bench and opts.stream) return error.RawDecodeBenchStreamingUnsupported;
+    const stage_media = opts.pipeline_stage != null and (opts.video_path != null or opts.image_count != 0);
     if (opts.pipeline_stage != null and (opts.backend != .metal or opts.mode != .eager or opts.max_tokens < 1 or
-        opts.temperature != 0 or !opts.ignore_eos or !opts.raw_prompt or opts.draft_model != null or
+        opts.temperature != 0 or !opts.ignore_eos or (opts.raw_prompt == stage_media) or opts.draft_model != null or
         opts.stream or opts.raw_decode_bench or opts.server_url != null or opts.require_server or
-        opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0))
+        opts.audio_count != 0))
         return error.InvalidArguments;
     const require_server = requireWarmServer(opts);
     if (selectedServerUrl(opts, platform.env.getenv("ANTFLY_INFERENCE_SERVER_URL"))) |server_url| {
@@ -962,7 +963,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer decode_state.deinit();
     if (opts.pipeline_stage) |range| {
         if (kv_dtype != .f16 or graph_mode or opts.a4b_residency_mode != .resident) return error.InvalidArguments;
-        return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, prompt_encoded.ids[0..prompt_tokens], @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
+        if (!stage_media) return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, prompt_encoded.ids[0..prompt_tokens], null, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
     }
     var draft_kv_manager: ?runtime.kv.manager.KvManager = null;
     defer if (draft_kv_manager) |*manager| manager.deinit();
@@ -1038,6 +1039,23 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .pjrt_admission = if (explicit_partition_backend == .pjrt) &pjrt_admission_policy else null,
         .pjrt_plugin_path = pjrt_plugin_path,
     };
+
+    if (opts.pipeline_stage) |range| {
+        if (!@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(gpt_config)) return error.UnsupportedShape;
+        const path = model.manifest.gguf_projector_path orelse return error.MissingModelDirForMultimodal;
+        const limit = try generation.nativeGenerationPromptTokenLimit(gpt_config, null, @intCast(opts.max_tokens), 0, 0);
+        var prepared = try pipeline.prepareGemma4MediaPrompt(allocator, path, rendered_prompt, message_image_slice orelse &.{}, &.{}, loaded_video, limit);
+        defer prepared.deinit(&cb);
+        if (prepared.attn_or_mask != null or prepared.token_ids.len > prompt_tokens) return error.InvalidPreparedPrompt;
+        const stage_ids = try allocator.alloc(i32, prepared.token_ids.len);
+        defer allocator.free(stage_ids);
+        for (prepared.token_ids, stage_ids) |id, *target| target.* = std.math.cast(i32, id) orelse return error.InvalidTokenId;
+        if (range[0] != 0) {
+            if (prepared.input_embeddings) |embeddings| cb.free(embeddings);
+            prepared.input_embeddings = null;
+        }
+        return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, stage_ids, prepared.input_embeddings, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
+    }
 
     const profile_started = if (opts.kernel_jit_profile_out != null)
         try session_factory.beginMetalWorkloadProfile(model.session, .prefill)
