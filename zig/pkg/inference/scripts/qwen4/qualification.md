@@ -24,6 +24,8 @@ The custom Q4_0 target uses the pinned BF16 source, Q4_0 routed expert matrices,
 
 The row comparison sampled each of the 882 tensors. Relative L2 was 0.08942 for the routed experts, 0.04267 for the n-gram table, 0.10476 for other Q4_0 weights and 0.01882 for the single Q6_K tensor. Samples from all 213 retained BF16 and 324 F32 tensors matched exactly. Generation quality against BF16 remains open. [Weight sampling script](check_quantized_rows.py)
 
+A published Q4_0 decoder is also available from bartowski at revision `beca70cfdea28322e3ed11e224848936fb0ccfc6`. Its 32,171,284,768-byte file has publisher SHA-256 `5e11353aa0d491b399c67f6a27faec40574f33d85c8c6359a3fe1951c541f196`. All measured Q4_0 rates below use the custom 34,525,932,960-byte artifact. Qualify the published file separately if used. [Published Q4_0 artifact](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/blob/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-Q4_0.gguf)
+
 ## Glowworm llama.cpp text baseline
 
 The pinned CUDA llama-bench loaded the custom file with GPU offload and flash attention. Each cell reports the mean of three trials. Prompt processing and generation were timed independently. The spread on longer prompt runs warrants repeating them alongside Antfly.
