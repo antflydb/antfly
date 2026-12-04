@@ -20,18 +20,20 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import conftest as harness
 import pytest
 import requests
 from helpers import wait_until
+from test_grep_indexed import grep_binary
 
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_engine", ["local", "lite"])
 def test_native_partial_review_search_correction_withdrawal(
-    storage_engine, pdf_ocr_e2e_server
+    tmp_path, storage_engine, pdf_ocr_e2e_server
 ):
 
     binary = harness.resolve_binary_path(
@@ -246,6 +248,70 @@ def test_native_partial_review_search_correction_withdrawal(
             assert after[1]["provenance"]["extraction_status"] == "failed_ocr"
             assert after[2]["text"] == before[2]["text"]
             assert wait_until(lambda: indexed("heliotrope"), timeout_s=30)
+            config = tmp_path / "grep.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "endpoint": server.api_url,
+                        "principals": ["user:test"],
+                        "tables": [
+                            {
+                                "name": "docs",
+                                "table": "docs",
+                                "fields": {
+                                    "uri": "original_url",
+                                    "path": "filename",
+                                    "revision": "version",
+                                    "permissions": "permissions",
+                                    "indexed_at": "indexed_at",
+                                    "metadata": "metadata",
+                                },
+                                "streams": [
+                                    {
+                                        "name": "extracted",
+                                        "artifact": artifact,
+                                        "index": "document_units_text",
+                                        "field": "text",
+                                        "purpose": "extraction",
+                                        "default": True,
+                                        "boundary": "unit",
+                                        "location_field": "provenance",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                )
+            )
+
+            if storage_engine == "local":
+                result = subprocess.run(
+                    [
+                        grep_binary(),
+                        "--no-config",
+                        "--table-config",
+                        str(config),
+                        "--json",
+                        "-F",
+                        "heliotrope",
+                    ],
+                    capture_output=True,
+                    timeout=30,
+                    text=True,
+                )
+                assert result.returncode == 2, (result.stdout, result.stderr)
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                matches = [event for event in events if event["type"] == "match"]
+                assert len(matches) == 1, events
+                assert (
+                    matches[0]["source"]["location"]["page_review"]["coverage"]
+                    == "partial"
+                )
+                assert (
+                    events[-1]["stats"]["scan_complete"]
+                    and not events[-1]["stats"]["coverage_complete"]
+                )
             g = submit(g, "amethyst")
             assert wait_until(
                 lambda: indexed("amethyst") and not indexed("heliotrope"), timeout_s=30
