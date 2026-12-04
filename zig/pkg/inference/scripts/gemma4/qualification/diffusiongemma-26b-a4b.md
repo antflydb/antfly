@@ -359,3 +359,9 @@ All five native runs below used the 11 prompt and 256 canvas IDs of the frozen T
 | Reference expert IDs and weights, packed experts | 227 | 0.027166 |
 
 A lower-index tie rule matches sampled CUDA expert sets on identical probabilities. Native activations introduce additional score differences. The end-to-end experiment leaves the native first-pass parity gate open.
+
+### Packed Metal and resident CUDA expert projections
+
+On the local M4 Max, combining each expert’s BF16 gate and up projections preserved the full 256 × 262,144 first-logit buffer bit for bit. Both SHA-256 digests were `f86ba4885f2f76d6558f644f44be09837d97371e137b783896cd6c783303da9e`. Both matched 112/256 Transformers CPU argmax positions with relative L2 0.283810.
+
+Glowworm’s GPU gather of expert activations also preserved the complete CUDA resident-BF16 first-logit buffer (SHA-256 `bfe8c93f61172f6338a51d3ed71597a558697b823ce6f8d75e16275ac04b7eaf`). Both paths matched 157/256 Transformers CUDA argmax positions at relative L2 0.271825. Two paired short request timings were 8.783 / 9.530 s and 8.508 / 10.531 s, grouped / ungrouped. Each emitted the same five IDs in two passes. These are loaded model test timings. The first 512-token resident-BF16 development CLI request returned `MemoryBudgetExceeded` during admission with the host file mapping and uploaded banks both charged.

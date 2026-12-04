@@ -1,0 +1,9 @@
+reference_backend,native_cache,output_position_one_based,source,rank,token_id,logit,probability
+metal_1_29,host,18,observed,1,236764,26.13935852,0.52880914
+metal_1_29,host,18,frozen,2,48835,26.02379990,0.47109932
+metal_1_29,device,44,observed,1,10750,22.19817734,0.48367150
+metal_1_29,device,44,frozen,2,78149,22.13549995,0.45428674
+cuda_single,host,18,observed,1,236764,25.97207451,0.50348486
+cuda_single,host,18,frozen,2,48835,25.95795631,0.49642651
+cuda_single,device,44,observed,1,10750,22.57005692,0.56895433
+cuda_single,device,44,frozen,2,78149,22.18880844,0.38860045
