@@ -432,7 +432,9 @@
     ],
     "nvcc_flags": [
       "--fmad=false",
-      "-std=c++17"
+      "-std=c++17",
+      "-Xcicc",
+      "--orig_src_path_name,pooled_key_selection.cu"
     ],
     "target": 75,
     "threads": 128,

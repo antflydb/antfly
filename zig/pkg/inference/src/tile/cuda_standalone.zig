@@ -163,7 +163,9 @@ pub const pooled_selection_entries = .{
     .cutoff = "antfly_pool_score_cutoff_radix256",
     .scatter = "antfly_top_block_tail_scatter_f16_block128",
 };
-pub const pooled_selection = nativeProfile("pooled_key_selection", "pooled_key_selection.ptx", "pooled_key_selection.cu", 75, pooled_selection_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
+// NVCC 13.0.88 hashes the absolute source path into CUB's internal device
+// symbols. Give its device compiler the same source identity in every checkout.
+pub const pooled_selection = nativeProfile("pooled_key_selection", "pooled_key_selection.ptx", "pooled_key_selection.cu", 75, pooled_selection_entries, &.{ "--fmad=false", "-std=c++17", "-Xcicc", "--orig_src_path_name,pooled_key_selection.cu" }).withThreads(128);
 // Legacy exported names adapt the existing shared RowReduce source ABI.
 pub const row_selection_stats_f32_entries = .{ .partials = "antfly_tile_whisper_logits_partials", .combine = "antfly_tile_whisper_logits_partials_combine", .wide_partials = "antfly_argmax_rows_f32_partials" };
 pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "row_selection_stats_f32.ptx", "row_selection_f32.cu", 75, row_selection_stats_f32_entries, &.{ "--fmad=false", "-std=c++17" });
