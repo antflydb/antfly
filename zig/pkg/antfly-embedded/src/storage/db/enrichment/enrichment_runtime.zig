@@ -32277,25 +32277,7 @@ fn buildDocumentUnitChunkPayloadAlloc(
             .trimmed_len = quality.trimmed_len,
             .non_whitespace_chars = quality.non_whitespace_chars,
         } else null,
-        .native_text_diagnostics = if (unit.native_text_diagnostics) |diagnostics| .{
-            .policy = @tagName(diagnostics.policy),
-            .extraction_complete = diagnostics.extraction_complete,
-            .semantic_coverage = @tagName(diagnostics.semantic_coverage),
-            .actual_text_replacements = diagnostics.actual_text_replacements,
-            .outside_page_runs = diagnostics.outside_page_runs,
-            .invisible_runs = diagnostics.invisible_runs,
-            .unaligned_runs = diagnostics.unaligned_runs,
-            .unsupported_ordering_runs = diagnostics.unsupported_ordering_runs,
-            .source_run_count = diagnostics.source_run_count,
-            .emitted_run_count = diagnostics.emitted_run_count,
-            .outside_page_spans = diagnostics.outside_page_spans,
-            .invisible_spans = diagnostics.invisible_spans,
-            .unpositioned_spans = diagnostics.unpositioned_spans,
-            .actual_text_incomplete = diagnostics.actual_text_incomplete,
-            .outline_fallback = diagnostics.outline_fallback,
-            .has_nontext_visual = diagnostics.has_nontext_visual,
-            .has_unrendered_annotations = diagnostics.has_unrendered_annotations,
-        } else null,
+        .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
         .ocr_used = unit.ocr_used,
         .ocr_attempted = unit.ocr_attempted,
         .ocr_render_dpi = unit.ocr_render_dpi,
@@ -32317,6 +32299,27 @@ fn buildDocumentUnitChunkPayloadAlloc(
     });
     try chunk_artifact_mod.appendTranscriptSpans(alloc, &obj, unit.transcript_spans, chunk);
     return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
+}
+
+test "document unit chunk publication preserves observed glyph mappings" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const bytes = try buildDocumentUnitChunkPayloadAlloc(a, "doc", "unit", "hash", "chunks", "units", "text", .{
+        .unit_id = @constCast("page-1"),
+        .unit_type = @constCast("page"),
+        .text = @constCast("text"),
+        .method = @constCast("pdf_text"),
+        .native_text_diagnostics = .{ .glyph_mappings = .{ .direct = 3, .fallback = 1 } },
+    }, .{ .chunk_id = 0, .text = @constCast("text") }, true, .{ .range_id = "r" });
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    const provenance = root.object.get("provenance").?.object;
+    for ([_]std.json.ObjectMap{ provenance, provenance.get("format_provenance").?.object }) |view| {
+        const counts = view.get("native_text_diagnostics").?.object.get("glyph_mappings").?.object;
+        try std.testing.expectEqual(@as(i64, 3), counts.get("direct").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), counts.get("fallback").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), counts.get("unresolved").?.integer);
+    }
 }
 
 const GraphAssetExpectation = union(enum) {

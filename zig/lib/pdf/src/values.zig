@@ -960,6 +960,7 @@ const Self = @This();
 pub const reader = struct {
     pub const TextExtractionPolicy = Self.TextExtractionPolicy;
     pub const NativeTextDiagnostics = Self.NativeTextDiagnostics;
+    pub const GlyphMappings = Self.GlyphMappings;
     pub const SemanticTextSpan = Self.SemanticTextSpan;
     pub const default_max_decoded_stream_bytes = Self.default_max_decoded_stream_bytes;
     pub const default_max_decode_working_set_bytes = Self.default_max_decode_working_set_bytes;
@@ -1093,7 +1094,14 @@ pub const TextExtractionPolicy = enum {
     visible,
 };
 
+pub const GlyphMappings = struct {
+    direct: usize = 0,
+    fallback: usize = 0,
+    unresolved: usize = 0,
+};
+
 pub const NativeTextDiagnostics = struct {
+    glyph_mappings: ?GlyphMappings = null,
     actual_text_incomplete: bool = false,
     actual_text_replacements: usize = 0,
     outside_page_runs: usize = 0,
