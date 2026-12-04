@@ -44,7 +44,7 @@ def thread_count(pid):
     return len(subprocess.check_output(["ps", "-M", "-p", str(pid)]).splitlines()) - 1
 
 
-def measure(server, args):
+def measure(server, args, report):
     pid = server.proc.pid
     memory = logical_process_reader(pid)
     fds = descriptor_reader(pid)
@@ -73,11 +73,6 @@ def measure(server, args):
             latencies.append(time.perf_counter() - start)
         return latencies
 
-    report = {
-        "active_clients": args.active,
-        "transaction_slots": args.slots,
-        "levels": [],
-    }
     report["before_connections"] = sample()
     with ExitStack() as clients, requests.Session() as http:
         active = [clients.enter_context(connect()) for _ in range(args.active)]
@@ -127,7 +122,6 @@ def measure(server, args):
     _wait_for_pool(server, connected_clients=0, transaction_slots_in_use=0)
     time.sleep(args.recovery_seconds)
     report["after_disconnect"] = sample()
-    return report
 
 
 def main():
@@ -155,12 +149,21 @@ def main():
             "max_transactions": args.slots,
         },
     )
+    report = {
+        "active_clients": args.active,
+        "transaction_slots": args.slots,
+        "levels": [],
+    }
     try:
-        report = measure(server, args)
-        print(json.dumps(report, indent=2))
+        measure(server, args, report)
         if "connection_failure" in report:
             raise SystemExit(1)
+    except Exception as exc:
+        report["error"] = str(exc)
+        report["server_exit_code"] = server.proc.poll()
+        raise
     finally:
+        print(json.dumps(report, indent=2))
         server.stop()
 
 
