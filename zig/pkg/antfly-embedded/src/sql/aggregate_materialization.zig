@@ -299,8 +299,9 @@ test "SQL native materialization recipe proves bound columns and null semantics"
             }
         }
         if (index == 10) {
-            const reuse = (try reuseFromBound(scratch, table, bound)) orelse return error.ExpectedReusableGroups;
-            try std.testing.expectEqualStrings("n", reuse.recipe.keys[0].path);
+            const reuse = try reuseFromBound(scratch, table, bound);
+            try std.testing.expect(reuse != null);
+            try std.testing.expectEqualStrings("n", reuse.?.recipe.keys[0].path);
             continue;
         }
         const recipe = try fromBound(scratch, table, bound);
