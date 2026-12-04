@@ -9303,7 +9303,7 @@ pub const AntflyApiHandler = struct {
         if (self.api_server.source.vtable.supports_sql_command_ownership) {
             native_controller = try native.controller(connection_id, identity);
             try self.api_server.ensureSqlCommandUpkeep();
-            try native_controller.?.enroll(ctx.allocator, parsed.value.database);
+            try native.enroll(ctx.allocator, native_controller.?, parsed.value.database);
         }
         var owner_buffer: [20]u8 = undefined;
         const owner = try std.fmt.bufPrint(&owner_buffer, "{d}", .{owner_node_id});
