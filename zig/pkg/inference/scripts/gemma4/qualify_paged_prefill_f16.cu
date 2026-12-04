@@ -37,8 +37,10 @@ CUresult launch(CUfunction f, unsigned grid, unsigned block, unsigned smem,
   return cuLaunchKernel(f, grid, 1, 1, block, 1, 1, smem, 0, params, nullptr);
 }
 int main(int argc, char **argv) {
-  if (argc != 3) {
-    std::fprintf(stderr, "usage: %s CONTROL.fatbin CANDIDATE.fatbin\n",
+  const bool two_pass = argc == 4 && !std::strcmp(argv[3], "--two-pass");
+  if (argc != 3 && !two_pass) {
+    std::fprintf(stderr,
+                 "usage: %s CONTROL.fatbin CANDIDATE.fatbin [--two-pass]\n",
                  argv[0]);
     return 5;
   }
@@ -57,6 +59,17 @@ int main(int argc, char **argv) {
       cuModuleGetFunction(&candidate, cand,
                           "antfly_paged_attention_f16_q2_f32"))
     return 6;
+  CUfunction scores_kernel, values_kernel;
+  float *weights = nullptr;
+  constexpr size_t scratch_bytes = 32U << 20;
+  if (two_pass) {
+    if (cuModuleGetFunction(&scores_kernel, cand,
+                            "antfly_paged_weights_f16_q2_f32") ||
+        cuModuleGetFunction(&values_kernel, cand,
+                            "antfly_paged_values_f16_q8_c128_f32"))
+      return 6;
+    CK(cudaMalloc(&weights, scratch_bytes));
+  }
   for (unsigned n : {17, 256, 1024})
     for (unsigned d : {256, 512})
       // Identity, mapped, sparse reversed, all missing, and queries preceding
@@ -101,21 +114,37 @@ int main(int argc, char **argv) {
         CK(cudaMemcpy(kg, k.data(), nk * 2, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(vg, v.data(), nk * 2, cudaMemcpyHostToDevice));
 
-#define ARGS(dst, src)                                                         \
+#define ARGS(dst, src, count, pos)                                             \
   dst, src, (unsigned char *)kg, (unsigned char *)vg,                          \
-      (layout == 0 ? nullptr : tab), nullptr, nullptr, 1, n, kvn, h, kvh, d,   \
-      query_origin, kv_origin, window, kvn + kv_origin, 0, 0, kvh * d * 2,     \
+      (layout == 0 ? nullptr : tab), nullptr, nullptr, 1, count, kvn, h, kvh,  \
+      d, pos, kv_origin, window, kvn + kv_origin, 0, 0, kvh * d * 2,           \
       kvh * d * 2, kvh * d * 2, (unsigned)blocks.size(), 32, 2, 2, capacity,   \
       nullptr
 
-        for (unsigned mode = 0; mode < 2; ++mode) {
+        for (unsigned mode = 0; mode < (two_pass ? 3u : 2u); ++mode) {
           CK(cudaMemset(out, 255, nq * 4));
-          if (mode) {
+          if (mode == 2) {
+            const size_t scratch_rows =
+                scratch_bytes / (h * (kvn + 1) * sizeof(float));
+            for (unsigned offset = 0; offset < n;) {
+              unsigned count = std::min<size_t>(n - offset, scratch_rows);
+              const size_t index = size_t(offset) * h * d;
+              if (launch(scores_kernel, ((count + 1) / 2) * h, 128, 0,
+                         ARGS(weights, qg + index, count,
+                              query_origin + offset)) != CUDA_SUCCESS ||
+                  launch(values_kernel, ((count + 7) / 8) * h * (d / 128), 64,
+                         0,
+                         ARGS(out + index, weights, count,
+                              query_origin + offset)) != CUDA_SUCCESS)
+                return 7;
+              offset += count;
+            }
+          } else if (mode) {
             if (launch(candidate, ((n + 1) / 2) * h, 256, kvn * 8,
-                       ARGS(out, qg)) != CUDA_SUCCESS)
+                       ARGS(out, qg, n, query_origin)) != CUDA_SUCCESS)
               return 7;
-          } else if (launch(fn, n * h, d, kvn * 4, ARGS(out, qg)) !=
-                     CUDA_SUCCESS)
+          } else if (launch(fn, n * h, d, kvn * 4,
+                            ARGS(out, qg, n, query_origin)) != CUDA_SUCCESS)
             return 7;
 
           CK(cudaMemcpy(b.data(), out, nq * 4, cudaMemcpyDeviceToHost));
@@ -185,4 +214,6 @@ int main(int argc, char **argv) {
         CK(cudaFree(kg));
         CK(cudaFree(vg));
       }
+  if (weights)
+    CK(cudaFree(weights));
 }

@@ -1074,6 +1074,8 @@ fn fastGqaPrefillEligible(profile: GqaPrefillProfile, batch: usize, q_seq_len: u
 /// remain at their existing launchers. Nothing retains this request after launch.
 pub const GqaAttentionRequest = struct {
     const Wire = launch_abi.ArgumentsFor("PAGED_ATTENTION");
+    /// Transient probability rows borrowed for this paged prefill launch.
+    prefill_weight_scratch: buffer_mod.DeviceBuffer = .{},
     dst: buffer_mod.DeviceBuffer,
     q: buffer_mod.DeviceBuffer,
     k: buffer_mod.DeviceBuffer,
@@ -2715,6 +2717,8 @@ pub const KernelModule = struct {
     gqa_attention_decode_score_prework_tiled64_hd256_f32: driver_mod.CUfunction = null,
     paged_score_f16_hd256_warp_per_key: driver_mod.CUfunction = null,
     paged_attention_f16_q2_f32: driver_mod.CUfunction = null,
+    paged_weights_f16_q2_f32: driver_mod.CUfunction = null,
+    paged_values_f16_q8_c128_f32: driver_mod.CUfunction = null,
     paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
@@ -3029,7 +3033,7 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "rms_norm_triple_f32_register_2816") or
             std.mem.eql(u8, field, "parallel_ffn_post_residual_f32_register_2816") or
             std.mem.eql(u8, field, "top8_f32_warp_128")) return "antfly_" ++ field;
-        if (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
+        if ((std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32")) or std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
@@ -3198,7 +3202,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
-        if (comptime std.mem.eql(u8, field, "paged_attention_f16_q2_f32")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
+        if (comptime (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
@@ -10181,6 +10185,23 @@ pub const KernelModule = struct {
         return true;
     }
 
+    fn pairedF16PrefillLayout(ctx: *const context_mod.CudaContext, r: *const GqaAttentionRequest) bool {
+        return ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
+            r.batch == 1 and r.q_seq_len >= 16 and r.kv_seq_len != 0 and r.kv_seq_len <= 4096 and
+            r.num_heads == 16 and ((r.num_kv_heads == 8 and r.head_dim == 256) or
+            ((r.num_kv_heads == 8 or r.num_kv_heads == 2) and r.head_dim == 512)) and
+            r.format == 2 and r.value_format == 2 and r.key_row_bytes == 2 * r.num_kv_heads * r.head_dim and
+            r.base_key_row_bytes == r.key_row_bytes and r.value_row_bytes == r.key_row_bytes and
+            r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0;
+    }
+
+    pub fn pagedPrefillWeightScratchBytes(self: *const KernelModule, ctx: *const context_mod.CudaContext, r: *const GqaAttentionRequest) usize {
+        if (self.gqa_prefill_profile != .automatic or self.paged_weights_f16_q2_f32 == null or
+            self.paged_values_f16_q8_c128_f32 == null or !pairedF16PrefillLayout(ctx, r) or
+            r.q_seq_len < 128 or r.q_seq_len > 4096) return 0;
+        return @min(32 * 1024 * 1024, r.q_seq_len * r.num_heads * (r.kv_seq_len + 1) * @sizeOf(f32));
+    }
+
     pub fn launchGqaAttentionDecodeTurboquantF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -10458,16 +10479,30 @@ pub const KernelModule = struct {
         var shared_bytes: c_uint = 0;
         // The SM121 A4B F16 prefill partitions independent keys across warps
         // while preserving the baseline dot tree and value accumulation order.
-        if (function == fallback_function and prefill_profile == .automatic and
-            ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
-            r.batch == 1 and r.q_seq_len >= 16 and r.kv_seq_len != 0 and r.kv_seq_len <= 4096 and
-            r.num_heads == 16 and ((r.num_kv_heads == 8 and r.head_dim == 256) or
-            ((r.num_kv_heads == 8 or r.num_kv_heads == 2) and r.head_dim == 512)) and
-            r.format == 2 and r.value_format == 2 and r.key_row_bytes == 2 * r.num_kv_heads * r.head_dim and
-            r.base_key_row_bytes == r.key_row_bytes and r.value_row_bytes == r.key_row_bytes and
-            r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0)
-        {
+        if (function == fallback_function and prefill_profile == .automatic and pairedF16PrefillLayout(ctx, r)) {
             shared_bytes = try toU32(r.kv_seq_len * @sizeOf(f32));
+            const scratch_bytes = self.pagedPrefillWeightScratchBytes(ctx, r);
+            if (scratch_bytes != 0 and r.prefill_weight_scratch.ptr != 0 and r.prefill_weight_scratch.len >= scratch_bytes) {
+                const row_bytes = r.num_heads * (r.kv_seq_len + 1) * @sizeOf(f32);
+                const capacity = scratch_bytes / row_bytes;
+                var offset: usize = 0;
+                while (offset < r.q_seq_len) {
+                    const rows = @min(capacity, r.q_seq_len - offset);
+                    const byte_offset = offset * r.num_heads * r.head_dim * @sizeOf(f32);
+                    arguments.q_seq_len = try toU32(rows);
+                    arguments.query_position_offset = try toU32(r.query_position_offset + offset);
+                    arguments.q = r.q.ptr + byte_offset;
+                    arguments.dst = r.prefill_weight_scratch.ptr;
+                    try ctx.launchKernel(self.paged_weights_f16_q2_f32.?, try toU32(((rows + 1) / 2) * r.num_heads), 1, 1, 128, 1, 1, 0, ctx.stream, &params, null);
+                    ctx.noteKernelLaunch();
+                    arguments.q = r.prefill_weight_scratch.ptr;
+                    arguments.dst = r.dst.ptr + byte_offset;
+                    try ctx.launchKernel(self.paged_values_f16_q8_c128_f32.?, try toU32(((rows + 7) / 8) * r.num_heads * (r.head_dim / 128)), 1, 1, 64, 1, 1, 0, ctx.stream, &params, null);
+                    ctx.noteKernelLaunch();
+                    offset += rows;
+                }
+                return .{ .kind = .prefill_fast, .splitk_online_fallback = splitk_online_fallback };
+            }
             if (r.q_seq_len >= 128 and r.kv_seq_len >= 2048) {
                 if (self.paged_attention_f16_q2_f32) |paired| {
                     const pairs = try std.math.divCeil(usize, r.q_seq_len, 2);

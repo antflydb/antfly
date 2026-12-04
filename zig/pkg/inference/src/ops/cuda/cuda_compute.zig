@@ -35368,7 +35368,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
             return output.intoTensor();
         };
     }
-    const launch_result = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &.{
+    var prefill_or_decode: kernels_mod.GqaAttentionRequest = .{
         .dst = output.buffer,
         .q = q_tensor.buffer,
         .k = layer.k,
@@ -35397,7 +35397,20 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         .value_format = layer.value_format,
         .physical_token_capacity = layer.capacity_tokens,
         .decode_scalars = decode_scalars,
-    });
+    };
+    var weight_scratch: buffer_mod.DeviceBuffer = .{};
+    defer if (weight_scratch.ptr != 0) releaseDeviceBuffer(self, &weight_scratch);
+    if (self.execution_scope == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active) {
+        const bytes = self.kernels.pagedPrefillWeightScratchBytes(&self.ctx, &prefill_or_decode);
+        if (bytes != 0) {
+            weight_scratch = allocDeviceBufferOrdinaryWithPolicy(self, bytes, .optional) catch |err| switch (err) {
+                error.CudaMemoryLimitExceeded, error.ResourceLimitExceeded => .{},
+                else => return err,
+            };
+            prefill_or_decode.prefill_weight_scratch = weight_scratch;
+        }
+    }
+    const launch_result = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &prefill_or_decode);
     const launch_kind = launch_result.kind;
     if (launch_result.splitk_online_fallback) |fallback| {
         noteGqaSplitkOnlineDecodeStats(&self.stats, fallback, head_dim);

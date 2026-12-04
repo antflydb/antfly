@@ -2553,7 +2553,13 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_values_ordered(float *dst, const
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+template <bool StoreWeights>
+static __device__ __forceinline__ void paged_attention_f16_query_pair(
+    float *dst, const float *q, const unsigned char *k, const unsigned char *v, const unsigned *block_table,
+    unsigned q_seq_len, unsigned kv_seq_len, unsigned num_heads, unsigned num_kv_heads, unsigned head_dim,
+    unsigned query_position_offset, unsigned kv_position_offset, unsigned sliding_window,
+    unsigned key_row_bytes, unsigned value_row_bytes, unsigned block_count, unsigned page_size_tokens,
+    unsigned physical_token_capacity) {
     constexpr unsigned query_tile = 2;
     constexpr float masked_score = -3.402823466e38f;
     const unsigned head = blockIdx.x % num_heads;
@@ -2578,7 +2584,10 @@ extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_A
             queries[row][k] = k * 32 < head_dim ? q[base + k * 32 + lane] : 0;
     }
     // Each warp reuses one key across the two query rows. Preserve the original dot-product reduction tree.
-    extern __shared__ float scores[];
+    extern __shared__ float local_scores[];
+    float *scores =
+        StoreWeights ? dst + ((size_t)first_query * num_heads + head) * (kv_seq_len + 1) : local_scores;
+    const unsigned stride = StoreWeights ? num_heads * (kv_seq_len + 1) : kv_seq_len;
     __shared__ float maxima[query_tile][32];
     float warp_max[query_tile];
     for (unsigned row = 0; row < query_tile; ++row)
@@ -2618,7 +2627,7 @@ extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_A
                 value *= rsqrtf((float)head_dim);
             }
             if (!lane) {
-                scores[row * kv_seq_len + ki] = value;
+                scores[row * stride + ki] = value;
                 warp_max[row] = fmaxf(warp_max[row], value);
             }
         }
@@ -2636,8 +2645,8 @@ extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_A
         for (unsigned w = 0; w < warps; ++w)
             maximum = fmaxf(maximum, maxima[row][w]);
         for (unsigned ki = begin[row] + threadIdx.x; ki < end[row]; ki += blockDim.x) {
-            float x = scores[row * kv_seq_len + ki];
-            scores[row * kv_seq_len + ki] = x > masked_score * .5f ? expf(x - maximum) : 0;
+            float x = scores[row * stride + ki];
+            scores[row * stride + ki] = x > masked_score * .5f ? expf(x - maximum) : 0;
         }
     }
     __syncthreads();
@@ -2647,9 +2656,14 @@ extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_A
         unsigned row = threadIdx.x;
         float sum = 0;
         for (unsigned k = begin[row]; k < end[row]; ++k)
-            sum += scores[row * kv_seq_len + k];
-        denominators[row] = sum;
+            sum += scores[row * stride + k];
+        if constexpr (StoreWeights)
+            scores[row * stride + kv_seq_len] = sum;
+        else
+            denominators[row] = sum;
     }
+    if constexpr (StoreWeights)
+        return;
     __syncthreads();
     for (unsigned column = 2 * threadIdx.x; column < head_dim; column += 2 * blockDim.x) {
         float2 acc[query_tile] = {};
@@ -2669,7 +2683,7 @@ extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_A
 #pragma unroll
                 for (unsigned row = 0; row < query_tile; ++row)
                     if (first_query + row < q_seq_len && base + j >= begin[row] && base + j < end[row]) {
-                        const float prob = scores[row * kv_seq_len + base + j];
+                        const float prob = scores[row * stride + base + j];
                         acc[row].x = __fmaf_rn(value.x, prob, acc[row].x);
                         acc[row].y = __fmaf_rn(value.y, prob, acc[row].y);
                     }
@@ -2683,6 +2697,101 @@ extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_A
         }
     }
 }
+
+extern "C" __global__ void antfly_paged_attention_f16_q2_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    paged_attention_f16_query_pair<false>(dst, q, k, v, block_table, q_seq_len, kv_seq_len, num_heads,
+                                          num_kv_heads, head_dim, query_position_offset, kv_position_offset,
+                                          sliding_window, key_row_bytes, value_row_bytes, block_count,
+                                          page_size_tokens, physical_token_capacity);
+}
+
+extern "C" __global__ void antfly_paged_weights_f16_q2_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    paged_attention_f16_query_pair<true>(dst, q, k, v, block_table, q_seq_len, kv_seq_len, num_heads,
+                                         num_kv_heads, head_dim, query_position_offset, kv_position_offset,
+                                         sliding_window, key_row_bytes, value_row_bytes, block_count,
+                                         page_size_tokens, physical_token_capacity);
+}
+
+extern "C" __global__ void antfly_paged_values_f16_q8_c128_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    const unsigned tiles = head_dim / 128;
+    const unsigned column = blockIdx.x % tiles * 128 + 2 * threadIdx.x;
+    const unsigned head = blockIdx.x / tiles % num_heads;
+    const unsigned first = blockIdx.x / tiles / num_heads * 8;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const unsigned lane = threadIdx.x % 32;
+    unsigned begin[8], end[8];
+    float2 acc[8] = {};
+#pragma unroll
+    for (unsigned r = 0; r < 8; ++r) {
+        unsigned lo = 0, hi = 0;
+        const unsigned pos = query_position_offset + first + r;
+        if (first + r < q_seq_len && pos >= kv_position_offset) {
+            ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, pos, kv_seq_len, kv_position_offset, sliding_window, lo,
+                                     hi)
+        }
+        begin[r] = lo;
+        end[r] = hi;
+    }
+    const unsigned stop = end[min(7u, q_seq_len - first - 1)];
+    for (unsigned base = begin[0]; base < stop; base += 32) {
+        const unsigned key = base + lane;
+        const unsigned physical = key < stop
+                                      ? termite_tq_physical_token(key, block_table, block_count,
+                                                                  page_size_tokens, physical_token_capacity)
+                                      : ~0u;
+        float local[8];
+#pragma unroll
+        for (unsigned r = 0; r < 8; ++r) {
+            const size_t row = (size_t)(first + r) * num_heads + head;
+            local[r] = key >= begin[r] && key < end[r] ? q[row * (kv_seq_len + 1) + key] : 0;
+        }
+        if (first + 7 < q_seq_len && base >= begin[7] && base + 32 <= end[0]) {
+            for (unsigned t = 0; t < 32; ++t) {
+                const unsigned row = __shfl_sync(~0u, physical, t);
+                if (row == ~0u)
+                    continue;
+                const float2 x =
+                    __half22float2(*(const half2 *)(((const half *)(v + (size_t)row * value_row_bytes)) +
+                                                    kv_head * head_dim + column));
+#pragma unroll
+                for (unsigned r = 0; r < 8; ++r) {
+                    const float w = __shfl_sync(~0u, local[r], t);
+                    {
+                        acc[r].x = __fmaf_rn(w, x.x, acc[r].x);
+                        acc[r].y = __fmaf_rn(w, x.y, acc[r].y);
+                    }
+                }
+            }
+        } else {
+            for (unsigned t = 0; t < min(32u, stop - base); ++t) {
+                const unsigned row = __shfl_sync(~0u, physical, t);
+                if (row == ~0u)
+                    continue;
+                const float2 x =
+                    __half22float2(*(const half2 *)(((const half *)(v + (size_t)row * value_row_bytes)) +
+                                                    kv_head * head_dim + column));
+#pragma unroll
+                for (unsigned r = 0; r < 8; ++r) {
+                    const float w = __shfl_sync(~0u, local[r], t);
+                    if (base + t >= begin[r] && base + t < end[r]) {
+                        acc[r].x = __fmaf_rn(w, x.x, acc[r].x);
+                        acc[r].y = __fmaf_rn(w, x.y, acc[r].y);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < 8; ++r) {
+        if (first + r >= q_seq_len)
+            break;
+        const size_t row = (size_t)(first + r) * num_heads + head;
+        const float denom = q[row * (kv_seq_len + 1) + kv_seq_len];
+        dst[row * head_dim + column] = denom > 0 ? acc[r].x / denom : 0;
+        dst[row * head_dim + column + 1] = denom > 0 ? acc[r].y / denom : 0;
+    }
+}
+
 #endif
 // tile-codegen:end attention.direct.36 family
 
