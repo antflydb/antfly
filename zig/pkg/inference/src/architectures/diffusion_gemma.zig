@@ -280,6 +280,56 @@ pub const RoutedExperts = struct {
     }
 };
 
+// BF16 routing logits often tie at the eighth expert. The pinned reference
+// partitions descending probabilities around rank seven, then sorts the first
+// seven entries. A stable low-index tie break chooses different expert weights.
+fn partitionTopEight(probabilities: *const [128]f32) [8]u32 {
+    var indices: [128]u32 = undefined;
+    for (&indices, 0..) |*id, i| id.* = @intCast(i);
+    var begin: usize = 0;
+    var end: usize = indices.len;
+    while (end - begin > 3) {
+        const a = begin + 1;
+        const b = begin + (end - begin) / 2;
+        const c = end - 1;
+        const x = probabilities[indices[a]];
+        const y = probabilities[indices[b]];
+        const z = probabilities[indices[c]];
+        const median = if (x > y)
+            (if (y > z) b else if (x > z) c else a)
+        else
+            (if (x > z) a else if (y > z) c else b);
+        std.mem.swap(u32, &indices[begin], &indices[median]);
+        const pivot = probabilities[indices[begin]];
+        var left = begin + 1;
+        var right = end;
+        while (true) {
+            while (probabilities[indices[left]] > pivot) left += 1;
+            right -= 1;
+            while (probabilities[indices[right]] < pivot) right -= 1;
+            if (left >= right) break;
+            std.mem.swap(u32, &indices[left], &indices[right]);
+            left += 1;
+        }
+        if (left <= 7) begin = left else end = left;
+    }
+    const Sort = struct {
+        fn greater(scores: *const [128]f32, a: u32, b: u32) bool {
+            return scores[a] > scores[b];
+        }
+    };
+    std.sort.insertion(u32, indices[begin..end], probabilities, Sort.greater);
+    std.sort.insertion(u32, indices[0..7], probabilities, Sort.greater);
+    return indices[0..8].*;
+}
+
+test "partition top eight preserves pinned BF16 expert ties" {
+    var scores: [128]f32 = @splat(1);
+    try std.testing.expectEqual([8]u32{ 84, 87, 86, 85, 82, 81, 88, 83 }, partitionTopEight(&scores));
+    for (&scores, 0..) |*score, i| score.* = @floatFromInt((13 * i + 57) % 7);
+    try std.testing.expectEqual([8]u32{ 107, 72, 37, 30, 23, 16, 121, 79 }, partitionTopEight(&scores));
+}
+
 pub const LayerFeedForward = struct {
     pub const Side = enum { encoder, decoder };
     attention_norm: CT,
@@ -397,7 +447,28 @@ pub const LayerFeedForward = struct {
         if (shape[0] <= 0 or shape[1] != self.experts) return error.InvalidShape;
         const rows: usize = @intCast(shape[0]);
         const allocator = self.allocator;
-        const routes = (try cb.moeSelectRoutes(self.layer, logits, rows, self.experts, self.top_k, 1, allocator)) orelse fallback: {
+        const routes = if (self.experts == 128 and self.top_k == 8) selected: {
+            const probs = try cb.primSoftmax(logits, self.experts);
+            defer cb.free(probs);
+            const host = try cb.toFloat32(probs, allocator);
+            defer allocator.free(host);
+            const count = try std.math.mul(usize, rows, self.top_k);
+            const ids = try allocator.alloc(u32, count);
+            errdefer allocator.free(ids);
+            const weights = try allocator.alloc(f32, count);
+            errdefer allocator.free(weights);
+            for (0..rows) |row| {
+                const scores = host[row * 128 ..][0..128];
+                for (scores) |score| if (!std.math.isFinite(score)) return error.InvalidMoeConfig;
+                const chosen = partitionTopEight(scores);
+                @memcpy(ids[row * 8 ..][0..8], &chosen);
+                var total: f32 = 0;
+                for (chosen) |id| total += scores[id];
+                if (total <= 0) return error.InvalidMoeConfig;
+                for (chosen, weights[row * 8 ..][0..8]) |id, *weight| weight.* = scores[id] / total;
+            }
+            break :selected ops.MoeRouteSelection{ .expert_ids = ids, .route_weights = weights, .rows = rows, .top_k = self.top_k };
+        } else (try cb.moeSelectRoutes(self.layer, logits, rows, self.experts, self.top_k, 1, allocator)) orelse fallback: {
             const data = try cb.toFloat32(logits, allocator);
             defer allocator.free(data);
             const count = try std.math.mul(usize, rows, self.top_k);
@@ -444,6 +515,7 @@ pub const LayerFeedForward = struct {
 };
 
 pub const DecoderAttentionWeights = struct {
+    allocator: std.mem.Allocator,
     q: CT,
     k: CT,
     v: ?CT,
@@ -485,7 +557,7 @@ pub const DecoderAttentionWeights = struct {
         const q_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{layer}), &.{dim});
         errdefer cb.free(q_norm);
         const k_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{layer}), &.{dim});
-        return .{ .q = q, .k = k, .v = v, .q_norm = q_norm, .k_norm = k_norm, .output = output, .hidden_size = width, .heads = heads, .kv_heads = kv_heads, .dim = dim, .rotary_dim = rotary_dim, .sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0, .theta = config.layerRopeEffectiveTheta(layer), .epsilon = config.norm_eps };
+        return .{ .allocator = allocator, .q = q, .k = k, .v = v, .q_norm = q_norm, .k_norm = k_norm, .output = output, .hidden_size = width, .heads = heads, .kv_heads = kv_heads, .dim = dim, .rotary_dim = rotary_dim, .sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0, .theta = config.layerRopeEffectiveTheta(layer), .epsilon = config.norm_eps };
     }
 
     pub fn deinit(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend) void {
@@ -503,9 +575,54 @@ pub const DecoderAttentionWeights = struct {
         defer cb.free(lanes);
         const scaled = try publishBf16(cb, try cb.rmsNorm(lanes, norm, self.dim, self.epsilon));
         defer cb.free(scaled);
-        const flat = try cb.primReshape(scaled, &.{ @intCast(rows), @intCast(width) });
-        defer cb.free(flat);
-        return publishBf16(cb, try cb.rope(flat, rows, self.dim, self.rotary_dim, self.theta, 1, offset, false));
+        // The reference stores cos/sin, each product, and the sum in BF16.
+        // Global attention pairs the two physical head halves even when
+        // only their leading quarter uses nonzero frequencies.
+        const half = self.dim / 2;
+        const table_size = try std.math.mul(usize, rows, self.dim);
+        const cos = try self.allocator.alloc(f32, table_size);
+        defer self.allocator.free(cos);
+        const sin = try self.allocator.alloc(f32, table_size);
+        defer self.allocator.free(sin);
+        const round = @import("antfly_tile").fexpr.roundBf16Value;
+        for (0..half) |lane| {
+            const inv_freq: f32 = if (lane < self.rotary_dim / 2)
+                1 / std.math.pow(f32, self.theta, @as(f32, @floatFromInt(2 * lane)) / @as(f32, @floatFromInt(self.rotary_dim)))
+            else
+                0;
+            for (0..rows) |row| {
+                const angle = @as(f32, @floatFromInt(try std.math.add(usize, offset, row))) * inv_freq;
+                const lo = row * self.dim + lane;
+                cos[lo] = round(@cos(angle));
+                cos[lo + half] = cos[lo];
+                sin[lo + half] = round(@sin(angle));
+                sin[lo] = -sin[lo + half];
+            }
+        }
+        const table_shape = [_]i64{ @intCast(rows), self.dim };
+        const shape = [_]i64{ @intCast(rows), @intCast(heads), self.dim };
+        const lower = try cb.sliceLastDim(scaled, 0, half);
+        defer cb.free(lower);
+        const upper = try cb.sliceLastDim(scaled, half, self.dim);
+        defer cb.free(upper);
+        const swapped = try cb.concat(upper, lower, rows * heads, half, half);
+        defer cb.free(swapped);
+        var products: [2]CT = undefined;
+        var count: usize = 0;
+        defer for (products[0..count]) |t| cb.free(t);
+        for ([_][]const f32{ cos, sin }, [_]CT{ scaled, swapped }) |table, input_lanes| {
+            const coefficients = try cb.fromFloat32Shape(table, &.{ @intCast(rows), @intCast(self.dim) });
+            defer cb.free(coefficients);
+            const repeated = try cb.primBroadcastInDim(coefficients, &shape, &.{ 0, 2 }, &table_shape);
+            defer cb.free(repeated);
+            const values = try cb.primReshape(input_lanes, &shape);
+            defer cb.free(values);
+            products[count] = try publishBf16(cb, try cb.multiply(values, repeated));
+            count += 1;
+        }
+        const output = try publishBf16(cb, try cb.add(products[0], products[1]));
+        defer cb.free(output);
+        return cb.primReshape(output, &.{ @intCast(rows), @intCast(width) });
     }
 
     /// Positions start at the absolute encoder length, including when a
