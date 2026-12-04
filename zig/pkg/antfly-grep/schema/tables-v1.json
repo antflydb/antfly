@@ -54,6 +54,11 @@
             "type": "string",
             "default": "grep"
           },
+          "expected_source_revision": {
+            "type": "string",
+            "minLength": 1,
+            "description": "For record streams, require each selected, authorized row to have this exact fields.revision in the search snapshot. A mismatch makes the scan incomplete."
+          },
           "scan_only": {
             "type": "boolean",
             "default": false,

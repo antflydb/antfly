@@ -376,6 +376,9 @@ components:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
         quality:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
+        recovery_model:
+          type: string
+          description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     DocumentExtractionReaderConfig:
       type: object
       required: [provider]

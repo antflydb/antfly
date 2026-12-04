@@ -45622,6 +45622,11 @@ components:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
         quality:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
+        recovery_model:
+          type: string
+          description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires
+            a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
+            the primary endpoint and effective request settings. Part of the extraction recipe.
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
@@ -59949,6 +59954,12 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space:
+          type: string
+          enum:
+            - unknown
+            - image_pixels_top_left
+          description: Coordinate convention reported by the reader for this region of the supplied image.
     InferenceDocumentTableCell:
       type: object
       required:

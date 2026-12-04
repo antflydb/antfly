@@ -89,7 +89,10 @@ pub const Document = struct {
     }
 };
 pub fn allowed(value: std.json.Value, principals: []const []const u8) bool {
-    const permissions = field(value, "permissions") orelse return false;
+    return allowedPermissions(field(value, "permissions"), principals);
+}
+pub fn allowedPermissions(mapped: ?std.json.Value, principals: []const []const u8) bool {
+    const permissions = mapped orelse return false;
     if (field(permissions, "public")) |public| if (public == .bool and public.bool) return true;
     const readers = field(permissions, "readers") orelse return false;
     if (readers != .array) return false;
