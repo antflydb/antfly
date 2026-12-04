@@ -289,7 +289,8 @@ pub const Class = struct {
             try attrs.put(alloc, "relreplident", .{ .string = try alloc.dupe(u8, item.replica_identity) });
             output.* = .{ .id = try std.fmt.allocPrint(alloc, "{d:0>10}", .{item.oid}), .version = 1, .value = .{ .object = attrs } };
         }
-        return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null };
+        const after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
@@ -375,7 +376,8 @@ pub const PrimaryIndex = struct {
                 truth,                                  Datum.typedArray(&key_array),
             });
         }
-        return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null };
+        const after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
@@ -475,7 +477,8 @@ pub const Attribute = struct {
             .version = 1,
             .value = .{ .object = try item.attrs(alloc) },
         };
-        return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null };
+        const after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
@@ -644,7 +647,8 @@ fn namespacePage(a: std.mem.Allocator, items: []const Namespace, start: usize, l
         try value.put(scratch, "nspname", .{ .string = try scratch.dupe(u8, item.name) });
         entry.* = .{ .id = try std.fmt.allocPrint(scratch, "{d:0>10}", .{item.oid}), .version = 1, .value = .{ .object = value } };
     }
-    return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(scratch, "{d}", .{end}) else null };
+    const after = if (end < items.len) try std.fmt.allocPrint(scratch, "{d}", .{end}) else null;
+    return .{ .rows = rows, .owned_arena = arena, .after = after };
 }
 
 pub fn scanNamespaces(a: std.mem.Allocator, request: catalog.Scan, items: []const Namespace) !catalog.Page {
@@ -782,7 +786,8 @@ pub const Type = struct {
         const end = @min(items.len, start +| limit);
         const rows = try owned.alloc(catalog.Row, end - start);
         for (items[start..end], rows) |item, *out| out.* = try row(owned, item);
-        return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(owned, "{d}", .{end}) else null };
+        const after = if (end < items.len) try std.fmt.allocPrint(owned, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
@@ -890,6 +895,13 @@ pub fn open(a: std.mem.Allocator, request: catalog.Scan) !catalog.Cursor {
     const cursor = try a.create(Cursor);
     cursor.* = .{ .alloc = a, .index = index };
     return .{ .ptr = cursor, .next = Cursor.next, .close = Cursor.close, .estimated_rows = types.len - index };
+}
+
+test "pgwire catalog page owns its continuation allocation" {
+    // A zero-row page makes the continuation the arena's first allocation.
+    var page = try Type.page(std.testing.allocator, &types, 0, 0);
+    defer page.deinit();
+    try std.testing.expectEqualStrings("0", page.after.?);
 }
 
 test "pgwire pg_type reflects the scalar and array wire OIDs" {
