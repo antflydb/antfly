@@ -14034,10 +14034,12 @@ pub const Reader = struct {
         return (try self.resolvedNumericObjectValue(width_obj)) orelse 1000;
     }
 
+    const max_cid_cmap_bytes = 8 * 1024 * 1024;
+
     fn parseCidEncodingAlloc(self: *const Reader, encoding_obj: *const syntax.Object) !CidEncoding {
         var guard = TraversalGuard{};
         defer guard.deinit(self.alloc);
-        var remaining: usize = @min(self.decode_limits.max_working_set_bytes, 8 * 1024 * 1024);
+        var remaining: usize = @min(self.decode_limits.max_working_set_bytes, max_cid_cmap_bytes);
         return self.parseCidEncodingChain(encoding_obj, &guard, &remaining);
     }
 
@@ -14054,13 +14056,21 @@ pub const Reader = struct {
         errdefer result.deinit(self.alloc);
         var base_object: ?syntax.Object = null;
         defer if (base_object) |*base| base.deinit(self.alloc);
+        var resolved_name: ?syntax.Object = null;
+        defer if (resolved_name) |*name| name.deinit(self.alloc);
         var base_name: ?[]const u8 = null;
         if (encoding_obj.get("UseCMap")) |raw| {
             if (guard.nodes >= 8) return error.PdfDecodeWorkingSetTooLarge;
             try guard.enter(self.alloc, raw, error.InvalidPdf);
             base_object = try self.resolveValue(raw);
             const base = &base_object.?;
-            base_name = base.asName() orelse if (base.get("CMapName")) |name| name.asName() else null;
+            base_name = base.asName();
+            if (base.get("CMapName")) |name| {
+                if (name.* == .obj_ref) {
+                    resolved_name = try self.resolveValue(name);
+                    base_name = resolved_name.?.asName();
+                } else base_name = name.asName();
+            }
             var parsed = try self.parseCidEncodingChain(base, guard, remaining);
             errdefer parsed.deinit(self.alloc);
             if (base.* == .stream) {
@@ -14075,9 +14085,10 @@ pub const Reader = struct {
             if (wmode != 0 and wmode != 1) return error.InvalidPdf;
             result.vertical = wmode == 1;
         }
-        if (remaining.* == 0) return error.PdfDecodeWorkingSetTooLarge;
+        // Only final CMap bytes consume the chain allowance. Intermediate
+        // filter output still obeys the original per-stream ceiling.
         const decoded = try self.readDecodedStreamDataWithLimitsAndFinalLimit(encoding_obj, .{
-            .max_decoded_stream_bytes = @min(self.decode_limits.max_decoded_stream_bytes, remaining.*),
+            .max_decoded_stream_bytes = @min(self.decode_limits.max_decoded_stream_bytes, max_cid_cmap_bytes),
             .max_working_set_bytes = self.decode_limits.max_working_set_bytes,
         }, remaining.*);
         defer self.alloc.free(decoded);
@@ -40140,6 +40151,39 @@ test "embedded CID base inherits widths and vertical mode and permits a child ma
     var cycle = try reader.readIndirectObject(.{ .id = 4, .gen = 0 });
     defer cycle.deinit(alloc);
     try std.testing.expectError(error.InvalidPdf, reader.parseCidEncodingAlloc(&cycle));
+}
+
+test "embedded CID base names resolve indirect values and charge final filter output" {
+    const alloc = std.testing.allocator;
+    const parent = "1 begincidchar <41> 7 endcidchar";
+    const child = "/Base usecmap";
+    const base_obj = try std.fmt.allocPrint(alloc, "2 0 obj\n<< /Length {d} /CMapName 3 0 R >>\nstream\n{s}\nendstream\nendobj\n", .{ parent.len, parent });
+    defer alloc.free(base_obj);
+    const child_obj = try std.fmt.allocPrint(alloc, "4 0 obj\n<< /Length {d} /UseCMap 2 0 R >>\nstream\n{s}\nendstream\nendobj\n", .{ child.len, child });
+    defer alloc.free(child_obj);
+    const sample = try buildImageDecodeTestPdfAlloc(alloc, &.{
+        "1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+        base_obj,
+        "3 0 obj\n/Base\nendobj\n",
+        child_obj,
+        // ASCIIHex decodes to a three-byte RunLength stream containing one space.
+        "5 0 obj\n<< /Length 7 /UseCMap 2 0 R /Filter [/ASCIIHexDecode /RunLengthDecode] >>\nstream\n002080>\nendstream\nendobj\n",
+        "6 0 obj\n<< /Length 0 /UseCMap 2 0 R >>\nstream\nendstream\nendobj\n",
+    });
+    defer alloc.free(sample);
+    var reader = try Reader.init(alloc, sample);
+    defer reader.deinit();
+    for ([_]usize{ child.len, 1, 0 }, 4..) |final_bytes, id| {
+        var object = try reader.readIndirectObject(.{ .id = @intCast(id), .gen = 0 });
+        defer object.deinit(alloc);
+        var guard = Reader.TraversalGuard{};
+        defer guard.deinit(alloc);
+        var remaining: usize = parent.len + final_bytes;
+        var encoding = try reader.parseCidEncodingChain(&object, &guard, &remaining);
+        defer encoding.deinit(alloc);
+        try std.testing.expectEqual(0, remaining);
+        try std.testing.expectEqual(CidDecodedCode{ .source = 'A', .cid = 7, .len = 1 }, encoding.decode("A"));
+    }
 }
 
 test "large disordered sparse xref directory preserves generations and object offsets" {

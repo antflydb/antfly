@@ -163,7 +163,8 @@ def tagged_page(kind):
     order = [0, 2, 1, 3]
     ops = []
     for i in order:
-        op = line(COLUMNS[i], 30 if i < 2 else 285, 640 if i % 2 == 0 else 600)
+        text = "ABCD"[i] if kind == "remapped" else COLUMNS[i]
+        op = line(text, 30 if i < 2 else 285, 640 if i % 2 == 0 else 600)
         ops.append(b"/P << /MCID %d >> BDC " % i + op + b" EMC\n")
     if kind == "artifact":
         ops.append(b"/Artifact BMC " + line("Citation 37", 30, 40) + b" EMC")
@@ -208,6 +209,21 @@ def tagged_page(kind):
             b"/Type /XObject /Subtype /Form /BBox [0 0 500 100] /Resources << /Font << /F1 4 0 R >> >>",
         )
     )
+    if kind == "remapped":
+        # A and C exchange Unicode values. The set of strings still matches.
+        objects[3] = FONT[:-2] + b" /ToUnicode 14 0 R >>"
+        objects.append(
+            stream(
+                b"1 begincodespacerange <00> <ff> endcodespacerange "
+                b"4 beginbfchar <41> <0043> <42> <0042> <43> <0041> <44> <0044> endbfchar"
+            )
+        )
+    if kind == "leaf-replacement":
+        objects[7] = objects[7][:-2] + b" /ActualText (Different heading) >>"
+    if kind == "invalid-tree":
+        objects[5] = b"42"
+    if kind == "tagged-artifact":
+        objects[4] = stream(b" ".join(ops).replace(b"/P <<", b"/Artifact <<", 1))
     if kind == "rotation":
         objects[2] = objects[2][:-2] + b" /Rotate 90 >>"
     if kind == "spanning":

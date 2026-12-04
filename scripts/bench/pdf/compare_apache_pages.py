@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree
 
-from page_fixtures import BODY, COLUMNS, HEADER, many_pages, mixed_page, tagged_page
+from page_fixtures import HEADER, many_pages, mixed_page, tagged_page
 from xref_fixtures import fixture
 
 PINS = {
@@ -59,21 +59,25 @@ def compare(java, binary, jars, out, tessdata=None):
 
     report = {}
     cases = {
-        layout: (fixture(layout), [["CURRENT"]], ["OBSOLETE"])
+        layout: (fixture(layout), ["CURRENT"])
         for layout in ("table", "stream", "hybrid", "incremental")
     }
     cases.update(
         {
-            "three-pages": (many_pages(3), [[f"page {n}."] for n in range(1, 4)], []),
-            "mixed": (mixed_page("mixed"), [[HEADER]], [BODY]),
+            "three-pages": (
+                many_pages(3),
+                [f"Searchable text from distinct page {n}." for n in range(1, 4)],
+            ),
+            "mixed": (mixed_page("mixed"), [HEADER]),
             "tagged-fallback": (
                 tagged_page("loose"),
-                [[*COLUMNS, "Loose footnote 17"]],
-                [],
+                [
+                    "West account East account West balance 1042.75 East balance 391.62 Loose footnote 17"
+                ],
             ),
         }
     )
-    for case, (data, expected, forbidden) in cases.items():
+    for case, (data, expected) in cases.items():
         path = out / (case + ".pdf")
         path.write_bytes(data)
         (out / f"{case}-tika.log").write_bytes(b"")
@@ -115,12 +119,7 @@ def compare(java, binary, jars, out, tessdata=None):
         }
         report[case] = {"sha256": hashlib.sha256(data).hexdigest(), "engines": {}}
         for name, extracted in (("antfly", native), ("pdfbox", pages), ("tika", tika)):
-            verdict = len(extracted) == len(expected)
-            for page, strings in zip(extracted, expected):
-                normalized = " ".join(page.split())
-                verdict &= all(s in normalized for s in strings) and not any(
-                    s in normalized for s in forbidden
-                )
+            verdict = [" ".join(page.split()) for page in extracted] == expected
             report[case]["engines"][name] = {
                 "pages": extracted,
                 "elapsed_seconds": elapsed[name],

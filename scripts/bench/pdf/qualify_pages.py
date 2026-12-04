@@ -35,6 +35,10 @@ TAGGED = (
     "loose",
     "form",
     "rotation",
+    "remapped",
+    "invalid-tree",
+    "leaf-replacement",
+    "tagged-artifact",
     "artifact",
     "replacement",
 )
@@ -251,7 +255,8 @@ def recognize(binary, output, tessdata, reference_images=None):
                 with Image.open(path) as image:
                     api.SetImage(image)
                     text = api.GetUTF8Text()
-                assert "1042.75" in text and (BODY in text) == (case != "decoration"), (
+                expected = HEADER if case == "decoration" else f"{HEADER} {BODY}"
+                assert " ".join(text.split()) == expected, (
                     case,
                     engine,
                     text,

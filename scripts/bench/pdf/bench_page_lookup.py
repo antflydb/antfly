@@ -45,14 +45,10 @@ def compare(baseline, candidate, out, rounds):
                     [binary, "dump-text", path, text, "page"], check=True, timeout=120
                 )
                 texts[name] = text.read_bytes()
-            expected = [
-                f"Searchable text from distinct page {i}.".encode()
-                for i in range(1, n + 1)
-            ]
-            if (
-                texts["baseline"] != texts["candidate"]
-                or texts["candidate"].splitlines() != expected
-            ):
+            expected = "".join(
+                f"Searchable text from distinct page {i}.\n" for i in range(1, n + 1)
+            ).encode()
+            if any(text != expected for text in texts.values()):
                 raise ValueError(f"extraction mismatch on {path}")
             for i in range(rounds):
                 order = list(binaries) if i % 2 == 0 else list(reversed(binaries))
