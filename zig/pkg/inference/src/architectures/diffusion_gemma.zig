@@ -92,9 +92,13 @@ fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, 
     defer cb.free(gate_bf16);
     const up_bf16 = try roundBf16(cb, pair.second);
     defer cb.free(up_bf16);
-    const activated = try publishBf16(cb, try cb.geluNew(gate_bf16));
+    return gatedGeluDown(cb, gate_bf16, up_bf16, down, rows, width, intermediate);
+}
+
+fn gatedGeluDown(cb: *const ops.ComputeBackend, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
+    const activated = try publishBf16(cb, try cb.geluNew(gate));
     defer cb.free(activated);
-    const product = try publishBf16(cb, try cb.multiply(activated, up_bf16));
+    const product = try publishBf16(cb, try cb.multiply(activated, up));
     defer cb.free(product);
     return publishBf16(cb, try cb.linearNoBias(product, down, rows, intermediate, width));
 }
@@ -243,6 +247,32 @@ pub const RoutedExperts = struct {
         cb.free(self.post_norm);
     }
 
+    fn projectExpert(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, input: CT, expert: usize, rows: usize) !CT {
+        const width = self.down.rows;
+        const inner = self.down.columns;
+        const down = try self.down.projection(cb, allocator, expert, self.experts, 0, 1);
+        defer cb.free(down);
+        if (cb.kind() == .cuda and self.gate_up.dtype == .known and self.gate_up.dtype.known == .BF16) {
+            // The GGUF stores one expert's gate rows immediately before its up rows.
+            const pair = pair: {
+                const weights = try self.gate_up.projection(cb, allocator, expert, self.experts, 0, 1);
+                defer cb.free(weights);
+                break :pair try publishBf16(cb, try cb.linearNoBias(input, weights, rows, width, self.gate_up.rows));
+            };
+            defer cb.free(pair);
+            const gate = try cb.sliceLastDim(pair, 0, inner);
+            defer cb.free(gate);
+            const up = try cb.sliceLastDim(pair, inner, self.gate_up.rows);
+            defer cb.free(up);
+            return gatedGeluDown(cb, gate, up, down, rows, width, inner);
+        }
+        const gate = try self.gate_up.projection(cb, allocator, expert, self.experts, 0, 2);
+        defer cb.free(gate);
+        const up = try self.gate_up.projection(cb, allocator, expert, self.experts, 1, 2);
+        defer cb.free(up);
+        return gatedGeluProjection(cb, input, gate, up, down, rows, width, inner);
+    }
+
     pub fn forward(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, residual: CT, routes: ops.MoeRouteSelection, control: ?*const Control) !CT {
         const width = self.down.rows;
         const shape = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
@@ -271,13 +301,7 @@ pub const RoutedExperts = struct {
             }
             const gathered = try cb.fromFloat32Shape(batch, &.{ @intCast(selected), @intCast(width) });
             defer cb.free(gathered);
-            const gate = try self.gate_up.projection(cb, allocator, expert, self.experts, 0, 2);
-            defer cb.free(gate);
-            const up = try self.gate_up.projection(cb, allocator, expert, self.experts, 1, 2);
-            defer cb.free(up);
-            const down = try self.down.projection(cb, allocator, expert, self.experts, 0, 1);
-            defer cb.free(down);
-            const output = try gatedGeluProjection(cb, gathered, gate, up, down, selected, width, self.down.columns);
+            const output = try self.projectExpert(cb, allocator, gathered, expert, selected);
             defer cb.free(output);
             const values = try cb.toFloat32(output, allocator);
             defer allocator.free(values);

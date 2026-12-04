@@ -251,3 +251,9 @@ On Glowworm the native request consumed the real media bytes and reference promp
 | Reversed clip | Blue, Green, Yellow, Red | 3 | 27 | 48.287 s | 42,874,704 KiB |
 
 The default-budget CUDA development CLI independently rendered the invoice question from the PNG and matched every one of the 287 Transformers prompt IDs. Streamed stdout contained exactly “The invoice number is 12345.” followed by a newline. The model stopped at EOS after 15 IDs and two passes. Loading and prompt preparation took 10.408 s, the request took 41.133 s, first visible text and total time both rounded to 51.541 s, and peak process RSS was 43,927,310,336 bytes. This single run includes model initialization.
+
+### Packed CUDA expert projection and full-model Metal parity
+
+One BF16 GGUF expert stores its gate and up rows contiguously. A CUDA diagnostic used one upload and one projection for both halves, retaining the BF16 rounding boundary before GELU and multiplication. Three interleaved pairs on the Paris chat all reached EOS in two passes and produced the same five IDs. Separate-path times were 35.380, 22.880 and 22.568 s. Packed-path times were 19.291, 19.425 and 19.252 s. The median fell 15.7%. The first control overlapped the invoice benchmark. All 67,108,864 F32 logits from the frozen 256-position first pass were byte-identical across the two paths (SHA-256 `730d9287b0b021cb809ea1549212e563c23dd6f3a4ab7360729f0ab37afe393b`). Both measured 178/256 reference argmax and relative L2 0.250035.
+
+On the local 36 GiB M4 Max, the full BF16 encoder and decoder completed the frozen first refinement with positional reads for expert weights. Native Metal matched 112/256 reference argmax with relative L2 0.283810 (target 0.03). Another full-model process overlapped the initial loading phase and was stopped under memory pressure. End-to-end Metal latency requires a serial run.
