@@ -98,6 +98,13 @@ pub fn observeIn(hook: u8, inputs: []const i64, ctx: Context) void {
     reg.observeIn(id, inputs, ctx);
 }
 
+/// The lake maintenance scheduler's report of a stage it is about to plan
+/// for `table`, for `storage.lake_maintenance` shadow policies.
+pub fn observeLakeStage(stage: u8, now_ms: u64, scheduled_ms: u64, interval_ms: u64, failures: u32, table: []const u8) void {
+    const H = hooks.LakeMaintenance;
+    observeIn(@backingInt(hooks.Id.storage_lake_maintenance), &H.T.encode(H.input(stage, now_ms, scheduled_ms, interval_ms, failures)), .{ .table = table });
+}
+
 const storage_observer: policy.observer.Observer = .{ .configured = configuredForStorage, .observe = observeFromStorage };
 
 /// Cheap probe for storage mechanisms: false until a policy is installed for
@@ -316,4 +323,32 @@ test "agent policy metrics list every hook" {
     const text = writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "antfly_policy_shadow_disagreements_total{hook=\"storage.split_shard\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "antfly_policy_decisions_total{hook=\"agent.stop_check\"}") != null);
+}
+
+test "agent policy counts lake maintenance stages against table and cluster shadows" {
+    const reg = try registry();
+    const id = hooks.Id.storage_lake_maintenance;
+    try std.testing.expect((try reg.install(id, .shadow, "lazy", "if s.overdue_pct < 50 then skip else run")).ok());
+    defer _ = reg.uninstall(id, .shadow);
+    const events: policy.registry.Scope = .{ .kind = .table, .name = "events" };
+    try std.testing.expect((try reg.installIn(events, id, .shadow, "events", "if s.overdue_pct < 10 then skip else run")).ok());
+    defer _ = reg.uninstallIn(events, id, .shadow);
+
+    const before = reg.hook(id).counters.snapshot();
+    // Due an hour ago on a four-hour interval: 25% overdue.
+    const hour = std.time.ms_per_hour;
+    observeLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "orders");
+    const after = reg.hook(id).counters.snapshot();
+    try std.testing.expectEqual(before.shadow_evaluations + 1, after.shadow_evaluations);
+    // The cluster shadow skips where the scheduler runs.
+    try std.testing.expectEqual(before.shadow_disagreements + 1, after.shadow_disagreements);
+
+    // The events table's own shadow decides for it, and agrees.
+    observeLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "events");
+    try std.testing.expectEqual(after.shadow_evaluations, reg.hook(id).counters.snapshot().shadow_evaluations);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scoped = try reg.scopedInfo(arena.allocator(), id);
+    try std.testing.expectEqual(@as(u64, 1), scoped[0].counters.shadow_evaluations);
+    try std.testing.expectEqual(@as(u64, 0), scoped[0].counters.shadow_disagreements);
 }

@@ -290,6 +290,7 @@ test "api module compiles" {
     _ = policy_admin;
     _ = policy_optimizer;
     _ = policy_store;
+    _ = extension_policies;
     _ = retrieval_agent;
     _ = research_agent;
     _ = research_jobs;
