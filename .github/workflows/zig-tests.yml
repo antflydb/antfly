@@ -1707,9 +1707,9 @@ jobs:
     name: zig-full / build-cache / ${{ matrix.shard }}
     needs: [admission, changes]
     runs-on: arc-antfly-heavy
-    # The production ownership audit includes seven incremental source
-    # mutations: measured cold/read/write phases alone take 35 minutes.
-    timeout-minutes: ${{ matrix.shard == 'storage-ownership' && 90 || 40 }}
+    # The cold build took 39 minutes on ARC. The read and write mutations
+    # took another 30 minutes, with five rebuilds and artifact upload still due.
+    timeout-minutes: ${{ matrix.shard == 'storage-ownership' && 180 || 40 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1798,7 +1798,7 @@ jobs:
         working-directory: zig
         run: |
           cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:8])))')
-          taskset -c "$cpus" python3 -u tools/check_storage_compilation.py --report storage-compilation.json
+          taskset -c "$cpus" python3 -u tools/check_storage_compilation.py --jobs 4 --case-workers 2 --report storage-compilation.json
 
       - name: Upload storage compilation measurements
         if: ${{ always() && matrix.shard == 'storage-ownership' }}
