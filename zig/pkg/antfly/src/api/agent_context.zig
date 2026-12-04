@@ -17,6 +17,7 @@ const std = @import("std");
 const api = @import("antfly_metadata_openapi");
 const g = @import("antfly_generating");
 const time = @import("antfly_platform").time;
+const agent_policy = @import("agent_policy.zig");
 pub const context = g.context_management;
 
 pub fn configFromPublic(a: std.mem.Allocator, config: api.AgentContextManagement) !context.Config {
@@ -58,6 +59,9 @@ pub fn prepareWithSources(a: std.mem.Allocator, runner: anytype, config: api.Age
     }
     try sources.appendSlice(a, explicit);
     resolved.sources = sources.items;
+    var policy_hooks: agent_policy.ContextHooks = undefined;
+    if (try agent_policy.ContextHooks.init(config, &policy_hooks)) resolved.hooks = policy_hooks.hooksValue();
+    defer policy_hooks.deinit();
     const result = try context.prepare(a, runner, resolved, chain, messages, previous, control);
     const encoded = try std.json.Stringify.valueAlloc(a, .{
         .diagnostics = result.event.diagnostics,
@@ -98,6 +102,7 @@ pub const Failure = struct {
 };
 pub fn failure(err: anyerror) ?Failure {
     return switch (err) {
+        error.InvalidContextPolicy => .{ .status = 400, .message = "context_management.policies failed the policy checker; check the policy with POST /policies/{hook}/check for the failing rule and a counterexample" },
         error.InvalidContextRequest => .{ .status = 400, .message = "context_management requires positive, bounded input/output budgets within the destination and summarizer context windows" },
         error.ContextOutputReservationTooSmall => .{ .status = 400, .message = "increase context_management.reserved_output_tokens to cover every destination generator output limit" },
         error.UnsupportedContextMedia, error.UnsupportedContextHistoryMetadata => .{ .status = 400, .message = "agent context management requires text-only public history; opaque provider metadata cannot be imported through this agent API" },

@@ -36093,6 +36093,45 @@ components:
         summary_output_tokens:
           type: integer
           format: int64
+        policy_target_pct:
+          type: integer
+          format: int64
+          description: Goal chosen by the agent.compaction_target policy, as a percentage of target_input_tokens;
+            100 without a policy.
+        policy_skipped_units:
+          type: integer
+          format: int64
+          description: Exchanges the agent.unit_action policy kept verbatim.
+        policy_overridden_units:
+          type: integer
+          format: int64
+          description: Kept exchanges reduced anyway so the prompt fits target_input_tokens.
+    AgentContextPolicies:
+      type: object
+      description: >
+        Request-scoped policies for the context hooks (see zig/POLICY_HOOKS.md).
+
+        Each is checked against the hook's built-in and project rules before
+
+        use; one that fails is rejected with 400, naming the rule and a
+
+        counterexample input. An omitted hook uses the cluster's installed
+
+        policy, or the default. Policies only choose among actions the
+
+        mechanism allows: the prompt still fits target_input_tokens or the
+
+        request fails as before.
+      properties:
+        compaction_target:
+          type: string
+          maxLength: 8192
+          description: Policy for agent.compaction_target, returning the percentage (25-100) of target_input_tokens
+            to compact down to.
+        unit_action:
+          type: string
+          maxLength: 8192
+          description: Policy for agent.unit_action, returning reduce or skip for one eligible exchange.
     AgentContextManagement:
       type: object
       description: >
@@ -36173,6 +36212,8 @@ components:
           maximum: 32
           default: 8
           description: Maximum summary calls per preparation. No automatic retries or provider fallback.
+        policies:
+          $ref: '#/components/schemas/AgentContextPolicies'
     RetrievalAgentRequest:
       type: object
       description: >

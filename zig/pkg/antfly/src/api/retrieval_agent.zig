@@ -13035,6 +13035,56 @@ test "retrieval agent context compacts pipeline evidence through independent gen
     }
 }
 
+test "retrieval agent context policies compact early and reject unchecked policies" {
+    const Fake = struct {
+        summaries: usize = 0,
+        generations: usize = 0,
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            const text = try a.alloc(u8, 8000);
+            defer a.free(text);
+            @memset(text, 'x');
+            return .{ .json = try std.fmt.allocPrint(a, "{{\"responses\":[{{\"status\":200,\"took\":1,\"hits\":{{\"hits\":[{{\"_id\":\"doc:42\",\"_score\":1.0,\"_source\":{{\"body\":\"deadline Friday {s}\"}}}}]}}}}]}}", .{text}) };
+        }
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, chain[0].generator.model, "summary")) {
+                self.summaries += 1;
+                return .{ .allocator = a, .finish_reason = .stop, .content = try a.dupe(u8,
+                    \\{"conversation":"doc:42 deadline Friday","tool_evidence":[{"tool_call_id":"antfly_context_evidence","tool_name":"assembled_evidence","facts":"doc:42 deadline Friday","source_ids":["doc:42"]}],"unresolved_tool_calls":[]}
+                ), .usage = .{ .input_tokens = 900, .output_tokens = 70 } };
+            }
+            self.generations += 1;
+            return .{ .allocator = a, .content = try a.dupe(u8, "doc:42 is due Friday") };
+        }
+    };
+    const template =
+        \\{"query":"deadline","queries":[{"table":"docs","full_text_search":{"match":"deadline"}}],"stream":false,"generator":{"provider":"antfly","model":"main","max_tokens":100},"steps":{"generation":{}},"context_management":{"context_window_tokens":32000,"target_input_tokens":20000,"reserved_output_tokens":1000,"summarizer_context_window_tokens":32000,"summarizer":{"provider":"anthropic","model":"summary"},"policies":{"compaction_target":"POLICY"}}}
+    ;
+    // Fits the target, so the default never summarizes; the policy compacts early.
+    {
+        var fake = Fake{};
+        const body = try std.mem.replaceOwned(u8, std.testing.allocator, template, "POLICY", "if s.compactable_units > 0 and s.growth_pct >= 34 and s.messages_since_compaction >= 2 then 25 else 100");
+        defer std.testing.allocator.free(body);
+        const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
+        defer std.testing.allocator.free(encoded);
+        const parsed = try std.json.parseFromSlice(RetrievalAgentResult, std.testing.allocator, encoded, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), fake.summaries);
+        const event = parsed.value.context_management.?[0];
+        try std.testing.expectEqual(@as(i64, 25), event.diagnostics.policy_target_pct.?);
+        try std.testing.expect(event.diagnostics.effective_input_tokens.? < event.diagnostics.original_input_tokens.?);
+    }
+    // Breaks no_thrashing: rejected before any model call.
+    {
+        var fake = Fake{};
+        const body = try std.mem.replaceOwned(u8, std.testing.allocator, template, "POLICY", "if s.compactable_units > 0 then 25 else 100");
+        defer std.testing.allocator.free(body);
+        try std.testing.expectError(error.InvalidContextPolicy, executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body));
+        try std.testing.expectEqual(@as(usize, 0), fake.summaries + fake.generations);
+        try std.testing.expectEqual(@as(u16, 400), agent_context.failure(error.InvalidContextPolicy).?.status);
+    }
+}
+
 test "retrieval agent context absent and fitting policies avoid summarization" {
     const Fake = struct {
         fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {

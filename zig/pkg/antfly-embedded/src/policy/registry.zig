@@ -1,0 +1,631 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Installed policies for every catalog hook.
+//!
+//! Each hook has an optional active policy, an optional shadow policy, and
+//! optional project rules. Installing anything runs the checker first; nothing
+//! that fails is installed. Readers take reference-counted snapshots under a
+//! short spin lock, so replacing a policy never invalidates one in use.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const lang = @import("lang.zig");
+const checker = @import("checker.zig");
+const runtime = @import("runtime.zig");
+const hooks = @import("hooks.zig");
+const Value = lang.Value;
+const Program = lang.Program;
+
+pub const Mode = enum { active, shadow };
+
+pub const Status = enum {
+    ok,
+    compile_error,
+    violated,
+    unproven,
+    /// Project rules the default policy or an installed policy breaks.
+    rule_conflict,
+};
+
+/// Outcome of a check or install, with a human-readable explanation and, for
+/// a violation, the counterexample. Fixed buffers keep it allocation-free.
+pub const Report = struct {
+    status: Status = .ok,
+    /// Byte offset of a compile error in the policy or rule source.
+    offset: u32 = 0,
+    layer: ?checker.Layer = null,
+    stats: checker.Stats = .{},
+    message_buf: [256]u8 = undefined,
+    message_len: u16 = 0,
+    rule_buf: [64]u8 = undefined,
+    rule_len: u8 = 0,
+    counterexample_buf: [768]u8 = undefined,
+    counterexample_len: u16 = 0,
+    output_buf: [64]u8 = undefined,
+    output_len: u8 = 0,
+
+    pub fn ok(r: *const Report) bool {
+        return r.status == .ok;
+    }
+    pub fn message(r: *const Report) []const u8 {
+        return r.message_buf[0..r.message_len];
+    }
+    pub fn rule(r: *const Report) ?[]const u8 {
+        return if (r.rule_len == 0) null else r.rule_buf[0..r.rule_len];
+    }
+    pub fn counterexample(r: *const Report) ?[]const u8 {
+        return if (r.counterexample_len == 0) null else r.counterexample_buf[0..r.counterexample_len];
+    }
+    pub fn output(r: *const Report) ?[]const u8 {
+        return if (r.output_len == 0) null else r.output_buf[0..r.output_len];
+    }
+
+    fn setMessage(r: *Report, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&r.message_buf, fmt, args) catch r.message_buf[0..];
+        r.message_len = @intCast(s.len);
+    }
+    fn setRule(r: *Report, name: []const u8) void {
+        const n = @min(name.len, r.rule_buf.len);
+        @memcpy(r.rule_buf[0..n], name[0..n]);
+        r.rule_len = @intCast(n);
+    }
+
+    fn fromCompile(r: *Report, what: []const u8, diag: *const lang.Diagnostic) void {
+        r.status = .compile_error;
+        r.offset = diag.offset;
+        r.setMessage("{s} does not compile at byte {d}: {s}", .{ what, diag.offset, diag.message() });
+    }
+
+    fn fromCheck(r: *Report, hook: *const runtime.Hook, result: checker.Result, extra_names: []const []const u8, what: []const u8) void {
+        r.stats = result.stats;
+        switch (result.outcome) {
+            .proven => r.status = .ok,
+            .violated => |v| {
+                r.status = .violated;
+                r.layer = v.layer;
+                const name = hook.ruleName(v.rule, extra_names);
+                r.setRule(name);
+                const ce = checker.formatInputs(hook.schema(), v.inputs(), &r.counterexample_buf);
+                r.counterexample_len = @intCast(ce.len);
+                var w: std.Io.Writer = .fixed(&r.output_buf);
+                checker.formatValue(hook.schema(), hook.schema().output, v.output, &w) catch {};
+                r.output_len = @intCast(w.buffered().len);
+                r.setMessage("{s} breaks rule {s}", .{ what, name });
+            },
+            .unproven => |u| {
+                r.status = .unproven;
+                const name = hook.ruleName(u.rule, extra_names);
+                r.setRule(name);
+                r.setMessage("{s} could not be proven to keep rule {s} within the checker budget; simplify it or bucket its inputs", .{ what, name });
+            },
+        }
+    }
+};
+
+const Installed = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    name: []u8,
+    program: Program,
+
+    fn release(self: *Installed, gpa: Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        gpa.free(self.name);
+        self.program.deinit(gpa);
+        gpa.destroy(self);
+    }
+};
+
+const RuleSet = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    names: [][]u8,
+    sources: [][]u8,
+    programs: []Program,
+
+    fn release(self: *RuleSet, gpa: Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        for (self.names) |n| gpa.free(n);
+        for (self.sources) |s| gpa.free(s);
+        for (self.programs) |*p| p.deinit(gpa);
+        gpa.free(self.names);
+        gpa.free(self.sources);
+        gpa.free(self.programs);
+        gpa.destroy(self);
+    }
+
+    fn nameSlice(self: ?*const RuleSet) []const []const u8 {
+        const s = self orelse return &.{};
+        return @ptrCast(s.names);
+    }
+
+    fn programSlice(self: ?*const RuleSet) []const Program {
+        const s = self orelse return &.{};
+        return s.programs;
+    }
+};
+
+const Slot = struct {
+    active: ?*Installed = null,
+    shadow: ?*Installed = null,
+    rules: ?*RuleSet = null,
+};
+
+pub const PolicyInfo = struct {
+    name: []const u8,
+    source: []const u8,
+};
+
+pub const HookInfo = struct {
+    id: hooks.Id,
+    active: ?PolicyInfo,
+    shadow: ?PolicyInfo,
+    rule_names: []const []const u8,
+    rule_sources: []const []const u8,
+    counters: runtime.Counters.Snapshot,
+};
+
+const cache_size = 32;
+
+/// A checked request-scoped policy shared through the registry cache.
+const Cached = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    id: hooks.Id,
+    hash: u64,
+    rules_epoch: u64,
+    program: Program,
+
+    fn release(self: *Cached, gpa: Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.program.deinit(gpa);
+        gpa.destroy(self);
+    }
+};
+
+/// A reference to a checked policy; release it when done.
+pub const Checked = struct {
+    cached: *Cached,
+
+    pub fn program(c: Checked) *const Program {
+        return &c.cached.program;
+    }
+    pub fn release(c: Checked, r: *Registry) void {
+        c.cached.release(r.gpa);
+    }
+};
+
+pub const Registry = struct {
+    gpa: Allocator,
+    hooks: [hooks.count]runtime.Hook,
+    slots: [hooks.count]Slot = @splat(.{}),
+    lock: std.atomic.Mutex = .unlocked,
+    check_options: checker.Options = .{},
+    cache: [cache_size]?*Cached = @splat(null),
+    cache_next: usize = 0,
+    /// Bumped whenever project rules change, invalidating cached checks.
+    rules_epoch: u64 = 0,
+
+    pub fn init(gpa: Allocator) !Registry {
+        var r: Registry = .{ .gpa = gpa, .hooks = undefined };
+        var initialized: usize = 0;
+        errdefer for (r.hooks[0..initialized]) |*h| h.deinit(gpa);
+        for (std.enums.values(hooks.Id), 0..) |id, i| {
+            var diag: lang.Diagnostic = .{};
+            r.hooks[i] = runtime.Hook.init(gpa, hooks.definition(id), &diag) catch |err| {
+                std.log.err("policy hook {s} definition: {s}", .{ hooks.definition(id).name, diag.message() });
+                return err;
+            };
+            initialized += 1;
+        }
+        return r;
+    }
+
+    pub fn deinit(r: *Registry) void {
+        for (&r.cache) |*entry| if (entry.*) |c| c.release(r.gpa);
+        for (&r.slots) |*slot| {
+            if (slot.active) |p| p.release(r.gpa);
+            if (slot.shadow) |p| p.release(r.gpa);
+            if (slot.rules) |p| p.release(r.gpa);
+        }
+        for (&r.hooks) |*h| h.deinit(r.gpa);
+        r.* = undefined;
+    }
+
+    pub fn hook(r: *Registry, id: hooks.Id) *runtime.Hook {
+        return &r.hooks[@backingInt(id)];
+    }
+
+    fn acquire(r: *Registry) void {
+        while (!r.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    const Snapshot = struct {
+        active: ?*Installed,
+        shadow: ?*Installed,
+        rules: ?*RuleSet,
+
+        fn release(s: Snapshot, gpa: Allocator) void {
+            if (s.active) |p| p.release(gpa);
+            if (s.shadow) |p| p.release(gpa);
+            if (s.rules) |p| p.release(gpa);
+        }
+    };
+
+    fn snapshot(r: *Registry, id: hooks.Id) Snapshot {
+        r.acquire();
+        defer r.lock.unlock();
+        const slot = r.slots[@backingInt(id)];
+        if (slot.active) |p| _ = p.refs.fetchAdd(1, .monotonic);
+        if (slot.shadow) |p| _ = p.refs.fetchAdd(1, .monotonic);
+        if (slot.rules) |p| _ = p.refs.fetchAdd(1, .monotonic);
+        return .{ .active = slot.active, .shadow = slot.shadow, .rules = slot.rules };
+    }
+
+    /// Decides with the installed policies. `override`, when given, replaces
+    /// the active policy for this call (a request-scoped policy that already
+    /// passed `compileChecked`).
+    pub fn decide(r: *Registry, id: hooks.Id, input: []const Value, override: ?*const Program) runtime.Decision {
+        const snap = r.snapshot(id);
+        defer snap.release(r.gpa);
+        const active: ?*const Program = override orelse if (snap.active) |p| &p.program else null;
+        const shadow: ?*const Program = if (snap.shadow) |p| &p.program else null;
+        return r.hook(id).decide(input, active, shadow, RuleSet.programSlice(snap.rules));
+    }
+
+    /// Compiles and checks a policy against the built-in and current project
+    /// rules. On success the caller owns the program.
+    pub fn compileChecked(r: *Registry, gpa: Allocator, id: hooks.Id, source: []const u8, report: *Report) Allocator.Error!?Program {
+        const h = r.hook(id);
+        var diag: lang.Diagnostic = .{};
+        var program = h.compilePolicy(gpa, source, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                report.fromCompile("policy", &diag);
+                return null;
+            },
+        };
+        errdefer program.deinit(gpa);
+        const snap = r.snapshot(id);
+        defer snap.release(r.gpa);
+        const result = try h.check(gpa, &program, RuleSet.programSlice(snap.rules), r.check_options);
+        report.fromCheck(h, result, RuleSet.nameSlice(snap.rules), "policy");
+        if (!report.ok()) {
+            program.deinit(gpa);
+            return null;
+        }
+        return program;
+    }
+
+    /// Whether an active or shadow policy is installed for `id`.
+    pub fn configured(r: *Registry, id: hooks.Id) bool {
+        r.acquire();
+        defer r.lock.unlock();
+        const slot = r.slots[@backingInt(id)];
+        return slot.active != null or slot.shadow != null;
+    }
+
+    /// Like `compileChecked`, but shares results across calls with the same
+    /// source. Request-scoped policies are checked once, not per decision.
+    pub fn checkedPolicy(r: *Registry, id: hooks.Id, source: []const u8, report: *Report) Allocator.Error!?Checked {
+        const hash = std.hash.Wyhash.hash(@backingInt(id), source);
+        r.acquire();
+        const epoch = r.rules_epoch;
+        for (r.cache) |maybe| if (maybe) |c| {
+            if (c.id == id and c.hash == hash and c.rules_epoch == epoch and std.mem.eql(u8, c.program.source, source)) {
+                _ = c.refs.fetchAdd(1, .monotonic);
+                r.lock.unlock();
+                return .{ .cached = c };
+            }
+        };
+        r.lock.unlock();
+        const program = (try r.compileChecked(r.gpa, id, source, report)) orelse return null;
+        const c = r.gpa.create(Cached) catch |err| {
+            var p = program;
+            p.deinit(r.gpa);
+            return err;
+        };
+        // One reference for the cache, one for the caller.
+        c.* = .{ .refs = .init(2), .id = id, .hash = hash, .rules_epoch = epoch, .program = program };
+        r.acquire();
+        const evicted = r.cache[r.cache_next];
+        r.cache[r.cache_next] = c;
+        r.cache_next = (r.cache_next + 1) % cache_size;
+        r.lock.unlock();
+        if (evicted) |e| e.release(r.gpa);
+        return .{ .cached = c };
+    }
+
+    /// Checks without installing.
+    pub fn check(r: *Registry, id: hooks.Id, source: []const u8) Allocator.Error!Report {
+        var report: Report = .{};
+        if (try r.compileChecked(r.gpa, id, source, &report)) |p| {
+            var program = p;
+            program.deinit(r.gpa);
+        }
+        return report;
+    }
+
+    /// Checks and, on success, installs a policy as active or shadow.
+    pub fn install(r: *Registry, id: hooks.Id, mode: Mode, name: []const u8, source: []const u8) Allocator.Error!Report {
+        var report: Report = .{};
+        const program = (try r.compileChecked(r.gpa, id, source, &report)) orelse return report;
+        const installed = try r.gpa.create(Installed);
+        installed.* = .{ .name = r.gpa.dupe(u8, name) catch |err| {
+            r.gpa.destroy(installed);
+            var p = program;
+            p.deinit(r.gpa);
+            return err;
+        }, .program = program };
+        r.acquire();
+        const slot = &r.slots[@backingInt(id)];
+        const previous = switch (mode) {
+            .active => slot.active,
+            .shadow => slot.shadow,
+        };
+        switch (mode) {
+            .active => slot.active = installed,
+            .shadow => slot.shadow = installed,
+        }
+        r.lock.unlock();
+        if (previous) |p| p.release(r.gpa);
+        report.setMessage("installed {s} policy {s} for {s}", .{ @tagName(mode), name, hooks.definition(id).name });
+        return report;
+    }
+
+    /// Removes the active or shadow policy. Returns whether one was installed.
+    pub fn uninstall(r: *Registry, id: hooks.Id, mode: Mode) bool {
+        r.acquire();
+        const slot = &r.slots[@backingInt(id)];
+        const previous = switch (mode) {
+            .active => slot.active,
+            .shadow => slot.shadow,
+        };
+        switch (mode) {
+            .active => slot.active = null,
+            .shadow => slot.shadow = null,
+        }
+        r.lock.unlock();
+        if (previous) |p| {
+            p.release(r.gpa);
+            return true;
+        }
+        return false;
+    }
+
+    /// Makes the shadow policy active. Returns false when none is installed.
+    pub fn promote(r: *Registry, id: hooks.Id) bool {
+        r.acquire();
+        const slot = &r.slots[@backingInt(id)];
+        const shadow = slot.shadow orelse {
+            r.lock.unlock();
+            return false;
+        };
+        const previous = slot.active;
+        slot.active = shadow;
+        slot.shadow = null;
+        r.lock.unlock();
+        if (previous) |p| p.release(r.gpa);
+        return true;
+    }
+
+    /// Replaces the project rules. The default policy and every installed
+    /// policy must keep the new rules, so the fallback always does.
+    pub fn setRules(r: *Registry, id: hooks.Id, defs: []const runtime.RuleDef) Allocator.Error!Report {
+        var report: Report = .{};
+        const h = r.hook(id);
+        if (defs.len + h.rules.len > checker.max_rules) {
+            report.status = .compile_error;
+            report.setMessage("a hook accepts at most {d} rules", .{checker.max_rules - h.rules.len});
+            return report;
+        }
+        const set = try r.gpa.create(RuleSet);
+        set.* = .{ .names = &.{}, .sources = &.{}, .programs = &.{} };
+        var built: usize = 0;
+        var owned = false;
+        defer if (!owned) {
+            for (0..built) |i| {
+                r.gpa.free(set.names[i]);
+                r.gpa.free(set.sources[i]);
+                set.programs[i].deinit(r.gpa);
+            }
+            r.gpa.free(set.names);
+            r.gpa.free(set.sources);
+            r.gpa.free(set.programs);
+            r.gpa.destroy(set);
+        };
+        set.names = try r.gpa.alloc([]u8, defs.len);
+        set.sources = try r.gpa.alloc([]u8, defs.len);
+        set.programs = try r.gpa.alloc(Program, defs.len);
+        for (defs, 0..) |d, i| {
+            var diag: lang.Diagnostic = .{};
+            const program = h.compileRule(r.gpa, d.source, &diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    report.fromCompile(d.name, &diag);
+                    return report;
+                },
+            };
+            set.programs[i] = program;
+            set.names[i] = r.gpa.dupe(u8, d.name) catch |err| {
+                set.programs[i].deinit(r.gpa);
+                return err;
+            };
+            set.sources[i] = r.gpa.dupe(u8, d.source) catch |err| {
+                set.programs[i].deinit(r.gpa);
+                r.gpa.free(set.names[i]);
+                return err;
+            };
+            built += 1;
+        }
+        // The default must satisfy the new rules: it is every fallback.
+        const default_result = try h.check(r.gpa, &h.default, set.programs, r.check_options);
+        if (!default_result.ok()) {
+            report.fromCheck(h, default_result, @ptrCast(set.names), "the default policy");
+            report.status = .rule_conflict;
+            return report;
+        }
+        const snap = r.snapshot(id);
+        defer snap.release(r.gpa);
+        for ([_]?*Installed{ snap.active, snap.shadow }) |maybe| if (maybe) |p| {
+            const result = try h.check(r.gpa, &p.program, set.programs, r.check_options);
+            if (!result.ok()) {
+                report.fromCheck(h, result, @ptrCast(set.names), "installed policy");
+                report.status = .rule_conflict;
+                return report;
+            }
+        };
+        r.acquire();
+        const slot = &r.slots[@backingInt(id)];
+        const previous = slot.rules;
+        slot.rules = if (defs.len == 0) null else set;
+        r.rules_epoch += 1;
+        r.lock.unlock();
+        owned = defs.len != 0;
+        if (previous) |p| p.release(r.gpa);
+        report.setMessage("set {d} project rules for {s}", .{ defs.len, hooks.definition(id).name });
+        return report;
+    }
+
+    /// Describes one hook. Strings are copied into `arena`.
+    pub fn info(r: *Registry, arena: Allocator, id: hooks.Id) Allocator.Error!HookInfo {
+        const snap = r.snapshot(id);
+        defer snap.release(r.gpa);
+        const policyInfo = struct {
+            fn f(a: Allocator, p: ?*Installed) Allocator.Error!?PolicyInfo {
+                const installed = p orelse return null;
+                return .{ .name = try a.dupe(u8, installed.name), .source = try a.dupe(u8, installed.program.source) };
+            }
+        }.f;
+        var names: []const []const u8 = &.{};
+        var sources: []const []const u8 = &.{};
+        if (snap.rules) |set| {
+            const n = try arena.alloc([]const u8, set.names.len);
+            const s = try arena.alloc([]const u8, set.names.len);
+            for (set.names, set.sources, n, s) |name, source, *dn, *ds| {
+                dn.* = try arena.dupe(u8, name);
+                ds.* = try arena.dupe(u8, source);
+            }
+            names = n;
+            sources = s;
+        }
+        return .{
+            .id = id,
+            .active = try policyInfo(arena, snap.active),
+            .shadow = try policyInfo(arena, snap.shadow),
+            .rule_names = names,
+            .rule_sources = sources,
+            .counters = r.hook(id).counters.snapshot(),
+        };
+    }
+};
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+test "registry installs only checked policies and enforces them" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const T = hooks.CompactionTarget.T;
+    const id = hooks.Id.agent_compaction_target;
+
+    const bad = try r.install(id, .active, "thrash", "if s.messages_since_compaction >= 2 then 30 else 100");
+    try testing.expectEqual(Status.violated, bad.status);
+    try testing.expectEqualStrings("no_thrashing", bad.rule().?);
+    try testing.expect(std.mem.indexOf(u8, bad.counterexample().?, "s.utilization_pct=") != null);
+    try testing.expectEqualStrings("30", bad.output().?);
+
+    const syntax = try r.install(id, .active, "typo", "if s.utilization_pct >= then 60 else 100");
+    try testing.expectEqual(Status.compile_error, syntax.status);
+    try testing.expect(syntax.offset > 0);
+
+    const in = T.encode(.{ .utilization_pct = 90, .growth_pct = 50, .messages_since_compaction = 5, .compactable_units = 3 });
+    try testing.expectEqual(@as(i64, 100), r.decide(id, &in, null).value);
+
+    const good = try r.install(id, .active, "early", "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100");
+    try testing.expect(good.ok());
+    const d = r.decide(id, &in, null);
+    try testing.expectEqual(@as(i64, 60), d.value);
+    try testing.expectEqual(runtime.Source.policy, d.source);
+
+    // Shadow, then promote.
+    try testing.expect((try r.install(id, .shadow, "earlier", "if s.utilization_pct >= 80 and s.messages_since_compaction >= 2 then 50 else 100")).ok());
+    _ = r.decide(id, &in, null);
+    try testing.expectEqual(@as(u64, 1), r.hook(id).counters.snapshot().shadow_disagreements);
+    try testing.expect(r.promote(id));
+    try testing.expectEqual(@as(i64, 50), r.decide(id, &in, null).value);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const described = try r.info(arena.allocator(), id);
+    try testing.expectEqualStrings("earlier", described.active.?.name);
+    try testing.expect(described.shadow == null);
+    try testing.expect(r.uninstall(id, .active));
+    try testing.expectEqual(@as(i64, 100), r.decide(id, &in, null).value);
+}
+
+test "registry project rules must hold for the default and installed policies" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const id = hooks.Id.agent_compaction_target;
+    try testing.expect((try r.install(id, .active, "early", "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100")).ok());
+
+    // Conflicts with the installed policy, which compacts to 60.
+    const conflict = try r.setRules(id, &.{.{ .name = "never_below_70", .source = "out >= 70" }});
+    try testing.expectEqual(Status.rule_conflict, conflict.status);
+    try testing.expectEqualStrings("never_below_70", conflict.rule().?);
+
+    // Accepted, then enforced on later installs.
+    try testing.expect((try r.setRules(id, &.{.{ .name = "never_below_50", .source = "out >= 50" }})).ok());
+    const rejected = try r.install(id, .active, "aggressive", "if s.utilization_pct >= 90 and s.messages_since_compaction >= 2 then 40 else 100");
+    try testing.expectEqualStrings("never_below_50", rejected.rule().?);
+
+    // Rules with a syntax error are not installed.
+    const broken = try r.setRules(id, &.{.{ .name = "broken", .source = "out >=" }});
+    try testing.expectEqual(Status.compile_error, broken.status);
+    try testing.expect((try r.setRules(id, &.{})).ok());
+}
+
+test "registry caches request-scoped checks until rules change" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    var report: Report = .{};
+    const source = "if s.utilization_pct >= 90 and s.messages_since_compaction >= 2 then 40 else 100";
+    const a = (try r.checkedPolicy(.agent_compaction_target, source, &report)).?;
+    const b = (try r.checkedPolicy(.agent_compaction_target, source, &report)).?;
+    try testing.expectEqual(a.cached, b.cached);
+    a.release(&r);
+    b.release(&r);
+    try testing.expect((try r.setRules(.agent_compaction_target, &.{.{ .name = "floor", .source = "out >= 50" }})).ok());
+    try testing.expect((try r.checkedPolicy(.agent_compaction_target, source, &report)) == null);
+    try testing.expectEqualStrings("floor", report.rule().?);
+    for (0..cache_size + 3) |i| {
+        var buf: [96]u8 = undefined;
+        const s = try std.fmt.bufPrint(&buf, "if s.utilization_pct >= {d} then 100 else 100", .{i});
+        const c = (try r.checkedPolicy(.agent_compaction_target, s, &report)).?;
+        c.release(&r);
+    }
+}
+
+test "registry compileChecked returns request-scoped programs" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    var report: Report = .{};
+    var p = (try r.compileChecked(testing.allocator, .agent_unit_action, "if unit.age < 2 then skip else reduce", &report)).?;
+    defer p.deinit(testing.allocator);
+    const T = hooks.ContextUnitAction.T;
+    const in = T.encode(.{ .mode = .compact, .utilization_pct = 120, .unit = .{ .age = 0, .messages = 2, .kbytes = 4, .is_turn = false, .has_tool_results = true } });
+    try testing.expectEqual(hooks.UnitAction.skip, T.decode(r.decide(.agent_unit_action, &in, &p).value));
+    try testing.expect((try r.compileChecked(testing.allocator, .agent_unit_action, "maybe", &report)) == null);
+    try testing.expectEqual(Status.compile_error, report.status);
+}

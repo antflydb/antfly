@@ -489,6 +489,9 @@ pub fn create(b: *std.Build) ?Artifacts {
     const chat_context_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("lib/chat_context/root.zig"), .target = target, .optimize = optimize }) });
     const run_chat_context_tests = b.addRunArtifact(chat_context_tests);
     b.step("lib-chat-context-test", "Run provider-neutral context planning and transactional preparation tests").dependOn(&run_chat_context_tests.step);
+    const policy_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/policy/mod.zig"), .target = target, .optimize = optimize }) });
+    const run_policy_tests = b.addRunArtifact(policy_tests);
+    b.step("policy-test", "Run policy language, checker, runtime and hook catalog tests").dependOn(&run_policy_tests.step);
 
     const lib_generating_tests = b.addTest(.{
         .root_module = generating_mod,
@@ -920,6 +923,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_test_step.dependOn(&run_lib_jsonschema_tests.step);
     lib_test_step.dependOn(&run_lib_generating_tests.step);
     lib_test_step.dependOn(&run_chat_context_tests.step);
+    lib_test_step.dependOn(&run_policy_tests.step);
     lib_test_step.dependOn(&run_structured_tests.step);
     lib_test_step.dependOn(&run_group_source_tests.step);
     lib_test_step.dependOn(&run_decisions_unit_tests.step);

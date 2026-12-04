@@ -23,6 +23,12 @@ pub const AgentContextDiagnostics = struct {
     retries: ?i64 = null,
     summary_input_tokens: ?i64 = null,
     summary_output_tokens: ?i64 = null,
+    /// Goal chosen by the agent.compaction_target policy, as a percentage of target_input_tokens; 100 without a policy.
+    policy_target_pct: ?i64 = null,
+    /// Exchanges the agent.unit_action policy kept verbatim.
+    policy_skipped_units: ?i64 = null,
+    /// Kept exchanges reduced anyway so the prompt fits target_input_tokens.
+    policy_overridden_units: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -35,6 +41,9 @@ pub const AgentContextDiagnostics = struct {
         .{ "retries", "retries", true },
         .{ "summary_input_tokens", "summary_input_tokens", true },
         .{ "summary_output_tokens", "summary_output_tokens", true },
+        .{ "policy_target_pct", "policy_target_pct", true },
+        .{ "policy_skipped_units", "policy_skipped_units", true },
+        .{ "policy_overridden_units", "policy_overridden_units", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -81,6 +90,18 @@ pub const AgentContextDiagnostics = struct {
         }
         if (self.summary_output_tokens) |value| {
             try jw.objectField("summary_output_tokens");
+            try jw.write(value);
+        }
+        if (self.policy_target_pct) |value| {
+            try jw.objectField("policy_target_pct");
+            try jw.write(value);
+        }
+        if (self.policy_skipped_units) |value| {
+            try jw.objectField("policy_skipped_units");
+            try jw.write(value);
+        }
+        if (self.policy_overridden_units) |value| {
+            try jw.objectField("policy_overridden_units");
             try jw.write(value);
         }
         try jw.endObject();
@@ -149,6 +170,7 @@ pub const AgentContextManagement = struct {
     summary_output_tokens: ?i64 = null,
     /// Maximum summary calls per preparation. No automatic retries or provider fallback.
     max_summary_batches: ?i64 = null,
+    policies: ?AgentContextPolicies = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -161,6 +183,7 @@ pub const AgentContextManagement = struct {
         .{ "summarizer_context_window_tokens", "summarizer_context_window_tokens", true },
         .{ "summary_output_tokens", "summary_output_tokens", true },
         .{ "max_summary_batches", "max_summary_batches", true },
+        .{ "policies", "policies", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -208,6 +231,45 @@ pub const AgentContextManagement = struct {
         }
         if (self.max_summary_batches) |value| {
             try jw.objectField("max_summary_batches");
+            try jw.write(value);
+        }
+        if (self.policies) |value| {
+            try jw.objectField("policies");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Request-scoped policies for the context hooks (see zig/POLICY_HOOKS.md). Each is checked against the hook's built-in and project rules before use; one that fails is rejected with 400, naming the rule and a counterexample input. An omitted hook uses the cluster's installed policy, or the default. Policies only choose among actions the mechanism allows: the prompt still fits target_input_tokens or the request fails as before.
+pub const AgentContextPolicies = struct {
+    /// Policy for agent.compaction_target, returning the percentage (25-100) of target_input_tokens to compact down to.
+    compaction_target: ?[]const u8 = null,
+    /// Policy for agent.unit_action, returning reduce or skip for one eligible exchange.
+    unit_action: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "compaction_target", "compaction_target", true },
+        .{ "unit_action", "unit_action", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.compaction_target) |value| {
+            try jw.objectField("compaction_target");
+            try jw.write(value);
+        }
+        if (self.unit_action) |value| {
+            try jw.objectField("unit_action");
             try jw.write(value);
         }
         try jw.endObject();

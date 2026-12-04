@@ -1,0 +1,151 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Server binding of the policy hook registry to agent mechanisms.
+//!
+//! One process-wide registry holds installed policies (see
+//! `zig/POLICY_HOOKS.md`). Agent requests may also carry request-scoped
+//! policies, which are checked once and cached by source.
+const std = @import("std");
+const api = @import("antfly_metadata_openapi");
+const policy = @import("antfly_local_sources").policy;
+const preparation = @import("antfly_generating").context_management.preparation;
+
+pub const Registry = policy.Registry;
+pub const Report = policy.registry.Report;
+const hooks = policy.hooks;
+
+var shared_registry: ?*Registry = null;
+var shared_lock: std.atomic.Mutex = .unlocked;
+
+/// The process-wide registry, created on first use. Policies live for the
+/// process; persistence and replication belong to the metadata layer.
+pub fn registry() error{OutOfMemory}!*Registry {
+    if (@atomicLoad(?*Registry, &shared_registry, .acquire)) |r| return r;
+    while (!shared_lock.tryLock()) std.atomic.spinLoopHint();
+    defer shared_lock.unlock();
+    if (shared_registry) |r| return r;
+    const gpa = std.heap.page_allocator;
+    const r = try gpa.create(Registry);
+    r.* = Registry.init(gpa) catch |err| {
+        gpa.destroy(r);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            // Catalog defaults are proven by unit tests; this is unreachable
+            // in a correct build.
+            else => @panic("policy hook catalog failed to initialize"),
+        };
+    };
+    @atomicStore(?*Registry, &shared_registry, r, .release);
+    return r;
+}
+
+/// Policy hooks for one context preparation. Holds references to the
+/// request-scoped policies it decided with; call `deinit` afterwards.
+pub const ContextHooks = struct {
+    reg: *Registry,
+    target: ?policy.registry.Checked = null,
+    unit: ?policy.registry.Checked = null,
+    /// The failed check for an invalid request policy.
+    report: Report = .{},
+
+    /// Returns null when no request policy is given and no policy is
+    /// installed, so the default path is unchanged.
+    pub fn init(config: api.AgentContextManagement, out: *ContextHooks) error{ OutOfMemory, InvalidContextPolicy }!bool {
+        const reg = try registry();
+        out.* = .{ .reg = reg };
+        const requested = config.policies orelse api.AgentContextPolicies{};
+        errdefer out.deinit();
+        if (requested.compaction_target) |source| {
+            out.target = (try reg.checkedPolicy(.agent_compaction_target, source, &out.report)) orelse return error.InvalidContextPolicy;
+        }
+        if (requested.unit_action) |source| {
+            out.unit = (try reg.checkedPolicy(.agent_unit_action, source, &out.report)) orelse return error.InvalidContextPolicy;
+        }
+        return out.target != null or out.unit != null or
+            reg.configured(.agent_compaction_target) or reg.configured(.agent_unit_action);
+    }
+
+    pub fn deinit(self: *ContextHooks) void {
+        if (self.target) |c| c.release(self.reg);
+        if (self.unit) |c| c.release(self.reg);
+        self.target = null;
+        self.unit = null;
+    }
+
+    pub fn hooksValue(self: *ContextHooks) preparation.Hooks {
+        return .{ .ptr = self, .target_pct_fn = targetPct, .unit_action_fn = unitAction };
+    }
+
+    fn targetPct(raw: *anyopaque, input: preparation.TargetInput) u32 {
+        const self: *ContextHooks = @ptrCast(@alignCast(raw));
+        const T = hooks.CompactionTarget.T;
+        const encoded = T.encode(.{
+            .utilization_pct = input.utilization_pct,
+            .growth_pct = input.growth_pct,
+            .messages_since_compaction = input.messages_since_compaction,
+            .compactable_units = input.compactable_units,
+        });
+        const d = self.reg.decide(.agent_compaction_target, &encoded, if (self.target) |c| c.program() else null);
+        return @intCast(std.math.clamp(d.value, 25, 100));
+    }
+
+    fn unitAction(raw: *anyopaque, input: preparation.UnitInput) preparation.UnitAction {
+        const self: *ContextHooks = @ptrCast(@alignCast(raw));
+        const T = hooks.ContextUnitAction.T;
+        const encoded = T.encode(.{
+            .mode = if (input.mode == .window) .window else .compact,
+            .utilization_pct = input.utilization_pct,
+            .unit = .{
+                .age = input.age,
+                .messages = input.messages,
+                .kbytes = input.kbytes,
+                .is_turn = input.is_turn,
+                .has_tool_results = input.has_tool_results,
+            },
+        });
+        const d = self.reg.decide(.agent_unit_action, &encoded, if (self.unit) |c| c.program() else null);
+        return switch (T.decode(d.value)) {
+            .reduce => .reduce,
+            .skip => .skip,
+        };
+    }
+};
+
+test "agent policy context hooks are inert without policies" {
+    var h: ContextHooks = undefined;
+    try std.testing.expect(!try ContextHooks.init(.{ .context_window_tokens = 1000 }, &h));
+    h.deinit();
+}
+
+test "agent policy context hooks check request policies once and decide with them" {
+    var h: ContextHooks = undefined;
+    const config: api.AgentContextManagement = .{ .context_window_tokens = 1000, .policies = .{
+        .compaction_target = "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100",
+        .unit_action = "if unit.age == 0 and unit.has_tool_results then skip else reduce",
+    } };
+    try std.testing.expect(try ContextHooks.init(config, &h));
+    defer h.deinit();
+    const hv = h.hooksValue();
+    try std.testing.expectEqual(@as(u32, 60), hv.target_pct_fn.?(hv.ptr, .{ .utilization_pct = 90, .growth_pct = 1000, .messages_since_compaction = 4, .compactable_units = 2 }));
+    try std.testing.expectEqual(@as(u32, 100), hv.target_pct_fn.?(hv.ptr, .{ .utilization_pct = 70, .growth_pct = 10, .messages_since_compaction = 4, .compactable_units = 2 }));
+    try std.testing.expectEqual(preparation.UnitAction.skip, hv.unit_action_fn.?(hv.ptr, .{ .mode = .compact, .utilization_pct = 120, .age = 0, .messages = 2, .kbytes = 1, .is_turn = false, .has_tool_results = true }));
+
+    var bad: ContextHooks = undefined;
+    try std.testing.expectError(error.InvalidContextPolicy, ContextHooks.init(.{ .context_window_tokens = 1000, .policies = .{
+        .compaction_target = "if s.messages_since_compaction >= 2 then 30 else 100",
+    } }, &bad));
+    try std.testing.expectEqualStrings("no_thrashing", bad.report.rule().?);
+}

@@ -1,0 +1,504 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Policy hook runtime.
+//!
+//! A `Hook` owns its schema, its compiled default policy and rules, and
+//! decision counters. `decide` evaluates an installed policy, enforces every
+//! rule on its output, and falls back to the default policy on a violation.
+//! Callers own installed and shadow programs and their lifetime.
+//!
+//! `Typed` derives a schema from Zig input and output types, so call sites
+//! pass structs and receive enums instead of raw values.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const lang = @import("lang.zig");
+const checker = @import("checker.zig");
+const Value = lang.Value;
+const Program = lang.Program;
+const Schema = lang.Schema;
+
+pub const RuleDef = struct {
+    name: []const u8,
+    source: []const u8,
+    description: []const u8 = "",
+};
+
+pub const Definition = struct {
+    name: []const u8,
+    version: u32 = 1,
+    description: []const u8 = "",
+    schema: *const Schema,
+    default_policy: []const u8,
+    rules: []const RuleDef = &.{},
+};
+
+pub const Source = enum(u8) {
+    /// The installed policy decided.
+    policy,
+    /// No policy is installed.
+    default,
+    /// The installed policy broke a rule or its output range; the default decided.
+    fallback_violation,
+};
+
+pub const Decision = struct {
+    value: Value,
+    source: Source,
+};
+
+pub const Counters = struct {
+    decisions: std.atomic.Value(u64) = .init(0),
+    policy_decisions: std.atomic.Value(u64) = .init(0),
+    violations: std.atomic.Value(u64) = .init(0),
+    default_violations: std.atomic.Value(u64) = .init(0),
+    shadow_evaluations: std.atomic.Value(u64) = .init(0),
+    shadow_disagreements: std.atomic.Value(u64) = .init(0),
+    shadow_violations: std.atomic.Value(u64) = .init(0),
+
+    pub const Snapshot = struct {
+        decisions: u64,
+        policy_decisions: u64,
+        violations: u64,
+        default_violations: u64,
+        shadow_evaluations: u64,
+        shadow_disagreements: u64,
+        shadow_violations: u64,
+    };
+
+    pub fn snapshot(c: *const Counters) Snapshot {
+        return .{
+            .decisions = c.decisions.load(.monotonic),
+            .policy_decisions = c.policy_decisions.load(.monotonic),
+            .violations = c.violations.load(.monotonic),
+            .default_violations = c.default_violations.load(.monotonic),
+            .shadow_evaluations = c.shadow_evaluations.load(.monotonic),
+            .shadow_disagreements = c.shadow_disagreements.load(.monotonic),
+            .shadow_violations = c.shadow_violations.load(.monotonic),
+        };
+    }
+
+    fn bump(v: *std.atomic.Value(u64)) void {
+        _ = v.fetchAdd(1, .monotonic);
+    }
+};
+
+pub const Hook = struct {
+    def: Definition,
+    default: Program,
+    rules: []Program,
+    counters: Counters = .{},
+
+    pub const InitError = error{InvalidHookDefinition} || Allocator.Error;
+
+    /// Compiles the default policy and rules. A definition whose default does
+    /// not compile or fails its own rules is a programming error, reported
+    /// through `diag`.
+    pub fn init(gpa: Allocator, def: Definition, diag: *lang.Diagnostic) InitError!Hook {
+        var default = lang.compile(gpa, def.schema, .policy, def.default_policy, diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidHookDefinition,
+        };
+        errdefer default.deinit(gpa);
+        if (def.rules.len > checker.max_rules) {
+            diag.set(0, "hook {s} declares too many rules", .{def.name});
+            return error.InvalidHookDefinition;
+        }
+        const rules = try gpa.alloc(Program, def.rules.len);
+        var compiled: usize = 0;
+        errdefer {
+            for (rules[0..compiled]) |*r| r.deinit(gpa);
+            gpa.free(rules);
+        }
+        for (def.rules, rules) |r, *slot| {
+            slot.* = lang.compile(gpa, def.schema, .rule, r.source, diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidHookDefinition,
+            };
+            compiled += 1;
+        }
+        return .{ .def = def, .default = default, .rules = rules };
+    }
+
+    pub fn deinit(h: *Hook, gpa: Allocator) void {
+        h.default.deinit(gpa);
+        for (h.rules) |*r| r.deinit(gpa);
+        gpa.free(h.rules);
+        h.* = undefined;
+    }
+
+    pub fn schema(h: *const Hook) *const Schema {
+        return h.def.schema;
+    }
+
+    pub fn compilePolicy(h: *const Hook, gpa: Allocator, source: []const u8, diag: *lang.Diagnostic) lang.CompileError!Program {
+        return lang.compile(gpa, h.def.schema, .policy, source, diag);
+    }
+
+    /// Compiles extra project rules against this hook's schema.
+    pub fn compileRule(h: *const Hook, gpa: Allocator, source: []const u8, diag: *lang.Diagnostic) lang.CompileError!Program {
+        return lang.compile(gpa, h.def.schema, .rule, source, diag);
+    }
+
+    /// Checks a policy against the built-in rules plus `extra` project rules.
+    pub fn check(h: *const Hook, gpa: Allocator, policy: *const Program, extra: []const Program, options: checker.Options) Allocator.Error!checker.Result {
+        if (extra.len == 0) return checker.check(gpa, policy, h.rules, options);
+        const all = try gpa.alloc(Program, h.rules.len + extra.len);
+        defer gpa.free(all);
+        @memcpy(all[0..h.rules.len], h.rules);
+        @memcpy(all[h.rules.len..], extra);
+        return checker.check(gpa, policy, all, options);
+    }
+
+    /// Name of rule `index` in the combined list used by `check`.
+    pub fn ruleName(h: *const Hook, index: ?u16, extra_names: []const []const u8) []const u8 {
+        const i = index orelse return "output_range";
+        if (i < h.def.rules.len) return h.def.rules[i].name;
+        const j = i - h.def.rules.len;
+        return if (j < extra_names.len) extra_names[j] else "project_rule";
+    }
+
+    fn satisfies(h: *const Hook, input: []const Value, out: Value, extra: []const Program) bool {
+        const s = h.def.schema;
+        if (out < s.outputLo() or out > s.outputHi()) return false;
+        for (h.rules) |*r| if (r.eval(input, out) == 0) return false;
+        for (extra) |*r| if (r.eval(input, out) == 0) return false;
+        return true;
+    }
+
+    /// Decides for one input. `active` and `shadow` must be compiled against
+    /// this hook's schema. Rules are enforced on every policy output; the
+    /// default decides when the policy breaks one. `shadow` is evaluated for
+    /// comparison only.
+    pub fn decide(h: *Hook, input: []const Value, active: ?*const Program, shadow: ?*const Program, extra: []const Program) Decision {
+        Counters.bump(&h.counters.decisions);
+        var decision: Decision = undefined;
+        decided: {
+            if (active) |p| {
+                std.debug.assert(p.schema == h.def.schema);
+                const v = p.eval(input, 0);
+                if (h.satisfies(input, v, extra)) {
+                    Counters.bump(&h.counters.policy_decisions);
+                    decision = .{ .value = v, .source = .policy };
+                    break :decided;
+                }
+                Counters.bump(&h.counters.violations);
+                decision = .{ .value = h.default.eval(input, 0), .source = .fallback_violation };
+            } else {
+                decision = .{ .value = h.default.eval(input, 0), .source = .default };
+            }
+            // The default is checked when the hook is defined; a runtime
+            // violation is a checker or definition bug worth counting.
+            if (!h.satisfies(input, decision.value, extra)) Counters.bump(&h.counters.default_violations);
+        }
+        if (shadow) |p| {
+            std.debug.assert(p.schema == h.def.schema);
+            Counters.bump(&h.counters.shadow_evaluations);
+            const v = p.eval(input, 0);
+            if (!h.satisfies(input, v, extra)) Counters.bump(&h.counters.shadow_violations);
+            if (v != decision.value) Counters.bump(&h.counters.shadow_disagreements);
+        }
+        return decision;
+    }
+};
+
+// ---------------------------------------------------------------- typed schemas
+
+/// Derives a hook schema from Zig types.
+///
+/// `Input` is a struct. Its scalar fields are read as `s.<name>`; a nested
+/// struct field `item` contributes `item.<name>` fields. Supported field types
+/// are integers, `bool`, and enums. Every integer field needs an inclusive
+/// range in a `pub const ranges` declaration of the struct that holds it:
+/// `pub const ranges = .{ .ctx_tokens = .{ 0, 1_000_000 } };`.
+///
+/// `Output` is an enum, `bool`, or `i64` with `output_range`.
+pub fn Typed(comptime Input: type, comptime Output: type, comptime output_range: [2]Value) type {
+    return struct {
+        pub const field_count = countFields(Input);
+        const enum_types = collectEnums(Input, Output);
+        const enum_list = buildEnumTypes(enum_types);
+        const field_list = buildFields(Input, enum_types);
+
+        pub const schema: Schema = .{
+            .enums = &enum_list,
+            .fields = &field_list,
+            .output = typeOf(Output, enum_types),
+            .output_min = if (Output == i64) output_range[0] else 0,
+            .output_max = if (Output == i64) output_range[1] else 0,
+        };
+
+        pub fn encode(input: Input) [field_count]Value {
+            var out: [field_count]Value = undefined;
+            var i: usize = 0;
+            inline for (comptime fieldsOf(Input)) |f| {
+                const v = @field(input, f.name);
+                if (@typeInfo(f.type) == .@"struct") {
+                    inline for (comptime fieldsOf(f.type)) |inner| {
+                        out[i] = encodeScalar(inner.type, @field(v, inner.name), rangeOf(f.type, inner.name));
+                        i += 1;
+                    }
+                } else {
+                    out[i] = encodeScalar(f.type, v, rangeOf(Input, f.name));
+                    i += 1;
+                }
+            }
+            return out;
+        }
+
+        pub fn decode(v: Value) Output {
+            return switch (@typeInfo(Output)) {
+                .bool => v != 0,
+                .@"enum" => blk: {
+                    const fields = comptime fieldsOf(Output);
+                    inline for (fields, 0..) |f, idx| {
+                        if (v == idx) break :blk @fromBackingInt(@intCast(f.value));
+                    }
+                    unreachable;
+                },
+                else => v,
+            };
+        }
+
+        pub fn encodeOutput(o: Output) Value {
+            return encodeScalar(Output, o, .{ std.math.minInt(i64), std.math.maxInt(i64) });
+        }
+    };
+}
+
+fn rangeOf(comptime T: type, comptime name: []const u8) [2]Value {
+    if (@hasDecl(T, "ranges") and @hasField(@TypeOf(T.ranges), name)) {
+        const r = @field(T.ranges, name);
+        return .{ r[0], r[1] };
+    }
+    return .{ 0, 0 };
+}
+
+/// Clamps integers into their declared range, so the policy only ever sees
+/// inputs the checker covered.
+fn encodeScalar(comptime T: type, v: T, comptime range: [2]Value) Value {
+    return switch (@typeInfo(T)) {
+        .bool => @intFromBool(v),
+        .@"enum" => blk: {
+            inline for (comptime fieldsOf(T), 0..) |f, idx| {
+                if (@backingInt(v) == f.value) break :blk idx;
+            }
+            unreachable;
+        },
+        .int => blk: {
+            const wide: i128 = v;
+            break :blk @intCast(std.math.clamp(wide, range[0], range[1]));
+        },
+        else => @compileError("unsupported policy field type " ++ @typeName(T)),
+    };
+}
+
+fn countFields(comptime Input: type) usize {
+    var n: usize = 0;
+    for (fieldsOf(Input)) |f| {
+        n += if (@typeInfo(f.type) == .@"struct") fieldsOf(f.type).len else 1;
+    }
+    return n;
+}
+
+const EnumSet = struct { types: [16]type, len: usize };
+
+fn collectEnums(comptime Input: type, comptime Output: type) EnumSet {
+    comptime {
+        var set: EnumSet = .{ .types = undefined, .len = 0 };
+        if (@typeInfo(Output) == .@"enum") addEnum(&set, Output);
+        for (fieldsOf(Input)) |f| {
+            if (@typeInfo(f.type) == .@"struct") {
+                for (fieldsOf(f.type)) |inner| if (@typeInfo(inner.type) == .@"enum") addEnum(&set, inner.type);
+            } else if (@typeInfo(f.type) == .@"enum") addEnum(&set, f.type);
+        }
+        return set;
+    }
+}
+
+fn addEnum(comptime set: *EnumSet, comptime T: type) void {
+    for (set.types[0..set.len]) |t| if (t == T) return;
+    set.types[set.len] = T;
+    set.len += 1;
+}
+
+fn enumId(comptime set: EnumSet, comptime T: type) u8 {
+    for (set.types[0..set.len], 0..) |t, i| if (t == T) return i;
+    unreachable;
+}
+
+fn shortName(comptime T: type) []const u8 {
+    const full = @typeName(T);
+    const dot = std.mem.lastIndexOfScalar(u8, full, '.') orelse return full;
+    return full[dot + 1 ..];
+}
+
+fn buildEnumTypes(comptime set: EnumSet) [set.len]lang.EnumType {
+    comptime {
+        var out: [set.len]lang.EnumType = undefined;
+        for (set.types[0..set.len], 0..) |T, i| {
+            const fields = fieldsOf(T);
+            var names: [fields.len][]const u8 = undefined;
+            for (fields, 0..) |f, j| names[j] = f.name;
+            const final = names;
+            out[i] = .{ .name = shortName(T), .values = &final };
+        }
+        return out;
+    }
+}
+
+fn typeOf(comptime T: type, comptime set: EnumSet) lang.Type {
+    return switch (@typeInfo(T)) {
+        .bool => lang.Type.boolean,
+        .@"enum" => lang.Type.enumeration(enumId(set, T)),
+        .int => lang.Type.int,
+        else => @compileError("unsupported policy type " ++ @typeName(T)),
+    };
+}
+
+fn scalarField(comptime Holder: type, comptime scope: []const u8, comptime f: FieldInfo, comptime set: EnumSet) lang.Field {
+    const t = typeOf(f.type, set);
+    if (t.kind == .int and !(@hasDecl(Holder, "ranges") and @hasField(@TypeOf(Holder.ranges), f.name)))
+        @compileError("integer policy field '" ++ f.name ++ "' needs a range in " ++ @typeName(Holder) ++ ".ranges");
+    const r = rangeOf(Holder, f.name);
+    return .{ .scope = scope, .name = f.name, .ty = t, .min = r[0], .max = r[1] };
+}
+
+fn buildFields(comptime Input: type, comptime set: EnumSet) [countFields(Input)]lang.Field {
+    comptime {
+        var out: [countFields(Input)]lang.Field = undefined;
+        var i: usize = 0;
+        for (fieldsOf(Input)) |f| {
+            if (@typeInfo(f.type) == .@"struct") {
+                for (fieldsOf(f.type)) |inner| {
+                    out[i] = scalarField(f.type, f.name, inner, set);
+                    i += 1;
+                }
+            } else {
+                out[i] = scalarField(Input, "s", f, set);
+                i += 1;
+            }
+        }
+        return out;
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+const Action = enum { keep, summarize, drop };
+const Kind = enum { turn, exchange };
+const UnitInput = struct {
+    utilization_pct: u32,
+    mode_strict: bool,
+    unit: struct {
+        age: u32,
+        kind: Kind,
+        pinned: bool,
+
+        pub const ranges = .{ .age = .{ 0, 4096 } };
+    },
+
+    pub const ranges = .{ .utilization_pct = .{ 0, 1000 } };
+};
+const UnitHook = Typed(UnitInput, Action, .{ 0, 0 });
+
+test "policy runtime derives schemas from Zig types" {
+    const s = &UnitHook.schema;
+    try testing.expectEqual(@as(usize, 5), s.fields.len);
+    try testing.expectEqualStrings("unit", s.fields[2].scope);
+    try testing.expectEqualStrings("age", s.fields[2].name);
+    try testing.expectEqual(@as(Value, 4096), s.fields[2].max);
+    try testing.expectEqualStrings("Action", s.enums[s.output.enum_id].name);
+    const encoded = UnitHook.encode(.{ .utilization_pct = 5000, .mode_strict = true, .unit = .{ .age = 3, .kind = .exchange, .pinned = false } });
+    // Out-of-range integers clamp to the declared range.
+    try testing.expectEqualSlices(Value, &.{ 1000, 1, 3, 1, 0 }, &encoded);
+    try testing.expectEqual(Action.drop, UnitHook.decode(2));
+}
+
+test "policy runtime enforces rules and falls back to the default" {
+    var diag: lang.Diagnostic = .{};
+    var hook = try Hook.init(testing.allocator, .{
+        .name = "unit_action",
+        .schema = &UnitHook.schema,
+        .default_policy = "if unit.pinned then keep else summarize",
+        .rules = &.{.{ .name = "pinned_kept", .source = "unit.pinned => out == keep" }},
+    }, &diag);
+    defer hook.deinit(testing.allocator);
+
+    var bad = try hook.compilePolicy(testing.allocator, "if unit.age > 2 then drop else keep", &diag);
+    defer bad.deinit(testing.allocator);
+    var good = try hook.compilePolicy(testing.allocator, "if unit.pinned or unit.age < 2 then keep else drop", &diag);
+    defer good.deinit(testing.allocator);
+
+    // The checker rejects the bad policy and names the rule.
+    const result = try hook.check(testing.allocator, &bad, &.{}, .{});
+    try testing.expect(result.outcome == .violated);
+    try testing.expectEqualStrings("pinned_kept", hook.ruleName(result.outcome.violated.rule, &.{}));
+    try testing.expect((try hook.check(testing.allocator, &good, &.{}, .{})).ok());
+
+    const pinned_old = UnitHook.encode(.{ .utilization_pct = 90, .mode_strict = false, .unit = .{ .age = 9, .kind = .turn, .pinned = true } });
+    const plain_old = UnitHook.encode(.{ .utilization_pct = 90, .mode_strict = false, .unit = .{ .age = 9, .kind = .turn, .pinned = false } });
+
+    // Even if installed unchecked, the runtime never lets the bad policy drop a pinned unit.
+    const d1 = hook.decide(&pinned_old, &bad, null, &.{});
+    try testing.expectEqual(Source.fallback_violation, d1.source);
+    try testing.expectEqual(Action.keep, UnitHook.decode(d1.value));
+    const d2 = hook.decide(&plain_old, &bad, null, &.{});
+    try testing.expectEqual(Source.policy, d2.source);
+    try testing.expectEqual(Action.drop, UnitHook.decode(d2.value));
+
+    // Shadow evaluation counts disagreements without acting.
+    const d3 = hook.decide(&plain_old, null, &good, &.{});
+    try testing.expectEqual(Source.default, d3.source);
+    try testing.expectEqual(Action.summarize, UnitHook.decode(d3.value));
+    const snap = hook.counters.snapshot();
+    try testing.expectEqual(@as(u64, 3), snap.decisions);
+    try testing.expectEqual(@as(u64, 1), snap.violations);
+    try testing.expectEqual(@as(u64, 1), snap.shadow_disagreements);
+    try testing.expectEqual(@as(u64, 0), snap.default_violations);
+}
+
+test "policy runtime rejects definitions whose default does not compile" {
+    var diag: lang.Diagnostic = .{};
+    try testing.expectError(error.InvalidHookDefinition, Hook.init(testing.allocator, .{
+        .name = "broken",
+        .schema = &UnitHook.schema,
+        .default_policy = "unit.age",
+    }, &diag));
+}
+
+const FieldInfo = struct { name: [:0]const u8, type: type, value: comptime_int };
+
+fn fieldsOf(comptime T: type) []const FieldInfo {
+    comptime {
+        switch (@typeInfo(T)) {
+            .@"struct" => |s| {
+                var out: [s.field_names.len]FieldInfo = undefined;
+                for (s.field_names, s.field_types, 0..) |n, t, i| out[i] = .{ .name = n, .type = t, .value = 0 };
+                const final = out;
+                return &final;
+            },
+            .@"enum" => |e| {
+                var out: [e.field_names.len]FieldInfo = undefined;
+                for (e.field_names, e.field_values, 0..) |n, v, i| out[i] = .{ .name = n, .type = void, .value = v };
+                const final = out;
+                return &final;
+            },
+            else => @compileError("expected a struct or enum"),
+        }
+    }
+}

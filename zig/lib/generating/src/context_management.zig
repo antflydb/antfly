@@ -32,6 +32,8 @@ pub const Config = struct {
     summarizer: ?g.GeneratorConfig = null,
     /// Internal, request-owned provenance. This is not a public model option.
     sources: []const SourceBinding = &.{},
+    /// Optional policy hooks; see preparation.Hooks.
+    hooks: ?preparation.Hooks = null,
 };
 pub const Event = struct {
     diagnostics: preparation.Diagnostics,
@@ -259,6 +261,7 @@ pub fn prepare(a: std.mem.Allocator, runner: anytype, config: Config, chain: []c
         .summary_input_tokens = config.summarizer_context_window_tokens - config.summary_output_tokens,
         .summary_output_tokens = config.summary_output_tokens,
         .max_batches = config.max_summary_batches,
+        .hooks = config.hooks,
     }, .{ .ptr = &counter, .count_fn = Counter.count }, .{ .ptr = &adapter, .count_fn = @TypeOf(adapter).count }, .{ .ptr = &adapter, .run_fn = @TypeOf(adapter).run }, control);
     return .{ .messages = try destinationMessages(a, chain, try effectiveMessagesWithSources(a, source, result.next.keep, result.rendered_memory, config.sources)), .next = result.next, .event = .{ .diagnostics = result.diagnostics, .summary_provider = if (result.diagnostics.batches > 0) @tagName(cfg.provider) else null, .summary_model = if (result.diagnostics.batches > 0) cfg.model else null } };
 }
