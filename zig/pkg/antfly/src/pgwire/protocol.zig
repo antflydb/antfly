@@ -2245,7 +2245,7 @@ pub const Session = struct {
             if (!columnsEqual(description.columns, result.columns) or !std.mem.startsWith(u8, result.command_tag, "SELECT") or
                 result.mutation_outcome != null or result.ddl_receipt_json != null or result.catalog_receipt_json != null or result.continuation != null or
                 result.transaction_status != self.status or !same_session or result.rowCount() > self.limits.result_rows) return error.InvalidResult;
-            spool.?.store.append(result, self.limits.cursor_rows) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
+            spool.?.store.appendChecked(result, self.limits.cursor_rows, &req) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
         }
         const owned_statement = try arena.allocator().dupe(u8, statement);
         const session_id = try arena.allocator().dupe(u8, self.session_id orelse "");
@@ -2380,7 +2380,7 @@ pub const Session = struct {
                 if (page.result.rowCount() == 0 and !page.exhausted) return error.InvalidResult;
                 if (page.result.sql_nulls) |flags| if (flags.len != page.result.rowCount()) return error.InvalidResult;
                 if (output.capture) |capture| {
-                    capture.rows.?.store.append(page.result, self.limits.cursor_rows) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
+                    capture.rows.?.store.appendChecked(page.result, self.limits.cursor_rows, &req) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
                     capture.count += page.result.rowCount();
                 } else if (!fetch.move) {
                     if (!pulled and output.describe) try self.rowDescription(cursor.description.columns, formats);
@@ -2443,7 +2443,7 @@ pub const Session = struct {
                 try req.check();
                 if (page.result.mutation_outcome != null or page.result.continuation != null or page.result.session_id != null or page.result.rowCount() > wanted or !columnsEqual(cursor.description.columns, page.result.columns)) return error.InvalidResult;
                 if (page.result.rowCount() == 0 and !page.exhausted) return error.InvalidResult;
-                spool.append(page.result, self.limits.cursor_rows) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
+                spool.appendChecked(page.result, self.limits.cursor_rows, &req) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
                 cursor.exhausted = page.exhausted;
             }
             if (cursor.exhausted) stream.detach.?(stream.context);
@@ -3227,10 +3227,13 @@ pub const Session = struct {
         }
     }
     fn encodeDataRow(self: *Session, bytes: *std.Io.Writer.Allocating, columns: []const backend.Column, formats: []const u16, row: []const std.json.Value, null_flags: ?[]const bool) !void {
+        const req = self.request("", &.{}, &.{});
+        var work = req.workContext(self.alloc);
         if (row.len != columns.len) return error.InvalidResult;
         if (null_flags) |flags| if (flags.len != row.len) return error.InvalidResult;
         bytes.writer.writeInt(u16, @intCast(row.len), .big) catch return error.OutOfMemory;
         for (row, columns, 0..) |value, column, index| {
+            try req.check();
             const payload_limit = self.limits.frame_bytes -| 4;
             const remaining_headers = (row.len - index) * 4;
             if (bytes.written().len > payload_limit or remaining_headers > payload_limit - bytes.written().len) return error.ProgramLimitExceeded;
@@ -3243,7 +3246,7 @@ pub const Session = struct {
             }
             const position = bytes.written().len;
             bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
-            values.encodeColumnInto(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+            values.encodeColumnWithContext(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit, &work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
             const length = bytes.written().len - position - 4;
             if (length > self.limits.frame_bytes -| 4 or length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
             std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);
@@ -3251,6 +3254,9 @@ pub const Session = struct {
         if (bytes.written().len > self.limits.frame_bytes -| 4) return error.ProgramLimitExceeded;
     }
     fn appendDataCell(self: *Session, bytes: *std.Io.Writer.Allocating, scratch: std.mem.Allocator, column: backend.Column, format: u16, value: backend.Cell, remaining_columns: usize) !void {
+        const req = self.request("", &.{}, &.{});
+        try req.check();
+        var work = req.workContext(scratch);
         const payload_limit = self.limits.frame_bytes -| 4;
         const remaining_headers = std.math.mul(usize, remaining_columns, 4) catch return error.ProgramLimitExceeded;
         if (bytes.written().len > payload_limit or remaining_headers > payload_limit - bytes.written().len) return error.ProgramLimitExceeded;
@@ -3262,7 +3268,7 @@ pub const Session = struct {
         }
         const position = bytes.written().len;
         bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
-        values.encodeCellInto(scratch, &bytes.writer, column, format, value, cell_limit) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+        values.encodeCellWithContext(scratch, &bytes.writer, column, format, value, cell_limit, &work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
         const length = bytes.written().len - position - 4;
         if (length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
         std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);

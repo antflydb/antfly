@@ -5647,3 +5647,13 @@ test "pgwire logical walsender authenticates before CopyBoth and serializes feed
     defer a.free(messages);
     try std.testing.expect(std.mem.indexOf(u8, messages, "WcCZ") != null);
 }
+
+test "pgwire rejects a session budget too small for one authenticated connection" {
+    var mock: Mock = .{};
+    try std.testing.expectError(error.InvalidPgwireConfig, @import("server.zig").start(std.testing.allocator, .{
+        .io = std.testing.io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_session_bytes = 1,
+    }));
+}

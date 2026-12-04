@@ -3802,6 +3802,11 @@ pub const Grouped = struct {
 };
 
 pub fn cloneDatum(alloc: Allocator, value: Datum) anyerror!Datum {
+    return cloneDatumWithContext(alloc, value, null);
+}
+
+pub fn cloneDatumWithContext(alloc: Allocator, value: Datum, context: ?*@import("numeric/value.zig").Context) anyerror!Datum {
+    if (context) |work| try work.pollCheckpoint(1);
     try value.validateCarrier();
     if (value.read_failure != null) return value;
     if (value.isVoid()) return value;
@@ -3834,7 +3839,7 @@ pub fn cloneDatum(alloc: Allocator, value: Datum) anyerror!Datum {
     if (value.numeric) |number| {
         if (value.sql_null or value.array != null or value.patterns() != null or value.value != .null) return error.SqlTypeMismatch;
         const exact = @import("numeric/value.zig");
-        var ctx: exact.Context = .{ .alloc = alloc };
+        var ctx: exact.Context = .{ .alloc = alloc, .parent = context };
         try exact.validateCanonical(&ctx, number.*);
         const owned = try alloc.create(exact.Value);
         errdefer alloc.destroy(owned);
@@ -3849,7 +3854,15 @@ pub fn cloneDatum(alloc: Allocator, value: Datum) anyerror!Datum {
         if (array.stored) |stored| {
             const copy = try alloc.create(@import("../common/sql_array_layout.zig").View);
             copy.* = stored.*;
-            copy.bytes = try alloc.dupe(u8, stored.bytes);
+            const bytes = try alloc.alloc(u8, stored.bytes.len);
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                const end = @min(bytes.len, offset +| 16384);
+                if (context) |work| try work.pollCheckpoint(end - offset);
+                @memcpy(bytes[offset..end], stored.bytes[offset..end]);
+                offset = end;
+            }
+            copy.bytes = bytes;
             owned.* = .{ .element_type = array.element_type, .dimensions = dimensions, .stored = copy };
             return Datum.typedArray(owned);
         }
@@ -3858,7 +3871,7 @@ pub fn cloneDatum(alloc: Allocator, value: Datum) anyerror!Datum {
         for (0..array.cardinality(), elements) |array_cell_0, *out| {
             const element = array.flatCell(array_cell_0);
             if (element.array != null) return error.SqlTypeMismatch;
-            out.* = try cloneDatum(alloc, element);
+            out.* = try cloneDatumWithContext(alloc, element, context);
             if (array.prepared_footprint == null) footprint +|= try datumBytes(out.*);
         }
         owned.* = .{ .element_type = array.element_type, .dimensions = dimensions, .elements = elements, .prepared_footprint = array.prepared_footprint orelse footprint };
