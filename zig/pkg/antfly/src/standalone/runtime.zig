@@ -2379,7 +2379,7 @@ const LocalStandaloneMetadata = struct {
                 copied_table = true;
                 if (std.mem.indexOf(u8, value.indexes_json, "\"projection_only\"") != null) {
                     const store = self.lifecycle_store orelse return error.MissingMetadataStore;
-                    const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesAlloc(store, self.alloc, group_ids.main_metadata_group_id, value.name, self.durable_revision, true);
+                    const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesAlloc(store, self.alloc, group_ids.main_metadata_group_id, value.name, self.epoch, true);
                     self.alloc.free(tables[0].indexes_json);
                     tables[0].indexes_json = indexes;
                 }
