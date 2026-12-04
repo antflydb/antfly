@@ -48,6 +48,13 @@ else:
 assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
 assert sys.argv[sys.argv.index('--prefill-chunk-size') + 1] == '7'
 begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
+if '--video' in sys.argv and not begin:
+    assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'streamed'
+    assert sys.argv[sys.argv.index('--a4b-memory-budget-mb') + 1] == '6144'
+else:
+    assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'resident'
+if '--a4b-stage-forwarded-prompt' in sys.argv:
+    assert begin and reader.read(40) == b'PFX1' + struct.pack('<I', 9) + bytes(32)
 writer.write(struct.pack('<4s7I32s', b'AFS1', begin, end, 30, 2816, 9, 7, 3, bytes(32)))
 writer.flush()
 assert reader.read(4) == b'RUN1'
@@ -84,6 +91,7 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
                 kv_budget_mb=5120,
                 prefill_chunk_size=7,
                 prefill_read_ahead=True,
+                share_media_prompt=False,
                 image=None,
                 video=None,
                 tokens=3,
@@ -118,6 +126,8 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
                 with self.subTest(kind=kind):
                     args.out_dir = root / kind
                     args.out_dir.mkdir()
+                    args.share_media_prompt = kind == "video"
+                    args.streamed_stage = [(0, 6144)] if kind == "video" else []
                     setattr(args, kind, list(map(str, media)))
                     result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
                     self.assertEqual(result["token_ids"], [1, 2, 3])

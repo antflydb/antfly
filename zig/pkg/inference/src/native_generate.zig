@@ -136,6 +136,7 @@ const Options = struct {
     no_bos: bool = false,
     raw_decode_bench: bool = false,
     pipeline_stage: ?[2]u16 = null,
+    stage_forwarded_prompt: bool = false,
     ignore_eos: bool = false,
     cache_dtype: ?[]const u8 = null,
     cache_compaction_ratio: ?f32 = null,
@@ -307,6 +308,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.raw_decode_bench and opts.draft_model != null and opts.speculation_policy != .off) return error.RawDecodeBenchSpeculationUnsupported;
     if (opts.raw_decode_bench and opts.stream) return error.RawDecodeBenchStreamingUnsupported;
     const stage_media = opts.pipeline_stage != null and (opts.video_path != null or opts.image_count != 0);
+    if (opts.stage_forwarded_prompt and (!stage_media or opts.pipeline_stage.?[0] == 0)) return error.InvalidArguments;
     if (opts.pipeline_stage != null and (opts.backend != .metal or opts.mode != .eager or opts.max_tokens < 1 or
         opts.temperature != 0 or !opts.ignore_eos or (opts.raw_prompt == stage_media) or opts.draft_model != null or
         opts.stream or opts.raw_decode_bench or opts.server_url != null or opts.require_server or
@@ -962,8 +964,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const created_decode_state_at = std.Io.Timestamp.now(io, .awake);
     defer decode_state.deinit();
     if (opts.pipeline_stage) |range| {
-        if (kv_dtype != .f16 or graph_mode or opts.a4b_residency_mode != .resident) return error.InvalidArguments;
-        if (!stage_media) return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, prompt_encoded.ids[0..prompt_tokens], null, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
+        if (kv_dtype != .f16 or graph_mode or opts.a4b_residency_mode == .auto) return error.InvalidArguments;
+        if (!stage_media) return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, prompt_encoded.ids[0..prompt_tokens], null, null, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
+        if (opts.stage_forwarded_prompt) return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, &.{}, null, prompt_tokens, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
     }
     var draft_kv_manager: ?runtime.kv.manager.KvManager = null;
     defer if (draft_kv_manager) |*manager| manager.deinit();
@@ -1054,7 +1057,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             if (prepared.input_embeddings) |embeddings| cb.free(embeddings);
             prepared.input_embeddings = null;
         }
-        return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, stage_ids, prepared.input_embeddings, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
+        return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, stage_ids, prepared.input_embeddings, null, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state);
     }
 
     const profile_started = if (opts.kernel_jit_profile_out != null)
@@ -7611,6 +7614,8 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.repetition_penalty = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--a4b-stage-forwarded-prompt")) {
+            opts.stage_forwarded_prompt = true;
         } else if (std.mem.eql(u8, arg, "--a4b-pipeline-stage")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;

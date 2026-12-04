@@ -127,6 +127,16 @@ async def relay_stage(
 
 
 async def benchmark(args):
+    image_paths = getattr(args, "image", None)
+    video_paths = getattr(args, "video", None)
+    share_media_prompt = getattr(args, "share_media_prompt", False)
+    streamed = {}
+    for index, budget in getattr(args, "streamed_stage", None) or []:
+        if index in streamed or not 0 <= index < len(args.worker) or budget < 1:
+            raise ValueError(
+                "streamed stage needs a unique zero-based index and positive MiB budget"
+            )
+        streamed[index] = budget
     workers = []
     logs = []
     started = time.monotonic()
@@ -136,7 +146,7 @@ async def benchmark(args):
         )
         if any(digest != args.sha256 for digest in checkpoints):
             raise ValueError("checkpoint verification failed")
-        media = args.image or args.video
+        media = image_paths or video_paths
         media_digest = None
         if media:
             if len(media) != len(args.worker):
@@ -171,7 +181,7 @@ async def benchmark(args):
                 "f16",
                 *(
                     [
-                        "--image" if args.image else "--video",
+                        "--image" if image_paths else "--video",
                         media[idx],
                         "--disable-thinking",
                     ]
@@ -182,14 +192,16 @@ async def benchmark(args):
                 "--temperature",
                 "0",
                 "--a4b-residency-mode",
-                "resident",
+                "streamed" if idx in streamed else "resident",
                 "--a4b-memory-budget-mb",
-                str(args.budget_mb),
+                str(streamed.get(idx, args.budget_mb)),
                 "--max-tokens",
                 str(args.tokens),
                 "--a4b-pipeline-stage",
                 f"{begin}:{end}",
             ]
+            if idx and share_media_prompt:
+                command.append("--a4b-stage-forwarded-prompt")
             if args.kv_budget_mb is not None:
                 command.extend(["--kv-budget-mb", str(args.kv_budget_mb)])
             if args.prefill_chunk_size is not None:
@@ -204,7 +216,20 @@ async def benchmark(args):
             )
             workers.append(proc)
             begin = int(end)
-        headers = await asyncio.gather(*(p.stdout.readexactly(64) for p in workers))
+        if share_media_prompt:
+            prefix_header = await workers[0].stdout.readexactly(64)
+            if prefix_header[:4] != b"AFS1":
+                raise ValueError("invalid prefix header")
+            # Suffix layers consume activations. They only need the expanded
+            # prompt length for KV positions and its digest for the receipt.
+            descriptor = b"PFX1" + prefix_header[20:24] + prefix_header[-32:]
+            await asyncio.gather(*(send(p, descriptor) for p in workers[1:]))
+            headers = [
+                prefix_header,
+                *await asyncio.gather(*(p.stdout.readexactly(64) for p in workers[1:])),
+            ]
+        else:
+            headers = await asyncio.gather(*(p.stdout.readexactly(64) for p in workers))
         begin = 0
         for header, spec in zip(headers, args.worker):
             magic, lower, upper, layers, width, prompt_len, chunk, tokens, _ = (
@@ -262,10 +287,18 @@ async def benchmark(args):
         return {
             "workers": args.worker,
             "model_sha256": args.sha256,
+            "stage_residency": [
+                {
+                    "mode": "streamed" if i in streamed else "resident",
+                    "budget_mb": streamed.get(i, args.budget_mb),
+                }
+                for i in range(len(workers))
+            ],
             "prompt": args.prompt,
             "prompt_tokens": prompt_len,
             "prompt_sha256_le_i32": headers[0][-32:].hex(),
             "media_sha256": media_digest,
+            "share_media_prompt": share_media_prompt,
             "time_to_first_token_seconds": first_token - verified,
             "time_to_last_token_seconds": finished - verified,
             "end_to_end_seconds": time.monotonic() - verified,
@@ -316,6 +349,14 @@ def main():
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--budget-mb", type=int, default=14500)
     parser.add_argument(
+        "--streamed-stage",
+        action="append",
+        nargs=2,
+        type=int,
+        metavar=("INDEX", "MIB"),
+        help="Stream weights on this zero-based stage with the given memory budget",
+    )
+    parser.add_argument(
         "--kv-budget-mb", type=int, help="KV budget on each stage for long prompts"
     )
     parser.add_argument(
@@ -327,6 +368,11 @@ def main():
         help="Buffer one activation frame per link during prefill",
     )
     parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument(
+        "--share-media-prompt",
+        action="store_true",
+        help="Prepare the expanded prompt and vision embeddings only on the first worker",
+    )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument(
         "--image",
@@ -345,6 +391,8 @@ def main():
     args = parser.parse_args()
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
         parser.error("--prefill-chunk-size must be positive")
+    if args.share_media_prompt and not (args.image or args.video):
+        parser.error("--share-media-prompt requires --image or --video")
     ends = [int(worker[-1]) for worker in args.worker]
     if (
         ends[-1] != 30

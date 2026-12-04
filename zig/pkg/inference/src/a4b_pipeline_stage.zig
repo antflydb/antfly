@@ -30,6 +30,7 @@ pub fn run(
     layers: [2]u16,
     prompt: []const i32,
     prepared_embeddings: ?ops.CT,
+    forwarded_prompt_limit: ?usize,
     tokens: usize,
     prefill_chunk: usize,
     state: *generation.NativeDecodeState,
@@ -37,28 +38,40 @@ pub fn run(
     if (@import("builtin").target.cpu.arch.endian() != .little or
         !@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(cfg) or
         cfg.ple_hidden_size != 0 or cfg.num_kv_shared_layers != 0 or layers[0] >= layers[1] or
-        layers[1] > cfg.num_hidden_layers or prompt.len == 0 or tokens == 0) return error.UnsupportedShape;
-    const chunk = if (prefill_chunk == 0) prompt.len else @min(prompt.len, prefill_chunk);
-    const first = layers[0] == 0;
-    const last = layers[1] == cfg.num_hidden_layers;
-    const ids = try allocator.alloc(i64, prompt.len);
-    defer allocator.free(ids);
-    for (prompt, ids) |token, *id| id.* = token;
-    const incoming = try allocator.alloc(f32, if (first) 0 else try std.math.mul(usize, chunk, cfg.hidden_size));
-    defer allocator.free(incoming);
-    const embedding = if (first) try gpt.getEmbeddingWeight(cb, cfg) else null;
-    defer if (embedding) |weight| cb.free(weight);
+        layers[1] > cfg.num_hidden_layers or tokens == 0) return error.UnsupportedShape;
     var in_buf: [8192]u8 = undefined;
     var out_buf: [8192]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &in_buf);
     var output = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const r = &input.interface;
     const w = &output.interface;
-    try w.writeAll("AFS1");
-    for ([_]usize{ layers[0], layers[1], cfg.num_hidden_layers, cfg.hidden_size, prompt.len, chunk, tokens }) |n|
-        try w.writeInt(u32, std.math.cast(u32, n) orelse return error.UnsupportedShape, .little);
+    const first = layers[0] == 0;
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(prompt), &digest, .{});
+    const prompt_len: usize = if (forwarded_prompt_limit) |limit| received: {
+        if (first or prompt.len != 0 or !std.mem.eql(u8, try r.take(4), "PFX1")) return error.InvalidArguments;
+        const count = try r.takeInt(u32, .little);
+        if (count == 0 or count > limit) return error.PromptTooLong;
+        try r.readSliceAll(&digest);
+        break :received count;
+    } else local: {
+        if (prompt.len == 0) return error.UnsupportedShape;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(prompt), &digest, .{});
+        break :local prompt.len;
+    };
+    const chunk = if (prefill_chunk == 0) prompt_len else @min(prompt_len, prefill_chunk);
+    const last = layers[1] == cfg.num_hidden_layers;
+    const ids = try allocator.alloc(i64, if (first) prompt.len else 0);
+    defer allocator.free(ids);
+    if (first) for (prompt, ids) |token, *id| {
+        id.* = token;
+    };
+    const incoming = try allocator.alloc(f32, if (first) 0 else try std.math.mul(usize, chunk, cfg.hidden_size));
+    defer allocator.free(incoming);
+    const embedding = if (first) try gpt.getEmbeddingWeight(cb, cfg) else null;
+    defer if (embedding) |weight| cb.free(weight);
+    try w.writeAll("AFS1");
+    for ([_]usize{ layers[0], layers[1], cfg.num_hidden_layers, cfg.hidden_size, prompt_len, chunk, tokens }) |n|
+        try w.writeInt(u32, std.math.cast(u32, n) orelse return error.UnsupportedShape, .little);
     try w.writeAll(&digest);
     try w.flush();
     if (!std.mem.eql(u8, try r.take(4), "RUN1")) return error.InvalidArguments;
@@ -67,8 +80,8 @@ pub fn run(
     var consumed: usize = 0;
     var previous: i64 = 0;
     while (generated < tokens) {
-        const prefill = consumed < ids.len;
-        const rows = if (prefill) @min(chunk, ids.len - consumed) else 1;
+        const prefill = consumed < prompt_len;
+        const rows = if (prefill) @min(chunk, prompt_len - consumed) else 1;
         if (prefill) try state.appendPrefillChunk(rows) else try state.appendGeneratedToken();
         const seq = state.total_tokens;
         var context = state.gptDecodeContext(seq, rows);
@@ -96,7 +109,7 @@ pub fn run(
             defer allocator.free(output_rows);
             if (output_rows.len != rows * cfg.hidden_size) return error.InvalidShape;
             try w.writeAll(std.mem.sliceAsBytes(output_rows));
-        } else if (consumed == ids.len) {
+        } else if (consumed == prompt_len) {
             const normalized = try gpt.applyFinalNorm(cb, allocator, cfg, result);
             defer if (normalized != result) cb.free(normalized);
             const token = try gpt.greedyLastTokenTensorFromFinalHiddenRetain(cb, allocator, cfg, .{ .hidden = normalized, .total_rows = rows });
@@ -105,6 +118,6 @@ pub fn run(
             try w.writeInt(u32, @intCast(token.token_id), .little);
         }
         try w.flush();
-        if (consumed == ids.len) generated += 1;
+        if (consumed == prompt_len) generated += 1;
     }
 }
