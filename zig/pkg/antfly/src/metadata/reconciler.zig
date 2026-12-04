@@ -23,6 +23,7 @@ const platform_time = @import("antfly_platform").time;
 const reallocation_request = @import("reallocation_request.zig");
 const transition_controller = @import("transition_controller.zig");
 const transition_state = @import("transition_state.zig");
+const policy_hooks = @import("antfly_local_sources").policy.hooks;
 
 const doc_identity_transition_rollback_reason = "doc_identity_namespace_mismatch";
 const doc_identity_merge_rollback_reason = doc_identity_transition_rollback_reason;
@@ -298,6 +299,28 @@ pub const ReconciliationPlan = struct {
     }
 };
 
+/// Receives hook inputs for mechanism-owned decisions so installed shadow
+/// policies can be compared with the mechanism. It never changes a decision.
+pub const PolicyObserver = struct {
+    ctx: *anyopaque,
+    observe: *const fn (ctx: *anyopaque, hook: u8, inputs: []const i64) void,
+};
+
+/// `storage.split_shard` input for a shard that passed every safety check.
+pub fn splitShardInput(disk_bytes: u64, max_shard_size_bytes: u64, doc_count: u64, shards: u32, max_shards: u32) policy_hooks.SplitShard.Input {
+    const max = @max(max_shard_size_bytes, 1);
+    const raw_pct: u64 = @intCast(@min(std.math.mulWide(u64, disk_bytes, 100) / max, std.math.maxInt(u64)));
+    // Keep the threshold exact: over the maximum is at least 101 even when
+    // the integer percentage rounds down to 100.
+    const size_pct: u64 = if (disk_bytes > max_shard_size_bytes) @max(raw_pct, 101) else @min(raw_pct, 100);
+    return .{
+        .size_pct = @intCast(@min(size_pct, policy_hooks.pct_cap)),
+        .shards = @max(@min(shards, 1024), 1),
+        .shards_left = @min(max_shards -| shards, 1024),
+        .kdocs = @intCast(@min(doc_count / 1000, 1_000_000)),
+    };
+}
+
 pub const Reconciler = struct {
     alloc: std.mem.Allocator,
     config: Config,
@@ -316,6 +339,8 @@ pub const Reconciler = struct {
         shard_cooldown_millis: u64 = 60 * std.time.ms_per_s,
         min_shard_merge_age_millis: u64 = 5 * 60 * std.time.ms_per_s,
         median_key_lookup: ?MedianKeyLookup = null,
+        /// Shadow evaluation of `storage.split_shard`; see `PolicyObserver`.
+        policy_observer: ?PolicyObserver = null,
         clock: platform_clock.Clock = platform_clock.Clock.real(),
         /// Cooldowns use elapsed time independently of wall-clock corrections.
         /// Borrow the deployment clock when running on an injected runtime.
@@ -1184,6 +1209,16 @@ pub const Reconciler = struct {
                 if (!docIdentityNamespaceReadyForAutomaticSplit(status)) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
+                }
+                if (self.config.policy_observer) |observer| {
+                    const encoded = policy_hooks.SplitShard.T.encode(splitShardInput(
+                        status.disk_bytes,
+                        self.config.max_shard_size_bytes,
+                        status.doc_count,
+                        planned_shards,
+                        max_shards_per_table,
+                    ));
+                    observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_split_shard), &encoded);
                 }
                 if (status.disk_bytes <= self.config.max_shard_size_bytes) continue;
                 const lookup = self.config.median_key_lookup orelse {
@@ -6911,10 +6946,28 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     };
 
     var lookup = TestMedianKeyLookup{ .median_key = "doc:m" };
+    const policy = @import("antfly_local_sources").policy;
+    var registry = try policy.Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    // A shadow policy that would split later than the reconciler does.
+    try std.testing.expect((try registry.install(.storage_split_shard, .shadow, "late", "if s.size_pct > 300 and s.shards_left > 0 then split else keep")).ok());
+    const Observer = struct {
+        registry: *policy.Registry,
+        calls: usize = 0,
+        last: [policy_hooks.SplitShard.T.field_count]i64 = undefined,
+        fn observe(ctx: *anyopaque, hook: u8, inputs: []const i64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            @memcpy(&self.last, inputs);
+            self.registry.observe(@fromBackingInt(@intCast(hook)), inputs);
+        }
+    };
+    var observer: Observer = .{ .registry = &registry };
     var reconciler = Reconciler.initWithConfig(std.testing.allocator, .{
         .max_shard_size_bytes = 100,
         .max_shards_per_table = 8,
         .median_key_lookup = lookup.iface(),
+        .policy_observer = .{ .ctx = &observer, .observe = &Observer.observe },
     });
     var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
         .tables = tables,
@@ -6928,6 +6981,34 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try std.testing.expectEqual(@as(u64, 4001), plan.split_admissions[0].record.source_group_id);
     try std.testing.expect(plan.split_admissions[0].record.destination_group_id != 0);
     try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+
+    // The shadow policy saw the shard and disagreed; the reconciler still split.
+    try std.testing.expectEqual(@as(usize, 1), observer.calls);
+    const expected = policy_hooks.SplitShard.T.encode(.{ .size_pct = 200, .shards = 1, .shards_left = 7, .kdocs = 0 });
+    try std.testing.expectEqualSlices(i64, &expected, &observer.last);
+    const counters = registry.hook(.storage_split_shard).counters.snapshot();
+    try std.testing.expectEqual(@as(u64, 1), counters.shadow_evaluations);
+    try std.testing.expectEqual(@as(u64, 1), counters.shadow_disagreements);
+    try std.testing.expectEqual(@as(u64, 0), counters.policy_decisions);
+}
+
+test "metadata reconciler split policy input keeps the mechanism threshold exact" {
+    const just_over = splitShardInput(1_000_001, 1_000_000, 5_000, 3, 8);
+    try std.testing.expectEqual(@as(u32, 101), just_over.size_pct);
+    try std.testing.expectEqual(@as(u32, 5), just_over.shards_left);
+    try std.testing.expectEqual(@as(u32, 5), just_over.kdocs);
+    try std.testing.expectEqual(@as(u32, 100), splitShardInput(1_000_000, 1_000_000, 0, 1, 8).size_pct);
+    try std.testing.expectEqual(@as(u32, 1000), splitShardInput(50_000_000, 1_000_000, 0, 1, 8).size_pct);
+    try std.testing.expectEqual(@as(u32, 0), splitShardInput(10, 100, 0, 8, 8).shards_left);
+    // The default policy agrees with the reconciler on both sides of the threshold.
+    var registry = try @import("antfly_local_sources").policy.Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    const T = policy_hooks.SplitShard.T;
+    for ([_]u64{ 99, 100, 101, 250 }) |disk| {
+        const in = T.encode(splitShardInput(disk, 100, 0, 1, 8));
+        const decided = T.decode(registry.decide(.storage_split_shard, &in, null).value);
+        try std.testing.expectEqual(disk > 100, decided == .split);
+    }
 }
 
 test "metadata reconciler automatic split planning cleans up every allocation failure" {

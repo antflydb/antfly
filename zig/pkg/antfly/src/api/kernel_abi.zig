@@ -229,6 +229,14 @@ pub const Capability = struct {
     pub const context_statement: u64 = 1 << 7;
     pub const generated_dag_publication: u64 = 1 << 8;
     pub const pgwire_stats: u64 = 1 << 9;
+    pub const policy_hooks: u64 = 1 << 10;
+};
+
+/// A mechanism's hook input, observed against the API kernel's policy
+/// registry. Inputs are already encoded in the hook's schema order.
+pub const PolicyObservation = struct {
+    hook: u8,
+    inputs: []const i64,
 };
 
 /// Resume from the metadata manifest, or supply a routed preview for admission.
@@ -295,6 +303,8 @@ pub const FunctionTable = extern struct {
     context_statement: *const fn (*const CallContext) callconv(.c) Status,
     generated_dag_publication: *const fn (*const CallContext) callconv(.c) Status,
     pgwire_stats: *const fn (*const CallContext) callconv(.c) Status,
+    agent_usage_metrics: *const fn (*const CallContext) callconv(.c) Status,
+    policy_observe: *const fn (*const CallContext) callconv(.c) Status,
 };
 
 pub fn validContext(comptime T: type, version: u32, struct_size: u32) bool {
@@ -317,7 +327,8 @@ pub fn requiredFunctionTableSize(required_capabilities: u64) ?u32 {
         Capability.route_manifest |
         Capability.inference_admission_stats |
         Capability.internal_service_ingress | Capability.lake_stream_owner |
-        Capability.context_statement | Capability.generated_dag_publication | Capability.pgwire_stats;
+        Capability.context_statement | Capability.generated_dag_publication | Capability.pgwire_stats |
+        Capability.policy_hooks;
     if (required_capabilities & ~known != 0) return null;
     var required = functionTableFieldEnd("capabilities");
     if (required_capabilities & Capability.core != 0)
@@ -336,6 +347,8 @@ pub fn requiredFunctionTableSize(required_capabilities: u64) ?u32 {
         required = @max(required, functionTableFieldEnd("generated_dag_publication"));
     if (required_capabilities & Capability.pgwire_stats != 0)
         required = @max(required, functionTableFieldEnd("pgwire_stats"));
+    if (required_capabilities & Capability.policy_hooks != 0)
+        required = @max(required, functionTableFieldEnd("policy_observe"));
     return required;
 }
 

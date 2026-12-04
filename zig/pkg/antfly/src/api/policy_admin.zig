@@ -72,6 +72,7 @@ pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
             .inputs = inputs,
             .output = try field(arena, schema, "out", schema.output, schema.output_min, schema.output_max),
             .default_policy = def.default_policy,
+            .shadow_only = def.shadow_only,
             .rules = rules.items,
             .active = if (info.active) |p| .{ .name = p.name, .source = p.source } else null,
             .shadow = if (info.shadow) |p| .{ .name = p.name, .source = p.source } else null,
@@ -138,7 +139,11 @@ pub fn uninstall(hook_name: []const u8, mode_name: []const u8) !u16 {
 
 pub fn promote(hook_name: []const u8) !u16 {
     const id = hooks.byName(hook_name) orelse return 404;
-    return if ((try agent_policy.registry()).promote(id)) 204 else 404;
+    return switch ((try agent_policy.registry()).promote(id)) {
+        .promoted => 204,
+        .no_shadow => 404,
+        .shadow_only => 409,
+    };
 }
 
 pub fn setRules(arena: std.mem.Allocator, hook_name: []const u8, body: []const u8) !Result {
@@ -239,6 +244,16 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     try testing.expectEqualStrings("min_rounds", with_rule.body.?.rule.?);
     try testing.expectEqual(@as(u16, 200), (try setRules(arena, "agent.stop_check", "{\"rules\":[]}")).status);
     try testing.expectEqual(@as(u16, 400), (try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"search_first\",\"source\":\"true\"}]}")).status);
+
+    // Storage hooks accept shadow policies only.
+    const split_source = "{\"source\":\"if s.size_pct > 80 and s.shards_left > 0 then split else keep\"}";
+    const active_split = try install(arena, "storage.split_shard", "active", split_source);
+    try testing.expectEqual(@as(u16, 422), active_split.status);
+    try testing.expectEqual(admin.PolicyCheckStatus.shadow_only, active_split.body.?.status);
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source)).status);
+    try testing.expectEqual(@as(u16, 409), try promote("storage.split_shard"));
+    try testing.expect(after[@backingInt(hooks.Id.storage_split_shard)].shadow_only.?);
+    try testing.expectEqual(@as(u16, 204), try uninstall("storage.split_shard", "shadow"));
 }
 
 test "policy admin renders query statistics" {

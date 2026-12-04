@@ -235,6 +235,19 @@ pub fn pgwireStats(context: *const CallContext) callconv(.c) abi.Status {
     return .ok;
 }
 
+pub fn agentUsageMetrics(context: *const CallContext) callconv(.c) abi.Status {
+    if (validateCall(std.Io.Writer, void, context)) |failure| return failure;
+    serverState(context).server.appendAgentUsageMetrics(@constCast(input(std.Io.Writer, context))) catch |err| return fail(err);
+    return .ok;
+}
+
+pub fn policyObserve(context: *const CallContext) callconv(.c) abi.Status {
+    if (validateCall(abi.PolicyObservation, void, context)) |failure| return failure;
+    const value = input(abi.PolicyObservation, context).*;
+    serverState(context).server.observePolicy(value.hook, value.inputs);
+    return .ok;
+}
+
 pub fn queryAdmissionStats(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(void, server_mod.RequestAdmission.Stats, context)) |failure| return failure;
     output(server_mod.RequestAdmission.Stats, context).* = serverState(context).server.queryAdmissionStats();
@@ -611,7 +624,8 @@ const function_table: abi.FunctionTable = .{
         abi.Capability.route_manifest |
         abi.Capability.inference_admission_stats |
         abi.Capability.internal_service_ingress | abi.Capability.lake_stream_owner |
-        abi.Capability.context_statement | abi.Capability.generated_dag_publication | abi.Capability.pgwire_stats,
+        abi.Capability.context_statement | abi.Capability.generated_dag_publication | abi.Capability.pgwire_stats |
+        abi.Capability.policy_hooks,
     .create = &create,
     .destroy = &destroy,
     .request_stats = &requestStats,
@@ -644,6 +658,8 @@ const function_table: abi.FunctionTable = .{
     .lake_stream_owner_options = &lakeStreamOwnerOptions,
     .context_statement = &contextStatement,
     .generated_dag_publication = &generatedDagPublication,
+    .agent_usage_metrics = &agentUsageMetrics,
+    .policy_observe = &policyObserve,
 };
 
 pub fn getFunctionTable() callconv(.c) *const abi.FunctionTable {

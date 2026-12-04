@@ -309,6 +309,94 @@ pub const VerifyFocus = struct {
     };
 };
 
+// ---------------------------------------------------------------- storage (shadow)
+
+pub const SplitAction = enum { keep, split };
+
+/// `storage.split_shard`: evaluated by the leader's shard reconciler for each
+/// shard that passed every safety check (fresh stats, healthy placement, no
+/// cooldown, below the table's shard cap). The default mirrors the reconciler:
+/// split once the shard is over `max_shard_size_bytes`. Shadow only: the
+/// reconciler still decides, and disagreements are counted.
+pub const SplitShard = struct {
+    pub const Input = struct {
+        /// Shard size as a percentage of max_shard_size_bytes: at least 101
+        /// when over the maximum, at most 100 otherwise.
+        size_pct: u32,
+        /// Shards the table has, counting splits planned this pass.
+        shards: u32,
+        /// Splits left before the table reaches its shard cap.
+        shards_left: u32,
+        /// Documents in the shard, in thousands.
+        kdocs: u32,
+
+        pub const ranges = .{
+            .size_pct = .{ 0, pct_cap },
+            .shards = .{ 1, 1024 },
+            .shards_left = .{ 0, 1024 },
+            .kdocs = .{ 0, 1_000_000 },
+        };
+    };
+    pub const T = Typed(Input, SplitAction, .{ 0, 0 });
+    pub const definition: Definition = .{
+        .name = "storage.split_shard",
+        .description = "Whether the shard reconciler splits a shard that passed its safety checks. Shadow only.",
+        .schema = &T.schema,
+        .default_policy = "if s.size_pct > 100 and s.shards_left > 0 then split else keep",
+        .shadow_only = true,
+        .rules = &.{
+            .{
+                .name = "no_small_splits",
+                .source = "s.size_pct <= 50 => out == keep",
+                .description = "Never split a shard under half the maximum size.",
+            },
+            .{
+                .name = "shard_cap",
+                .source = "s.shards_left == 0 => out == keep",
+                .description = "Never exceed the table's shard cap.",
+            },
+        },
+    };
+};
+
+pub const MaterializeAction = enum { observe, recommend };
+
+/// `storage.materialize`: evaluated when the algebraic index records another
+/// observation of a query shape that is not yet materialized. `recommend`
+/// moves the shape to the recommended lifecycle (and, for lazy indexes, makes
+/// it eligible for backfill). The default mirrors the adaptive policy's
+/// observation threshold. Shadow only.
+///
+/// Not yet reported: the algebraic index runs in the storage-engine archive,
+/// which has no channel to the API kernel's registry. Policies can be checked
+/// and shadow-installed now; counters stay at zero until that channel exists.
+pub const Materialize = struct {
+    pub const Input = struct {
+        observations: u32,
+        /// observations as a percentage of the configured minimum.
+        progress_pct: u32,
+        lazy: bool,
+
+        pub const ranges = .{
+            .observations = .{ 0, 1_000_000 },
+            .progress_pct = .{ 0, pct_cap },
+        };
+    };
+    pub const T = Typed(Input, MaterializeAction, .{ 0, 0 });
+    pub const definition: Definition = .{
+        .name = "storage.materialize",
+        .description = "Whether an observed algebraic query shape is recommended for materialization. Shadow only; the storage engine does not report observations yet, so counters stay at zero.",
+        .schema = &T.schema,
+        .default_policy = "if s.progress_pct >= 100 then recommend else observe",
+        .shadow_only = true,
+        .rules = &.{.{
+            .name = "min_evidence",
+            .source = "s.progress_pct < 50 => out == observe",
+            .description = "Recommend no earlier than half the configured observation threshold.",
+        }},
+    };
+};
+
 // ---------------------------------------------------------------- catalog
 
 pub const Id = enum(u8) {
@@ -319,6 +407,8 @@ pub const Id = enum(u8) {
     agent_model_tier,
     research_allocate_budget,
     research_verify_focus,
+    storage_split_shard,
+    storage_materialize,
 };
 
 pub fn definition(id: Id) Definition {
@@ -330,6 +420,8 @@ pub fn definition(id: Id) Definition {
         .agent_model_tier => ModelTier.definition,
         .research_allocate_budget => ResearchShare.definition,
         .research_verify_focus => VerifyFocus.definition,
+        .storage_split_shard => SplitShard.definition,
+        .storage_materialize => Materialize.definition,
     };
 }
 
@@ -388,13 +480,16 @@ test "compaction target rules accept early compaction and reject thrashing" {
     try testing.expectEqualStrings("output_range", hook.ruleName(r2.outcome.violated.rule, &.{}));
 }
 
-test "agent loop hooks reject policies that break their rules" {
+test "agent loop and storage hooks reject policies that break their rules" {
     const cases = [_]struct { id: Id, source: []const u8, rule: []const u8 }{
         .{ .id = .agent_tool_output, .source = "if s.size_pct > 50 then 20 else 100", .rule = "keep_first_result" },
         .{ .id = .agent_stop_check, .source = "if s.new_hits == 0 then stop else proceed", .rule = "search_first" },
         .{ .id = .agent_model_tier, .source = "if s.spend_room_pct < 50 then 1 else 0", .rule = "in_chain" },
         .{ .id = .research_allocate_budget, .source = "if s.researchers > 2 then 50 else 100", .rule = "spend_on_last_round" },
         .{ .id = .research_verify_focus, .source = "if section.citations < 2 then skip else verify", .rule = "verify_uncited" },
+        .{ .id = .storage_split_shard, .source = "if s.size_pct > 40 and s.shards_left > 0 then split else keep", .rule = "no_small_splits" },
+        .{ .id = .storage_split_shard, .source = "if s.size_pct > 100 then split else keep", .rule = "shard_cap" },
+        .{ .id = .storage_materialize, .source = "if s.observations >= 1 then recommend else observe", .rule = "min_evidence" },
     };
     const good = [_]struct { id: Id, source: []const u8 }{
         .{ .id = .agent_tool_output, .source = "if s.context_used_pct > 0 and s.size_pct > 50 then 40 else 100" },
@@ -402,6 +497,8 @@ test "agent loop hooks reject policies that break their rules" {
         .{ .id = .agent_model_tier, .source = "if s.spend_room_pct < 50 then s.chain_links - 1 else 0" },
         .{ .id = .research_allocate_budget, .source = "if s.rounds_left > 0 and s.researchers > 2 then 50 else 100" },
         .{ .id = .research_verify_focus, .source = "if not section.uncited and section.citations >= 4 and s.unresolved_markers == 0 then skip else verify" },
+        .{ .id = .storage_split_shard, .source = "if s.size_pct > 80 and s.kdocs > 100 and s.shards_left > 0 then split else keep" },
+        .{ .id = .storage_materialize, .source = "if s.lazy and s.progress_pct >= 50 and s.observations >= 4 then recommend else if s.progress_pct >= 100 then recommend else observe" },
     };
     for (cases) |c| {
         var diag: lang.Diagnostic = .{};

@@ -525,7 +525,7 @@ pub const MetadataServer = struct {
         return .{
             .alloc = alloc,
             .svc = svc,
-            .control_loop = metadata_mod.MetadataControlLoop.initWithConfig(alloc, cfg.reconciler_config),
+            .control_loop = metadata_mod.MetadataControlLoop.initWithConfig(alloc, reconcilerConfigWithPolicyObserver(cfg.reconciler_config, owned_public_http_server)),
             .transition_ops_registration = transition_ops_registration,
             .owned_hosted_shard_ops = owned_hosted_shard_ops,
             .owned_hosted_shard_db = owned_hosted_shard_db,
@@ -2513,4 +2513,22 @@ test "metadata SQL session routing uses issuer IDs and orchestration endpoints" 
     const uri = (try session_router.nodeBaseUri(std.testing.allocator, 1)).?;
     defer std.testing.allocator.free(uri);
     try std.testing.expectEqualStrings("http://metadata-0:12377", uri);
+}
+
+/// Lets installed `storage.split_shard` shadow policies observe the leader's
+/// split decisions through the API kernel, which owns the policy registry.
+fn reconcilerConfigWithPolicyObserver(
+    config: metadata_mod.Reconciler.Config,
+    public_http_server: ?*public_api_kernel.ApiHttpServer,
+) metadata_mod.Reconciler.Config {
+    var out = config;
+    if (out.policy_observer == null) if (public_http_server) |server| {
+        out.policy_observer = .{ .ctx = server, .observe = &observePolicy };
+    };
+    return out;
+}
+
+fn observePolicy(ctx: *anyopaque, hook: u8, inputs: []const i64) void {
+    const server: *public_api_kernel.ApiHttpServer = @ptrCast(@alignCast(ctx));
+    server.observePolicy(hook, inputs);
 }

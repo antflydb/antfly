@@ -4851,6 +4851,19 @@ pub const ApiHttpServer = struct {
     /// Agent model-call usage counters (process-wide).
     pub fn appendAgentUsageMetrics(_: *ApiHttpServer, writer: *std.Io.Writer) !void {
         try @import("agent_usage.zig").appendMetrics(writer);
+        try @import("agent_policy.zig").appendMetrics(writer);
+    }
+
+    /// Evaluates a mechanism-owned hook against this process's policy
+    /// registry so installed shadow policies count disagreements. Hooks not
+    /// in the catalog and malformed inputs are ignored.
+    pub fn observePolicy(_: *const ApiHttpServer, hook: u8, inputs: []const i64) void {
+        const agent_policy = @import("agent_policy.zig");
+        if (hook >= agent_policy.hooks.count) return;
+        const id: agent_policy.hooks.Id = @fromBackingInt(@intCast(hook));
+        const reg = agent_policy.registry() catch return;
+        if (inputs.len != reg.hook(id).def.schema.fields.len) return;
+        reg.observe(id, inputs);
     }
 
     pub fn pgwireStats(self: *ApiHttpServer) ?PgwireStats {

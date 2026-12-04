@@ -37,6 +37,8 @@ pub const Status = enum {
     unproven,
     /// Project rules the default policy or an installed policy breaks.
     rule_conflict,
+    /// The hook accepts shadow policies only.
+    shadow_only,
 };
 
 /// Outcome of a check or install, with a human-readable explanation and, for
@@ -358,6 +360,11 @@ pub const Registry = struct {
     /// Checks and, on success, installs a policy as active or shadow.
     pub fn install(r: *Registry, id: hooks.Id, mode: Mode, name: []const u8, source: []const u8) Allocator.Error!Report {
         var report: Report = .{};
+        if (mode == .active and hooks.definition(id).shadow_only) {
+            report.status = .shadow_only;
+            report.setMessage("{s} accepts shadow policies only", .{hooks.definition(id).name});
+            return report;
+        }
         const program = (try r.compileChecked(r.gpa, id, source, &report)) orelse return report;
         const installed = try r.gpa.create(Installed);
         installed.* = .{ .name = r.gpa.dupe(u8, name) catch |err| {
@@ -374,7 +381,11 @@ pub const Registry = struct {
         };
         switch (mode) {
             .active => slot.active = installed,
-            .shadow => slot.shadow = installed,
+            .shadow => {
+                slot.shadow = installed;
+                // Counters describe the shadow policy now installed.
+                r.hook(id).counters.resetShadow();
+            },
         }
         r.lock.unlock();
         if (previous) |p| p.release(r.gpa);
@@ -402,20 +413,32 @@ pub const Registry = struct {
         return false;
     }
 
-    /// Makes the shadow policy active. Returns false when none is installed.
-    pub fn promote(r: *Registry, id: hooks.Id) bool {
+    pub const Promotion = enum { promoted, no_shadow, shadow_only };
+
+    /// Makes the shadow policy active.
+    pub fn promote(r: *Registry, id: hooks.Id) Promotion {
+        if (hooks.definition(id).shadow_only) return .shadow_only;
         r.acquire();
         const slot = &r.slots[@backingInt(id)];
         const shadow = slot.shadow orelse {
             r.lock.unlock();
-            return false;
+            return .no_shadow;
         };
         const previous = slot.active;
         slot.active = shadow;
         slot.shadow = null;
+        r.hook(id).counters.resetShadow();
         r.lock.unlock();
         if (previous) |p| p.release(r.gpa);
-        return true;
+        return .promoted;
+    }
+
+    /// For mechanisms that keep their own decision: when a policy is
+    /// installed, evaluates the hook so shadow counters record agreement with
+    /// the default, which mirrors the mechanism. The result is never used.
+    pub fn observe(r: *Registry, id: hooks.Id, input: []const Value) void {
+        if (!r.configured(id)) return;
+        _ = r.decide(id, input, null);
     }
 
     /// Replaces the project rules. The default policy and every installed
@@ -562,7 +585,7 @@ test "registry installs only checked policies and enforces them" {
     try testing.expect((try r.install(id, .shadow, "earlier", "if s.utilization_pct >= 80 and s.messages_since_compaction >= 2 then 50 else 100")).ok());
     _ = r.decide(id, &in, null);
     try testing.expectEqual(@as(u64, 1), r.hook(id).counters.snapshot().shadow_disagreements);
-    try testing.expect(r.promote(id));
+    try testing.expectEqual(Registry.Promotion.promoted, r.promote(id));
     try testing.expectEqual(@as(i64, 50), r.decide(id, &in, null).value);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -628,4 +651,32 @@ test "registry compileChecked returns request-scoped programs" {
     try testing.expectEqual(hooks.UnitAction.skip, T.decode(r.decide(.agent_unit_action, &in, &p).value));
     try testing.expect((try r.compileChecked(testing.allocator, .agent_unit_action, "maybe", &report)) == null);
     try testing.expectEqual(Status.compile_error, report.status);
+}
+
+test "shadow-only hooks refuse active policies and count shadow disagreements" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const T = hooks.SplitShard.T;
+    const id = hooks.Id.storage_split_shard;
+    const eager = "if s.size_pct > 80 and s.shards_left > 0 then split else keep";
+    try testing.expectEqual(Status.shadow_only, (try r.install(id, .active, "eager", eager)).status);
+    try testing.expect(!r.configured(id));
+
+    // Not configured: observing evaluates nothing.
+    const over = T.encode(.{ .size_pct = 120, .shards = 2, .shards_left = 6, .kdocs = 10 });
+    r.observe(id, &over);
+    try testing.expectEqual(@as(u64, 0), r.hook(id).counters.snapshot().decisions);
+
+    try testing.expect((try r.install(id, .shadow, "eager", eager)).ok());
+    try testing.expectEqual(Registry.Promotion.shadow_only, r.promote(id));
+    r.observe(id, &over);
+    const near = T.encode(.{ .size_pct = 90, .shards = 2, .shards_left = 6, .kdocs = 10 });
+    r.observe(id, &near);
+    const c = r.hook(id).counters.snapshot();
+    try testing.expectEqual(@as(u64, 2), c.decisions);
+    try testing.expectEqual(@as(u64, 2), c.shadow_evaluations);
+    // Only the 90% shard disagrees with the default, which mirrors the reconciler.
+    try testing.expectEqual(@as(u64, 1), c.shadow_disagreements);
+    try testing.expectEqual(@as(u64, 0), c.shadow_violations);
+    try testing.expectEqual(@as(u64, 0), c.policy_decisions);
 }

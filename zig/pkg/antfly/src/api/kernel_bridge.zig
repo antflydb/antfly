@@ -134,6 +134,20 @@ const OpaqueApiHttpServer = struct {
         return out;
     }
 
+    /// Agent model-call usage counters, owned by the API kernel archive.
+    pub fn appendAgentUsageMetrics(self: *const OpaqueApiHttpServer, writer: *std.Io.Writer) !void {
+        if (!abi.validFunctionTable(self.functions, abi.Capability.policy_hooks)) return;
+        try callFallible(std.Io.Writer, void, self.functions.agent_usage_metrics, self.opaque_handle, writer, null);
+    }
+
+    /// Records a mechanism's decision input against the API kernel's policy
+    /// registry; installed shadow policies count their disagreements.
+    pub fn observePolicy(self: *const OpaqueApiHttpServer, hook: u8, inputs: []const i64) void {
+        if (!abi.validFunctionTable(self.functions, abi.Capability.policy_hooks)) return;
+        const value: abi.PolicyObservation = .{ .hook = hook, .inputs = inputs };
+        callFallible(abi.PolicyObservation, void, self.functions.policy_observe, self.opaque_handle, &value, null) catch {};
+    }
+
     pub fn queryAdmissionStats(self: *const OpaqueApiHttpServer) AdmissionStats {
         var out: AdmissionStats = undefined;
         callInfallible(void, AdmissionStats, self.functions.query_admission_stats, self.opaque_handle, null, &out);

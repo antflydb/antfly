@@ -43,6 +43,10 @@ pub const Definition = struct {
     schema: *const Schema,
     default_policy: []const u8,
     rules: []const RuleDef = &.{},
+    /// Policies for this hook may only be installed in shadow mode: the
+    /// mechanism keeps deciding and the shadow policy's disagreements are
+    /// counted. Storage hooks start here until their mechanisms consult them.
+    shadow_only: bool = false,
 };
 
 pub const Source = enum(u8) {
@@ -88,6 +92,13 @@ pub const Counters = struct {
             .shadow_disagreements = c.shadow_disagreements.load(.monotonic),
             .shadow_violations = c.shadow_violations.load(.monotonic),
         };
+    }
+
+    /// Starts shadow evidence over, for a newly installed or promoted policy.
+    pub fn resetShadow(c: *Counters) void {
+        c.shadow_evaluations.store(0, .monotonic);
+        c.shadow_disagreements.store(0, .monotonic);
+        c.shadow_violations.store(0, .monotonic);
     }
 
     fn bump(v: *std.atomic.Value(u64)) void {
