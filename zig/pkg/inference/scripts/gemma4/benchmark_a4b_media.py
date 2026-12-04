@@ -54,15 +54,27 @@ def token_digest(ids):
     ).hexdigest()
 
 
-def llama_receipt(log, modality):
-    header = log.split("qualify expanded_positions", 1)[0]
-    header = re.sub(r"\d+\.\d+\.\d+\.\d+ [IWE] [^\n]*", "", header)
-    ids = [
+def token_lines(log):
+    # llama.cpp emits timestamps, severity and message as separate writes.
+    # Token IDs can land between any of them, including before a newline.
+    log = re.sub(r"\b\d+\.\d+\.\d+\.\d+ ", "", log)
+    log = re.sub(r"\b[IWE] ", "", log)
+    log = re.sub(
+        r"(?:qualify chunk=|qualify sampled=|mtmd batch encoding done|encoding mtmd batch)[^\n]*",
+        "",
+        log,
+    )
+    return [
         int(token)
-        for line in header.splitlines()
+        for line in log.splitlines()
         if re.fullmatch(r"[0-9 ]+", line)
         for token in line.split()
     ]
+
+
+def llama_receipt(log, modality):
+    header = log.split("qualify expanded_positions", 1)[0]
+    ids = token_lines(header)
     expanded = []
     for kind, count in re.findall(r"qualify chunk=\d+ type=(\d+) tokens=(\d+)", log):
         size = int(count)
@@ -84,15 +96,7 @@ def llama_receipt(log, modality):
     if sampled is None:
         raise ValueError("missing llama.cpp timing instrumentation")
     generation = log.split("qualify expanded_positions", 1)[1]
-    # The async logger can interrupt the stderr token list mid-line. Remove
-    # only complete log messages and retain token fragments on both sides.
-    generation = re.sub(r"\d+\.\d+\.\d+\.\d+ [IWE] [^\n]*\n", "", generation)
-    generated = [
-        int(token)
-        for line in generation.splitlines()
-        if re.fullmatch(r"[0-9 ]+", line)
-        for token in line.split()
-    ]
+    generated = token_lines(generation)
     if len(generated) != int(sampled[1]):
         raise ValueError("llama.cpp sampled count disagrees with generated token IDs")
     return dict(
@@ -223,6 +227,11 @@ def main():
         action="store_true",
         help="Read the decoder and projector before each timed process launch",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse completed launches with matching commands and settings",
+    )
     args = parser.parse_args()
     if args.llama_gpu_layers is not None and args.llama_gpu_layers < 0:
         parser.error("--llama-gpu-layers must be nonnegative")
@@ -233,7 +242,15 @@ def main():
             parser.error(f"{executable} must be in PATH for llama.cpp video decoding")
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ANTFLY_INFERENCE_JSON_TOKEN_IDS="1")
-    with (args.output / "runs.jsonl").open("x") as records:
+    path = args.output / "runs.jsonl"
+    completed = {}
+    if args.resume:
+        for line in path.read_text().splitlines():
+            record = json.loads(line)
+            if record["case"] in completed:
+                raise ValueError(f"duplicate receipt for {record['case']}")
+            completed[record["case"]] = record
+    with path.open("a" if args.resume else "x") as records:
         for n in (16, 128, 512):
             for rep in range(args.rounds):
                 for kind in FIXTURES:
@@ -243,6 +260,17 @@ def main():
                         case = f"{kind}-{n}-{rep}-{engine}"
                         timing = args.output / (case + ".json")
                         cmd = command(args, engine, kind, n, timing)
+                        if case in completed:
+                            record = completed[case]
+                            if (
+                                record["cmd"] != cmd
+                                or record["warm_files"] != args.warm_files
+                                or record["tokens"] != n
+                            ):
+                                raise ValueError(
+                                    f"{case} resume settings disagree with its receipt"
+                                )
+                            continue
                         logfile = args.output / (case + ".log")
                         if args.warm_files:
                             warm_model_files(args)
