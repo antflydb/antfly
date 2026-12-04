@@ -72,6 +72,23 @@ ANTFLY_BOOTSTRAP_ADMIN_PASSWORD="$ANTFLY_ADMIN_PASSWORD" antfly standalone --con
 
 Startup fails if the port is taken, if auth is not configured, or if `bind_host` is not a loopback address and the config lacks `"externally_protected_transport": true`. The listener has no native TLS, so that flag is your statement that a TLS proxy or an authenticated private network sits in front of it. Setting it does not add TLS. When running several nodes on one host, give each its own `bind_port`.
 
+#### Built-in transaction pooling
+
+Each enabled pgwire listener accepts up to `max_connections` authenticated clients (default 32). By default, those clients share eight SQL transaction slots. With one slot, a client can keep its connection open after `COMMIT` while the next client runs. Session settings and named prepared statements stay with their client. A transaction paused between statements, including one awaiting `ROLLBACK` after an error, keeps its slot. In the extended protocol, `Sync` finishes an implicit transaction.
+
+Tune these fields under `pgwire`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `max_transactions` | 8 | Concurrent SQL slots on this listener, capped by `max_connections`. |
+| `max_transaction_waiters` | 32 | Maximum queued clients. Set to 0 to reject immediately when all slots are busy. |
+| `transaction_wait_timeout_ms` | 5000 | Maximum queue time in milliseconds, also bounded by the statement timeout. |
+| `idle_transaction_timeout_ms` | 60000 | Disconnect a client paused in an open or failed transaction, including an implicit extended-query cycle holding a slot before `Sync`, after this many milliseconds. Cleanup releases its slot. The ordinary 60-second connection idle limit also applies. |
+
+A full queue returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters.
+
+The limits apply to each Antfly pgwire listener across its databases and users. Multiple application instances, including serverless clients, share the slots on the listener they connect to. With several Antfly listeners, each enforces its own limit. In a native serverless SQL deployment, clients connect to the pgwire-enabled API gateway. Query workers retain their own task limits, and adding a gateway adds another listener pool. Underlying engines retain their query and write admission limits. Logical replication connections count toward the connection limit and use their replication owner's stream limits.
+
 ### 2. Connect and Create a Table
 
 Connect with `psql`. Use `sslmode=disable`: the listener answers TLS negotiation with "no", so `sslmode=require` fails.

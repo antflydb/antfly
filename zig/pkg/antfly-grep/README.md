@@ -3746,6 +3746,15 @@ pins a file's serialized payload and observation before yielding its rows.
 
 ## Indexed search uses the existing query API
 
+A local table binding containing record streams can set `expected_source_revision`
+when its text was reviewed against an immutable source. Use a `source_filter`
+to select the relevant document IDs. Grep compares each authorized record's
+mapped revision in the same snapshot as its text. A changed revision reports
+`SourceRevisionChanged` and makes the scan incomplete. A record stream can
+also project its `location_field` to the JSON match's `source.location`.
+Grepstein uses these fields for reviewed regions on pages with incomplete OCR.
+
+
 The design decision and safety contract are recorded in
 [the indexed query planning design](../../../docs/design/antfly-grep.md).
 Configure table names and the document root, without index companion names:

@@ -101,6 +101,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageSystemStoreSync, "antfly_storage_system_store_sync");
     exportInternal(&storage_kernel_exports.storageSystemStoreBeginRead, "antfly_storage_system_store_begin_read");
     exportInternal(&storage_kernel_exports.storageSystemStoreBeginCurrentScan, "antfly_storage_system_store_begin_current_scan");
+    exportInternal(&storage_kernel_exports.storageSystemStoreWritesSerialized, "antfly_storage_system_store_writes_serialized");
     exportInternal(&storage_kernel_exports.storageSystemStoreBeginWrite, "antfly_storage_system_store_begin_write");
     exportInternal(&storage_kernel_exports.storageSystemReadGet, "antfly_storage_system_read_get");
     exportInternal(&storage_kernel_exports.storageSystemReadOpenCursor, "antfly_storage_system_read_open_cursor");

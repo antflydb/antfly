@@ -441,7 +441,9 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
-def _region_window_pdf(pages, inline_image=False):
+def _region_window_pdf(
+    pages, inline_image=False, *, labeled_plate=False, footer="FOOTER"
+):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -453,6 +455,12 @@ def _region_window_pdf(pages, inline_image=False):
         resources = "/Font << /F1 3 0 R >>"
         text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
         grid = ""
+        if pages == 1:
+            # A dense color plate, a genuinely blank gutter, and one native footer.
+            grid = "q 0.1 0.6 0.2 rg 0 80 201 100 re f Q "
+            if labeled_plate:
+                grid += f"BT /F1 18 Tf 20 140 Td ({footer}) Tj ET "
+            text = footer
         if n in (9, 17):
             # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
             # line ends square and aligned at the outer grid intersections.
@@ -497,8 +505,120 @@ def _region_window_pdf(pages, inline_image=False):
 
 
 @pytest.mark.parametrize(
+    ("finish", "reading", "complete"),
+    [
+        ("stop", "FOOTER", True),
+        ("length", "FOOTER", False),
+        ("stop", '{"text":"A"}', True),
+        ("stop", "INVENTED", False),
+        ("stop", ["INVENTED", "PRINT"], False),
+        (["length", "stop"], ["FINE", "PRINT"], False),
+    ],
+)
+def test_generator_repairs_only_corroborated_completed_crops(
+    stateful_api, pdf_ocr_e2e_server, finish, reading, complete
+):
+    server = pdf_ocr_e2e_server
+    server.recovery_crop_text = "primary truncates"
+    server.truncating_widths = {201}
+    server.generator_model = "example/vision@" + "b" * 40
+    server.generator_text = reading
+    server.generator_finish_reason = finish
+    table = f"generator_page_recovery_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    partial = isinstance(reading, list)
+    footer = "FINE PRINT" if partial else reading if complete else "FOOTER"
+    pdf = _region_window_pdf(1, labeled_plate=not partial, footer=footer)
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+        "recovery_generator": {
+            "provider": "antfly",
+            "model": server.generator_model,
+            "api_url": server.reader_api_url,
+            "max_tokens": 128,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["execution"] = {"max_ocr_recovery_regions": 2}
+    stateful_api.put(
+        f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", artifact
+    )
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "crop.pdf",
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+            }
+        },
+        sync_level="write",
+    )
+    path = (
+        f"{_document_artifact_path(table, 'pdf', DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
+    )
+
+    def ready():
+        try:
+            manifest = stateful_api.get(path)
+        except requests.HTTPError:
+            return None
+        return manifest if manifest.get("unit_count") == 1 else None
+
+    manifest = wait_until(ready, timeout_s=90, interval_s=0.25)
+    assert manifest, server.stats()
+    assert server.generator_calls, manifest
+    assert len(server.generator_calls) <= 2
+    for call in server.generator_calls:
+        assert call["model"] == server.generator_model
+        assert call["max_tokens"] == 128
+        parts = call["messages"][0]["content"]
+        images = [part for part in parts if part["type"] == "media"]
+        assert len(images) == 1 and images[0]["mime_type"] == "image/png"
+        assert base64.b64decode(images[0]["data"]).startswith(b"\x89PNG")
+    response = stateful_api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "order_by": [{"field": "_hierarchy.position"}, {"field": "_id"}],
+            "limit": 1,
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                }
+            },
+        },
+    )
+    unit = response["responses"][0]["hits"]["hits"][0]["_source"]
+    assert manifest["ocr_failed_page_numbers"] == ([] if complete else [1]), (
+        unit["text"],
+        unit["provenance"].get("extraction_warning"),
+    )
+    assert "INVENTED" not in unit["text"]
+    if partial:
+        assert "region_recovery=partial" in unit["provenance"]["extraction_warning"]
+        assert any(
+            unit["text"].encode()[slice(*r["span"])] == b"PRINT"
+            for r in unit["provenance"]["text_regions"]
+        )
+    if complete:
+        assert unit["text"].splitlines() == [reading, reading]
+        assert unit["provenance"]["reader_revision"] == "b" * 40
+        assert unit["provenance"]["method"] == "ocr_text_regions"
+
+
+@pytest.mark.parametrize(
     ("pages", "limit", "crop_text", "failed", "inline_image"),
     [
+        (1, 5, "FOOTER", [1], False),
+        (1, 5, "FOOTER", [], False),
         (2, None, "FIRST PAGE", [1], False),
         (2, 2, "FIRST PAGE", [], False),
         (2, 2, "FIRST", [1], False),
@@ -520,24 +640,32 @@ def test_pdf_region_recovery_after_reader_truncation(
 ):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
+    if pages == 2 and crop_text == "FIRST PAGE" and limit == 2:
+        server.recovery_model = "example/region-reader@" + "b" * 40
     source = server.pdf_url
-    if pages == 25:
+    if pages in (1, 25):
         # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
-        server.truncating_widths = {209, 217}
-        pdf = _region_window_pdf(pages, inline_image)
+        server.truncating_widths = {201} if pages == 1 else {209, 217}
+        pdf = _region_window_pdf(
+            pages, inline_image, labeled_plate=pages == 1 and not failed
+        )
         source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
     table = f"pdf_region_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
     artifact = _document_units_asset_enrichment()
     artifact["producer_json"]["config"]["ocr"] = {
         "mode": "always",
-        "render": {"dpi": 72 if pages == 25 else 150},
+        "render": {"dpi": 150 if pages == 2 else 72},
         "reader": {
             "provider": "antfly",
             "model": "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "api_url": server.reader_api_url,
         },
     }
+    if server.recovery_model:
+        artifact["producer_json"]["config"]["ocr"]["recovery_model"] = (
+            server.recovery_model
+        )
     artifact["producer_json"] = json.dumps(artifact["producer_json"])
     if limit is not None:
         artifact["execution"] = {"max_ocr_recovery_regions": limit}
@@ -570,6 +698,16 @@ def test_pdf_region_recovery_after_reader_truncation(
     manifest = wait_until(published, timeout_s=90.0, interval_s=0.25)
     assert manifest is not None, server.stats()
     assert manifest["ocr_failed_page_numbers"] == failed
+    if server.recovery_model:
+        observations = server.stats()["requests"]
+        assert any(
+            image.get("crop") for request in observations for image in request["images"]
+        )
+        for request in observations:
+            for image in request["images"]:
+                assert (request["model"] == server.recovery_model) == bool(
+                    image.get("crop")
+                )
     assert manifest["ocr_attempted_count"] == pages
     if pages == 25 or not failed:
         response = stateful_api.post(
@@ -590,13 +728,20 @@ def test_pdf_region_recovery_after_reader_truncation(
             hit["_source"]["provenance"]
             for hit in response["responses"][0]["hits"]["hits"]
         ]
-        recovered, ordinary = (units[8], units[0]) if pages == 25 else units
+        recovered = units[8] if pages == 25 else units[0]
         assert recovered["method"] == "ocr_text_regions"
         assert recovered["ocr_render_policy"]["sampling"] == "pdf"
         assert recovered["ocr_rendered_bytes"] == (
             recovered["ocr_rendered_width"] * recovered["ocr_rendered_height"] * 4
         )
-        [region] = recovered["text_regions"]
+        regions = recovered["text_regions"]
+        if pages == 1:
+            # Both bands contain the same stamp. Publishing only one loses a
+            # source occurrence even though the text strings are identical.
+            assert [r["span"] for r in regions] == [[0, 6], [7, 13]]
+        else:
+            assert len(regions) == 1
+        region = regions[0]
         assert region["span"] == [0, len(crop_text.encode())]
         x0, y0, x1, y1 = region["bbox"]
         left, bottom, right, top = recovered["page_bbox"]
@@ -608,16 +753,32 @@ def test_pdf_region_recovery_after_reader_truncation(
             assert (
                 "pdf_render_quality:compatibility_backend:" in warning
             ) == inline_image
-        assert ordinary["ocr_render_policy"]["sampling"] == "auto"
+        if pages > 1:
+            ordinary = units[0] if pages == 25 else units[1]
+            assert ordinary["ocr_render_policy"]["sampling"] == "auto"
     if pages == 2:
         assert manifest["ocr_selected_count"] == pages - len(failed)
     if failed:
         [detail] = json.loads(manifest["manifest_json"])["ocr_failure_details"]
         assert detail["page_number"] == failed[0]
-        assert "ReadOutputTruncated" in detail["error_message"]
+        assert detail["error_code"] == "ReadOutputTruncated"
+        if limit is None:
+            assert "region_recovery=" not in detail["error_message"]
+        elif pages == 1:
+            assert (
+                "region_recovery=insufficient_band_reference; region_calls=0"
+                in detail["error_message"]
+            )
+        else:
+            assert (
+                "region_recovery=reference_mismatch; region_calls=1"
+                in detail["error_message"]
+            )
     images = [img for call in server.stats()["requests"] for img in call["images"]]
     assert sum(bool(img.get("crop")) for img in images) == (
-        2 if pages == 25 else int(limit is not None)
+        2
+        if pages == 25 or (pages == 1 and not failed)
+        else int(pages == 2 and limit is not None)
     )
     # The ordinary reader may isolate a truncated batch into singleton reads.
     assert len({img["sha256"] for img in images if not img.get("crop")}) == pages

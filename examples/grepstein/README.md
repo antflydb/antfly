@@ -1091,3 +1091,118 @@ After checking the transcription against the image, submit `repair.json` to
 the table's ordinary batch endpoint. Wait for the artifact generation to
 advance, compare the status of any other failed pages, and run
 `antfly-grep --table-config grep.json 'repaired phrase'`.
+
+### Search legible fragments of a page that still has incomplete OCR
+
+Use this workflow when a photograph or redacted form contains a legible line
+but the rest of the page cannot be transcribed reliably. It works on main and
+v0.3.x with the corresponding `antfly-grep` build. Keep the PDF extraction
+stream in the grep configuration so a whole-corpus search still reports its
+native coverage. A search restricted to `--artifact reviewed` covers only the
+submitted fragments.
+
+1. Fetch the PDF window's current row with the normal document lookup. Save
+   its response body and the `X-Antfly-Version` response header together as
+   `record.json`, shaped as `{"table":"grepstein_corpus","id":"document-key","row_version":"4182","document":{...}}`.
+   Download the exact window at its published GCS generation. The helper
+   checks its bytes against the SHA-256 in the row's `version`.
+2. Inspect the original pixels. Rotate or magnify the view when needed. Write
+   each legible line separately, in reading order. Draw its rectangle on
+   the displayed page **before any reviewer rotation or crop**, as fractions
+   of the displayed width and height measured from the upper left. Skip
+   uncertain characters and keep fragments on opposite sides of a redaction
+   separate. Record who or what actually reviewed the pixels.
+3. Prepare a conditional transaction and an updated grep binding. This
+   example uses original page 26, which is page 1 of a 26–50 window.
+
+```json
+{
+  "document": "document-key",
+  "source_version": "<window sha256>:<GCS generation>",
+  "page": 26,
+  "reviewer": "reviewer identifier",
+  "fragments": [{"text": "LEGIBLE LABEL", "bbox": [0.12, 0.20, 0.48, 0.27]}]
+}
+```
+
+```sh
+python3 review_ocr_fragments.py record.json window.pdf review.json > transaction.json
+python3 review_ocr_fragments.py record.json window.pdf review.json \
+  --grep-config grep.json > grep-with-review.json
+```
+
+Submit `transaction.json` to `POST /transactions/commit` on the database API.
+A version conflict requires a fresh row lookup and source check. A successful
+transaction sets a page-scoped field on the existing PDF row. Corrections to
+the same page replace that version's previous review. The PDF's permissions
+also govern the review. For an existing table, use the same disabled indexing
+mapping for `ocr_reviews` as for `metadata` before storing annotations; the
+review binding reads specific document IDs directly. To withdraw a review,
+unset its page field in a version-guarded transaction and remove its binding.
+
+Keep the review JSON with the private source records. A full-row replacement
+can remove application annotations. For the same PDF generation, a fresh
+lookup and the saved review can restore the page field. A different source
+version requires inspecting the new bytes.
+
+```sh
+antfly-grep --table-config grep-with-review.json --artifact reviewed --json 'LEGIBLE'
+```
+
+The match location includes both page numbers, reviewer, byte spans, boxes
+and `coverage: partial`. Use the combined binding as input when adding another
+review. Grep checks the current source revision in the same snapshot as the
+text, including when using an old binding. A changed revision asks for a
+fresh review. The extraction manifest continues to report its actual OCR
+outcome. Only a verified whole-page transcription can establish complete page coverage.
+
+### Publish reviewed fragments into the native PDF text index
+
+Use the artifact seed API on a local or Lite table. Read the source with its
+current row version and its converged extraction manifest. Review the
+composited display of the exact PDF window before submitting any fragments.
+
+```sh
+python3 examples/grepstein/review_ocr_fragments.py record.json window.pdf review.json \
+  --native-manifest manifest.json > seed-batch.json
+curl --fail-with-body -H "Authorization: Bearer $ANTFLY_API_KEY" \
+  -H 'Content-Type: application/json' --data-binary @seed-batch.json \
+  "$ANTFLY_API_URL/tables/$ANTFLY_TABLE/batch"
+```
+
+The seed names the observed generation, source fingerprint and PDF digest.
+Once the batch succeeds, wait for the selected unit's
+`provenance.page_review.source_generation` and check a search for the
+reviewed text. Publication runs through normal artifact replay.
+
+Fragment rectangles are normalized display coordinates, measured from the top
+left. The extraction unit retains the original text, failure status and warning.
+Its text field includes the reviewed lines and its regions locate them in source
+page points. Ordinary artifact full-text search and grep use the same unit.
+`coverage: partial` identifies human-reviewed evidence. Corpus no-match remains
+inconclusive while pages are incomplete. To correct a review, submit the full
+replacement list for that page against its latest manifest. An empty list
+withdraws its reviewed lines. An explicit fresh OCR run can supersede review
+output. Confirm publication again after reprocessing or replacing source bytes.
+
+### Benchmark orientation before enabling automatic OCR
+
+`benchmark_ocr_regions.py` compares the pinned local native CPU reader on
+identical crops from Poppler's display render. A private JSON array supplies
+`id`, `pdf`, `sha256`, one-based window `page`, normalized `bbox`, visually
+reviewed `expected` text, and a reviewer-selected counterclockwise `angle` in
+degrees (including small deskew angles). Freeze these inputs before the run.
+Both variants add the same white border and make one call. Order alternates.
+The reported latency includes encoding, CLI startup and model load per call.
+
+```sh
+uv run --with pillow python examples/grepstein/benchmark_ocr_regions.py cases.json \
+  --antfly /path/to/antfly --model /path/to/pinned-reader
+```
+
+On five reviewed lines and two blank controls, the pinned PaddleOCR ONNX CPU
+reader returned two exact lines with either policy. Rotation reduced the
+vertical letter's edit distance from 28 to 9, with cold call times of 2.63 s
+and 5.35 s respectively. Neither blank yielded text. The four other text crops
+used zero rotation. This measures a reviewed orientation on a small set, and
+gives no basis for automatically accepting output or changing the default.

@@ -3,6 +3,7 @@ export interface AntfarmRuntimeConfig {
   apiUrl?: string;
   inferenceApiUrl?: string;
   authMode?: "local" | "external";
+  sourceDiagnostics?: boolean;
 }
 
 declare global {

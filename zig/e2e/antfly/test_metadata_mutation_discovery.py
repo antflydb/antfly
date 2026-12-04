@@ -79,7 +79,10 @@ def stalled_metadata_discovery(monkeypatch, request):
                         "content-encoding",
                         "transfer-encoding",
                     }:
-                        self.send_header(key, value)
+                        name = key.replace("\r", "").replace("\n", "")
+                        field = value.replace("\r", "").replace("\n", "")
+                        if name == key and field == value:
+                            self.send_header(name, field)
                 self.send_header("Content-Length", str(len(response.content)))
                 self.send_header("Connection", "close")
                 try:

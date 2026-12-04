@@ -347,6 +347,30 @@ components:
           minimum: 1
           maximum: 65535
           default: 32
+        max_transactions:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 8
+          description: Concurrent SQL transaction slots per pgwire listener, capped by max_connections.
+        max_transaction_waiters:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          default: 32
+          description: Maximum clients queued for a transaction slot on this listener. Zero rejects excess work immediately.
+        transaction_wait_timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+          default: 5000
+          description: Maximum time in milliseconds to wait for a transaction slot, also bounded by the statement timeout.
+        idle_transaction_timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+          default: 60000
+          description: Maximum time in milliseconds between messages while a transaction holds a slot, including failed transactions and implicit extended-query cycles. The ordinary connection idle timeout also applies.
         externally_protected_transport:
           type: boolean
           default: false

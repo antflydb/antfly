@@ -47,7 +47,8 @@ class RegenCudaArtifactsTest(unittest.TestCase):
     ) -> None:
         inference = SCRIPT.parent.parent
         identity = (inference / "build" / "jit_identity.zig").read_text()
-        pending = [ARTIFACTS / "inference_cuda_kernels.cu"]
+        pooled_keys = ARTIFACTS.parent / "prototypes" / "pooled_key_selection.cu"
+        pending = [ARTIFACTS / "inference_cuda_kernels.cu", pooled_keys]
         visited = set()
         while pending:
             source = pending.pop().resolve()
@@ -69,6 +70,11 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             "src/ops/cuda/launch_abi.zig",
             "src/ops/kernel_descriptor.zig",
             "src/ops/kernel_geometry.zig",
+            "src/ops/cuda/pooled_key_mask.zig",
+            "src/ops/cuda/gated_residual_streams_f32.ptx",
+            "src/ops/cuda/pooled_key_selection.ptx",
+            "src/ops/cuda/prototypes/gated_residual_streams_f32.cu",
+            "src/ops/cuda/prototypes/pooled_key_selection.cu",
         ):
             self.assertIn('"' + dependency + '"', identity)
 

@@ -14173,6 +14173,10 @@ pub const DocumentExtractionOcrConfig = struct {
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
+    /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+    recovery_model: ?[]const u8 = null,
+    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+    recovery_generator: ?AntflyGeneratorConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14182,6 +14186,8 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
+        .{ "recovery_model", "recovery_model", true },
+        .{ "recovery_generator", "recovery_generator", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14216,6 +14222,14 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.quality) |value| {
             try jw.objectField("quality");
+            try jw.write(value);
+        }
+        if (self.recovery_model) |value| {
+            try jw.objectField("recovery_model");
+            try jw.write(value);
+        }
+        if (self.recovery_generator) |value| {
+            try jw.objectField("recovery_generator");
             try jw.write(value);
         }
         try jw.endObject();
@@ -21518,7 +21532,7 @@ pub const ExtractionToken = struct {
 
 /// One unit of a rich document extraction seed. Only data the caller has is recorded; nothing absent (coordinates, timing) is fabricated. Unit ids are `<unit_type>:<ordinal>`, numbered from 000001 in order. A page repair retains the published unit id and original page geometry. Its additional string fields `reader_model` and `reader_revision` name the reader that produced the replacement text.
 pub const ExtractionUnitSeed = struct {
-    text: []const u8,
+    text: ?[]const u8 = null,
     /// Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit).
     unit_type: ?[]const u8 = null,
     page_number: ?i64 = null,
@@ -21535,10 +21549,11 @@ pub const ExtractionUnitSeed = struct {
     reader_model: ?[]const u8 = null,
     /// Required only for page repair. Caller-asserted immutable reader revision.
     reader_revision: ?[]const u8 = null,
+    review: ?PdfPageFragmentReview = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "text", "text", false },
+        .{ "text", "text", true },
         .{ "unit_type", "unit_type", true },
         .{ "page_number", "page_number", true },
         .{ "page_label", "page_label", true },
@@ -21549,6 +21564,7 @@ pub const ExtractionUnitSeed = struct {
         .{ "text_blocks", "text_blocks", true },
         .{ "reader_model", "reader_model", true },
         .{ "reader_revision", "reader_revision", true },
+        .{ "review", "review", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -21561,8 +21577,10 @@ pub const ExtractionUnitSeed = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        try jw.objectField("text");
-        try jw.write(self.text);
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
         if (self.unit_type) |value| {
             try jw.objectField("unit_type");
             try jw.write(value);
@@ -21601,6 +21619,10 @@ pub const ExtractionUnitSeed = struct {
         }
         if (self.reader_revision) |value| {
             try jw.objectField("reader_revision");
+            try jw.write(value);
+        }
+        if (self.review) |value| {
+            try jw.objectField("review");
             try jw.write(value);
         }
         try jw.endObject();
@@ -37191,6 +37213,8 @@ pub const InferenceTextRegion = struct {
     confidence: ?f64 = null,
     /// Semantic label from layout analysis (e.g., text, title, table)
     label: ?[]const u8 = null,
+    /// Coordinate convention reported by the reader for this region of the supplied image.
+    coordinate_space: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -37205,6 +37229,7 @@ pub const InferenceTextRegion = struct {
         .{ "bbox", "bbox", false },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
+        .{ "coordinate_space", "coordinate_space", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -37276,6 +37301,10 @@ pub const InferenceTextRegion = struct {
         }
         if (self.label) |value| {
             try jw.objectField("label");
+            try jw.write(value);
+        }
+        if (self.coordinate_space) |value| {
+            try jw.objectField("coordinate_space");
             try jw.write(value);
         }
         try jw.endObject();
@@ -48014,6 +48043,20 @@ pub const PatternStep = struct {
         }
         try jw.endObject();
     }
+};
+
+/// A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text.
+pub const PdfPageFragmentReview = struct {
+    pdf_sha256: []const u8,
+    reviewer: []const u8,
+    fragments: []const PdfPageReviewFragment,
+};
+
+pub const PdfPageReviewFragment = struct {
+    /// One legible line. Combined review text including separators is limited to 64 KiB.
+    text: []const u8,
+    /// Normalized left, top, right and bottom on the displayed, composited page.
+    bbox: []const f64,
 };
 
 /// Specify exactly one of a legacy literal resource or a structured table_target; table_target requires resource_type table.

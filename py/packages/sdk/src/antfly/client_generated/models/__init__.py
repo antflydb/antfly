@@ -1321,6 +1321,7 @@ from .inference_text_content_part import InferenceTextContentPart
 from .inference_text_content_part_type import InferenceTextContentPartType
 from .inference_text_region import InferenceTextRegion
 from .inference_text_region_children_item import InferenceTextRegionChildrenItem
+from .inference_text_region_coordinate_space import InferenceTextRegionCoordinateSpace
 from .inference_text_region_fields_type_0 import InferenceTextRegionFieldsType0
 from .inference_text_region_origin import InferenceTextRegionOrigin
 from .inference_tool import InferenceTool
@@ -2183,6 +2184,8 @@ from .pattern_match import PatternMatch
 from .pattern_match_bindings import PatternMatchBindings
 from .pattern_match_computed import PatternMatchComputed
 from .pattern_step import PatternStep
+from .pdf_page_fragment_review import PdfPageFragmentReview
+from .pdf_page_review_fragment import PdfPageReviewFragment
 from .permission import Permission
 from .permission_type import PermissionType
 from .phrase_query import PhraseQuery
@@ -4195,6 +4198,7 @@ __all__ = (
     "InferenceTextContentPartType",
     "InferenceTextRegion",
     "InferenceTextRegionChildrenItem",
+    "InferenceTextRegionCoordinateSpace",
     "InferenceTextRegionFieldsType0",
     "InferenceTextRegionOrigin",
     "InferenceTool",
@@ -4843,6 +4847,8 @@ __all__ = (
     "PatternMatchBindings",
     "PatternMatchComputed",
     "PatternStep",
+    "PdfPageFragmentReview",
+    "PdfPageReviewFragment",
     "Permission",
     "PermissionType",
     "PhraseQuery",

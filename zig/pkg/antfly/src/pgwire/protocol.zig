@@ -27,6 +27,7 @@ const pgoutput = backend.pgoutput;
 const settings_catalog = @import("antfly_local_sources").sql_setting_catalog;
 const Spool = @import("cursor_spool.zig").Store;
 const SharedSpool = @import("cursor_spool.zig").Shared;
+const Pool = @import("transaction_pool.zig").Pool;
 const Budget = @import("budget.zig").Budget;
 
 // A pgoutput message occupies one XLogData frame. Use the producer's limit.
@@ -46,13 +47,30 @@ pub const Limits = struct {
     cursor_bytes: usize = 8 << 20,
     startup_timeout_ms: u32 = 5000,
     idle_timeout_ms: u32 = 60000,
+    /// An omitted transaction limit inherits the embedder's ordinary idle limit.
+    idle_transaction_timeout_ms: ?u32 = null,
     statement_timeout_ms: u32 = 30000,
     replication_timeout_ms: u32 = 60000,
     replication_keepalive_ms: u32 = 10000,
     replication_poll_ms: u32 = 50,
     replication_callback_ms: u32 = 500,
     replication_write_ms: u32 = 5000,
+
+    fn idleTimeout(self: Limits, in_transaction: bool) u32 {
+        if (!in_transaction) return self.idle_timeout_ms;
+        return @min(self.idle_timeout_ms, self.idle_transaction_timeout_ms orelse self.idle_timeout_ms);
+    }
 };
+
+test "pgwire omitted transaction idle timeout inherits the listener idle policy" {
+    var limits: Limits = .{ .idle_timeout_ms = 120000 };
+    try std.testing.expectEqual(@as(u32, 120000), limits.idleTimeout(true));
+    limits.idle_transaction_timeout_ms = 500;
+    try std.testing.expectEqual(@as(u32, 500), limits.idleTimeout(true));
+    try std.testing.expectEqual(@as(u32, 120000), limits.idleTimeout(false));
+    limits.idle_timeout_ms = 100;
+    try std.testing.expectEqual(@as(u32, 100), limits.idleTimeout(true));
+}
 
 pub const CancelHooks = struct {
     context: *anyopaque,
@@ -151,6 +169,8 @@ pub const Session = struct {
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
     limits: Limits = .{},
+    pool: ?*Pool = null,
+    slot: Pool.Slot = .{},
     hooks: ?CancelHooks = null,
     identity: ?backend.Identity = null,
     replication_mode: replication_commands.StartupMode = .normal,
@@ -190,7 +210,7 @@ pub const Session = struct {
     executing: std.atomic.Value(bool) = .init(false),
     // Listener watchdog uses the same owner clock as backend requests.
     deadline_ns: std.atomic.Value(i64) = .init(0),
-    deadline_changed: std.Io.Event = .unset,
+    timer: ?*@import("deadlines.zig").Timer = null,
     diagnostic: backend.Diagnostic = .{},
     mutation_ack_pending: bool = false,
     replication_administration: bool = false,
@@ -215,6 +235,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        defer if (self.pool) |pool| pool.release(self.io, &self.slot);
         if (self.logical) |logical| {
             if (!logical.vtable.close(logical.ptr)) self.completion.unknown = true;
             self.logical = null;
@@ -256,8 +277,16 @@ pub const Session = struct {
 
     pub fn setDeadline(self: *Session, ms: u32) void {
         const now: i64 = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
-        self.deadline_ns.store(now +| @as(i64, ms) * std.time.ns_per_ms, .release);
-        self.deadline_changed.set(self.io);
+        self.setAbsoluteDeadline(now +| @as(i64, ms) * std.time.ns_per_ms);
+    }
+
+    fn setAbsoluteDeadline(self: *Session, ns: i64) void {
+        self.deadline_ns.store(ns, .release);
+        if (self.timer) |timer| timer.update(self.io, ns);
+    }
+
+    fn checkConnection(self: *Session) error{Canceled}!void {
+        if (self.timer) |timer| if (timer.finished.isSet()) return error.Canceled;
     }
 
     pub fn run(self: *Session) !void {
@@ -277,6 +306,7 @@ pub const Session = struct {
             };
             const payload = try self.readPayload(4);
             defer self.alloc.free(payload);
+            try self.checkConnection();
             if (tag == 'X') {
                 if (payload.len != 0) return error.ProtocolViolation;
                 return;
@@ -310,20 +340,6 @@ pub const Session = struct {
             self.mutation_ack_pending = false;
             self.replication_administration = false;
             const status_before_frame = self.status;
-            // The portal executing COMMIT or ROLLBACK owns its response.
-            // Release it and its siblings before reading the next frame.
-            defer {
-                if (status_before_frame != .idle and self.status == .idle) {
-                    self.clearPortals();
-                } else if (self.rollback_portal_epoch) |epoch| {
-                    var i = self.portals.count();
-                    while (i != 0) {
-                        i -= 1;
-                        if (self.portals.values()[i].creation_epoch > epoch) self.removePortalAt(i);
-                    }
-                }
-                self.rollback_portal_epoch = null;
-            }
             self.dispatch(tag, payload) catch |err| {
                 if (self.replication_failed) return err;
                 if (self.replication_copy_active) {
@@ -371,11 +387,27 @@ pub const Session = struct {
                 if (self.status == .idle) self.finishSqlCursors(false);
                 if (self.mutation_ack_pending) self.diagnostic.set("40003", if (self.replication_administration) "replication command committed but acknowledgement failed; inspect slot state" else "mutation committed but its acknowledgement failed; do not replay this statement", self.diagnostic.transaction_id, false);
                 if (self.diagnostic.code != null) try self.sendDiagnostic('E', self.diagnostic, null) else try self.sendError(sqlstate(err), sqlMessage(err));
-                if (copied_sync and self.status == .idle) self.clearPortals();
                 if (tag == 'Q' or copied_sync) try self.ready();
             };
+            // An extended Execute can finish a transaction before Sync. Its
+            // portal owns the response until dispatch returns.
+            if (status_before_frame != .idle and self.status == .idle) {
+                self.finishIdleCycle();
+            } else if (self.rollback_portal_epoch) |epoch| {
+                var i = self.portals.count();
+                while (i != 0) {
+                    i -= 1;
+                    if (self.portals.values()[i].creation_epoch > epoch) self.removePortalAt(i);
+                }
+            }
+            self.rollback_portal_epoch = null;
+            if (self.pool) |pool| if (self.slot.held) {
+                pool.observeTransaction(self.io, &self.slot, self.status != .idle);
+            };
             try self.writer.flush();
-            self.setDeadline(self.limits.idle_timeout_ms);
+            // An extended cycle can hold its transaction slot until Sync even
+            // while the explicit SQL transaction status is idle.
+            self.setDeadline(self.limits.idleTimeout(self.status != .idle or self.slot.held));
         }
     }
 
@@ -564,6 +596,7 @@ pub const Session = struct {
         self.notification_backlog = false;
         // An idle CancelRequest must not poison subsequent notification ticks.
         self.cancel_requested.store(false, .release);
+        try self.checkConnection();
         const page = poll(self.source.context, a, self.identity.?, self.request("", &.{}, &.{}), .{ .poll = 128 }) catch |err| switch (err) {
             error.SqlConnectionBusy, error.CatalogPublicationProofPending, error.MetadataMutationOutcomeUnknown, error.SqlWriteCapacityUnavailable, error.DeadlineExceeded, error.Canceled => return,
             else => return err,
@@ -695,9 +728,6 @@ pub const Session = struct {
         return self.describeNativeOids(alloc, statement, types, descriptors, &.{});
     }
     fn describeNativeOids(self: *Session, alloc: std.mem.Allocator, statement: []const u8, types: []const backend.Type, descriptors: []const backend.Parameter, declared_oids: []const u32) !backend.Description {
-        self.cancel_requested.store(false, .release);
-        self.executing.store(true, .release);
-        defer self.executing.store(false, .release);
         var req = self.request(statement, &.{}, types);
         if (commands.isCopy(statement)) req.scratch_allocator = alloc;
         req.parameter_descriptors = descriptors;
@@ -879,9 +909,6 @@ pub const Session = struct {
                 },
             };
         }
-        if (!self.copy_running) self.cancel_requested.store(false, .release);
-        self.executing.store(true, .release);
-        defer self.executing.store(self.copy_running, .release);
         var req = self.request(statement, parameters, types);
         req.copy_input = self.copy_running;
         if (self.copy_running) req.scratch_allocator = alloc;
@@ -1027,9 +1054,6 @@ pub const Session = struct {
         if (!self.snapshot_import_allowed) return error.ActiveSqlTransaction;
         const update = self.source.vtable.set_transaction_options orelse return error.UnsupportedSqlExecution;
         const identity = self.identity orelse return error.AuthenticationFailed;
-        self.cancel_requested.store(false, .release);
-        self.executing.store(true, .release);
-        defer self.executing.store(false, .release);
         const req = self.request(statement, &.{}, &.{});
         try req.check();
         try update(self.source.context, identity, req, options);
@@ -1042,9 +1066,6 @@ pub const Session = struct {
         if (!self.snapshot_import_allowed) return error.ActiveSqlTransaction;
         const attach = self.source.vtable.import_snapshot orelse return error.UnsupportedReplicationOption;
         const identity = self.identity orelse return error.AuthenticationFailed;
-        self.cancel_requested.store(false, .release);
-        self.executing.store(true, .release);
-        defer self.executing.store(false, .release);
         const req = self.request(statement, &.{}, &.{});
         try req.check();
         try attach(self.source.context, alloc, identity, req, name);
@@ -1300,9 +1321,6 @@ pub const Session = struct {
         if (self.status == .failed) return error.InFailedSqlTransaction;
         if (self.status != .idle) return error.ActiveSqlTransaction;
         if (self.source.vtable.discard_connection) |discard| {
-            self.cancel_requested.store(false, .release);
-            self.executing.store(true, .release);
-            defer self.executing.store(false, .release);
             try discard(self.source.context, self.alloc, self.identity orelse return error.AuthenticationFailed, self.request("DISCARD ALL", &.{}, &.{}));
         }
         _ = try self.executeResetAll();
@@ -1324,10 +1342,6 @@ pub const Session = struct {
     fn replicationNow(self: *Session) i64 {
         return @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
     }
-    fn replicationDeadline(self: *Session, deadline: i64) void {
-        self.deadline_ns.store(deadline, .release);
-        self.deadline_changed.set(self.io);
-    }
     fn replicationRequest(self: *Session, statement: []const u8, deadline: i64) backend.Request {
         var request_value = self.request(statement, &.{}, &.{});
         request_value.deadline.raw.nanoseconds = @min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_callback_ms) * std.time.ns_per_ms);
@@ -1337,10 +1351,10 @@ pub const Session = struct {
         try io.sleep(.fromMilliseconds(ms), .awake);
     }
     fn replicationWrite(self: *Session, bytes: []const u8, deadline: i64) !void {
-        self.replicationDeadline(@min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_write_ms) * std.time.ns_per_ms));
+        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_write_ms) * std.time.ns_per_ms));
         try self.writer.writeAll(bytes);
         try self.writer.flush();
-        self.replicationDeadline(deadline);
+        self.setAbsoluteDeadline(deadline);
     }
     fn replicationKeepalive(self: *Session, a: std.mem.Allocator, end: pgoutput.Lsn, reply: bool, deadline: i64) !void {
         const bytes = try pgoutput.copyData(a, .{ .keepalive = .{ .end = end, .server_time = try pgoutput.postgresTime(std.Io.Clock.real.now(self.io).nanoseconds), .request_reply = reply } }, replication_frame_bytes);
@@ -1376,7 +1390,7 @@ pub const Session = struct {
         try select.concurrent(.input, replication_input.read, .{ self.alloc, self.reader, self.identity.?.renewable });
         try select.concurrent(.tick, replicationTick, .{ self.io, @as(u32, 0) });
         self.replication_copy_active = true;
-        self.replicationDeadline(deadline);
+        self.setAbsoluteDeadline(deadline);
         // Text format, no ordinary COPY column descriptors.
         try self.message('W', &.{ 0, 0, 0 });
         try self.writer.flush();
@@ -1406,7 +1420,7 @@ pub const Session = struct {
                             if (@backingInt(feedback.flushed) > @backingInt(feedback_ceiling) or @backingInt(feedback.written) > @backingInt(feedback_ceiling) or @backingInt(feedback.applied) > @backingInt(feedback_ceiling)) return error.ProtocolViolation;
                             var scratch = std.heap.ArenaAllocator.init(self.alloc);
                             defer scratch.deinit();
-                            self.replicationDeadline(deadline);
+                            self.setAbsoluteDeadline(deadline);
                             try owner.authorizeRequest(scratch.allocator(), request_value, command_value);
                             stream.applyFeedback(scratch.allocator(), self.replicationRequest(statement, deadline), feedback) catch |err| {
                                 if (err != error.ReplicationFeedbackDeferred or self.cancel_requested.load(.acquire) or self.replicationNow() >= deadline) return err;
@@ -1415,7 +1429,7 @@ pub const Session = struct {
                             };
                             try owner.authorizeRequest(scratch.allocator(), self.replicationRequest(statement, deadline), command_value);
                             deadline = self.replicationNow() +| @as(i64, limits.replication_timeout_ms) * std.time.ns_per_ms;
-                            self.replicationDeadline(deadline);
+                            self.setAbsoluteDeadline(deadline);
                             if (feedback.request_reply) {
                                 try self.replicationKeepalive(scratch.allocator(), sent, false, deadline);
                                 last_keepalive = self.replicationNow();
@@ -1431,14 +1445,14 @@ pub const Session = struct {
                     // The read has a cooperative callback budget. Timing it
                     // out must not trigger the connection watchdog before the
                     // reader can report a retryable result.
-                    self.replicationDeadline(deadline);
+                    self.setAbsoluteDeadline(deadline);
                     try owner.authorizeRequest(scratch.allocator(), request_value, command_value);
                     var poll = stream.readMessage(scratch.allocator(), self.replicationRequest(statement, deadline), sent, pgoutput.max_message_bytes) catch |err| {
                         if (err == error.ReplicationReadDeferred and !self.cancel_requested.load(.acquire) and self.replicationNow() < deadline) {
                             // The backend guarantees that this failure moved
                             // no cursor. Require a fresh authorized read before
                             // emitting data or a keepalive for this position.
-                            self.replicationDeadline(deadline);
+                            self.setAbsoluteDeadline(deadline);
                             try select.concurrent(.tick, replicationTick, .{ self.io, deferred_poll_ms });
                             deferred_poll_ms = @min(deferred_poll_ms *| 2, max_idle_poll_ms);
                             continue;
@@ -1451,7 +1465,7 @@ pub const Session = struct {
                     if (@backingInt(poll.end_lsn) < @backingInt(observed_end)) return error.InvalidResult;
                     observed_end = poll.end_lsn;
                     try owner.authorizeRequest(scratch.allocator(), self.replicationRequest(statement, deadline), command_value);
-                    self.replicationDeadline(deadline);
+                    self.setAbsoluteDeadline(deadline);
                     if (poll.chunk != null and poll.chunks.len != 0) return error.InvalidResult;
                     const chunks = if (poll.chunk) |chunk| &[_]backend.ReplicationChunk{chunk} else poll.chunks;
                     for (chunks) |chunk| {
@@ -1459,11 +1473,11 @@ pub const Session = struct {
                         const next = std.math.add(u64, @backingInt(sent), chunk.bytes.len) catch return error.InvalidResult;
                         if (next > @backingInt(observed_end)) return error.InvalidResult;
                         const header = try pgoutput.walHeader(.{ .start = chunk.start_lsn, .end = observed_end, .server_time = try pgoutput.postgresTime(std.Io.Clock.real.now(self.io).nanoseconds), .payload = chunk.bytes });
-                        self.replicationDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
+                        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
                         try self.writer.writeAll(&header);
                         try self.writer.writeAll(chunk.bytes);
                         try self.writer.flush();
-                        self.replicationDeadline(deadline);
+                        self.setAbsoluteDeadline(deadline);
                         sent = @fromBackingInt(next);
                         if (next > @backingInt(feedback_ceiling)) feedback_ceiling = sent;
                     }
@@ -1489,7 +1503,7 @@ pub const Session = struct {
             },
             .tick => {},
         };
-        self.replicationDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
+        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
         try self.message('c', "");
         try self.command("COPY 0");
         try self.command("START_REPLICATION");
@@ -1500,9 +1514,6 @@ pub const Session = struct {
     fn replicationCommand(self: *Session, a: std.mem.Allocator, statement: []const u8, command_value: replication_commands.Command) !void {
         const owner = self.replication orelse return error.UnsupportedReplicationMode;
         if (self.status != .idle or self.session_id != null) return error.ActiveSqlTransaction;
-        self.cancel_requested.store(false, .release);
-        self.executing.store(true, .release);
-        defer self.executing.store(false, .release);
         self.replication_administration = true;
         const request_value = self.request(statement, &.{}, &.{});
         try request_value.check();
@@ -1564,6 +1575,23 @@ pub const Session = struct {
         try self.complete(result);
     }
 
+    fn acquireTransactionSlot(self: *Session) !void {
+        const pool = self.pool orelse return;
+        if (self.slot.held) return;
+        if (try pool.tryAcquire(self.io, &self.slot)) return;
+        const deadline = self.deadline_ns.load(.acquire);
+        const queue_deadline = @min(deadline, std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, pool.wait_timeout_ms) * std.time.ns_per_ms);
+        // Bound the watchdog by the effective wait and one output deadline.
+        // A large configured queue timeout must not pin a failed response.
+        self.setAbsoluteDeadline(@as(i64, @intCast(queue_deadline)) +| @as(i64, self.limits.statement_timeout_ms) * std.time.ns_per_ms);
+        try pool.wait(self.io, &self.slot, &self.cancel_requested, .{ .clock = .awake, .raw = .{ .nanoseconds = queue_deadline } });
+        if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) {
+            pool.release(self.io, &self.slot);
+            return error.QueryCanceled;
+        }
+        self.setAbsoluteDeadline(deadline);
+    }
+
     fn dispatch(self: *Session, tag: u8, payload: []const u8) !void {
         if (tag == 'Q' or tag == 'E') if (self.logical) |logical| if (logical.vtable.command_boundary) |boundary| boundary(logical.ptr);
         var cursor = Cursor{ .bytes = payload };
@@ -1572,9 +1600,11 @@ pub const Session = struct {
         const active = tag == 'Q' or tag == 'P' or tag == 'B' or tag == 'D' or tag == 'E';
         if (active) {
             self.cancel_requested.store(false, .release);
+            try self.checkConnection();
             self.executing.store(true, .release);
         }
         defer if (active) self.executing.store(false, .release);
+        if (active and tag != 'Q') try self.acquireTransactionSlot();
         switch (tag) {
             'Q' => {
                 self.read_receipt_budget = .{};
@@ -1634,9 +1664,9 @@ pub const Session = struct {
                         try self.ready();
                         return;
                     }
+                    try self.acquireTransactionSlot();
                     if (try self.sessionCommand(arena.allocator(), statement)) {
                         if (self.status == .idle) {
-                            self.clearPortals();
                             self.finishSqlCursors(false);
                         }
                         try self.ready();
@@ -1647,13 +1677,11 @@ pub const Session = struct {
                         if (description.copy_in != null) {
                             try self.copyIn(arena.allocator(), description, &.{}, null);
                             self.copy_sync_received = false;
-                            if (self.status == .idle) self.clearPortals();
                             try self.ready();
                             return;
                         }
                     }
                     if (try self.simpleStream(statement)) {
-                        if (self.status == .idle) self.clearPortals();
                         try self.ready();
                         return;
                     }
@@ -1663,7 +1691,6 @@ pub const Session = struct {
                     self.finishDiscardAll();
                 }
                 if (self.status == .idle) {
-                    self.clearPortals();
                     self.finishSqlCursors(false);
                 }
                 try self.ready();
@@ -1731,8 +1758,6 @@ pub const Session = struct {
                     defer scratch.deinit();
                     break :description try self.preparedDescription(statement, scratch.allocator());
                 };
-                self.executing.store(true, .release);
-                defer self.executing.store(false, .release);
                 var admission_request = self.request(statement.statement, &.{}, &.{});
                 const Admission = struct {
                     fn check(raw: ?*anyopaque) anyerror!void {
@@ -1926,7 +1951,6 @@ pub const Session = struct {
                         portal.failed = false;
                         if (self.copy_sync_received) {
                             self.copy_sync_received = false;
-                            if (self.status == .idle) self.clearPortals();
                             try self.ready();
                         }
                         return;
@@ -1987,7 +2011,6 @@ pub const Session = struct {
             'S' => {
                 try cursor.finish();
                 self.skip_until_sync = false;
-                if (self.status == .idle) self.clearPortals();
                 try self.ready();
             },
             'H' => {
@@ -2194,8 +2217,6 @@ pub const Session = struct {
         if (fetch.move) return self.command(try std.fmt.bufPrint(&tag, "MOVE {d}", .{portal.cursor_rows}));
         const capture = portal.cursor_capture.?;
         const count = if (requested == 0) capture.count - portal.offset else @min(requested, capture.count - portal.offset);
-        self.executing.store(true, .release);
-        defer self.executing.store(false, .release);
         const req = self.request(portal.statement, &.{}, &.{});
         var row_bytes = std.Io.Writer.Allocating.init(self.alloc);
         defer row_bytes.deinit();
@@ -2555,13 +2576,10 @@ pub const Session = struct {
         const width = input.columns.len;
         if (width == 0 or width > self.limits.columns or width > self.limits.parameters) return error.ProgramLimitExceeded;
         if (self.status == .failed) return error.InFailedSqlTransaction;
-        self.cancel_requested.store(false, .release);
-        self.executing.store(true, .release);
         self.copy_running = true;
         defer {
             self.copy_running = false;
             self.copy_instant = null;
-            self.executing.store(false, .release);
         }
         self.copy_instant = try (@import("antfly_local_sources").sql_statement_clock.Source{ .io = self.io }).sample();
         const implicit = self.status == .idle;
@@ -2737,8 +2755,6 @@ pub const Session = struct {
     fn executeCopyOut(self: *Session, portal: *Portal) !void {
         // Admission already cleared cancellation before opening this stream.
         // Do not erase a cancel received between open and the first COPY page.
-        self.executing.store(true, .release);
-        defer self.executing.store(false, .release);
         var req = self.request(portal.statement, portal.parameters, portal.types);
         req.parameter_cells = portal.parameter_cells;
         req.parameter_owner = if (portal.parameter_owner) |owner| owner.lease() else null;
@@ -3068,8 +3084,16 @@ pub const Session = struct {
         try self.message(tag, bytes);
     }
 
+    fn finishIdleCycle(self: *Session) void {
+        self.clearPortals();
+        if (self.pool) |pool| pool.release(self.io, &self.slot);
+    }
+
     fn ready(self: *Session) !void {
         try self.message('Z', &.{@backingInt(self.status)});
+        // Simple queries (including errors), Sync, and Sync consumed by COPY
+        // end an implicit transaction. Flush and PortalSuspended do not.
+        if (self.status == .idle) self.finishIdleCycle();
     }
 
     fn command(self: *Session, tag: []const u8) !void {
@@ -3291,6 +3315,37 @@ test "pgwire typed parameter failures retain actionable PostgreSQL SQLSTATEs" {
     try std.testing.expectEqualStrings("40001", sqlstate(error.RowPolicyCatalogChanged));
 }
 
+test "pgwire transaction pool bounds error delivery after a full queue" {
+    const io = std.testing.io;
+    var pool: Pool = .{ .capacity = 1, .max_waiters = 0, .wait_timeout_ms = std.math.maxInt(u32) };
+    var owner: Pool.Slot = .{};
+    try std.testing.expect(try pool.tryAcquire(io, &owner));
+    defer pool.release(io, &owner);
+
+    var session: Session = .{
+        .alloc = std.testing.allocator,
+        .io = io,
+        .source = undefined,
+        .reader = undefined,
+        .writer = undefined,
+        .limits = .{ .statement_timeout_ms = 5000 },
+        .pool = &pool,
+    };
+    session.setDeadline(1000);
+    const original = session.deadline_ns.load(.acquire);
+    try std.testing.expectError(error.TransactionPoolFull, session.acquireTransactionSlot());
+    try std.testing.expect(session.deadline_ns.load(.acquire) <= original + 5000 * std.time.ns_per_ms);
+
+    // Capacity can become available between the initial check and enqueue.
+    // An expired request still receives the timeout and never owns the slot.
+    pool.release(io, &owner);
+    try std.testing.expectError(error.TransactionPoolTimeout, pool.wait(io, &session.slot, &session.cancel_requested, .{
+        .raw = .{ .nanoseconds = 0 },
+        .clock = .awake,
+    }));
+    try std.testing.expectEqual(@as(u16, 0), pool.used);
+}
+
 fn sqlstate(err: anyerror) []const u8 {
     return switch (err) {
         error.AuthenticationFailed, error.Unauthorized => "28000",
@@ -3364,7 +3419,8 @@ fn sqlstate(err: anyerror) []const u8 {
         error.UnsupportedStartupOption, error.UnsupportedFormattingSetting => "0A000",
         error.UnsupportedEncoding => "22021",
         error.PortalExecutionFailed => "55000",
-        error.TooManyConnections, error.SqlWriteCapacityUnavailable => "53300",
+        error.TransactionPoolTimeout => "57014",
+        error.TransactionPoolFull, error.TooManyConnections, error.SqlWriteCapacityUnavailable => "53300",
         error.CachedPlanResultTypeChanged, error.UnsupportedParameterType, error.UnsupportedParameterFormat, error.UnsupportedResultFormat, error.UnsupportedProtocolMessage, error.UnsupportedContinuation, error.UnsupportedResultPrecision, error.UnsupportedStatement, error.ResultShapeChanged => "0A000",
         // Native SQL failures share one diagnostic authority with HTTP. A
         // protocol-local operation (including a captured cursor continuation)
@@ -3374,6 +3430,8 @@ fn sqlstate(err: anyerror) []const u8 {
 }
 
 fn sqlMessage(err: anyerror) []const u8 {
+    if (err == error.TransactionPoolFull) return "The pgwire listener transaction wait queue is full.";
+    if (err == error.TransactionPoolTimeout) return "Timed out waiting for a pgwire listener transaction slot.";
     if (err == error.InvalidCopyData) return "Invalid COPY input: check column count, quoting, and binary framing.";
     if (err == error.CopyAborted) return "COPY input was canceled by the client.";
     switch (err) {

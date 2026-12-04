@@ -299,7 +299,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var candidate Source
 			if json.Unmarshal(raw, &candidate) == nil && canonicalID(candidate.ID) {
 				var state runState
-				err := loadJSON(filepath.Join(s.runnerPath(), candidate.ID+".json"), &state, 256<<20)
+				err := loadRootJSON(s.runnerPath(), candidate.ID+".json", &state, 256<<20)
 				if err != nil && !errors.Is(err, os.ErrNotExist) {
 					serviceError(w, 500, "state_read_failed")
 					return
@@ -706,7 +706,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				var state runState
-				if err := loadJSON(filepath.Join(s.runnerPath(), id+".json"), &state, 256<<20); err != nil {
+				if err := loadRootJSON(s.runnerPath(), id+".json", &state, 256<<20); err != nil {
 					if errors.Is(err, os.ErrNotExist) {
 						serviceError(w, 404, "source_not_found")
 					} else {

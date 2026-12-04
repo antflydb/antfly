@@ -1106,6 +1106,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     cancellation_mod.addImport("antfly_runtime_abi", runtime_abi_mod);
     credentials_mod.addImport("httpx", httpx_mod);
     credentials_mod.addImport("antfly_cancellation", cancellation_mod);
+    pgwire_test_mod.addImport("antfly_cancellation", cancellation_mod);
     credentials_mod.addImport("antfly_platform", platform_mod);
     credentials_mod.link_libc = link_libc;
     const aws_tests_mod = b.createModule(.{

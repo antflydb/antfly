@@ -434,7 +434,10 @@ pub fn mergeRepairAlloc(alloc: Allocator, old: ?[]const u8, url: []const u8, con
     const items = next.object.getPtr("units") orelse return error.InvalidArtifactSeed;
     if (items.* != .array or items.array.items.len == 0) return error.InvalidArtifactSeed;
     var numbers: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    for (items.array.items) |page| try numbers.put(a, try artifact_seeds.pageNumber(page), {});
+    for (items.array.items) |*page| {
+        try numbers.put(a, try artifact_seeds.pageNumber(page.*), {});
+        if (page.object.contains("review")) try page.object.put(a, "_review_generation", .{ .number_string = try std.fmt.allocPrint(a, "{d}", .{guard.generation}) });
+    }
     if (try repairSeed(old, url, config)) |raw| {
         const prev = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false });
         const prior = (try artifact_seeds.extractionRepair(prev)) orelse return error.InvalidArtifactSeed;
@@ -442,6 +445,7 @@ pub fn mergeRepairAlloc(alloc: Allocator, old: ?[]const u8, url: []const u8, con
             const prior_units = prev.object.get("units") orelse return error.InvalidArtifactSeed;
             if (prior_units != .array) return error.InvalidArtifactSeed;
             for (prior_units.array.items) |page| {
+                if (page == .object and page.object.contains("review") and prior.generation != guard.generation) continue;
                 if (!numbers.contains(try artifact_seeds.pageNumber(page))) try items.array.append(page);
             }
         }
@@ -807,4 +811,26 @@ test "page repair accumulation binds all supplied outputs to the exact source" {
     );
     defer a.free(changed);
     try std.testing.expect(std.mem.indexOf(u8, (try repairSeed(changed, "pdf", "recipe")).?, "\"one\"") == null);
+}
+
+test "page repair accumulation retains concurrent reviews and retires published overlays" {
+    const a = std.testing.allocator;
+    const review = "{\"pdf_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"reviewer\":\"records\",\"fragments\":[{\"text\":\"line\",\"bbox\":[0,0,0.5,1]}]}";
+    const first = try mergeRepairAlloc(a, null, "pdf", "recipe", "{\"repair\":{\"generation\":1,\"source_fingerprint\":\"x\"},\"units\":[{\"page_number\":1,\"review\":" ++ review ++ "}]}");
+    defer a.free(first);
+    const second = try mergeRepairAlloc(a, first, "pdf", "recipe", "{\"repair\":{\"generation\":1,\"source_fingerprint\":\"x\"},\"units\":[{\"page_number\":2,\"review\":" ++ review ++ "}]}");
+    defer a.free(second);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, (try repairSeed(second, "pdf", "recipe")).?, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    try std.testing.expectError(error.InvalidArtifactSeed, artifact_seeds.decodeExtractionUnitsAlloc(a, parsed.value));
+    const units = try artifact_seeds.decodeStoredRepairUnitsAlloc(a, parsed.value);
+    defer artifact_seeds.freeExtractionUnits(a, units);
+    try std.testing.expectEqual(@as(u64, 1), units[0].review_generation);
+    try std.testing.expectEqual(@as(u64, 1), units[1].review_generation);
+    try std.testing.expectEqual(@as(f64, 0.5), units[1].review.?.fragments[0].bbox[2]);
+    const later = try mergeRepairAlloc(a, second, "pdf", "recipe", "{\"repair\":{\"generation\":2,\"source_fingerprint\":\"x\"},\"units\":[{\"page_number\":3,\"review\":" ++ review ++ "}]}");
+    defer a.free(later);
+    const current = try std.json.parseFromSlice(std.json.Value, a, (try repairSeed(later, "pdf", "recipe")).?, .{});
+    defer current.deinit();
+    try std.testing.expectEqual(@as(usize, 1), current.value.object.get("units").?.array.items.len);
 }

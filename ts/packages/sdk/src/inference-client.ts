@@ -1,3 +1,4 @@
+import { trimTrailingSlashes } from "./trim-trailing-slashes.js";
 /**
  * Inference SDK Client
  * Provides a high-level interface for interacting with the Inference ML inference API
@@ -1340,7 +1341,7 @@ function parseStructureField(field: string): [string, string] {
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  const trimmed = trimTrailingSlashes(baseUrl.trim());
 
   if (trimmed === "" || trimmed === "/") {
     return "";

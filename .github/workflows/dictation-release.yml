@@ -42,7 +42,7 @@ jobs:
           namespace: release
 
   resolve:
-    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name == 'workflow_dispatch' && inputs.resume_run_id != '' && github.ref == 'refs/heads/main') }}
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push') || (github.event_name == 'workflow_dispatch' && inputs.resume_run_id != '' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -68,13 +68,6 @@ jobs:
           path: dist/identity
           run-id: ${{ inputs.resume_run_id }}
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ github.event_name == 'workflow_run' }}
-        with:
-          name: dictation-request
-          path: dist/dictation-request
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
       - name: Validate tag event, identity, and default-branch ancestry
         id: identity
         env:
@@ -84,7 +77,9 @@ jobs:
           if [[ -n "$RESUME_RUN_ID" ]]; then
             python3 examples/dictation/release/notarization.py resume "$RESUME_RUN_ID" dist/identity/identity.json
           else
-            python3 examples/dictation/release/release.py resolve dist/dictation-request/request.json --output dist/identity/identity.json
+            jq '{schema_version: 1, tag: .workflow_run.head_branch, source_commit: .workflow_run.head_sha}' \
+              "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/dictation-request.json"
+            python3 examples/dictation/release/release.py resolve "$RUNNER_TEMP/dictation-request.json" --output dist/identity/identity.json
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

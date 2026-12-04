@@ -18,7 +18,7 @@ jobs:
   resolve:
     name: Validate independent grep release
     timeout-minutes: 10
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push' }}
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.identity.outputs.matrix }}

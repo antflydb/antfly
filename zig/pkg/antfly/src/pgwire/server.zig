@@ -16,6 +16,8 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const backend = @import("backend.zig");
+const deadlines = @import("deadlines.zig");
+const Pool = @import("transaction_pool.zig").Pool;
 const Budget = @import("budget.zig").Budget;
 
 const linux_host = @import("builtin").os.tag == .linux;
@@ -36,6 +38,9 @@ pub const Config = struct {
     bind_port: u16 = 5432,
     selinux_endpoint: ?SelinuxEndpoint = null,
     max_connections: u16 = 32,
+    max_transactions: u16 = 8,
+    max_transaction_waiters: u16 = 32,
+    transaction_wait_timeout_ms: u32 = 5000,
     limits: protocol.Limits = .{},
     // There is no built-in TLS termination yet. A remote bind must explicitly
     // acknowledge that TLS/authenticated private-network protection is supplied
@@ -50,10 +55,55 @@ pub const Server = struct {
         return self.state.?.listener.socket.address;
     }
 
+    pub const Stats = struct {
+        max_connections: u16,
+        connected: u32,
+        capacity: u16,
+        in_use: u16,
+        open_transactions: u16,
+        max_waiters: u16,
+        waiting: u16,
+        rejected: u64,
+        timed_out: u64,
+
+        pub fn writePrometheus(self: Stats, writer: *std.Io.Writer) !void {
+            const append = @import("antfly_local_sources").common_prometheus.appendPromMetric;
+            try append(writer, "antfly_pgwire_connection_limit", "gauge", "Maximum authenticated connections on this listener", self.max_connections);
+            try append(writer, "antfly_pgwire_connected_clients", "gauge", "Authenticated clients on this listener", self.connected);
+            try append(writer, "antfly_pgwire_transaction_capacity", "gauge", "Concurrent SQL transaction slots on this listener", self.capacity);
+            try append(writer, "antfly_pgwire_transaction_slots_in_use", "gauge", "Slots held by explicit transactions or implicit query cycles", self.in_use);
+            try append(writer, "antfly_pgwire_open_transactions", "gauge", "Open explicit transactions including idle and failed transactions", self.open_transactions);
+            try append(writer, "antfly_pgwire_transaction_queue_capacity", "gauge", "Maximum clients waiting for a listener transaction slot", self.max_waiters);
+            try append(writer, "antfly_pgwire_transaction_waiters", "gauge", "Clients queued for a listener transaction slot", self.waiting);
+            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by the full transaction queue", self.rejected);
+            try append(writer, "antfly_pgwire_transaction_wait_timeouts_total", "counter", "Requests that exceeded the transaction wait deadline", self.timed_out);
+        }
+    };
+
+    pub fn stats(self: Server) Stats {
+        const state = self.state.?;
+        const io = state.config.io;
+        state.mutex.lockUncancelable(io);
+        defer state.mutex.unlock(io);
+        state.pool.mutex.lockUncancelable(io);
+        defer state.pool.mutex.unlock(io);
+        return .{
+            .max_connections = state.config.max_connections,
+            .connected = state.sessions.count(),
+            .capacity = state.pool.capacity,
+            .in_use = state.pool.used,
+            .open_transactions = state.pool.open_transactions,
+            .max_waiters = state.pool.max_waiters,
+            .waiting = state.pool.waiting,
+            .rejected = state.pool.rejected,
+            .timed_out = state.pool.timed_out,
+        };
+    }
+
     pub fn deinit(self: *Server) void {
         const state = self.state orelse return;
         self.state = null;
-        // Structured cancellation joins accept, watchdogs and every connection
+        // Structured cancellation joins accept, the timer and every connection
         // before freeing callbacks, sockets or registry entries. No detached
         // thread, timed leak, or shared-state use-after-free during shutdown.
         state.tasks.cancel(state.config.io);
@@ -69,6 +119,9 @@ const State = struct {
     alloc: std.mem.Allocator,
     config: Config,
     listener: std.Io.net.Server,
+    pool: Pool,
+    idle_cleanup: std.Io.Semaphore,
+    deadlines: deadlines.Queue = .{},
     tasks: std.Io.Group = .init,
     active: std.atomic.Value(u32) = .init(0),
     mutex: std.Io.Mutex = .init,
@@ -147,16 +200,19 @@ const State = struct {
         defer self.mutex.unlock(self.config.io);
         const session = self.sessions.get(pid) orelse return;
         if (session.cancel_key != secret) return;
-        if (session.executing.load(.acquire)) session.cancel_requested.store(true, .release);
+        if (session.executing.load(.acquire)) {
+            session.cancel_requested.store(true, .release);
+            self.pool.interrupt(self.config.io, &session.slot);
+        }
     }
 };
 
 pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
-    if (config.max_connections == 0 or config.limits.frame_bytes < 8 or
+    if (config.max_connections == 0 or config.max_transactions == 0 or config.transaction_wait_timeout_ms == 0 or config.limits.frame_bytes < 8 or
         config.limits.frame_bytes > std.math.maxInt(i32) or
         config.limits.parameters > std.math.maxInt(i16) or config.limits.columns > std.math.maxInt(i16) or
         config.limits.connection_bytes < config.limits.frame_bytes or
-        config.limits.startup_timeout_ms == 0 or config.limits.idle_timeout_ms == 0 or
+        config.limits.startup_timeout_ms == 0 or config.limits.idle_timeout_ms == 0 or config.limits.idle_transaction_timeout_ms == 0 or
         config.limits.statement_timeout_ms == 0 or config.limits.result_rows == 0)
         return error.InvalidPgwireConfig;
     const self = try alloc.create(State);
@@ -171,8 +227,21 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         if (!config.allow_insecure_non_loopback and !isLoopback(address)) return error.PgwireRequiresProtectedTransport;
         break :tcp try address.listen(config.io, .{ .reuse_address = true });
     };
-    self.* = .{ .alloc = alloc, .config = config, .listener = listener };
+    const capacity = @min(config.max_connections, config.max_transactions);
+    self.* = .{
+        .alloc = alloc,
+        .config = config,
+        .listener = listener,
+        .pool = .{
+            .capacity = capacity,
+            .max_waiters = config.max_transaction_waiters,
+            .wait_timeout_ms = config.transaction_wait_timeout_ms,
+        },
+        .idle_cleanup = .{ .permits = capacity },
+    };
     errdefer self.listener.deinit(config.io);
+    try self.tasks.concurrent(config.io, deadlines.Queue.run, .{ &self.deadlines, config.io });
+    errdefer self.tasks.cancel(config.io);
     try self.tasks.concurrent(config.io, State.acceptLoop, .{self});
     return .{ .state = self };
 }
@@ -198,10 +267,13 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         .socket = stream.socket.handle,
         .key = endpoint.key,
     } else null else null;
+    var timer = deadlines.Timer{ .queue = &state.deadlines };
     var session = protocol.Session{
+        .timer = &timer,
         .alloc = budget.allocator(),
         .io = io,
         .source = state.config.backend,
+        .pool = &state.pool,
         .selinux_ingress = if (selinux_connection) |*connection| connection.ingress() else null,
         .reader = &reader.interface,
         .writer = &writer.interface,
@@ -215,7 +287,16 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         const renewable = if (session.identity) |identity| identity.renewable else false;
         var completion: @import("completion.zig").Completion = .{};
         session.completion_destination = &completion;
-        session.deinit();
+        // Disconnecting a previously active SQL session can issue durable
+        // catalog writes even between transactions. Bound that work when a
+        // whole application pool closes together. Slot owners already count
+        // against transaction capacity and must be able to roll back promptly.
+        {
+            const idle_cleanup = session.identity != null and !session.slot.held;
+            if (idle_cleanup) state.idle_cleanup.waitUncancelable(io);
+            defer if (idle_cleanup) state.idle_cleanup.post(io);
+            session.deinit();
+        }
         defer completion.deinit(session.alloc);
         if (renewable and session.source.vtable.completion_safe != null) {
             const encoded = completion.encode(state.alloc) catch null;
@@ -223,64 +304,72 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
                 defer state.alloc.free(bytes);
                 // Completion delivery has its own watchdog after execution
                 // ownership has joined; a stalled reader cannot pin a slot.
-                const Send = struct {
-                    fn send(w: *std.Io.Writer, payload: []const u8) !void {
-                        try w.writeByte('y');
-                        try w.writeInt(u32, @intCast(payload.len + 4), .big);
-                        try w.writeAll(payload);
-                        try w.flush();
-                    }
-                    fn timeout(clock: std.Io) std.Io.Cancelable!void {
-                        try clock.sleep(.fromSeconds(5), .awake);
-                    }
-                };
-                const Delivered = union(enum) { write: anyerror!void, timeout: std.Io.Cancelable!void };
-                var deliveries: [2]Delivered = undefined;
-                var delivery = std.Io.Select(Delivered).init(io, &deliveries);
-                defer delivery.cancelDiscard();
-                delivery.concurrent(.write, Send.send, .{ &writer.interface, bytes }) catch {};
-                delivery.concurrent(.timeout, Send.timeout, .{io}) catch {};
-                _ = delivery.await() catch {};
+                deliverCompletion(io, &writer.interface, bytes) catch {};
             }
         }
     }
 
     session.setDeadline(session.limits.startup_timeout_ms);
-    const Outcome = union(enum) { session: anyerror!void, deadline: std.Io.Cancelable!void };
-    var outcomes: [2]Outcome = undefined;
-    var select = std.Io.Select(Outcome).init(io, &outcomes);
+    defer timer.remove(io);
+    var protocol_done = std.atomic.Value(bool).init(false);
+    var protocol_task = io.concurrent(runProtocol, .{ &session, &timer.finished, &protocol_done }) catch return;
     defer {
-        // Also wake request-owned native checkpoints. A storage mutation job
-        // may deliberately join uncancelably after durable admission instead
-        // of abandoning its response/identity memory when a socket closes.
-        session.cancel_requested.store(true, .release);
-        select.cancelDiscard();
+        if (!protocol_done.load(.acquire)) {
+            // A backend can consume task cancellation and return a SQL error.
+            // Interrupt the transport too, so another read or write cannot
+            // strand a timed-out connection or a listener that is stopping.
+            timer.finished.set(io);
+            session.cancel_requested.store(true, .release);
+            const protection = io.swapCancelProtection(.blocked);
+            stream.shutdown(io, .both) catch {};
+            _ = io.swapCancelProtection(protection);
+        }
+        protocol_task.cancel(io);
     }
-    select.concurrent(.session, protocol.Session.run, .{&session}) catch return;
-    select.concurrent(.deadline, watchDeadline, .{&session}) catch return;
-    const outcome = select.await() catch return;
-    switch (outcome) {
-        .session => |result| result catch {},
-        // Closing a timed-out connection communicates an uncertain outcome for
-        // in-flight mutations; never fabricate a retry-safe backend error.
-        .deadline => {},
-    }
+    timer.finished.wait(io) catch return;
 }
 
-fn watchDeadline(session: *protocol.Session) std.Io.Cancelable!void {
-    while (true) {
-        // Reset before loading: a concurrent deadline update is either included
-        // in this load or leaves the event set. A newly shortened statement
-        // deadline must wake a watchdog waiting on the former idle deadline.
-        session.deadline_changed.reset();
-        const raw = session.deadline_ns.load(.acquire);
-        const deadline = std.Io.Clock.Timestamp{ .clock = .awake, .raw = .{ .nanoseconds = raw } };
-        session.deadline_changed.waitTimeout(session.io, .{ .deadline = deadline }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.Timeout => {},
+fn runProtocol(session: *protocol.Session, finished: *std.Io.Event, done: *std.atomic.Value(bool)) void {
+    defer finished.set(session.io);
+    defer done.store(true, .release);
+    session.run() catch {};
+}
+
+fn writeCompletion(io: std.Io, writer: *std.Io.Writer, bytes: []const u8, done: *std.Io.Event) !void {
+    defer done.set(io);
+    try writer.writeByte('y');
+    try writer.writeInt(u32, @intCast(bytes.len + 4), .big);
+    try writer.writeAll(bytes);
+    try writer.flush();
+}
+
+fn deliverCompletion(io: std.Io, writer: *std.Io.Writer, bytes: []const u8) !void {
+    const deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromSeconds(5) });
+    var done: std.Io.Event = .unset;
+    var write = try io.concurrent(writeCompletion, .{ io, writer, bytes, &done });
+    defer _ = write.cancel(io) catch {};
+    while (!done.isSet()) {
+        done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Canceled => return err,
+            error.Timeout => if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.raw.nanoseconds) return err,
         };
-        if (session.deadline_ns.load(.acquire) <= std.Io.Clock.awake.now(session.io).nanoseconds) return;
     }
+    try write.await(io);
+}
+
+test "pgwire completion delivery needs only one worker and fails promptly at capacity" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var storage: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try deliverCompletion(io, &writer, "ok");
+    try std.testing.expectEqualSlices(u8, "y\x00\x00\x00\x06ok", writer.buffered());
+
+    var hold: std.Io.Event = .unset;
+    var worker = try io.concurrent(std.Io.Event.wait, .{ &hold, io });
+    defer _ = worker.cancel(io) catch {};
+    try std.testing.expectError(error.ConcurrencyUnavailable, deliverCompletion(io, &writer, "busy"));
 }
 
 test "pgwire remote plaintext binding fails closed" {
@@ -306,37 +395,4 @@ test "pgwire listener owner joins idle accept and releases its bound port" {
     listener.deinit();
     var rebound = try address.listen(std.testing.io, .{ .reuse_address = true });
     rebound.deinit(std.testing.io);
-}
-
-test "pgwire shortening an idle deadline wakes its owner IO watchdog" {
-    const io = std.testing.io;
-    var session = protocol.Session{
-        .alloc = std.testing.allocator,
-        .io = io,
-        .source = undefined,
-        .reader = undefined,
-        .writer = undefined,
-    };
-    session.setDeadline(60_000);
-    const Outcome = union(enum) { watchdog: std.Io.Cancelable!void, guard: std.Io.Cancelable!void };
-    var outcomes: [2]Outcome = undefined;
-    var select = std.Io.Select(Outcome).init(io, &outcomes);
-    defer select.cancelDiscard();
-    try select.concurrent(.watchdog, watchDeadline, .{&session});
-    // Observe that the watcher consumed the old deadline notification before
-    // shortening it; otherwise the test could pass by starting after the update.
-    var retries: usize = 0;
-    while (session.deadline_changed.isSet() and retries < 3000) : (retries += 1)
-        try io.sleep(.fromMilliseconds(1), .awake);
-    try std.testing.expect(!session.deadline_changed.isSet());
-    session.setDeadline(1);
-    const guard = struct {
-        fn wait(clock_io: std.Io) std.Io.Cancelable!void {
-            try clock_io.sleep(.fromSeconds(10), .awake);
-        }
-    };
-    try select.concurrent(.guard, guard.wait, .{io});
-    const result = try select.await();
-    try std.testing.expect(result == .watchdog);
-    try result.watchdog;
 }
