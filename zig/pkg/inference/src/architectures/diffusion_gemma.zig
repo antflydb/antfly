@@ -53,10 +53,35 @@ pub const SelfConditioning = struct {
     }
 };
 
-/// Unpadded decoder attention for a single canvas. Query, key and value are
-/// head-major. Keys and values span the live encoder prefix followed by the
-/// current canvas, so every query sees future canvas positions on every layer.
-pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT) !CT {
+pub const LayerKv = struct {
+    key: CT,
+    value: CT,
+
+    fn shape(self: LayerKv, cb: *const ops.ComputeBackend) ![3]i64 {
+        const k = (try cb.tensorShapeFixed(3, self.key)) orelse return error.InvalidShape;
+        const v = (try cb.tensorShapeFixed(3, self.value)) orelse return error.InvalidShape;
+        if (!std.mem.eql(i64, &k, &v) or k[0] <= 0 or k[1] <= 0 or k[2] <= 0) return error.InvalidShape;
+        return k;
+    }
+};
+
+/// A refinement reads the encoder prefix without extending it. Each decoder
+/// layer appends its current canvas projections only to temporary operands.
+pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?LayerKv, canvas: LayerKv) !CT {
+    const current = try canvas.shape(cb);
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    if (q[1] != current[1]) return error.InvalidShape;
+    const cached = prefix orelse return attendJoined(cb, query, canvas.key, canvas.value);
+    const previous = try cached.shape(cb);
+    if (previous[0] != current[0] or previous[2] != current[2]) return error.InvalidShape;
+    const key = try cb.primConcatPrim(cached.key, canvas.key, 1, &previous, &current);
+    defer cb.free(key);
+    const value = try cb.primConcatPrim(cached.value, canvas.value, 1, &previous, &current);
+    defer cb.free(value);
+    return attendJoined(cb, query, key, value);
+}
+
+fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
     const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
@@ -164,7 +189,22 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
     defer cb.free(k);
     const v = try fixtureTensor(&reader, cb, "v");
     defer cb.free(v);
-    const result = try decoderAttention(cb, q, k, v);
+    const q_shape = (try cb.tensorShapeFixed(3, q)).?;
+    const shape = (try cb.tensorShapeFixed(3, k)).?;
+    const prefix_rows = shape[1] - q_shape[1];
+    try std.testing.expectEqual(@as(i64, 11), prefix_rows);
+    const cut = [3]i64{ shape[0], prefix_rows, shape[2] };
+    const start = [3]i64{ 0, prefix_rows, 0 };
+    const stride = [3]i64{ 1, 1, 1 };
+    const pk = try cb.primSlice(k, &.{ 0, 0, 0 }, &cut, &stride, &shape);
+    defer cb.free(pk);
+    const pv = try cb.primSlice(v, &.{ 0, 0, 0 }, &cut, &stride, &shape);
+    defer cb.free(pv);
+    const ck = try cb.primSlice(k, &start, &shape, &stride, &shape);
+    defer cb.free(ck);
+    const cv = try cb.primSlice(v, &start, &shape, &stride, &shape);
+    defer cb.free(cv);
+    const result = try decoderAttention(cb, q, .{ .key = pk, .value = pv }, .{ .key = ck, .value = cv });
     defer cb.free(result);
     const data = try cb.toFloat32(result, allocator);
     defer allocator.free(data);
