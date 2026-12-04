@@ -2209,7 +2209,8 @@ fn encryptedReaderAllocations(a: std.mem.Allocator) !void {
     _ = try reader.streamNext(&capture, EncryptedCapture.accept);
 }
 test "live HLS encrypted streaming allocation failures drain keys initialization and independent packets" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, encryptedReaderAllocations, .{});
+    var stable = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(stable.allocator(), encryptedReaderAllocations, .{});
 }
 
 const ll_six_prefix = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-PART-INF:PART-TARGET=1\n#EXT-X-MAP:URI=\"init.mp4\"\n";
