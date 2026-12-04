@@ -124,6 +124,8 @@ pub const Listener = struct {
             .max_connections = config.max_connections,
             .max_transactions = config.max_transactions,
             .max_transaction_waiters = config.max_transaction_waiters,
+            .max_session_bytes = config.max_session_bytes,
+            .max_retained_bytes = config.max_retained_bytes,
             .transaction_wait_timeout_ms = config.transaction_wait_timeout_ms,
             .limits = .{ .idle_transaction_timeout_ms = config.idle_transaction_timeout_ms },
             .allow_insecure_non_loopback = config.externally_protected_transport,
@@ -4032,7 +4034,8 @@ const Job = struct {
         }
         execution_backend.parameter_descriptor_hints = self.request.parameter_descriptors;
         execution_backend.setting_capture = setting_capture;
-        var result = native_adapter.execute(self.request.scratch_allocator orelse self.alloc, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
+        const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
+        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
             if (err == error.SqlMutationOutcomeUnknown or err == error.SqlTransactionOutcomeUnknown or err == error.SessionLeaseLost) if (self.request.diagnostics) |diagnostic|
                 diagnostic.set("40003", "transaction outcome is unknown; do not replay this statement", native_adapter.outcome_transaction_id, false);

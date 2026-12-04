@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -36,6 +37,9 @@ import requests
 from bench_descriptor_pressure import descriptor_reader, distribution
 from test_grep_indexed import logical_process_reader
 from test_pgwire_transactions import _wait_for_pool
+
+PORTAL_BODY = b"x" * 16384
+DENSITY_ROWS = 32
 
 
 def thread_count(pid):
@@ -64,6 +68,88 @@ def close_clients(sessions):
                 raise RuntimeError("unexpected pgwire data after Terminate")
 
 
+def pool_metrics(server):
+    response = requests.get(f"{server.health_url}/metrics", timeout=5)
+    response.raise_for_status()
+    return {
+        key.removeprefix("antfly_pgwire_"): int(value)
+        for key, value in (
+            line.split()
+            for line in response.text.splitlines()
+            if line.startswith("antfly_pgwire_")
+        )
+    }
+
+
+def retained_snapshot(server, wire, connected):
+    # Health metrics are cached. Keep the suspended portal alive through a
+    # snapshot refresh; Flush neither fetches rows nor releases its slot.
+    observed = time.monotonic()
+    while time.monotonic() - observed < 12:
+        wire.sendall(frame(b"H"))
+        sample = pool_metrics(server)
+        if (
+            time.monotonic() - observed >= 5.1
+            and sample["connected_clients"] == connected
+            and sample["transaction_slots_in_use"] == 1
+            and sample["retained_bytes"] > 0
+        ):
+            return sample
+        time.sleep(0.25)
+    raise TimeoutError("no fresh metrics snapshot for the suspended portal")
+
+
+def frame(tag, payload=b""):
+    return tag + struct.pack("!I", len(payload) + 4) + payload
+
+
+def read_portal(reader, stop):
+    rows = []
+    while True:
+        header = reader.read(5)
+        if len(header) != 5:
+            raise EOFError("portal closed before completion")
+        length = struct.unpack("!I", header[1:])[0]
+        if not 4 <= length <= 1 << 20:
+            raise ValueError(f"unexpected response length {length}")
+        payload = reader.read(length - 4)
+        if len(payload) != length - 4:
+            raise EOFError("short portal frame")
+        tag = header[:1]
+        if tag == b"E":
+            raise RuntimeError(f"portal error {payload!r}")
+        if tag == b"D":
+            columns, size = struct.unpack_from("!Hi", payload)
+            if columns != 2 or size < 0:
+                raise ValueError("expected two non-null text fields")
+            tail = payload[6 + size :]
+            if tail != struct.pack("!I", len(PORTAL_BODY)) + PORTAL_BODY:
+                raise ValueError("slow reader lost row payload")
+            rows.append(payload[6 : 6 + size].decode())
+        if tag == stop:
+            return rows
+
+
+def open_portal(wire, reader):
+    sql = b"SELECT id, body FROM density_rows ORDER BY id"
+    bind = b"density\0\0" + struct.pack("!HHH", 0, 0, 0)
+    wire.sendall(
+        frame(b"P", b"\0" + sql + b"\0\0\0")
+        + frame(b"B", bind)
+        + frame(b"E", b"density\0" + struct.pack("!I", 1))
+        + frame(b"H")
+    )
+    if read_portal(reader, b"s") != ["00"]:
+        raise ValueError("portal did not suspend after the first row")
+
+
+def drain_slow_portal(wire, reader, delay):
+    wire.sendall(frame(b"E", b"density\0" + struct.pack("!I", 0)) + frame(b"S"))
+    time.sleep(delay)
+    if read_portal(reader, b"Z") != [f"{i:02}" for i in range(1, DENSITY_ROWS)]:
+        raise ValueError("resumed portal returned incorrect remaining rows")
+
+
 def measure(server, args, report):
     pid = server.proc.pid
     memory = logical_process_reader(pid)
@@ -84,10 +170,16 @@ def measure(server, args, report):
             connect_timeout=5,
         )
 
-    def queries(client):
+    def queries(client, offered=None):
         latencies = []
-        for _ in range(args.queries):
-            start = time.perf_counter()
+        for index in range(args.queries):
+            start = (
+                time.perf_counter()
+                if offered is None
+                else offered + index * args.offer_interval_ms / 1000
+            )
+            if offered is not None:
+                time.sleep(max(0, start - time.perf_counter()))
             if client.execute("SELECT 1").fetchone() != (1,):
                 raise RuntimeError("unexpected SELECT result")
             latencies.append(time.perf_counter() - start)
@@ -98,9 +190,35 @@ def measure(server, args, report):
         active = [clients.enter_context(connect()) for _ in range(args.active)]
         for client in active:
             queries(client)
+        if args.mixed:
+            held = clients.enter_context(connect())
+            portal = clients.enter_context(connect())
+            cursor = clients.enter_context(psycopg.ClientCursor(held))
+            cursor.execute("CREATE TABLE density_rows (id TEXT PRIMARY KEY, body TEXT)")
+            body = PORTAL_BODY.decode()
+            for offset in range(0, DENSITY_ROWS, 4):
+                rows = ",".join(
+                    f"('{i:02}','{body}')" for i in range(offset, offset + 4)
+                )
+                # Catalog publication can overlap fixture setup on a fresh node.
+                # Retry only a serialization failure that aborted the statement.
+                for attempt in range(5):
+                    try:
+                        cursor.execute(f"INSERT INTO density_rows VALUES {rows}")
+                        break
+                    except psycopg.errors.SerializationFailure:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05 * 2**attempt)
+            wire = clients.enter_context(
+                socket.fromfd(portal.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+            )
+            wire.settimeout(10)
+            wire.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            reader = clients.enter_context(wire.makefile("rb"))
         idle = []
         report["before_idle"] = sample()
-        with ThreadPoolExecutor(args.active) as workers:
+        with ThreadPoolExecutor(args.active + int(args.mixed)) as workers:
             for count in args.idle:
                 try:
                     while len(idle) < count:
@@ -113,7 +231,30 @@ def measure(server, args, report):
                     }
                     report["connection_failure"].update(sample())
                     break
-                jobs = [workers.submit(queries, client) for client in active]
+                if args.mixed:
+                    cursor.execute("BEGIN")
+                    cursor.execute(
+                        "DECLARE held CURSOR WITH HOLD FOR SELECT id FROM density_rows ORDER BY id"
+                    )
+                    cursor.execute("FETCH 1 FROM held")
+                    if cursor.fetchall() != [("00",)]:
+                        raise ValueError("incorrect held cursor prefix")
+                    cursor.execute("COMMIT")
+                    open_portal(wire, reader)
+                    retained_sample = retained_snapshot(
+                        server, wire, count + len(active) + 2
+                    )
+                offered = time.perf_counter()
+                jobs = [
+                    workers.submit(queries, client, offered if args.mixed else None)
+                    for client in active
+                ]
+                if args.mixed:
+                    # Keep the suspended portal's slot occupied while work is offered.
+                    time.sleep(args.reader_delay_ms / 1000)
+                    slow = workers.submit(
+                        drain_slow_portal, wire, reader, args.reader_delay_ms / 1000
+                    )
                 health = []
                 for _ in range(args.queries):
                     start = time.perf_counter()
@@ -128,6 +269,18 @@ def measure(server, args, report):
                     "query": distribution(sql),
                     "health": distribution(health),
                 }
+                if args.mixed:
+                    slow.result()
+                    cursor.execute("FETCH ALL FROM held")
+                    if cursor.fetchall() != [
+                        (f"{i:02}",) for i in range(1, DENSITY_ROWS)
+                    ]:
+                        raise ValueError(
+                            "held cursor returned incorrect remaining rows after commit"
+                        )
+                    cursor.execute("CLOSE held")
+                    level["offered_query"] = level.pop("query")
+                    level["pool_during_retention"] = retained_sample
                 # Prove every counted idle socket still belongs to a live session.
                 for client in idle:
                     if client.execute("SELECT 1").fetchone() != (1,):
@@ -135,11 +288,35 @@ def measure(server, args, report):
                 report["levels"].append(level)
         _wait_for_pool(
             server,
-            connected_clients=len(active) + len(idle),
+            connected_clients=len(active) + len(idle) + 2 * int(args.mixed),
             transaction_slots_in_use=0,
         )
+        if args.mixed:
+            cursor.close()
+            reader.close()
+            wire.close()
+            close_clients([portal])
+            # Deliberately abandon one transaction and observe server-side expiry.
+            with psycopg.ClientCursor(held) as expiring:
+                expiring.execute("BEGIN")
+            _wait_for_pool(server, expired_idle_transaction_total=1)
+            held.close()
+        disconnect_started = time.perf_counter()
         close_clients(active + idle)
-    _wait_for_pool(server, connected_clients=0, transaction_slots_in_use=0)
+        report["disconnect_to_eof_ms"] = 1000 * (
+            time.perf_counter() - disconnect_started
+        )
+    _wait_for_pool(
+        server,
+        connected_clients=0,
+        transaction_slots_in_use=0,
+        session_bytes=0,
+        retained_bytes=0,
+    )
+    report["disconnect_to_zero_snapshot_ms"] = 1000 * (
+        time.perf_counter() - disconnect_started
+    )
+    report["pool_after_disconnect"] = pool_metrics(server)
     time.sleep(args.recovery_seconds)
     report["after_disconnect"] = sample()
 
@@ -152,14 +329,26 @@ def main():
     parser.add_argument("--slots", type=int, default=2)
     parser.add_argument("--queries", type=int, default=30)
     parser.add_argument("--recovery-seconds", type=float, default=1)
+    parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Hold a cursor across commit and delay a suspended portal reader while offering SQL at a fixed rate",
+    )
+    parser.add_argument("--offer-interval-ms", type=float, default=5)
+    parser.add_argument("--reader-delay-ms", type=float, default=75)
     args = parser.parse_args()
+    if not all(
+        math.isfinite(x) and x > 0
+        for x in (args.offer_interval_ms, args.reader_delay_ms)
+    ):
+        parser.error("offer interval and reader delay must be finite and positive")
     if args.idle != sorted(set(args.idle)) or min(args.idle) < 0:
         parser.error("--idle must contain increasing nonnegative counts")
     if min(args.active, args.slots, args.queries) < 1 or args.recovery_seconds < 0:
         parser.error(
             "active, slots and queries must be positive and recovery nonnegative"
         )
-    max_connections = max(args.idle) + args.active
+    max_connections = max(args.idle) + args.active + 2 * int(args.mixed)
     if max(max_connections, args.slots) > 65535 or not math.isfinite(
         args.recovery_seconds
     ):
@@ -174,12 +363,16 @@ def main():
         pgwire_options={
             "max_connections": max(max_connections, args.slots),
             "max_transactions": args.slots,
+            **({"idle_transaction_timeout_ms": 3000} if args.mixed else {}),
         },
     )
     report = {
         "active_clients": args.active,
         "transaction_slots": args.slots,
         "levels": [],
+        "mixed": args.mixed,
+        "offer_interval_ms": args.offer_interval_ms if args.mixed else None,
+        "reader_delay_ms": args.reader_delay_ms if args.mixed else None,
     }
     try:
         measure(server, args, report)

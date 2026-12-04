@@ -25,19 +25,27 @@ const Key = struct {
 };
 const Tree = std.Treap(Key, Key.compare);
 
+pub const Phase = enum { startup, idle, idle_transaction, execution };
+
 /// The connection owner waits for protocol completion or expiry on the same
 /// event. Only that owner cancels and joins its protocol task. The listener
 /// never waits for a backend while servicing another connection's deadline.
 pub const Timer = struct {
+    phase: Phase = .startup,
     queue: *Queue,
     finished: std.Io.Event = .unset,
     node: Tree.Node = undefined,
     state: enum { inactive, armed, expired } = .inactive,
 
     pub fn update(self: *Timer, io: std.Io, ns: i64) void {
+        self.arm(io, ns, .execution);
+    }
+
+    pub fn arm(self: *Timer, io: std.Io, ns: i64, phase: Phase) void {
         const queue = self.queue;
         queue.mutex.lockUncancelable(io);
         defer queue.mutex.unlock(io);
+        self.phase = phase;
         switch (self.state) {
             .expired => return,
             .armed => {
@@ -74,6 +82,7 @@ pub const Queue = struct {
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Event = .unset,
     tree: Tree = .{},
+    expiries: std.enums.EnumArray(Phase, std.atomic.Value(u64)) = .initFill(.init(0)),
     sleep_until: i64 = std.math.maxInt(i64),
 
     pub fn run(self: *Queue, io: std.Io) void {
@@ -92,6 +101,7 @@ pub const Queue = struct {
                 const timer: *Timer = @fieldParentPtr("node", node);
                 timer.unlink();
                 timer.state = .expired;
+                _ = self.expiries.getPtr(timer.phase).fetchAdd(1, .monotonic);
                 timer.finished.set(io);
             }
             self.mutex.unlock(io);
