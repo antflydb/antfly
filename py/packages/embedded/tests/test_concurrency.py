@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -720,7 +721,9 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
     # and maintenance admission rebases. Changes to the busy index, in this
     # table or another, must not keep rejecting the quiet index's merges.
     def quiet_segments(handle):
-        return next(i["text_active_segments"] for i in handle.stats()["indexes"] if i["name"] == "quiet_text")
+        # Fold eligibility counts only level-0 inputs. Completed merge
+        # outputs remain active and do not contribute to the next batch.
+        return next(i["text_active_level0_segments"] for i in handle.stats()["indexes"] if i["name"] == "quiet_text")
 
     def peer_progress():
         writes, folds = (progress.read_text() if progress.exists() else "0 0").split()
@@ -729,7 +732,18 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
     path = tmp_path / "busy-peer.aflite"
     stop = tmp_path / "stop"
     progress = tmp_path / "progress"
-    with antfly_embedded.create(path, no_sync=True, busy_timeout=30.0) as db:
+
+    def join_peer(peer):
+        try:
+            peer.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            peer.kill()
+            peer.wait()
+            raise
+
+    # Release the local runtime and its maintenance leases before joining the
+    # peer, including when a failed assertion cuts the sampling loop short.
+    with ExitStack() as peers, antfly_embedded.create(path, no_sync=True, busy_timeout=30.0) as db:
         assert db.delete_index("full_text_index_v0")
         db.add_index({"name": "quiet_text", "type": "full_text", "config_json": {"field": "b"}})
         if not same_table:
@@ -755,6 +769,7 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
         peer = subprocess.Popen(
             [sys.executable, "-c", script, str(path), str(stop), str(progress)], env=_child_environment()
         )
+        peers.callback(join_peer, peer)
         try:
             started = time.monotonic() + 60
             while time.monotonic() < started and peer_progress()[0] < 20:
@@ -793,7 +808,6 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
             still_busy = peer.poll() is None
         finally:
             stop.touch()
-            peer.wait(timeout=60)
     assert peer.returncode == 0
     assert backlog >= LEVEL0_FOLD_MIN, backlog
     assert overlapped, (backlog, folds_at_backlog, peer_progress())

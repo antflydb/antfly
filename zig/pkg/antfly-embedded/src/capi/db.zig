@@ -2116,6 +2116,7 @@ pub const JsonDBIndexStats = struct {
     term_count: u64,
     // Full-text segments this index currently serves (merge backlog).
     text_active_segments: u64,
+    text_active_level0_segments: u64,
     edge_count: u64,
     graph_counts_pending: bool,
     node_count: u64,
@@ -6835,6 +6836,7 @@ pub fn dbIndexStatsProjectionAlloc(alloc: Allocator, stats: db_mod.types.DBStats
             .doc_count = item.doc_count,
             .term_count = item.term_count,
             .text_active_segments = item.text_merge.active_segments,
+            .text_active_level0_segments = item.text_merge.active_level0_segments,
             .edge_count = item.edge_count,
             .graph_counts_pending = item.graph_counts_pending,
             .node_count = item.node_count,
