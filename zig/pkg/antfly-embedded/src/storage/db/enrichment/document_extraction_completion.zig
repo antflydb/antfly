@@ -118,7 +118,7 @@ pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8
     defer parsed.deinit();
     const h = parsed.value;
     const coverage = h.coverage();
-    if (!coverage.failed) return true;
+    if (!coverage.failed) return h.state() != .failed;
     if (terminal_execution == null or coverage.retryable or h.last_error != null or h.unsupported_reason != null or
         !std.mem.eql(u8, h.route_type orelse "", "pdf") or h.generation == 0 or
         h.incomplete_unit_count == 0 or h.ocr_failed_count != h.incomplete_unit_count or
@@ -275,6 +275,8 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "new-paper", same));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", "{}"));
     try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", null));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"route_type\":\"error\",\"last_error\":\"fetch failed\"}", "paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"route_type\":\"pdf\",\"merge_status\":\"failed\"}", "paper", same));
     for ([_][2][]const u8{
         .{ "converged", "pending" },
         .{ "false", "true" },

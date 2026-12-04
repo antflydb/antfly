@@ -14141,13 +14141,16 @@ const SharedPdfWindowScheduler = struct {
         const source_url = try extractEnrichmentSource(self.runtime, extractAssetSourceValue, alloc, raw, request) orelse return;
         defer alloc.free(source_url);
         consumer.source_identity = PreparedDocumentSourceCache.sourceIdentity(source_url);
-        if (try self.textConsumerIsComplete(request, source_url, outer.config_json, consumer.config)) {
-            // Match the ordinary completed-state path's recovery obligation,
-            // then reuse this decision instead of rereading/rehashing the PDF
-            // when the ordered request loop reaches this consumer.
-            try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
-            consumer.completed = true;
-            return;
+        switch (try self.textConsumerReuse(request, source_url, outer.config_json, consumer.config)) {
+            .complete => {
+                try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
+                consumer.completed = true;
+                return;
+            },
+            // The ordered request still checks pending repairs, reconciles
+            // navigation, and records incomplete coverage.
+            .terminal => return,
+            .none => {},
         }
         const producer = self.runtime.config.asset_producer orelse return;
         var cancellation: AssetInvocationCancellation = undefined;
@@ -14181,24 +14184,26 @@ const SharedPdfWindowScheduler = struct {
         consumer.enabled = true;
     }
 
-    fn textConsumerIsComplete(self: *@This(), request: enrichment_types.GeneratedEnrichmentRequest, source_url: []const u8, config_json: []const u8, config: document_extraction_mod.Config) !bool {
+    const TextReuse = enum { none, complete, terminal };
+
+    fn textConsumerReuse(self: *@This(), request: enrichment_types.GeneratedEnrichmentRequest, source_url: []const u8, config_json: []const u8, config: document_extraction_mod.Config) !TextReuse {
         // The ordinary precommit path owns force-reprocess and unchanged-source
         // checks. Speculation must not clean replay attempts or skip that path.
-        if (self.precommit != null) return false;
+        if (self.precommit != null) return .none;
         const alloc = self.runtime.alloc;
         const artifact = requestArtifactName(request);
         const state_key = try assetStateKeyAlloc(alloc, request.doc_key, artifact);
         defer alloc.free(state_key);
-        const state = try storeGetOptionalAllocWithRetry(self.runtime, state_key) orelse return false;
+        const state = try storeGetOptionalAllocWithRetry(self.runtime, state_key) orelse return .none;
         defer alloc.free(state);
         const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", artifact);
         defer alloc.free(manifest_key);
-        const manifest = try storeGetOptionalAllocWithRetry(self.runtime, manifest_key) orelse return false;
+        const manifest = try storeGetOptionalAllocWithRetry(self.runtime, manifest_key) orelse return .none;
         defer alloc.free(manifest);
         const fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config) orelse blk: {
             // Borrow an already downloaded source, never fetch speculatively.
-            const cache = self.prepared_sources orelse return false;
-            var borrowed = try cache.lookup(source_url, if (config.credentials.len > 0) config.credentials else null) orelse return false;
+            const cache = self.prepared_sources orelse return .none;
+            var borrowed = try cache.lookup(source_url, if (config.credentials.len > 0) config.credentials else null) orelse return .none;
             defer borrowed.deinit();
             const downloaded = borrowed.entry().content;
             try document_extraction_mod.verifyChecksumDigest(config, &borrowed.entry().content_sha256);
@@ -14206,8 +14211,11 @@ const SharedPdfWindowScheduler = struct {
         };
         defer alloc.free(fingerprint);
         const published = try @import("document_extraction_completion.zig").snapshot(alloc, manifest);
-        if ((try runtimeDocumentExtractionReprocess(self.runtime, request.doc_key, artifact, request.producer_json, published)).pending) return false;
-        return skipRuntimeDocumentExtractionByFingerprint(self.runtime, request.doc_key, artifact, fingerprint, state, manifest, published.generation, null);
+        if ((try runtimeDocumentExtractionReprocess(self.runtime, request.doc_key, artifact, request.producer_json, published)).pending) return .none;
+        if (published.state == .failed) {
+            return if (try @import("document_extraction_completion.zig").reusableForUnchangedSource(alloc, manifest, fingerprint, request.execution_json)) .terminal else .none;
+        }
+        return if (try skipRuntimeDocumentExtractionByFingerprint(self.runtime, request.doc_key, artifact, fingerprint, state, manifest, published.generation, null)) .complete else .none;
     }
 
     fn ensureSpool(self: *@This()) !void {
@@ -15106,6 +15114,23 @@ test "shared PDF enrollment skips completed metadata and byte fingerprints befor
         defer if (completed.owned_config) completed.config.deinit(alloc);
         try scheduler.prepareConsumer(&completed, request, "{\"url\":\"https://example.test/source.pdf\"}");
         try std.testing.expect(completed.prepared and completed.completed and !completed.enabled);
+        try std.testing.expectEqual(calls_before, harness.capability_calls);
+
+        const terminal_manifest = try std.json.Stringify.valueAlloc(alloc, .{
+            .generation = 1,
+            .route_type = "pdf",
+            .source_fingerprint = fingerprint,
+            .merge_status = "converged",
+            .incomplete_unit_count = 1,
+            .ocr_failed_count = 1,
+            .ocr_failure_details = .{.{ .error_code = "ReadOutputTruncated" }},
+        }, .{});
+        defer alloc.free(terminal_manifest);
+        try storePutPrivateBatchWithRetry(&runtime, &runtime.store, &.{.{ .key = manifest_key, .value = terminal_manifest }}, &.{});
+        var terminal = SharedPdfWindowScheduler.Consumer{};
+        defer if (terminal.owned_config) terminal.config.deinit(alloc);
+        try scheduler.prepareConsumer(&terminal, request, "{\"url\":\"https://example.test/source.pdf\"}");
+        try std.testing.expect(terminal.prepared and !terminal.completed and !terminal.enabled);
         try std.testing.expectEqual(calls_before, harness.capability_calls);
 
         // Neither top-level failure nor partial failed OCR coverage is a

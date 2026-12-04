@@ -57,7 +57,10 @@ def prepare(record, review, pdf):
         if fp.read(5) != b"%PDF-":
             raise ValueError("expected PDF bytes")
         fp.seek(0)
-        if hashlib.file_digest(fp, "sha256").hexdigest() != version.split(":")[0]:
+        digest = hashlib.sha256()
+        for block in iter(lambda: fp.read(1024 * 1024), b""):
+            digest.update(block)
+        if digest.hexdigest() != version.split(":")[0]:
             raise ValueError("review PDF differs from the published window")
     meta = doc["metadata"]
     first, last = meta["page_start"], meta["page_end"]
