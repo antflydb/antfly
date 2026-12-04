@@ -44,7 +44,7 @@ export async function createRemoteServer(binary: string, baseline?: string) {
       await exited;
       return false;
     }
-    return true;
+    return active.exitCode === 0;
   }
   async function start() {
     await stop();
