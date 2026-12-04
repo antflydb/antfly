@@ -8,7 +8,11 @@ import {
   AntflyPersistentMigrationLock,
 } from "./kysely-migration-lock.js";
 import { createMigrationBootstrap, prepareKyselyMigrationTables } from "./kysely-migrations.js";
-import { type AntflyMigrationLock, AntflyPostgresDialect } from "./kysely-postgres-dialect.js";
+import {
+  type AntflyMigrationLock,
+  AntflyPostgresDialect,
+  discardPostgresClient,
+} from "./kysely-postgres-dialect.js";
 import { createManagedPostgresTypes } from "./kysely-postgres-policy.js";
 import {
   type AntflyConfigurablePostgresCursor,
@@ -149,7 +153,7 @@ export function createAntflyPostgres<DB>(
         await connection.query(pathStatement.sql, []);
         return connection;
       } catch (error) {
-        connection.release();
+        discardPostgresClient(connection);
         throw error;
       }
     },

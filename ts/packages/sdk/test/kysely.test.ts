@@ -116,6 +116,52 @@ describe("server capabilities", () => {
     expect(executeQuery).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    true,
+    false,
+  ])("releases the client according to rollback recovery (%s)", async (recovers) => {
+    const release = vi.fn();
+    const failure = Object.assign(new Error("rollback failed"), {
+      code: recovers ? "53300" : "08006",
+    });
+    const query = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue({ rows: [] });
+    const driver = new AntflyPostgresDialect({
+      pool: { connect: async () => ({ query, release }), end: async () => {}, options: {} },
+    }).createDriver();
+    await driver.init();
+    const connection = await driver.acquireConnection();
+    try {
+      if (recovers) await driver.rollbackTransaction(connection);
+      else await expect(driver.rollbackTransaction(connection)).rejects.toBe(failure);
+    } finally {
+      await driver.releaseConnection(connection);
+      await driver.destroy();
+    }
+    expect(release.mock.calls).toEqual(recovers ? [[]] : [[true]]);
+  });
+
+  it("evicts a connection when admission rejects rollback through the deadline", async () => {
+    vi.useFakeTimers();
+    const release = vi.fn();
+    const failure = Object.assign(new Error("at capacity"), { code: "53300" });
+    const query = vi.fn().mockRejectedValue(failure);
+    const driver = new AntflyPostgresDialect({
+      pool: { connect: async () => ({ query, release }), end: async () => {}, options: {} },
+    }).createDriver();
+    try {
+      await driver.init();
+      const connection = await driver.acquireConnection();
+      const failed = expect(driver.rollbackTransaction(connection)).rejects.toBe(failure);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failed;
+      await driver.releaseConnection(connection);
+      expect(release.mock.calls).toEqual([[true]]);
+    } finally {
+      vi.useRealTimers();
+      await driver.destroy();
+    }
+  });
+
   it("delegates lock acquisition/release to the configured deployment lock", async () => {
     const lock = {
       acquire: vi.fn().mockResolvedValue(undefined),
