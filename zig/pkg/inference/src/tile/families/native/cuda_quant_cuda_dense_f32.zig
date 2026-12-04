@@ -45,7 +45,23 @@ pub const source_0 = program.render(
     \\    if (tid == 0u) dst[global] = partial[0];
     \\}
     \\
-, dots);
+, dots) ++
+    \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    \\__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial);
+    \\extern "C" __global__ void antfly_linear_f32_tree_k2816(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+    \\    __shared__ float partial[256];
+    \\    float sum = 0.0f;
+    \\    #pragma unroll
+    \\    for (unsigned j = 0; j < 11; ++j) {
+    \\        const unsigned i = threadIdx.x + j * 256;
+    \\        sum += input[i] * weight[(size_t)blockIdx.x * 2816 + i];
+    \\    }
+    \\    sum = termite_rms_sum_tree_256_f32(sum, partial);
+    \\    if (threadIdx.x == 0) dst[blockIdx.x] = sum;
+    \\}
+    \\#endif
+    \\
+;
 
 pub const source_1 =
     \\extern "C" __global__ void termite_linear_bf16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {

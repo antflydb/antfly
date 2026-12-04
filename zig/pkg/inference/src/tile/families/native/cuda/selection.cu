@@ -335,3 +335,60 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Preserve the 128-entry reduction tree, including the lower-ID tie break.
+extern "C" __global__ void antfly_top8_f32_warp_128(
+    unsigned* route_ids, float* route_weights, const float* logits,
+    const float* expert_scale, unsigned rows, unsigned num_experts, unsigned top_k, float logit_scale) {
+    const unsigned lane = threadIdx.x;
+    float local[4];
+    unsigned local_id[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        local_id[j] = lane + 32 * j;
+        local[j] = __fmul_rn(logits[local_id[j]], logit_scale);
+    }
+    unsigned winner = 0;
+    float score = 0;
+    #pragma unroll
+    for (unsigned slot = 0; slot < 8; ++slot) {
+        float first = local[0], second = local[1];
+        unsigned i = local_id[0], j = local_id[1];
+        if (termite_a4b_route_better(local[2], local_id[2], first, i)) {
+            first = local[2]; i = local_id[2];
+        }
+        if (termite_a4b_route_better(local[3], local_id[3], second, j)) {
+            second = local[3]; j = local_id[3];
+        }
+        if (termite_a4b_route_better(second, j, first, i)) {
+            first = second; i = j;
+        }
+        #pragma unroll
+        for (unsigned stride = 16; stride; stride >>= 1) {
+            const float rhs = __shfl_down_sync(0xffffffffu, first, stride);
+            const unsigned rhs_id = __shfl_down_sync(0xffffffffu, i, stride);
+            if (lane < stride && termite_a4b_route_better(rhs, rhs_id, first, i)) {
+                first = rhs; i = rhs_id;
+            }
+        }
+        const unsigned selected = __shfl_sync(0xffffffffu, i, 0);
+        const float selected_value = __shfl_sync(0xffffffffu, first, 0);
+        if (lane == slot) { winner = selected; score = selected_value; }
+        #pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            if (local_id[k] == selected) { local[k] = -3.402823466e38f; local_id[k] = 0xffffffffu; }
+        }
+    }
+    float maximum = __shfl_sync(0xffffffffu, score, 0);
+    float weight = termite_a4b_exp_approx_f32(__fsub_rn(score, maximum));
+    float sum = 0;
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, weight, k));
+    if (lane < 8) {
+        weight = sum > 0 ? weight / sum : 0;
+        route_ids[lane] = winner;
+        route_weights[lane] = expert_scale ? __fmul_rn(weight, expert_scale[winner]) : weight;
+    }
+}
+#endif

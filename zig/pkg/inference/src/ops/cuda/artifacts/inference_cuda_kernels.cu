@@ -598,6 +598,20 @@ extern "C" __global__ void termite_linear_f32_tiled(ANTFLY_CUDA_LINEAR_F32_PARAM
 
     if (tid == 0u) dst[global] = partial[0];
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial);
+extern "C" __global__ void antfly_linear_f32_tree_k2816(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+    __shared__ float partial[256];
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        const unsigned i = threadIdx.x + j * 256;
+        sum += input[i] * weight[(size_t)blockIdx.x * 2816 + i];
+    }
+    sum = termite_rms_sum_tree_256_f32(sum, partial);
+    if (threadIdx.x == 0) dst[blockIdx.x] = sum;
+}
+#endif
 // tile-codegen:end quant_cuda.dense_f32.0 family
 
 __device__ __forceinline__ float termite_bf16_to_f32(unsigned short value) {
@@ -1545,7 +1559,6 @@ __device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float
     __syncthreads();
     return partial[0];
 }
-
 // Short register-row norms cannot hide dependent global loads behind
 // other rows. Retain the strided inputs/weights/residuals in registers across
 // the reduction. Each lane accumulates in exactly the original order.
@@ -1584,6 +1597,46 @@ __device__ __forceinline__ void termite_rms_register_2560_f32(
         dst[base + tid + j * 256u] = value;
     }
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Short register-row norms cannot hide dependent global loads behind
+// other rows. Retain the strided inputs/weights/residuals in registers across
+// the reduction. Each lane accumulates in exactly the original order.
+// Op 0: weighted RMS; 1: weighted RMS + residual; 2: scale after residual.
+template <unsigned Op>
+__device__ __forceinline__ void termite_rms_register_2816_f32(
+    float* dst, const float* input, const float* weight,
+    const float* residual, const float* scalar, float eps
+) {
+    const unsigned tid = threadIdx.x;
+    const unsigned base = blockIdx.x * 2816u;
+    __shared__ float partial[256];
+    float values[11], weights[11], residuals[11];
+#pragma unroll
+    for (unsigned j = 0u; j < 11u; ++j) {
+        const unsigned i = tid + j * 256u;
+        values[j] = input[base + i];
+        weights[j] = weight[i];
+        if (Op != 0u) residuals[j] = residual[base + i];
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned j = 0u; j < 11u; ++j) sum += values[j] * values[j];
+    const float sumsq = termite_rms_sum_tree_256_f32(sum, partial);
+    // Match the historical runtime-divisor rounding, even though this shape
+    // is specialized: a constant reciprocal multiply is not equivalent.
+    float mean;
+    asm volatile("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sumsq), "f"(2816.0f));
+    const float scale = rsqrtf(mean + eps);
+    const float output_scale = Op == 2u ? scalar[0] : 1.0f;
+#pragma unroll
+    for (unsigned j = 0u; j < 11u; ++j) {
+        float value = values[j] * scale * weights[j];
+        if (Op != 0u) value += residuals[j];
+        if (Op == 2u) value *= output_scale;
+        dst[base + tid + j * 256u] = value;
+    }
+}
+#endif
 template<bool Weighted, bool Residual, bool Bf16, int ScaleStage>
 __device__ __forceinline__ void termite_rms_norm_impl(
     float* dst, unsigned short* dst_bf16, const float* input,
@@ -1656,6 +1709,15 @@ extern "C" __global__ void termite_rms_norm_bare_f32(ANTFLY_CUDA_RMS_NORM_BARE_P
     termite_rms_norm_impl<false, false, false, 0>(dst, nullptr, input, nullptr, nullptr, nullptr, rows, dim, eps);
 }
 
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void antfly_rms_norm_f32_register_2816(ANTFLY_CUDA_RMS_NORM_PARAMS) {
+    termite_rms_register_2816_f32<0>(dst, input, weight, nullptr, nullptr, eps);
+}
+extern "C" __global__ void antfly_rms_norm_add_f32_register_2816(ANTFLY_CUDA_RMS_NORM_ADD_PARAMS) {
+    termite_rms_register_2816_f32<1>(dst, input, weight, residual, nullptr, eps);
+}
+#endif
 // tile-codegen:end rms_norm.0 family
 
 // Gemma 4 A4B branches three RMSNorms from the same attention residual. Share
@@ -1679,6 +1741,40 @@ extern "C" __global__ void termite_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GE
         third[idx] = normalized * third_weight[i];
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ float antfly_register_row_rms_inverse_2816(
+    float partial_sum, float* partial, float eps) {
+    const float sum = termite_rms_sum_tree_256_f32(partial_sum, partial);
+    float mean;
+    asm volatile("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"(2816.0f));
+    return rsqrtf(mean + eps);
+}
+
+extern "C" __global__ void antfly_rms_norm_triple_f32_register_2816(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
+    __shared__ float partial[256];
+    float x[11], w0[11], w1[11], w2[11];
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        const unsigned i = threadIdx.x + 256 * j;
+        x[j] = input[i];
+        w0[j] = first_weight[i];
+        w1[j] = second_weight[i];
+        w2[j] = third_weight[i];
+        sum += x[j] * x[j];
+    }
+    const float scale = antfly_register_row_rms_inverse_2816(sum, partial, eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        const unsigned i = threadIdx.x + 256 * j;
+        const float normalized = x[j] * scale;
+        first[i] = normalized * w0[j];
+        second[i] = normalized * w1[j];
+        third[i] = normalized * w2[j];
+    }
+}
+#endif
 // tile-codegen:end rms_norm.1 family
 
 // Fused Gemma 4 A4B parallel-FFN epilogue:
@@ -1741,6 +1837,40 @@ extern "C" __global__ void termite_gemma4_a4b_parallel_ffn_post_residual_f32(
         dst[idx] = dst[idx] * combined_scale * combined_weight[i] + residual[idx];
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void antfly_parallel_ffn_post_residual_f32_register_2816(
+    float* dst, const float* shared, const float* shared_weight, const float* routed,
+    const float* routed_weight, const float* combined_weight, const float* residual,
+    unsigned rows, unsigned dim, float eps) {
+    __shared__ float shared_partial[256], routed_partial[256], combined_partial[256];
+    float x[11], y[11], wx[11], wy[11], wc[11], skip[11], combined[11];
+    float shared_sum = 0.0f, routed_sum = 0.0f, combined_sum = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        const unsigned i = threadIdx.x + 256 * j;
+        x[j] = shared[i];
+        y[j] = routed[i];
+        wx[j] = shared_weight[i];
+        wy[j] = routed_weight[i];
+        wc[j] = combined_weight[i];
+        skip[j] = residual[i];
+        shared_sum += x[j] * x[j];
+        routed_sum += y[j] * y[j];
+    }
+    const float shared_scale = antfly_register_row_rms_inverse_2816(shared_sum, shared_partial, eps);
+    const float routed_scale = antfly_register_row_rms_inverse_2816(routed_sum, routed_partial, eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        combined[j] = x[j] * shared_scale * wx[j] + y[j] * routed_scale * wy[j];
+        combined_sum += combined[j] * combined[j];
+    }
+    const float scale = antfly_register_row_rms_inverse_2816(combined_sum, combined_partial, eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j)
+        dst[threadIdx.x + 256 * j] = combined[j] * scale * wc[j] + skip[j];
+}
+#endif
 // tile-codegen:end elementwise.direct.9 family
 
 template<bool Add>
@@ -9083,6 +9213,64 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_
     termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
     termite_store_q4_0_cols_warp_sum_warps<4u, 8u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#include "../kernels/routed_q4_q8_warp_columns.cuh"
+
+// Two output columns share the Q8 input correction. Keep the original
+// half-block dot products and the original order of the inter-warp fold.
+template<unsigned Warps>
+__device__ __forceinline__ void antfly_q4_q8_two_columns(
+    float* dst, const unsigned char* input, const unsigned char* weight,
+    unsigned blocks, unsigned column) {
+    const unsigned tid = threadIdx.x;
+    const unsigned iqs = (tid & 1u) * 2u;
+    float sums[2] = {};
+    for (unsigned block = tid / 2; block < blocks; block += Warps * 16) {
+        const unsigned char* q8_bp = input + block * 36u;
+#include "../kernels/q4_q8_half_block_load.cuh"
+        constexpr int ones = 0x01010101;
+        int input_sum = __dp4a(q8_low0, ones, 0);
+        input_sum = __dp4a(q8_high0, ones, input_sum);
+        input_sum = __dp4a(q8_low1, ones, input_sum);
+        const int correction = -8 * __dp4a(q8_high1, ones, input_sum);
+        #pragma unroll
+        for (unsigned c = 0; c < 2; ++c) {
+            const unsigned char* bp = weight + ((size_t)(column + c) * blocks + block) * 18u;
+            sums[c] += antfly_routed_q4_q8_dot_half_block(bp, q8_d, iqs,
+                correction, q8_low0, q8_high0, q8_low1, q8_high1);
+        }
+    }
+    __shared__ float partial[2][Warps];
+    #pragma unroll
+    for (unsigned c = 0; c < 2; ++c) {
+        const float sum = termite_warp_reduce_sum(sums[c]);
+        if ((tid & 31u) == 0) partial[c][tid / 32] = sum;
+    }
+    __syncthreads();
+    if (tid < 2) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (unsigned w = 0; w < Warps; ++w) sum += partial[tid][w];
+        dst[column + tid] = sum;
+    }
+}
+
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile2_w8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+    antfly_q4_q8_two_columns<8>(dst, q8_input, weight, in_dim / 32u, blockIdx.x * 2u);
+}
+
+extern "C" __global__ void antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+    const unsigned column = blockIdx.x * 2u;
+    if (column < q_out_dim) {
+        antfly_q4_q8_two_columns<4>(dst_q, q8_input, weight_q, in_dim / 32u, column);
+    } else if (column < q_out_dim + kv_out_dim) {
+        antfly_q4_q8_two_columns<4>(dst_k, q8_input, weight_k, in_dim / 32u, column - q_out_dim);
+    } else {
+        antfly_q4_q8_two_columns<4>(dst_v, q8_input, weight_v, in_dim / 32u, column - q_out_dim - kv_out_dim);
+    }
+}
+#endif
 // tile-codegen:end quant_cuda.q4_0_tile.1 family
 
 // tile-codegen:begin projection.q4q8.rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -10908,6 +11096,63 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Preserve the 128-entry reduction tree, including the lower-ID tie break.
+extern "C" __global__ void antfly_top8_f32_warp_128(
+    unsigned* route_ids, float* route_weights, const float* logits,
+    const float* expert_scale, unsigned rows, unsigned num_experts, unsigned top_k, float logit_scale) {
+    const unsigned lane = threadIdx.x;
+    float local[4];
+    unsigned local_id[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        local_id[j] = lane + 32 * j;
+        local[j] = __fmul_rn(logits[local_id[j]], logit_scale);
+    }
+    unsigned winner = 0;
+    float score = 0;
+    #pragma unroll
+    for (unsigned slot = 0; slot < 8; ++slot) {
+        float first = local[0], second = local[1];
+        unsigned i = local_id[0], j = local_id[1];
+        if (termite_a4b_route_better(local[2], local_id[2], first, i)) {
+            first = local[2]; i = local_id[2];
+        }
+        if (termite_a4b_route_better(local[3], local_id[3], second, j)) {
+            second = local[3]; j = local_id[3];
+        }
+        if (termite_a4b_route_better(second, j, first, i)) {
+            first = second; i = j;
+        }
+        #pragma unroll
+        for (unsigned stride = 16; stride; stride >>= 1) {
+            const float rhs = __shfl_down_sync(0xffffffffu, first, stride);
+            const unsigned rhs_id = __shfl_down_sync(0xffffffffu, i, stride);
+            if (lane < stride && termite_a4b_route_better(rhs, rhs_id, first, i)) {
+                first = rhs; i = rhs_id;
+            }
+        }
+        const unsigned selected = __shfl_sync(0xffffffffu, i, 0);
+        const float selected_value = __shfl_sync(0xffffffffu, first, 0);
+        if (lane == slot) { winner = selected; score = selected_value; }
+        #pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            if (local_id[k] == selected) { local[k] = -3.402823466e38f; local_id[k] = 0xffffffffu; }
+        }
+    }
+    float maximum = __shfl_sync(0xffffffffu, score, 0);
+    float weight = termite_a4b_exp_approx_f32(__fsub_rn(score, maximum));
+    float sum = 0;
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, weight, k));
+    if (lane < 8) {
+        weight = sum > 0 ? weight / sum : 0;
+        route_ids[lane] = winner;
+        route_weights[lane] = expert_scale ? __fmul_rn(weight, expert_scale[winner]) : weight;
+    }
+}
+#endif
 // tile-codegen:end selection.direct.9 family
 
 #include "../kernels/routed_q4_q8_warp_columns.cuh"

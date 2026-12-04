@@ -28,6 +28,17 @@ pub const source_0 = program.join(&.{
     rms(.{ .name = "termite_rms_norm_add_mul_scalar_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS", .residual = true, .scale = .before_residual }),
     rms(.{ .name = "termite_rms_norm_add_output_scale_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS", .residual = true, .scale = .output, .register_row = .{ .width = 2560 } }),
     rms(.{ .name = "termite_rms_norm_bare_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_BARE_PARAMS", .weighted = false }),
+    \\
+    \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    \\extern "C" __global__ void antfly_rms_norm_f32_register_2816(ANTFLY_CUDA_RMS_NORM_PARAMS) {
+    \\    termite_rms_register_2816_f32<0>(dst, input, weight, nullptr, nullptr, eps);
+    \\}
+    \\extern "C" __global__ void antfly_rms_norm_add_f32_register_2816(ANTFLY_CUDA_RMS_NORM_ADD_PARAMS) {
+    \\    termite_rms_register_2816_f32<1>(dst, input, weight, residual, nullptr, eps);
+    \\}
+    \\#endif
+    \\
+    ,
 });
 
 pub const source_1 =
@@ -48,5 +59,39 @@ pub const source_1 =
     \\        third[idx] = normalized * third_weight[i];
     \\    }
     \\}
+    \\
+    \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    \\__device__ __forceinline__ float antfly_register_row_rms_inverse_2816(
+    \\    float partial_sum, float* partial, float eps) {
+    \\    const float sum = termite_rms_sum_tree_256_f32(partial_sum, partial);
+    \\    float mean;
+    \\    asm volatile("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"(2816.0f));
+    \\    return rsqrtf(mean + eps);
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_rms_norm_triple_f32_register_2816(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
+    \\    __shared__ float partial[256];
+    \\    float x[11], w0[11], w1[11], w2[11];
+    \\    float sum = 0.0f;
+    \\    #pragma unroll
+    \\    for (unsigned j = 0; j < 11; ++j) {
+    \\        const unsigned i = threadIdx.x + 256 * j;
+    \\        x[j] = input[i];
+    \\        w0[j] = first_weight[i];
+    \\        w1[j] = second_weight[i];
+    \\        w2[j] = third_weight[i];
+    \\        sum += x[j] * x[j];
+    \\    }
+    \\    const float scale = antfly_register_row_rms_inverse_2816(sum, partial, eps);
+    \\    #pragma unroll
+    \\    for (unsigned j = 0; j < 11; ++j) {
+    \\        const unsigned i = threadIdx.x + 256 * j;
+    \\        const float normalized = x[j] * scale;
+    \\        first[i] = normalized * w0[j];
+    \\        second[i] = normalized * w1[j];
+    \\        third[i] = normalized * w2[j];
+    \\    }
+    \\}
+    \\#endif
     \\
 ;

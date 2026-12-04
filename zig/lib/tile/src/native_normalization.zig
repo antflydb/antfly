@@ -61,7 +61,6 @@ pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime p
 /// compile-time layout fact, never a model name or runtime policy override.
 pub const RegisterRms = struct { width: u32 };
 pub fn cudaRegisterRms(comptime schedule: RegisterRms) []const u8 {
-    if (schedule.width == 0 or schedule.width % 256 != 0) @compileError("register RMS width must be a positive multiple of 256");
     return std.fmt.comptimePrint(
         \\// Keep the original 256-thread reduction tree, but publish its final five
         \\// levels with warp shuffles instead of block-wide barriers.
@@ -84,6 +83,12 @@ pub fn cudaRegisterRms(comptime schedule: RegisterRms) []const u8 {
         \\    return partial[0];
         \\}}
         \\
+    , .{}) ++ cudaRegisterRmsBody(schedule);
+}
+
+pub fn cudaRegisterRmsBody(comptime schedule: RegisterRms) []const u8 {
+    if (schedule.width == 0 or schedule.width % 256 != 0) @compileError("register RMS width must be a positive multiple of 256");
+    return std.fmt.comptimePrint(
         \\// Short register-row norms cannot hide dependent global loads behind
         \\// other rows. Retain the strided inputs/weights/residuals in registers across
         \\// the reduction. Each lane accumulates in exactly the original order.

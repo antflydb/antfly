@@ -2531,6 +2531,7 @@ pub const KernelModule = struct {
     add_mul_scalar_separate_f32: driver_mod.CUfunction = null,
     add_weighted_scalars_f32: driver_mod.CUfunction = null,
     linear_f32: driver_mod.CUfunction = null,
+    linear_f32_tree_k2816: driver_mod.CUfunction = null,
     linear_f32_tiled: driver_mod.CUfunction = null,
     linear_bf16_weight_f32_tiled: driver_mod.CUfunction = null,
     linear_f16_weight_f32_tiled: driver_mod.CUfunction = null,
@@ -2578,6 +2579,7 @@ pub const KernelModule = struct {
     linear_bias_add_f32_tile4_r2: driver_mod.CUfunction = null,
     linear_pair_bias_f32_tile4_r2: driver_mod.CUfunction = null,
     linear_triple_bias_f32_tile4_r2: driver_mod.CUfunction = null,
+    rms_norm_f32_register_2816: driver_mod.CUfunction = null,
     rms_norm_f32: driver_mod.CUfunction = null,
     e4b_head_prefetch_l2: driver_mod.CUfunction = null,
     e4b_pair_prefetch_l2: driver_mod.CUfunction = null,
@@ -2589,10 +2591,14 @@ pub const KernelModule = struct {
     rms_add_scale_q8_1_2560: driver_mod.CUfunction = null,
     rms_norm_f32_bf16: driver_mod.CUfunction = null,
     rms_norm_add_f32_bf16: driver_mod.CUfunction = null,
+    rms_norm_add_f32_register_2816: driver_mod.CUfunction = null,
     rms_norm_add_f32: driver_mod.CUfunction = null,
     rms_norm_add_mul_scalar_f32: driver_mod.CUfunction = null,
     rms_norm_add_output_scale_f32: driver_mod.CUfunction = null,
     rms_norm_bare_f32: driver_mod.CUfunction = null,
+    rms_norm_triple_f32_register_2816: driver_mod.CUfunction = null,
+    parallel_ffn_post_residual_f32_register_2816: driver_mod.CUfunction = null,
+    top8_f32_warp_128: driver_mod.CUfunction = null,
     gemma4_a4b_rms_norm_triple_f32: driver_mod.CUfunction = null,
     gemma4_a4b_parallel_ffn_post_residual_f32: driver_mod.CUfunction = null,
     layer_norm_f32: driver_mod.CUfunction = null,
@@ -2898,6 +2904,8 @@ pub const KernelModule = struct {
     linear_q4_0_q8_1_f32_tile4: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_e4b_attn_2048: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_e4b_attn_4096: driver_mod.CUfunction = null,
+    linear_q4_0_q8_1_f32_tile2_w8: driver_mod.CUfunction = null,
+    linear_q4_0_qkv_q8_1_f32_tile2_w4: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_rows2: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_rows4: driver_mod.CUfunction = null,
@@ -3014,6 +3022,12 @@ pub const KernelModule = struct {
     rms_channel_source_finish_bf16_values_f32: driver_mod.CUfunction = null,
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        if (std.mem.eql(u8, field, "linear_f32_tree_k2816")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "rms_norm_f32_register_2816") or std.mem.eql(u8, field, "rms_norm_add_f32_register_2816") or
+            std.mem.eql(u8, field, "rms_norm_triple_f32_register_2816") or
+            std.mem.eql(u8, field, "parallel_ffn_post_residual_f32_register_2816") or
+            std.mem.eql(u8, field, "top8_f32_warp_128")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
@@ -3183,6 +3197,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
+        if (comptime std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
@@ -4539,12 +4554,17 @@ pub const KernelModule = struct {
     /// No buffer allocation or numerical work occurs during selection.
     pub const Q4_0Q8_1Recipe = struct {
         pub const Family = enum { tile4, tile4_w8, tile8 };
-        const Leaf = enum { generic, rows2, rows4, rows8, attention2048, attention4096, down, down_rows, down_w10, k256_n2560, k2560_n256, down_single };
+        const Leaf = enum { generic, columns2, rows2, rows4, rows8, attention2048, attention4096, down, down_rows, down_w10, k256_n2560, k2560_n256, down_single };
         family: Family,
         leaf: Leaf = .generic,
         function: driver_mod.CUfunction,
         variant: Q4_0Q8_1PrefillRowsVariant,
     };
+    fn twoColumnDecodeShape(rows: usize, in_dim: usize, out_dim: usize) bool {
+        return rows == 1 and ((in_dim == 2816 and (out_dim == 2112 or out_dim == 8192 or out_dim == 1024)) or
+            (out_dim == 2816 and (in_dim == 2112 or in_dim == 4096 or in_dim == 8192)));
+    }
+
     pub inline fn q4_0Q8_1Recipe(self: *const KernelModule, family: Q4_0Q8_1Recipe.Family, rows: usize, in_dim: usize, out_dim: usize) ?Q4_0Q8_1Recipe {
         const variant: Q4_0Q8_1PrefillRowsVariant = if (rows <= 1) .single else .generic_rows;
         switch (family) {
@@ -4563,6 +4583,9 @@ pub const KernelModule = struct {
                 return .{ .family = family, .function = self.linear_q4_0_q8_1_f32_tile4 orelse return null, .variant = variant };
             },
             .tile4_w8 => {
+                if (twoColumnDecodeShape(rows, in_dim, out_dim)) {
+                    if (self.linear_q4_0_q8_1_f32_tile2_w8) |function| return .{ .family = family, .leaf = .columns2, .function = function, .variant = .single };
+                }
                 if (self.small_q4_q8_decode and rows == 1) {
                     if (in_dim == 2560 and out_dim == 256) {
                         if (self.q4_q8_projection_k2560_n256) |function| return .{ .family = family, .leaf = .k2560_n256, .function = function, .variant = variant };
@@ -4865,7 +4888,8 @@ pub const KernelModule = struct {
         in_dim: usize,
         out_dim: usize,
     ) driver_mod.Error!void {
-        const function = self.linear_f32_tiled orelse return error.CudaKernelUnavailable;
+        const single_row = if (rows == 1 and in_dim == 2816 and out_dim == 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.linear_f32_tree_k2816 else null;
+        const function = single_row orelse self.linear_f32_tiled orelse return error.CudaKernelUnavailable;
         const out_count = try checkedTensorElements(rows, out_dim);
         try checkBytes(dst, out_count);
         try checkBytes(input, try checkedTensorElements(rows, in_dim));
@@ -6698,7 +6722,8 @@ pub const KernelModule = struct {
 
         var arguments = try normArguments("RMS_NORM", .{ .dst = dst.ptr, .input = input.ptr, .weight = weight.ptr }, total_rows, dim, eps);
         var params = launch_abi.fieldsFor("RMS_NORM", &arguments);
-        try launchRows(self.rms_norm_f32, ctx, total_rows, &params);
+        const single_row = if (total_rows == 1 and dim == 2816 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.rms_norm_f32_register_2816 else null;
+        try launchRows(single_row orelse self.rms_norm_f32, ctx, total_rows, &params);
     }
 
     pub fn launchRmsNormF32Bf16(
@@ -6771,7 +6796,8 @@ pub const KernelModule = struct {
 
         var arguments = try normArguments("RMS_NORM_ADD", .{ .dst = dst.ptr, .input = input.ptr, .weight = weight.ptr, .residual = residual.ptr }, total_rows, dim, eps);
         var params = launch_abi.fieldsFor("RMS_NORM_ADD", &arguments);
-        try launchRows(self.rms_norm_add_f32, ctx, total_rows, &params);
+        const single_row = if (total_rows == 1 and dim == 2816 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.rms_norm_add_f32_register_2816 else null;
+        try launchRows(single_row orelse self.rms_norm_add_f32, ctx, total_rows, &params);
     }
 
     pub fn launchRmsNormAddMulScalarF32(
@@ -6868,7 +6894,8 @@ pub const KernelModule = struct {
         try checkBytes(third_weight, dim);
         if (count == 0) return;
 
-        const function = self.gemma4_a4b_rms_norm_triple_f32 orelse return error.CudaKernelUnavailable;
+        const single_row = if (total_rows == 1 and dim == 2816 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.rms_norm_triple_f32_register_2816 else null;
+        const function = single_row orelse self.gemma4_a4b_rms_norm_triple_f32 orelse return error.CudaKernelUnavailable;
         var arguments = try normArguments("GEMMA4_A4B_RMS_NORM_TRIPLE", .{ .first = first.ptr, .second = second.ptr, .third = third.ptr, .input = input.ptr, .first_weight = first_weight.ptr, .second_weight = second_weight.ptr, .third_weight = third_weight.ptr }, total_rows, dim, eps);
         var params = launch_abi.fieldsFor("GEMMA4_A4B_RMS_NORM_TRIPLE", &arguments);
         try launchRows(function, ctx, total_rows, &params);
@@ -6898,7 +6925,8 @@ pub const KernelModule = struct {
         try checkBytes(residual, count);
         if (count == 0) return;
 
-        const function = self.gemma4_a4b_parallel_ffn_post_residual_f32 orelse return error.CudaKernelUnavailable;
+        const single_row = if (total_rows == 1 and dim == 2816 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.parallel_ffn_post_residual_f32_register_2816 else null;
+        const function = single_row orelse self.gemma4_a4b_parallel_ffn_post_residual_f32 orelse return error.CudaKernelUnavailable;
         var dst_ptr = dst.ptr;
         var shared_ptr = shared.ptr;
         var shared_weight_ptr = shared_weight.ptr;
@@ -7396,7 +7424,8 @@ pub const KernelModule = struct {
         top_k: usize,
         logit_scale: f32,
     ) driver_mod.Error!void {
-        const function = self.gemma4_a4b_topk_rows_f32 orelse return error.CudaKernelUnavailable;
+        const single_row = if (rows == 1 and num_experts == 128 and top_k == 8 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.top8_f32_warp_128 else null;
+        const function = single_row orelse self.gemma4_a4b_topk_rows_f32 orelse return error.CudaKernelUnavailable;
         if (rows == 0 or num_experts == 0 or num_experts > 128 or top_k == 0 or top_k > 8 or top_k > num_experts)
             return error.InvalidCudaState;
         const routes = try checkedTensorElements(rows, top_k);
@@ -7413,7 +7442,7 @@ pub const KernelModule = struct {
         var top_k_u32 = try toU32(top_k);
         var scale_value = logit_scale;
         var params = launch_abi.addresses(.{ &ids_ptr, &weights_ptr, &logits_ptr, &scale_ptr, &rows_u32, &num_experts_u32, &top_k_u32, &scale_value });
-        try launchBlocks(function, ctx, rows, 128, &params);
+        try launchBlocks(function, ctx, rows, if (single_row != null) 32 else 128, &params);
     }
 
     pub const RoutedQ4Q8Rows = struct {
@@ -12993,6 +13022,7 @@ pub const KernelModule = struct {
     pub inline fn launchQ4_0Q8_1Recipe(recipe: Q4_0Q8_1Recipe, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input_q8_1: buffer_mod.DeviceBuffer, weight_raw: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) driver_mod.Error!void {
         if (recipe.function == null) return error.CudaKernelUnavailable;
         switch (recipe.leaf) {
+            .columns2 => if (recipe.family != .tile4_w8 or !twoColumnDecodeShape(rows, in_dim, out_dim)) return error.InvalidCudaState,
             .k256_n2560 => if (rows != 1 or in_dim != 256 or out_dim != 2560 or recipe.family != .tile4) return error.InvalidCudaState,
             .k2560_n256 => if (rows != 1 or in_dim != 2560 or out_dim != 256 or recipe.family != .tile4_w8) return error.InvalidCudaState,
             .down_single => if (rows != 1 or in_dim != 10240 or out_dim != 2560 or recipe.family != .tile4_w8) return error.InvalidCudaState,
@@ -13043,7 +13073,7 @@ pub const KernelModule = struct {
                 var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr });
                 return launch2d(recipe.function, ctx, out_dim / q4_0_col_tile, rows, q4_0_tiled_threads, &params);
             },
-            .generic => {},
+            .generic, .columns2 => {},
         }
         if (recipe.family == .tile8) {
             var arguments = try projectionArguments("Q8_INPUT_LINEAR", .{ .dst = dst, .q8_input = input_q8_1, .weight = weight_raw }, rows, in_dim, out_dim, 0);
@@ -13054,7 +13084,7 @@ pub const KernelModule = struct {
         var in_dim_u32 = try toU32(in_dim);
         var out_dim_u32 = try toU32(out_dim);
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        const columns: usize = q4_0_col_tile;
+        const columns: usize = if (recipe.leaf == .columns2) 2 else q4_0_col_tile;
         const threads: usize = if (recipe.family == .tile4_w8) q4_0_tiled_threads else q4_0_tiled_threads_w4;
         try launch2d(recipe.function, ctx, (out_dim + columns - 1) / columns, rows, threads, &params);
     }
@@ -14956,6 +14986,9 @@ pub const KernelModule = struct {
         q_out_dim: usize,
         kv_out_dim: usize,
     ) driver_mod.Error!void {
+        if (rows == 1 and in_dim == 2816 and q_out_dim == 4096 and kv_out_dim == 2048 and self.linear_q4_0_qkv_q8_1_f32_tile2_w4 != null) {
+            return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_q8_1_f32_tile2_w4", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = 2, .threads = 128, .packed_input = true }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+        }
         return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile8", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = row_schedules.qkv4.columns, .threads = row_schedules.qkv4.threads(), .packed_input = true, .rows4_schedule = row_schedules.qkv4 }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
     }
 
@@ -24084,6 +24117,22 @@ test "CUDA A4B baseline primitives execute on the loaded device without a GPU al
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     try smokeGemma4A4BResidentQ4_0(std.testing.allocator, &ctx, &module);
+}
+
+test "CUDA two-column A4B decode requires a qualified shape and a loaded kernel" {
+    var module: KernelModule = .{};
+    module.linear_q4_0_q8_1_f32_tile4_w8 = @ptrFromInt(16);
+    const Leaf = KernelModule.Q4_0Q8_1Recipe.Leaf;
+    try std.testing.expectEqual(Leaf.generic, module.q4_0Q8_1Recipe(.tile4_w8, 1, 2816, 2112).?.leaf);
+    module.linear_q4_0_q8_1_f32_tile2_w8 = @ptrFromInt(32);
+    const shapes = [_][2]usize{ .{ 2816, 2112 }, .{ 2816, 8192 }, .{ 2816, 1024 }, .{ 2112, 2816 }, .{ 4096, 2816 }, .{ 8192, 2816 } };
+    for (shapes) |shape| {
+        const recipe = module.q4_0Q8_1Recipe(.tile4_w8, 1, shape[0], shape[1]).?;
+        try std.testing.expectEqual(Leaf.columns2, recipe.leaf);
+        try std.testing.expectEqual(module.linear_q4_0_q8_1_f32_tile2_w8.?, recipe.function);
+        try std.testing.expectEqual(Leaf.generic, module.q4_0Q8_1Recipe(.tile4_w8, 2, shape[0], shape[1]).?.leaf);
+    }
+    try std.testing.expectEqual(Leaf.generic, module.q4_0Q8_1Recipe(.tile4_w8, 1, 2816, 4096).?.leaf);
 }
 
 test "CUDA immutable packed activation recipes preserve row and special shape selector priority" {
