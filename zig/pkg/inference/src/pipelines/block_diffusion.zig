@@ -312,6 +312,7 @@ fn sampleCanvas(
     pass: *Pass,
     control: ?*const @import("../execution_control.zig").InferenceExecutionControl,
 ) !void {
+    if (control) |c| try c.check();
     const workers = if (@import("builtin").single_threaded) 1 else 8;
     const rows_per_worker = canvas_length / workers;
     const Worker = struct {
@@ -553,4 +554,26 @@ test "canvas sampling partitions preserve every serial decision and conditioning
     }
     logits[width] = std.math.nan(f32);
     try std.testing.expectError(error.InvalidLogits, sampleCanvas(&logits, &signal, width, 0.75, &uniforms, &pass, null));
+}
+
+test "canvas sampler checks cancellation on the requesting thread" {
+    const Control = @import("../execution_control.zig").InferenceExecutionControl;
+    const Probe = struct {
+        owner: std.Thread.Id,
+        calls: usize = 0,
+        fn cancelled(ptr: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            std.debug.assert(std.Thread.getCurrentId() == self.owner);
+            self.calls += 1;
+            return self.calls >= 2;
+        }
+    };
+    var probe = Probe{ .owner = std.Thread.getCurrentId() };
+    const control = Control{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.cancelled } };
+    var logits: [canvas_length]f32 = @splat(0);
+    var signal: [canvas_length]u16 = undefined;
+    const uniforms: [canvas_length]f32 = @splat(0.5);
+    var pass: Pass = undefined;
+    try std.testing.expectError(error.Cancelled, sampleCanvas(&logits, &signal, 1, 1, &uniforms, &pass, &control));
+    try std.testing.expect(probe.calls >= 2);
 }
