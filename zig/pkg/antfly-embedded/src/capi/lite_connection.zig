@@ -2158,20 +2158,6 @@ pub const WriterLane = struct {
         if (lease.reader_registration_batch) |batch| batch.end();
         lease.reader_registration_batch = null;
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        if (self.waiting != 0) {
-            self.parked = lease;
-            self.parked_since_ns = now;
-            self.parkStore(store);
-            self.checked_out = false;
-            self.noteReleased();
-            self.mutex.unlock(io);
-            self.signalReleased(io);
-            // A local waiter takes this immediately (its own poll, not
-            // `maintainParkedLease`), so no wake is needed for its sake --
-            // but see the doc comment below for why one still happens.
-            self.wakeOwnerForParkedLease(io);
-            return;
-        }
         const own_pid = antfly_platform.process.currentId() orelse 0;
         const foreign_overdue = lease.othersWaitingAcrossProcesses(own_pid) and now - lease.acquired_ns >= foreign_fairness_quantum_ns;
         // Only an explicit release (a suspend, which never has a staged
@@ -2182,7 +2168,9 @@ pub const WriterLane = struct {
         // release: a same-process synthetic reader is relying on this
         // exact lease staying held (see its own doc comment), so park
         // instead of closing regardless of why this call asked to.
-        if (!force_release or self.local_reader_activity.count != 0) {
+        // Local handoffs also carry the foreign ticket forward. Otherwise a
+        // queue of local writers can indefinitely renew the same kernel lease.
+        if (self.waiting != 0 or !force_release or self.local_reader_activity.count != 0) {
             if (foreign_overdue) self.foreign_release_due = true;
             self.parked = lease;
             self.parked_since_ns = now;
