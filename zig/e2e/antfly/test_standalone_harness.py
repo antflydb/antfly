@@ -1304,6 +1304,7 @@ def test_standalone_process_observer_runs_before_initial_and_recovery_readiness(
     server.config_path = None
     server.inference_host_budget_mb = None
     server.storage_engine = None
+    server.on_first_ready = None
     server.pgwire_port = server.health_port = None
     server.url = server.api_url = "http://127.0.0.1:12345"
     server.log_path = tmp_path / "server.log"
@@ -1393,6 +1394,7 @@ def test_launch_failure_reaches_diagnostic_hook_before_log_is_deleted(
     server.config_path = None
     server.inference_host_budget_mb = None
     server.storage_engine = None
+    server.on_first_ready = None
     server.pgwire_port = server.health_port = None
     server.url = server.api_url = "http://127.0.0.1:12345"
     server.log_path = tmp_path / "server.log"
