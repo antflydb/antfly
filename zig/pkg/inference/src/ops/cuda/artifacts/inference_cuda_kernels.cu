@@ -2359,6 +2359,71 @@ extern "C" __global__ void termite_attention_f32(ANTFLY_CUDA_DENSE_ATTENTION_PAR
 }
 // tile-codegen:end attention.direct.0 family
 
+// tile-codegen:begin attention.direct.35 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q8k32(float *scores, const float *query, const float *key,
+                                                             unsigned sequence, unsigned heads, unsigned head_dim,
+                                                             unsigned first_query, unsigned rows) {
+    __shared__ float queries[8][72], keys[32][73];
+    const unsigned thread = threadIdx.x, query_start = blockIdx.y * 8, key_start = blockIdx.x * 32,
+                   head = blockIdx.z;
+    const unsigned row = thread / 32, column = thread % 32;
+    for (unsigned i = thread; i < 8 * 72; i += 256) {
+        unsigned source_row = i / 72, channel = i % 72;
+        queries[source_row][channel] =
+            query_start + source_row < rows
+                ? query[((first_query + query_start + source_row) * heads + head) * 72 + channel]
+                : 0;
+    }
+    for (unsigned i = thread; i < 32 * 72; i += 256) {
+        unsigned source_row = i / 72, channel = i % 72;
+        keys[source_row][channel] =
+            key_start + source_row < sequence ? key[((key_start + source_row) * heads + head) * 72 + channel] : 0;
+    }
+    __syncthreads();
+    if (query_start + row >= rows || key_start + column >= sequence)
+        return;
+    float dot = 0;
+#pragma unroll
+    for (unsigned channel = 0; channel < 72; ++channel)
+        dot = fmaf(queries[row][channel], keys[column][channel], dot);
+    scores[((query_start + row) * heads + head) * sequence + key_start + column] = dot * rsqrtf((float)head_dim);
+}
+// tile-codegen:end attention.direct.35 family
+
+// tile-codegen:begin attention.direct.36 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_sdpa_f32_hd72_values_ordered(float *dst, const float *value,
+                                                               const float *score_buffer, unsigned sequence,
+                                                               unsigned heads, unsigned first_query) {
+    extern __shared__ float weights[];
+    __shared__ float maxima[128];
+    unsigned thread = threadIdx.x, row = blockIdx.x, head = row % heads;
+    const float *scores = score_buffer + row * sequence;
+    float peak = -INFINITY;
+    for (unsigned key = thread; key < sequence; key += 128)
+        peak = fmaxf(peak, scores[key]);
+    maxima[thread] = peak;
+    for (unsigned stride = 64; stride; stride /= 2) {
+        __syncthreads();
+        if (thread < stride)
+            maxima[thread] = fmaxf(maxima[thread], maxima[thread + stride]);
+    }
+    __syncthreads();
+    for (unsigned key = thread; key < sequence; key += 128)
+        weights[key] = expf(scores[key] - maxima[0]);
+    __syncthreads();
+    if (thread < 72) {
+        float numerator = 0, denominator = 0;
+        for (unsigned key = 0; key < sequence; ++key) {
+            float weight = weights[key];
+            denominator += weight;
+            numerator = fmaf(weight, value[(key * heads + head) * 72 + thread], numerator);
+        }
+        dst[(first_query * heads + row) * 72 + thread] = numerator / denominator;
+    }
+}
+// tile-codegen:end attention.direct.36 family
+
+
 // tile-codegen:begin attention.block.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
     constexpr bool Local = false;

@@ -34399,8 +34399,12 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
     if (self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         (if (sequence <= 1024) self.kernels.gliner25_softmax_f32 == null else self.kernels.row_softmax_f32_warp32 == null) or
-        batch == 0 or batch > 16 or sequence == 0 or sequence > 8192 or heads == 0 or heads > 64 or (dim != 64 and dim != 128)) return null;
-    const plan = kernel_geometry.UnmaskedAttentionTile.init(batch, sequence, heads, dim, 512, 64 * 1024 * 1024) catch return null;
+        batch == 0 or batch > 16 or sequence == 0 or sequence > 8192 or heads == 0 or heads > 64 or (dim != 64 and dim != 72 and dim != 128)) return null;
+    // The scalar token-major schedule used above 512 keys accumulates its
+    // denominator and value products in increasing key order. Preserve that
+    // association for 72-wide heads, including the final division.
+    if (dim == 72 and (sequence <= 512 or sequence > 4096 or self.kernels.sdpa_f32_hd72_scores_q8k32 == null or self.kernels.sdpa_f32_hd72_values_ordered == null)) return null;
+    const plan = kernel_geometry.UnmaskedAttentionTile.init(batch, sequence, heads, dim, if (dim == 72) 256 else 512, 64 * 1024 * 1024) catch return null;
     if (sequence >= 512 and plan.tile_rows < 32) return null;
     const q = tensorFromCt(q_ct);
     const k = tensorFromCt(k_ct);
@@ -34429,6 +34433,13 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
         var first: usize = 0;
         while (first < sequence) : (first += plan.tile_rows) {
             const rows = @min(plan.tile_rows, sequence - first);
+            if (dim == 72) {
+                const item_query = buffer_mod.DeviceBuffer{ .ptr = q.buffer.ptr + base, .len = q.buffer.len - base };
+                const item_output = buffer_mod.DeviceBuffer{ .ptr = output.buffer.ptr + base, .len = output.buffer.len - base };
+                try self.kernels.launchOrderedAttentionHd72(&self.ctx, item_output, item_query, key, value, scores, sequence, heads, first, rows);
+                self.stats.launch_attention += 2;
+                continue;
+            }
             const offset = base + first * plan.hidden * 4;
             const query = buffer_mod.DeviceBuffer{ .ptr = q.buffer.ptr + offset, .len = q.buffer.len - offset };
             const dst = buffer_mod.DeviceBuffer{ .ptr = output.buffer.ptr + offset, .len = output.buffer.len - offset };
@@ -34462,7 +34473,9 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     // ordinary F32 callers and the historical SM89 selector precedence intact.
     const planned_f16 = allow_planned_f16 and f16_shape and f16_requested and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
         (if (self.gemma4_native_plan) |plan| plan.vision_f16 else false);
-    if (!planned_f16 and cudaF32TiledAttentionEnabled(self.gemma4_native_plan != null and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1) and seq_len >= 512) {
+    const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
+    const tiled_vision = allow_planned_f16 and num_heads == 16 and head_dim == 72;
+    if (!planned_f16 and cudaF32TiledAttentionEnabled(sm121 and (self.gemma4_native_plan != null or tiled_vision)) and seq_len >= 512) {
         if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim)) |result| return result;
     }
     // Reuse the full-precision encoder kernel's warp-reduced scores. The
@@ -69966,7 +69979,7 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
     compute.cublaslt.?.attention_plan_cache_enabled = true;
     const cb = compute.computeBackend();
     const Case = struct { batch: usize, sequence: usize, heads: usize, dim: usize };
-    for ([_]Case{ .{ .batch = 2, .sequence = 129, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 513, .heads = 3, .dim = 128 }, .{ .batch = 1, .sequence = 1024, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 2340, .heads = 6, .dim = 64 } }) |c| {
+    for ([_]Case{ .{ .batch = 2, .sequence = 129, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 513, .heads = 3, .dim = 128 }, .{ .batch = 1, .sequence = 1024, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 2340, .heads = 6, .dim = 64 }, .{ .batch = 1, .sequence = 513, .heads = 16, .dim = 72 } }) |c| {
         const hidden = c.heads * c.dim;
         const count = c.batch * c.sequence * hidden;
         const q_data = try a.alloc(f32, count);
@@ -69993,12 +70006,19 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
             defer cb.free(result);
             const actual = try cb.toFloat32(result, a);
             defer a.free(actual);
-            if (iteration != 0) try std.testing.expect(compute.cublaslt.?.attention_plan_cache_hits > before_hits);
-            const frozen = try cb.fromFloat32Shape(v_data, &shape);
+            if (iteration != 0 and c.dim != 72) try std.testing.expect(compute.cublaslt.?.attention_plan_cache_hits > before_hits);
+            const frozen = if (c.dim == 72)
+                try sdpaLaunch(&compute, q, k, v, null, null, c.batch, c.sequence, c.heads, c.dim)
+            else blk: {
+                const tensor = try cb.fromFloat32Shape(v_data, &shape);
+                errdefer cb.free(tensor);
+                try compute.kernels.launchGlinerEncoderAttentionF32(&compute.ctx, tensorFromCt(tensor).buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, .{}, c.batch, c.sequence, c.heads, c.dim, c.sequence);
+                break :blk tensor;
+            };
             defer cb.free(frozen);
-            try compute.kernels.launchGlinerEncoderAttentionF32(&compute.ctx, tensorFromCt(frozen).buffer, tensorFromCt(q).buffer, tensorFromCt(k).buffer, tensorFromCt(v).buffer, .{}, c.batch, c.sequence, c.heads, c.dim, c.sequence);
             const original = try cb.toFloat32(frozen, a);
             defer a.free(original);
+            if (c.dim == 72) try std.testing.expectEqualSlices(f32, original, actual);
             for (original, actual) |expected, got| try std.testing.expectApproxEqAbs(expected, got, 0.00002);
             const scores = try a.alloc(f64, c.sequence);
             defer a.free(scores);
@@ -70020,7 +70040,7 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
             };
         }
     }
-    try std.testing.expectEqual(@as(usize, 8), compute.stats.f32_tiled_attention_calls);
+    try std.testing.expectEqual(@as(usize, 10), compute.stats.f32_tiled_attention_calls);
 }
 
 test "Gemma4 CUDA raw Q4 upload avoids mirrors and preserves prefill and decode" {

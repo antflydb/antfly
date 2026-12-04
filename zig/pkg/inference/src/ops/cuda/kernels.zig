@@ -2807,6 +2807,8 @@ pub const KernelModule = struct {
     layer_norm_backward_f32: driver_mod.CUfunction = null,
     primitive_softmax_f32: driver_mod.CUfunction = null,
     row_softmax_f32_warp32: driver_mod.CUfunction = null,
+    sdpa_f32_hd72_scores_q8k32: driver_mod.CUfunction = null,
+    sdpa_f32_hd72_values_ordered: driver_mod.CUfunction = null,
     selected_token_logprobs_f32: driver_mod.CUfunction = null,
     primitive_gather_f32: driver_mod.CUfunction = null,
     primitive_gather_bf16_f32: driver_mod.CUfunction = null,
@@ -2996,6 +2998,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
         if (std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return "antfly_gemma4_vision_attention_registers";
         if (std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return "antfly_linear_gemma4_q4_0_bf16_raw";
+        if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
         // Reuse the existing unmasked F32 row program's historical device ABI.
         if (std.mem.eql(u8, field, "row_softmax_f32_warp32")) return "termite_embedding_gemma2_training_softmax_f32";
         if (std.mem.eql(u8, field, "e4b_head_prefetch_l2")) return "antfly_gemma4_e4b_head_prefetch_l2";
@@ -8240,6 +8243,31 @@ pub const KernelModule = struct {
         var dim_u32 = try toU32(dim);
         var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&hidden_ptr), @ptrCast(&logits_ptr), @ptrCast(&markers_ptr), @ptrCast(&batch_u32), @ptrCast(&seq_u32), @ptrCast(&count_u32), @ptrCast(&dim_u32) };
         try launchBlocks(self.laya_action_features_f32 orelse return error.CudaKernelUnavailable, ctx, batch, 128, &params);
+    }
+
+    pub fn launchOrderedAttentionHd72(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, scores: buffer_mod.DeviceBuffer, sequence: usize, heads: usize, first: usize, rows: usize) driver_mod.Error!void {
+        const score_kernel = self.sdpa_f32_hd72_scores_q8k32 orelse return error.CudaKernelUnavailable;
+        const value_kernel = self.sdpa_f32_hd72_values_ordered orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or first > sequence or rows > sequence - first or sequence > 4096 or heads == 0) return error.InvalidCudaState;
+        const count = try checkedTensorElements(try checkedTensorElements(sequence, heads), 72);
+        for ([_]buffer_mod.DeviceBuffer{ dst, q, k, v }) |buffer| try checkBytes(buffer, count);
+        try checkBytes(scores, try checkedTensorElements(try checkedTensorElements(rows, heads), sequence));
+        var output = dst.ptr;
+        var query = q.ptr;
+        var key = k.ptr;
+        var value = v.ptr;
+        var scratch = scores.ptr;
+        var n = try toU32(sequence);
+        var h = try toU32(heads);
+        var dim: u32 = 72;
+        var offset = try toU32(first);
+        var active = try toU32(rows);
+        var score_params = launch_abi.addresses(.{ &scratch, &query, &key, &n, &h, &dim, &offset, &active });
+        try ctx.makeCurrent();
+        try ctx.launchKernel(score_kernel, (n + 31) / 32, (active + 7) / 8, h, 256, 1, 1, 0, ctx.stream, &score_params, null);
+        ctx.noteKernelLaunch();
+        var value_params = launch_abi.addresses(.{ &output, &value, &scratch, &n, &h, &offset });
+        try launchBlocksShared(value_kernel, ctx, rows * heads, 128, sequence * 4, &value_params);
     }
 
     pub fn launchTokenMajorAttentionF32(
