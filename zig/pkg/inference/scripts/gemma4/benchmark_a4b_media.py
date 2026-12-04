@@ -109,6 +109,12 @@ def command(args, engine, kind, n, timing):
     prompt, limit, _ = FIXTURES[kind]
     media = [f"--{kind}", str(getattr(args, kind))]
     if engine == "llama":
+        if args.llama_gpu_layers is not None:
+            placement = ["--fit", "off", "-ngl", str(args.llama_gpu_layers)]
+        elif args.residency == "streamed":
+            placement = ["--fit", "on"]
+        else:
+            placement = ["-ngl", "999"]
         return [
             str(args.llama),
             "-m",
@@ -140,7 +146,7 @@ def command(args, engine, kind, n, timing):
             "2048",
             "-ub",
             "2048",
-            *(["--fit", "on"] if args.residency == "streamed" else ["-ngl", "999"]),
+            *placement,
             "-fa",
             "on",
             "-ctk",
@@ -206,6 +212,11 @@ def main():
     parser.add_argument("--memory-mb", type=int, required=True)
     parser.add_argument("--backend-mb", type=int, default=20480)
     parser.add_argument("--combined-mb", type=int, default=40960)
+    parser.add_argument(
+        "--llama-gpu-layers",
+        type=int,
+        help="Explicit llama.cpp layer offload when automatic fit fails",
+    )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument(
         "--warm-files",
@@ -213,6 +224,8 @@ def main():
         help="Read the decoder and projector before each timed process launch",
     )
     args = parser.parse_args()
+    if args.llama_gpu_layers is not None and args.llama_gpu_layers < 0:
+        parser.error("--llama-gpu-layers must be nonnegative")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     for executable in ("ffprobe", "ffmpeg"):
