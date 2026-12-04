@@ -1046,13 +1046,24 @@ pub const Adapter = struct {
                 zig017_return_error = error.InvalidSqlParameters;
                 break :zig017_failure error.InvalidSqlParameters;
             };
-            const control_lease = if (session.transaction_id != null and command != .commit)
-                self.server.txn_sessions.tryAcquireCommitExecution(session.transaction_id.?) orelse return zig017_failure: {
-                    zig017_return_error = error.SqlWriteCapacityUnavailable;
-                    break :zig017_failure error.SqlWriteCapacityUnavailable;
+            const control_lease: ?@import("../../transactions.zig").SessionRegistry.CommitExecution = lease: {
+                const id = session.transaction_id orelse break :lease null;
+                if (command == .commit) break :lease null;
+                // A failed session keeps its locks until ROLLBACK completes.
+                // Unrelated transactions can briefly own the same execution stripe.
+                if (command == .rollback and self.context.deadline_ns != null) {
+                    if (self.server.sharedApiNetworkIo()) |io| {
+                        break :lease self.server.txn_sessions.acquireCommitExecutionControlled(id, io, self.context) catch |err| {
+                            zig017_return_error = err;
+                            return err;
+                        };
+                    }
                 }
-            else
-                null;
+                break :lease self.server.txn_sessions.tryAcquireCommitExecution(id) orelse {
+                    zig017_return_error = error.SqlWriteCapacityUnavailable;
+                    return error.SqlWriteCapacityUnavailable;
+                };
+            };
             defer if (control_lease) |held| held.release();
             const prior_execution = coordinator.borrowed_execution;
             defer coordinator.borrowed_execution = prior_execution;
