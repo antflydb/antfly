@@ -2965,6 +2965,49 @@ const LocalStandaloneMetadata = struct {
         return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = revision, .tables = &.{}, .relations = relations, .relation_epoch = epoch, .relation_names_only = true }, .{});
     }
 
+    /// Connectionless HA CREATE holds the catalog mutation lock through name
+    /// selection and publication. Every name in the cut comes from that same
+    /// projection, including nonexclusive CHECK and foreign-key memberships.
+    fn allocateHaConstraintNamesLocked(self: *LocalStandaloneMetadata, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, ns: u64, logical: []const u8, schema: []const u8, generated: []const []const u8) ![]const u8 {
+        const names = @import("antfly_local_sources").system_catalog_relation_names;
+        const Namespace = struct {
+            context: antfly.public_api.operation.RequestContext,
+            constraints: std.StringHashMapUnmanaged(void) = .empty,
+            relations: std.StringHashMapUnmanaged(void) = .empty,
+            pub fn checkpoint(reader: *@This()) !void {
+                try reader.context.ensureActive();
+            }
+            pub fn occupied(reader: *@This(), label: []const u8, kind: names.constraint_naming.Kind) !bool {
+                return reader.constraints.contains(label) or (kind.includesRelationNames() and reader.relations.contains(label));
+            }
+            pub fn relationOccupied(reader: *@This(), label: []const u8) !bool {
+                return reader.relations.contains(label);
+            }
+        };
+        var reader: Namespace = .{ .context = context };
+        const empty: system_catalog.StateIndex = .{};
+        const index = if (self.system_catalog_state) |*state| &state.index else &empty;
+        var tables = self.manager.tables.valueIterator();
+        while (tables.next()) |table| {
+            try reader.checkpoint();
+            const binding = index.storage_names.get(table.name);
+            if ((if (binding) |b| b.parent_id else system_catalog.default_namespace_id) != ns) continue;
+            var cut = try names.TableCut.initWithConstraintMemberships(a, .{
+                .table_id = table.table_id,
+                .namespace_id = ns,
+                .name = if (binding) |b| b.name else table.name,
+                .schema_json = table.schema_json,
+                .native_indexes = .{ .encoded = .{ .names = table.sql_native_indexes_json, .configs = table.indexes_json } },
+            });
+            defer cut.deinit();
+            for (cut.claims) |entry| try reader.relations.put(a, try a.dupe(u8, entry.key.name), {});
+            for (cut.constraint_memberships) |entry| try reader.constraints.put(a, try a.dupe(u8, entry.key.name), {});
+        }
+        var selection = try names.constraint_naming.Plan.prepare(a, logical, ns, schema, generated, &reader, 8192);
+        defer selection.deinit();
+        return a.dupe(u8, selection.schema_json);
+    }
+
     fn exportCatalog(ptr: *anyopaque, alloc: std.mem.Allocator) ![]u8 {
         return systemCatalog(ptr, alloc, .{}, .export_snapshot);
     }
@@ -4917,6 +4960,11 @@ const LocalStandaloneMetadata = struct {
                     errdefer alloc.free(encoded);
                     if (encoded.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
                     return encoded;
+                }
+                if (request.generated_constraint_names.len != 0) {
+                    if (self.standaloneRelationPublicationSupported() or context.sql_command_fence != null or table == null or request.creation_sources.len != 0 or request.column_sequences.len != 0) return error.UnsupportedSqlExecution;
+                    const ns = try state.namespaceFor(command.database, command.namespace);
+                    table.?.schema_json = try self.allocateHaConstraintNamesLocked(a, context, ns.id, command.name, table.?.schema_json, request.generated_constraint_names);
                 }
                 const empty: system_catalog.StateIndex = .{};
                 const reader: CatalogReader = .{ .owner = self, .alloc = a, .index = if (self.system_catalog_state) |*catalog| &catalog.index else &empty };
