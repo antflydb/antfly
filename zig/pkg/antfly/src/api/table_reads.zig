@@ -29357,6 +29357,7 @@ pub const document_hydration_tests = if (builtin.is_test) struct {
         defer a.free(body);
         var parsed = try query_contract.parseQueryRequest(a, null, "docs", body);
         defer parsed.deinit(a);
+        try std.testing.expectEqual(request.return_mode, parsed.req.return_mode);
         try std.testing.expectEqual(request.document_authority_group, parsed.req.document_authority_group);
         try std.testing.expectEqual(request.document_authority_mode, parsed.req.document_authority_mode);
         try std.testing.expect(parsed.req.defer_stored_projection);

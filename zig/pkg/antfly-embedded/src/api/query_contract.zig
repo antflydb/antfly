@@ -3129,6 +3129,9 @@ pub fn parseQueryRequestWithDeadline(
             var control = try std.json.parseFromValue(struct { mode: db_mod.types.document_authority.Mode, group: u64, defer_stored_projection: bool = false }, alloc, value, .{});
             defer control.deinit();
             if (control.value.mode == .none or control.value.group == 0) return error.InvalidQueryRequest;
+            // The coordinator requests primary document versions for this private
+            // hop. Its omitted hierarchy represents source documents on the shard.
+            if (!raw.value.object.contains("hierarchy")) owned.req.return_mode = .parent;
             owned.req.include_stored = control.value.mode == .lookup;
             owned.req.document_authority_mode = control.value.mode;
             owned.req.document_authority_group = control.value.group;
