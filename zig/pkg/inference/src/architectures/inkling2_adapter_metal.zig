@@ -15,7 +15,7 @@ pub const Factors = struct {
     pub fn apply(f: *const Factors, rt: *tape.Runtime, x: *const tape.Tensor, w: *const tape.Tensor, y: *tape.Tensor, rows: u32, logical_rows: u32, cap: f32) !void {
         var t = tape.Tape.init(rt, false);
         defer t.deinit();
-        try t.applyAdapter(x, w, &f.a, &f.b, y, rows, logical_rows, f.scale, cap);
+        try t.applyAdapter(x, w, &f.a, &f.b, y, rows, logical_rows, f.scale, cap, y.dtype == .i16);
     }
     pub fn deinit(f: *Factors) void {
         f.b.deinit();

@@ -112,6 +112,7 @@ struct RoutedExpertSelectionParams {
     uint experts;
     uint count;
     float scale;
+    uint normalize_sigmoids;
 };
 
 inline float antfly_routed_log_sigmoid(float value) {
@@ -135,7 +136,8 @@ kernel void antfly_routed_biased_sigmoid_topk(
         const uint index = tile * 32u + lane;
         local_indices[tile] = index < p.experts ? index : 0xffffffffu;
         const float value = index < p.experts ? logits[start + index] : -INFINITY;
-        const float score = index < p.experts ? 1.0f / (1.0f + exp(-value)) + bias[index] : -INFINITY;
+        const float probability = p.normalize_sigmoids ? precise::divide(1.0f, 1.0f + precise::exp(-value)) : 1.0f / (1.0f + exp(-value));
+        const float score = index < p.experts ? probability + bias[index] : -INFINITY;
         scores[tile] = isnan(score) ? -INFINITY : score;
     }
     for (uint rank = 0; rank < p.count; ++rank) {
@@ -151,11 +153,23 @@ kernel void antfly_routed_biased_sigmoid_topk(
         const float row_best = simd_max(best);
         const uint picked = simd_min(best == row_best ? best_index : 0xffffffffu);
         const uint selected_index = picked < p.experts ? picked : 0u;
-        selected[rank] = antfly_routed_log_sigmoid(logits[start + selected_index]);
+        const float logit = logits[start + selected_index];
+        selected[rank] = p.normalize_sigmoids ? precise::divide(1.0f, 1.0f + precise::exp(-logit)) : antfly_routed_log_sigmoid(logit);
         if (lane == 0) indices[ulong(row) * p.count + rank] = selected_index;
         for (uint tile = 0; tile < 8; ++tile) {
             if (local_indices[tile] == picked) scores[tile] = -INFINITY;
         }
+    }
+    if (p.normalize_sigmoids) {
+        // The gathered scores form a contiguous eight-element row. Match the
+        // reference's adjacent-pair sum, division, and final scaling.
+        float sum = lane < p.count ? selected[lane] : 0.0f;
+        for (uint stride = 1; stride < 8u; stride *= 2u)
+            sum += simd_shuffle_down(sum, stride);
+        const float denominator = simd_broadcast(sum, 0) + 1e-20f;
+        if (lane < p.count)
+            weights[ulong(row) * p.count + lane] = precise::divide(selected[lane], denominator) * p.scale;
+        return;
     }
     const float value = lane < p.count ? selected[lane] : -INFINITY;
     const float maximum = simd_max(value);
@@ -210,9 +224,14 @@ kernel void antfly_routed_reduce_bf16(
     if (index.x >= p.width || index.y >= p.rows) return;
     const ulong offset = ulong(index.y) * p.count * p.width + index.x;
     float sum = 0.0f;
-    for (uint route = 0; route < p.count; ++route) {
-        float value = float(input[offset + ulong(route) * p.width]);
-        sum += p.weight_after_projection ? value * weights[index.y * p.count + route] : value;
+    if (p.weight_after_projection) {
+        #pragma clang fp contract(off)
+        #pragma clang fp reassociate(off)
+        for (uint route = 0; route < p.count; ++route)
+            sum += float(input[offset + ulong(route) * p.width]) * weights[index.y * p.count + route];
+    } else {
+        for (uint route = 0; route < p.count; ++route)
+            sum += float(input[offset + ulong(route) * p.width]);
     }
     output[ulong(index.y) * p.width + index.x] = bfloat(sum);
 }
@@ -220,6 +239,7 @@ kernel void antfly_routed_reduce_bf16(
 struct RoutedGroupParams {
     uint rows;
     uint experts;
+    uint short_dot_rows;
 };
 
 template<uint group_rows>
@@ -235,15 +255,18 @@ inline void antfly_write_routed_group(device uint *groups, thread const uint *ro
 }
 
 template<uint group_rows>
-inline void antfly_build_routed_groups(device const uint *expert_ids, device uint *groups,
+inline uint2 antfly_build_routed_groups(device const uint *expert_ids, device uint *groups,
                                       constant RoutedGroupParams &p, uint expert) {
-    if (expert > p.experts) return;
+    if (expert > p.experts) return uint2(0, p.rows);
     uint pending[group_rows];
+    uint total = 0, first = p.rows;
     bool tiled = false;
     uint count = 0;
     for (uint route = 0u; route < p.rows; ++route) {
         const uint id = expert_ids[route];
         if (id != expert && !(expert == p.experts && id > p.experts)) continue;
+        first = min(first, route);
+        ++total;
         pending[count++] = route;
         if (count == group_rows) {
             antfly_write_routed_group<group_rows>(groups, pending, count);
@@ -255,6 +278,7 @@ inline void antfly_build_routed_groups(device const uint *expert_ids, device uin
     // A tail of a full expert tile retains the full matrix reduction.
     if (group_rows == 16u && count > 0u && count < 16u)
         groups[ulong(pending[0]) * 17u + 16u] = uint(tiled);
+    return uint2(total, first);
 }
 
 // native-program:entry antfly_routed_build_groups
@@ -433,7 +457,25 @@ kernel void antfly_routed_build_groups16(
     device const uint *expert_ids [[buffer(0)]], device uint *groups [[buffer(1)]],
     constant RoutedGroupParams &p [[buffer(2)]], uint expert [[thread_position_in_grid]]
 ) {
-    antfly_build_routed_groups<16u>(expert_ids, groups, p, expert);
+    const uint2 entry = antfly_build_routed_groups<16u>(expert_ids, groups, p, expert);
+    if (!p.short_dot_rows) return;
+    // The reference contracts batches of eight experts padded to the longest
+    // member. Stable occupancy order breaks ties by first routed position.
+    threadgroup uint2 occupancy[256];
+    occupancy[expert] = entry;
+    if (expert == 0u && p.experts == 256u)
+        antfly_build_routed_groups<16u>(expert_ids, groups, p, 256u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (expert >= p.experts || !entry.x || entry.x > p.short_dot_rows) return;
+    uint rank = 0, narrow = 0, live = 0;
+    for (uint e = 0; e < p.experts; ++e) {
+        const uint2 other = occupancy[e];
+        if (!other.x) continue;
+        ++live;
+        narrow += uint(other.x <= p.short_dot_rows);
+        rank += uint(other.x < entry.x || (other.x == entry.x && other.y < entry.y));
+    }
+    groups[ulong(entry.y) * 17u + 16u] = uint(min((rank / 8u + 1u) * 8u, live) > narrow);
 }
 
 inline bfloat4 antfly_routed_nvfp4_quartet(uint packet, float scale, float outer) {
@@ -476,6 +518,8 @@ inline void antfly_routed_matrix_projection(
     // values, then merges its FP32 sum with adjacent lanes in a binary tree.
     // Decode each quartet once per output column across the routed rows.
     if (!vector_q8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 9u) && !entry[16]) {
+        #pragma clang fp contract(off)
+        #pragma clang fp reassociate(off)
         const uint lane = tid % 32u;
         ulong source_row[9];
         for (uint r = 0; r < count; ++r) {

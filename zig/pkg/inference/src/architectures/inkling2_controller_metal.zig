@@ -58,6 +58,7 @@ pub const Controller = struct {
         self: *const Controller,
         runtime: *metal.RawMetalDecodeRuntime,
         rows: u32,
+        ordered: bool,
         epsilon: f32,
         destination: *const Tensor,
         message: *const Tensor,
@@ -65,7 +66,7 @@ pub const Controller = struct {
         scratch: metal.GatedResidualBf16.Workspace,
         output: *Tensor,
     ) !void {
-        const controller: metal.GatedResidualBf16 = .{ .rows = rows, .width = self.width, .rank = self.rank, .epsilon = epsilon };
+        const controller: metal.GatedResidualBf16 = .{ .ordered_reductions = ordered, .rows = rows, .width = self.width, .rank = self.rank, .epsilon = epsilon };
         try controller.encode(runtime, destination, message, .{ .down = &self.down, .gates = &self.gates, .gamma = gamma }, scratch, output);
     }
 };

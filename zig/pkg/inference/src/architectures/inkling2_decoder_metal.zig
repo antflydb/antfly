@@ -607,7 +607,7 @@ pub const Request = struct {
         const query = if (layer.controller_query_rows[@backingInt(stream)]) |*value| value else return error.InvalidInkling2Schedule;
         try work.stack.mixBank(runtime, eps, query, work.get(.message));
         const ctrl = if (layer.controllers[@backingInt(stream)]) |*value| value else return error.InvalidInkling2Schedule;
-        try ctrl.encode(runtime, work.stack.rows, eps, dest, work.get(.message), gamma, .{
+        try ctrl.encode(runtime, work.stack.rows, work.stack.adapter_numerics, eps, dest, work.get(.message), gamma, .{
             .pair = work.get(.pair),
             .rank = work.get(.rank),
             .gates = work.get(.gates),
@@ -660,7 +660,7 @@ pub const Request = struct {
             .key = if (local and !looped) destinations[0] else destinations[1],
             .value = if (local and !looped) destinations[0] else destinations[2],
         }, binding.page_ids, binding.planes, binding.history, work.attention.bind(local), work.get(.raw));
-        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.attn_taps), binding.attention_residual, work.get(.convolved_attention));
+        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.attn_taps), binding.attention_residual, work.stack.adapter_numerics, work.get(.convolved_attention));
 
         if (first_trace) |trace| {
             const attn = work.attention.bind(local);
@@ -725,7 +725,7 @@ pub const Request = struct {
             for ([_]*Tensor{ work.get(.router), work.get(.route_weights), gate_up, work.get(.activated), work.get(.projected) }, trace[16..]) |src, *dest|
                 try self.traceRows(src, dest, work.stack.rows);
         }
-        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.mlp_taps), binding.expert_residual, work.get(.convolved_expert));
+        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.mlp_taps), binding.expert_residual, work.stack.adapter_numerics, work.get(.convolved_expert));
         try work.stack.finish(runtime, boundary, work.get(.convolved_attention), work.get(.convolved_expert));
     }
 

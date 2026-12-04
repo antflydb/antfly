@@ -13,6 +13,7 @@ pub const ExpertState = struct { input: Tensor, ids: Tensor, weights: Tensor };
 pub const Value = struct {
     v: *const Tensor,
     g: ?*Tensor = null,
+    bf16: bool = false,
 
     pub fn len(x: Value) u32 {
         return @intCast(x.v.elemCount());
@@ -32,7 +33,7 @@ pub const Shape = extern struct {
     clip: f32 = 0,
     alpha: f32 = 0,
 };
-const Program = enum(c_uint) { copy, zero, matrix, pair, norm, softmax, weighted, taps, scores, context, expert_transpose, gate_vjp, router_vjp, reduce };
+const Program = enum(c_uint) { copy, zero, matrix, pair, norm, softmax, weighted, taps, scores, context, expert_transpose, gate_vjp, router_vjp, reduce, adam_step };
 const View = extern struct { handle: ?*anyopaque = null, offset: usize = 0, bytes: usize = 0 };
 extern fn antfly_metal_training_dispatch(*Runtime, Program, [*]const View, u32, *const Shape, u32, u32, u32, u32) c_int;
 const Launch = struct {
@@ -105,6 +106,9 @@ pub const Tape = struct {
         }
     }
     pub fn copy(t: *Tape, back: bool, src: *const Tensor, dst: *const Tensor, rows: u32, width: u32, stride: u32, offset: u32, gather: bool, add: bool) !void {
+        return t.copyRows(back, src, dst, rows, width, stride, offset, gather, add, false);
+    }
+    fn copyRows(t: *Tape, back: bool, src: *const Tensor, dst: *const Tensor, rows: u32, width: u32, stride: u32, offset: u32, gather: bool, add: bool, bf16: bool) !void {
         if (rows == 0 or width == 0 or offset > stride or width > stride - offset) return error.InvalidShape;
         const span = @as(u64, rows - 1) * stride + offset + width;
         const compact = @as(u64, rows) * width;
@@ -112,7 +116,10 @@ pub const Tape = struct {
             (src.dtype != .f32 and src.dtype != .i16) or (dst.dtype != .f32 and dst.dtype != .i16) or
             (add and dst.dtype != .f32)) return error.InvalidTrainingView;
         try t.point(back, .copy, .{ .rows = rows, .width = width, .stride = stride, .offset = offset, .flags = @as(u32, @intFromBool(gather)) |
-            (if (src.dtype == .i16) @as(u32, 2) else 0) | (if (dst.dtype == .i16) @as(u32, 4) else 0) | (if (add) @as(u32, 8) else 0) }, &.{ src, dst }, rows * width);
+            (if (src.dtype == .i16) @as(u32, 2) else 0) | (if (dst.dtype == .i16) @as(u32, 4) else 0) | (if (add) @as(u32, 8) else 0) | (if (bf16) @as(u32, 16) else 0) }, &.{ src, dst }, rows * width);
+    }
+    pub fn accumulateBf16(t: *Tape, src: *const Tensor, dst: *Tensor, n: u32) !void {
+        try t.copyRows(false, src, dst, 1, n, n, 0, false, true, true);
     }
     pub fn cast(t: *Tape, src: *const Tensor, dtype: tensors.DType) !*Tensor {
         const n: u32 = @intCast(src.elemCount());
@@ -140,7 +147,7 @@ pub const Tape = struct {
         for (xs) |x| {
             const width = x.len() / rows;
             try t.copy(false, x.v, y.v, rows, width, total / rows, offset, false, false);
-            if (y.g) |dy| if (x.g) |dx| try t.copy(true, dy, dx, rows, width, total / rows, offset, true, true);
+            if (y.g) |dy| if (x.g) |dx| try t.copyRows(true, dy, dx, rows, width, total / rows, offset, true, true, x.bf16);
             offset += width;
         }
         return y;
@@ -154,28 +161,61 @@ pub const Tape = struct {
         if (y.g) |dy| {
             if (a.g) |dx| {
                 p.offset = 1;
+                p.stride = @intFromBool(a.bf16);
                 try t.point(true, .pair, p, &.{ a.v, b.v, dy, dx }, p.width);
             }
             if (b.g) |dx| {
                 p.offset = 2;
+                p.stride = @intFromBool(b.bf16);
                 try t.point(true, .pair, p, &.{ a.v, b.v, dy, dx }, p.width);
             }
         }
         return y;
     }
     pub fn rounded(t: *Tape, x: Value) !Value {
-        return t.pair(.round, x, .{ .v = x.v });
+        var y = try t.pair(.round, x, .{ .v = x.v });
+        y.bf16 = true;
+        return y;
     }
-    fn product(t: *Tape, back: bool, a: *const Tensor, b: *const Tensor, c: *const Tensor, m: u32, n: u32, k: u32, at: bool, bt: bool, add: bool, scale: f32) !void {
+    const ProductStore = enum { write, add, add_bf16 };
+    fn product(t: *Tape, back: bool, a: *const Tensor, b: *const Tensor, c: *const Tensor, m: u32, n: u32, k: u32, at: bool, bt: bool, store: ProductStore, scale: f32) !void {
         if (a.elemCount() != @as(usize, m) * k or b.elemCount() != @as(usize, n) * k or c.elemCount() != @as(usize, m) * n) return error.InvalidMatrixShape;
+        const narrow_forward = !back and bt and store == .write;
+        const narrow_backward = back and !bt and store == .add;
+        // The readout adapter contracts the unpadded vocabulary. Its rank-eight
+        // product has 512 independent FMA chains, reduced in groups of 32.
+        const narrow_head = narrow_backward and !at and a.dtype == .f32 and b.dtype == .f32 and m == 3 and k == 200058;
+        if (narrow_head and n == 8) {
+            try t.emit(true, .matrix, .{ .rows = m, .width = n, .depth = k, .flags = 1024, .scale = scale }, &.{ a, b, c }, .{ n, m }, .{ 32, 1 });
+            return;
+        }
+        if ((narrow_head and n == 2) or (!at and (narrow_forward or narrow_backward) and b.dtype == .f32 and n <= 8 and (k == 1024 or k == 2304 or k == 3072))) {
+            const flags = @as(u32, 128) | (if (bt) @as(u32, 2) else 0) | (if (a.dtype == .i16) @as(u32, 4) else 0) | (if (back) @as(u32, 16) else 0);
+            try t.emit(back, .matrix, .{ .rows = m, .width = n, .depth = k, .flags = flags, .scale = scale }, &.{ a, b, c }, .{ n, m }, .{ 32, 1 });
+            return;
+        }
+        // The two low-rank parameter gradients are transposed products over
+        // token rows. Preserve the short-axis accumulation before adding the
+        // contribution of another visit to tied weights.
+        if (back and at and !bt and store == .add and a.dtype == .f32 and b.dtype == .f32 and
+            ((k <= 32 and (m == 2 or n == 2)) or (k == 128 and (m == 8 or n == 8)) or (k == 3 and n == 8 and m >= 65536)))
+        {
+            try t.emit(true, .matrix, .{ .rows = m, .width = n, .depth = k, .flags = 512, .scale = scale }, &.{ a, b, c }, .{ n, m }, .{ 32, 1 });
+            return;
+        }
         const mma = m >= 8 and n >= 8 and k >= 32;
-        const flags = (if (mma) @as(u32, 32) else 0) | @as(u32, @intFromBool(at)) | (@as(u32, @intFromBool(bt)) << 1) | (if (a.dtype == .i16) @as(u32, 4) else 0) |
-            (if (b.dtype == .i16) @as(u32, 8) else 0) | (if (add) @as(u32, 16) else 0);
-        try t.emit(back, .matrix, .{ .rows = m, .width = n, .depth = k, .flags = flags, .scale = scale }, &.{ a, b, c }, .{ (n + 15) / 16, (m + 15) / 16 }, .{ 16, if (mma) 8 else @as(u32, 16) });
+        const split = if (mma and back and !at and !bt and k == 2304 and n == 64)
+            metal.DenseBf16Projection.reductionChunk(m, k, n)
+        else
+            0;
+        const long_dot = back and !mma and !at and !bt and b.dtype == .i16 and k >= 65536;
+        const flags = (if (long_dot) @as(u32, 256) else 0) | (if (mma) @as(u32, 32) else 0) | @as(u32, @intFromBool(at)) | (@as(u32, @intFromBool(bt)) << 1) | (if (a.dtype == .i16) @as(u32, 4) else 0) |
+            (if (b.dtype == .i16) @as(u32, 8) else 0) | (if (store != .write) @as(u32, 16) else 0) | (if (store == .add_bf16) @as(u32, 64) else 0);
+        try t.emit(back, .matrix, .{ .rows = m, .width = n, .depth = k, .flags = flags, .scale = scale, .offset = if (split > 1) split else 0 }, &.{ a, b, c }, .{ (n + 15) / 16, (m + 15) / 16 }, .{ 16, if (mma) 8 else @as(u32, 16) });
     }
     /// Project the base and FP32 adapter independently. Round or softcap once
     /// after adding the adapter contribution, as in the training readout.
-    pub fn applyAdapter(t: *Tape, x: *const Tensor, w: *const Tensor, a: *const Tensor, b: *const Tensor, dst: *Tensor, rows: u32, logical_rows: u32, scale: f32, cap: f32) !void {
+    pub fn applyAdapter(t: *Tape, x: *const Tensor, w: *const Tensor, a: *const Tensor, b: *const Tensor, dst: *Tensor, rows: u32, logical_rows: u32, scale: f32, cap: f32, ordered_dot: bool) !void {
         if (rows == 0 or x.dtype != .i16 or w.dtype != .i16 or a.dtype != .f32 or b.dtype != .f32 or (dst.dtype != .f32 and dst.dtype != .i16)) return error.InvalidShape;
         const input: u32 = @intCast(x.elemCount() / rows);
         const width: u32 = @intCast(dst.elemCount() / rows);
@@ -183,13 +223,13 @@ pub const Tape = struct {
         const rank: u32 = @intCast(a.elemCount() / input);
         const hidden = try t.tensor(.f32, rows * rank);
         const sum = try t.tensor(.f32, rows * width);
-        const projection: metal.DenseBf16Projection = .{ .ordered_dot = dst.dtype == .i16, .logical_rows = logical_rows, .rows = rows, .input_width = input, .output_width = width };
+        const projection: metal.DenseBf16Projection = .{ .ordered_dot = ordered_dot, .logical_rows = logical_rows, .rows = rows, .input_width = input, .output_width = width };
         if (dst.dtype == .i16) {
             try projection.encode(t.rt, x, w, dst);
             try t.copy(false, dst, sum, rows, width, width, 0, false, false);
         } else try projection.encode(t.rt, x, w, sum);
-        try t.product(false, x, a, hidden, rows, rank, input, false, true, false, 1);
-        try t.product(false, hidden, b, sum, rows, width, rank, false, true, true, scale);
+        try t.product(false, x, a, hidden, rows, rank, input, false, true, .write, 1);
+        try t.product(false, hidden, b, sum, rows, width, rank, false, true, .add, scale);
         try t.point(false, .copy, .{ .rows = rows, .width = width, .stride = width, .clip = cap, .flags = if (dst.dtype == .i16) 4 else 0 }, &.{ sum, dst }, rows * width);
     }
     /// Materialize a BF16 row range as round_bf16(W + scale * B @ A).
@@ -197,7 +237,7 @@ pub const Tape = struct {
         const width: u32 = @intCast(w.elemCount() / rows);
         const rank: u32 = @intCast(b.elemCount() / rows);
         const delta = try t.tensor(.f32, rows * width);
-        try t.product(false, b, a, delta, rows, width, rank, false, false, false, scale);
+        try t.product(false, b, a, delta, rows, width, rank, false, false, .write, scale);
         const base = try t.cast(w, .f32);
         const sum = try t.pair(.add, .{ .v = base }, .{ .v = delta });
         return t.cast(sum.v, .i16);
@@ -213,23 +253,108 @@ pub const Tape = struct {
             const bf = try t.cast(x.v, .i16);
             const projection: metal.DenseBf16Projection = .{ .ordered_dot = ordered, .rows = rows, .input_width = k, .output_width = n };
             try projection.encode(t.rt, bf, w.v, @constCast(y.v));
-        } else try t.product(false, x.v, w.v, y.v, rows, n, k, false, true, false, scale);
+        } else try t.product(false, x.v, w.v, y.v, rows, n, k, false, true, .write, scale);
         if (y.g) |dy| {
-            if (x.g) |dx| try t.product(true, dy, w.v, dx, rows, k, n, false, false, true, scale);
-            if (w.g) |dw| try t.product(true, dy, x.v, dw, n, k, rows, true, false, true, scale);
+            // The forward scale follows the dot. Its adjoint scales the
+            // upstream value before either transposed matrix product.
+            const upstream = if (scale == 1) dy else try t.tensor(.f32, y.len());
+            if (x.g) |dx| try t.product(true, upstream, w.v, dx, rows, k, n, false, false, if (x.bf16) .add_bf16 else .add, 1);
+            if (w.g) |dw| try t.product(true, upstream, x.v, dw, n, k, rows, true, false, .add, 1);
+            if (scale != 1) try t.point(true, .copy, .{ .rows = 1, .width = y.len(), .stride = y.len(), .flags = 32, .scale = scale }, &.{ dy, upstream }, y.len());
         }
         return y;
+    }
+    /// A shared BF16 controller rank is promoted once. The two FP32
+    /// projections have independent adjoints which meet before that cast.
+    pub fn controllerGates(t: *Tape, rank: Value, weights: *const Tensor, rows: u32, hidden: u32) ![2]Value {
+        const joined = try t.linearWithOrder(.{ .v = rank.v }, .{ .v = weights }, rows, 1, true);
+        const rank_width = rank.len() / rows;
+        const plane_size = hidden * rank_width;
+        const d_rank = if (rank.g) |dx| blk: {
+            const combined = try t.tensor(.f32, rank.len());
+            try t.zero(combined);
+            try t.copyRows(true, combined, dx, 1, rank.len(), rank.len(), 0, false, true, rank.bf16);
+            break :blk combined;
+        } else null;
+        var planes: [2]Value = undefined;
+        for (&planes, 0..) |*plane, i| {
+            plane.* = try t.value(rows * hidden, rank.g != null);
+            try t.copy(false, joined.v, plane.v, rows, hidden, 2 * hidden, @as(u32, @intCast(i)) * hidden, true, false);
+            if (plane.g) |dy| {
+                const bytes = @as(usize, plane_size) * weights.dtype.byteSize();
+                var weight = try weights.retainedView(i * bytes, bytes, &.{@intCast(plane_size)});
+                defer weight.deinit();
+                try t.product(true, dy, &weight, d_rank.?, rows, rank_width, hidden, false, false, .add, 1);
+            }
+        }
+        return planes;
     }
     pub fn norm(t: *Tape, x: Value, gamma: ?*const Tensor, shape: Shape) !Value {
         var p = shape;
         p.rows = x.len() / p.width;
-        const y = try t.value(x.len(), x.g != null);
-        try t.simd(false, .norm, p, &.{ x.v, gamma orelse x.v, x.v, y.v });
+        var y = try t.value(x.len(), x.g != null);
+        y.bf16 = p.flags & 4 != 0;
+        const threads: u32 = if (p.width == 2304 and p.clip == 0 and p.stride == 0 and p.heads == 1) 128 else 32;
+        try t.emit(false, .norm, p, &.{ x.v, gamma orelse x.v, x.v, y.v }, .{ p.rows, 1 }, .{ threads, 1 });
         if (y.g) |dy| {
             p.offset = 1;
-            try t.simd(true, .norm, p, &.{ x.v, gamma orelse x.v, dy, x.g.? });
+            try t.emit(true, .norm, p, &.{ x.v, gamma orelse x.v, dy, x.g.? }, .{ p.rows, 1 }, .{ threads, 1 });
         }
         return y;
+    }
+    pub const BankGradients = struct {
+        values: [4]Value,
+        scores: [4]?*Tensor = @splat(null),
+        queries: ?*Tensor = null,
+    };
+
+    fn planeView(t: *Tape, planes: *Tensor, index: usize, n: u32) !*Tensor {
+        const a = t.arena.allocator();
+        try t.storage.ensureUnusedCapacity(a, 1);
+        const view = try a.create(Tensor);
+        const bytes = @as(usize, n) * @sizeOf(f32);
+        view.* = try planes.retainedView(index * bytes, bytes, &.{@intCast(n)});
+        t.storage.appendAssumeCapacity(view);
+        return view;
+    }
+
+    /// FP32 moments with scalar bias corrections evaluated in double precision.
+    /// Keep the division before scaling the step and publishing the weights.
+    pub fn adamStep(t: *Tape, weights: *Tensor, grad: *Tensor, first: *Tensor, second: *Tensor, rate: f64, step: u32) !void {
+        const n = std.math.cast(u32, weights.elemCount()) orelse return error.InvalidShape;
+        for ([_]*Tensor{ weights, grad, first, second }) |v| {
+            if (v.dtype != .f32 or v.elemCount() != n or v.isReadOnlyPhysical()) return error.InvalidTrainingView;
+        }
+        if (step == 0 or !std.math.isFinite(rate) or rate <= 0) return error.InvalidTrainingStep;
+        const count: f64 = @floatFromInt(step);
+        const step_size = -rate / (1 - std.math.pow(f64, 0.9, count));
+        const correction = @sqrt(1 - std.math.pow(f64, 0.999, count));
+        try t.point(false, .adam_step, .{ .width = n, .scale = @floatCast(step_size), .alpha = @floatCast(correction) }, &.{ weights, grad, first, second }, n);
+        for ([_]*Tensor{ weights, grad, first, second }) |v| v.invalidateHostMirror();
+    }
+
+    /// The bank is the transposed right operand of the key dot and the
+    /// untransposed right operand of the value dot. Each transpose reduces
+    /// its own query axis before their gradients meet at the normalization.
+    pub fn bankGradients(t: *Tape, normalized: Value, rows: u32, depth: u32, queries: u32, scale: f32) !BankGradients {
+        if (queries != 1 and queries != 3 and queries != 4) return error.InvalidShape;
+        var result: BankGradients = .{ .values = @splat(normalized) };
+        const grad = normalized.g orelse return result;
+        if (queries == 1) return result;
+        const n = normalized.len();
+        const width = n / (rows * depth);
+        const values = try t.tensor(.f32, queries * n);
+        const scores = try t.tensor(.f32, queries * rows * depth);
+        const keys = try t.tensor(.f32, queries * width);
+        try t.zero(values);
+        try t.zero(scores);
+        result.queries = keys;
+        for (0..queries) |q| {
+            result.values[q].g = try t.planeView(values, q, n);
+            result.scores[q] = try t.planeView(scores, q, rows * depth);
+        }
+        try t.point(true, .weighted, .{ .rows = rows, .width = width, .depth = depth, .stride = queries, .flags = 4, .scale = scale }, &.{ keys, scores, values, grad }, n);
+        return result;
     }
     pub fn softmax(t: *Tape, x: Value, width: u32) !Value {
         const y = try t.value(x.len(), x.g != null);
@@ -252,16 +377,16 @@ pub const Tape = struct {
                 try t.point(true, .weighted, p, &.{ x.v, w.v, dy, dx }, x.len());
             }
             if (w.g) |dw| {
-                p.flags = 2;
-                try t.point(true, .weighted, p, &.{ x.v, w.v, dy, dw }, w.len());
+                p.flags = if (width == 2304) 3 else 2;
+                try t.point(true, .weighted, p, &.{ x.v, w.v, dy, dw }, if (p.flags == 3) w.len() * 32 else w.len());
             }
         }
         return y;
     }
-    pub fn causalTaps(t: *Tape, x: Value, w: *const Tensor, dynamic: ?Value, rows: u32, heads: u32, scale: f32) !Value {
+    pub fn causalTaps(t: *Tape, x: Value, w: *const Tensor, dynamic: ?Value, rows: u32, heads: u32, divisor: f32) !Value {
         const taps = dynamic orelse Value{ .v = x.v };
         const y = try t.value(x.len(), x.g != null or taps.g != null);
-        var p: Shape = .{ .rows = rows, .width = x.len() / rows, .heads = heads, .scale = scale, .flags = @intFromBool(dynamic != null) };
+        var p: Shape = .{ .rows = rows, .width = x.len() / rows, .heads = heads, .scale = divisor, .flags = @intFromBool(dynamic != null) };
         try t.point(false, .taps, p, &.{ x.v, w, taps.v, x.v, y.v }, y.len());
         if (y.g) |dy| {
             if (x.g) |dx| {
@@ -322,29 +447,56 @@ pub const Tape = struct {
     fn gatherWeights(t: *Tape, w: metal.RoutedBlockScaledFfn.Weights, experts: u32, ids: []const u32) !metal.RoutedBlockScaledFfn.Weights {
         return .{ .values = try t.gatherExpertRows(w.values, experts, ids), .scales = try t.gatherExpertRows(w.scales, experts, ids), .amax = if (w.amax) |amax| try t.gatherExpertRows(amax, experts, ids) else null, .denominator = w.denominator };
     }
-    fn transposeGroups(t: *Tape, ids: []const u32, experts: u32) !?*Tensor {
-        if (ids.len < 32) return null;
+    const TransposeGroup = extern struct {
+        expert: u32,
+        padded_rows: u32,
+        batch_size: u32,
+        routes: [8]u32,
+    };
+
+    fn transposeGroups(t: *Tape, ids: []const u32, experts: u32, ordered: bool) !?*Tensor {
+        if (ids.len < 32 and !ordered) return null;
         var counts: [256]u32 = @splat(0);
-        for (ids) |id| counts[id] += 1;
+        var order: [256]u32 = undefined;
+        var active: usize = 0;
+        for (ids) |expert| {
+            if (counts[expert] == 0) {
+                order[active] = expert;
+                active += 1;
+            }
+            counts[expert] += 1;
+        }
         var starts: [256]u32 = undefined;
         var groups: u32 = 0;
         for (counts[0..experts], 0..) |n, expert| {
             starts[expert] = groups;
             groups += (n + 7) / 8;
         }
-        if (groups * 3 > ids.len) return null;
-        const entries = try t.arena.allocator().alloc(u32, groups * 9);
-        @memset(entries, std.math.maxInt(u32));
+        if (groups * 3 > ids.len and !ordered) return null;
+        const entries = try t.arena.allocator().alloc(TransposeGroup, groups);
+        const by_count = struct {
+            fn less(ns: *const [256]u32, a: u32, b: u32) bool {
+                return ns[a] < ns[b];
+            }
+        };
+        // Equal occupancies retain first-route order in the reference batch.
+        std.mem.sort(u32, order[0..active], &counts, by_count.less);
+        for (order[0..active], 0..) |expert, i| {
+            const batch_start = i / 8 * 8;
+            const batch_size = @min(active - batch_start, 8);
+            const padded = counts[order[batch_start + batch_size - 1]];
+            for (entries[starts[expert]..][0 .. (counts[expert] + 7) / 8]) |*entry|
+                entry.* = .{ .expert = expert, .padded_rows = if (ordered) padded else 0, .batch_size = @intCast(batch_size), .routes = @splat(std.math.maxInt(u32)) };
+        }
         @memset(&counts, 0);
         for (ids, 0..) |expert, route| {
             const n = counts[expert];
             counts[expert] += 1;
-            const base = (starts[expert] + n / 8) * 9;
-            entries[base] = expert;
-            entries[base + 1 + n % 8] = @intCast(route);
+            entries[starts[expert] + n / 8].routes[n % 8] = @intCast(route);
         }
-        const result = try t.allocate(.i32, @intCast(entries.len), .shared);
-        try result.uploadBytes(std.mem.sliceAsBytes(entries));
+        const bytes = std.mem.sliceAsBytes(entries);
+        const result = try t.allocate(.i32, @intCast(bytes.len / @sizeOf(u32)), .shared);
+        try result.uploadBytes(bytes);
         return result;
     }
 
@@ -353,7 +505,7 @@ pub const Tape = struct {
         if (groups != null) p.flags |= 2;
         const vs = [_]*const Tensor{ dy, weights.values, weights.scales, groups orelse ids, weights.amax orelse dy, weights.denominator orelse dy, out };
         if (groups) |table| {
-            try t.emit(true, .expert_transpose, p, &vs, .{ (p.width + 31) / 32, @intCast(table.elemCount() / 9) }, .{ 128, 1 });
+            try t.emit(true, .expert_transpose, p, &vs, .{ (p.width + 31) / 32, @intCast(table.deviceByteLen() / @sizeOf(TransposeGroup)) }, .{ 128, 1 });
         } else try t.point(true, .expert_transpose, p, &vs, p.rows * p.width);
     }
 
@@ -414,7 +566,7 @@ pub const Tape = struct {
             scratch.selected = try t.allocate(.i32, nr, .shared);
             try scratch.selected.uploadBytes(std.mem.sliceAsBytes(ids));
             geometry.experts = @intCast(num);
-            if (x.g != null) transpose_groups = try t.transposeGroups(ids, geometry.experts);
+            if (x.g != null) transpose_groups = try t.transposeGroups(ids, geometry.experts, h == 2304 and m == 1152 and ffn.weight_after_projection);
             try metal.beginFrame(t.rt);
             try geometry.encodeSelected(t.rt, bx, resident_gate, resident_down, scratch, by);
         } else if (saved != null) {
@@ -442,23 +594,147 @@ pub const Tape = struct {
             var gp: Shape = .{ .rows = nr, .width = m, .clip = ffn.gate_cap, .alpha = ffn.up_cap, .flags = publish_bf16 };
             try t.point(true, .gate_vjp, gp, &.{ scratch.gate_up, scratch.weights, da, dp }, nr * m);
             if (ffn.weight_after_projection) {
-                try t.point(true, .gate_vjp, .{ .rows = nr, .width = h, .stride = top, .flags = 2 }, &.{ scratch.projected, scratch.weights, dy, dw }, nr);
+                if (h == 2304) {
+                    try t.emit(true, .gate_vjp, .{ .rows = nr, .width = h, .stride = top, .flags = 5 }, &.{ scratch.projected, scratch.weights, dy, dw }, .{ nr, 1 }, .{ 128, 1 });
+                } else try t.point(true, .gate_vjp, .{ .rows = nr, .width = h, .stride = top, .flags = 2 }, &.{ scratch.projected, scratch.weights, dy, dw }, nr);
             } else {
                 gp.flags = 1;
                 const dweight_values = try t.tensor(.f32, nr * m);
                 try t.point(true, .gate_vjp, gp, &.{ scratch.gate_up, scratch.weights, da, dweight_values }, nr * m);
                 try t.point(true, .reduce, .{ .rows = nr, .width = 1, .depth = m }, &.{ dweight_values, dw }, nr);
             }
-            try t.point(true, .router_vjp, .{ .rows = rows, .width = ffn.experts, .depth = top, .scale = ffn.route_scale }, &.{ logits, original_ids, scratch.weights, dw, dl }, rows * ffn.experts);
-            try t.product(true, dl, router, x.g.?, rows, h, ffn.experts, false, false, true, 1);
+            try t.point(true, .router_vjp, .{ .rows = rows, .width = ffn.experts, .depth = top, .scale = ffn.route_scale, .flags = @intFromBool(ffn.weight_after_projection) }, &.{ logits, original_ids, scratch.weights, dw, dl }, rows * ffn.experts);
+            try t.product(true, dl, router, x.g.?, rows, h, ffn.experts, false, false, if (x.bf16) .add_bf16 else .add, 1);
             try t.expertTranspose(.{ .rows = nr, .width = h, .depth = m * 2, .stride = 1, .flags = format | publish_bf16 }, dp, resident_gate, scratch.selected, transpose_groups, dh);
-            try t.point(true, .reduce, .{ .rows = rows, .width = h, .depth = top, .flags = 1 }, &.{ dh, x.g.? }, rows * h);
+            try t.point(true, .reduce, .{ .rows = rows, .width = h, .depth = top, .flags = if (x.bf16) 2 else 1 }, &.{ dh, x.g.? }, rows * h);
             // A composite VJP executes its internal launches in dependency order.
             std.mem.reverse(Launch, t.reverse.items[first..]);
         }
         return y;
     }
 };
+
+test "Metal sequence tape rounds each residual gradient before BF16 addition" {
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const rt = provider.raw_decode_runtime.?;
+    var tape = Tape.init(rt, true);
+    defer tape.deinit();
+    const branch = try tape.allocate(.f32, 1, .shared);
+    const accumulated = try tape.allocate(.f32, 1, .shared);
+    try branch.uploadBytes(std.mem.asBytes(&@as(f32, 1.0 + 1.0 / 512.0)));
+    try accumulated.uploadBytes(std.mem.asBytes(&@as(f32, 1.0 / 256.0)));
+    try metal.beginFrame(rt);
+    errdefer metal.cancelFrame(rt) catch {};
+    try tape.copyRows(true, branch, accumulated, 1, 1, 1, 0, true, true, true);
+    try tape.backward();
+    try metal.submitFrame(rt);
+    try metal.waitFrame(rt);
+    var actual: [1]f32 = undefined;
+    try accumulated.downloadF32Into(&actual);
+    try std.testing.expectEqual(@as(f32, 1.0), actual[0]);
+}
+
+test "Metal sequence tape contracts the vocabulary gradient at rank two and eight" {
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const rt = provider.raw_decode_runtime.?;
+    const width = 200058;
+    const positions = [_]usize{ 0, 1, 2, 3, 32, 64, 128, 512, width - 2, width - 1 };
+    const large: f32 = 0x1p26;
+    const values = [_][positions.len]f32{
+        .{ large, 1, -large, 3, 1, -1, large, -large, 7, -9 },
+        .{ 1, large, 1, -large, 3, 1, 1, 2, 7, 5 },
+        .{ 2, 3, 1, 2, 3, 1, -1, 2, large, -large },
+    };
+    const dy = try std.testing.allocator.alloc(f32, values.len * width);
+    defer std.testing.allocator.free(dy);
+    @memset(dy, 0);
+    for (values, 0..) |row, i| {
+        for (positions, row) |pos, x| dy[i * width + pos] = x;
+    }
+    const ones = try std.testing.allocator.alloc(f32, width * 8);
+    defer std.testing.allocator.free(ones);
+    @memset(ones, 1);
+    // The two eager FP32 matrix product schedules cancel different terms.
+    for ([_]u32{ 2, 8 }, [_][3]f32{ .{ -2, 19, 12 }, .{ 2, 17, 13 } }) |rank, expected| {
+        var tape = Tape.init(rt, true);
+        defer tape.deinit();
+        const gradient = try tape.allocate(.f32, @intCast(dy.len), .shared);
+        try gradient.uploadBytes(std.mem.sliceAsBytes(dy));
+        const b = try tape.allocate(.f32, width * rank, .shared);
+        try b.uploadBytes(std.mem.sliceAsBytes(ones[0 .. width * rank]));
+        const latent_gradient = try tape.allocate(.f32, 3 * rank, .shared);
+        var actual: [3 * 8]f32 = @splat(0);
+        try latent_gradient.uploadBytes(std.mem.sliceAsBytes(actual[0 .. 3 * rank]));
+        try metal.beginFrame(rt);
+        errdefer metal.cancelFrame(rt) catch {};
+        try tape.product(true, gradient, b, latent_gradient, 3, rank, width, false, false, .add, 1);
+        try tape.backward();
+        try metal.submitFrame(rt);
+        try metal.waitFrame(rt);
+        try latent_gradient.downloadF32Into(actual[0 .. 3 * rank]);
+        for (actual[0 .. 3 * rank], 0..) |x, i| try std.testing.expectEqual(expected[i / rank], x);
+    }
+}
+
+test "Metal sequence tape reduces the shared key and value query axes independently" {
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const rt = provider.raw_decode_runtime.?;
+    var tape = Tape.init(rt, true);
+    defer tape.deinit();
+    const inputs = [_]f32{ 0x1p32, 1, -0x1p32, 2 };
+    const keys = try tape.allocate(.f32, inputs.len, .shared);
+    try keys.uploadBytes(std.mem.asBytes(&inputs));
+    const scores = try tape.allocate(.f32, inputs.len, .shared);
+    try scores.uploadBytes(std.mem.asBytes(&@as([4]f32, @splat(1))));
+    const values = try tape.allocate(.f32, inputs.len, .shared);
+    try values.uploadBytes(std.mem.asBytes(&[_]f32{ 0x1p32, 4, -0x1p32, 8 }));
+    const out = try tape.allocate(.f32, 1, .shared);
+    try out.uploadBytes(std.mem.asBytes(&@as(f32, 1)));
+    try metal.beginFrame(rt);
+    errdefer metal.cancelFrame(rt) catch {};
+    try tape.point(true, .weighted, .{ .width = 1, .stride = 4, .flags = 4 }, &.{ keys, scores, values, out }, 1);
+    try tape.backward();
+    try metal.submitFrame(rt);
+    try metal.waitFrame(rt);
+    var actual: [1]f32 = undefined;
+    try out.downloadF32Into(&actual);
+    try std.testing.expectEqual(@as(f32, 15), actual[0]);
+}
+
+test "Metal sequence tape preserves FP32 moments and weights over three Adam steps" {
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const rt = provider.raw_decode_runtime.?;
+    var tape = Tape.init(rt, false);
+    defer tape.deinit();
+    const weights = try tape.allocate(.f32, 2, .shared);
+    const gradient = try tape.allocate(.f32, 2, .shared);
+    const first = try tape.allocate(.f32, 2, .shared);
+    const second = try tape.allocate(.f32, 2, .shared);
+    try weights.uploadBytes(std.mem.asBytes(&[_]f32{ 0.5, -0.25 }));
+    for ([_]*Tensor{ first, second }) |v| try v.uploadBytes(std.mem.asBytes(&[_]f32{ 0, 0 }));
+    for ([_][2]f32{ .{ 0.12, -0.2 }, .{ 0.041, 0.11 }, .{ -0.16, 0.002 } }, 1..) |g, step| {
+        try gradient.uploadBytes(std.mem.asBytes(&g));
+        try metal.beginFrame(rt);
+        errdefer metal.cancelFrame(rt) catch {};
+        try tape.adamStep(weights, gradient, first, second, 0.0002, @intCast(step));
+        try metal.submitFrame(rt);
+        try metal.waitFrame(rt);
+    }
+    const expected = [_][2]u32{ .{ 0x3effd0fb, 0xbe7fb6a5 }, .{ 0xbb29bcf8, 0xbbc7e286 }, .{ 0x382eb1ec, 0x385a2768 }, .{ 0, 0 } };
+    for ([_]*Tensor{ weights, first, second, gradient }, expected) |v, bits| {
+        var actual: [2]f32 = undefined;
+        try v.downloadF32Into(&actual);
+        try std.testing.expectEqual(bits, @as([2]u32, @bitCast(actual)));
+    }
+}
 
 test "Metal sequence tape grouped packed transposes resolve mixed experts and incomplete tiles" {
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
@@ -472,7 +748,7 @@ test "Metal sequence tape grouped packed transposes resolve mixed experts and in
     const depth = 19;
     var ids: [routes]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast(i % 3);
-    const groups = (try tape.transposeGroups(&ids, 3)).?;
+    const groups = (try tape.transposeGroups(&ids, 3, false)).?;
     const indices = try tape.allocate(.i32, routes, .shared);
     try indices.uploadBytes(std.mem.asBytes(&ids));
     var dy: [routes * depth]f32 = undefined;

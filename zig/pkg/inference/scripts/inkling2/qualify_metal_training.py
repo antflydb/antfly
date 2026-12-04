@@ -490,11 +490,13 @@ def main():
         parser.error(
             "residual replay is a single-step diagnostic and cannot qualify a release"
         )
+    # Older native receipts stored the optimizer rate after conversion to FP32.
+    expected_rate = args.learning_rate
+    if not native.get("training_version", "").startswith("metal-sequence-routed-lora-"):
+        expected_rate = float(torch.tensor(expected_rate, dtype=torch.float32))
     if (
         args.replay_visits is None and args.steps != len(native["step_seconds"])
-    ) or float(torch.tensor(args.learning_rate, dtype=torch.float32)) != native[
-        "learning_rate"
-    ]:
+    ) or expected_rate != native["learning_rate"]:
         parser.error("native and reference runs need identical steps and learning rate")
     shader = torch.mps.compile_shader("""
         using namespace metal;
@@ -655,8 +657,11 @@ def main():
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=checkpoint_kwargs)
     replay_errors = []
     if args.replay_visits is not None:
+        captures = list(args.replay_visits.glob("teacher-forced-*.f32"))
+        if not captures:
+            captures = list(args.replay_visits.glob("serving-*.f32"))
         native_visits = sorted(
-            args.replay_visits.glob("serving-*.f32"),
+            captures,
             key=lambda p: int(p.stem.split("-")[-1]),
         )
         if len(native_visits) != model.config.text_config.total_num_hidden_layers:

@@ -415,6 +415,70 @@ inline void antfly_paged_relative_gqa_rounded(
     antfly_store_relative_attention(gates, output, head, lane, context, 1.0f);
 }
 
+// A complete short prefix fits in one SIMD group. Evaluate each key's BF16
+// matrix product in increasing feature order, then share the rounded score.
+inline void antfly_paged_relative_short_bf16(
+    device const bfloat *query, device const ushort *keys, device const ushort *values,
+    device const bfloat *relative, device const uint *pages, device const bfloat *sinks,
+    device const bfloat *gates, device bfloat *output, constant PagedRelativeGqaParams &p,
+    uint head, uint lane, threadgroup float *scores
+) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    const uint length = p.start + p.query_rows;
+    const uint end = p.start + head / p.q_heads + 1u;
+    const uint begin = max(p.visible_start, p.window && end > p.window ? end - p.window : 0u);
+    const uint kv_head = head % p.q_heads / (p.q_heads / p.kv_heads);
+    const device bfloat *q = query + ulong(head) * 128u;
+    for (uint pos = lane; pos <= length; pos += 32u) {
+        float score = -INFINITY;
+        if (pos == length) score = float(sinks[head]);
+        else if (pos >= begin && pos < end) {
+            const uint page_index = pos / p.page_tokens - p.first_page;
+            if (page_index < p.page_count && pages[page_index] < p.physical_pages) {
+                const ulong stored = (ulong(pages[page_index]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;
+                const device bfloat *k = reinterpret_cast<device const bfloat *>(keys) + stored * 128u;
+                float dot = 0;
+                for (uint d = 0; d < 128u; ++d) dot = fma(float(q[d]), float(k[d]), dot);
+                const uint distance = end - pos - 1u;
+                const float bias = distance < p.relative_extent ? float(relative[ulong(head) * p.relative_extent + distance]) : 0.0f;
+                score = float(bfloat(antfly_relative_scaled_bf16(float(bfloat(dot)), p.score_scale) + bias));
+            }
+        }
+        scores[pos] = score;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 norm = {};
+    const uint pack = length >= 32u ? 4u : 1u;
+    // The vectorized 129-key softmax seeds lane zero with its scalar tail
+    // before processing the 32 aligned float4 groups.
+    const uint packed_end = length == 128u ? length : length + 1u;
+    if (length == 128u && lane == 0u) norm = float2(scores[length], 1.0f);
+    for (uint first = lane * pack; first < packed_end; first += 32u * pack)
+        for (uint pos = first; pos < min(first + pack, packed_end); ++pos)
+            if (isfinite(scores[pos])) norm = antfly_residual_softmax_join(norm, float2(scores[pos], 1.0f));
+    for (uint step = 16; step; step >>= 1u)
+        norm = antfly_residual_softmax_join(norm, simd_shuffle_down(norm, step));
+    const float high = simd_broadcast(norm.x, 0);
+    const float inverse = precise::divide(1.0f, simd_broadcast(norm.y, 0));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint pos = lane; pos < end; pos += 32u)
+        scores[pos] = float(bfloat(precise::exp(scores[pos] - high) * inverse));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 context = 0;
+    for (uint pos = begin; pos < end; ++pos) {
+        const uint page_index = pos / p.page_tokens - p.first_page;
+        if (page_index >= p.page_count || pages[page_index] >= p.physical_pages) continue;
+        const ulong stored = (ulong(pages[page_index]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;
+        context = fma(float4(scores[pos]), antfly_relative_kv_head<false>(values, stored, lane), context);
+    }
+    for (uint i = 0; i < 4; ++i) {
+        const ulong index = ulong(head) * 128u + lane + i * 32u;
+        const float gate = precise::divide(1.0f, 1.0f + precise::exp(-float(gates[index])));
+        output[index] = bfloat(float(bfloat(context[i])) * gate);
+    }
+}
+
 kernel void antfly_paged_relative_gqa_d128_direct(
     device const bfloat *query [[buffer(0)]],
     device const ushort *keys [[buffer(1)]],
@@ -428,6 +492,11 @@ kernel void antfly_paged_relative_gqa_d128_direct(
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    threadgroup float scores[129];
+    if (p.round_probabilities == 1u && !p.q4 && p.start + p.query_rows <= 128u) {
+        antfly_paged_relative_short_bf16(query, keys, values, relative, page_ids, sinks, gates, output, p, group.x, lane, scores);
+        return;
+    }
     if (p.round_probabilities) {
         device float *parts = reinterpret_cast<device float *>(output);
         if (p.q4) antfly_paged_relative_gqa_rounded<true>(query, keys, values, relative, page_ids, sinks, gates, output, p, group, lane, parts);

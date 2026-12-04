@@ -1077,9 +1077,10 @@ Antfly inference commands or long-running Metal executions.
 
 ## Inkling 2 Mini adapter training
 
-**Experimental on Apple Silicon.** Both measured workloads passed the warm
-step-time gate on M4 Pro. Gradient, token-loss and adapter-update errors
-exceeded the numerical release thresholds. [Qualification results](#pytorch-mps-qualification)
+**Training parity on M4 Pro.** The 21-token rank-2 and 128-token rank-8
+workloads pass the independent eager PyTorch MPS token-loss, gradient and
+adapter-update gates. Cached serving still exceeds the full-sequence token-loss
+tolerance on the held-out panel. [Qualification results](#pytorch-mps-qualification)
 
 The native vocabulary trainer accepts the released ModelOpt SafeTensors directory
 and a JSONL dataset of text conversations. Each line has a `messages` array
@@ -1192,57 +1193,42 @@ native warm median at or below the PyTorch MPS warm median. The default
 reference uses Hugging Face eager attention. An optional residual replay
 diagnoses individual operators and cannot satisfy the release gate.
 
-The December 3 qualification, based on commit `f63c7242a2`, used the released Inkling-2-Mini checkpoint at revision
-`7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6` on a 24 GB M4 Pro, macOS
-27.2.1, PyTorch 2.14.1 and Transformers 5.24.0. Both fixtures supervise
-three reply tokens and update all 97 adapter pairs. The 128-token fixture
-contains a repeated prompt token. The independent training trajectories
-failed the gradient, token NLL and parameter-update gates on both fixtures.
+The December 3 qualification uses the released Inkling-2-Mini checkpoint at revision
+`7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6` on a 24 GB M4 Pro running macOS
+27.2.1. Both fixtures supervise three reply tokens and train all 97 FP32 adapter
+pairs. The 128-token fixture contains a repeated prompt token.
 
-| Input tokens | Rank | Updates | Native warm median | MPS warm median | First attention gradient relative L2 | Worst token NLL error (nats) | Final update relative L2 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 21 | 2 | 4 | 4.32 s | 8.43 s | 14.95% | 0.493 | 24.42% |
-| 128 | 8 | 3 | 9.03 s | 13.05 s | 70.04% | 2.232 | 83.41% |
+The `metal-sequence-routed-lora-v9` trainer batches teacher-forced rows and
+rematerializes each decoder visit during backpropagation. It preserves BF16
+rounding at shared residual and controller edges, the reduction order of packed
+expert projections and the FP32 vocabulary softcap, cross-entropy and adapter
+products. AdamW keeps FP32 moments and computes scalar bias corrections from
+the full CLI learning rate. The training version participates in the optimizer
+checkpoint fingerprint.
 
-The trainer fingerprints this numerical schedule as `metal-paged-routed-lora-v8`. Resuming training
-requires an optimizer state with the same fingerprint. The base checkpoint
-retains its original batch-invariant inference schedule. Training and exported
-adapters select the eager-compatible schedules below. Paged decode
-selects dense projection reductions using the causal prefix length. The
-training tape uses the same reduction during checkpoint recomputation. On the
-21-token fixture, the first-layer raw key and value projections, attention
-output and post-attention convolution all agreed bit for bit with eager MPS.
+Both independent training trajectories passed the numerical and warm-time gates on the M4 Pro.
+Every supervised token loss and every attention-adapter gradient matched exactly on all seven
+updates. All vocabulary gradients matched on the short fixture. The largest relative L2 error
+in a vocabulary gradient on the long fixture was 3.1e-08.
 
-For packed E4M3 and NVFP4 expert dots at Inkling Mini geometry, small
-expert groups accumulate four adjacent products per lane. On seven tested
-row counts from one to nine, this schedule reproduced all 2,036,736 BF16
-outputs from independent random expert matrices. On fixed real operands it
-reduced gate/up differences from 47 to 10 and down differences from 55 to 8.
-Those residual differences were confined to the reference's largest padded
-expert batch on that example. The native kernel consumes the packed weights.
+| Tokens / rank | Updates | Warm Metal / PyTorch MPS | Max token NLL error | Worst projection gradient relative L2 | Final adapter update relative L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 21 / 2 | 4 | 3.97 s / 8.33 s | 0 nat | 0 | 0 |
+| 128 / 8 | 3 | 7.50 s / 12.63 s | 0 nat | 0 | 1.6e-08 |
 
-At width 2304, the two-source residual kernel computes each normalization
-before the query dot and publishes the FP32 weighted sum before the final
-RMS normalization. It uses the tested schedule for up to 128 input rows.
-Both FP32 and BF16 outputs matched the independent captured operands across
-48,384 values and the random controls across 294,912 values. These checks
-cover this residual operator; later expert and adapter gradients are measured
-by the independent training trajectories above. At the first expert layer
-all 48,384 BF16 inputs matched. The expert output differed at 97 values,
-compared with 1,255 in the earlier v4 run. Replaying each packed projection
-on these corrected operands left nine gate/up and ten down values different,
-all in the four-expert reference batch padded to 19 rows.
+The first short timing pair measured 11.67 s native versus 8.61 s PyTorch and missed the
+warm-time gate. The table uses a complete repeat with the same binary and inputs after the other
+workloads finished. The two native runs produced byte-identical token losses, gradients and
+exported weights. The receipt retains every step time from both pairs.
 
-On the 21-token fixture, supplying the 48 captured native visit outputs to eager
-MPS reduced first-step attention-gradient relative L2 from 14.95% to 1.49%. The
-worst individual projection remained at 3.69%. This controlled comparison
-isolates the remaining backward discrepancy when both runs share visit outputs.
-
-The final binary reproduced every captured native token loss, gradient, adapter
-and optimizer tensor from both training workloads byte for byte. It also
-reproduced every serving-panel score exactly. The real-checkpoint regression
-compares the unadapted model’s full vocabulary logits across serial and batched
-prefill.
+The cached serving gate remains open. The packaged rank-2 adapter and the standalone adapter
+produced identical score files on the eight-chat panel. Compared with full-sequence eager
+PyTorch using that same adapter, 8 of 8 chats exceeded 0.01 nat over 40 reply tokens.
+The largest difference was 0.3530 nat. In a separate teacher-forced
+comparison on those chats, seven matched every PyTorch token loss. The seventh chat in the
+fixture differed by up to 0.2832 nat.
+The [qualification receipt](scripts/inkling2/qualification-metal-m4-pro.json) identifies the
+weights, binary, source files and raw SSD archive.
 
 The `--reference-shapes` diagnostic runs the initial adapter entirely in
 PyTorch MPS. Repeating the same input reproduced each NLL exactly. Appending
@@ -1257,12 +1243,3 @@ to the reference as `--replay-visits DIRECTORY --replay-routing --steps 1`
 with the normal trajectory, native result and learning-rate arguments. The
 report includes expert-set differences before and after supplying identical
 MoE inputs. The release gate uses independent forward passes.
-
-Loading the exported rank-2 adapter through the production session produced a
-maximum native train/serve difference of 1.01e-06 nat over 40 reply tokens in
-eight chats in `testdata/finetune/inkling2/serving-panel.jsonl`. This panel includes
-the short training chat, the evaluation chat and six additional chats. Eager MPS
-scoring the same exported weights differed by up to
-0.460 nat. The [qualification receipt](scripts/inkling2/qualification-metal-m4-pro.json)
-contains the fixtures, per-step gradients and timings, numerical controls,
-checkpoint hashes and the identifier of the raw qualification archive.

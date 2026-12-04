@@ -292,7 +292,7 @@ fn score(io: std.Io, args: *std.process.Args.Iterator) !void {
                     e.* = .{ .input = (try buffers.tensor(.i16, rows * model.text.hidden_size)).*, .ids = (try buffers.tensor(.i32, rows * model.text.num_experts_per_tok)).*, .weights = (try buffers.tensor(.f32, rows * model.text.num_experts_per_tok)).* };
                 }
             }
-            try graph.capturePagedResiduals(model, ex.inputs, @intCast(ex.targets.len), &capture, if (trace_routing) &experts else null);
+            try graph.captureSequenceResiduals(model, ex.inputs, @intCast(ex.targets.len), &capture, if (trace_routing) &experts else null);
             if (trace_routing) {
                 const trace_bytes = try alloc.alloc(u8, @max(experts[0].input.deviceByteLen(), experts[0].ids.deviceByteLen()));
                 defer alloc.free(trace_bytes);
@@ -304,7 +304,7 @@ fn score(io: std.Io, args: *std.process.Args.Iterator) !void {
                     }
                 }
             }
-            try dumpVisits(io, a, dir, &capture, "serving");
+            try dumpVisits(io, a, dir, &capture, "teacher-forced");
         };
         if (if (trace_layers) trace_dir else null) |dir| {
             out.replay_nll = try a.alloc(f32, ex.targets.len);
@@ -397,7 +397,7 @@ pub fn main(init: std.process.Init) !void {
     var limit: u32 = 2048;
     var eval_path: ?[]const u8 = null;
     var seed: u64 = 7;
-    var rate: f32 = 0.001;
+    var rate: f64 = 0.001;
     const Targets = enum { head, attention, all };
     var targets: Targets = .head;
     var save_state = false;
@@ -425,14 +425,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, flag, "--max-tokens")) {
             limit = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, flag, "--learning-rate")) {
-            rate = try std.fmt.parseFloat(f32, value);
+            rate = try std.fmt.parseFloat(f64, value);
         } else if (std.mem.eql(u8, flag, "--seed")) {
             seed = try std.fmt.parseInt(u64, value, 10);
         } else if (std.mem.eql(u8, flag, "--eval-dataset")) {
             eval_path = value;
         } else return error.InvalidArguments;
     }
-    if (rank == 0 or steps == 0 or steps > 16_777_216 or limit < 2 or !std.math.isFinite(rate) or rate <= 0) return error.InvalidArguments;
+    const device_rate: f32 = @floatCast(rate);
+    if (rank == 0 or steps == 0 or steps > 16_777_216 or limit < 2 or !std.math.isFinite(device_rate) or device_rate <= 0) return error.InvalidArguments;
     if (targets == .head and (save_state or checkpoint_every != 0 or resume_path != null or trace_dir != null)) return error.InvalidArguments;
     try requireFreshOutput(init.io, output);
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -478,7 +479,7 @@ pub fn main(init: std.process.Init) !void {
     defer pa.deinit();
     var pb = try Parameter.init(&provider, hb);
     defer pb.deinit();
-    var trainer: Trainer = .{ .provider = &provider, .head = head, .a = pa, .b = pb, .width = width, .vocab = vocab, .rank = rank, .cap = text.final_logit_softcapping, .lr = rate };
+    var trainer: Trainer = .{ .provider = &provider, .head = head, .a = pa, .b = pb, .width = width, .vocab = vocab, .rank = rank, .cap = text.final_logit_softcapping, .lr = device_rate };
     const training = batches[0..examples.len];
     const heldout = batches[examples.len..];
     const before = try evaluate(&trainer, training);
@@ -535,7 +536,7 @@ pub fn main(init: std.process.Init) !void {
         .steps = steps,
         .rank = rank,
         .seed = seed,
-        .learning_rate = rate,
+        .learning_rate = device_rate,
         .train_examples = training.len,
         .eval_examples = heldout.len,
         .train_nll_before = before,
@@ -647,6 +648,47 @@ test "Metal softcapped vocabulary LoRA loss and VJP span multiple SIMD reduction
             const expected = (@exp(cap * t) / sum - @as(f64, @floatFromInt(@intFromBool(col == target)))) * (1 - t * t) / rows;
             try std.testing.expectApproxEqAbs(expected, @as(f64, dx[row * width + col]), 1e-6);
         }
+    }
+}
+
+test "Metal softcapped vocabulary LoRA preserves the eager unpadded loss and target VJP" {
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try Provider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime.?;
+    const width = 200058;
+    const targets = [_]u32{ 5, 39319, width - 1 };
+    const rows = targets.len;
+    const values = try std.testing.allocator.alloc(f32, rows * width);
+    defer std.testing.allocator.free(values);
+    for (values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i * 37 % 129)) * 0.125 - 16;
+    for (targets, 0..) |target, row| values[row * width + target] = 26;
+    var source = try tensor(&provider, .f32, values.len);
+    defer source.deinit();
+    try source.uploadBytes(std.mem.sliceAsBytes(values));
+    var labels = try tensor(&provider, .i32, rows);
+    defer labels.deinit();
+    try labels.uploadBytes(std.mem.asBytes(&targets));
+    var gradient = try tensor(&provider, .f32, values.len);
+    defer gradient.deinit();
+    var losses = try tensor(&provider, .f32, rows);
+    defer losses.deinit();
+    {
+        try metal.beginFrame(runtime);
+        errdefer metal.cancelFrame(runtime) catch {};
+        try metal.softcappedSparseNllVjp(runtime, rows, width, 30, &source, &labels, &gradient, &losses);
+        try metal.submitFrame(runtime);
+    }
+    var nll: [rows]f32 = undefined;
+    try losses.downloadF32Into(&nll);
+    try gradient.downloadF32Into(values);
+    // Eager FP32 softcap and mean cross-entropy on M4 Pro. The final target
+    // exercises the incomplete tile in the unpadded readout.
+    const expected_nll = [_]u32{ 925106123, 925237194, 925368265 };
+    const expected_gradient = [_]i32{ -1243571868, -1243438055, -1243170432 };
+    for (targets, 0..) |target, row| {
+        try std.testing.expectEqual(expected_nll[row], @as(u32, @bitCast(nll[row])));
+        try std.testing.expectEqual(expected_gradient[row], @as(i32, @bitCast(values[row * width + target])));
     }
 }
 

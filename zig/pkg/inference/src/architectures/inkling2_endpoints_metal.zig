@@ -95,7 +95,7 @@ pub const Endpoints = struct {
 
     pub fn features(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, rows: u32, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor) !void {
         const mix: metal.ResidualMixBf16 = .{
-            .ordered_pair = self.adapter_numerics,
+            .ordered_reductions = self.adapter_numerics,
             .rows = rows,
             .width = self.width,
             .sources = sources,

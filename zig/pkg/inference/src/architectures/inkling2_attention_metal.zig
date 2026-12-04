@@ -155,6 +155,7 @@ pub const Layer = struct {
 
     pub fn normalizeHeads(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, position: u32, query: *const Tensor, relative: *const Tensor, output_query: *Tensor, output_relative: *Tensor) !void {
         var norm: metal.HeadNormBf16 = .{
+            .ordered = self.adapter_numerics,
             .rows = rows,
             .heads = text.num_attention_heads,
             .dim = text.head_dim,
@@ -245,8 +246,10 @@ pub const Layer = struct {
             .next_history = history.next_value,
         }, .{
             .channels = @as(u32, text.num_key_value_heads) * text.head_dim,
+            .ordered = self.adapter_numerics,
             .rows = rows,
             .valid_history = @min(3, start),
+            .output_divisor = if (self.adapter_numerics) (if (self.local) @sqrt(@as(f32, 5.0)) else 3.0) else 0,
             .output_scale = if (self.local) 1.0 / @sqrt(@as(f32, 5.0)) else 1.0 / 3.0,
             .clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
@@ -653,8 +656,8 @@ test "Inkling Metal attention weights drive local and global visits across commi
             try metal.beginFrame(runtime);
             errdefer metal.cancelFrame(runtime) catch {};
             try layer.encode(runtime, text, &append, .{ .query = &source, .key = &source, .value = &source }, binding.page_ids, binding.planes, binding.history, workspace.bind(layer.local), &output);
-            try state.convolveResidual(&append, 128, &residual_input, &residual_weight, binding.attention_residual, &residual_output);
-            try state.convolveResidual(&append, 128, &residual_input, &residual_weight, binding.expert_residual, &residual_output);
+            try state.convolveResidual(&append, 128, &residual_input, &residual_weight, binding.attention_residual, false, &residual_output);
+            try state.convolveResidual(&append, 128, &residual_input, &residual_weight, binding.expert_residual, false, &residual_output);
             try metal.submitFrame(runtime);
             try state.publish(&append);
             var next_history: [384]u16 = undefined;

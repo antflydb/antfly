@@ -13,7 +13,7 @@ const Example = @import("inkling2_examples.zig").Example;
 const writer = @import("safetensors_checkpoint.zig");
 const st = @import("../models/safetensors.zig");
 const a = std.heap.c_allocator;
-pub const Options = struct { rank: u32, steps: u32, rate: f32, seed: u64, include_head: bool, save_state: bool, checkpoint_every: u32, resume_path: ?[]const u8, trace_dir: ?[]const u8 = null };
+pub const Options = struct { rank: u32, steps: u32, rate: f64, seed: u64, include_head: bool, save_state: bool, checkpoint_every: u32, resume_path: ?[]const u8, trace_dir: ?[]const u8 = null };
 const modules = layout.adapter_count;
 const count = modules * 2;
 const Slot = struct { name: []const u8, shape: [2]usize, offset: usize, weight: Tensor, grad: Tensor };
@@ -152,21 +152,15 @@ const Model = struct {
         try sums.downloadF32Into(&norm);
         if (!std.math.isFinite(norm[0]) or norm[0] <= 0) return error.InvalidTrainingGradient;
         if (captured_gradient) |out| try g.downloadF32Into(out);
-        const step_f: f32 = @floatFromInt(step_number);
-        if (!try metal.decoderRuntimeTrainingAdamWF32(m.provider, m.flat.values, g, m.flat.m, m.flat.v, g.elemCount(), .{
-            .lr = m.opts.rate,
-            .beta1 = 0.9,
-            .beta2 = 0.999,
-            .eps = 1e-8,
-            .weight_decay = 0,
-            .grad_scale = 1,
-            .bias_correction1 = 1 - std.math.pow(f32, 0.9, step_f),
-            .bias_correction2 = 1 - std.math.pow(f32, 0.999, step_f),
-        })) return error.MetalAdamWUnavailable;
+        try metal.beginFrame(t.rt);
+        errdefer metal.cancelFrame(t.rt) catch {};
+        try t.adamStep(&m.flat.values, &m.flat.gradient, &m.flat.m, &m.flat.v, m.opts.rate, step_number);
+        try metal.submitFrame(t.rt);
+        try metal.waitFrame(t.rt);
         return loss;
     }
 };
-const training_version = "metal-paged-routed-lora-v8";
+const training_version = "metal-sequence-routed-lora-v9";
 
 fn metadata(dec: *const ck.Checkpoint, examples: []const Example, opts: Options) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});

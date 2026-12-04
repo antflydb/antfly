@@ -127,7 +127,7 @@ pub const Stack = struct {
     pub fn mixPartial(self: *const Stack, runtime: *metal.RawMetalDecodeRuntime, epsilon: f32, completed: usize, last: *const Tensor, previous: ?*const Tensor, query: *const Tensor, gamma: ?*const Tensor, output: *Tensor) !void {
         if (completed >= capacity) return error.InvalidInkling2Schedule;
         const mixer: metal.ResidualMixBf16 = .{
-            .ordered_pair = self.adapter_numerics,
+            .ordered_reductions = self.adapter_numerics,
             .rows = self.rows,
             .width = self.width,
             .sources = @intCast(completed + 1),
@@ -146,7 +146,7 @@ pub const Stack = struct {
 
     pub fn mixBank(self: *const Stack, runtime: *metal.RawMetalDecodeRuntime, epsilon: f32, query: *const Tensor, output: *Tensor) !void {
         if (self.saved_depth == null) return error.InvalidInkling2Schedule;
-        const mixer: metal.ResidualMixBf16 = .{ .ordered_pair = self.adapter_numerics, .rows = self.rows, .width = self.width, .sources = 2, .epsilon = epsilon };
+        const mixer: metal.ResidualMixBf16 = .{ .ordered_reductions = self.adapter_numerics, .rows = self.rows, .width = self.width, .sources = 2, .epsilon = epsilon };
         try mixer.encode(runtime, .{ .blocks = &self.blocks[self.prior_slots[0]], .last = &self.blocks[self.prior_slots[1]], .query = query }, output);
     }
 

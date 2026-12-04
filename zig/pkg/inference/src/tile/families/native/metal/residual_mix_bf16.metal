@@ -15,7 +15,7 @@
 
 // native-program:entry antfly_residual_mix_bf16
 struct ResidualMixBf16Params {
-    uint rows, width, sources, add_last, normalize, block_stride_rows, block_indices, ordered_pair;
+    uint rows, width, sources, add_last, normalize, block_stride_rows, block_indices, ordered_reductions;
     float epsilon, norm_epsilon;
 };
 
@@ -33,19 +33,37 @@ inline float antfly_residual_mix_reduce(float value, uint tid, threadgroup float
 
 // At hidden width 2304 the eager reference splits a mean-square reduction
 // over short contiguous segments, then reduces the segment sums by lane.
-inline float antfly_residual_mean_square_2304(threadgroup const float *values,
+template<bool square>
+inline float antfly_residual_row_sum_2304(threadgroup const float *values,
     uint rows, uint tid, threadgroup float *partials) {
     #pragma clang fp contract(off)
     #pragma clang fp reassociate(off)
+    const uint lane = tid % 32u;
+    // With at least 64 eight-row groups the whole reduction stays within
+    // one SIMD group per row. Each lane has eight independent accumulators.
+    if ((rows + 7u) / 8u >= 64u) {
+        float chains[8] = {};
+        for (uint i = lane * 8u; i < 2304u; i += 256u)
+            for (uint j = 0; j < 8u; ++j)
+                chains[j] += (square ? values[i + j] * values[i + j] : values[i + j]);
+        float sum = chains[0];
+        for (uint j = 1; j < 8u; ++j) sum += chains[j];
+        for (uint stride = 1; stride < 32u; stride *= 2u)
+            sum += simd_shuffle_down(sum, stride);
+        return simd_broadcast(sum, 0);
+    }
     const uint requested = clamp((8192u + rows - 1u) / rows, 2u, 36u);
     const uint segment_width = (2304u + requested - 1u) / requested;
     const uint segments = (2304u + segment_width - 1u) / segment_width;
-    const uint lane = tid % 32u;
     for (uint segment = tid / 32u; segment < segments; segment += 4u) {
         const uint end = min((segment + 1u) * segment_width, 2304u);
-        float sum = 0.0f;
-        for (uint i = segment * segment_width + lane; i < end; i += 32u)
-            sum += values[i] * values[i];
+        float chains[4] = {};
+        uint i = segment * segment_width + lane;
+        for (; i + 96u < end; i += 128u)
+            for (uint j = 0; j < 4u; ++j)
+                chains[j] += (square ? values[i + j * 32u] * values[i + j * 32u] : values[i + j * 32u]);
+        for (; i < end; i += 32u) chains[0] += (square ? values[i] * values[i] : values[i]);
+        float sum = (chains[0] + chains[1]) + (chains[2] + chains[3]);
         for (uint stride = 16u; stride; stride >>= 1u)
             sum += simd_shuffle_down(sum, stride);
         if (!lane) partials[segment] = sum;
@@ -57,7 +75,11 @@ inline float antfly_residual_mean_square_2304(threadgroup const float *values,
         sum += simd_shuffle_down(sum, stride);
     sum = simd_broadcast(sum, 0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return precise::divide(sum, 2304.0f);
+    return sum;
+}
+inline float antfly_residual_mean_square_2304(threadgroup const float *values,
+    uint rows, uint tid, threadgroup float *partials) {
+    return precise::divide(antfly_residual_row_sum_2304<true>(values, rows, tid, partials), 2304.0f);
 }
 // Each lane accumulates four adjacent normalized values with FMA before the
 // adjacent-pair tree. Scaling the query before the dot changes FP32 results.
@@ -76,27 +98,50 @@ inline float antfly_residual_query_2304(threadgroup const float *values,
         total += simd_shuffle_down(total, stride);
     return simd_broadcast(total, 0) * (1.0f / 48.0f);
 }
-inline void antfly_residual_pair_2304(device const bfloat *block, device const bfloat *last,
+// Combine an online softmax maximum and its sum of exponentials. Rescale
+// the lower maximum's sum before adding it, with separate FP32 rounding.
+inline float2 antfly_residual_softmax_join(float2 a, float2 b) {
+    #pragma clang fp contract(off)
+    if (a.y == 0.0f) return b;
+    if (b.y == 0.0f) return a;
+    const float2 high = a.x >= b.x ? a : b;
+    const float2 low = a.x >= b.x ? b : a;
+    return float2(high.x, high.y + low.y * precise::exp(low.x - high.x));
+}
+inline void antfly_residual_ordered_2304(device const bfloat *blocks, device const bfloat *last,
     device const bfloat *add, device const float *query, device const bfloat *gamma,
     device uchar *output, constant ResidualMixBf16Params &p, uint tid,
     threadgroup float *values, threadgroup float *partials) {
     #pragma clang fp contract(off)
     #pragma clang fp reassociate(off)
-    float inv[2], logits[2];
-    for (uint source = 0; source < 2u; ++source) {
+    float inv[8], logits[8], weight[8] = {};
+    const device bfloat *inputs[8];
+    float2 normalizers[4] = {};
+    for (uint source = 0; source < p.sources; ++source) {
+        const bool final = source + 1u == p.sources;
+        inputs[source] = final ? last : blocks + ulong((p.block_indices >> (4u * source)) & 15u) * p.block_stride_rows * p.width;
         for (uint i = tid; i < 2304u; i += 128u)
-            values[i] = source == 0u ? float(block[i]) : float(last[i]) + (p.add_last ? float(add[i]) : 0.0f);
+            values[i] = float(inputs[source][i]) + (final && p.add_last ? float(add[i]) : 0.0f);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        inv[source] = precise::divide(1.0f, precise::sqrt(antfly_residual_mean_square_2304(values, p.rows * 2u, tid, partials) + p.epsilon));
+        inv[source] = precise::divide(1.0f, precise::sqrt(antfly_residual_mean_square_2304(values, p.rows * p.sources, tid, partials) + p.epsilon));
         logits[source] = antfly_residual_query_2304(values, query, inv[source], tid);
+        normalizers[source % 4u] = antfly_residual_softmax_join(normalizers[source % 4u], float2(logits[source], 1.0f));
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    const float high = max(logits[0], logits[1]);
-    const float a = precise::exp(logits[0] - high), b = precise::exp(logits[1] - high);
-    const float reciprocal = precise::divide(1.0f, a + b);
-    const float wa = a * reciprocal, wb = b * reciprocal;
+    const float2 norm = antfly_residual_softmax_join(
+        antfly_residual_softmax_join(normalizers[0], normalizers[2]),
+        antfly_residual_softmax_join(normalizers[1], normalizers[3]));
+    const float reciprocal = precise::divide(1.0f, norm.y);
+    for (uint source = 0; source < p.sources; ++source)
+        weight[source] = precise::exp(logits[source] - norm.x) * reciprocal;
     for (uint i = tid; i < 2304u; i += 128u) {
-        const float mixed = (float(block[i]) * inv[0]) * wa + (values[i] * inv[1]) * wb;
+        float sums[4] = {};
+        for (uint source = 0; source < p.sources; ++source) {
+            const bool final = source + 1u == p.sources;
+            const float x = float(inputs[source][i]) + (final && p.add_last ? float(add[i]) : 0.0f);
+            sums[source % 4u] = fma(x * inv[source], weight[source], sums[source % 4u]);
+        }
+        const float mixed = (sums[0] + sums[2]) + (sums[1] + sums[3]);
         if (p.normalize) values[i] = mixed;
         else reinterpret_cast<device float *>(output)[i] = mixed;
     }
@@ -121,10 +166,8 @@ kernel void antfly_residual_mix_bf16(
     threadgroup float partial[4], scores[8], weights[8], mixed[4096];
     const ulong base = ulong(row) * p.width;
     threadgroup float segment_sums[36];
-    // The two-source short-sequence schedule has been qualified for Inkling Mini.
-    if (p.ordered_pair && p.width == 2304u && p.sources == 2u && p.rows <= 128u) {
-        const ulong block_base = ulong(p.block_indices & 15u) * p.block_stride_rows * p.width + base;
-        antfly_residual_pair_2304(blocks + block_base, last + base, p.add_last ? add + base : last + base,
+    if (p.ordered_reductions && p.width == 2304u && p.rows <= 128u) {
+        antfly_residual_ordered_2304(blocks + base, last + base, p.add_last ? add + base : last + base,
             query, gamma, output + base * (p.normalize ? 2u : 4u), p, tid, mixed, segment_sums);
         return;
     }
