@@ -15,3 +15,7 @@ The Zig sampler consumed the real first-pass logits across all 256 positions and
 ## Performance gates
 
 For both CUDA and Metal, compare text, image and video separately against a verified same-model llama.cpp implementation with matching vision weights, preprocessing, canvas and sampler settings. Measure prompt and media encoding, first committed text, short and long end-to-end latency, committed throughput and peak memory. Record each engine's refinement-pass count and output quality. A missing model or modality implementation in the comparator leaves the corresponding speed gate open.
+
+## CUDA comparator check
+
+The pinned fork's evaluation executable ran on Glowworm with all layers offloaded and the exact prompt and initial canvas from the Transformers receipt. Across 256 positions, Q4_0 matched 11 reference argmax IDs in the unified graph and six with separate prompt prefill and canvas decoding. The corresponding BF16 GGUF controls matched 169 and 159. The mean absolute error over all logits was 6.173 and 6.735 for Q4_0, versus 2.023 and 1.167 for BF16. These results leave the comparator and quantization quality gates open. The native sampler's agreement on supplied reference logits does not cover this decoder-forward discrepancy.
