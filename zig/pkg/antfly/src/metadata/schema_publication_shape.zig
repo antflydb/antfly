@@ -49,6 +49,11 @@ pub fn requireSchemaDelta(alloc: std.mem.Allocator, before: []const u8, after: [
     if (!equalExcept(left.value, right.value, allowed)) return error.InvalidGenerationPublication;
 }
 
+fn sameField(left: Value, right: Value, name: []const u8) bool {
+    const expected = left.object.get(name) orelse return !right.object.contains(name);
+    return equal(expected, right.object.get(name) orelse return false, 0);
+}
+
 /// FK publication may also introduce one nullable column whose historical
 /// value is NULL. Everything else remains exact: no defaults, generated
 /// expressions, changed old columns, required fields or unrelated constraints.
@@ -58,6 +63,23 @@ pub fn requireForeignKeySchemaDelta(alloc: std.mem.Allocator, before: []const u8
     defer left.deinit();
     var right = try std.json.parseFromSlice(Value, alloc, after, .{});
     defer right.deinit();
+    if (left.value != .object or right.value != .object) return error.InvalidGenerationPublication;
+    const lineage = "x-antfly-column-lineage";
+    const births = "x-antfly-index-lifetimes";
+    if (!sameField(left.value, right.value, lineage) or !sameField(left.value, right.value, births)) {
+        // A successor may carry new continuity stamps. Verify them against the
+        // predecessor before comparing the user-visible schema fields. Older
+        // plans which preserve the original bytes take the ordinary path.
+        const schema_records = @import("../api/tables.zig");
+        const normalized = try schema_records.normalizeSchemaWithPredecessor(alloc, after, @intCast(try version(right.value)), before);
+        defer alloc.free(normalized);
+        var expected = try std.json.parseFromSlice(Value, alloc, normalized, .{});
+        defer expected.deinit();
+        if (!sameField(expected.value, right.value, lineage) or !sameField(expected.value, right.value, births))
+            return error.InvalidGenerationPublication;
+        schema_records.removeBindingHistory(&left.value.object);
+        schema_records.removeBindingHistory(&right.value.object);
+    }
     const old = left.value;
     const new = right.value;
     if (equalExcept(old, new, &.{ "version", "foreign_keys" })) return;
@@ -119,6 +141,12 @@ const fk_column_after =
 test "system catalog FK column publication rejects unrelated edits and non-NULL historical values" {
     const a = std.testing.allocator;
     try requireForeignKeySchemaDelta(a, fk_column_before, fk_column_after);
+    const stamped = try std.mem.replaceOwned(u8, a, fk_column_after, "\"version\":2", "\"version\":2,\"x-antfly-column-lineage\":{\"version\":2,\"start\":1}");
+    defer a.free(stamped);
+    try requireForeignKeySchemaDelta(a, fk_column_before, stamped);
+    const forged = try std.mem.replaceOwned(u8, a, stamped, "\"start\":1", "\"start\":0");
+    defer a.free(forged);
+    try std.testing.expectError(error.InvalidGenerationPublication, requireForeignKeySchemaDelta(a, fk_column_before, forged));
     const Probe = struct { from: []const u8, to: []const u8 };
     for ([_]Probe{
         .{ .from = "\"nullable\":true", .to = "\"nullable\":false" },

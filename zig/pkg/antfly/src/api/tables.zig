@@ -4586,7 +4586,7 @@ test "SQL index DDL birth survives compatible updates and resets after removal o
     try std.testing.expectEqual(@as(u32, 7), try indexBirthVersion(a, recreated, "ix"));
 }
 
-fn normalizeSchemaWithPredecessor(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8) ![]u8 {
+pub fn normalizeSchemaWithPredecessor(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8) ![]u8 {
     return normalizeSchemaRecord(alloc, schema_json, version, predecessor, .lineage_v1);
 }
 
