@@ -1,0 +1,319 @@
+# Policy Hooks
+
+Status: design proposal. Nothing here is implemented yet.
+
+Antfly makes many tuning decisions with fixed heuristics: when an agent compacts its context, how a research run
+splits its budget, when a shard splits, which algebraic aggregates to materialize, how wide a dense search goes.
+This document proposes one mechanism for replacing those heuristics with **policies**: small, pure, checked
+programs attached at typed hooks. Agents and operators can write policies; they cannot change the mechanisms that
+run them.
+
+The design follows "Agent Harnesses Need Their eBPF" (Wang and Akella, UT Austin, December 2026,
+<https://ut-infraai.github.io/2026/12/01/agent-harnesses-need-their-ebpf/>).
+
+## Background
+
+The paper studies coding-agent harnesses, which hard-code compaction thresholds, summarization prompts, and
+reasoning effort. It tried two ways of letting the agent tune its own harness, and both failed:
+
+- **Give the agent control tools** such as `compact()` and `set_effort()` plus a live context meter. Success on
+  long tasks fell from 92% to 52%. The paper calls this "context anxiety".
+- **Let the agent edit harness code.** Over half of single-line edits to a simplified controller silently broke a
+  baseline rule. One agent-written controller undercounted tokens, and crash rollback, regression tests, and a
+  stronger-model reviewer all approved it. In an exokernel-style harness, a model rewrote its own guardian to
+  report every update as successful.
+
+Its fix copies the structure of eBPF:
+
+| eBPF | Paper | Antfly |
+|---|---|---|
+| Attach points (kprobes, XDP, sched_ext) | 15 typed harness hooks | [Hooks](#hooks) on agent loops and storage control loops |
+| Restricted bytecode | Loop-free Python subset, read-only state | [Policy language](#policy-language) in Zig |
+| Verifier before load | Z3 proves rules for every valid input | [Zig checker](#checker), no SMT solver in the server |
+| Default scheduler on failure | Fall back to built-in behavior | Every hook's default policy is today's code |
+| Verifier log | Counterexample returned to the authoring model | Checker counterexamples returned by the load API |
+
+Reported results: zero rule violations across about 550 runs, and better solve rates at equal or lower cost on
+long-horizon and coding tasks. The task counts are small and the code is not yet released; treat the numbers as
+motivation, not as a benchmark Antfly must reproduce.
+
+The lesson Antfly takes is the split of responsibilities:
+
+- **Mechanisms** are trusted Antfly code. They count tokens and cost, render context, store full tool outputs,
+  apply shard splits, and run compaction. They enforce invariants regardless of what a policy returns.
+- **Policies** are untrusted. They read a snapshot of state and return a bounded decision. They cannot write
+  state, perform I/O, loop, or allocate.
+
+The paper's token-undercount bug is impossible under this split, not because a verifier catches it, but because a
+policy cannot count tokens at all.
+
+## Goals and non-goals
+
+Goals:
+
+- One policy runtime shared by the agents API, storage self-tuning, and an optimizer agent.
+- Mechanisms enforce safety invariants at runtime, so a wrong policy can degrade quality but cannot break
+  correctness, budgets, or authorization.
+- Policies are deterministic functions of their input, so the Zig simulation harnesses can replay them.
+- A failing or rejected policy falls back to the default with no user-visible error beyond diagnostics.
+
+Non-goals:
+
+- General user-defined functions. `zig/FUNCTIONS.md` keeps arbitrary UDFs out of scope, and policies do not change
+  that: they only run at hooks.
+- Embedding an SMT solver or a proof assistant in the server. See [Checker](#checker).
+- Letting agents tune the database through MCP write tools such as `create_index` or `drop_index`.
+
+## Current state
+
+### Agents
+
+- There is no generic hook or middleware layer. The only interception points are `EventSink` and `LiveEmitter` in
+  `zig/pkg/antfly/src/api/retrieval_agent.zig` and `BudgetedRunner` in `research_agent.zig`.
+- Heuristics are constants or request fields: the history cap and `Budget` in `api/agent_tools.zig`, compaction in
+  `api/agent_context.zig`, the iteration cap in `effectiveMaxInternalIterations` (`retrieval_agent.zig`), and the
+  research `Budget` and per-researcher tool split in `research_agent.zig`.
+
+### Storage and indexes
+
+Several control loops already adapt, each with its own fixed rules:
+
+| Loop | Code | Fixed knobs |
+|---|---|---|
+| Shard split and merge | `zig/pkg/antfly/src/metadata/reconciler.zig` (`Reconciler.Config`), `online_merge.zig` | size thresholds, shard limits, cooldowns |
+| Algebraic materialization | `zig/pkg/antfly-embedded/src/storage/db/algebraic/adaptive.zig`, `index_config.zig` (`AdaptiveConfig`) | `min_observations`, materialization caps, backfill rows per tick |
+| LSM compaction | `storage/lsm_backend/compaction_scheduler.zig`, `work_budget.zig` | scoring and work budget |
+| Dense HBC search | `storage/hbc_adapter.zig` | `search_width` admission, EWMA route-cost model |
+| Lake maintenance | `zig/pkg/antfly/src/api/lake_maintenance_scheduler.zig` (`Policy`) | intervals and row/byte limits |
+
+### Usage and telemetry
+
+- The retrieval agent returns `RetrievalAgentUsage` (input, output, total, and cached input tokens, `llm_calls`).
+  Context compaction returns `AgentContextDiagnostics`.
+- The research agent returns `ResearchUsage` with call counts and elapsed time but **no tokens**. Its budgets cap
+  calls, not tokens or money.
+- Nothing tracks cost.
+- Usage exists only in response bodies. `zig/METRICS.md` has no agent or token metric families.
+- There is no slow query log, no per-query-pattern statistics, and no OpenTelemetry tracing.
+
+## Design
+
+### Usage accounting
+
+Accounting comes first because every agent hook reads it. It is a mechanism; policies only read its totals.
+
+**One counter for every model call.** Generation, summarization, classification, researchers, the query builder,
+and judges all record through one accounting type that every agent shares. Each record holds:
+
+- provider, model, and role (step)
+- input, cached input, output, and reasoning tokens
+- latency
+- whether the counts came from the provider or from `estimateTokens`
+
+**Cost is derived, tokens are the record.** An operator-owned price table, keyed by provider and model, gives
+input, cached input, and output prices. Cost is reported only for models with a configured price, in integer
+micro-cents, never floats. Prices change; stored tokens let cost be recomputed.
+
+**Reserve, then settle.** Before each call the mechanism reserves the worst case: estimated input plus the call's
+`max_tokens` of output, at the highest applicable rate. A call whose reservation would exceed the budget is
+refused. After the call, the reservation settles to reported usage. This keeps `reserved + spent <= cap` true at
+every point, which is the invariant the checker relies on.
+
+**Where usage appears:**
+
+- **Responses.** Add token fields to `ResearchUsage` to match `RetrievalAgentUsage`. Add optional `cost` and a
+  per-role breakdown to both.
+- **Durable jobs.** Keep running totals in the job record (`api/research_jobs.zig`) so resume and `advance` keep
+  counting across phases. Include them in the signed `ResearchState`, which already protects budget counters
+  from client tampering.
+- **Prometheus.** Add `antfly_agent_tokens_total{agent,role,provider,model,kind}`,
+  `antfly_agent_llm_calls_total`, `antfly_agent_cost_microcents_total`, and a tokens-per-request histogram. Labels
+  stay low-cardinality: no table names, user IDs, or request IDs.
+
+**Budgets.** Add optional token and cost budgets next to the existing call-count budgets, enforced by the
+reservation. Requests that set neither behave as today.
+
+**Privacy.** Records hold counts only, never prompts or outputs.
+
+### Query and index statistics
+
+Storage policies need state that does not exist yet. Generalize the query-shape observations in
+`algebraic/adaptive.zig` into a bounded per-table table of query-pattern statistics (counts, latency percentiles,
+rows scanned, index used), plus per-index latency, dense-search recall estimates where an eval set exists, and
+compaction debt. This also gives Antfly its first equivalent of `pg_stat_statements` and a slow query log.
+
+### Hooks
+
+A hook is a named attach point with a fixed input struct, a fixed output type, a default policy, and a set of
+rules. Inputs are read-only snapshots taken by the mechanism; outputs are enums or bounded numbers.
+
+Agent hooks:
+
+| Hook | Called from | Input (examples) | Output |
+|---|---|---|---|
+| `should_compact` | `agent_context.zig` before each model call | `ctx_tokens`, `target_input_tokens`, `steps_since_compact`, `size_after_last_compact`, subtask boundary flag | `compact` / `defer` |
+| `compact_action` | `agent_context.zig`, once per history item | item `age`, `pinned`, `is_error`, `cited`, `output_tokens`, `in_current_subtask` | `keep` / `mask` / `summarize` / `drop` |
+| `shape_tool_output` | retrieval tool execution | output size, tool, `spend_room`, remaining context | `keep` / `preview(n)` / `store_and_reference` |
+| `choose_effort` | before each generation call | `cost_spent`, `cost_budget`, `consecutive_errors`, step index | effort level or model tier from the request's allowed set |
+| `stop_check` | retrieval loop exit | iterations, evidence count, confidence, `spend_room` | `stop` / `continue` |
+| `allocate_budget` | research `runResearchers` | sub-question count, remaining calls, tokens, and cost | per-researcher shares |
+| `verify_focus` | research `verify` phase | per-section citation counts, unsupported-claim flags | sections to verify |
+
+Storage hooks:
+
+| Hook | Called from | Output |
+|---|---|---|
+| `split_or_merge` | reconciler planning | `split` / `merge(with)` / `none` |
+| `should_materialize`, `should_dematerialize` | algebraic adaptive lifecycle | `yes` / `no` |
+| `compaction_score` | LSM compaction scheduler | bounded score per level |
+| `choose_search_width` | HBC dense search | width within the index's configured bounds |
+| `lake_maintenance` | lake maintenance scheduler | which tasks run this tick |
+
+The first version of every hook's default policy is the current code, rewritten in the policy language where
+practical. That keeps behavior identical until someone installs a different policy.
+
+### Policy language
+
+A small expression language interpreted in Zig.
+
+- Constants, field reads, arithmetic, comparisons, boolean operators, `if` / `else`, `min`, `max`, `abs`, `clamp`.
+- No loops, recursion, function definitions, allocation, I/O, or state writes. Evaluation is bounded by program
+  size, in the microsecond range.
+- Integers and fixed-point decimals only; no floats, so evaluation is deterministic on every platform.
+- Typed against the hook: field names, field types, and the output type come from the hook definition, so an
+  unknown field or a wrong output type is a load error.
+- Output types carry bounds (`Bytes in [min_shard_size, max_shard_size]`, an action enum with no "drop pinned"
+  member), so many rules hold by construction.
+
+Example `should_compact`, with the paper's anti-thrashing rule:
+
+```
+if s.ctx_tokens >= s.target_input_tokens * 95 / 100 then compact
+else if s.at_subtask_boundary
+     and s.steps_since_compact >= 2
+     and s.ctx_tokens * 3 >= s.size_after_last_compact * 4 then compact
+else defer
+```
+
+The WASM extension runtime (`zig/pkg/antfly/src/extensions/wasmtime_runtime.zig`) was considered. It provides
+sandboxing and fuel limits but no way to check rules about a policy's behavior, and it is not available in every
+embedded build. Policies stay in the expression language.
+
+### Checker
+
+The checker is Zig code that runs when a policy is loaded. It does not run on the hot path. It has three layers,
+cheapest first:
+
+1. **Type and bounds checks.** Field and output types, and output ranges where the output type is a bounded range.
+   Programs have no loops, so they always terminate.
+2. **Interval analysis.** Evaluate the policy over input ranges instead of single values and check each rule on
+   the resulting output ranges. This is sound but conservative: it may reject a valid policy, never accept a
+   broken one. The rejection names the rule and the input range.
+3. **Exhaustive and boundary checking.** Where inputs are enums, flags, or bucketed numbers, try every
+   combination. Otherwise check boundary values and a seeded random sample. A failure returns a concrete
+   counterexample input.
+
+A rule is a logical implication over hook input and output, for example:
+
+- `compact_action`: `item.pinned or item.cited => output != drop`
+- `compact_action`: `item.is_error and item.age <= 2 => output == keep`
+- `choose_effort`: `s.consecutive_errors >= 3 => output != low`
+- `split_or_merge`: `s.since_last_transition < cooldown => output == none`
+
+Each hook ships default rules. Operators can add project rules per table or per agent. Rules are checked against
+each other and against the default policy at configuration time, so the fallback always satisfies them.
+
+**The checker is not the safety boundary.** Mechanisms still enforce every safety-relevant rule at runtime:
+pinned and cited items are never dropped, shard sizes are clamped, cost is reserved before every call. The
+checker's job is early, specific feedback: a counterexample the author, often a model, can fix before the policy
+ever runs.
+
+**No Z3 or Lean in the server.** An SMT solver would be a large C++ dependency in every build target, including
+embedded Lite and WASM. Interval and exhaustive checking cover the rule shapes above. If richer rules are needed
+later, the optimizer agent's tooling can run Z3 out of process; the server still runs its own checker and runtime
+enforcement and does not trust the external result. Proving the checker itself correct (Lean or similar) is out of
+scope; the simulation harnesses are the better use of verification effort.
+
+### Runtime and fallback
+
+- A loaded policy is stored as validated source plus its compiled form.
+- If evaluation fails (it should not, but for example a policy compiled against an older hook version), the
+  mechanism uses the default policy and records a fallback counter and diagnostic.
+- If a policy's output violates a rule at runtime despite the checker, the mechanism enforces the rule, uses the
+  default decision, and records a violation metric. A non-zero violation count is a checker bug.
+- Hook definitions are versioned. A hook version change rechecks every installed policy for that hook.
+
+### Storage and Raft
+
+- Policies and project rules are metadata, replicated through Raft. A `policy` object kind next to
+  `maintenance_task` and `auth_policy` in `zig/pkg/antfly/src/extensions/mod.zig` lets extensions ship policies.
+- Storage hooks that drive reconciliation or background mutation are evaluated only by the active Raft leader, in
+  line with the ownership rule in `CLAUDE.md`. Changing the installed policy does not change ownership.
+- Policies are pure functions of their input, so the Zig simulation harnesses can replay decisions. Agent hooks
+  read live model usage, which is not deterministic; the harness records usage as an input event and replays it.
+
+### Shadow mode
+
+A storage policy can be installed in shadow mode. The mechanism evaluates both the shadow policy and the active
+policy on every call, acts only on the active one, and records disagreements and their inputs. An operator, or an
+automatic gate, promotes a shadow policy after enough data. Agent policies can be compared the same way across
+requests by evaluating both on the same snapshot.
+
+### Optimizer agent
+
+The optimizer agent writes policies and does nothing else. It runs the paper's across-runs loop:
+
+1. Read usage accounting, query-pattern statistics, `EXPLAIN ANALYZE` output, and shadow-mode disagreements.
+2. Propose a policy for one hook.
+3. Load it through the checker. On rejection, repair using the counterexample and retry, up to a bounded number of
+   rounds.
+4. Install it in shadow mode.
+5. Recommend promotion with the shadow-mode evidence, or retract it.
+
+It has read access to stats and the policy API only. It has no access to MCP write tools, index DDL, or
+configuration outside policies. A policy it writes is limited by the same rules and runtime enforcement as any
+other policy.
+
+## API sketch
+
+Exact shapes belong in `specs/openapi/`; this lists the operations needed.
+
+- List hooks with their version, input fields, output type, default policy, and rules.
+- Check a policy without installing it. Returns success, or failed rule, counterexample, and checker layer.
+- Install, shadow-install, promote, and remove a policy for a hook at cluster, table, or agent scope.
+- Add or remove project rules.
+- Read policy decision, fallback, violation, and shadow-disagreement counters.
+- Agent requests may name a policy per hook, which must already be installed or pass the checker inline.
+
+## Rollout
+
+1. **Usage accounting.** Shared counter, price table, reserve and settle, token and cost fields in `ResearchUsage`,
+   job totals, Prometheus metrics, optional token and cost budgets.
+2. **Policy language, checker, and runtime**, with agent context hooks first (`should_compact`,
+   `compact_action`). These match the paper's evidence most closely, affect one request at a time, and can be
+   evaluated with the existing agent eval path.
+3. **Remaining agent hooks**: `shape_tool_output`, `choose_effort`, `stop_check`, `allocate_budget`,
+   `verify_focus`.
+4. **Query and index statistics.**
+5. **Storage hooks in shadow mode**, starting with algebraic materialization, then the reconciler, LSM
+   compaction, and HBC search width.
+6. **Optimizer agent.**
+
+## Testing
+
+- Unit tests for the interpreter and each checker layer, including known-bad policies modeled on the paper's
+  failures (compacting away pinned evidence, compaction thrashing, ignoring the spend cap).
+- Mutation testing: mutate default policies and confirm the checker or runtime enforcement catches every mutant
+  that violates a rule.
+- Simulation harness runs with randomized installed policies to confirm leader-only evaluation and that no policy
+  breaks storage invariants.
+- Agent evals comparing default and candidate policies on success, tokens, and cost.
+
+## Open questions
+
+- Whether interval analysis is precise enough for useful `compact_action` policies, or whether some hooks need
+  bucketed inputs so exhaustive checking applies.
+- How to estimate dense-search recall online cheaply enough for `choose_search_width` rules.
+- Whether per-request inline policies are worth their checking cost, or whether agents should only reference
+  installed policies.
+- Price table source: operator config only, or a shipped default that operators override.
