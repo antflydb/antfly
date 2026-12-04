@@ -1,0 +1,15 @@
+pair,order,engine,prefill_ms,decode_ms,process_s,matched_native_ids,native_token_sha256,captures,replays,persistent_replays,exclusive_samples
+1,1,antfly,5149,7151,15.614639,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,1,508,507,64
+1,2,llama.cpp,1213.18,7205.52,11.457808,,,,,,47
+2,1,llama.cpp,1222.94,7218.04,11.780214,,,,,,48
+2,2,antfly,5109,7139,15.511569,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,1,508,507,63
+3,1,antfly,5116,7144,15.548033,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,1,508,507,64
+3,2,llama.cpp,1208.97,7209.01,11.505127,,,,,,47
+4,1,llama.cpp,1215.06,7228.17,11.789053,,,,,,49
+4,2,antfly,5137,7146,15.530620,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,1,508,507,64
+5,1,antfly,5132,7144,15.521352,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,1,508,507,63
+5,2,llama.cpp,1215.47,7232.04,11.793656,,,,,,49
+6,1,llama.cpp,1220.96,7236.93,11.818093,,,,,,48
+6,2,antfly,5114,7142,15.528396,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,1,508,507,65
+7,1,antfly,5138,7166,15.533342,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,1,508,507,64
+7,2,llama.cpp,1213.0,7223.47,11.842346,,,,,,49

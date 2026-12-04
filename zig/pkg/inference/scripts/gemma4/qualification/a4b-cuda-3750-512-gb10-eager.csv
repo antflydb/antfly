@@ -1,0 +1,7 @@
+pair,order,engine,prefill_ms,decode_ms,process_s,native_token_sha256,captures,exclusive_samples
+1,1,antfly-eager,5122,10814,19.151634,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,0,81
+1,2,llama.cpp,1211.16,7229.05,11.839815,,,48
+2,1,llama.cpp,1218.5,7238.26,11.810102,,,49
+2,2,antfly-eager,5132,10821,19.332153,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,0,81
+3,1,antfly-eager,5098,10843,19.239925,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,0,81
+3,2,llama.cpp,1212.82,7221.66,11.464593,,,47
