@@ -3437,6 +3437,44 @@ test "pgwire transaction pool retains extended cycles and transfers after commit
     try std.testing.expectEqual(@as(u16, 0), listener.stats().in_use);
 }
 
+test "pgwire slot owner disconnect hands off while idle cleanup capacity is occupied" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_transactions = 1,
+    });
+    defer listener.deinit();
+    const owner = try listener.address().connect(io, .{ .mode = .stream });
+    defer owner.close(io);
+    const peer = try listener.address().connect(io, .{ .mode = .stream });
+    defer peer.close(io);
+    var owner_buffer: [1024]u8 = undefined;
+    var peer_buffer: [1024]u8 = undefined;
+    var owner_reader = owner.reader(io, &owner_buffer);
+    var peer_reader = peer.reader(io, &peer_buffer);
+    var ow = owner.writer(io, &.{});
+    var pw = peer.writer(io, &.{});
+    _ = try clientStartup(owner, &owner_reader.interface);
+    _ = try clientStartup(peer, &peer_reader.interface);
+    try frame(&ow.interface, 'Q', "BEGIN\x00");
+    try ow.interface.flush();
+    try expectPoolReady(&owner_reader.interface, 'T', null);
+    try frame(&pw.interface, 'Q', "BEGIN\x00");
+    try pw.interface.flush();
+    try waitForPoolWaiter(listener);
+
+    // Reserve the only idle cleanup permit until the waiting client has
+    // received the slot. The owner's disconnect must bypass this queue.
+    try listener.state.?.idle_cleanup.wait(io);
+    defer listener.state.?.idle_cleanup.post(io);
+    try frame(&ow.interface, 'X', "");
+    try ow.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'T', null);
+}
+
 test "pgwire separate cancel authenticates secret and works at connection capacity" {
     const server = @import("server.zig");
     var entered: std.Io.Event = .unset;

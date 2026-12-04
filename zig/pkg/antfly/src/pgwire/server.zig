@@ -120,6 +120,7 @@ const State = struct {
     config: Config,
     listener: std.Io.net.Server,
     pool: Pool,
+    idle_cleanup: std.Io.Semaphore,
     deadlines: deadlines.Queue = .{},
     tasks: std.Io.Group = .init,
     active: std.atomic.Value(u32) = .init(0),
@@ -226,11 +227,18 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         if (!config.allow_insecure_non_loopback and !isLoopback(address)) return error.PgwireRequiresProtectedTransport;
         break :tcp try address.listen(config.io, .{ .reuse_address = true });
     };
-    self.* = .{ .alloc = alloc, .config = config, .listener = listener, .pool = .{
-        .capacity = @min(config.max_connections, config.max_transactions),
-        .max_waiters = config.max_transaction_waiters,
-        .wait_timeout_ms = config.transaction_wait_timeout_ms,
-    } };
+    const capacity = @min(config.max_connections, config.max_transactions);
+    self.* = .{
+        .alloc = alloc,
+        .config = config,
+        .listener = listener,
+        .pool = .{
+            .capacity = capacity,
+            .max_waiters = config.max_transaction_waiters,
+            .wait_timeout_ms = config.transaction_wait_timeout_ms,
+        },
+        .idle_cleanup = .{ .permits = capacity },
+    };
     errdefer self.listener.deinit(config.io);
     try self.tasks.concurrent(config.io, deadlines.Queue.run, .{ &self.deadlines, config.io });
     errdefer self.tasks.cancel(config.io);
@@ -279,7 +287,16 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         const renewable = if (session.identity) |identity| identity.renewable else false;
         var completion: @import("completion.zig").Completion = .{};
         session.completion_destination = &completion;
-        session.deinit();
+        // Disconnecting a previously active SQL session can issue durable
+        // catalog writes even between transactions. Bound that work when a
+        // whole application pool closes together. Slot owners already count
+        // against transaction capacity and must be able to roll back promptly.
+        {
+            const idle_cleanup = session.identity != null and !session.slot.held;
+            if (idle_cleanup) state.idle_cleanup.waitUncancelable(io);
+            defer if (idle_cleanup) state.idle_cleanup.post(io);
+            session.deinit();
+        }
         defer completion.deinit(session.alloc);
         if (renewable and session.source.vtable.completion_safe != null) {
             const encoded = completion.encode(state.alloc) catch null;

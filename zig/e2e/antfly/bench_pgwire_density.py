@@ -161,6 +161,7 @@ def main():
     except Exception as exc:
         report["error"] = str(exc)
         report["server_exit_code"] = server.proc.poll()
+        print(server.debug_logs(), file=sys.stderr)
         raise
     finally:
         print(json.dumps(report, indent=2))
