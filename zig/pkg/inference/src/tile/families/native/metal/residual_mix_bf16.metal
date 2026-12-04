@@ -17,6 +17,7 @@
 struct ResidualMixBf16Params {
     uint rows, width, sources, add_last, normalize, block_stride_rows, block_indices, ordered_reductions;
     float epsilon, norm_epsilon;
+    uint query_count;
 };
 
 inline float antfly_residual_mix_reduce(float value, uint tid, threadgroup float *partial) {
@@ -160,10 +161,13 @@ kernel void antfly_residual_mix_bf16(
     device const bfloat *gamma [[buffer(4)]],
     device uchar *output [[buffer(5)]],
     constant ResidualMixBf16Params &p [[buffer(6)]],
-    uint row [[threadgroup_position_in_grid]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float partial[4], scores[8], weights[8], mixed[4096];
+    const uint row = group.x;
+    query += ulong(group.y) * p.width;
+    output += ulong(group.y) * p.rows * p.width * (p.normalize ? 2u : 4u);
     const ulong base = ulong(row) * p.width;
     threadgroup float segment_sums[36];
     if (p.ordered_reductions && p.width == 2304u && p.rows <= 128u) {

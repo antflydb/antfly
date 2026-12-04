@@ -20,6 +20,7 @@ const metal = @import("../backends/metal_runtime.zig");
 const Tensor = @import("../backends/metal_tensor.zig").MetalTensor;
 
 pub const Controller = struct {
+    prefer_matrix: bool = false,
     down: Tensor,
     gates: Tensor,
     width: u32,
@@ -66,7 +67,7 @@ pub const Controller = struct {
         scratch: metal.GatedResidualBf16.Workspace,
         output: *Tensor,
     ) !void {
-        const controller: metal.GatedResidualBf16 = .{ .ordered_reductions = ordered, .rows = rows, .width = self.width, .rank = self.rank, .epsilon = epsilon };
+        const controller: metal.GatedResidualBf16 = .{ .prefer_matrix = self.prefer_matrix, .ordered_reductions = ordered, .rows = rows, .width = self.width, .rank = self.rank, .epsilon = epsilon };
         try controller.encode(runtime, destination, message, .{ .down = &self.down, .gates = &self.gates, .gamma = gamma }, scratch, output);
     }
 };

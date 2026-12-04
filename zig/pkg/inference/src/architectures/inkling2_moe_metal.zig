@@ -101,6 +101,7 @@ pub fn geometryForShape(text: checkpoint.TextConfig, format: checkpoint.ExpertFo
 }
 
 pub const Layer = struct {
+    tuned_packed: bool = false,
     adapter_numerics: bool = false,
     router_weight: Tensor,
     router_bias: Tensor,
@@ -151,7 +152,9 @@ pub const Layer = struct {
     }
 
     pub fn geometry(self: *const Layer, text: checkpoint.TextConfig, rows: u32) Ffn {
-        return geometryForShape(text, self.format, rows, self.adapter_numerics);
+        var ffn = geometryForShape(text, self.format, rows, self.adapter_numerics);
+        ffn.tuned_packed = self.tuned_packed and !self.adapter_numerics;
+        return ffn;
     }
 
     pub fn encode(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, logical_rows: u32, input: *const Tensor, logits: *Tensor, scratch: Ffn.Workspace, output: *Tensor) !void {

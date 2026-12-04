@@ -90,11 +90,12 @@ kernel void antfly_gated_residual_rms_f32_to_bf16(
     for (uint i = tid; i < p.width; i += 128u) {
         const float value = antfly_gated_residual(destination[base + i], message[base + i],
             gates[2u * base + i], gates[2u * base + p.width + i]);
+        if (p.width == 2304u) row_values[i] = value;
         square = fma(value, value, square);
     }
     const float norm = rsqrt(antfly_residual_mix_reduce(square, tid, partial) / float(p.width) + p.epsilon);
     for (uint i = tid; i < p.width; i += 128u) {
-        const float value = antfly_gated_residual(destination[base + i], message[base + i],
+        const float value = p.width == 2304u ? row_values[i] : antfly_gated_residual(destination[base + i], message[base + i],
             gates[2u * base + i], gates[2u * base + p.width + i]);
         output[base + i] = bfloat((value * norm) * float(gamma[i]));
     }

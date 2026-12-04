@@ -26,6 +26,7 @@ const value_weights = [_]Weight{ .v, .v_dynamic };
 const dynamic_projection_weights = layout.query_weights ++ key_weights ++ value_weights;
 
 pub const Layer = struct {
+    prefer_matrix: bool = false,
     local: bool,
     projections: Tensor,
     adapter_numerics: bool = false,
@@ -52,29 +53,49 @@ pub const Layer = struct {
         const hidden: usize = text.hidden_size;
         const keys: []const Weight = if (local) &layout.projection_weights else &dynamic_projection_weights;
         const elements = try std.math.mul(usize, hidden, layout.projectionSize(text, keys));
-        var result: Layer = .{ .local = local, .projections = try allocate(a, runtime, elements) };
+        const q8_0 = if (@TypeOf(source) == *const GgufModel) check: {
+            for (keys) |key| if ((try source.attentionView(layer, key)).conversion != .q8_to_bf16) break :check false;
+            break :check true;
+        } else false;
+        var result: Layer = .{ .local = local, .projections = try allocateProjection(a, runtime, elements, q8_0) };
         errdefer result.deinit();
         var offset: usize = 0;
         for (keys) |key| {
             const count = hidden * layout.projectionWidth(text, key);
-            const bytes = count * 2;
-            var destination = try result.projections.retainedView(offset, bytes, &.{@intCast(count)});
+            const bytes = projectionBytes(count, q8_0);
+            var destination = try result.projections.retainedView(offset, bytes, &.{@intCast(if (q8_0) bytes else count)});
             errdefer destination.deinit();
-            try destination.uploadBytes(try payload(source, scratch.allocator(), layer, key, local));
+            try destination.uploadBytes(if (@TypeOf(source) == *const GgufModel and q8_0)
+                try (try source.attentionView(layer, key)).metalProjection(scratch.allocator(), hidden)
+            else
+                try payload(source, scratch.allocator(), layer, key, local));
             result.weights[@backingInt(key)] = destination;
             offset += bytes;
             _ = scratch.reset(.free_all);
         }
         if (!local) {
-            const query_bytes = hidden * layout.projectionSize(text, &layout.query_weights) * 2;
+            const query_bytes = projectionBytes(hidden * layout.projectionSize(text, &layout.query_weights), q8_0);
             const key_elements = hidden * layout.projectionSize(text, &key_weights);
             const value_elements = hidden * layout.projectionSize(text, &value_weights);
-            var key_group = try result.projections.retainedView(query_bytes, key_elements * 2, &.{@intCast(key_elements)});
+            const key_bytes = projectionBytes(key_elements, q8_0);
+            const value_bytes = projectionBytes(value_elements, q8_0);
+            var key_group = try result.projections.retainedView(query_bytes, key_bytes, &.{@intCast(if (q8_0) key_bytes else key_elements)});
             errdefer key_group.deinit();
-            const value_group = try result.projections.retainedView(query_bytes + key_elements * 2, value_elements * 2, &.{@intCast(value_elements)});
+            const value_group = try result.projections.retainedView(query_bytes + key_bytes, value_bytes, &.{@intCast(if (q8_0) value_bytes else value_elements)});
             result.kv_groups = .{ key_group, value_group };
         }
         for ([_]Weight{ .out, .q_scale, .r_scale, .k_taps, .v_taps }) |key| {
+            if (@TypeOf(source) == *const GgufModel and key == .out) {
+                const view = try source.attentionView(layer, key);
+                if (view.conversion == .q8_to_bf16) {
+                    var weight = try allocateProjection(a, runtime, view.raw.len / 34 * 32, true);
+                    errdefer weight.deinit();
+                    try weight.uploadBytes(try view.metalProjection(scratch.allocator(), layout.projectionWidth(text, .q)));
+                    _ = scratch.reset(.free_all);
+                    result.weights[@backingInt(key)] = weight;
+                    continue;
+                }
+            }
             result.weights[@backingInt(key)] = try upload(a, runtime, try payload(source, scratch.allocator(), layer, key, local));
             _ = scratch.reset(.free_all);
         }
@@ -147,6 +168,8 @@ pub const Layer = struct {
             .ordered_dot = self.adapter_numerics,
             .rows = rows,
             .input_width = text.hidden_size,
+            .prefer_matrix = self.prefer_matrix,
+            .interleaved_q8_0 = weights.dtype == .u8 and text.hidden_size % 128 == 0,
             .output_width = width,
             .plane_ends = if (rows == 1) &.{} else ends[0..keys.len],
         };
@@ -190,6 +213,7 @@ pub const Layer = struct {
     };
 
     pub const Workspace = struct {
+        full_relative_logits: bool = false,
         projected: Projections,
         normalized_query: *Tensor,
         normalized_relative: *Tensor,
@@ -222,14 +246,22 @@ pub const Layer = struct {
         next_inputs.logical_rows = start + rows;
         try self.projectInputs(runtime, text, rows, next_inputs, q);
         try self.normalizeHeads(runtime, text, rows, start, q.query, q.relative, workspace.normalized_query, workspace.normalized_relative);
-        try self.projectRelative(runtime, text, rows, workspace.normalized_relative, workspace.relative_logits);
+        // No causal query reads a relative distance outside this staged range.
+        // Preserve the full plane for diagnostics and calibrated reductions.
+        const visible = range.visible_end - range.visible_start;
+        const relative_extent: u32 = if (workspace.full_relative_logits or self.adapter_numerics)
+            text.rel_extent
+        else
+            @intCast(@min(text.rel_extent, if (rows == 1) visible else std.mem.alignForward(usize, visible, 32)));
+        const head_rows = try std.math.mul(u32, rows, text.num_attention_heads);
+        try self.project(runtime, .relative_basis, head_rows, head_rows, text.d_rel, relative_extent, workspace.normalized_relative, workspace.relative_logits);
         try metal.CausalPagedRelativeBf16.encode(runtime, append, group, .{
             .rows = rows,
             .start = start,
             .q_heads = text.num_attention_heads,
             .kv_heads = text.num_key_value_heads,
             .window = if (self.local) text.sliding_window_size else 0,
-            .relative_extent = text.rel_extent,
+            .relative_extent = relative_extent,
             .round_probabilities = self.adapter_numerics and planes.format == .bf16,
             .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(text.head_dim))),
         }, .{
@@ -262,8 +294,17 @@ pub const Layer = struct {
         for (layout.lora_projection_weights, &self.adapters) |kind, *slot| {
             if (kind == key) if (slot.*) |*f| return f.apply(runtime, input, self.get(key) orelse return error.MissingWeight, output, rows, logical_rows, 0);
         }
-        const projection: metal.DenseBf16Projection = .{ .ordered_dot = self.adapter_numerics, .rows = rows, .logical_rows = logical_rows, .input_width = in, .output_width = out };
-        try projection.encode(runtime, input, self.get(key) orelse return error.MissingWeight, output);
+        const weight = self.get(key) orelse return error.MissingWeight;
+        const projection: metal.DenseBf16Projection = .{
+            .ordered_dot = self.adapter_numerics,
+            .rows = rows,
+            .logical_rows = logical_rows,
+            .input_width = in,
+            .output_width = out,
+            .prefer_matrix = self.prefer_matrix,
+            .interleaved_q8_0 = weight.dtype == .u8 and in % 128 == 0,
+        };
+        try projection.encode(runtime, input, weight, output);
     }
 
     pub fn residentBytes(self: *const Layer) usize {
@@ -445,6 +486,16 @@ pub const RequestWorkspace = struct {
         };
     }
 };
+
+fn projectionBytes(elements: usize, q8_0: bool) usize {
+    return if (q8_0) elements / 32 * 34 else elements * 2;
+}
+
+fn allocateProjection(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, elements: usize, q8_0: bool) !Tensor {
+    if (!q8_0) return allocate(a, runtime, elements);
+    const bytes = std.math.cast(i32, projectionBytes(elements, true)) orelse return error.InvalidShape;
+    return Tensor.deviceAllocateTyped(a, runtime, .u8, .shared, &.{bytes});
+}
 
 fn allocate(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, elements: usize) !Tensor {
     if (elements == 0) return error.InvalidShape;

@@ -60,6 +60,18 @@ pub const Endpoints = struct {
         var count: usize = 0;
         errdefer for (result.weights[0..count]) |*weight| weight.deinit();
         for (&result.weights, dtypes, elements, 0..) |*weight, dtype, len, index| {
+            if (@TypeOf(source) != [5][]const u8 and (index == 0 or index == 4)) {
+                const view = try source.endpointView(index);
+                if (view.conversion == .q8_to_bf16) {
+                    const byte_count = len / 32 * 34;
+                    weight.* = try Tensor.deviceAllocateTyped(a, runtime, .u8, .shared, &.{std.math.cast(i32, byte_count) orelse return error.InvalidShape});
+                    count += 1;
+                    const bytes = if (index == 4) try view.metalProjection(scratch.allocator(), width) else view.raw;
+                    try weight.uploadBytes(bytes[0..byte_count]);
+                    _ = scratch.reset(.free_all);
+                    continue;
+                }
+            }
             const bytes = if (@TypeOf(source) == [5][]const u8) source[index] else try source.endpoint(scratch.allocator(), index);
             const extent = std.math.cast(i32, len) orelse return error.InvalidShape;
             const size = try std.math.mul(usize, len, dtype.byteSize());
@@ -79,6 +91,8 @@ pub const Endpoints = struct {
 
     pub fn embed(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, token: u32, output: *Tensor) !void {
         if (token >= self.vocab) return error.InvalidInkling2Token;
+        if (self.weights[0].dtype == .u8)
+            return metal.indexedRowRmsBf16(runtime, &.{@intCast(token)}, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output);
         const bytes = @as(usize, self.width) * 2;
         var source = try self.weights[0].retainedView(@as(usize, token) * bytes, bytes, &.{@intCast(self.width)});
         defer source.deinit();
@@ -116,6 +130,7 @@ pub const Endpoints = struct {
             .input_width = self.width,
             .output_width = self.vocab,
             .softcap = self.softcap,
+            .interleaved_q8_0 = self.weights[4].dtype == .u8 and self.width % 128 == 0,
         };
         try head.encode(runtime, normalized, &self.weights[4], output);
     }

@@ -45,6 +45,16 @@ inline float antfly_routed_decode_e4m3(uint bits) {
     return as_type<float>(magnitude | ((bits & 128u) << 24u));
 }
 
+// Pack the four E4M3 exponent bits and three mantissa bits into IEEE half.
+// Adjusting the exponent bias by eight also scales subnormals exactly.
+inline float antfly_routed_decode_e4m3_half(uchar bits) {
+    const ushort magnitude = ushort(bits & 127u);
+    if (magnitude == 127u) return as_type<float>(0x7fc00000u);
+    const ushort h = (magnitude << 7u) | (ushort(bits & 128u) << 8u);
+    return float(as_type<half>(h)) * 256.0f;
+}
+
+
 inline float antfly_routed_decode_e8m0(uint bits) {
     if (bits == 255u) return as_type<float>(0x7fc00000u);
     return as_type<float>(bits == 0u ? 0x00400000u : bits << 23u);
@@ -478,14 +488,20 @@ kernel void antfly_routed_build_groups16(
     groups[ulong(entry.y) * 17u + 16u] = uint(min((rank / 8u + 1u) * 8u, live) > narrow);
 }
 
+template<bool scaled_half = false>
 inline bfloat4 antfly_routed_nvfp4_quartet(uint packet, float scale, float outer) {
-    bfloat4 decoded;
-    #pragma unroll
-    for (uint element = 0u; element < 4u; ++element) {
-        const float value = antfly_routed_decode_e2m1(packet >> (4u * element));
-        decoded[element] = bfloat((value * scale) * outer);
+    const ushort4 bits = (ushort4(ushort(packet)) >> ushort4(0,4,8,12)) & 15u;
+    if (scaled_half) {
+        // E2M1 magnitudes shifted into half encode the value divided by 2^14.
+        const ushort4 h = ((bits & 7u) << 9u) | ((bits & 8u) << 12u);
+        return bfloat4((float4(as_type<half4>(h)) * (scale * 16384.0f)) * outer);
     }
-    return decoded;
+    const ushort4 magnitude = bits & 7u;
+    // E2M1 codes 2 through 7 map to half bits 0x3c00 through 0x4600 in steps of 0x200.
+    const ushort4 regular = (magnitude + 28u) << 9u;
+    const ushort4 nonzero = select(ushort4(0x3800u), regular, magnitude > 1u);
+    const ushort4 half_bits = select(ushort4(0u), nonzero, magnitude != 0u) | ((bits & 8u) << 12u);
+    return bfloat4((float4(as_type<half4>(half_bits)) * scale) * outer);
 }
 
 template<bool vector_nvfp4, uint tile_rows = 16u, bool vector_q8 = false>
@@ -510,7 +526,7 @@ inline void antfly_routed_matrix_projection(
         }
         return;
     }
-    const bool fp4 = vector_nvfp4 || antfly_routed_format(p) == 0u;
+    const bool fp4 = vector_nvfp4 || (!vector_q8 && antfly_routed_format(p) == 0u);
     const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;
     const uint blocks = p.input_width / (fp4 ? 16u : 32u);
     const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;
@@ -562,16 +578,22 @@ inline void antfly_routed_matrix_projection(
     for (uint mr = 0u; mr < ROUTES / 8u; ++mr)
         accumulator[mr] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     ulong input_offset[ROUTES / 2];
+    // A vector projection has 64 aligned activations per routed row.
+    // Cooperating lanes copy four consecutive values at a time.
+    constexpr uint chunk = vector_nvfp4 || vector_q8 ? 4u : 1u;
     #pragma unroll
-    for (uint i = tid, n = 0u; i < ROUTES * 64u; i += 128u, ++n) {
+    for (uint i = tid * chunk, n = 0u; i < ROUTES * 64u; i += 128u * chunk, ++n) {
         const uint r = i / 64u;
         const uint dest = count == 1u || r >= count ? route : entry[1u + r];
         input_offset[n] = ulong(dest / p.input_repeat) * p.input_width + i % 64u;
     }
     for (uint start = 0; start < p.input_width; start += 64u) {
         #pragma unroll
-        for (uint i = tid, n = 0u; i < ROUTES * 64u; i += 128u, ++n) {
-            activations[i] = i / 64u < count ? input[input_offset[n] + start] : bfloat(0);
+        for (uint i = tid * chunk, n = 0u; i < ROUTES * 64u; i += 128u * chunk, ++n) {
+            if (chunk == 4u) {
+                reinterpret_cast<threadgroup bfloat4 *>(activations)[i / 4u] = i / 64u < count ?
+                    *reinterpret_cast<const device bfloat4 *>(input + input_offset[n] + start) : bfloat4(0);
+            } else activations[i] = i / 64u < count ? input[input_offset[n] + start] : bfloat(0);
         }
         if (vector_nvfp4) {
             // A lane decodes one 16-value block and reuses the scale for each quartet.
@@ -654,7 +676,7 @@ kernel void antfly_routed_block_scaled_bf16_mma16_nvfp4_vector(
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint warp [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup bfloat activations[16 * 64];
+    alignas(8) threadgroup bfloat activations[16 * 64];
     alignas(8) threadgroup bfloat weight_tile[32 * 64];
     threadgroup float results[16 * 32];
     const uint count = groups[ulong(group.y) * 17u];
@@ -676,13 +698,17 @@ kernel void antfly_routed_block_scaled_bf16_nvfp4_vector16(
     uint2 group [[threadgroup_position_in_grid]], uint warp [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint col = group.x * 4u + warp;
+    const uint col = group.x * 8u + warp * 2u;
     const uint row = group.y;
     const uint expert = expert_ids[row];
     if (col >= p.output_width) return;
     const ulong output_index = ulong(row) * p.output_width + col;
+    const bool second = col + 1u < p.output_width;
     if (expert >= p.expert_count) {
-        if (lane == 0u) output[output_index] = bfloat(0.0f);
+        if (lane == 0u) {
+            output[output_index] = bfloat(0.0f);
+            if (second) output[output_index + 1u] = bfloat(0.0f);
+        }
         return;
     }
     const ulong w_row = ulong(expert) * p.output_width + col;
@@ -691,18 +717,29 @@ kernel void antfly_routed_block_scaled_bf16_nvfp4_vector16(
     const device bfloat4 *activation = reinterpret_cast<const device bfloat4 *>(input + ulong(row / p.input_repeat) * p.input_width);
     const float outer = outer_amax[expert] / outer_denominator[0];
     constexpr uint lane_width = 16u;
-    float4 acc = 0.0f;
+    const device ushort *weight2 = weight + (second ? p.input_width / 4u : 0u);
+    const device uchar *scale2 = weight_scales + (second ? p.input_width / 16u : 0u);
+    float4 acc = 0.0f, acc2 = 0.0f;
     for (uint start = lane * lane_width; start < p.input_width; start += 32u * lane_width) {
-        const float scale = antfly_routed_decode_e4m3(weight_scales[start / 16u]);
+        const float scale = antfly_routed_decode_e4m3_half(weight_scales[start / 16u]);
+        const float second_scale = antfly_routed_decode_e4m3_half(scale2[start / 16u]);
+        const ushort4 packets = *reinterpret_cast<const device packed_ushort4 *>(weight + start / 4u);
+        const ushort4 packets2 = *reinterpret_cast<const device packed_ushort4 *>(weight2 + start / 4u);
         #pragma unroll
         for (uint quartet = 0u; quartet < lane_width / 4u; ++quartet) {
             const uint index = start / 4u + quartet;
-            const bfloat4 decoded = antfly_routed_nvfp4_quartet(weight[index], scale, outer);
-            acc = fma(float4(activation[index]), float4(decoded), acc);
+            const bfloat4 decoded = antfly_routed_nvfp4_quartet<true>(packets[quartet], scale, outer);
+            const float4 x = float4(activation[index]);
+            acc = fma(x, float4(decoded), acc);
+            acc2 = fma(x, float4(antfly_routed_nvfp4_quartet<true>(packets2[quartet], second_scale, outer)), acc2);
         }
     }
     const float dot = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
-    if (lane == 0u) output[output_index] = bfloat(dot);
+    const float dot2 = simd_sum((acc2.x + acc2.y) + (acc2.z + acc2.w));
+    if (lane == 0u) {
+        output[output_index] = bfloat(dot);
+        if (second) output[output_index + 1u] = bfloat(dot2);
+    }
 }
 
 // native-program:entry antfly_routed_block_scaled_bf16_mma16_q8_vector
@@ -715,7 +752,7 @@ kernel void antfly_routed_block_scaled_bf16_mma16_q8_vector(
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint warp [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup bfloat activations[16 * 64];
+    alignas(8) threadgroup bfloat activations[16 * 64];
     alignas(8) threadgroup bfloat weight_tile[32 * 64];
     threadgroup float results[16 * 32];
     antfly_routed_matrix_projection<false, 16u, true>(input, values, scales, expert_ids, outer_amax, outer_denominator,

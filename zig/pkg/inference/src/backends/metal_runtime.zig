@@ -53123,6 +53123,8 @@ test "assigned dense private frame finishes submission before releasing exact co
 pub const RoutedBlockScaledProjection = struct {
     const Format = @import("antfly_tile").native_projection.BlockScaledFormat;
 
+    prefer_vector: bool = false,
+
     rows: u32,
     input_width: u32,
     output_width: u32,
@@ -53156,7 +53158,7 @@ pub const RoutedBlockScaledProjection = struct {
         }
     };
 
-    extern fn antfly_metal_dispatch_routed_block_scaled_bf16(runtime: *RawMetalDecodeRuntime, buffers: *const [8]Buffer, wire: *const Wire) c_int;
+    extern fn antfly_metal_dispatch_routed_block_scaled_bf16(runtime: *RawMetalDecodeRuntime, buffers: *const [8]Buffer, wire: *const Wire, prefer_vector: bool) c_int;
 
     /// Input and output use BF16 bits in two-byte storage. Packed weights and
     /// per-block byte scales keep their original checkpoint layout.
@@ -53207,7 +53209,7 @@ pub const RoutedBlockScaledProjection = struct {
             .input_repeat = self.input_repeat,
             .format = @backingInt(self.format),
             .short_dot_rows = self.short_dot_rows,
-        });
+        }, self.prefer_vector);
         if (status != 0) return error.MetalKernelDispatchFailed;
         output.invalidateHostMirror();
     }
@@ -53281,6 +53283,7 @@ test "Metal routed block-scaled projection consumes split NVFP4, MXFP8, and Q8_0
 /// Encodes the routed feed-forward block without a host routing readback.
 /// The caller supplies admitted scratch and owns the enclosing Metal frame.
 pub const RoutedBlockScaledFfn = struct {
+    tuned_packed: bool = false,
     logical_rows: u32 = 0,
     ordered_dot: bool = false,
     short_dot_rows: u32 = 0,
@@ -53341,9 +53344,9 @@ pub const RoutedBlockScaledFfn = struct {
     pub fn groupElements(self: RoutedBlockScaledFfn) !usize {
         const shape = try self.scratchShape();
         if ((self.rows < 16 and !self.ordered_dot) or shape.selected > 4096 or self.hidden % 32 != 0 or self.intermediate % 32 != 0) return 0;
-        const mma_min_routes = getenvUsize("ANTFLY_METAL_ROUTED_EXPERT_MMA_MIN_ROUTES") orelse 1024;
+        const mma_min_routes = getenvUsize("ANTFLY_METAL_ROUTED_EXPERT_MMA_MIN_ROUTES") orelse @as(usize, if (self.tuned_packed) 192 else 1024);
         const mma16 = self.hidden % 64 == 0 and self.intermediate % 64 == 0 and
-            (self.ordered_dot or (shape.selected >= mma_min_routes and @import("antfly_platform").env.getenvBool("ANTFLY_METAL_ROUTED_EXPERT_MMA")));
+            (self.ordered_dot or (shape.selected >= mma_min_routes and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_ROUTED_EXPERT_MMA", self.tuned_packed)));
         const entries: usize = 1 + @as(usize, if (mma16) 16 else 8);
         return @as(usize, @intCast(shape.selected)) * entries;
     }
@@ -53398,6 +53401,7 @@ pub const RoutedBlockScaledFfn = struct {
             .rows = self.rows,
             .input_width = self.hidden,
             .output_width = self.experts,
+            .prefer_matrix = self.tuned_packed,
             .ordered_dot = self.ordered_dot,
             .logical_rows = self.logical_rows,
         };
@@ -53459,6 +53463,7 @@ pub const RoutedBlockScaledFfn = struct {
             .expert_count = self.experts,
             .input_repeat = self.top_k,
             .format = self.format,
+            .prefer_vector = self.tuned_packed,
             .short_dot_rows = self.short_dot_rows,
         };
         try gate_projection.encodeGrouped(runtime, input, gate_up.values, gate_up.scales, scratch.selected, gate_up.amax, gate_up.denominator, groups, scratch.gate_up);
@@ -53476,6 +53481,7 @@ pub const RoutedBlockScaledFfn = struct {
             .expert_count = self.experts,
             .input_repeat = 1,
             .format = self.format,
+            .prefer_vector = self.tuned_packed,
             .short_dot_rows = self.short_dot_rows,
         };
         try down_projection.encodeGrouped(runtime, scratch.activated, down.values, down.scales, scratch.selected, down.amax, down.denominator, groups, scratch.projected);
@@ -53488,6 +53494,52 @@ pub const RoutedBlockScaledFfn = struct {
         output.invalidateHostMirror();
     }
 };
+
+test "Metal grouped Q8 projection builds the vector matrix pipeline" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const width = 64;
+    const columns = 32;
+    const input: [width]u16 = @splat(0x3f80);
+    const weights: [columns * width]i8 = @splat(-2);
+    const scales: [columns * 2]f16 = @splat(0.5);
+    const ids = [1]u32{0};
+    var group: [17]u32 = @splat(0);
+    group[0] = 1;
+    var output: [columns]u16 = @splat(0);
+    const payloads = [_][]const u8{
+        std.mem.asBytes(&input), std.mem.asBytes(&weights), std.mem.asBytes(&scales),
+        std.mem.asBytes(&ids),   std.mem.asBytes(&group),   std.mem.asBytes(&output),
+    };
+    const types = [_]metal_tensor.DType{ .i16, .u8, .u8, .i32, .i32, .i16 };
+    var tensors: [types.len]MetalTensor = undefined;
+    var initialized: usize = 0;
+    defer for (tensors[0..initialized]) |*t| t.deinit();
+    for (&tensors, types, payloads) |*tensor, dtype, bytes| {
+        tensor.* = try MetalTensor.deviceAllocateTyped(a, runtime, dtype, .shared, &.{@intCast(bytes.len / dtype.byteSize())});
+        initialized += 1;
+        try tensor.uploadBytes(bytes);
+    }
+
+    const projection: RoutedBlockScaledProjection = .{
+        .rows = 1,
+        .input_width = width,
+        .output_width = columns,
+        .expert_count = 1,
+        .input_repeat = 1,
+        .format = .q8_0,
+    };
+    try beginFrame(runtime);
+    errdefer cancelFrame(runtime) catch {};
+    try projection.encodeGrouped(runtime, &tensors[0], &tensors[1], &tensors[2], &tensors[3], null, null, &tensors[4], &tensors[5]);
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    try tensors[5].downloadBytesInto(std.mem.asBytes(&output));
+    try std.testing.expectEqual(@as([columns]u16, @splat(0xc280)), output);
+}
 
 test "Metal routed block-scaled projection groups frequent experts and preserves scalar tails" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
@@ -54508,6 +54560,10 @@ test "Metal sequence tape capped expert activation rounds after the FP32 sigmoid
 }
 
 pub const DenseBf16Projection = struct {
+    prefer_matrix: bool = false,
+    /// Byte weights ordinarily use GGUF Q8_0. A four-block tile instead
+    /// stores its four F16 scales followed by 32 interleaved signed quartets.
+    interleaved_q8_0: bool = false,
     /// Include the cached prefix when selecting a reduction for appended rows.
     logical_rows: u32 = 0,
     /// Use the calibrated FP32 reduction for text projections.
@@ -54533,8 +54589,9 @@ pub const DenseBf16Projection = struct {
         plane_count: u32,
         plane_ends: [6]u32,
         reduction_chunk: u32 = 0,
+        q8_0: u32 = 0,
     };
-    extern fn antfly_metal_dispatch_dense_bf16_projection(runtime: *RawMetalDecodeRuntime, views: *const [4]Buffer, params: *const Wire, ordered_dot: u32) c_int;
+    extern fn antfly_metal_dispatch_dense_bf16_projection(runtime: *RawMetalDecodeRuntime, views: *const [4]Buffer, params: *const Wire, ordered_dot: u32, prefer_matrix: bool) c_int;
 
     /// A four-product SIMD dot for short rows, otherwise combine contiguous
     /// matrix products in input order. Zero selects the original single tile sum.
@@ -54572,7 +54629,7 @@ pub const DenseBf16Projection = struct {
         if (output.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
         if (output.dtype != .i16 and output.dtype != .f32) return error.UnsupportedTensorType;
         const views: [4]Buffer = .{
-            try .fromTensor(input, .i16),                              try .fromTensor(weight, .i16), try .fromTensor(output, output.dtype),
+            try .fromTensor(input, .i16),                              try .fromTensor(weight, if (weight.dtype == .u8) .u8 else .i16), try .fromTensor(output, output.dtype),
             if (bias) |values| try .fromTensor(values, .i16) else .{},
         };
         var parameters: Wire = .{
@@ -54585,14 +54642,97 @@ pub const DenseBf16Projection = struct {
             .softcap = self.softcap,
             .plane_count = @intCast(self.plane_ends.len),
             .plane_ends = @splat(0),
+            .q8_0 = if (self.interleaved_q8_0) 2 else @intFromBool(weight.dtype == .u8),
         };
+        if (self.interleaved_q8_0 and (weight.dtype != .u8 or self.input_width % 128 != 0)) return error.InvalidShape;
         if (self.plane_ends.len > parameters.plane_ends.len) return error.InvalidShape;
         @memcpy(parameters.plane_ends[0..self.plane_ends.len], self.plane_ends);
         if (self.ordered_dot) parameters.reduction_chunk = reductionChunk(@max(self.rows, self.logical_rows), self.input_width, self.output_width);
-        if (antfly_metal_dispatch_dense_bf16_projection(runtime, &views, &parameters, @intFromBool(self.ordered_dot)) != 0) return error.MetalKernelDispatchFailed;
+        if (antfly_metal_dispatch_dense_bf16_projection(runtime, &views, &parameters, @intFromBool(self.ordered_dot), self.prefer_matrix) != 0) return error.MetalKernelDispatchFailed;
         output.invalidateHostMirror();
     }
 };
+
+test "Metal Q8_0 projections and indexed embeddings preserve materialized BF16 weights" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const width = 128;
+    const columns = 35;
+    const rows = 9;
+    var raw: [columns * width / 32][34]u8 = undefined;
+    var expanded: [columns * width]u16 = undefined;
+    for (&raw, 0..) |*block, b| {
+        const scale: f16 = switch (b % 3) {
+            0 => 0.03134,
+            1 => -0.01357,
+            else => 0.0,
+        };
+        std.mem.writeInt(u16, block[0..2], @bitCast(scale), .little);
+        for (block[2..], 0..) |*byte, k| {
+            byte.* = @truncate(15 * b + 9 * k);
+            const v: i8 = @bitCast(byte.*);
+            expanded[b * 32 + k] = f32ToBf16BitsRoundNearestEven(@as(f32, scale) * @as(f32, @floatFromInt(v)));
+        }
+    }
+    var interleaved: [raw.len / 4][136]u8 = undefined;
+    for (&interleaved, 0..) |*tile, index| {
+        for (0..4) |part| {
+            const block = raw[4 * index + part];
+            @memcpy(tile[2 * part ..][0..2], block[0..2]);
+            for (block[2..], 0..) |q, lane| tile[8 + 4 * lane + part] = q;
+        }
+    }
+    var src: [rows * width]u16 = undefined;
+    for (&src, 0..) |*v, j| v.* = if (j % 5 == 0) 0xbf80 else 0x4000;
+    const gamma: [width]u16 = @splat(0x3f80);
+    const ids = [_]i32{ 34, 0, 34 };
+    var buffers: [7]MetalTensor = undefined;
+    var initialized: usize = 0;
+    defer for (buffers[0..initialized]) |*tensor| tensor.deinit();
+    for (&buffers, [_]metal_tensor.DType{ .u8, .i16, .i16, .i16, .f32, .i16, .u8 }, [_]i32{ @sizeOf(@TypeOf(raw)), columns * width, rows * width, width, rows * columns, 2 * ids.len * width, @sizeOf(@TypeOf(interleaved)) }) |*tensor, dtype, size| {
+        tensor.* = try MetalTensor.deviceAllocateTyped(std.testing.allocator, runtime, dtype, .shared, &.{size});
+        initialized += 1;
+    }
+    for (buffers[0..4], [_][]const u8{ std.mem.asBytes(&raw), std.mem.asBytes(&expanded), std.mem.asBytes(&src), std.mem.asBytes(&gamma) }) |*tensor, data|
+        try tensor.uploadBytes(data);
+    try buffers[6].uploadBytes(std.mem.asBytes(&interleaved));
+    for ([_]usize{ 0, 6 }) |matrix| {
+        for ([_]u32{ 1, rows }) |m| {
+            const proj: DenseBf16Projection = .{ .rows = m, .input_width = width, .output_width = columns, .interleaved_q8_0 = matrix == 6 };
+            try beginFrame(runtime);
+            errdefer cancelFrame(runtime) catch {};
+            try proj.encode(runtime, &buffers[2], &buffers[matrix], &buffers[4]);
+            try submitFrame(runtime);
+            try waitFrame(runtime);
+            var actual: [rows * columns]f32 = undefined;
+            try buffers[4].downloadF32Into(&actual);
+            for (0..m) |row| for (0..columns) |column| {
+                var expected: f32 = 0;
+                for (src[row * width ..][0..width], expanded[column * width ..][0..width]) |x, w| {
+                    const lhs: f32 = @bitCast(@as(u32, x) << 16);
+                    const rhs: f32 = @bitCast(@as(u32, w) << 16);
+                    expected += lhs * rhs;
+                }
+                try std.testing.expectEqual(expected, actual[row * columns + column]);
+            };
+        }
+    }
+    const count = ids.len * width;
+    try beginFrame(runtime);
+    errdefer cancelFrame(runtime) catch {};
+    for (buffers[0..2], 0..) |*table, i| {
+        var output = try buffers[5].retainedView(i * count * 2, count * 2, &.{count});
+        defer output.deinit();
+        try indexedRowRmsBf16(runtime, &ids, columns, width, 0.000001, table, &buffers[3], &output);
+    }
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    var gathered: [2 * count]u16 = undefined;
+    try buffers[5].downloadBytesInto(std.mem.asBytes(&gathered));
+    try std.testing.expectEqualSlices(u16, gathered[0..count], gathered[count..]);
+}
 
 test "Metal dense BF16 projection preserves short and split reduction boundaries" {
     try std.testing.expectEqual(@as(u32, 64), DenseBf16Projection.reductionChunk(21, 2304, 32));
@@ -54847,6 +54987,8 @@ pub const HeadNormBf16 = struct {
 };
 
 pub const ResidualMixBf16 = struct {
+    /// Evaluate several query vectors against the same residual stack.
+    query_count: u32 = 1,
     rows: u32,
     width: u32,
     sources: u32,
@@ -54869,6 +55011,7 @@ pub const ResidualMixBf16 = struct {
         ordered_reductions: u32,
         epsilon: f32,
         norm_epsilon: f32,
+        query_count: u32,
     };
 
     extern fn antfly_metal_dispatch_residual_mix_bf16(runtime: *RawMetalDecodeRuntime, views: *const [6]Buffer, params: *const Wire) c_int;
@@ -54904,6 +55047,7 @@ pub const ResidualMixBf16 = struct {
             .ordered_reductions = @intFromBool(self.ordered_reductions),
             .epsilon = self.epsilon,
             .norm_epsilon = self.norm_epsilon,
+            .query_count = self.query_count,
         }) != 0) return error.MetalKernelDispatchFailed;
         output.invalidateHostMirror();
     }
@@ -54944,6 +55088,28 @@ test "Metal BF16 residual mixing preserves F32 and normalized output boundaries"
     var bf16: [128]u16 = undefined;
     try tensors[5].downloadBytesInto(std.mem.asBytes(&bf16));
     try std.testing.expectEqual(twos, bf16);
+
+    const positive: [128]f32 = @splat(1);
+    var queries = try MetalTensor.deviceAllocateTyped(a, runtime, .f32, .shared, &.{256});
+    defer queries.deinit();
+    try queries.uploadBytes(std.mem.asBytes(&(zero ++ positive)));
+    var bank = try MetalTensor.deviceAllocateTyped(a, runtime, .f32, .shared, &.{256});
+    defer bank.deinit();
+    var positive_query = try queries.retainedView(128 * 4, 128 * 4, &.{128});
+    defer positive_query.deinit();
+    var batched = mixed;
+    batched.query_count = 2;
+    try beginFrame(runtime);
+    errdefer cancelFrame(runtime) catch {};
+    try batched.encode(runtime, .{ .blocks = &tensors[0], .last = &tensors[1], .query = &queries }, &bank);
+    try mixed.encode(runtime, .{ .blocks = &tensors[0], .last = &tensors[1], .query = &positive_query }, &tensors[4]);
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    var bank_rows: [256]f32 = undefined;
+    try bank.downloadF32Into(&bank_rows);
+    try std.testing.expectEqualSlices(f32, &raw, bank_rows[0..128]);
+    try tensors[4].downloadF32Into(&raw);
+    try std.testing.expectEqualSlices(f32, &raw, bank_rows[128..]);
 
     var blocks = try MetalTensor.deviceAllocateTyped(a, runtime, .i16, .shared, &.{256});
     defer blocks.deinit();
@@ -55007,6 +55173,7 @@ test "Metal BF16 residual mixing matches two-source eager reduction boundaries" 
 /// Normalize the destination/message pair, project the gain and forget gates,
 /// and publish the updated BF16 residual in the caller's command frame.
 pub const GatedResidualBf16 = struct {
+    prefer_matrix: bool = false,
     ordered_reductions: bool = false,
     rows: u32,
     width: u32,
@@ -55040,8 +55207,8 @@ pub const GatedResidualBf16 = struct {
         scratch.pair.invalidateHostMirror();
 
         if (scratch.rank.dtype != .i16 or scratch.gates.dtype != .f32) return error.UnsupportedTensorType;
-        const down: DenseBf16Projection = .{ .ordered_dot = self.ordered_reductions, .rows = self.rows, .input_width = pair_width, .output_width = self.rank };
-        const gate: DenseBf16Projection = .{ .ordered_dot = self.ordered_reductions, .rows = self.rows, .input_width = self.rank, .output_width = pair_width };
+        const down: DenseBf16Projection = .{ .prefer_matrix = self.prefer_matrix, .ordered_dot = self.ordered_reductions, .rows = self.rows, .input_width = pair_width, .output_width = self.rank };
+        const gate: DenseBf16Projection = .{ .prefer_matrix = self.prefer_matrix, .ordered_dot = self.ordered_reductions, .rows = self.rows, .input_width = self.rank, .output_width = pair_width };
         try down.encode(runtime, scratch.pair, weights.down, scratch.rank);
         try gate.encode(runtime, scratch.rank, weights.gates, scratch.gates);
 
@@ -55173,16 +55340,16 @@ pub fn indexedRowRmsBf16(runtime: *RawMetalDecodeRuntime, ids: []const i32, tabl
     if (output.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
     const Buffer = RoutedBlockScaledProjection.Buffer;
     const views: [3]Buffer = .{
-        try .fromTensor(table, .i16),
+        try .fromTensor(table, if (table.dtype == .u8) .u8 else .i16),
         try .fromTensor(gamma, .i16),
         try .fromTensor(output, .i16),
     };
-    if (antfly_metal_dispatch_indexed_row_rms_bf16(runtime, &views, ids.ptr, @intCast(ids.len), width, table_rows, epsilon) != 0)
+    if (antfly_metal_dispatch_indexed_row_rms_bf16(runtime, &views, ids.ptr, @intCast(ids.len), width, table_rows, epsilon, table.dtype == .u8) != 0)
         return error.MetalKernelDispatchFailed;
     output.invalidateHostMirror();
 }
 
-extern fn antfly_metal_dispatch_indexed_row_rms_bf16(runtime: *RawMetalDecodeRuntime, views: *const [3]RoutedBlockScaledProjection.Buffer, ids: [*]const i32, rows: u32, width: u32, table_rows: u32, epsilon: f32) c_int;
+extern fn antfly_metal_dispatch_indexed_row_rms_bf16(runtime: *RawMetalDecodeRuntime, views: *const [3]RoutedBlockScaledProjection.Buffer, ids: [*]const i32, rows: u32, width: u32, table_rows: u32, epsilon: f32, q8_0: bool) c_int;
 
 test "Metal full-width BF16 RMS accepts checkpoint rows and F32 residuals" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
