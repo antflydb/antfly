@@ -14,6 +14,7 @@
 // limitations under the License.
 
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import { betterAuth } from "better-auth";
 import { toNodeHandler, fromNodeHeaders } from "better-auth/node";
 import {
@@ -36,7 +37,14 @@ const app = express();
 if (process.env.TRUSTED_PROXY_CIDRS)
   app.set("trust proxy", process.env.TRUSTED_PROXY_CIDRS.split(","));
 const authHandler = toNodeHandler(auth);
-app.all("/api/auth/*splat", (req, res) => {
+// Limit aggregate requests per client across auth paths as well as Better Auth's per-path limits.
+const authRequestLimit = rateLimit({
+  windowMs: authOptions.rateLimit.window * 1000,
+  limit: authOptions.rateLimit.max,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+});
+app.all("/api/auth/*splat", authRequestLimit, (req, res) => {
   // Replace client-supplied values with Express's trusted socket/proxy resolution.
   req.headers["x-antfly-client-ip"] = req.ip ?? req.socket.remoteAddress;
   return authHandler(req, res);

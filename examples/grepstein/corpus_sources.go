@@ -481,9 +481,10 @@ func (s *corpusStore) trimPDF(loc sourceLocator, output io.Writer) error {
 	if loc.Last-loc.First >= maxWindowPages {
 		return fmt.Errorf("PDF page window exceeds %d pages", maxWindowPages)
 	}
-	pages := make([]int, loc.Last-loc.First+1)
-	for i := range pages {
-		pages[i] = loc.First + i
+	pages := []int{loc.First}
+	for page := loc.First; page < loc.Last; {
+		page++
+		pages = append(pages, page)
 	}
 	ctx, err := pdfcpu.ExtractPages(s.pdfContext, pages, false)
 	if err != nil {
