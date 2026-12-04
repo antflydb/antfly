@@ -499,6 +499,7 @@ pub const XrefEntry = struct {
     ptr: syntax.ObjRef,
     offset: usize,
     in_use: bool,
+    null_object: bool = false,
     compressed_obj_stream_id: ?u32 = null,
     compressed_index: ?usize = null,
 };
@@ -5632,6 +5633,7 @@ pub const Reader = struct {
     fn readUncompressedIndirectObjectProjected(self: *const Reader, ptr: syntax.ObjRef, entry: XrefEntry, projection: syntax.Projection) anyerror!syntax.Object {
         std.debug.assert(entry.compressed_obj_stream_id == null);
         if (!entry.in_use) return error.ObjectNotInUse;
+        if (entry.null_object) return .null;
         if (entry.offset >= self.bytes.len) return error.InvalidObjectOffset;
         var scanner = syntax.Scanner.initWithOffset(self.alloc, self.bytes[entry.offset..], entry.offset);
         scanner.max_object_depth = self.object_depth_limit;
@@ -7476,7 +7478,11 @@ pub const Reader = struct {
     fn readCompressedObject(self: *const Reader, ptr: syntax.ObjRef, obj_stream_id: u32, obj_index: usize, projection: syntax.Projection, location: ?syntax.DeferredValue) anyerror!syntax.Object {
         if (self.metadata_frames) |cache| if (cache.retained.get(obj_stream_id)) |frame|
             return cache.parseFrame(self, frame, ptr, obj_index, projection, location);
-        var obj_stream = try self.readIndirectObject(.{ .id = obj_stream_id, .gen = 0 });
+        // Stream objects must have their own uncompressed cross-reference entry.
+        const container = syntax.ObjRef{ .id = obj_stream_id, .gen = 0 };
+        const container_entry = self.findXref(container) orelse return error.ObjectNotFound;
+        if (container_entry.compressed_obj_stream_id != null) return error.InvalidObjectStream;
+        var obj_stream = try self.readUncompressedIndirectObjectProjected(container, container_entry, .full);
         defer obj_stream.deinit(self.alloc);
         if (obj_stream != .stream) return error.ExpectedObjectStream;
         const ty = obj_stream.get("Type") orelse return error.ExpectedObjectStream;
@@ -15437,7 +15443,8 @@ fn parseXrefStreamEntries(
                 else => try assembly.put(alloc, .{
                     .ptr = .{ .id = obj_id, .gen = 0 },
                     .offset = 0,
-                    .in_use = false,
+                    .in_use = true,
+                    .null_object = true,
                 }),
             }
         }
@@ -39966,7 +39973,7 @@ test "null supplemental offset and unknown supplemental entry preserve unrelated
     hybrid[start + 7] = 42;
     var parsed = try Reader.init(alloc, hybrid);
     defer parsed.deinit();
-    try std.testing.expectError(error.ObjectNotInUse, parsed.readIndirectObject(.{ .id = 8, .gen = 0 }));
+    try std.testing.expect((try parsed.readIndirectObject(.{ .id = 8, .gen = 0 })) == .null);
     var analysis = try parsed.extractPageTextAnalysisAlloc(1);
     defer analysis.deinit(alloc);
     try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, analysis.text, &std.ascii.whitespace));
@@ -39989,4 +39996,13 @@ test "copied hybrid trailer keeps its supplemental stream in its original revisi
     var page = try parsed.extractPageTextAnalysisAlloc(1);
     defer page.deinit(a);
     try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, page.text, &std.ascii.whitespace));
+}
+
+test "compressed member requires an uncompressed object stream" {
+    const a = std.testing.allocator;
+    var parsed = try Reader.init(a, @embedFile("../testdata/xref-stream.pdf"));
+    defer parsed.deinit();
+    // Object 6 is a compressed dictionary, so it cannot be a container for
+    // another member, even when its own object stream is otherwise valid.
+    try std.testing.expectError(error.InvalidObjectStream, parsed.readCompressedObject(.{ .id = 9, .gen = 0 }, 6, 0, .full, null));
 }
