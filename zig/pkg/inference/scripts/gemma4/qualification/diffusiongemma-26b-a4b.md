@@ -475,7 +475,8 @@ The public macOS binary built on Stinkbug ran locally on the 36 GiB M4 Max. Usin
 | Invoice | 172.009 | 143.779 | 172.010 | 28.245 |
 | Forward video | 218.834 | 200.393 | 218.835 | 28.213 |
 | Reverse video | 282.365 | 263.988 | 282.366 | 28.273 |
+| Two-block LSM explanation | 1,061.212 | 1,530.935 | 1,545.260 | 28.053 |
 
-Each input ran once, with CPU compilation on the host. The separately rebuilt retry-corrected CLI requires its own measurement. [Public Metal timings and token digests](diffusiongemma-public-metal.csv)
+The LSM request committed two 256-token blocks over 25 refinement passes and stopped at the length limit. Its 45 prompt IDs, 512 output IDs and streamed stdout bytes matched the earlier Metal development CLI. Time to the first committed block was 1,061.179 s. The separately measured diffusion-fork median was 494.783 s after preparation for the same prompt and output length in 24 passes. Each public CLI input ran once, with CPU compilation on the host. The separately rebuilt retry-corrected CLI requires its own measurement. [Public Metal timings and token digests](diffusiongemma-public-metal.csv)
 
 A three-second macOS stack sample during the public two-block LSM run found 1,155 of 1,231 main-thread samples in the encoder. The three expert projections accounted for 436 samples making F32 weights device-resident, including 320 waiting for Metal upload command buffers. Positional file reads accounted for 144 samples. These counts describe one encoder interval. [Main-thread sample counts](diffusiongemma-metal-encoder-sample.csv)
