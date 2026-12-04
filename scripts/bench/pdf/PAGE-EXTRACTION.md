@@ -1,0 +1,72 @@
+# PDF page extraction qualification
+
+## Lookup cost
+
+The benchmark opens the document and extracts all pages. Every page has its own content stream, resource dictionary and font. The padded layout places 32,768 unreferenced objects before the first page. The sparse layout leaves holes between page object groups. Each binary also dumps page text. Both dumps must equal the hand-generated page sequence byte for byte.
+
+On an Apple M4 Max, macOS arm64, Zig 0.17.0, the table shows median milliseconds per document for merged #1979 (8e4a44088b) and this change. Each cell uses five alternating process pairs, five extractions per process after one warm-up, with the PDF bytes in memory. Other work ran on the host. Small differences on the dense and sparse inputs are within the range of the repeated runs.
+
+| Pages | Dense, before → after | Padded, before → after | Sparse, before → after |
+| ---: | ---: | ---: | ---: |
+| 32 | 2.53 → 2.54 | 6.09 → 4.26 | 2.54 → 2.53 |
+| 128 | 11.08 → 11.07 | 19.96 → 12.80 | 11.26 → 11.04 |
+| 512 | 58.22 → 57.25 | 90.01 → 58.71 | 57.04 → 56.18 |
+
+A separate padded 512-page run measured peak process RSS of 42.3 MiB before and 40.2 MiB after. Wall time includes parsing and native text extraction. OCR, network, indexing and database publication are outside this measurement.
+
+Build the isolated benchmark in each worktree with `cd zig && zig build lib-pdf-bench`. From the candidate repository root, run the comparison with Python 3.12. The JSON includes input hashes and all timed observations.
+
+```sh
+python3 scripts/bench/pdf/bench_page_lookup.py "$BASELINE_BIN" zig/zig-out/bin/lib-pdf-bench /tmp/antfly-page-perf
+```
+
+## When does extra OCR recover text?
+
+The database test exercises the default auto policy, a loopback reader and the published manifest. Separate experiments use the native page analysis to evaluate two additional routing signals. The glyph candidate requires at least eight unresolved glyphs and a loss ratio of at least 10%. The visual candidate examines a single axis-aligned image occupying at least 40% of the page with no overlapping text run. Both thresholds are experimental. Eligibility for either candidate adds a call only when the existing policy would retain native text.
+
+| Synthetic page | Current auto attempts | Trial signal | Reviewed result |
+| --- | ---: | --- | --- |
+| Digital invoice | 0 | None | Exact native amount retained |
+| Short title | 1 | None | No additional call |
+| Readable heading over scanned invoice body | 0 | Image | OCR of native pixels recovered “Orchard delivery 391.62” alongside the native 1042.75 |
+| Same body with invisible OCR text | 0 | None | Both amounts already searchable |
+| Same area occupied by decoration | 0 | Image | One additional call without any text gain |
+| Unmapped codes emitted as replacement characters | 1 | Glyph loss | Existing policy already called OCR |
+| Unmapped codes silently dropped behind readable text | 0 | Glyph loss | Eighteen missing codes detected. Their original characters have no independent transcription |
+| Intentionally empty ActualText replacement | 0 | None | Suppressed content stays suppressed |
+
+The trial would add three calls on these eight fixtures. One recovered a reviewed body, one was unnecessary, and the third detected genuine mapping loss whose recoverability remains unknown. A hidden run overlapping an image is only weak evidence that a whole image is covered. Keep these signals observational until labeled real pages measure missed regions, unnecessary calls, recognition quality and exact-number retention with the deployment reader.
+
+The optional recognition check uses Tesseract 5.5.4 on Antfly's 150 DPI auto-sampled PNGs. The database test uses a fixture reader to measure routing. Neither measurement predicts hosted LightOn throughput.
+
+## Tagged order and composite fonts
+
+The development trial admits direct heading and paragraph leaves with unique page-local MCIDs, consistent parent-tree entries and matching decoded paint runs. On the two-column fixture the native page order joined the two headings. The tagged candidate kept each heading with its balance. Every emitted UTF-8 byte span slices the corresponding run and retains the same bounding box. Sparse, duplicate, dangling or swapped owners, loose text, repeated forms, page rotation, marked artifacts, empty replacements and a cross-page paragraph all use the original native page analysis. The tests compare the whole fallback object, including geometry. No default reads the experimental order.
+
+Embedded CID encoding CMaps can now inherit another embedded CMap through the PDF's UseCMap reference. The vertical fixture compares an inherited recipe against a flattened one using the same embedded font, independent CID-to-glyph and ToUnicode mappings, and identical native pixels. Both emit the Unicode sequence “fi漢”. A unit test separately checks a child override mapping to CID zero, an adjacent inherited CID, mixed code widths, cycle rejection, mismatched names and the cumulative stream budget. Unsupported external CMap names still require a separately qualified mapping resource.
+
+Run the page trials from the repository root.
+
+```sh
+uv run --python 3.12 --with pypdf==7.2.0 --with Pillow==13.0.0 python scripts/bench/pdf/qualify_pages.py zig/zig-out/bin/lib-pdf-bench /tmp/antfly-pages
+```
+
+To exercise recognition, add `--with tesserocr==2.13.0` before `python` and `--tessdata /path/to/tessdata_fast` after the output directory. The runner verifies the SHA-256 of the English tessdata_fast 4.1.0 model. To regenerate the small checked-in PDFs, use the same Pillow version and run `page_fixtures.py zig/lib/pdf/testdata/page-quality --quality-suite`. The other fixtures are generated at runtime.
+
+## Independent extraction and searchable repair
+
+The optional Apache runner checks version-pinned JAR hashes and runs only generated PDFs. It preserves per-page output and tool stderr, evaluates text and numeric tokens against reviewed expectations, and records source hashes, executable identity and elapsed time. A new PDFBox process extracts each requested page. Tika extracts the document to XHTML in one process with OCR disabled. The JVM timings include process startup. Tika uses PDFBox for PDF parsing, so their agreement is one reference family. [Tika PDF parser](https://tika.apache.org/3.2.3/formats.html#Portable_Document_Format) · [PDFBox CLI](https://pdfbox.apache.org/3.0/commandline.html)
+
+```sh
+uv run --python 3.12 --with Pillow==13.0.0 python scripts/bench/pdf/compare_apache_pages.py zig/zig-out/bin/lib-pdf-bench /tmp/antfly-apache-pages --pdfbox /path/to/pdfbox-app-3.0.5.jar --tika /path/to/tika-app-3.2.3.jar
+```
+
+All three tools passed the reviewed assertions on classic, stream, hybrid and incremental xrefs, a three-page document, a mixed scanned page, and a tagged page with a loose footnote. The report retains each engine's original text. Assertions normalize whitespace only.
+
+The public API and grep test publishes a three-page PDF with an invalid middle content stream. A match on the last page must cite page three. An absent term must return exit 2 with complete scanning and partial coverage. Correcting the source under the same key restores the middle match, preserves the three page IDs, and makes an absent term a complete no-match with exit 1. Run the tests against locally built binaries.
+
+```sh
+cd zig
+zig build antfly grep
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_GREP_BIN="$PWD/zig-out/bin/antfly-grep" uv run --project e2e/antfly pytest -q e2e/antfly/test_pdf_xref_publication.py
+```

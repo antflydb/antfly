@@ -242,3 +242,7 @@ done
 On Linux, use `/usr/bin/time -v`. The timer covers reader initialization
 with the bytes already in memory. Peak RSS covers the entire benchmark process,
 including the input, allocator, and executable. IDs are spaced 512 apart.
+
+The [page extraction qualification](PAGE-EXTRACTION.md) measures full-document
+lookup cost and exercises mixed-page OCR routing, tagged reading order,
+embedded CMap inheritance, Apache reference extraction and searchable repair.
