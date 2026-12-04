@@ -43,11 +43,17 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def verify(path):
+def tensor_shapes(reader):
+    return {tensor.name: tuple(tensor.shape) for tensor in reader.tensors}
+
+
+def verify(source, path):
     reader = GGUFReader(path)
     architecture = reader.fields["general.architecture"].contents()
     if architecture != "qwen4exp":
         raise ValueError(f"unexpected GGUF architecture {architecture}")
+    if tensor_shapes(GGUFReader(source)) != tensor_shapes(reader):
+        raise ValueError("quantization changed the source tensor names or dimensions")
     tensors = {t.name: t.tensor_type.name for t in reader.tensors}
     if tensors.get("per_layer_token_embd.weight") != "Q5_0":
         raise ValueError("unexpected n-gram embedding type")
@@ -90,7 +96,7 @@ def main():
             ],
             check=True,
         )
-        receipt = verify(candidate)
+        receipt = verify(args.source, candidate)
         receipt.update(
             source_sha256=SOURCE_SHA256,
             sha256=sha256(candidate),
