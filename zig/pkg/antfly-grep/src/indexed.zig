@@ -891,12 +891,25 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
             count.* += 1;
             const id = try document.string(hit, "_id");
             const source = document.field(hit, "_source") orelse return error.InvalidIndexResponse;
-            // Compare the revision projected in the same snapshot as the reviewed text.
-            // A changed source invalidates the evidence, including during file listing.
-            const stale_source = if (table.expected_source_revision) |expected| stale: {
-                const revision = document.at(source, table.fields.?.revision) orelse break :stale true;
-                break :stale revision != .string or !std.mem.eql(u8, revision.string, expected);
-            } else false;
+            // Validate a review against its authorized source before reading the
+            // review field. A full row replacement can remove either field.
+            if (table.expected_source_revision) |expected| {
+                const fields = table.fields.?;
+                if (search.options.cloud_session == null and !document.allowedPermissions(document.at(source, fields.permissions), config.principals)) {
+                    search.skipped();
+                    continue;
+                }
+                const revision = document.at(source, fields.revision);
+                if (revision == null or revision.? != .string or !std.mem.eql(u8, revision.?.string, expected)) {
+                    if (document.at(source, fields.path)) |path| {
+                        if (path == .string and !try discovery.indexedAllowed(path.string)) {
+                            search.skipped();
+                            continue;
+                        }
+                    }
+                    return error.SourceRevisionChanged;
+                }
+            }
             const binary_inline = if (table.selected_stream) |stream| stream.artifact == null and document.at(source, stream.field) == null and document.at(source, "content.resource") != null else false;
             if (table.selected_stream) |stream| if (stream.artifact) |expected| {
                 const actual = document.at(hit, "hierarchy.artifact.name") orelse return error.MissingArtifactIdentity;
@@ -908,7 +921,7 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
                 if (table.selected_stream) |stream| if (stream.artifact != null) {
                     parent = document.at(hit, "hierarchy.ancestors.source.document") orelse return error.MissingArtifactSource;
                 };
-                const content = if (metadataListing(search.options) or binary_inline or stale_source) "" else if (table.selected_stream) |stream| try record_view.text(source, stream.field) else "";
+                const content = if (metadataListing(search.options) or binary_inline) "" else if (table.selected_stream) |stream| try record_view.text(source, stream.field) else "";
                 break :mapped try record_view.view(a, parent, fields, content);
             } else document.at(source, table.document_field) orelse return error.MissingGrepDocument;
             var doc = if (metadataListing(search.options))
@@ -945,7 +958,6 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
                 search.skipped();
                 continue;
             }
-            if (stale_source) return error.SourceRevisionChanged;
             if (binary_inline) {
                 if (requiresNativeStreamCheck(search.options, table)) return error.NativeArtifactStreamRequired;
                 continue;

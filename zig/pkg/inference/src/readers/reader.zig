@@ -689,6 +689,10 @@ pub const ReaderSupport = union(enum) {
     supported: ReaderKind,
     unsupported: UnsupportedReason,
 
+    pub fn isLoadable(self: ReaderSupport, manifest: manifest_mod.ModelManifest) bool {
+        return self == .supported and (self.supported == .multistage or model_manager_mod.isManifestPotentiallyLoadableInCurrentBuild(manifest));
+    }
+
     pub fn isSupported(self: ReaderSupport) bool {
         return self == .supported;
     }
@@ -707,8 +711,9 @@ pub fn probeManifest(
     model_path: []const u8,
     man: manifest_mod.ModelManifest,
 ) !ReaderSupport {
-    const multistage = multistage_metadata.isMultiStageModelDir(allocator, model_path) catch |err| switch (err) {
-        error.InvalidMetadata, error.FileTooLarge, error.IsDir, error.SymLinkLoop, error.ChecksumMismatch => return .{ .unsupported = .invalid_metadata },
+    const multistage = multistage_metadata.probeModelDir(allocator, model_path) catch |err| switch (err) {
+        error.InvalidMetadata, error.InvalidModelArtifactKind, error.ModelArtifactOutsideRoot, error.InvalidModelArtifactPath, error.FileTooLarge, error.IsDir, error.SymLinkLoop, error.ChecksumMismatch => return .{ .unsupported = .invalid_metadata },
+        error.FileNotFound, error.NotDir => false,
         else => return err,
     };
     if (multistage) return .{ .supported = .multistage };
