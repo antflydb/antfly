@@ -212,6 +212,60 @@ def capture_layer_outputs(network, directory):
         )
 
 
+@contextmanager
+def capture_router_tables(network, directory):
+    if directory is None:
+        yield
+        return
+
+    from safetensors.torch import save_file
+    from transformers.models.diffusion_gemma import modeling_diffusion_gemma as model
+
+    directory.mkdir(parents=True, exist_ok=True)
+    sides = {
+        model.DiffusionGemmaEncoderTextLayer: "encoder",
+        model.DiffusionGemmaDecoderTextLayer: "decoder",
+    }
+    expected = {
+        f"{side}-{index}"
+        for side in sides.values()
+        for index in range(network.config.text_config.num_hidden_layers)
+    }
+    captured = set()
+    current = None
+
+    def enter_layer(layer, inputs):
+        nonlocal current
+        current = f"{sides[type(layer)]}-{layer.self_attn.layer_idx}"
+
+    def record_router(module, inputs, output):
+        if current not in expected or current in captured:
+            raise ValueError(f"unexpected first-pass router invocation: {current}")
+        probabilities, weights, ids = output
+        save_file(
+            {
+                "probabilities": probabilities.detach().float().cpu().contiguous(),
+                "ids": ids.detach().long().cpu().contiguous(),
+                "weights": weights.detach().float().cpu().contiguous(),
+            },
+            str(directory / f"{current}.safetensors"),
+            metadata={"device": str(probabilities.device)},
+        )
+        captured.add(current)
+
+    with ExitStack() as stack:
+        for module in network.modules():
+            if type(module) in sides:
+                stack.enter_context(module.register_forward_pre_hook(enter_layer))
+            elif isinstance(module, model.DiffusionGemmaTextRouter):
+                stack.enter_context(module.register_forward_hook(record_router))
+        yield
+    if captured != expected:
+        raise ValueError(
+            f"missing first-pass router tables: {sorted(expected - captured)}"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -236,6 +290,11 @@ def main():
         "--layer-output-dir",
         type=Path,
         help="Capture encoder and decoder residuals, expert routing, branch outputs and final hidden states",
+    )
+    parser.add_argument(
+        "--router-output-dir",
+        type=Path,
+        help="Save first-pass router probabilities, selected experts and scaled weights for every layer",
     )
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
@@ -279,6 +338,7 @@ def main():
     with torch.inference_mode():
         with (
             capture_layer_outputs(model, args.layer_output_dir),
+            capture_router_tables(model, args.router_output_dir),
             capture_decoder_attention(args.attention_output_dir),
             capture_decoder_projections(args.projection_output_dir),
         ):
@@ -334,6 +394,7 @@ def main():
             {key: value.contiguous().cpu() for key, value in tensors.items()},
             str(args.output),
             metadata={
+                "device": str(first.logits.device),
                 "torch": str(torch.__version__),
                 "transformers": transformers.__version__,
                 "seed": str(args.seed),

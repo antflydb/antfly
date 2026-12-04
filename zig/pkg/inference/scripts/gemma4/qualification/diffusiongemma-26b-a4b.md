@@ -310,3 +310,16 @@ The subsequent two-block CUDA trial ran the packed projection first (444.831 s) 
 The first local Metal exact-prompt llama.cpp fork run answered Paris in 76.855 s after model loading (22 prompt IDs, five generated IDs, two passes). Native Metal measured 137.577 s for the corresponding CLI request after loading and prompt preparation, and 148.398 s from command entry. These are single observations. The fork logged a fallback from device sampling for this backend.
 
 On the 45-token LSM prompt, the same local Metal fork produced 512 tokens over 24 refinement passes in its first trial. The request observer saw the first 256-token block at 233.240 s and the second at 494.781 s. The fork reported 494.783 s after load. Its context was 1,024 tokens and its canvas was 256. A native Metal measurement on this prompt is still needed for a two-block speed comparison.
+
+### Resident BF16 expert projections on Glowworm
+
+A CUDA trial uploaded the expert banks in BF16 once and used cuBLAS BF16 matrix multiplies for each selected expert. Both projections in each gate/up pair shared one matrix multiply. The packed control expanded the selected weights to F32. Two alternating pairs ran the same seeded Paris prompt from fresh processes. All four emitted IDs 100, 45518, 107, 101 and 50429 in two passes.
+
+| CUDA expert path | Generation after load (s) | Whole process (s) | Peak process RSS (GiB) |
+|---|---:|---:|---:|
+| Packed, expanded F32 | 43.816, 20.818 | 55.69, 29.54 | 30.96, 30.96 |
+| Resident BF16 | 9.380, 11.021 | 92.71, 48.68 | 37.16, 38.65 |
+
+The resident path improved generation time in both pairs. Loading the full expert banks made both fresh-process requests slower. The checkpoint's first CUDA refinement with resident BF16 produced relative L2 0.224400 against the frozen CPU reference and matched 138 of 256 argmax IDs. The packed F32 result was 0.250035 and 178 of 256. Both exceed the 0.03 error limit. Process RSS does not cover all device allocations. [Raw CUDA measurements](diffusiongemma-cuda-bf16-expert-banks.csv)
+
+The refinement capture's `--router-output-dir` option saves the probabilities, selected expert IDs and scaled weights from every encoder and decoder layer on the reference device. A two-layer BF16 Transformers model executed both attention types and produced four verified tables. Hooked and unhooked logits matched bit for bit. These tables let us compare native routing and reference top-eight selection for identical scores.
