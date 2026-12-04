@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { AntflyClient, SQLExecutionError } from "@antfly/sdk";
+import { AntflyClient } from "@antfly/sdk";
 import { betterAuth } from "better-auth";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { antflyAdapter } from "../src/adapter.js";
@@ -51,36 +51,31 @@ afterAll(async () => {
 describe("real remote auth", () => {
   it("preserves connection directory entries during concurrent requests", async () => {
     for (let round = 0; round < 3; round++) {
-      await Promise.all(
-        Array.from({ length: 24 }, async () => {
-          const connection = await client.openSQLConnection({});
-          try {
-            // Admission can throttle concurrent reads. Keep the same connection
-            // ID through backpressure so a lost directory entry fails the test.
-            const deadline = Date.now() + 5000;
-            while (true) {
-              try {
-                const result = await client.executeSQL({
-                  connection_id: connection.connection_id,
-                  statement: "SELECT 1",
-                });
-                expect(result.rows).toHaveLength(1);
-                break;
-              } catch (error) {
-                if (
-                  !(error instanceof SQLExecutionError) ||
-                  error.diagnostic.code !== "53300" ||
-                  Date.now() >= deadline
-                )
-                  throw error;
-                await new Promise((resolve) => setTimeout(resolve, 50));
-              }
-            }
-          } finally {
-            await client.closeSQLConnection(connection.connection_id);
-          }
-        })
+      // All concurrent registrations must remain addressable after the last
+      // registration commits. Verify them before any connection is removed.
+      const opened = await Promise.allSettled(
+        Array.from({ length: 24 }, () => client.openSQLConnection({}))
       );
+      const ids = opened.flatMap((result) =>
+        result.status === "fulfilled" ? [result.value.connection_id] : []
+      );
+      try {
+        for (const result of opened) {
+          if (result.status === "rejected") throw result.reason;
+        }
+        expect(new Set(ids).size).toBe(24);
+        // Bound simultaneous query admission independently of registration.
+        for (let offset = 0; offset < ids.length; offset += 4) {
+          await Promise.all(
+            ids.slice(offset, offset + 4).map(async (id) => {
+              const result = await client.executeSQL({ connection_id: id, statement: "SELECT 1" });
+              expect(result.rows).toHaveLength(1);
+            })
+          );
+        }
+      } finally {
+        await Promise.all(ids.map((id) => client.closeSQLConnection(id)));
+      }
     }
   }, 30000);
   it("runs signup, persisted session, owner search and revocation", async () => {
