@@ -2,7 +2,7 @@
 
 ## Lookup cost
 
-The benchmark opens the document and extracts all pages. Every page has its own content stream, resource dictionary and font. The padded layout places 32,768 unreferenced objects before the first page. The sparse layout leaves holes between page object groups. Each binary also dumps page text. Both dumps must equal the hand-generated page sequence byte for byte.
+The benchmark opens the document and extracts all pages. Every page has its own content stream, resource dictionary and font. The padded layout places 32,768 unreferenced objects before the first page. The sparse layout leaves holes between page object groups. Each binary also dumps source-order page text. Both dumps must equal the hand-generated page sequence byte for byte. Each timed run must report the output rate expected for that sequence across all iterations.
 
 On an Apple M4 Max, macOS arm64, Zig 0.17.0, the table shows median milliseconds per document for merged #1979 (8e4a44088b) and this change. Each cell uses five alternating process pairs, five extractions per process after one warm-up, with the PDF bytes in memory. Other work ran on the host. Small differences on the dense and sparse inputs are within the range of the repeated runs.
 
