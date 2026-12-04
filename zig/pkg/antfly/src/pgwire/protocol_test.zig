@@ -3326,6 +3326,8 @@ test "pgwire retained saturation permits Close Sync and rollback and credits the
         .io = io,
         .backend = mock.source(),
         .bind_port = 0,
+        .max_connections = 65535,
+        .max_session_bytes = 512 << 10,
         .max_retained_bytes = 48 << 10,
     });
     defer listener.deinit();

@@ -119,7 +119,7 @@ pub const Server = struct {
             .max_waiters = state.pool.max_waiters,
             .waiting = state.pool.waiting,
             .rejected = state.pool.rejected,
-            .session_bytes = state.memory.used.load(.monotonic) + state.memory.control_used.load(.monotonic),
+            .session_bytes = state.memory.used.load(.monotonic) - state.reserved_control + state.memory.control_used.load(.monotonic),
             .session_limit_bytes = state.config.max_session_bytes,
             .retained_bytes = state.retained.used.load(.monotonic),
             .retained_limit_bytes = state.retained.limit,
@@ -161,6 +161,7 @@ const State = struct {
     memory: Shared,
     retained: Shared,
     control_bytes: usize,
+    reserved_control: usize = 0,
     idle_cleanup: std.Io.Semaphore,
     deadlines: deadlines.Queue = .{},
     tasks: std.Io.Group = .init,
@@ -199,12 +200,17 @@ const State = struct {
         try self.mutex.lock(self.config.io);
         defer self.mutex.unlock(self.config.io);
         if (self.sessions.count() >= self.config.max_connections) return error.TooManyConnections;
-        if (!self.memory.reserve(authenticated_session_bytes)) return error.OutOfMemory;
-        errdefer self.memory.release(authenticated_session_bytes);
+        // Every admitted client must be able to make progress on cleanup,
+        // even when a large configured connection limit is sparsely occupied.
+        const admission = authenticated_session_bytes + self.control_bytes;
+        if (!self.memory.reserve(admission)) return error.OutOfMemory;
+        errdefer self.memory.release(admission);
         const pid = try self.availablePid();
         var secret_bytes: [4]u8 = undefined;
         try self.config.io.randomSecure(&secret_bytes);
         try self.sessions.put(self.alloc, pid, session);
+        self.reserved_control += self.control_bytes;
+        session.connection_budget.?.control_limit = self.control_bytes;
         session.backend_pid = pid;
         session.cancel_key = std.mem.readInt(i32, &secret_bytes, .big);
     }
@@ -235,7 +241,6 @@ const State = struct {
         defer self.mutex.unlock(self.config.io);
         _ = self.sessions.remove(session.backend_pid);
         session.backend_pid = 0;
-        self.memory.release(authenticated_session_bytes);
     }
 
     fn cancel(raw: *anyopaque, pid: i32, secret: i32) void {
@@ -272,16 +277,13 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         break :tcp try address.listen(config.io, .{ .reuse_address = true });
     };
     const capacity = @min(config.max_connections, config.max_transactions);
-    const admission = @as(usize, config.max_connections) + 4;
-    const control_bytes = @min(64 << 10, config.limits.connection_bytes / 8, config.max_session_bytes / (4 * admission));
-    const ordinary = config.max_session_bytes - admission * control_bytes;
     self.* = .{
         .alloc = alloc,
         .config = config,
         .listener = listener,
-        .memory = .{ .limit = ordinary },
-        .retained = .{ .limit = @min(config.max_retained_bytes, ordinary) },
-        .control_bytes = control_bytes,
+        .memory = .{ .limit = config.max_session_bytes },
+        .retained = .{ .limit = @min(config.max_retained_bytes, config.max_session_bytes) },
+        .control_bytes = @min(64 << 10, config.limits.connection_bytes / 8),
         .pool = .{
             .capacity = capacity,
             .max_waiters = config.max_transaction_waiters,
@@ -307,7 +309,14 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
     const io = state.config.io;
     defer _ = state.active.fetchSub(1, .release);
     defer stream.close(io);
-    var budget = Budget{ .child = state.alloc, .limit = state.config.limits.connection_bytes, .shared = &state.memory, .control_limit = state.control_bytes };
+    var budget = Budget{ .child = state.alloc, .limit = state.config.limits.connection_bytes, .shared = &state.memory };
+    defer if (budget.control_limit != 0) {
+        state.mutex.lockUncancelable(io);
+        defer state.mutex.unlock(io);
+        std.debug.assert(budget.used == 0 and budget.control_used == 0);
+        state.reserved_control -= budget.control_limit;
+        state.memory.release(authenticated_session_bytes + budget.control_limit);
+    };
     var retained = Budget{ .child = budget.allocator(), .limit = state.retained.limit, .shared = &state.retained };
     var read_buffer: [io_buffer_bytes]u8 = undefined;
     var write_buffer: [io_buffer_bytes]u8 = undefined;
