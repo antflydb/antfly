@@ -420,6 +420,63 @@ pub const AgentQuestionKind = enum {
     }
 };
 
+/// Model usage for one role of an agent run.
+pub const AgentRoleUsage = struct {
+    role: []const u8,
+    llm_calls: ?i64 = null,
+    /// Calls whose usage the provider did not report; their input tokens are estimates.
+    estimated_calls: ?i64 = null,
+    input_tokens: ?i64 = null,
+    output_tokens: ?i64 = null,
+    /// Present only when every call of the role was priced.
+    cost_micro_usd: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "role", "role", false },
+        .{ "llm_calls", "llm_calls", true },
+        .{ "estimated_calls", "estimated_calls", true },
+        .{ "input_tokens", "input_tokens", true },
+        .{ "output_tokens", "output_tokens", true },
+        .{ "cost_micro_usd", "cost_micro_usd", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("role");
+        try jw.write(self.role);
+        if (self.llm_calls) |value| {
+            try jw.objectField("llm_calls");
+            try jw.write(value);
+        }
+        if (self.estimated_calls) |value| {
+            try jw.objectField("estimated_calls");
+            try jw.write(value);
+        }
+        if (self.input_tokens) |value| {
+            try jw.objectField("input_tokens");
+            try jw.write(value);
+        }
+        if (self.output_tokens) |value| {
+            try jw.objectField("output_tokens");
+            try jw.write(value);
+        }
+        if (self.cost_micro_usd) |value| {
+            try jw.objectField("cost_micro_usd");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Shared bounded-agent execution status
 pub const AgentStatus = enum {
     clarification_required,
@@ -590,6 +647,41 @@ pub const AgentStepStatus = enum {
             .{ "skipped", .skipped },
         });
         return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+/// Optional token and cost caps for one agent request. Every model call reserves its worst case (estimated input plus its output limit, at the highest rate of any chain link) before it is sent and settles to the provider's reported usage afterwards, so spent plus reserved never exceeds a cap. A tool loop that reaches a cap stops like one that exhausts its call budget.
+pub const AgentUsageBudget = struct {
+    /// Cap on input plus output tokens across the request's model calls.
+    max_total_tokens: ?i64 = null,
+    /// Cap on model cost in micro-USD from the node's agents.model_prices table. Rejected with 400 when a model in the chain has no configured price.
+    max_cost_micro_usd: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "max_total_tokens", "max_total_tokens", true },
+        .{ "max_cost_micro_usd", "max_cost_micro_usd", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.max_total_tokens) |value| {
+            try jw.objectField("max_total_tokens");
+            try jw.write(value);
+        }
+        if (self.max_cost_micro_usd) |value| {
+            try jw.objectField("max_cost_micro_usd");
+            try jw.write(value);
+        }
+        try jw.endObject();
     }
 };
 
@@ -12693,6 +12785,10 @@ pub const ResearchBudget = struct {
     max_evidence: ?i64 = null,
     /// Output token budget for the report writer.
     max_report_tokens: ?i64 = null,
+    /// Optional cap on input plus output tokens across every model call in the run, researchers included. Each call reserves its worst case (estimated input plus its output limit) before it is sent; a call that would exceed the cap is not sent.
+    max_total_tokens: ?i64 = null,
+    /// Optional cap on model cost in micro-USD, priced from the node's agents.model_prices table at the highest rate of any chain link. Rejected with 400 when a model in a chain has no configured price.
+    max_cost_micro_usd: ?i64 = null,
     /// Wall-clock budget for a synchronous run or a single job advance.
     deadline_ms: ?i64 = null,
 
@@ -12707,6 +12803,8 @@ pub const ResearchBudget = struct {
         .{ "max_tool_calls", "max_tool_calls", true },
         .{ "max_evidence", "max_evidence", true },
         .{ "max_report_tokens", "max_report_tokens", true },
+        .{ "max_total_tokens", "max_total_tokens", true },
+        .{ "max_cost_micro_usd", "max_cost_micro_usd", true },
         .{ "deadline_ms", "deadline_ms", true },
     };
 
@@ -12754,6 +12852,14 @@ pub const ResearchBudget = struct {
         }
         if (self.max_report_tokens) |value| {
             try jw.objectField("max_report_tokens");
+            try jw.write(value);
+        }
+        if (self.max_total_tokens) |value| {
+            try jw.objectField("max_total_tokens");
+            try jw.write(value);
+        }
+        if (self.max_cost_micro_usd) |value| {
+            try jw.objectField("max_cost_micro_usd");
             try jw.write(value);
         }
         if (self.deadline_ms) |value| {
@@ -13008,7 +13114,7 @@ pub const ResearchFinding = struct {
 };
 
 pub const ResearchIncompleteDetails = struct {
-    /// Why the run stopped: - max_rounds: research rounds were exhausted before the reflector was satisfied (the report is still written) - max_llm_calls / max_tool_calls: a hard budget was exhausted - deadline: the wall-clock budget elapsed - no_evidence: researchers found no evidence to write from - clarification_required: the planner needs a user decision - cancelled: a durable job was cancelled - phase_limit: a job advance stopped after its requested number of phases
+    /// Why the run stopped: - max_rounds: research rounds were exhausted before the reflector was satisfied (the report is still written) - max_llm_calls / max_tool_calls: a hard budget was exhausted - max_total_tokens / max_cost_micro_usd: the next model call could exceed the usage budget - deadline: the wall-clock budget elapsed - no_evidence: researchers found no evidence to write from - clarification_required: the planner needs a user decision - cancelled: a durable job was cancelled - phase_limit: a job advance stopped after its requested number of phases
     reason: []const u8,
     /// Human-readable detail.
     message: ?[]const u8 = null,
@@ -13722,6 +13828,15 @@ pub const ResearchUsage = struct {
     evidence_count: ?i64 = null,
     /// Wall-clock time consumed so far.
     elapsed_ms: ?i64 = null,
+    /// Input tokens across every model call, researchers included.
+    input_tokens: ?i64 = null,
+    output_tokens: ?i64 = null,
+    total_tokens: ?i64 = null,
+    /// Model calls whose usage the provider did not report; their input tokens are estimates.
+    estimated_calls: ?i64 = null,
+    /// Model cost in micro-USD from the node's agents.model_prices table; present only when every call was priced.
+    cost_micro_usd: ?i64 = null,
+    roles: ?[]const AgentRoleUsage = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -13731,6 +13846,12 @@ pub const ResearchUsage = struct {
         .{ "rounds", "rounds", true },
         .{ "evidence_count", "evidence_count", true },
         .{ "elapsed_ms", "elapsed_ms", true },
+        .{ "input_tokens", "input_tokens", true },
+        .{ "output_tokens", "output_tokens", true },
+        .{ "total_tokens", "total_tokens", true },
+        .{ "estimated_calls", "estimated_calls", true },
+        .{ "cost_micro_usd", "cost_micro_usd", true },
+        .{ "roles", "roles", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -13765,6 +13886,30 @@ pub const ResearchUsage = struct {
         }
         if (self.elapsed_ms) |value| {
             try jw.objectField("elapsed_ms");
+            try jw.write(value);
+        }
+        if (self.input_tokens) |value| {
+            try jw.objectField("input_tokens");
+            try jw.write(value);
+        }
+        if (self.output_tokens) |value| {
+            try jw.objectField("output_tokens");
+            try jw.write(value);
+        }
+        if (self.total_tokens) |value| {
+            try jw.objectField("total_tokens");
+            try jw.write(value);
+        }
+        if (self.estimated_calls) |value| {
+            try jw.objectField("estimated_calls");
+            try jw.write(value);
+        }
+        if (self.cost_micro_usd) |value| {
+            try jw.objectField("cost_micro_usd");
+            try jw.write(value);
+        }
+        if (self.roles) |value| {
+            try jw.objectField("roles");
             try jw.write(value);
         }
         try jw.endObject();
@@ -14077,6 +14222,7 @@ pub const RetainedQuerySnapshotUnavailableError = struct {
 /// Request for the retrieval agent. Queries define which tables and indexes to search, each as an ordinary QueryRequest. Optional tree or graph exploration is configured by steps.retrieval.navigation, targeting one query by index. **Pipeline mode** (default, max_internal_iterations=0): Queries are executed directly without an LLM tool-calling loop. **Agentic mode** (max_internal_iterations > 0): The LLM decides which tools to call, using the queries to determine available tables and indexes. A query may contain only a table scope and caller constraints: build_query delegates to the query-builder agent, then search executes its validated QueryRequest. Refinements use the same canonical full-DSL validator, not keyword substitution. Authenticated row filters are enforced on every initial and generated operation in both modes, including scans, aggregates, and graph/tree traversal. They cannot be replaced or weakened by model tool arguments.
 pub const RetrievalAgentRequest = struct {
     context_management: ?AgentContextManagement = null,
+    usage_budget: ?AgentUsageBudget = null,
     /// User's natural language query
     query: []const u8,
     /// Queries to execute. Each query carries its own table via the QueryRequest table field. In pipeline mode (max_internal_iterations=0), these are executed directly. In agentic mode, these declare which table and indexes are available. `filter_query` and `exclusion_query` are mandatory table predicates for retrieval-agent execution. Predicates declared by any query for a table are conjoined (or unioned for exclusions) and applied to every initial query, generated refinement, probe, aggregation, graph/tree traversal, root scan, and follow-up for that table. They cannot be weakened by generated operations.
@@ -14119,6 +14265,7 @@ pub const RetrievalAgentRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "context_management", "context_management", true },
+        .{ "usage_budget", "usage_budget", true },
         .{ "query", "query", false },
         .{ "queries", "queries", false },
         .{ "messages", "messages", true },
@@ -14152,6 +14299,10 @@ pub const RetrievalAgentRequest = struct {
         try jw.beginObject();
         if (self.context_management) |value| {
             try jw.objectField("context_management");
+            try jw.write(value);
+        }
+        if (self.usage_budget) |value| {
+            try jw.objectField("usage_budget");
             try jw.write(value);
         }
         try jw.objectField("query");
@@ -14528,6 +14679,12 @@ pub const RetrievalAgentUsage = struct {
     resources_retrieved: ?i64 = null,
     /// Token pruning statistics, present when max_context_tokens was configured
     prune_stats: ?PruneStats = null,
+    /// Model calls whose usage the provider did not report; their input tokens are estimates.
+    estimated_calls: ?i64 = null,
+    /// Model cost in micro-USD from the node's agents.model_prices table; present only when every call was priced.
+    cost_micro_usd: ?i64 = null,
+    /// Usage by role.
+    roles: ?[]const AgentRoleUsage = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14538,6 +14695,9 @@ pub const RetrievalAgentUsage = struct {
         .{ "llm_calls", "llm_calls", true },
         .{ "resources_retrieved", "resources_retrieved", true },
         .{ "prune_stats", "prune_stats", true },
+        .{ "estimated_calls", "estimated_calls", true },
+        .{ "cost_micro_usd", "cost_micro_usd", true },
+        .{ "roles", "roles", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14576,6 +14736,18 @@ pub const RetrievalAgentUsage = struct {
         }
         if (self.prune_stats) |value| {
             try jw.objectField("prune_stats");
+            try jw.write(value);
+        }
+        if (self.estimated_calls) |value| {
+            try jw.objectField("estimated_calls");
+            try jw.write(value);
+        }
+        if (self.cost_micro_usd) |value| {
+            try jw.objectField("cost_micro_usd");
+            try jw.write(value);
+        }
+        if (self.roles) |value| {
+            try jw.objectField("roles");
             try jw.write(value);
         }
         try jw.endObject();

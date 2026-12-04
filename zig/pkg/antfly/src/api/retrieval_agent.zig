@@ -27,6 +27,9 @@ const indexes_openapi = @import("antfly_indexes_openapi");
 const metadata_openapi = @import("antfly_metadata_openapi");
 const generating = @import("antfly_generating");
 const agent_context = @import("agent_context.zig");
+const agent_usage = @import("agent_usage.zig");
+const agent_policy = @import("agent_policy.zig");
+const policy_hooks = agent_policy.hooks;
 const platform_time = @import("antfly_platform").time;
 const query_api = @import("antfly_local_sources").api_query;
 const query_contract = @import("antfly_local_sources").api_query_contract;
@@ -363,6 +366,10 @@ pub const QueryRunner = struct {
 pub const GenerationRunner = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    /// Usage ledger every call through this runner is charged to.
+    ledger: ?*agent_usage.Ledger = null,
+    /// Role the next calls are recorded under.
+    role: agent_usage.Role = .generation,
 
     pub const VTable = struct {
         check: ?*const fn (*anyopaque) anyerror!void = null,
@@ -381,6 +388,19 @@ pub const GenerationRunner = struct {
         return .{ .ptr = self.ptr, .check_fn = self.vtable.check };
     }
 
+    /// The `agent.model_tier` policy's first link; 0 without one.
+    fn firstLink(self: GenerationRunner, links: usize) usize {
+        if (links < 2) return 0;
+        const totals = if (self.ledger) |l| l.snapshot() else agent_usage.Counts{};
+        const tier = agent_policy.installed(policy_hooks.ModelTier, .agent_model_tier, .{
+            .role = std.meta.stringToEnum(policy_hooks.ModelRole, @tagName(self.role)).?,
+            .chain_links = agent_policy.clampU32(links),
+            .calls = agent_policy.clampU32(totals.llm_calls),
+            .spend_room_pct = if (self.ledger) |l| l.spendRoomPct() else 100,
+        }) orelse return 0;
+        return @intCast(std.math.clamp(tier, 0, @as(i64, @intCast(links - 1))));
+    }
+
     pub fn executeChain(
         self: GenerationRunner,
         alloc: std.mem.Allocator,
@@ -388,7 +408,13 @@ pub const GenerationRunner = struct {
         messages: []const generating.ChatMessage,
     ) !generating.GenerateResult {
         try self.check();
-        var result = try self.vtable.execute_chain(self.ptr, alloc, chain, messages);
+        const effective = chain[self.firstLink(chain.len)..];
+        const reservation = if (self.ledger) |l| try l.reserve(self.role, effective, messages) else null;
+        var result = self.vtable.execute_chain(self.ptr, alloc, effective, messages) catch |err| {
+            if (reservation) |r| self.ledger.?.release(r);
+            return err;
+        };
+        if (reservation) |r| self.ledger.?.settle(r, result.usage);
         errdefer result.deinit();
         try self.check();
         return result;
@@ -781,7 +807,7 @@ pub fn executeWithOptions(
 fn executeInternal(
     alloc: std.mem.Allocator,
     runner: QueryRunner,
-    generation_runner: ?GenerationRunner,
+    caller_generation_runner: ?GenerationRunner,
     body: []const u8,
     event_sink: ?EventSink,
     exec_options: ExecuteOptions,
@@ -792,6 +818,16 @@ fn executeInternal(
         return error.InvalidRetrievalAgentRequest;
     };
     defer parsed.deinit();
+    // Every model call of this request is charged here, and to the caller's
+    // ledger (a research run) when there is one.
+    const usage_budget = parsed.value.usage_budget orelse metadata_openapi.AgentUsageBudget{};
+    var usage_ledger = agent_usage.Ledger.init(.retrieval, agent_usage.budgetFromApi(usage_budget.max_total_tokens, usage_budget.max_cost_micro_usd) catch return error.InvalidRetrievalAgentRequest, if (caller_generation_runner) |g| g.ledger else null);
+    const generation_runner: ?GenerationRunner = if (caller_generation_runner) |g| blk: {
+        var owned = g;
+        owned.ledger = &usage_ledger;
+        owned.role = .generation;
+        break :blk owned;
+    } else null;
     const request = try retrieval_plan.fromPublic(alloc, parsed.value);
     const normalized_queries = @constCast(request.queries);
     defer alloc.free(normalized_queries);
@@ -1124,7 +1160,7 @@ fn executeInternal(
         tool_calls_made = outcome.calls;
         model_budget_exhausted = outcome.exhausted;
         model_used = outcome.model;
-        model_usage = .{ .llm_calls = outcome.rounds, .resources_retrieved = @intCast(hit_list.items.len) };
+        model_usage = try agent_usage.toApi(metadata_openapi.RetrievalAgentUsage, metadata_openapi.AgentRoleUsage, arena, &usage_ledger, .{ .llm_calls = outcome.rounds, .resources_retrieved = @intCast(hit_list.items.len) });
         if (outcome.answer) |answer| try live.emitTextChunks("generation", answer);
     }
 
@@ -1634,7 +1670,9 @@ fn executeInternal(
             const source = try std.mem.concat(arena, generating.ChatMessage, &.{ evidence[0..1], prior, evidence[1..] });
             const summary_limit = config.max_summary_batches orelse 8;
             if (summary_limit < 1 or summary_limit > 32) return error.InvalidContextRequest;
-            var budget = AgentGenerationBudget{ .runner = exec, .used = 1, .limit = exec_options.budget.max_model_calls orelse (summary_limit + 1) };
+            var summarizer = exec;
+            summarizer.role = .summary;
+            var budget = AgentGenerationBudget{ .runner = summarizer, .used = 1, .limit = exec_options.budget.max_model_calls orelse (summary_limit + 1) };
             const prepared = agent_context.prepareWithSources(arena, &budget, config, cfg.chain, source, .{}, exec.control(), &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = selected_source_ids }}) catch |err| {
                 // Preserve transport cancellation and provider-specific HTTP
                 // handling; only classified context errors become SSE payloads.
@@ -1653,7 +1691,7 @@ fn executeInternal(
         try live.emitTextChunks("generation", generated_content.?);
         if (cfg.chain.len > 0) model_used = try arena.dupe(u8, cfg.chain[0].generator.model);
         // Pipeline generation is one model call; report it like the loop does.
-        model_usage = .{ .llm_calls = generation_calls, .resources_retrieved = @intCast(hit_list.items.len) };
+        model_usage = try agent_usage.toApi(metadata_openapi.RetrievalAgentUsage, metadata_openapi.AgentRoleUsage, arena, &usage_ledger, .{ .llm_calls = generation_calls, .resources_retrieved = @intCast(hit_list.items.len) });
         try appendStep(arena, &steps_list, &live, .{
             .kind = .generation,
             .name = "generation",
@@ -2049,6 +2087,10 @@ test "model-directed retrieval never accepts an answer without evidence" {
     try std.testing.expect(parsed.value.generation == null);
 }
 
+fn isUsageBudgetError(err: anyerror) bool {
+    return err == error.AgentTokenBudgetExceeded or err == error.AgentCostBudgetExceeded;
+}
+
 const AgentGenerationBudget = struct {
     runner: GenerationRunner,
     used: i64 = 0,
@@ -2066,7 +2108,11 @@ const AgentGenerationBudget = struct {
         try self.runner.check();
         if (self.used >= self.limit) return error.AgentToolLimitExceeded;
         self.used += 1;
-        return self.runner.executeChain(alloc, chain, messages);
+        return self.runner.executeChain(alloc, chain, messages) catch |err| {
+            // A call the usage ledger refused was never sent.
+            if (isUsageBudgetError(err)) self.used -= 1;
+            return err;
+        };
     }
 };
 
@@ -2195,14 +2241,33 @@ fn executeModelTools(
     @memset(navigation, .{});
     var tool_context_tokens: usize = 0;
     const navigation_advanced = try arena.alloc(bool, request.queries.len);
+    var hits_at_round_start: usize = hits.items.len;
     while (budget.used < budget.limit) {
         @memset(navigation_advanced, false);
+        if (budget.used > 0) {
+            const stop = agent_policy.installed(policy_hooks.StopCheck, .agent_stop_check, .{
+                .round = agent_policy.clampU32(budget.used),
+                .rounds_left = agent_policy.clampU32(budget.limit - budget.used),
+                .searches = agent_policy.clampU32(successful_searches),
+                .hits = agent_policy.clampU32(hits.items.len),
+                .new_hits = agent_policy.clampU32(hits.items.len -| hits_at_round_start),
+                .spend_room_pct = if (budget.runner.ledger) |l| l.spendRoomPct() else 100,
+            }) orelse .proceed;
+            if (stop == .stop) {
+                try appendStep(arena, steps, live, .{ .kind = .planning, .name = "stop_check", .action = "stopped retrieval by the agent.stop_check policy", .status = .skipped });
+                outcome.rounds = budget.used;
+                outcome.exhausted = true;
+                return outcome;
+            }
+        }
+        hits_at_round_start = hits.items.len;
         const chain = try agent_tools.withTools(arena, base_chain, try modelToolSchema(arena, executable, request, navigation, web_config != null, fetch_config != null));
         var effective_messages: []const generating.ChatMessage = history.messages.items;
         if (request.context_management) |config| {
             budget.reserved_destination_calls = 1;
+            budget.runner.role = .summary;
             const prepared = agent_context.prepare(arena, &budget, config, chain, history.messages.items, context_state, budget.runner.control()) catch |err| switch (err) {
-                error.AgentToolLimitExceeded => {
+                error.AgentToolLimitExceeded, error.AgentTokenBudgetExceeded, error.AgentCostBudgetExceeded => {
                     outcome.rounds = budget.used;
                     outcome.exhausted = true;
                     return outcome;
@@ -2224,7 +2289,14 @@ fn executeModelTools(
             context_state = prepared.next;
             effective_messages = prepared.messages;
         }
+        budget.runner.role = .tool_loop;
         var generated = AgentGenerationBudget.generate(&budget, alloc, chain, effective_messages) catch |err| switch (err) {
+            error.AgentTokenBudgetExceeded, error.AgentCostBudgetExceeded => {
+                // The usage budget ends the loop like the call budget does.
+                outcome.rounds = budget.used;
+                outcome.exhausted = true;
+                return outcome;
+            },
             error.InvalidGeneratedToolArguments => {
                 outcome.rounds = budget.used;
                 try appendStep(arena, steps, live, .{ .kind = .planning, .name = "repair_tool_arguments", .action = "requested a corrected tool call after malformed model output", .status = .@"error" });
@@ -2301,7 +2373,9 @@ fn executeModelTools(
                 const context_limit = toolContextLimit(request) -| tool_context_tokens;
                 var count = found.len;
                 var payload: []const u8 = try std.json.Stringify.valueAlloc(arena, .{ .provider = @tagName(config.provider), .hits = found, .truncated = false }, .{});
-                while (agent_tools.estimateTokens(payload) > context_limit and count > 0) {
+                // A policy may keep fewer hits, never fewer than one.
+                const shaped = shapedToolLimit(request, tool_context_tokens, payload, .web_search, budget.used, budget.runner.ledger);
+                while (count > 0 and (agent_tools.estimateTokens(payload) > context_limit or (agent_tools.estimateTokens(payload) > shaped and count > 1))) {
                     count -= 1;
                     payload = try std.json.Stringify.valueAlloc(arena, .{ .provider = @tagName(config.provider), .hits = found[0..count], .truncated = true }, .{});
                 }
@@ -2359,7 +2433,8 @@ fn executeModelTools(
                 var truncated = source.get("truncated").?.bool;
                 const title: ?[]const u8 = if (source.get("title")) |value| value.string else null;
                 var payload: []const u8 = try std.json.Stringify.valueAlloc(arena, .{ .url = admitted.url, .title = title, .text = text, .truncated = truncated }, .{ .emit_null_optional_fields = false });
-                while (agent_tools.estimateTokens(payload) > context_limit and text.len > 256) {
+                const shaped = @min(context_limit, shapedToolLimit(request, tool_context_tokens, payload, .fetch, budget.used, budget.runner.ledger));
+                while (agent_tools.estimateTokens(payload) > shaped and text.len > 256) {
                     // Halve by bytes on a UTF-8 boundary: strictly shorter
                     // every pass, whatever the script.
                     text = agent_tools.truncateUtf8(text, text.len / 2);
@@ -2417,6 +2492,8 @@ fn executeModelTools(
                 try details.map.put(arena, "query_index", .{ .integer = @intCast(index) });
                 plan_step.details = details;
                 const step_index = try live.startStep(plan_step);
+                budget.runner.role = .query_builder;
+                defer budget.runner.role = .tool_loop;
                 const built = runner.buildQuery(arena, .{
                     .intent = args.value.intent,
                     .table = scope.table,
@@ -2425,7 +2502,7 @@ fn executeModelTools(
                     .max_internal_iterations = @min(rounds - budget.used, planning_calls),
                 }, .{ .ptr = &budget, .vtable = &.{ .execute_chain = AgentGenerationBudget.generate } }) catch |err| {
                     try live.completeStep(step_index, plan_step);
-                    if (err == error.AgentToolLimitExceeded) {
+                    if (err == error.AgentToolLimitExceeded or isUsageBudgetError(err)) {
                         outcome.rounds = budget.used;
                         outcome.exhausted = true;
                         return outcome;
@@ -2599,7 +2676,9 @@ fn executeModelTools(
             const context_limit = toolContextLimit(request) -| tool_context_tokens;
             var count = found.len;
             var payload: []const u8 = try std.json.Stringify.valueAlloc(arena, .{ .hits = found, .results = executed.summaries, .truncated = false }, .{});
-            while (agent_tools.estimateTokens(payload) > context_limit and count > 0) {
+            // A policy may keep fewer hits, never fewer than one.
+            const shaped = shapedToolLimit(request, tool_context_tokens, payload, .search, budget.used, budget.runner.ledger);
+            while (count > 0 and (agent_tools.estimateTokens(payload) > context_limit or (agent_tools.estimateTokens(payload) > shaped and count > 1))) {
                 count -= 1;
                 payload = try std.json.Stringify.valueAlloc(arena, .{ .hits = found[0..count], .results = executed.summaries, .truncated = true }, .{});
             }
@@ -2646,6 +2725,21 @@ fn hasQuerySummaryEvidence(summaries: []const metadata_openapi.QueryResult) bool
 // All evidence retained in model history shares one token budget, including
 // web, fetched, database, and navigation results. Tool metadata is counted
 // with the conservative agent_tools.estimateTokens estimate.
+/// The `agent.tool_output` policy's share of the remaining tool context for
+/// one result, given its unshaped size; `remaining` without a policy.
+fn shapedToolLimit(request: RetrievalAgentRequest, used: usize, payload: []const u8, tool: policy_hooks.ToolKind, round: i64, ledger: ?*agent_usage.Ledger) usize {
+    const limit = toolContextLimit(request);
+    const remaining = limit -| used;
+    const pct = agent_policy.installed(policy_hooks.ToolOutput, .agent_tool_output, .{
+        .tool = tool,
+        .size_pct = agent_policy.pctOf(agent_tools.estimateTokens(payload), remaining),
+        .context_used_pct = @min(100, agent_policy.pctOf(used, limit)),
+        .round = agent_policy.clampU32(round),
+        .spend_room_pct = if (ledger) |l| l.spendRoomPct() else 100,
+    }) orelse return remaining;
+    return remaining * @as(usize, @intCast(std.math.clamp(pct, 10, 100))) / 100;
+}
+
 fn toolContextLimit(request: RetrievalAgentRequest) usize {
     return if (request.max_context_tokens) |tokens| @intCast(@min(@max(tokens - (request.reserve_tokens orelse 4000), 0), 16384)) else 8192;
 }
@@ -13083,6 +13177,151 @@ test "retrieval agent context policies compact early and reject unchecked polici
         try std.testing.expectEqual(@as(usize, 0), fake.summaries + fake.generations);
         try std.testing.expectEqual(@as(u16, 400), agent_context.failure(error.InvalidContextPolicy).?.status);
     }
+}
+
+test "retrieval agent reports token usage, cost by role, and enforces usage budgets" {
+    const Fake = struct {
+        generations: usize = 0,
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            return .{ .json = try a.dupe(u8, "{\"responses\":[{\"status\":200,\"took\":1,\"hits\":{\"hits\":[{\"_id\":\"doc:42\",\"_score\":1.0,\"_source\":{\"body\":\"deadline Friday\"}}]}}]}") };
+        }
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, _: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.generations += 1;
+            return .{ .allocator = a, .content = try a.dupe(u8, "doc:42 is due Friday"), .usage = .{ .input_tokens = 1000, .output_tokens = 50 } };
+        }
+    };
+    const prices = [_]agent_usage.Price{.{ .provider = "antfly", .model = "*", .input = 2_000_000, .output = 10_000_000 }};
+    const saved = agent_usage.priceTable();
+    agent_usage.setPriceTable(.{ .prices = &prices });
+    defer agent_usage.setPriceTable(saved);
+    const template =
+        \\{"query":"deadline","queries":[{"table":"docs","full_text_search":{"match":"deadline"}}],"stream":false,"generator":{"provider":"PROVIDER","model":"main","max_tokens":100},"steps":{"generation":{}}BUDGET}
+    ;
+    const Case = struct { provider: []const u8, budget: []const u8 };
+    const run = struct {
+        fn body(c: Case) ![]u8 {
+            const a = try std.mem.replaceOwned(u8, std.testing.allocator, template, "PROVIDER", c.provider);
+            defer std.testing.allocator.free(a);
+            return std.mem.replaceOwned(u8, std.testing.allocator, a, "BUDGET", c.budget);
+        }
+    };
+    {
+        var fake = Fake{};
+        const body = try run.body(.{ .provider = "antfly", .budget = ",\"usage_budget\":{\"max_total_tokens\":100000,\"max_cost_micro_usd\":100000}" });
+        defer std.testing.allocator.free(body);
+        const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
+        defer std.testing.allocator.free(encoded);
+        const parsed = try std.json.parseFromSlice(RetrievalAgentResult, std.testing.allocator, encoded, .{});
+        defer parsed.deinit();
+        const usage = parsed.value.usage.?;
+        try std.testing.expectEqual(@as(i64, 1000), usage.input_tokens.?);
+        try std.testing.expectEqual(@as(i64, 50), usage.output_tokens.?);
+        try std.testing.expectEqual(@as(i64, 1050), usage.total_tokens.?);
+        try std.testing.expectEqual(@as(i64, 0), usage.estimated_calls.?);
+        // 1000 tokens at $2/M plus 50 at $10/M.
+        try std.testing.expectEqual(@as(i64, 2500), usage.cost_micro_usd.?);
+        try std.testing.expectEqual(@as(usize, 1), usage.roles.?.len);
+        try std.testing.expectEqualStrings("generation", usage.roles.?[0].role);
+    }
+    // The worst case (estimated input plus max_tokens) exceeds the cap: the
+    // call is never sent.
+    {
+        var fake = Fake{};
+        const body = try run.body(.{ .provider = "antfly", .budget = ",\"usage_budget\":{\"max_total_tokens\":200}" });
+        defer std.testing.allocator.free(body);
+        try std.testing.expectError(error.AgentTokenBudgetExceeded, executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body));
+        try std.testing.expectEqual(@as(usize, 0), fake.generations);
+    }
+    // A cost budget needs a price for every model in the chain.
+    {
+        var fake = Fake{};
+        const body = try run.body(.{ .provider = "ollama", .budget = ",\"usage_budget\":{\"max_cost_micro_usd\":100000}" });
+        defer std.testing.allocator.free(body);
+        try std.testing.expectError(error.AgentCostUnpriced, executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body));
+        try std.testing.expectEqual(@as(usize, 0), fake.generations);
+        try std.testing.expectEqual(@as(u16, 400), agent_context.failure(error.AgentCostUnpriced).?.status);
+    }
+    {
+        var fake = Fake{};
+        const body = try run.body(.{ .provider = "antfly", .budget = ",\"usage_budget\":{\"max_total_tokens\":-1}" });
+        defer std.testing.allocator.free(body);
+        try std.testing.expectError(error.InvalidRetrievalAgentRequest, executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body));
+    }
+}
+
+test "retrieval agent loop policies stop early, shrink tool results and pick a chain tier" {
+    const Fake = struct {
+        turns: usize = 0,
+        /// Whether each turn ran on the "small" link.
+        small: [8]bool = @splat(false),
+        tool_bytes: [8]usize = @splat(0),
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            const text: [2000]u8 = @splat('x');
+            return .{ .json = try std.fmt.allocPrint(a,
+                \\{{"responses":[{{"status":200,"took":1,"hits":{{"hits":[{{"_id":"a","_score":1,"_source":{{"body":"{0s}"}}}},{{"_id":"b","_score":1,"_source":{{"body":"{0s}"}}}},{{"_id":"c","_score":1,"_source":{{"body":"{0s}"}}}}]}}}}]}}
+            , .{&text}) };
+        }
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.small[self.turns] = std.mem.eql(u8, chain[0].generator.model, "small");
+            var tools: usize = 0;
+            for (messages) |m| if (m.role == .tool) {
+                self.tool_bytes[tools] = m.content.?.text.len;
+                tools += 1;
+            };
+            self.turns += 1;
+            if (self.turns >= 4) return .{ .allocator = a, .content = try a.dupe(u8, "done") };
+            const calls = try a.alloc(generating.ToolCall, 1);
+            calls[0] = .{ .id = try std.fmt.allocPrint(a, "call-{d}", .{self.turns}), .name = try a.dupe(u8, "search"), .arguments = try a.dupe(u8, "{\"query_index\":0}") };
+            return .{ .allocator = a, .content = try a.dupe(u8, ""), .tool_calls = calls };
+        }
+    };
+    const body =
+        \\{"query":"q","stream":false,"max_internal_iterations":6,"steps":{"generation":{"chain":[{"generator":{"provider":"antfly","model":"big"}},{"generator":{"provider":"antfly","model":"small"}}]}},"queries":[{"table":"docs","full_text_search":{"match":"q"}}]}
+    ;
+    const reg = try agent_policy.registry();
+    const run = struct {
+        fn go(fake: *Fake) !std.json.Parsed(RetrievalAgentResult) {
+            const encoded = try executeJson(std.testing.allocator, .{ .ptr = fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
+            defer std.testing.allocator.free(encoded);
+            return std.json.parseFromSlice(RetrievalAgentResult, std.testing.allocator, encoded, .{ .allocate = .alloc_always });
+        }
+    };
+    // Defaults: every round on the first link, full-size results.
+    var baseline = Fake{};
+    {
+        const parsed = try run.go(&baseline);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 4), baseline.turns);
+        try std.testing.expect(!baseline.small[0]);
+    }
+    try std.testing.expect((try reg.install(.agent_stop_check, .active, "stall", "if s.searches > 0 and s.new_hits == 0 then stop else proceed")).ok());
+    defer _ = reg.uninstall(.agent_stop_check, .active);
+    try std.testing.expect((try reg.install(.agent_tool_output, .active, "lean", "if s.context_used_pct > 0 then 10 else 100")).ok());
+    defer _ = reg.uninstall(.agent_tool_output, .active);
+    try std.testing.expect((try reg.install(.agent_model_tier, .active, "cheap", "if s.role == tool_loop then s.chain_links - 1 else 0")).ok());
+    defer _ = reg.uninstall(.agent_model_tier, .active);
+    var fake = Fake{};
+    const parsed = try run.go(&fake);
+    defer parsed.deinit();
+    // Round 2 found nothing new: the stop check ends the loop before round 3.
+    try std.testing.expectEqual(@as(usize, 2), fake.turns);
+    try std.testing.expectEqual(AgentStatus.incomplete, parsed.value.status);
+    var stopped = false;
+    for (parsed.value.steps.?) |step| stopped = stopped or std.mem.eql(u8, step.name, "stop_check");
+    try std.testing.expect(stopped);
+    try std.testing.expect(fake.small[0] and fake.small[1]);
+    // The first result keeps all three hits; later ones are shrunk.
+    try std.testing.expectEqual(baseline.tool_bytes[0], fake.tool_bytes[0]);
+    var shrunk = Fake{};
+    _ = reg.uninstall(.agent_stop_check, .active);
+    {
+        const again = try run.go(&shrunk);
+        defer again.deinit();
+    }
+    try std.testing.expect(shrunk.tool_bytes[1] < baseline.tool_bytes[1]);
+    try std.testing.expect(shrunk.tool_bytes[1] > 0);
 }
 
 test "retrieval agent context absent and fitting policies avoid summarization" {

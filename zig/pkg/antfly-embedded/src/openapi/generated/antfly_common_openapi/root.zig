@@ -3,6 +3,7 @@
 
 pub const types = @import("types.zig");
 
+pub const AgentsConfig = types.AgentsConfig;
 pub const AwsCredentialConfig = types.AwsCredentialConfig;
 pub const BackupConfig = types.BackupConfig;
 pub const CdcConnectionConfig = types.CdcConnectionConfig;
@@ -35,6 +36,7 @@ pub const LiteStorageConfig = types.LiteStorageConfig;
 pub const LocalStorageConfig = types.LocalStorageConfig;
 pub const McpConfig = types.McpConfig;
 pub const MetadataInfo = types.MetadataInfo;
+pub const ModelPrice = types.ModelPrice;
 pub const NamedChainLink = types.NamedChainLink;
 pub const NativeSecretStoreConfig = types.NativeSecretStoreConfig;
 pub const ObjectStorageConfig = types.ObjectStorageConfig;

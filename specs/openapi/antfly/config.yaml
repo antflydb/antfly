@@ -405,6 +405,48 @@ components:
               type: string
               pattern: "^[0-9A-Fa-f]{64}$"
               description: Hexadecimal incarnation returned by spool provisioning.
+    AgentsConfig:
+      type: object
+      additionalProperties: false
+      description: Operator settings for native agents.
+      properties:
+        model_prices:
+          type: array
+          maxItems: 256
+          description: |
+            Prices used to report agent model cost and to enforce
+            max_cost_micro_usd budgets. A model with no price is reported in
+            tokens only, and a request with a cost cap that uses it is
+            rejected. Prices are operator configuration; requests cannot
+            supply them.
+          items:
+            $ref: "#/components/schemas/ModelPrice"
+    ModelPrice:
+      type: object
+      additionalProperties: false
+      required: [provider, model, input_micro_usd_per_mtok, output_micro_usd_per_mtok]
+      properties:
+        provider:
+          type: string
+          description: Generator provider, for example anthropic or openai.
+        model:
+          type: string
+          description: Exact model name, or "*" for every model of the provider without an exact entry.
+        input_micro_usd_per_mtok:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Micro-USD per million input tokens; $3 per million is 3000000.
+        cached_input_micro_usd_per_mtok:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Micro-USD per million cached input tokens; defaults to the input price.
+        output_micro_usd_per_mtok:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Micro-USD per million output tokens.
     Config:
       type: object
       properties:
@@ -412,6 +454,8 @@ components:
           type: string
           description: "Internal version of antfly"
           example: "0.0.1"
+        agents:
+          $ref: "#/components/schemas/AgentsConfig"
         log:
           $ref: "../shared/logging.yaml#/components/schemas/Config"
         health_enabled:

@@ -93,6 +93,61 @@ pub const Config = struct {
     connections: ConnectionsConfig = .{},
     connectors: ConnectorsConfig = .{},
     shard_allocation: ShardAllocationConfig = .{},
+    agents: AgentsConfig = .{},
+
+    /// Operator settings for native agents. Prices are micro-USD per
+    /// million tokens.
+    pub const AgentsConfig = struct {
+        model_prices: []const ModelPrice = &.{},
+
+        pub const ModelPrice = struct {
+            provider: []const u8,
+            model: []const u8,
+            input: u64,
+            cached_input: ?u64 = null,
+            output: u64,
+        };
+
+        fn fromOpenApi(alloc: std.mem.Allocator, value: ?common_openapi.AgentsConfig) !AgentsConfig {
+            const cfg = value orelse return .{};
+            const prices = cfg.model_prices orelse return .{};
+            if (prices.len > 256) return error.InvalidConfig;
+            const out = try alloc.alloc(ModelPrice, prices.len);
+            var built: usize = 0;
+            errdefer {
+                for (out[0..built]) |p| {
+                    alloc.free(p.provider);
+                    alloc.free(p.model);
+                }
+                alloc.free(out);
+            }
+            for (prices, out) |p, *dst| {
+                if (p.provider.len == 0 or p.model.len == 0 or p.input_micro_usd_per_mtok < 0 or p.output_micro_usd_per_mtok < 0 or
+                    (p.cached_input_micro_usd_per_mtok orelse 0) < 0) return error.InvalidConfig;
+                for (out[0..built]) |prior| if (std.mem.eql(u8, prior.provider, p.provider) and std.mem.eql(u8, prior.model, p.model)) return error.InvalidConfig;
+                const provider = try alloc.dupe(u8, p.provider);
+                errdefer alloc.free(provider);
+                dst.* = .{
+                    .provider = provider,
+                    .model = try alloc.dupe(u8, p.model),
+                    .input = @intCast(p.input_micro_usd_per_mtok),
+                    .cached_input = if (p.cached_input_micro_usd_per_mtok) |v| @intCast(v) else null,
+                    .output = @intCast(p.output_micro_usd_per_mtok),
+                };
+                built += 1;
+            }
+            return .{ .model_prices = out };
+        }
+
+        fn deinit(self: *AgentsConfig, alloc: std.mem.Allocator) void {
+            for (self.model_prices) |p| {
+                alloc.free(p.provider);
+                alloc.free(p.model);
+            }
+            alloc.free(self.model_prices);
+            self.* = .{};
+        }
+    };
 
     pub const PublicInferenceConfig = struct {
         enabled: bool = false,
@@ -962,6 +1017,8 @@ pub const Config = struct {
         errdefer storage_config.deinit(alloc);
         var connections = try parseConnectionsConfig(alloc, root.get("connections"));
         errdefer deinitConnectionsConfig(alloc, &connections);
+        var agents_config = try AgentsConfig.fromOpenApi(alloc, validated.value.agents);
+        errdefer agents_config.deinit(alloc);
         try validateStorageConnections(&storage_config, &connections);
         var connectors: ConnectorsConfig = .{};
         if (root.get("connectors")) |value| {
@@ -1146,6 +1203,7 @@ pub const Config = struct {
             } else .{},
             .remote_content = try remoteContentForConnections(alloc, raw_root.get("remote_content"), &connections),
             .connections = connections,
+            .agents = agents_config,
             .shard_allocation = .{
                 .default_shards_per_table = try optionalU32Field(root, "default_shards_per_table") orelse if (deployment_mode.supportsLite()) default_standalone_shards_per_table else default_config_shards_per_table,
                 .max_shard_size_bytes = try optionalU64Field(root, "max_shard_size_bytes") orelse default_max_shard_size_bytes,
@@ -1380,6 +1438,7 @@ pub const Config = struct {
         self.text_to_speech.deinit();
         if (self.remote_content) |*remote_content| remote_content.deinit(self.registry.allocator);
         deinitConnectionsConfig(self.registry.allocator, &self.connections);
+        self.agents.deinit(self.registry.allocator);
         self.registry.deinit();
         self.* = undefined;
     }
@@ -1627,6 +1686,27 @@ test "common config rejects Lite storage for distributed topology" {
         \\    "lite": { "path": "data.aflite" }
         \\  }
         \\}
+    ));
+}
+
+test "common config parses agent model prices and rejects invalid entries" {
+    var cfg = try Config.parseFromSlice(std.testing.allocator,
+        \\{
+        \\  "agents": { "model_prices": [
+        \\    { "provider": "anthropic", "model": "*", "input_micro_usd_per_mtok": 3000000, "output_micro_usd_per_mtok": 15000000 },
+        \\    { "provider": "openai", "model": "small", "input_micro_usd_per_mtok": 150000, "cached_input_micro_usd_per_mtok": 75000, "output_micro_usd_per_mtok": 600000 }
+        \\  ] }
+        \\}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), cfg.agents.model_prices.len);
+    try std.testing.expectEqualStrings("*", cfg.agents.model_prices[0].model);
+    try std.testing.expectEqual(@as(?u64, 75000), cfg.agents.model_prices[1].cached_input);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{ "agents": { "model_prices": [
+        \\  { "provider": "openai", "model": "small", "input_micro_usd_per_mtok": 1, "output_micro_usd_per_mtok": 1 },
+        \\  { "provider": "openai", "model": "small", "input_micro_usd_per_mtok": 2, "output_micro_usd_per_mtok": 2 }
+        \\] } }
     ));
 }
 

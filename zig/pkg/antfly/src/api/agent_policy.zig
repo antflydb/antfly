@@ -25,7 +25,7 @@ const preparation = @import("antfly_generating").context_management.preparation;
 
 pub const Registry = policy.Registry;
 pub const Report = policy.registry.Report;
-const hooks = policy.hooks;
+pub const hooks = policy.hooks;
 
 var shared_registry: ?*Registry = null;
 var shared_lock: std.atomic.Mutex = .unlocked;
@@ -50,6 +50,33 @@ pub fn registry() error{OutOfMemory}!*Registry {
     };
     @atomicStore(?*Registry, &shared_registry, r, .release);
     return r;
+}
+
+fn OutputOf(comptime H: type) type {
+    return @typeInfo(@TypeOf(H.T.decode)).@"fn".return_type.?;
+}
+
+/// Decides with the installed policy for hook `H` (one of `hooks.*`), or
+/// returns null when none is installed so the mechanism keeps its own
+/// default path untouched.
+pub fn installed(comptime H: type, id: hooks.Id, input: H.Input) ?OutputOf(H) {
+    const reg = registry() catch return null;
+    if (!reg.configured(id)) return null;
+    const encoded = H.T.encode(input);
+    return H.T.decode(reg.decide(id, &encoded, null).value);
+}
+
+/// Clamps a count into a policy input's u32 range.
+pub fn clampU32(v: anytype) u32 {
+    return @intCast(std.math.clamp(v, 0, std.math.maxInt(u32)));
+}
+
+/// `part` as a percentage of `whole`, saturating; 0 for an empty whole.
+pub fn pctOf(part: anytype, whole: anytype) u32 {
+    const p: u128 = @intCast(@max(part, 0));
+    const w: u128 = @intCast(@max(whole, 0));
+    if (w == 0) return 0;
+    return @intCast(@min(p * 100 / w, std.math.maxInt(u32)));
 }
 
 /// Policy hooks for one context preparation. Holds references to the
@@ -148,4 +175,15 @@ test "agent policy context hooks check request policies once and decide with the
         .compaction_target = "if s.messages_since_compaction >= 2 then 30 else 100",
     } }, &bad));
     try std.testing.expectEqualStrings("no_thrashing", bad.report.rule().?);
+}
+
+test "agent policy installed hooks decide only when installed" {
+    const reg = try registry();
+    const input: hooks.StopCheck.Input = .{ .round = 3, .rounds_left = 2, .searches = 2, .hits = 5, .new_hits = 0, .spend_room_pct = 100 };
+    try std.testing.expect(installed(hooks.StopCheck, .agent_stop_check, input) == null);
+    const report = try reg.install(.agent_stop_check, .active, "stall", "if s.searches > 0 and s.new_hits == 0 then stop else proceed");
+    try std.testing.expect(report.ok());
+    defer _ = reg.uninstall(.agent_stop_check, .active);
+    try std.testing.expectEqual(hooks.StopAction.stop, installed(hooks.StopCheck, .agent_stop_check, input).?);
+    try std.testing.expectEqual(@as(u32, 50), pctOf(@as(usize, 5), @as(i64, 10)));
 }

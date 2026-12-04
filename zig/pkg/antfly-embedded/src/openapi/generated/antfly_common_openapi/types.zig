@@ -14,6 +14,34 @@ const antfly_reranking_openapi = @import("antfly_reranking_openapi");
 const antfly_resources_openapi = @import("antfly_resources_openapi");
 const antfly_scraping_openapi = @import("antfly_scraping_openapi");
 
+/// Operator settings for native agents.
+pub const AgentsConfig = struct {
+    /// Prices used to report agent model cost and to enforce max_cost_micro_usd budgets. A model with no price is reported in tokens only, and a request with a cost cap that uses it is rejected. Prices are operator configuration; requests cannot supply them.
+    model_prices: ?[]const ModelPrice = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model_prices", "model_prices", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model_prices) |value| {
+            try jw.objectField("model_prices");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Per-connection AWS credential identity. Each named connection owns an independent refresh cache, allowing lanes to use different accounts, profiles, or workload identities.
 pub const AwsCredentialConfig = struct {
     source: []const u8,
@@ -247,6 +275,7 @@ pub const CdcConnectionVariant = struct {
 pub const Config = struct {
     /// Internal version of antfly
     version: ?[]const u8 = null,
+    agents: ?AgentsConfig = null,
     log: ?antfly_logging_openapi.Config = null,
     /// Enables the health/metrics server. Defaults to true.
     health_enabled: ?bool = null,
@@ -324,6 +353,7 @@ pub const Config = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "version", "version", true },
+        .{ "agents", "agents", true },
         .{ "log", "log", false },
         .{ "health_enabled", "health_enabled", true },
         .{ "health_port", "health_port", true },
@@ -382,6 +412,10 @@ pub const Config = struct {
         try jw.beginObject();
         if (self.version) |value| {
             try jw.objectField("version");
+            try jw.write(value);
+        }
+        if (self.agents) |value| {
+            try jw.objectField("agents");
             try jw.write(value);
         }
         if (self.log) |value| {
@@ -2052,6 +2086,53 @@ pub const MetadataInfo = struct {
             try jw.objectField("orchestration_urls");
             try jw.write(value);
         }
+        try jw.endObject();
+    }
+};
+
+pub const ModelPrice = struct {
+    /// Generator provider, for example anthropic or openai.
+    provider: []const u8,
+    /// Exact model name, or "*" for every model of the provider without an exact entry.
+    model: []const u8,
+    /// Micro-USD per million input tokens; $3 per million is 3000000.
+    input_micro_usd_per_mtok: i64,
+    /// Micro-USD per million cached input tokens; defaults to the input price.
+    cached_input_micro_usd_per_mtok: ?i64 = null,
+    /// Micro-USD per million output tokens.
+    output_micro_usd_per_mtok: i64,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "input_micro_usd_per_mtok", "input_micro_usd_per_mtok", false },
+        .{ "cached_input_micro_usd_per_mtok", "cached_input_micro_usd_per_mtok", true },
+        .{ "output_micro_usd_per_mtok", "output_micro_usd_per_mtok", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        try jw.objectField("input_micro_usd_per_mtok");
+        try jw.write(self.input_micro_usd_per_mtok);
+        if (self.cached_input_micro_usd_per_mtok) |value| {
+            try jw.objectField("cached_input_micro_usd_per_mtok");
+            try jw.write(value);
+        }
+        try jw.objectField("output_micro_usd_per_mtok");
+        try jw.write(self.output_micro_usd_per_mtok);
         try jw.endObject();
     }
 };

@@ -35979,6 +35979,20 @@ components:
         prune_stats:
           $ref: '#/components/schemas/PruneStats'
           description: Token pruning statistics, present when max_context_tokens was configured
+        estimated_calls:
+          type: integer
+          format: int64
+          description: Model calls whose usage the provider did not report; their input tokens are estimates.
+        cost_micro_usd:
+          type: integer
+          format: int64
+          description: Model cost in micro-USD from the node's agents.model_prices table; present only
+            when every call was priced.
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentRoleUsage'
+          description: Usage by role.
     RetrievalStepConfig:
       type: object
       description: >
@@ -36106,6 +36120,68 @@ components:
           type: integer
           format: int64
           description: Kept exchanges reduced anyway so the prompt fits target_input_tokens.
+    AgentUsageBudget:
+      type: object
+      description: >
+        Optional token and cost caps for one agent request. Every model call
+
+        reserves its worst case (estimated input plus its output limit, at the
+
+        highest rate of any chain link) before it is sent and settles to the
+
+        provider's reported usage afterwards, so spent plus reserved never
+
+        exceeds a cap. A tool loop that reaches a cap stops like one that
+
+        exhausts its call budget.
+      properties:
+        max_total_tokens:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Cap on input plus output tokens across the request's model calls.
+        max_cost_micro_usd:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Cap on model cost in micro-USD from the node's agents.model_prices table. Rejected
+            with 400 when a model in the chain has no configured price.
+    AgentRoleUsage:
+      type: object
+      required:
+        - role
+      description: Model usage for one role of an agent run.
+      properties:
+        role:
+          type: string
+          enum:
+            - generation
+            - tool_loop
+            - summary
+            - classification
+            - planner
+            - reflection
+            - writer
+            - verifier
+            - query_builder
+            - other
+        llm_calls:
+          type: integer
+          format: int64
+        estimated_calls:
+          type: integer
+          format: int64
+          description: Calls whose usage the provider did not report; their input tokens are estimates.
+        input_tokens:
+          type: integer
+          format: int64
+        output_tokens:
+          type: integer
+          format: int64
+        cost_micro_usd:
+          type: integer
+          format: int64
+          description: Present only when every call of the role was priced.
     AgentContextPolicies:
       type: object
       description: >
@@ -36251,6 +36327,8 @@ components:
       properties:
         context_management:
           $ref: '#/components/schemas/AgentContextManagement'
+        usage_budget:
+          $ref: '#/components/schemas/AgentUsageBudget'
         query:
           type: string
           description: User's natural language query
@@ -36622,6 +36700,28 @@ components:
           maximum: 32000
           default: 4000
           description: Output token budget for the report writer.
+        max_total_tokens:
+          type: integer
+          format: int64
+          minimum: 1
+          description: >
+            Optional cap on input plus output tokens across every model call in
+
+            the run, researchers included. Each call reserves its worst case
+
+            (estimated input plus its output limit) before it is sent; a call
+
+            that would exceed the cap is not sent.
+        max_cost_micro_usd:
+          type: integer
+          format: int64
+          minimum: 1
+          description: >
+            Optional cap on model cost in micro-USD, priced from the node's
+
+            agents.model_prices table at the highest rate of any chain link.
+
+            Rejected with 400 when a model in a chain has no configured price.
         deadline_ms:
           type: integer
           minimum: 1000
@@ -37006,6 +37106,29 @@ components:
           type: integer
           format: int64
           description: Wall-clock time consumed so far.
+        input_tokens:
+          type: integer
+          format: int64
+          description: Input tokens across every model call, researchers included.
+        output_tokens:
+          type: integer
+          format: int64
+        total_tokens:
+          type: integer
+          format: int64
+        estimated_calls:
+          type: integer
+          format: int64
+          description: Model calls whose usage the provider did not report; their input tokens are estimates.
+        cost_micro_usd:
+          type: integer
+          format: int64
+          description: Model cost in micro-USD from the node's agents.model_prices table; present only
+            when every call was priced.
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentRoleUsage'
     ResearchState:
       type: object
       description: >
@@ -37077,6 +37200,8 @@ components:
             - max_rounds
             - max_llm_calls
             - max_tool_calls
+            - max_total_tokens
+            - max_cost_micro_usd
             - deadline
             - no_evidence
             - clarification_required
@@ -37089,6 +37214,8 @@ components:
             is still written)
 
             - max_llm_calls / max_tool_calls: a hard budget was exhausted
+
+            - max_total_tokens / max_cost_micro_usd: the next model call could exceed the usage budget
 
             - deadline: the wall-clock budget elapsed
 

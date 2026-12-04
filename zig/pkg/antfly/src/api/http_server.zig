@@ -4649,6 +4649,8 @@ pub const ApiHttpServer = struct {
         table_read_source: ?table_reads.TableReadSource,
         table_write_source: ?table_writes.TableWriteSource,
     ) ApiHttpServer {
+        // Operator prices for agent cost reporting and cost budgets.
+        if (cfg.node_config) |config| @import("agent_usage.zig").setPriceTable(.{ .prices = config.agents.model_prices });
         const owner_ids = allocRuntimeOwnerIds(cfg.backend_runtime) catch {
             @panic("API background owner registration failed");
         };
@@ -4845,6 +4847,11 @@ pub const ApiHttpServer = struct {
     }
 
     pub const PgwireStats = @import("../pgwire/server.zig").Server.Stats;
+
+    /// Agent model-call usage counters (process-wide).
+    pub fn appendAgentUsageMetrics(_: *ApiHttpServer, writer: *std.Io.Writer) !void {
+        try @import("agent_usage.zig").appendMetrics(writer);
+    }
 
     pub fn pgwireStats(self: *ApiHttpServer) ?PgwireStats {
         self.pgwire_mutex.lockUncancelable(self.embedding_provider_runtime.io);

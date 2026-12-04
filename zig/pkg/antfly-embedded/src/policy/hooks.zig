@@ -112,17 +112,224 @@ pub const ContextUnitAction = struct {
     };
 };
 
+// ---------------------------------------------------------------- agent loop
+
+pub const ToolKind = enum { search, web_search, fetch };
+
+/// `agent.tool_output`: called before a tool result enters the model-directed
+/// retrieval history. Returns the percentage of the remaining tool context
+/// the result may use. The mechanism shrinks the result (fewer hits, shorter
+/// page text) to fit, but always keeps at least one hit, and never lets a
+/// result exceed the remaining context whatever the policy returns. 100 is
+/// today's behavior.
+pub const ToolOutput = struct {
+    pub const Input = struct {
+        tool: ToolKind,
+        /// Unshaped result size as a percentage of the remaining tool context.
+        size_pct: u32,
+        /// Tool context already used, as a percentage of the limit.
+        context_used_pct: u32,
+        /// Model rounds completed.
+        round: u32,
+        /// Remaining usage budget, 0-100; 100 without a budget.
+        spend_room_pct: u32,
+
+        pub const ranges = .{
+            .size_pct = .{ 0, pct_cap },
+            .context_used_pct = .{ 0, 100 },
+            .round = .{ 0, 64 },
+            .spend_room_pct = .{ 0, 100 },
+        };
+    };
+    pub const T = Typed(Input, i64, .{ 10, 100 });
+    pub const definition: Definition = .{
+        .name = "agent.tool_output",
+        .description = "Percentage of the remaining tool context (10-100) one tool result may use; the result is shrunk to fit, keeping at least one hit.",
+        .schema = &T.schema,
+        .default_policy = "100",
+        .rules = &.{.{
+            .name = "keep_first_result",
+            .source = "s.context_used_pct == 0 => out >= 50",
+            .description = "The first result of a run may use at least half of the tool context.",
+        }},
+    };
+};
+
+pub const StopAction = enum { proceed, stop };
+
+/// `agent.stop_check`: called before each model round of the model-directed
+/// retrieval loop after the first. `stop` ends the loop with the evidence
+/// gathered so far (status incomplete); `proceed` is today's behavior.
+pub const StopCheck = struct {
+    pub const Input = struct {
+        round: u32,
+        rounds_left: u32,
+        /// Successful searches, web searches and fetches so far.
+        searches: u32,
+        hits: u32,
+        /// Hits gained in the previous round.
+        new_hits: u32,
+        spend_room_pct: u32,
+
+        pub const ranges = .{
+            .round = .{ 0, 64 },
+            .rounds_left = .{ 0, 64 },
+            .searches = .{ 0, 64 },
+            .hits = .{ 0, 10_000 },
+            .new_hits = .{ 0, 10_000 },
+            .spend_room_pct = .{ 0, 100 },
+        };
+    };
+    pub const T = Typed(Input, StopAction, .{ 0, 0 });
+    pub const definition: Definition = .{
+        .name = "agent.stop_check",
+        .description = "Whether the model-directed retrieval loop proceeds to another model round or stops with the evidence it has.",
+        .schema = &T.schema,
+        .default_policy = "proceed",
+        .rules = &.{.{
+            .name = "search_first",
+            .source = "s.searches == 0 => out == proceed",
+            .description = "Never stop before one successful search.",
+        }},
+    };
+};
+
+/// Mirrors the usage roles a model call is recorded under.
+pub const ModelRole = enum { generation, tool_loop, summary, classification, planner, reflection, writer, verifier, query_builder, other };
+
+/// `agent.model_tier`: called before each agent model call whose chain has
+/// more than one link. Returns the index of the first link to try; the links
+/// before it are skipped and the rest stay as fallbacks. 0 is today's
+/// behavior. Use cheaper models later in the chain.
+pub const ModelTier = struct {
+    pub const Input = struct {
+        role: ModelRole,
+        chain_links: u32,
+        /// Model calls already made by this request.
+        calls: u32,
+        spend_room_pct: u32,
+
+        pub const ranges = .{
+            .chain_links = .{ 1, 8 },
+            .calls = .{ 0, 1000 },
+            .spend_room_pct = .{ 0, 100 },
+        };
+    };
+    pub const T = Typed(Input, i64, .{ 0, 7 });
+    pub const definition: Definition = .{
+        .name = "agent.model_tier",
+        .description = "Index of the first chain link to try for an agent model call (0-7); earlier links are skipped.",
+        .schema = &T.schema,
+        .default_policy = "0",
+        .rules = &.{.{
+            .name = "in_chain",
+            .source = "out < s.chain_links",
+            .description = "The chosen link exists.",
+        }},
+    };
+};
+
+// ---------------------------------------------------------------- research
+
+/// `research.allocate_budget`: called once per research round. Returns the
+/// percentage of the equal per-researcher share of remaining model calls each
+/// researcher gets this round; the rest stays for later rounds (reflection may
+/// add sub-questions). Researchers always get at least two calls. 100 is
+/// today's behavior.
+pub const ResearchShare = struct {
+    pub const Input = struct {
+        round: u32,
+        rounds_left: u32,
+        researchers: u32,
+        /// The equal share of remaining model calls per researcher.
+        share_calls: u32,
+        spend_room_pct: u32,
+
+        pub const ranges = .{
+            .round = .{ 0, 8 },
+            .rounds_left = .{ 0, 8 },
+            .researchers = .{ 1, 8 },
+            .share_calls = .{ 0, 400 },
+            .spend_room_pct = .{ 0, 100 },
+        };
+    };
+    pub const T = Typed(Input, i64, .{ 25, 100 });
+    pub const definition: Definition = .{
+        .name = "research.allocate_budget",
+        .description = "Percentage (25-100) of the equal per-researcher share of remaining model calls each researcher gets this round.",
+        .schema = &T.schema,
+        .default_policy = "100",
+        .rules = &.{.{
+            .name = "spend_on_last_round",
+            .source = "s.rounds_left == 0 => out == 100",
+            .description = "The last round funds researchers fully.",
+        }},
+    };
+};
+
+pub const VerifyAction = enum { verify, skip };
+
+/// `research.verify_focus`: called for each report section before the
+/// verifier runs. Skipped sections are not sent to the verifier; with every
+/// section skipped the verifier call is not made. `verify` is today's
+/// behavior.
+pub const VerifyFocus = struct {
+    pub const Input = struct {
+        sections: u32,
+        /// Citation markers in the whole report that did not resolve.
+        unresolved_markers: u32,
+        section: struct {
+            index: u32,
+            /// Resolved citation markers in the section.
+            citations: u32,
+            /// The section cites no evidence.
+            uncited: bool,
+            kbytes: u32,
+
+            pub const ranges = .{
+                .index = .{ 0, 63 },
+                .citations = .{ 0, 1000 },
+                .kbytes = .{ 0, 1000 },
+            };
+        },
+
+        pub const ranges = .{ .sections = .{ 1, 64 }, .unresolved_markers = .{ 0, 1000 } };
+    };
+    pub const T = Typed(Input, VerifyAction, .{ 0, 0 });
+    pub const definition: Definition = .{
+        .name = "research.verify_focus",
+        .description = "Whether the verifier checks one report section.",
+        .schema = &T.schema,
+        .default_policy = "verify",
+        .rules = &.{.{
+            .name = "verify_uncited",
+            .source = "section.uncited => out == verify",
+            .description = "Sections that cite no evidence are always verified.",
+        }},
+    };
+};
+
 // ---------------------------------------------------------------- catalog
 
 pub const Id = enum(u8) {
     agent_compaction_target,
     agent_unit_action,
+    agent_tool_output,
+    agent_stop_check,
+    agent_model_tier,
+    research_allocate_budget,
+    research_verify_focus,
 };
 
 pub fn definition(id: Id) Definition {
     return switch (id) {
         .agent_compaction_target => CompactionTarget.definition,
         .agent_unit_action => ContextUnitAction.definition,
+        .agent_tool_output => ToolOutput.definition,
+        .agent_stop_check => StopCheck.definition,
+        .agent_model_tier => ModelTier.definition,
+        .research_allocate_budget => ResearchShare.definition,
+        .research_verify_focus => VerifyFocus.definition,
     };
 }
 
@@ -179,4 +386,47 @@ test "compaction target rules accept early compaction and reject thrashing" {
     defer too_low.deinit(testing.allocator);
     const r2 = try hook.check(testing.allocator, &too_low, &.{}, .{});
     try testing.expectEqualStrings("output_range", hook.ruleName(r2.outcome.violated.rule, &.{}));
+}
+
+test "agent loop hooks reject policies that break their rules" {
+    const cases = [_]struct { id: Id, source: []const u8, rule: []const u8 }{
+        .{ .id = .agent_tool_output, .source = "if s.size_pct > 50 then 20 else 100", .rule = "keep_first_result" },
+        .{ .id = .agent_stop_check, .source = "if s.new_hits == 0 then stop else proceed", .rule = "search_first" },
+        .{ .id = .agent_model_tier, .source = "if s.spend_room_pct < 50 then 1 else 0", .rule = "in_chain" },
+        .{ .id = .research_allocate_budget, .source = "if s.researchers > 2 then 50 else 100", .rule = "spend_on_last_round" },
+        .{ .id = .research_verify_focus, .source = "if section.citations < 2 then skip else verify", .rule = "verify_uncited" },
+    };
+    const good = [_]struct { id: Id, source: []const u8 }{
+        .{ .id = .agent_tool_output, .source = "if s.context_used_pct > 0 and s.size_pct > 50 then 40 else 100" },
+        .{ .id = .agent_stop_check, .source = "if s.searches > 0 and s.round >= 2 and s.new_hits == 0 then stop else proceed" },
+        .{ .id = .agent_model_tier, .source = "if s.spend_room_pct < 50 then s.chain_links - 1 else 0" },
+        .{ .id = .research_allocate_budget, .source = "if s.rounds_left > 0 and s.researchers > 2 then 50 else 100" },
+        .{ .id = .research_verify_focus, .source = "if not section.uncited and section.citations >= 4 and s.unresolved_markers == 0 then skip else verify" },
+    };
+    for (cases) |c| {
+        var diag: lang.Diagnostic = .{};
+        var hook = try runtime.Hook.init(testing.allocator, definition(c.id), &diag);
+        defer hook.deinit(testing.allocator);
+        var p = hook.compilePolicy(testing.allocator, c.source, &diag) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ c.source, diag.message() });
+            return err;
+        };
+        defer p.deinit(testing.allocator);
+        const r = try hook.check(testing.allocator, &p, &.{}, .{});
+        try testing.expect(r.outcome == .violated);
+        try testing.expectEqualStrings(c.rule, hook.ruleName(r.outcome.violated.rule, &.{}));
+    }
+    for (good) |c| {
+        var diag: lang.Diagnostic = .{};
+        var hook = try runtime.Hook.init(testing.allocator, definition(c.id), &diag);
+        defer hook.deinit(testing.allocator);
+        var p = hook.compilePolicy(testing.allocator, c.source, &diag) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ c.source, diag.message() });
+            return err;
+        };
+        defer p.deinit(testing.allocator);
+        const r = try hook.check(testing.allocator, &p, &.{}, .{});
+        if (!r.ok()) std.debug.print("{s}: {any}\n", .{ c.source, r.outcome });
+        try testing.expect(r.ok());
+    }
 }

@@ -334,6 +334,7 @@ pub const HealthSource = struct {
             try antfly.common.request_admission.appendPrometheusMetrics(writer, .query, query);
             try antfly.common.request_admission.appendPrometheusMetrics(writer, .write, write);
             try antfly.common.request_admission.appendPrometheusMetrics(writer, .inference, inference);
+            try public_api.appendAgentUsageMetrics(writer);
         }
 
         try append(writer, "antfly_raft_hosted_groups", "gauge", "Number of raft groups hosted on this node", @intCast(host_metrics.hosted_groups));

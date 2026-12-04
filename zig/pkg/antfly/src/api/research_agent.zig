@@ -37,6 +37,9 @@ const metadata = @import("antfly_metadata_openapi");
 const generating_openapi = @import("antfly_generating_openapi");
 const generating = @import("antfly_generating");
 const agent_context = @import("agent_context.zig");
+const agent_usage = @import("agent_usage.zig");
+const agent_policy = @import("agent_policy.zig");
+const policy_hooks = agent_policy.hooks;
 const platform_time = @import("antfly_platform").time;
 
 pub const QueryRunner = retrieval_agent.QueryRunner;
@@ -467,6 +470,9 @@ const Run = struct {
     query_runner: QueryRunner,
     generator: GenerationRunner,
     context_events: std.ArrayListUnmanaged(metadata.AgentContextEvent) = .empty,
+    /// Every model call of the run, researchers included; `generator`
+    /// charges it once `start` has run.
+    usage: agent_usage.Ledger = .{ .agent = .research },
     request: Request,
     raw: std.json.ObjectMap,
     budget: Budget,
@@ -586,6 +592,8 @@ const Run = struct {
         };
         var messages: []const generating.ChatMessage = &source;
         var runner = BudgetedRunner{ .run = self, .reserve_main_call = true };
+        self.generator.role = .summary;
+        defer self.generator.role = .generation;
         if (self.request.context_management) |config| {
             var constraints = std.ArrayListUnmanaged(u8).empty;
             try constraints.print(self.arena, "Research question: {s}\nBrief: {s}\n", .{ self.request.query, self.brief });
@@ -612,6 +620,13 @@ const Run = struct {
             messages = prepared.messages;
         }
         runner.reserve_main_call = false;
+        self.generator.role = switch (self.phase) {
+            .plan => .planner,
+            .reflect => .reflection,
+            .write => .writer,
+            .verify => .verifier,
+            .research, .done => .other,
+        };
         var result = try runner.executeChain(self.arena, chain, messages);
         defer result.deinit();
         return try self.arena.dupe(u8, result.content);
@@ -868,7 +883,17 @@ const Run = struct {
             funded = pending.items[0..@min(pending.items.len, @min(by_llm, by_tools))];
             self.incomplete = .{ .reason = if (by_llm < by_tools) "max_llm_calls" else "max_tool_calls", .message = "research budget could not fund every sub-question" };
         }
-        const per_iterations = if (funded.len == 0) 0 else @min(self.budget.researcher_iterations, @divTrunc(@max(available_llm, 0), @as(i64, @intCast(funded.len))));
+        const equal_iterations = if (funded.len == 0) 0 else @min(self.budget.researcher_iterations, @divTrunc(@max(available_llm, 0), @as(i64, @intCast(funded.len))));
+        // The research.allocate_budget policy may hold part of each share
+        // back for later rounds; a funded researcher keeps two calls.
+        const share_pct: i64 = if (funded.len == 0) 100 else agent_policy.installed(policy_hooks.ResearchShare, .research_allocate_budget, .{
+            .round = agent_policy.clampU32(self.round),
+            .rounds_left = agent_policy.clampU32(self.budget.max_rounds -| (self.round + 1)),
+            .researchers = agent_policy.clampU32(funded.len),
+            .share_calls = agent_policy.clampU32(equal_iterations),
+            .spend_room_pct = self.usage.spendRoomPct(),
+        }) orelse 100;
+        const per_iterations = @max(@min(2, equal_iterations), @divTrunc(equal_iterations * std.math.clamp(share_pct, 25, 100), 100));
         const per_tools = if (funded.len == 0) 0 else @min(self.budget.researcher_tool_calls, @divTrunc(@max(available_tools, 0), @as(i64, @intCast(funded.len))));
         for (pending.items[funded.len..]) |i| self.sub_questions.items[i].status = "skipped";
 
@@ -1227,6 +1252,26 @@ const Run = struct {
 
     // -- verify -------------------------------------------------------------
 
+    /// The research.verify_focus policy's decision; true without one.
+    fn verifySection(self: *Run, count: usize, index: usize, section: metadata.ResearchReportSection) bool {
+        var citations: usize = 0;
+        for (self.citations) |citation| {
+            if (citation.section_index == @as(i64, @intCast(index))) citations += @intCast(@max(1, citation.count orelse 1));
+        }
+        const unresolved = if (self.verification) |v| if (v.unresolved_markers) |m| m.len else 0 else 0;
+        const action = agent_policy.installed(policy_hooks.VerifyFocus, .research_verify_focus, .{
+            .sections = agent_policy.clampU32(count),
+            .unresolved_markers = agent_policy.clampU32(unresolved),
+            .section = .{
+                .index = agent_policy.clampU32(index),
+                .citations = agent_policy.clampU32(citations),
+                .uncited = citations == 0,
+                .kbytes = agent_policy.clampU32(section.markdown.len / 1024),
+            },
+        }) orelse return true;
+        return action == .verify;
+    }
+
     fn runVerify(self: *Run) !void {
         const report = self.report orelse {
             self.phase = .done;
@@ -1237,7 +1282,22 @@ const Run = struct {
         try system.appendSlice(self.arena, verifier_prompt);
         if (self.roleInstructions("verify")) |extra| try system.print(self.arena, "\nAdditional instructions: {s}", .{extra});
         var user = std.ArrayListUnmanaged(u8).empty;
-        for (report.sections orelse &[_]metadata.ResearchReportSection{}, 0..) |section, i| try user.print(self.arena, "Section {d}: {s}\n{s}\n\n", .{ i, section.heading, section.markdown });
+        const sections = report.sections orelse &[_]metadata.ResearchReportSection{};
+        var checked_sections: usize = 0;
+        for (sections, 0..) |section, i| {
+            if (!self.verifySection(sections.len, i, section)) continue;
+            checked_sections += 1;
+            try user.print(self.arena, "Section {d}: {s}\n{s}\n\n", .{ i, section.heading, section.markdown });
+        }
+        if (checked_sections == 0 and sections.len > 0) {
+            // The research.verify_focus policy skipped every section.
+            var verification = self.verification orelse metadata.ResearchVerification{};
+            verification.checked_sections = 0;
+            self.verification = verification;
+            try self.appendStep(.{ .kind = .validation, .name = "verify", .action = "skipped verification by the research.verify_focus policy", .status = .skipped });
+            self.phase = .done;
+            return;
+        }
         try user.appendSlice(self.arena, "Cited evidence:\n");
         var shown = std.StringHashMapUnmanaged(void).empty;
         for (self.citations) |citation| {
@@ -1248,7 +1308,7 @@ const Run = struct {
         }
         const content = try self.callModel(chain, system.items, user.items);
         var verification = self.verification orelse metadata.ResearchVerification{};
-        verification.checked_sections = @intCast(if (report.sections) |sections| sections.len else 0);
+        verification.checked_sections = @intCast(checked_sections);
         if (parseJsonObject(self.arena, content)) |obj| {
             var unsupported = std.ArrayListUnmanaged(metadata.ResearchUnsupportedClaim).empty;
             if (obj.get("unsupported")) |items| if (items == .array) for (items.array.items) |item| {
@@ -1307,6 +1367,7 @@ const Run = struct {
             self.tool_calls = tool_calls;
             self.researcher_runs = researcher_runs;
             self.prior_elapsed_ms = elapsed_ms;
+            agent_usage.restoreFromApi(&self.usage, usage);
         } else if (state.phase != .plan) {
             // Every checkpoint after planning carries usage (the plan phase
             // spends a model call); a state without it would reset the budget.
@@ -1314,19 +1375,19 @@ const Run = struct {
         }
     }
 
-    fn usageSnapshot(self: *const Run) metadata.ResearchUsage {
+    fn usageSnapshot(self: *Run) !metadata.ResearchUsage {
         const elapsed_ns = platform_time.monotonicNs() -| self.started_ns;
-        return .{
+        return agent_usage.toApi(metadata.ResearchUsage, metadata.AgentRoleUsage, self.arena, &self.usage, .{
             .llm_calls = self.llm_calls,
             .tool_calls = self.tool_calls,
             .researcher_runs = self.researcher_runs,
             .rounds = @intCast(self.round),
             .evidence_count = @intCast(self.registry.items.items.len),
             .elapsed_ms = self.prior_elapsed_ms + @as(i64, @intCast(elapsed_ns / std.time.ns_per_ms)),
-        };
+        });
     }
 
-    fn snapshot(self: *const Run) State {
+    fn snapshot(self: *Run) !State {
         return .{
             .phase = self.phase,
             .round = @intCast(self.round),
@@ -1337,7 +1398,7 @@ const Run = struct {
             .report = self.report,
             .citations = self.citations,
             .verification = self.verification,
-            .usage = self.usageSnapshot(),
+            .usage = try self.usageSnapshot(),
         };
     }
 };
@@ -1710,6 +1771,9 @@ pub fn run(
         .registry = .{ .max = budget.max_evidence },
         .single_table = if (tables == 1) single_table else null,
     };
+    const research_budget = request.budget orelse metadata.ResearchBudget{};
+    run_state.usage = agent_usage.Ledger.init(.research, agent_usage.budgetFromApi(research_budget.max_total_tokens, research_budget.max_cost_micro_usd) catch return error.InvalidResearchAgentRequest, generator.ledger);
+    run_state.generator.ledger = &run_state.usage;
     if (request.research_state) |state| {
         // A client-carried checkpoint must be one this server issued,
         // unmodified; durable jobs hold theirs server-side.
@@ -1746,6 +1810,14 @@ pub fn run(
                     run_state.incomplete = .{ .reason = "max_llm_calls", .message = "the model-call budget was exhausted" };
                     break;
                 },
+                error.AgentTokenBudgetExceeded => {
+                    run_state.incomplete = .{ .reason = "max_total_tokens", .message = "the next model call could exceed the token budget" };
+                    break;
+                },
+                error.AgentCostBudgetExceeded => {
+                    run_state.incomplete = .{ .reason = "max_cost_micro_usd", .message = "the next model call could exceed the cost budget" };
+                    break;
+                },
                 else => return err,
             }
         };
@@ -1759,7 +1831,7 @@ pub fn run(
     if (status == .completed and run_state.incomplete != null) status = .incomplete;
     if (status == .completed and run_state.phase != .done) status = .incomplete;
 
-    var state = run_state.snapshot();
+    var state = try run_state.snapshot();
     if (options.state_key) |key| state.signature = try signState(arena, key, state);
     const now_s: i64 = @intCast(@divTrunc(platform_time.realtimeNs(), std.time.ns_per_s));
     var id_hash = std.hash.Wyhash.init(started);
@@ -1960,6 +2032,20 @@ test "research agent plans, researches, reflects, writes a cited report and veri
     // plan + 2 researchers x 2 rounds of model calls + reflect + write + verify.
     try std.testing.expectEqual(@as(i64, 8), result.usage.?.llm_calls.?);
     try std.testing.expectEqual(@as(i64, 2), result.usage.?.tool_calls.?);
+    // The fake reports no usage, so every call is an estimate; researcher
+    // calls are charged to the run through their own ledgers.
+    const usage = result.usage.?;
+    try std.testing.expectEqual(@as(i64, 8), usage.estimated_calls.?);
+    try std.testing.expect(usage.total_tokens.? > 0);
+    try std.testing.expect(usage.cost_micro_usd == null);
+    var role_calls: i64 = 0;
+    for (usage.roles.?) |role| role_calls += role.llm_calls.?;
+    try std.testing.expectEqual(@as(i64, 8), role_calls);
+    for ([_][]const u8{ "planner", "tool_loop", "reflection", "writer", "verifier" }) |name| {
+        var found = false;
+        for (usage.roles.?) |role| found = found or std.mem.eql(u8, role.role, name);
+        try std.testing.expect(found);
+    }
     try std.testing.expect(fake.max_tokens_seen.load(.monotonic) >= 4000);
     try std.testing.expectEqual(@as(usize, 1), result.reflections.?.len);
 }
@@ -1984,6 +2070,8 @@ test "research agent advances one phase at a time and resumes from research_stat
     try std.testing.expectEqual(@as(usize, 1), fake.planner_calls.load(.monotonic));
     // Usage is cumulative across the resume.
     try std.testing.expectEqual(@as(i64, 8), second.value.usage.?.llm_calls.?);
+    try std.testing.expect(second.value.usage.?.total_tokens.? > first.value.usage.?.total_tokens.?);
+    try std.testing.expectEqual(@as(i64, 8), second.value.usage.?.estimated_calls.?);
 }
 
 test "research agent runs researchers concurrently on a threaded runtime" {
@@ -2024,6 +2112,37 @@ test "research agent stops at the model-call budget without exceeding it" {
     try std.testing.expect(parsed.value.usage.?.llm_calls.? <= 3);
     try std.testing.expectEqual(@as(usize, 0), fake.queries.load(.monotonic));
     try std.testing.expect(parsed.value.report == null);
+}
+
+test "research agent stops before a call that could exceed its token budget" {
+    var fake = TestFake{};
+    const body =
+        \\{"query":"q","queries":[{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"}}],"generator":{"provider":"antfly","model":"test"},"stream":false,"budget":{"max_rounds":1,"max_total_tokens":1000}}
+    ;
+    const parsed = try runJson(&fake, null, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(AgentStatus.incomplete, parsed.value.status);
+    try std.testing.expectEqualStrings("max_total_tokens", parsed.value.incomplete_details.?.reason);
+    // The planner's worst case alone exceeds the budget: nothing was sent.
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.monotonic));
+}
+
+test "research verify_focus policy skips cited sections and the verifier call" {
+    const reg = try agent_policy.registry();
+    try std.testing.expect((try reg.install(.research_verify_focus, .active, "uncited_only", "if section.uncited then verify else skip")).ok());
+    defer _ = reg.uninstall(.research_verify_focus, .active);
+    try std.testing.expect((try reg.install(.research_allocate_budget, .active, "hold_back", "if s.rounds_left > 0 then 50 else 100")).ok());
+    defer _ = reg.uninstall(.research_allocate_budget, .active);
+    var fake = TestFake{};
+    const parsed = try runJson(&fake, null, test_request, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(AgentStatus.completed, parsed.value.status);
+    // Both sections cite evidence: no verifier call, nothing checked.
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.verification.?.checked_sections.?);
+    try std.testing.expectEqual(@as(i64, 7), parsed.value.usage.?.llm_calls.?);
+    var skipped = false;
+    for (parsed.value.steps.?) |step| skipped = skipped or (std.mem.eql(u8, step.name, "verify") and step.status == .skipped);
+    try std.testing.expect(skipped);
 }
 
 test "research agent validates budgets and generator configuration" {
