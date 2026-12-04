@@ -601,7 +601,7 @@ pub const EmbeddingPipeline = struct {
     }
     fn embedGemma2TextsWithTaskOutput(self: *EmbeddingPipeline, texts: []const []const u8, task_output: ?*GemmaTaskHostOutput) !TextOutput {
         const a = self.allocator;
-        const max_len = textSequenceLengthForInputs(self.textEncodingSession().inputInfo(), self.config.max_length);
+        const max_len = textSequenceLengthForInputs(session_factory.textInvocationInputs(self.textEncodingSession()), self.config.max_length);
         const encoded = try a.alloc(EncodeResult, texts.len);
         defer a.free(encoded);
         var initialized: usize = 0;
@@ -1060,7 +1060,7 @@ pub const EmbeddingPipeline = struct {
         const cfg = session_factory.getGptConfig(self.textEncodingSession()) orelse return false;
         return residentQwen3EmbeddingEligible(self.textEncodingSession(), cfg, self.config) and
             self.tok.vtable.encodeForModelUnpadded != null and
-            !hasFixedTextSequenceLength(self.textEncodingSession().inputInfo());
+            !hasFixedTextSequenceLength(session_factory.textInvocationInputs(self.textEncodingSession()));
     }
 
     fn embedBoundedQwen(self: *EmbeddingPipeline, texts: []const []const u8) ![][]f32 {
@@ -1277,7 +1277,7 @@ pub const EmbeddingPipeline = struct {
 
         const text_session = self.textEncodingSession();
         const alloc = self.allocator;
-        const input_info = text_session.inputInfo();
+        const input_info = session_factory.textInvocationInputs(text_session);
         const max_len = textSequenceLengthForInputs(input_info, self.config.max_length);
         const fixed_len = hasFixedTextSequenceLength(input_info);
         const batch = execution_batch;
@@ -1665,7 +1665,7 @@ pub const EmbeddingPipeline = struct {
         defer input_ids_tensor.deinit();
         var attention_mask_tensor = try Tensor.initInt64(alloc, "attention_mask", &shape, attention_mask);
         defer attention_mask_tensor.deinit();
-        const text_plan = try text_inputs.Plan.init(text_session.inputInfo(), &shape, .{ .attention_heads = text_session.model_contract.text_attention_heads });
+        const text_plan = try text_inputs.Plan.init(session_factory.textInvocationInputs(text_session), &shape, .{ .attention_heads = text_session.model_contract.text_attention_heads });
 
         const mask_i32 = try alloc.alloc(i32, total);
         defer alloc.free(mask_i32);

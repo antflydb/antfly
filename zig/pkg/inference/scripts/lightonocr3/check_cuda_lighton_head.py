@@ -101,10 +101,14 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--partial-ptx", type=Path, required=True)
     parser.add_argument("--finish-ptx", type=Path, required=True)
-    parser.add_argument("--reference-dir", type=Path, help="optional externally pinned fixed-K partials")
+    parser.add_argument(
+        "--reference-dir", type=Path, help="optional externally pinned fixed-K partials"
+    )
     parser.add_argument("--timing-rounds", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--rows", type=int, nargs="+", default=[1, 7, 8, 16, 17, 21, 64, 65, 85, 128])
+    parser.add_argument(
+        "--rows", type=int, nargs="+", default=[1, 7, 8, 16, 17, 21, 64, 65, 85, 128]
+    )
     args = parser.parse_args()
     if (
         args.output.exists()
@@ -175,7 +179,9 @@ def main():
         ref = args.reference_dir / f"projection_top1_bf16_k{hidden}_n248320_partial.ptx"
         if fingerprint(ref) != reference_hashes[hidden]:
             raise ValueError(f"Unexpected fixed-K image digest: {ref.name}")
-        fixed = load_image(ref, dict(wide[1], hidden=hidden, entry="lighton_head_top1_partial"))
+        fixed = load_image(
+            ref, dict(wide[1], hidden=hidden, entry="lighton_head_top1_partial")
+        )
     records = []
     tiles = (vocab + 255) // 256
     for rows in args.rows:
@@ -188,7 +194,10 @@ def main():
         original = x.clone()
         expected_logits = x.bfloat16().float() @ reference_weight.T
         winners = expected_logits.argmax(dim=1).tolist()
-        for suppressed in [[], sorted(set(winners + [0, 2, 17, vocab - 1, -1, 300000]))]:
+        for suppressed in [
+            [],
+            sorted(set(winners + [0, 2, 17, vocab - 1, -1, 300000])),
+        ]:
             suppress = torch.tensor(suppressed, device="cuda", dtype=torch.int32)
             logits = expected_logits.clone()
             valid = [token for token in suppressed if 0 <= token < vocab]
@@ -281,8 +290,12 @@ def main():
                 )
             if fixed:
                 candidate, reference = cases["wide"], cases["fixed"]
-                assert torch.equal(candidate[0].view(torch.int32), reference[0].view(torch.int32))
-                assert torch.equal(candidate[3], reference[3]) and torch.equal(candidate[1], reference[1])
+                assert torch.equal(
+                    candidate[0].view(torch.int32), reference[0].view(torch.int32)
+                )
+                assert torch.equal(candidate[3], reference[3]) and torch.equal(
+                    candidate[1], reference[1]
+                )
             assert torch.equal(x.view(torch.int32), original.view(torch.int32))
     assert torch.equal(weight.view(torch.int16), unchanged_weight.view(torch.int16))
     report = dict(

@@ -82,6 +82,33 @@ def test_process_descriptor_sampler_counts_live_descriptors():
     assert read() >= 3
 
 
+@pytest.mark.parametrize(
+    "state,flags,expected",
+    [
+        ("R", 0, PermissionError),
+        ("R", 4, ProcessLookupError),
+        ("Z", 0, ProcessLookupError),
+    ],
+)
+def test_linux_descriptor_denial_during_exit(
+    tmp_path, monkeypatch, state, flags, expected
+):
+    import bench_descriptor_pressure as bench
+
+    (tmp_path / "stat").write_text(
+        f"42 (name with ) inside) {state} 1 1 1 0 -1 {flags}"
+    )
+    monkeypatch.setattr(bench.sys, "platform", "linux")
+    monkeypatch.setattr(bench, "Path", lambda _: tmp_path)
+
+    def denied(_):
+        raise PermissionError("fd access")
+
+    monkeypatch.setattr(type(tmp_path), "iterdir", denied)
+    with pytest.raises(expected):
+        descriptor_reader(42)()
+
+
 def test_linux_mapping_rss_includes_deleted_vectors_and_excludes_other_maps(
     tmp_path, monkeypatch
 ):

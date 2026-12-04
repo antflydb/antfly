@@ -302,6 +302,7 @@ pub fn buildWithPartitionAndScratch(
         }
     }.less);
     const plan: publication.InitialCreatePlan = .{
+        .command_fence = if (context.sql_command_fence) |fence| fence.* else null,
         .partition_parent = partition_by != null,
         .partition_birth = prepared.partition_birth,
         .sql_owner = try @import("sql/recovery/authorization_recovery.zig").creator(server, identity),

@@ -32,6 +32,7 @@ pub fn versionedSchemaKeyAlloc(alloc: std.mem.Allocator, version: u32) ![]u8 {
     return try std.fmt.allocPrint(alloc, "{s}{d}", .{ versioned_schema_key_prefix, version });
 }
 
+pub const binding_history = @import("binding_history.zig");
 pub const columnLineage = impl.columnLineage;
 pub const ParsedTableSchema = impl.TableSchema;
 pub const DocumentSchema = impl.DocumentSchema;
@@ -4697,7 +4698,7 @@ test "document generated dependencies require persisted sources and unwind rejec
                 }
             };
             try Run.run(a, bytes);
-            try std.testing.checkAllAllocationFailures(a, Run.run, .{bytes});
+            try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Run.run, .{bytes});
         }
     }
 }

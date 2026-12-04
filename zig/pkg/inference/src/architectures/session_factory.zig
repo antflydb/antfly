@@ -104,6 +104,7 @@ pub const MetalExactJitDispatchStats = implementation.MetalExactJitDispatchStats
 pub const getMetalExactJitDispatchStats = implementation.getMetalExactJitDispatchStats;
 pub const recommendedKvDTypeForGptConfig = implementation.recommendedKvDTypeForGptConfig;
 pub const recommendedKvDTypeForSession = implementation.recommendedKvDTypeForSession;
+pub const textInvocationInputs = implementation.textInvocationInputs;
 pub const getClipConfig = implementation.getClipConfig;
 pub const getClapConfig = implementation.getClapConfig;
 pub const getWhisperConfig = implementation.getWhisperConfig;

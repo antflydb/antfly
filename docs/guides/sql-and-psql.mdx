@@ -114,7 +114,7 @@ INSERT INTO orders (id, customer, total) VALUES ('o-1', 'acme', 1500)
   RETURNING id, total;
 ```
 
-Run the window query from [The Result](#the-result) to see the ranks. psql backslash commands such as `\d` query PostgreSQL system catalogs that Antfly does not serve; use `antfly schema --table orders` to inspect a table.
+Run the window query from [The Result](#the-result) to see the ranks. Use `antfly schema --table orders` to inspect a table. Antfly serves a subset of PostgreSQL system catalogs over pgwire.
 
 ### 3. Use Transactions and Prepared Statements
 
@@ -289,7 +289,7 @@ Pgwire is a stateful connection. It streams large reads page by page with backpr
 
 HTTP is a request per statement. It rides the same port, auth, and TLS termination as the rest of the API, and is the easier choice from serverless functions, scripts, and agents. It materializes each result up to the 4,096-row admission cap, and a transaction is a `session_id` you carry between requests.
 
-Either way, the wire protocol is not a promise of full PostgreSQL compatibility. Tools that depend on `pg_catalog`, advisory locks, extensions, or transactional DDL need the Antfly-specific path (the Kysely dialect replaces catalog introspection and migration locking for this reason). An ambiguous commit returns SQLSTATE `40003` with a transaction receipt and `retryable: false`; reconcile it by transaction ID instead of replaying the write.
+Either way, the wire protocol is not a promise of full PostgreSQL compatibility. Kysely reads table and column metadata through `pg_catalog`. The Antfly dialect supplies migration locking and declares which DDL operations can run inside transactions. An ambiguous commit returns SQLSTATE `40003` with a transaction receipt and `retryable: false`; reconcile it by transaction ID instead of replaying the write.
 
 ## Prepared completion for HTTP transactions
 

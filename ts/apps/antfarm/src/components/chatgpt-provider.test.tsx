@@ -5,7 +5,11 @@ import { ChatGPTProvider, useChatGPT } from "./chatgpt-provider";
 import { GENERATOR_DEFAULT_CONFIG, GeneratorSelector } from "./playground/GeneratorSelector";
 
 const mock = vi.hoisted(() => ({
-  owner: "alice",
+  owner: "alice" as "alice" | "bob",
+  sessions: {
+    alice: { username: "alice", password: "test-alice" },
+    bob: { username: "bob", password: "test-bob" },
+  },
   url: "http://localhost:8080",
   status: vi.fn().mockResolvedValue({}),
   accounts: vi.fn(),
@@ -16,7 +20,12 @@ const mock = vi.hoisted(() => ({
 }));
 vi.mock("@/hooks/use-api-config", () => ({ useApiConfig: () => ({ apiUrl: mock.url }) }));
 vi.mock("@/hooks/use-auth", () => ({
-  useAuth: () => ({ user: mock.owner, isAuthenticated: true, isLoading: false }),
+  useAuth: () => ({
+    user: { username: mock.owner, permissions: [] },
+    credentials: mock.sessions[mock.owner],
+    isAuthenticated: true,
+    isLoading: false,
+  }),
 }));
 vi.mock("@/hooks/use-connections", () => ({
   useConnectedModels: () => ({ providers: [] }),

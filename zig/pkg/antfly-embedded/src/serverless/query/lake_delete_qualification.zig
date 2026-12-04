@@ -356,7 +356,7 @@ test "external lake metadata navigation delete qualification routes partitions a
             try std.testing.expectEqual(deletes.files.len, result.versions.len);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Failure.run, .{ client, plan });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Failure.run, .{ client, plan });
     // Many data files in one partition contribute one suffix, including strict
     // equality and inclusive position sequence boundaries.
     data_file.partition_values = &p1;

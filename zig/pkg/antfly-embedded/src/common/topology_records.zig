@@ -183,17 +183,24 @@ pub const empty_restore_completion_fingerprint: RestoreCompletionFingerprint =
 /// A compact projection carries that exact digest without private path strings.
 pub fn tableStorageBinding(table: anytype) [32]u8 {
     if (@hasField(@TypeOf(table), "routing_storage_binding")) if (table.routing_storage_binding) |binding| return binding;
-    const Output = struct {
-        writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain, .flush = std.Io.Writer.noopFlush }, .buffer = &.{} },
-        sha: std.crypto.hash.sha2.Sha256 = .init(.{}),
-        fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *@This() = @alignCast(@fieldParentPtr("writer", writer));
-            for (data[0 .. data.len - 1]) |bytes| self.sha.update(bytes);
-            for (0..splat) |_| self.sha.update(data[data.len - 1]);
-            return std.Io.Writer.countSplat(data, splat);
-        }
-    };
-    var output: Output = .{};
+    var buffer: [512]u8 = undefined;
+    var sink = std.Io.Writer.Discarding.init(&.{});
+    var output = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256).initHasher(&sink.writer, .init(.{}), &buffer);
     std.json.Stringify.value(.{ .domain = "antfly:changefeed-table-binding:v1", .table_id = table.table_id, .engine = table.storage.engine, .object_generation = table.object_storage_generation, .object_identity = table.object_storage_identity, .restore_backup_id = table.restore_backup_id, .restore_location = table.restore_location }, .{}, &output.writer) catch unreachable;
-    return output.sha.finalResult();
+    output.writer.flush() catch unreachable;
+    return output.hasher.finalResult();
+}
+
+test "changefeed storage binding preserves the v1 digest across buffer boundaries" {
+    var table = TableRecord{
+        .table_id = 7,
+        .name = "docs",
+        .storage = .{ .engine = .object },
+        .object_storage_generation = 2,
+        .restore_backup_id = "backup",
+    };
+    try std.testing.expectEqualStrings("85b7f6adaf61ea5a2254a91e60658e01c596c39c612609cb7f39f9f588f303d3", &std.fmt.bytesToHex(tableStorageBinding(table), .lower));
+    const location: [1024]u8 = @splat('x');
+    table.restore_location = &location;
+    try std.testing.expectEqualStrings("69250d41b88426a973eeca9e1aff402378f50681ce672bd90df83c3c4f9ffd9d", &std.fmt.bytesToHex(tableStorageBinding(table), .lower));
 }

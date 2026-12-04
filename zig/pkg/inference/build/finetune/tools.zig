@@ -230,7 +230,7 @@ pub const specs = [_]common.CommandSpec{
         .shared_check = false,
         .root_source_file = "src/finetune_eval_fused_chunker.zig",
         .description = "Evaluate a fused chunker-embedder boundary head checkpoint",
-        .imports = &.{ .build_options, .ml, .antfly_platform, .inference_linalg },
+        .imports = &.{ .antfly_decisions, .build_options, .ml, .antfly_platform, .inference_linalg },
         .native_link = .default,
     },
     .{
@@ -466,7 +466,7 @@ pub const specs = [_]common.CommandSpec{
         .name = "train-fused-chunker",
         .root_source_file = "src/finetune_train_fused_chunker_root.zig",
         .description = "End-to-end training for the fused chunker-embedder model",
-        .imports = &.{ .build_options, .ml, .antfly_platform, .inference_tokenizer, .inference_hf_tokenizer, .inference_linalg, .antfly_video },
+        .imports = &.{ .antfly_decisions, .build_options, .ml, .antfly_platform, .inference_tokenizer, .inference_hf_tokenizer, .inference_linalg, .antfly_video },
         .native_link = .default,
     },
 };

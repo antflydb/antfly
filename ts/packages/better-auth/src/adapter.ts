@@ -20,6 +20,7 @@ import { APIError } from "better-auth/api";
 import {
   type AuthDatabase,
   assertReady,
+  execute,
   identifier as q,
   type Row,
   type Session,
@@ -141,13 +142,12 @@ export function antflyAdapter(db: AuthDatabase) {
         },
         adapter: ({ getFieldName }) => {
           const run = async (sql: string, args: unknown[] = []) => {
-            const session = transaction ?? (await connect(db));
             try {
-              return assertReady(await session.execute(sql, args));
+              return transaction
+                ? assertReady(await transaction.execute(sql, args))
+                : await execute(db, sql, args);
             } catch {
               throw storageError();
-            } finally {
-              if (!transaction) await session.close();
             }
           };
           const find = async (

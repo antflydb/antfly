@@ -22716,6 +22716,7 @@ pub const IndexManager = struct {
             const snap = entry.persistent.acquireSnapshot();
             stats.active_indexes += 1;
             stats.active_segments +|= snap.segments.len;
+            for (snap.segments) |segment| stats.active_level0_segments += @intFromBool(persistent_mod.isL0SegmentId(segment.id));
             stats.max_active_segments_per_index = @max(stats.max_active_segments_per_index, snap.segments.len);
             if (entry.compaction_pending.load(.acquire)) {
                 stats.pending_indexes += 1;
@@ -22779,6 +22780,7 @@ pub const IndexManager = struct {
         defer snap.release();
         stats.active_indexes = 1;
         stats.active_segments = snap.segments.len;
+        for (snap.segments) |segment| stats.active_level0_segments += @intFromBool(persistent_mod.isL0SegmentId(segment.id));
         stats.max_active_segments_per_index = snap.segments.len;
         if (entry.compaction_pending.load(.acquire)) {
             stats.pending_indexes = 1;

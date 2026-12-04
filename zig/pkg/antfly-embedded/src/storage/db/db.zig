@@ -25732,7 +25732,21 @@ pub const DB = struct {
                     else => return err,
                 };
             }
-            try self.runMaintenanceUntilWithCancellation(self.currentMaintenanceTargetSequence(), .{}, opts.cancellation orelse .none, deadline);
+            // A replay owner can be in backoff as the graph is opened. Wait
+            // for its publication before taking any statement fences.
+            while (true) {
+                self.runMaintenanceUntilWithCancellation(self.currentMaintenanceTargetSequence(), .{}, opts.cancellation orelse .none, deadline) catch |err| switch (err) {
+                    error.EnrichmentRetryInProgress, error.EnrichmentSourceChanged => {
+                        try checkLookupOptionsActive(opts);
+                        if (monotonicTimeNs() >= deadline) return err;
+                        const io = self.backend_runtime.io() orelse return err;
+                        try io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            }
             try self.flushAppliedSequencesForIdle();
             return null;
         }
@@ -38937,6 +38951,7 @@ pub const DB = struct {
             txn_id,
             participants,
             .{
+                .ordered_coordinator_ack = completion == null,
                 .writes = &.{marker},
                 .external_decision_owner = if (completion) |ack| ack.permit.decision_owner else null,
                 .replication_ack = if (completion) |ack| .{

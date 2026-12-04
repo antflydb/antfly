@@ -846,12 +846,23 @@ def _log_contains_since(path: Path, offset: int, message: str) -> bool:
 
 
 def _read_log_tail(path: Path, *, limit: int = 200000) -> str:
-    if not path.exists():
+    if limit <= 0:
         return ""
-    data = path.read_text(errors="replace")
-    if len(data) <= limit:
-        return data
-    return data[-limit:]
+    # Four bytes cover any UTF-8 character, including a normalized CRLF.
+    # Bound the read even if the child keeps appending after the seek.
+    window = 4 * limit
+    try:
+        with path.open("rb") as log:
+            end = log.seek(0, os.SEEK_END)
+            log.seek(max(0, end - window))
+            data = log.read(min(end, window))
+    except FileNotFoundError:
+        return ""
+    return (
+        data.decode("utf-8", errors="replace")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")[-limit:]
+    )
 
 
 def _e2e_backup_connections() -> dict:
@@ -1645,7 +1656,14 @@ class StandaloneAntflyServer:
                 f"Standalone API server failed to start at {self.api_url}\n{out}"
             )
         if self.on_first_ready:
-            self.on_first_ready(self)
+            try:
+                self.on_first_ready(self)
+            except Exception as exc:
+                exc.add_note(
+                    f"First-ready probe failed (server exit code {self.proc.poll()!r}).\n"
+                    + _bounded_failure_log_tail(self.debug_logs())
+                )
+                raise
         self.metadata_admin_url = self._poll_metadata_admin_url()
 
     def _poll_metadata_admin_url(self) -> str:

@@ -40,112 +40,104 @@ export function createAntflyIntrospector(
       throw new Error(`Failed to list namespaces (HTTP ${response.status})`);
     return data.map((entry) => ({ name: entry.name }));
   };
+  async function* tablePages(namespace: string): AsyncGenerator<Table[]> {
+    if (!client.api) {
+      yield await client.tables.list();
+      return;
+    }
+    let cursor: string | undefined;
+    const cursors = new Set<string>();
+    do {
+      const { data, response } = await client.api.GET(
+        "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables",
+        {
+          params: {
+            path: { databaseName: database, namespaceName: namespace },
+            query: { limit: 1000, cursor },
+          },
+        }
+      );
+      if (!response.ok || !data)
+        throw new Error(`Failed to list namespace tables (HTTP ${response.status})`);
+      cursor = response.headers.get("X-Antfly-Next-Cursor") ?? undefined;
+      if (cursor && cursors.has(cursor))
+        throw new Error("Repeated namespace table pagination cursor");
+      if (cursor) cursors.add(cursor);
+      yield data;
+    } while (cursor);
+  }
   return {
     getSchemas: schemas,
     async getTables(metadataOptions) {
       const result: TableMetadata[] = [];
       const namespaces = selected ?? (await schemas()).map((schema) => schema.name);
       for (const namespace of namespaces) {
-        const tables: { name: string }[] = [];
-        if (!client.api) tables.push(...(await client.tables.list()));
-        else {
-          let cursor: string | undefined;
-          const cursors = new Set<string>();
-          do {
-            const { data, response } = await client.api.GET(
-              "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables",
-              {
-                params: {
-                  path: { databaseName: database, namespaceName: namespace },
-                  query: { limit: 1000, cursor },
-                },
-              }
+        for await (const tables of tablePages(namespace)) {
+          for (const entry of tables) {
+            if (
+              !metadataOptions?.withInternalKyselyTables &&
+              (entry.name === DEFAULT_MIGRATION_TABLE ||
+                entry.name === DEFAULT_MIGRATION_LOCK_TABLE ||
+                entry.name === MIGRATION_CLAIMS_TABLE)
+            )
+              continue;
+            // Scoped catalog pages already include the full table definition.
+            const table = client.api ? entry : await client.tables.get(entry.name);
+            if (!table)
+              throw new Error(`Missing Antfly metadata for ${JSON.stringify(entry.name)}`);
+            const schema = table.migration?.read_schema ?? table.schema;
+            const documents = Object.values(schema?.document_schemas ?? {}).map(
+              (document) =>
+                document.schema as
+                  | {
+                      properties?: Record<string, { type?: string | string[]; nullable?: boolean }>;
+                      required?: string[];
+                    }
+                  | undefined
             );
-            if (!response.ok || !data)
-              throw new Error(`Failed to list namespace tables (HTTP ${response.status})`);
-            tables.push(...data);
-            cursor = response.headers.get("X-Antfly-Next-Cursor") ?? undefined;
-            if (cursor && cursors.has(cursor))
-              throw new Error("Repeated namespace table pagination cursor");
-            if (cursor) cursors.add(cursor);
-          } while (cursor);
-        }
-        for (const entry of tables) {
-          if (
-            !metadataOptions?.withInternalKyselyTables &&
-            (entry.name === DEFAULT_MIGRATION_TABLE ||
-              entry.name === DEFAULT_MIGRATION_LOCK_TABLE ||
-              entry.name === MIGRATION_CLAIMS_TABLE)
-          )
-            continue;
-          let table: Table | undefined;
-          if (!client.api) table = await client.tables.get(entry.name);
-          else {
-            const { data, response } = await client.api.GET(
-              "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}",
-              {
-                params: {
-                  path: { databaseName: database, namespaceName: namespace, tableName: entry.name },
-                },
-              }
-            );
-            if (!response.ok)
-              throw new Error(`Failed to get namespace table (HTTP ${response.status})`);
-            table = data;
+            const described = await client.executeSQL({
+              statement: `SELECT * FROM "${entry.name.replace(/"/g, '""')}" LIMIT 0`,
+              ...(client.api || database !== "default" || namespace !== "public"
+                ? { database, namespace }
+                : {}),
+            });
+            const columns: AntflyColumnMetadata[] = described.columns.map((column) => {
+              return {
+                name: column.name,
+                dataType:
+                  column.type === "array"
+                    ? `${column.element_type ?? "unknown"}[]`
+                    : (column.element_type ?? column.type),
+                isNullable:
+                  column.name !== "_id" &&
+                  (documents.length === 0 ||
+                    documents.some((document) => {
+                      const property = document?.properties?.[column.name];
+                      // Missing fields become SQL NULL, even if explicit JSON null
+                      // is forbidden. A column must be required in every row type.
+                      return (
+                        !property ||
+                        !document?.required?.includes(column.name) ||
+                        property.nullable === true ||
+                        property?.type === "null" ||
+                        (Array.isArray(property?.type) && property.type.includes("null"))
+                      );
+                    })),
+                isAutoIncrementing: false,
+                hasDefaultValue:
+                  schema?.column_defaults?.some((value) => value.column === column.name) ?? false,
+                isGeneratedAlways:
+                  schema?.generated_columns?.some((value) => value.column === column.name) ?? false,
+              };
+            });
+            result.push({
+              name: entry.name,
+              schema: namespace,
+              isView: false,
+              isForeign: false,
+              columns,
+            });
           }
-          if (!table) throw new Error(`Missing Antfly metadata for ${JSON.stringify(entry.name)}`);
-          const schema = table.migration?.read_schema ?? table.schema;
-          const documents = Object.values(schema?.document_schemas ?? {}).map(
-            (document) =>
-              document.schema as
-                | {
-                    properties?: Record<string, { type?: string | string[]; nullable?: boolean }>;
-                    required?: string[];
-                  }
-                | undefined
-          );
-          const described = await client.executeSQL({
-            statement: `SELECT * FROM "${entry.name.replace(/"/g, '""')}" LIMIT 0`,
-            ...(client.api || database !== "default" || namespace !== "public"
-              ? { database, namespace }
-              : {}),
-          });
-          const columns: AntflyColumnMetadata[] = described.columns.map((column) => {
-            return {
-              name: column.name,
-              dataType:
-                column.type === "array"
-                  ? `${column.element_type ?? "unknown"}[]`
-                  : (column.element_type ?? column.type),
-              isNullable:
-                column.name !== "_id" &&
-                (documents.length === 0 ||
-                  documents.some((document) => {
-                    const property = document?.properties?.[column.name];
-                    // Missing fields become SQL NULL, even if explicit JSON null
-                    // is forbidden. A column must be required in every row type.
-                    return (
-                      !property ||
-                      !document?.required?.includes(column.name) ||
-                      property.nullable === true ||
-                      property?.type === "null" ||
-                      (Array.isArray(property?.type) && property.type.includes("null"))
-                    );
-                  })),
-              isAutoIncrementing: false,
-              hasDefaultValue:
-                schema?.column_defaults?.some((value) => value.column === column.name) ?? false,
-              isGeneratedAlways:
-                schema?.generated_columns?.some((value) => value.column === column.name) ?? false,
-            };
-          });
-          result.push({
-            name: entry.name,
-            schema: namespace,
-            isView: false,
-            isForeign: false,
-            columns,
-          });
         }
       }
       return result;
@@ -261,7 +253,10 @@ export function generateKyselyTypes(
       if (columns.has(column.name))
         throw new Error(`Duplicate column ${JSON.stringify(column.name)}`);
       columns.add(column.name);
-      let type = scalarType(column.dataType, options);
+      let type =
+        column.dataTypeSchema && column.dataTypeSchema !== "pg_catalog"
+          ? "unknown"
+          : scalarType(column.dataType, options);
       hasArrays ||= type.startsWith("SQLArray<");
       if (column.isNullable && type !== "unknown") type += " | null";
       if (column.isGeneratedAlways) {

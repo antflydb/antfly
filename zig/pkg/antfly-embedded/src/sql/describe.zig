@@ -497,19 +497,15 @@ fn bindWithQueryShape(allocator: std.mem.Allocator, backend: catalog.Backend, co
     return result;
 }
 
-fn bindImpl(allocator: std.mem.Allocator, backend: catalog.Backend, compiled_input: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType, shape: QueryShape) anyerror!BoundStatement {
-    if (compiled_input.statement == .effect_block) return @import("statement_effects.zig").bind(allocator, backend, compiled_input, explicit_parameter_types);
-    if (compiled_input.statement == .call) {
-        const parameters = try allocator.alloc(?ast.ColumnType, compiled_input.parameter_count);
+fn bindImpl(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType, shape: QueryShape) anyerror!BoundStatement {
+    if (compiled.statement == .effect_block) return @import("statement_effects.zig").bind(allocator, backend, compiled, explicit_parameter_types);
+    if (compiled.statement == .call) {
+        const parameters = try allocator.alloc(?ast.ColumnType, compiled.parameter_count);
         @memset(parameters, null);
         @memcpy(parameters[0..explicit_parameter_types.len], explicit_parameter_types);
-        const call = try @import("procedure.zig").bind(allocator, backend, backend.parameter_invocation, compiled_input.statement.call, parameters);
+        const call = try @import("procedure.zig").bind(allocator, backend, backend.parameter_invocation, compiled.statement.call, parameters);
         return .{ .action = .read, .table = null, .columns = &.{}, .parameter_types = parameters, .json_literals = .empty, .procedure = call };
     }
-    // Normalize only this owned binding. Cached compiler syntax is immutable
-    // and a later schema generation must derive its own ordered target list.
-    var insertion_compiled = compiled_input.*;
-    const compiled = &insertion_compiled;
     if (compiled.statement == .explain) {
         const inner: compiler.Compiled = .{ .arena = undefined, .statement = compiled.statement.explain.statement.*, .parameter_count = compiled.parameter_count };
         var inspected = try bindInternal(allocator, backend, &inner, explicit_parameter_types);
@@ -584,22 +580,7 @@ fn bindImpl(allocator: std.mem.Allocator, backend: catalog.Backend, compiled_inp
         }
     }
     if (compiled.statement == .select and (backend.statement_ctes != null or @import("relation_binding.zig").acceptsWithCatalog(compiled.statement.select, backend.routine_resolver) or (shape == .cursor and !compiled.statement.select.catalog_calls_bound and compiled.statement.select.windows.len == 0))) {
-        const relations = @import("relation_binding.zig");
-        const parameters = try allocator.alloc(?ast.ColumnType, compiled.parameter_count);
-        @memset(parameters, null);
-        @memcpy(parameters[0..explicit_parameter_types.len], explicit_parameter_types);
-        const relation = try allocator.create(relations.Bound);
-        relation.* = try relations.bind(allocator, backend, compiled.statement.select, parameters);
-        var adapter: relations.ResolveAdapter = .{ .backend = backend, .table = relation.table };
-        var resolved_statement = relation.statement;
-        resolved_statement.catalog_calls_bound = true;
-        const lowered: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = resolved_statement }, .parameter_count = compiled.parameter_count };
-        var result = try bindInternal(allocator, adapter.iface(), &lowered, parameters);
-        result.relation = relation;
-        const output_columns = try allocator.dupe(Column, result.columns);
-        for (output_columns, 0..) |*column, index| column.untyped_null = column.untyped_null or relations.outputUntypedNull(relation.*, index);
-        result.columns = output_columns;
-        return result;
+        return bindRelationSelect(allocator, backend, compiled, explicit_parameter_types);
     }
     if (compiled.statement == .select and compiled.statement.select.windows.len != 0) {
         // Validate even unused WINDOW declarations without evaluating them.
@@ -699,6 +680,34 @@ fn bindImpl(allocator: std.mem.Allocator, backend: catalog.Backend, compiled_inp
         bound.* = try @import("merge_mutation.zig").bindCandidates(allocator, backend, target_table, compiled, explicit_parameter_types);
         return .{ .table = target_table, .action = .read_write, .columns = if (bound.returning_plan) |plan| plan.columns else &.{}, .parameter_types = bound.parameter_types, .json_literals = .empty, .merge_mutation = bound };
     }
+    return bindTableStatement(allocator, backend, compiled, explicit_parameter_types);
+}
+
+fn bindRelationSelect(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {
+    const relations = @import("relation_binding.zig");
+    const parameters = try allocator.alloc(?ast.ColumnType, compiled.parameter_count);
+    @memset(parameters, null);
+    @memcpy(parameters[0..explicit_parameter_types.len], explicit_parameter_types);
+    const relation = try allocator.create(relations.Bound);
+    relation.* = try relations.bind(allocator, backend, compiled.statement.select, parameters);
+    var adapter: relations.ResolveAdapter = .{ .backend = backend, .table = relation.table };
+    var resolved_statement = relation.statement;
+    resolved_statement.catalog_calls_bound = true;
+    const lowered: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = resolved_statement }, .parameter_count = compiled.parameter_count };
+    var result = try bindInternal(allocator, adapter.iface(), &lowered, parameters);
+    result.relation = relation;
+    const output_columns = try allocator.dupe(Column, result.columns);
+    for (output_columns, 0..) |*column, index| column.untyped_null = column.untyped_null or relations.outputUntypedNull(relation.*, index);
+    result.columns = output_columns;
+    return result;
+}
+
+// Table mutation and RETURNING binding has its own scratch frame. Recursive
+// query rewrites and derived relations must not reserve that frame at every level.
+fn bindTableStatement(allocator: std.mem.Allocator, backend: catalog.Backend, compiled_input: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {
+    // Normalize only this owned binding. Cached compiler syntax is immutable.
+    var insertion_compiled = compiled_input.*;
+    const compiled = &insertion_compiled;
     const target: struct { name: ast.Name, action: catalog.Action } = switch (compiled.statement) {
         .select => |statement| .{ .name = statement.table.?, .action = .read },
         .insert => |statement| .{ .name = statement.table, .action = if (@import("mutation_policy.zig").selectRequired(compiled.statement)) .read_write else .write },
@@ -1376,6 +1385,17 @@ pub fn coerceDatumTyped(alloc: std.mem.Allocator, raw: @import("scalar.zig").Dat
             if (value.kind() != kind) return error.SqlTypeMismatch;
             return raw;
         }
+        // Native datetime pages store signed epoch nanoseconds. Keep their
+        // canonical RFC3339 representation through sorting and projection;
+        // PostgreSQL temporal descriptors have explicit microsecond precision.
+        if (descriptor.temporal_kind == null and raw.extension == null and raw.array == null and raw.numeric == null) {
+            switch (raw.value) {
+                .integer, .number_string => return coerceDatum(alloc, raw, .datetime, null),
+                .string => |text| if (@import("../datetime.zig").parseRfc3339ToSignedNs(text) != null)
+                    return coerceDatum(alloc, raw, .datetime, null),
+                else => {},
+            }
+        }
         if (raw.value != .string or raw.array != null or raw.numeric != null or raw.patterns() != null) return error.SqlTypeMismatch;
         const value = if (descriptor.temporal_kind != null) try @import("temporal/text.zig").parseCanonical(kind, raw.value.string) else try @import("temporal/text.zig").parseInput(kind, raw.value.string);
         const owned = try alloc.create(@import("temporal/value.zig").Value);
@@ -1967,6 +1987,8 @@ test "SQL timestamp coercion preserves signed epoch precision and canonical offs
     const ns = @import("../datetime.zig").parseDateTimeToNs(expected).?;
     for ([_]Json{ .{ .integer = @intCast(ns) }, .{ .number_string = try std.fmt.allocPrint(a, "{d}", .{ns}) }, .{ .string = "2026-01-01T01:00:00.123456789+01:00" } }) |raw| {
         try std.testing.expectEqualStrings(expected, (try coerceAlloc(a, raw, .datetime)).string);
+        const cell = try coerceDatumTyped(a, .{ .value = raw, .sql_null = false }, .{ .kind = .datetime });
+        try std.testing.expectEqualStrings(expected, cell.value.string);
     }
     try std.testing.expect((try coerceAlloc(a, .null, .datetime)) == .null);
     for ([_]Json{ .{ .integer = -1 }, .{ .number_string = "-1" }, .{ .string = "1969-12-31T23:59:59.999999999Z" } }) |raw| {

@@ -201,6 +201,7 @@ pub const TableApi = struct {
         GraphReverseVariablePathUnsupported,
         HierarchyCursorStale,
         RetainedQuerySnapshotUnavailable,
+        ReadReceiptGenerationMismatch,
         DocumentArtifactPublicationFailed,
         TopologyChanged,
         QueryEmbeddingInputTooLarge,
@@ -1040,6 +1041,7 @@ fn expectQueryTemporarilyUnavailableResponse(
     try std.testing.expectEqual(@as(?u32, 1), response.retry_after_seconds);
 }
 
+pub const read_receipt_generation_mismatch_body = "{\"error\":\"read_receipt_generation_mismatch\"}";
 pub const retained_snapshot_unavailable_body = "{\"error\":\"retained_query_snapshot_unavailable\"}";
 
 pub fn hierarchyCursorStaleBody(alloc: std.mem.Allocator) ![]u8 {
@@ -2213,6 +2215,7 @@ pub fn handleTableQueryRequest(
                 std.log.warn("public table graph reverse variable path lacks exact runtime support table={s}", .{table_name});
                 return .{ .status = 422, .body = try graphQueryCapabilityUnsupportedBody(alloc, body, "reverse_variable_path_not_supported"), .json = true };
             },
+            error.ReadReceiptGenerationMismatch => return .{ .status = 409, .body = try alloc.dupe(u8, read_receipt_generation_mismatch_body), .json = true },
             error.RetainedQuerySnapshotUnavailable => return .{ .status = 409, .body = try alloc.dupe(u8, retained_snapshot_unavailable_body), .json = true },
             error.HierarchyCursorStale => {
                 std.log.info("public hierarchy traversal cursor stale table={s}", .{table_name});

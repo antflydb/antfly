@@ -31,6 +31,7 @@ const Layout = struct {
     version_field: ?[]const u8 = null,
     external_base_source: ?@import("antfly_local_sources").serverless_external_source_schema_binding.OwnedExternalTableBinding = null,
     columns: []const catalog.Column = &.{},
+    named_types: []const catalog.named_types.Record = &.{},
     indexes: []const catalog.Index = &.{},
     index_definitions: []const catalog.IndexDefinition = &.{},
     constraints: []const catalog.Constraint = &.{},
@@ -106,8 +107,21 @@ pub const Cache = struct {
         // Copy only compact immutable columns to the request arena. Schema JSON
         // parsing/validation and runtime schema derivation happen only on miss.
         const columns = try alloc.alloc(catalog.Column, entry.layout.columns.len);
+        // Prepared columns can outlive the cache slot that supplied their layout.
+        const named = if (entry.layout.named_types.len != 0)
+            try catalog.domain_values.Registry.init(alloc, entry.layout.named_types)
+        else
+            null;
         for (entry.layout.columns, columns) |column, *out| {
             out.* = column;
+            if (column.domain_view) |view| {
+                const bound = named.?.byId(view.type_id) orelse return error.InvalidSqlNamedType;
+                out.domain_view = &bound.executable.?.domain;
+                out.enum_view = out.domain_view.?.enumeration;
+            } else if (column.enum_view) |view| {
+                const bound = named.?.byId(view.record.identity.id) orelse return error.InvalidSqlNamedType;
+                out.enum_view = &bound.executable.?.enumeration;
+            }
             out.name = try alloc.dupe(u8, column.name);
             out.path = try alloc.dupe(u8, column.path);
             out.document_path = try @import("antfly_local_sources").sql_catalog.cloneDocumentPath(alloc, column.document_path);
@@ -294,6 +308,11 @@ fn derive(layout: *Layout, json: []const u8, temporary: std.mem.Allocator, owned
     }
     const native = try schema.deriveRuntimeTableSchema(alloc, parsed);
     defer native_schema.freeSchema(alloc, native);
+    if (native.named_types.len != 0) {
+        const records = try owned.alloc(catalog.named_types.Record, native.named_types.len);
+        for (native.named_types, records) |record, *copy| copy.* = try record.cloneOwned(owned);
+        layout.named_types = records;
+    }
     layout.columns = try @import("antfly_local_sources").sql_document_row.deriveRelationalColumnsLeaky(owned, alloc, parsed, native);
     if (native.external_base_source) |source| {
         layout.external_base_source = try @import("antfly_local_sources").serverless_external_source_schema_binding.cloneAlloc(owned, source);
@@ -482,6 +501,31 @@ test "SQL schema cache owns complete index shapes across eviction fallback and a
     };
     try Faults.run(std.testing.allocator, json);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Faults.run, .{json});
+}
+
+test "SQL schema cache keeps pgwire named type descriptors alive after eviction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const record: catalog.named_types.Record = .{
+        .identity = try catalog.named_types.Identity.init(7, 2, 1, @splat(8)),
+        .owner = .auth_disabled,
+        .definition = .{ .domain = .{ .base = .{ .builtin = .text } } },
+    };
+    const wire = try catalog.named_layouts.toWireLeaky(a, record);
+    const json = try std.mem.concat(a, u8, &.{
+        \\{"version":3,"storage_mode":"relational","enforce_types":true,"default_type":"row","named_types":[
+        ,
+        try std.json.Stringify.valueAlloc(a, wire, .{}),
+        \\],"document_schemas":{"row":{"schema":{"type":"object","additionalProperties":false,"properties":{"status":{"type":["text","null"],"x-antfly-sql-type-id":7}}}}}}
+        ,
+    });
+    const table = table: {
+        var cache = Cache.init(std.testing.allocator);
+        defer cache.deinit();
+        break :table try cache.resolve(std.testing.io, a, json, 1, "rows");
+    };
+    try std.testing.expectEqual(record.identity, table.columns[0].domain_view.?.identity.?);
 }
 
 test "SQL schema cache owns named constraint kinds across eviction and allocation faults" {

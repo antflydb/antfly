@@ -62,7 +62,24 @@ def distribution(values):
 
 def descriptor_reader(pid):
     if sys.platform == "linux":
-        return lambda: len(list(Path(f"/proc/{pid}/fd").iterdir()))
+        proc = Path(f"/proc/{pid}")
+
+        def read_linux():
+            try:
+                return len(list((proc / "fd").iterdir()))
+            except PermissionError:
+                # Linux can revoke fd access during exit, before waitpid
+                # reports termination. Preserve access errors on live tasks.
+                fields = (proc / "stat").read_text().rpartition(") ")[2].split()
+                # stat fields 3 (state) and 9 (flags). PF_EXITING is set
+                # before the final transition to zombie state.
+                if len(fields) >= 7 and (
+                    fields[0] in {"Z", "X"} or int(fields[6]) & 0x4
+                ):
+                    raise ProcessLookupError(pid)
+                raise
+
+        return read_linux
     if sys.platform == "darwin":
         lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
         lib.proc_pidinfo.argtypes = [
