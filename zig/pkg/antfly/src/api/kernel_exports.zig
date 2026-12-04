@@ -248,6 +248,13 @@ pub fn policyObserve(context: *const CallContext) callconv(.c) abi.Status {
     return .ok;
 }
 
+pub fn policySync(context: *const CallContext) callconv(.c) abi.Status {
+    if (validateCall(abi.PolicySync, void, context)) |failure| return failure;
+    const rows = input(abi.PolicySync, context).rows;
+    serverState(context).server.syncPolicies(rows);
+    return .ok;
+}
+
 pub fn queryAdmissionStats(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(void, server_mod.RequestAdmission.Stats, context)) |failure| return failure;
     output(server_mod.RequestAdmission.Stats, context).* = serverState(context).server.queryAdmissionStats();
@@ -660,6 +667,7 @@ const function_table: abi.FunctionTable = .{
     .generated_dag_publication = &generatedDagPublication,
     .agent_usage_metrics = &agentUsageMetrics,
     .policy_observe = &policyObserve,
+    .policy_sync = &policySync,
 };
 
 pub fn getFunctionTable() callconv(.c) *const abi.FunctionTable {

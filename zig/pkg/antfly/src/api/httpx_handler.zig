@@ -3034,6 +3034,14 @@ pub const AntflyApiHandler = struct {
         };
     }
 
+    /// Replicated policy mutations run on the metadata leader only; a race
+    /// with another mutation of the same hook is a conflict to retry.
+    fn policyReplicationResponse(ctx: *httpx.Context, status: u16) !?httpx.Response {
+        if (status == policy_admin.not_leader_status) return try metadataNotLeaderResponse(ctx);
+        if (status == policy_admin.conflict_status) return try textResponse(ctx, 409, "the policy changed concurrently; retry");
+        return null;
+    }
+
     /// `/admin/v1/policies/hooks/{hook}/{check|active|shadow|promote|rules}`.
     fn policyHookRoute(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var identity: ?AuthenticatedIdentity = null;
@@ -3048,13 +3056,15 @@ pub const AntflyApiHandler = struct {
         const a = arena.allocator();
         const method = ctx.request.method;
         if (method == .DELETE) {
-            const status = try policy_admin.uninstall(hook, action);
+            const status = try policy_admin.uninstall(a, hook, action);
+            if (try policyReplicationResponse(ctx, status)) |response| return response;
             if (status != 204) return textResponse(ctx, status, "not found");
             _ = ctx.status(204);
             return ctx.response.build();
         }
         if (method == .POST and std.mem.eql(u8, action, "promote")) {
-            const status = try policy_admin.promote(hook);
+            const status = try policy_admin.promote(a, hook);
+            if (try policyReplicationResponse(ctx, status)) |response| return response;
             if (status == 409) return textResponse(ctx, status, "hook accepts shadow policies only");
             if (status != 204) return textResponse(ctx, status, "no shadow policy installed");
             _ = ctx.status(204);
@@ -3069,6 +3079,7 @@ pub const AntflyApiHandler = struct {
             try policy_admin.install(a, hook, action, body)
         else
             return textResponse(ctx, 405, "method not allowed");
+        if (try policyReplicationResponse(ctx, result.status)) |response| return response;
         const value = result.body orelse return textResponse(ctx, result.status, if (result.status == 404) "not found" else "invalid policy request");
         return ctx.status(result.status).openApiJson(value);
     }

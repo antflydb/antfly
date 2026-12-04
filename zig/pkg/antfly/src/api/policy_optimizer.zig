@@ -148,9 +148,17 @@ fn propose(
         if (!install or p.check.status != .ok) continue;
         const id = hooks.byName(p.hook).?;
         if (installed_hooks[@backingInt(id)]) continue;
-        const report = try (try agent_policy.registry()).install(id, .shadow, p.name, p.source);
-        p.installed = report.ok();
-        if (!report.ok()) p.check = try policy_admin.reportToApi(arena, &report);
+        // Through the admin path, so the shadow policy replicates like any other.
+        const installed = try policy_admin.installPolicy(arena, id, .shadow, p.name, p.source);
+        p.installed = installed.status == 200;
+        if (installed.body) |body| p.check = body;
+        if (!p.installed and installed.body == null) {
+            result.stopped = if (installed.status == policy_admin.not_leader_status)
+                "this node does not lead metadata; run the optimizer on the leader to install"
+            else
+                "the hook changed concurrently; proposals were not installed";
+            break;
+        }
         installed_hooks[@backingInt(id)] = p.installed;
     }
     result.proposals = proposals.items;

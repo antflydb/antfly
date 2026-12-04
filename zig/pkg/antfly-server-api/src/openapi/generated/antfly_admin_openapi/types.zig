@@ -358,6 +358,8 @@ pub const PolicyHook = struct {
     default_policy: []const u8,
     /// Policies may only be installed in shadow mode; the mechanism keeps deciding.
     shadow_only: ?bool = null,
+    /// Why this node could not apply the hook's replicated policies or rules, for example a policy written for an older hook definition that no longer proves. The node runs without what it refused.
+    replication_error: ?[]const u8 = null,
     rules: []const PolicyRule,
     active: ?InstalledPolicy = null,
     shadow: ?InstalledPolicy = null,
@@ -372,6 +374,7 @@ pub const PolicyHook = struct {
         .{ "output", "output", false },
         .{ "default_policy", "default_policy", false },
         .{ "shadow_only", "shadow_only", true },
+        .{ "replication_error", "replication_error", true },
         .{ "rules", "rules", false },
         .{ "active", "active", true },
         .{ "shadow", "shadow", true },
@@ -402,6 +405,10 @@ pub const PolicyHook = struct {
         try jw.write(self.default_policy);
         if (self.shadow_only) |value| {
             try jw.objectField("shadow_only");
+            try jw.write(value);
+        }
+        if (self.replication_error) |value| {
+            try jw.objectField("replication_error");
             try jw.write(value);
         }
         try jw.objectField("rules");

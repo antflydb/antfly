@@ -4854,6 +4854,12 @@ pub const ApiHttpServer = struct {
         try @import("agent_policy.zig").appendMetrics(writer);
     }
 
+    /// Applies replicated policy rows read from this node's metadata replica.
+    pub fn syncPolicies(_: *const ApiHttpServer, rows: []const @import("policy_store.zig").Row) void {
+        const reg = @import("agent_policy.zig").registry() catch return;
+        @import("policy_store.zig").shared.sync(reg, rows);
+    }
+
     /// Evaluates a mechanism-owned hook against this process's policy
     /// registry so installed shadow policies count disagreements. Hooks not
     /// in the catalog and malformed inputs are ignored.
@@ -5653,6 +5659,7 @@ pub const ApiHttpServer = struct {
 
     pub fn attachReplicatedRestoreJobStore(self: *ApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
         try self.restore_job_store.attachReplicated(persistence);
+        @import("policy_store.zig").shared.attach(persistence.job_state);
         if (persistence.job_state.valid()) {
             try self.document_job_store.attachReplicated(persistence.job_state);
             try self.research_job_store.attachReplicated(persistence.job_state);
@@ -5663,6 +5670,13 @@ pub const ApiHttpServer = struct {
     /// Rotates worker ownership and rebuilds the runnable queue from replicated
     /// state at a metadata Raft leadership boundary.
     pub fn prepareRestoreLeadership(self: *ApiHttpServer, leadership_term: u64) !void {
+        // Policies are cluster state: the new leader writes them in its term
+        // and starts from the committed rows (this also reloads after restart).
+        const policy_store = &@import("policy_store.zig").shared;
+        policy_store.setLeadership(leadership_term);
+        if (@import("agent_policy.zig").registry()) |reg| policy_store.loadAll(reg) catch |err| {
+            std.log.warn("policy reload at metadata leadership deferred err={s}", .{@errorName(err)});
+        } else |_| {}
         platform_sync.lockYielding(&self.restore_transition_mutex);
         defer self.restore_transition_mutex.unlock();
         const runtime = self.cfg.backend_runtime orelse return error.AsyncRestoreUnavailable;

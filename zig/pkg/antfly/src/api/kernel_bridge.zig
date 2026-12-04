@@ -148,6 +148,13 @@ const OpaqueApiHttpServer = struct {
         callFallible(abi.PolicyObservation, void, self.functions.policy_observe, self.opaque_handle, &value, null) catch {};
     }
 
+    /// Applies replicated policy rows read from the local metadata replica.
+    pub fn syncPolicies(self: *const OpaqueApiHttpServer, rows: []const abi.PolicyRow) void {
+        if (!abi.validFunctionTable(self.functions, abi.Capability.policy_hooks)) return;
+        const value: abi.PolicySync = .{ .rows = rows };
+        callFallible(abi.PolicySync, void, self.functions.policy_sync, self.opaque_handle, &value, null) catch {};
+    }
+
     pub fn queryAdmissionStats(self: *const OpaqueApiHttpServer) AdmissionStats {
         var out: AdmissionStats = undefined;
         callInfallible(void, AdmissionStats, self.functions.query_admission_stats, self.opaque_handle, null, &out);

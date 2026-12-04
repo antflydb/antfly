@@ -427,6 +427,21 @@ pub fn definition(id: Id) Definition {
 
 pub const count = @typeInfo(Id).@"enum".field_names.len;
 
+/// Metadata job-state key holding a hook's replicated policies and rules.
+pub const replication_key_prefix = "policies/";
+
+/// One replicated row, as read from a metadata replica.
+pub const ReplicatedRow = struct { key: []const u8, value: []const u8 };
+
+pub fn replicationKey(buf: []u8, id: Id) []const u8 {
+    return std.fmt.bufPrint(buf, replication_key_prefix ++ "{s}", .{@tagName(id)}) catch unreachable;
+}
+
+pub fn idForReplicationKey(key: []const u8) ?Id {
+    if (!std.mem.startsWith(u8, key, replication_key_prefix)) return null;
+    return std.meta.stringToEnum(Id, key[replication_key_prefix.len..]);
+}
+
 pub fn byName(name: []const u8) ?Id {
     inline for (comptime std.enums.values(Id)) |id| {
         if (std.mem.eql(u8, definition(id).name, name)) return id;

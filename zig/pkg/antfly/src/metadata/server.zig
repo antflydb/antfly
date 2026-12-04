@@ -152,6 +152,8 @@ pub const MetadataServer = struct {
     owned_public_write_source: ?*api_table_writes.HostedProvisionedTableWriteSource = null,
     owned_kernel_owner_source: ?*MetadataKernelOwnerSource = null,
     owned_public_http_server: ?*public_api_kernel.ApiHttpServer = null,
+    /// When this replica last applied replicated policy rows to its API.
+    policy_sync_at_ns: u64 = 0,
     owned_sessions: ?*MetadataSessions = null,
     owned_cdc_payload_files: ?*CdcPayloadFiles = null,
     owned_admin_mux: ?*MetadataAdminMux = null,
@@ -827,6 +829,32 @@ pub const MetadataServer = struct {
         self.index_supervisor_owner_id = 0;
     }
 
+    const policy_sync_interval_ns: u64 = std.time.ns_per_s;
+
+    /// Applies committed policy rows from this replica to the co-located API
+    /// so every metadata node, leader or not, enforces the cluster's policies.
+    /// Follower rows can lag; the leader writes only in its own term.
+    fn syncPolicyReplica(self: *MetadataServer) void {
+        const api = self.owned_public_http_server orelse return;
+        const now: u64 = @intCast(@import("antfly_platform").time.monotonicNs());
+        if (self.policy_sync_at_ns != 0 and now -| self.policy_sync_at_ns < policy_sync_interval_ns) return;
+        self.policy_sync_at_ns = now;
+        const store = self.svc.projectedStore() orelse return;
+        const hooks = @import("antfly_local_sources").policy.hooks;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var rows: [hooks.count]hooks.ReplicatedRow = undefined;
+        var n: usize = 0;
+        for (std.enums.values(hooks.Id)) |id| {
+            var key_buf: [64]u8 = undefined;
+            const key = hooks.replicationKey(&key_buf, id);
+            const value = (store.getJobState(arena.allocator(), self.svc.metadata_group_id, key) catch continue) orelse continue;
+            rows[n] = .{ .key = arena.allocator().dupe(u8, key) catch return, .value = value };
+            n += 1;
+        }
+        if (n > 0) api.syncPolicies(rows[0..n]);
+    }
+
     fn restoreSupervisorRun(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
         const io = (try self.svc.ensureBackendRuntime()).io() orelse return error.AsyncRestoreUnavailable;
@@ -836,6 +864,7 @@ pub const MetadataServer = struct {
             if (self.owned_public_http_server) |api| api.scheduleSessionMaintenance() catch |err| {
                 if (!metadata_authority.isRetryableError(err)) std.log.warn("metadata local session maintenance deferred err={s}", .{@errorName(err)});
             };
+            self.syncPolicyReplica();
             if (self.owned_admin_mux) |mux| {
                 if (mux.ensureRestoreLeadershipIfLocalLeader()) |local_leader| {
                     if (local_leader) {

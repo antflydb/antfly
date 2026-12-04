@@ -20,6 +20,7 @@ const std = @import("std");
 const admin = @import("../admin/mod.zig").openapi;
 const agent_policy = @import("agent_policy.zig");
 const query_stats = @import("query_stats.zig");
+const policy_store = @import("policy_store.zig");
 const policy = @import("antfly_local_sources").policy;
 const hooks = policy.hooks;
 const lang = policy.lang;
@@ -73,6 +74,7 @@ pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
             .output = try field(arena, schema, "out", schema.output, schema.output_min, schema.output_max),
             .default_policy = def.default_policy,
             .shadow_only = def.shadow_only,
+            .replication_error = try policy_store.shared.replicationError(arena, id),
             .rules = rules.items,
             .active = if (info.active) |p| .{ .name = p.name, .source = p.source } else null,
             .shadow = if (info.shadow) |p| .{ .name = p.name, .source = p.source } else null,
@@ -122,28 +124,89 @@ fn modeOf(name: []const u8) ?policy.registry.Mode {
     return std.meta.stringToEnum(policy.registry.Mode, name);
 }
 
+/// Status for a mutation sent to a node that does not lead metadata; the
+/// handler adds the metadata-not-leader header so clients retry the leader.
+pub const not_leader_status: u16 = 503;
+/// Another mutation of the same hook committed first. Internal: the handler
+/// answers 409 with a retry hint, distinct from promote's shadow-only 409.
+pub const conflict_status: u16 = 1409;
+
+/// Runs one registry mutation as a replicated change when policies are
+/// replicated (see `policy_store.zig`), or locally otherwise. `op` returns
+/// whether it changed the registry and the response for the caller.
+fn mutate(arena: std.mem.Allocator, id: hooks.Id, ctx: anytype, comptime op: fn (@TypeOf(ctx), *agent_policy.Registry) anyerror!MutationOutcome) !Result {
+    const reg = try agent_policy.registry();
+    const store = &policy_store.shared;
+    const prepared = switch (try store.prepare(reg, arena, id)) {
+        .not_leader => return .{ .status = not_leader_status },
+        .local => false,
+        .ready => true,
+    };
+    const outcome = op(ctx, reg) catch |err| {
+        if (prepared) store.abort();
+        return err;
+    };
+    if (!prepared) return outcome.result;
+    if (!outcome.changed) {
+        store.abort();
+        return outcome.result;
+    }
+    const committed = store.commit(reg, arena, id) catch |err| switch (err) {
+        error.NotLeader => return .{ .status = not_leader_status },
+        else => return err,
+    };
+    return switch (committed) {
+        .committed, .local => outcome.result,
+        .conflict => .{ .status = conflict_status },
+    };
+}
+
+/// Installs a checked policy; replicated to every metadata node when the
+/// cluster replicates policies. Used by the HTTP route and the optimizer.
+pub fn installPolicy(arena: std.mem.Allocator, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8) !Result {
+    const Ctx = struct { arena: std.mem.Allocator, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8 };
+    return mutate(arena, id, Ctx{ .arena = arena, .id = id, .mode = mode, .name = name, .source = source }, struct {
+        fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
+            const report = try reg.install(c.id, c.mode, c.name, c.source);
+            return .{ .changed = report.ok(), .result = .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(c.arena, &report) } };
+        }
+    }.op);
+}
+
+const MutationOutcome = struct { changed: bool, result: Result };
+
 pub fn install(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, body: []const u8) !Result {
     const id = hooks.byName(hook_name) orelse return .{ .status = 404 };
     const mode = modeOf(mode_name) orelse return .{ .status = 404 };
     const source = parseSource(arena, body) orelse return .{ .status = 400 };
-    const reg = try agent_policy.registry();
-    const report = try reg.install(id, mode, source.name orelse "unnamed", source.source);
-    return .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(arena, &report) };
+    return installPolicy(arena, id, mode, source.name orelse "unnamed", source.source);
 }
 
-pub fn uninstall(hook_name: []const u8, mode_name: []const u8) !u16 {
+pub fn uninstall(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8) !u16 {
     const id = hooks.byName(hook_name) orelse return 404;
     const mode = modeOf(mode_name) orelse return 404;
-    return if ((try agent_policy.registry()).uninstall(id, mode)) 204 else 404;
+    const Ctx = struct { id: hooks.Id, mode: policy.registry.Mode };
+    const result = try mutate(arena, id, Ctx{ .id = id, .mode = mode }, struct {
+        fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
+            const removed = reg.uninstall(c.id, c.mode);
+            return .{ .changed = removed, .result = .{ .status = if (removed) 204 else 404 } };
+        }
+    }.op);
+    return result.status;
 }
 
-pub fn promote(hook_name: []const u8) !u16 {
+pub fn promote(arena: std.mem.Allocator, hook_name: []const u8) !u16 {
     const id = hooks.byName(hook_name) orelse return 404;
-    return switch ((try agent_policy.registry()).promote(id)) {
-        .promoted => 204,
-        .no_shadow => 404,
-        .shadow_only => 409,
-    };
+    const result = try mutate(arena, id, id, struct {
+        fn op(i: hooks.Id, reg: *agent_policy.Registry) !MutationOutcome {
+            return switch (reg.promote(i)) {
+                .promoted => .{ .changed = true, .result = .{ .status = 204 } },
+                .no_shadow => .{ .changed = false, .result = .{ .status = 404 } },
+                .shadow_only => .{ .changed = false, .result = .{ .status = 409 } },
+            };
+        }
+    }.op);
+    return result.status;
 }
 
 pub fn setRules(arena: std.mem.Allocator, hook_name: []const u8, body: []const u8) !Result {
@@ -157,8 +220,13 @@ pub fn setRules(arena: std.mem.Allocator, hook_name: []const u8, body: []const u
         for (hooks.definition(id).rules) |builtin| if (std.mem.eql(u8, builtin.name, r.name)) return .{ .status = 400 };
         d.* = .{ .name = r.name, .source = r.source, .description = r.description orelse "" };
     }
-    const report = try (try agent_policy.registry()).setRules(id, defs);
-    return .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(arena, &report) };
+    const Ctx = struct { arena: std.mem.Allocator, id: hooks.Id, defs: []const policy.runtime.RuleDef };
+    return mutate(arena, id, Ctx{ .arena = arena, .id = id, .defs = defs }, struct {
+        fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
+            const report = try reg.setRules(c.id, c.defs);
+            return .{ .changed = report.ok(), .result = .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(c.arena, &report) } };
+        }
+    }.op);
 }
 
 pub fn queryStats(arena: std.mem.Allocator) !admin.QueryStats {
@@ -224,7 +292,7 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
 
     const shadow = try install(arena, "agent.stop_check", "shadow", "{\"name\":\"stall\",\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}");
     try testing.expectEqual(@as(u16, 200), shadow.status);
-    try testing.expectEqual(@as(u16, 204), try promote("agent.stop_check"));
+    try testing.expectEqual(@as(u16, 204), try promote(arena, "agent.stop_check"));
     const after = try listHooks(arena);
     const stop_hook = after[@backingInt(hooks.Id.agent_stop_check)];
     try testing.expectEqualStrings("stall", stop_hook.active.?.name);
@@ -235,8 +303,8 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     const conflict = try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"min_rounds\",\"source\":\"s.round < 3 => out == proceed\"}]}");
     try testing.expectEqual(@as(u16, 422), conflict.status);
     try testing.expectEqual(admin.PolicyCheckStatus.rule_conflict, conflict.body.?.status);
-    try testing.expectEqual(@as(u16, 204), try uninstall("agent.stop_check", "active"));
-    try testing.expectEqual(@as(u16, 404), try uninstall("agent.stop_check", "active"));
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "agent.stop_check", "active"));
+    try testing.expectEqual(@as(u16, 404), try uninstall(arena, "agent.stop_check", "active"));
     const accepted = try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"min_rounds\",\"source\":\"s.round < 3 => out == proceed\"}]}");
     try testing.expectEqual(@as(u16, 200), accepted.status);
     const with_rule = try install(arena, "agent.stop_check", "active", "{\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}");
@@ -251,9 +319,9 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     try testing.expectEqual(@as(u16, 422), active_split.status);
     try testing.expectEqual(admin.PolicyCheckStatus.shadow_only, active_split.body.?.status);
     try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source)).status);
-    try testing.expectEqual(@as(u16, 409), try promote("storage.split_shard"));
+    try testing.expectEqual(@as(u16, 409), try promote(arena, "storage.split_shard"));
     try testing.expect(after[@backingInt(hooks.Id.storage_split_shard)].shadow_only.?);
-    try testing.expectEqual(@as(u16, 204), try uninstall("storage.split_shard", "shadow"));
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "shadow"));
 }
 
 test "policy admin renders query statistics" {

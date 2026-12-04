@@ -239,6 +239,10 @@ pub const PolicyObservation = struct {
     inputs: []const i64,
 };
 
+/// Replicated policy rows (`policies/<hook>`) read from a metadata replica.
+pub const PolicyRow = @import("antfly_local_sources").policy.hooks.ReplicatedRow;
+pub const PolicySync = struct { rows: []const PolicyRow };
+
 /// Resume from the metadata manifest, or supply a routed preview for admission.
 pub const GeneratedDagPublicationInput = struct {
     allocator: std.mem.Allocator,
@@ -305,6 +309,7 @@ pub const FunctionTable = extern struct {
     pgwire_stats: *const fn (*const CallContext) callconv(.c) Status,
     agent_usage_metrics: *const fn (*const CallContext) callconv(.c) Status,
     policy_observe: *const fn (*const CallContext) callconv(.c) Status,
+    policy_sync: *const fn (*const CallContext) callconv(.c) Status,
 };
 
 pub fn validContext(comptime T: type, version: u32, struct_size: u32) bool {
@@ -348,7 +353,7 @@ pub fn requiredFunctionTableSize(required_capabilities: u64) ?u32 {
     if (required_capabilities & Capability.pgwire_stats != 0)
         required = @max(required, functionTableFieldEnd("pgwire_stats"));
     if (required_capabilities & Capability.policy_hooks != 0)
-        required = @max(required, functionTableFieldEnd("policy_observe"));
+        required = @max(required, functionTableFieldEnd("policy_sync"));
     return required;
 }
 

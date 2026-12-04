@@ -71,9 +71,18 @@ for policies, using the hook catalog, counters and query statistics; checks each
 round with the checker's counterexample; and installs proven proposals in shadow mode on hooks with no shadow
 experiment. It never installs or promotes an active policy. `EXPLAIN ANALYZE` input is not used yet.
 
-**Not done.** Policies are node-local and lost on restart: Raft replication, the extension `policy` object kind,
-and cluster/table/agent scopes are open. Hook versions exist but nothing rechecks policies on a version change.
-Mutation testing and simulation runs with random policies are not written.
+**Replication** (`api/policy_store.zig`). Policies are cluster-scoped. Each hook's active policy, shadow
+policy and rules are one JSON row `policies/<hook>` in the metadata group's replicated job-state store. Only the
+metadata leader accepts a change (others return 503 with the not-leader header): it applies the change locally,
+writes the row with compare-and-swap against the row it last applied, and reverts on a lost race (409, "retry").
+A new leader loads every row before serving. Every metadata node re-reads the rows from its local replica once a
+second and replays changed ones into its registry, re-running the checker; a row that no longer proves against
+the node's hook version (after an upgrade changed a hook) is not installed and is reported as the hook's
+`replication_error`, which is how hook version changes are rechecked. Counters stay per node. API servers on
+data-only processes do not receive replicated policies, so storage and agent hooks there run their defaults.
+Table and agent scopes and the extension `policy` object kind are not implemented.
+
+**Not done.** Mutation testing and simulation runs with random policies are not written.
 
 ## Background
 

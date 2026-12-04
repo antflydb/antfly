@@ -28,8 +28,11 @@ tags:
     description: |
       Checked policies for the hook points of agents and storage. Every policy
       is proven against its hook's rules before it is installed; see
-      `zig/POLICY_HOOKS.md`. Installed policies are node-local and do not
-      survive a restart.
+      `zig/POLICY_HOOKS.md`. With metadata Raft, installed policies and
+      project rules are cluster state: mutations run on the metadata leader
+      (other nodes answer 503 with the metadata-not-leader header) and every
+      metadata node applies the committed policies. Without it (a node with
+      no metadata store) they are node-local. Counters are always per node.
 paths:
   /maintenance/check:
     post:
@@ -3266,6 +3269,12 @@ components:
         shadow_only:
           type: boolean
           description: Policies may only be installed in shadow mode; the mechanism keeps deciding.
+        replication_error:
+          type: string
+          description: |
+            Why this node could not apply the hook's replicated policies or
+            rules, for example a policy written for an older hook definition
+            that no longer proves. The node runs without what it refused.
         rules:
           type: array
           items: { $ref: "#/components/schemas/PolicyRule" }
