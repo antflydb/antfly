@@ -139,7 +139,7 @@ def test_graph_sources_reject_duplicates_and_invalid_values() -> None:
 
 
 def test_validates_openapi_index_request_relationships() -> None:
-    with pytest.raises(ValueError, match="requires a non-empty embedding_name"):
+    with pytest.raises(ValueError, match="use sources on the index"):
         validate_create_index_request_relationships({"type": "embeddings", "source_artifact_name": "chunks_v1"})
     with pytest.raises(ValueError, match="external"):
         validate_create_index_request_relationships(
@@ -149,7 +149,7 @@ def test_validates_openapi_index_request_relationships() -> None:
                 "sources": [{"artifact": "dense_v1"}],
             }
         )
-    with pytest.raises(ValueError, match="authoritative embedding enrichment"):
+    with pytest.raises(ValueError, match="use sources on the index"):
         validate_create_index_request_relationships(
             {
                 "type": "embeddings",

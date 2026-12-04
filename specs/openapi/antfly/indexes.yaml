@@ -1171,6 +1171,7 @@ components:
       type: object
       description: "Credential-free normalized graph configuration returned after creation."
       properties:
+        ttl: { $ref: "#/components/schemas/GraphTtlConfig" }
         metrics:
           type: object
           additionalProperties: { $ref: "#/components/schemas/GraphMetricConfig" }
@@ -2489,13 +2490,6 @@ components:
         - [sources, field]
         - [sources, template]
         - [sources, chunker]
-        - [sources, embedding_name]
-        - [sources, source_artifact_name]
-      # OpenAPI 3.0 has no dependentRequired keyword. Repository-owned server
-      # and SDK request validators mirror this extension while keeping generated
-      # models usable instead of forcing the configuration into an opaque union.
-      x-antfly-dependent-required:
-        source_artifact_name: [embedding_name]
       properties:
         publication_policy:
           $ref: "#/components/schemas/IndexPublicationPolicy"
@@ -2559,20 +2553,8 @@ components:
             Embedding artifact streams indexed together. Each artifact record is an independent
             vector member identified by (artifact name, source key). All sources must use the same
             dense vector space or sparse token space. Not allowed with external, field, template,
-            chunker, embedding_name, or source_artifact_name. Requires
+            or chunker. Requires
             index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-        embedding_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          minLength: 1
-          description: "Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments."
-        source_artifact_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          minLength: 1
-          deprecated: true
-          x-deprecated-reason: "Set source_artifact_name only on the matching embedding enrichment."
-          description: "Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment."
         template:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -4013,14 +3995,10 @@ components:
       description: "Configuration for graph index type"
       x-antfly-mutually-exclusive:
         - [sources, source]
-        - [ttl, ttl_duration]
       properties:
         ttl:
           $ref: "#/components/schemas/GraphTtlConfig"
           description: "Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation."
-        ttl_duration:
-          type: string
-          description: "Compatibility alias for ttl.duration. Do not specify together with ttl."
         metrics:
           type: object
           description: "Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name."

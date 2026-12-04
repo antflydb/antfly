@@ -1556,9 +1556,17 @@ fn appendPublicIndexConfig(
         try out.appendSlice(alloc, "}]");
     }
 
-    // `embedding_name` and `source_artifact_name` shipped in v0.2. Keep
-    // those single-source read fields alongside canonical `sources` so a
-    // v0.2 client can still inspect and round-trip the effective config.
+    // v0.3 stored a graph's duration directly on the index.
+    if (index_type == .graph and !config.object.contains("ttl")) {
+        if (config.object.get("ttl_duration")) |duration| {
+            if (duration == .string and duration.string.len > 0) {
+                try out.appendSlice(alloc, ",\"ttl\":{\"duration\":");
+                try appendJsonString(alloc, out, duration.string);
+                try out.append(alloc, '}');
+            }
+        }
+    }
+    // Some stored v0.3 embeddings recipes still carry the original artifact names.
     var it = config.object.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "name") or
@@ -8246,6 +8254,7 @@ fn consumerTests() type {
         test "created nested response allowlists cover generated schemas" {
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedProviderConfig, .provider);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedEnrichmentConfig, .enrichment);
+            try expectCreatedObjectAllowlistCovers(indexes_openapi.GraphTtlConfig, .graph_ttl);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedGraphArtifactSourceConfig, .graph_source);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedGraphArtifactProducerConfig, .graph_artifact);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.GraphArtifactProducerSourceConfig, .graph_artifact_producer_source);
@@ -8276,7 +8285,9 @@ fn consumerTests() type {
                 try std.testing.expect(public_index_contract.isAllowedGraphArtifactRequestField(reflected_name));
             }
             inline for (comptime std.meta.fieldNames(indexes_openapi.EnrichmentConfig)) |reflected_name| {
-                try std.testing.expect(public_index_contract.isAllowedEnrichmentRequestField(reflected_name));
+                // Context dependencies and refresh policy require the artifact endpoint.
+                const endpoint_only = std.mem.eql(u8, reflected_name, "context_sources") or std.mem.eql(u8, reflected_name, "refresh");
+                try std.testing.expectEqual(!endpoint_only, public_index_contract.isAllowedEnrichmentRequestField(reflected_name));
             }
 
             inline for (.{

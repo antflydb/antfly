@@ -1264,6 +1264,7 @@ pub fn encodeStoredCreateTableRequestAlloc(alloc: std.mem.Allocator, req: Create
 
 pub fn validateCreateSchemaVersion(value: std.json.Value, comptime allow_normalized_version_zero: bool) !void {
     if (value != .object) return error.InvalidCreateTableRequest;
+    if (!allow_normalized_version_zero and @import("antfly_local_sources").schema_table_schema_impl.hasFlatTtlFields(value)) return error.InvalidCreateTableSchemaRequest;
     const version = value.object.get("version") orelse return;
     switch (version) {
         .null => return,
@@ -1737,6 +1738,9 @@ pub fn mergeSchemaPatchDocumentAlloc(
     const patch = std.json.parseFromSliceLeaky(std.json.Value, arena, patch_json, .{ .parse_numbers = false }) catch
         return error.InvalidSchemaUpdateRequest;
     if (current != .object or patch != .object) return error.InvalidSchemaUpdateRequest;
+    const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    if (schema_impl.hasFlatTtlFields(patch)) return error.InvalidSchemaUpdateRequest;
+    try schema_impl.normalizeStoredTtl(arena, &current);
     try schema_mod.table_triggers.rejectPublic(patch);
     _ = current.object.orderedRemove("sql_triggers");
     if (patch.object.get("version")) |version| {
@@ -3052,7 +3056,16 @@ fn parseOptionalTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !
 }
 
 fn parseTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !schema_openapi.TableSchema {
-    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, schema_json, .{
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const temporary = scratch.allocator();
+    var value = try std.json.parseFromSliceLeaky(std.json.Value, temporary, schema_json, .{ .parse_numbers = false });
+    const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    const canonical = if (schema_impl.hasFlatTtlFields(value)) blk: {
+        try schema_impl.normalizeStoredTtl(temporary, &value);
+        break :blk try std.json.Stringify.valueAlloc(temporary, value, .{});
+    } else schema_json;
+    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, canonical, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
         .parse_numbers = false,
@@ -7506,4 +7519,23 @@ test "system catalog cached capabilities retain shorthand scalar source names" {
         }
         try std.testing.expect(found);
     }
+}
+
+test "schema patch preserves and clears stored v0.3 TTL" {
+    const alloc = std.testing.allocator;
+    const old = "{\"ttl_duration_ns\":2000000000,\"ttl_field\":\"expires\"}";
+    const merged = try mergeSchemaPatchRequest(alloc, old, "{}");
+    defer alloc.free(merged);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, merged, .{});
+    defer parsed.deinit();
+    const ttl = parsed.value.object.get("ttl").?.object;
+    try std.testing.expectEqualStrings("expires", ttl.get("field").?.string);
+    try std.testing.expectEqualStrings("2000000000ns", ttl.get("duration").?.string);
+    const cleared = try mergeSchemaPatchRequest(alloc, old, "{\"ttl\":null}");
+    defer alloc.free(cleared);
+    var result = try std.json.parseFromSlice(std.json.Value, alloc, cleared, .{});
+    defer result.deinit();
+    try std.testing.expect(!result.value.object.contains("ttl_duration_ns"));
+    try std.testing.expect((result.value.object.get("ttl") orelse .null) == .null);
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(alloc, old, "{\"ttl_field\":\"other\"}"));
 }

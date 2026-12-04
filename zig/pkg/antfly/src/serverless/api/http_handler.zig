@@ -10272,15 +10272,12 @@ fn validateServerlessIndexCatalog(alloc: Allocator, indexes_json: []const u8) !v
     }
 }
 
-/// An embeddings index consumes a named embedding enrichment's document
-/// vectors (`_artifacts.<name>`) when its `embedding_name` is its own name
-/// and a declared embedding enrichment (#1791).
+/// The serverless document projection can consume one same-named embedding enrichment.
 fn consumesNamedEmbedding(declarations: catalog_mod.named_enrichments.Declarations, kind: []const u8, index_name: []const u8, config: std.json.Value) bool {
     if (!std.mem.eql(u8, kind, "embeddings") or config != .object) return false;
-    if (config.object.get("sources") != null or config.object.get("source_artifact_name") != null) return false;
-    const name = config.object.get("embedding_name") orelse return false;
-    if (name != .string or !std.mem.eql(u8, name.string, index_name)) return false;
-    const declared = declarations.find(name.string) orelse return false;
+    const name = catalog_mod.named_enrichments.singleEmbeddingSource(config) orelse return false;
+    if (!std.mem.eql(u8, name, index_name)) return false;
+    const declared = declarations.find(name) orelse return false;
     return declared.kind == .embedding;
 }
 
@@ -13142,10 +13139,10 @@ test "serverless index catalog validation admits named enrichment declarations" 
     try @import("../catalog/storage_capabilities.zig").requireDefinition(alloc, "", "{}", "{\"enrichments\":[{\"name\":\"notes\",\"kind\":\"asset\"}]}");
     // An embeddings index consumes a declared embedding of its own name.
     try validateServerlessIndexCatalog(alloc,
-        \\{"body_vec":{"type":"embeddings","dimension":3,"embedding_name":"body_vec"},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
+        \\{"body_vec":{"type":"embeddings","dimension":3,"sources":[{"artifact":"body_vec"}]},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
     );
     try std.testing.expectError(error.UnsupportedServerlessArtifactIndexSources, validateServerlessIndexCatalog(alloc,
-        \\{"other":{"type":"embeddings","dimension":3,"embedding_name":"body_vec"},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
+        \\{"other":{"type":"embeddings","dimension":3,"sources":[{"artifact":"body_vec"}]},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
     ));
 }
 

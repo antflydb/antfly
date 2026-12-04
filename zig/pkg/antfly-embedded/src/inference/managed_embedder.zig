@@ -4290,7 +4290,7 @@ fn embeddingEnrichmentExpectedDimensions(value: std.json.Value) !u32 {
 fn resolveArtifactBackedEmbeddingDimensions(
     index_value: std.json.Value,
     catalog_root: std.json.Value,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
 ) !u32 {
     var resolved: ?u32 = null;
     var source_count: usize = 0;
@@ -4453,7 +4453,7 @@ fn buildArtifactManagedEmbeddingEntryFromProducerValue(
     alloc: std.mem.Allocator,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     producer: std.json.Value,
     options: InitOptions,
 ) !ArtifactManagedEmbeddingEntry {
@@ -4488,7 +4488,7 @@ fn buildArtifactManagedEmbeddingEntry(
     root: std.json.Value,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     options: InitOptions,
 ) !ArtifactManagedEmbeddingEntry {
     var enrichment: ?std.json.Value = null;
@@ -4556,7 +4556,7 @@ fn validateEmbeddingEnrichmentProducerValue(
     // encode dense/sparse shape. The complete consumer validation supplies the
     // actual shape later; one dimension is sufficient for parse-only checks.
     const sparse = producer_sparse orelse false;
-    const cfg: indexes_openapi.EmbeddingsIndexConfig = .{
+    const cfg: EmbeddingRecipe = .{
         .dimension = if (sparse) null else enrichment_dims orelse 1,
         .sparse = sparse,
         .embedding_name = enrichment_name,
@@ -5262,7 +5262,7 @@ fn registerArtifactManagedEmbeddingLookup(
     root: std.json.Value,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     options: InitOptions,
     entries: *std.ArrayListUnmanaged(ManagedEmbeddingEntry),
 ) !void {
@@ -5622,7 +5622,7 @@ const ScopedEmbeddingHttp = struct {
 fn buildManagedEmbeddingEntry(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     options: InitOptions,
     dimensions: u32,
@@ -6037,7 +6037,7 @@ fn isAntflyProvider(provider: ProviderKind) bool {
     return provider == .antfly;
 }
 
-fn resolveDeclaredEmbeddingDimensions(cfg: indexes_openapi.EmbeddingsIndexConfig) !?u32 {
+fn resolveDeclaredEmbeddingDimensions(cfg: EmbeddingRecipe) !?u32 {
     if (cfg.dimension) |dimension| {
         return std.math.cast(u32, dimension) orelse error.InvalidCreateTableRequest;
     }
@@ -6060,7 +6060,7 @@ fn resolveDeclaredEmbeddingDimensions(cfg: indexes_openapi.EmbeddingsIndexConfig
     return null;
 }
 
-fn resolveDeclaredEmbeddingDimensionsRequired(cfg: indexes_openapi.EmbeddingsIndexConfig) !u32 {
+fn resolveDeclaredEmbeddingDimensionsRequired(cfg: EmbeddingRecipe) !u32 {
     return (try resolveDeclaredEmbeddingDimensions(cfg)) orelse error.InvalidCreateTableRequest;
 }
 
@@ -6091,7 +6091,7 @@ pub fn denseModelCapabilities(
 fn resolveEmbeddingDimensionsForManagedConfig(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     options: InitOptions,
 ) !u32 {
@@ -6108,7 +6108,7 @@ fn resolveEmbeddingDimensionsForManagedConfig(
 fn resolveEmbeddingDimensionsForManagedConfigWithSemanticBinding(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
     semantic_binding: ?CatalogSemanticExecutionBinding,
@@ -6130,7 +6130,7 @@ fn resolveEmbeddingDimensionsForManagedConfigWithSemanticBinding(
 fn resolveEmbeddingDimensionsForManagedConfigWithValidation(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
     validation: DimensionProbeValidation,
@@ -6153,7 +6153,7 @@ fn resolveEmbeddingDimensionsForManagedConfigWithValidation(
 fn validateSparseEmbeddingForManagedConfig(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
 ) !void {
@@ -6184,7 +6184,7 @@ fn validateSparseEmbeddingOnce(alloc: std.mem.Allocator, entry: *const ManagedEm
 
 fn resolveEmbeddingDimensionsForEntry(
     alloc: std.mem.Allocator,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     entry: *const ManagedEmbeddingEntry,
     probe_retry_budget_ns: ?u64,
 ) !u32 {
@@ -6435,11 +6435,21 @@ fn inferEmbeddingDimensionsFromEntry(
     return std.math.cast(u32, vector.len) orelse error.InvalidCreateTableRequest;
 }
 
+// Existing catalogs can contain the v0.3 single-artifact recipe.
+const EmbeddingRecipe = blk: {
+    const current = @typeInfo(indexes_openapi.EmbeddingsIndexConfig).@"struct";
+    const stored = @typeInfo(struct {
+        embedding_name: ?[]const u8 = null,
+        source_artifact_name: ?[]const u8 = null,
+    }).@"struct";
+    break :blk @Struct(.auto, null, current.field_names ++ stored.field_names, current.field_types ++ stored.field_types, current.field_attrs ++ stored.field_attrs);
+};
+
 fn parseEmbeddingsIndexConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
-) !std.json.Parsed(indexes_openapi.EmbeddingsIndexConfig) {
-    return try std.json.parseFromValue(indexes_openapi.EmbeddingsIndexConfig, alloc, value, .{
+) !std.json.Parsed(EmbeddingRecipe) {
+    return try std.json.parseFromValue(EmbeddingRecipe, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -13081,7 +13091,7 @@ test "managed embedder Cloudflare configuration survives every allocation failur
 
 test "managed embedder Cloudflare index declarations retain fixed dimensions" {
     for ([_]bool{ true, false }) |alias| {
-        const config = indexes_openapi.EmbeddingsIndexConfig{ .embedder = .{ .cloudflare_embedder_config = .{
+        const config = EmbeddingRecipe{ .embedder = .{ .cloudflare_embedder_config = .{
             .provider = "cloudflare",
             .account_id = "account",
             .model = "@cf/baai/bge-base-en-v1.5",

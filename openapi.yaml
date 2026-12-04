@@ -35933,6 +35933,7 @@ components:
       properties:
         classification:
           $ref: '#/components/schemas/ClassificationStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for query classification and transformation.
 
@@ -35947,18 +35948,21 @@ components:
             narrow the top-level tools policy when both are provided.
         generation:
           $ref: '#/components/schemas/GenerationStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for generation from retrieved documents.
 
             When set, generates a response with citations after retrieval completes.
         followup:
           $ref: '#/components/schemas/FollowupStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for generating follow-up questions.
 
             Requires steps.generation to be set.
         confidence:
           $ref: '#/components/schemas/ConfidenceStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for confidence assessment of the generated response.
 
@@ -40158,7 +40162,8 @@ components:
         chunks:
           type: array
           deprecated: true
-          description: Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches for grouped results.
+          description: Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches
+            for grouped results.
           items:
             $ref: '#/components/schemas/HierarchyMatchHit'
     QueryScoreDetails:
@@ -46799,13 +46804,6 @@ components:
           - template
         - - sources
           - chunker
-        - - sources
-          - embedding_name
-        - - sources
-          - source_artifact_name
-      x-antfly-dependent-required:
-        source_artifact_name:
-          - embedding_name
       properties:
         publication_policy:
           $ref: '#/components/schemas/IndexPublicationPolicy'
@@ -46869,26 +46867,8 @@ components:
           x-go-type-skip-optional-pointer: true
           description: Embedding artifact streams indexed together. Each artifact record is an independent
             vector member identified by (artifact name, source key). All sources must use the same dense
-            vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name,
-            or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected
-            by serverless deployments.
-        embedding_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          minLength: 1
-          description: Released v0.2 single-source alternative request form. Mutually exclusive with sources.
-            Required when source_artifact_name is set. Responses also expose canonical sources while preserving
-            these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless
-            deployments.
-        source_artifact_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          minLength: 1
-          deprecated: true
-          x-deprecated-reason: Set source_artifact_name only on the matching embedding enrichment.
-          description: Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name
-            is required and this value must exactly match the source_artifact_name on the authoritative
-            embedding enrichment. New clients should declare the relationship only on that enrichment.
+            vector space or sparse token space. Not allowed with external, field, template, or chunker.
+            Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
         template:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -47831,16 +47811,11 @@ components:
       x-antfly-mutually-exclusive:
         - - sources
           - source
-        - - ttl
-          - ttl_duration
       properties:
         ttl:
           $ref: '#/components/schemas/GraphTtlConfig'
           description: Creation-based edge expiration for this graph index. The duration is immutable
             within an index incarnation.
-        ttl_duration:
-          type: string
-          description: Compatibility alias for ttl.duration. Do not specify together with ttl.
         metrics:
           type: object
           description: Named published graph metrics. Serverless supports background refresh only and
@@ -49970,16 +49945,6 @@ components:
             Automatic document expiration. Set this object to enable TTL and
 
             set it to null to disable an existing TTL policy.
-        ttl_field:
-          type: string
-          deprecated: true
-          description: >
-            Deprecated compatibility alias for `ttl.field`. Cannot be combined with `ttl`.
-        ttl_duration:
-          type: string
-          deprecated: true
-          description: >
-            Deprecated compatibility alias for `ttl.duration`. Cannot be combined with `ttl`.
         dynamic_templates:
           type: array
           items:
@@ -50314,6 +50279,8 @@ components:
       type: object
       description: Credential-free normalized graph configuration returned after creation.
       properties:
+        ttl:
+          $ref: '#/components/schemas/GraphTtlConfig'
         metrics:
           type: object
           additionalProperties:
@@ -53434,17 +53401,14 @@ components:
         - hypothetical: Generate a hypothetical answer that would appear in relevant documents (HyDE -
         Level 3 optimization)
     ClassificationStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for the classification step. This step analyzes the query,
 
         selects the optimal retrieval strategy, and generates semantic transformations.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
         with_reasoning:
           type: boolean
           default: false
@@ -53514,17 +53478,14 @@ components:
           $ref: '#/components/schemas/ChainCondition'
           description: When to try the next generator in chain
     GenerationStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for the generation step. This step generates the final
 
         response from retrieved documents using the reasoning as context.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
         generator:
           $ref: '#/components/schemas/GeneratorConfig'
           description: Canonical generator configuration for this step. When omitted, the top-level request
@@ -53542,17 +53503,14 @@ components:
           description: Custom guidance for generation tone, detail level, and style
           example: Be concise and technical. Include code examples where relevant.
     FollowupStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for deterministic follow-up suggestions derived from the
 
         original query and the standard Antfly follow-up templates.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
         count:
           type: integer
           default: 3
@@ -53560,17 +53518,14 @@ components:
           maximum: 4
           description: Number of follow-up questions to generate
     ConfidenceStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for confidence assessment. Evaluates answer quality and
 
         resource relevance. Can use a model calibrated for scoring tasks.
-      properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
+      properties: {}
     EvaluatorName:
       type: string
       enum:

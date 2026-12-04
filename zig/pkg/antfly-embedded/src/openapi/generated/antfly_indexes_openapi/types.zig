@@ -758,12 +758,8 @@ pub const CreateEmbeddingsIndexRequest = struct {
     dimension: ?i64 = null,
     /// Field to extract embeddings from (managed indexes only; not allowed when external=true)
     field: ?[]const u8 = null,
-    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
+    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
     sources: ?[]const ArtifactIndexSource = null,
-    /// Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-    embedding_name: ?[]const u8 = null,
-    /// Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-    source_artifact_name: ?[]const u8 = null,
     /// Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
     template: ?[]const u8 = null,
     distance_metric: ?DistanceMetric = null,
@@ -804,8 +800,6 @@ pub const CreateEmbeddingsIndexRequest = struct {
         .{ "dimension", "dimension", true },
         .{ "field", "field", true },
         .{ "sources", "sources", true },
-        .{ "embedding_name", "embedding_name", true },
-        .{ "source_artifact_name", "source_artifact_name", true },
         .{ "template", "template", true },
         .{ "distance_metric", "distance_metric", true },
         .{ "algorithm", "algorithm", true },
@@ -882,14 +876,6 @@ pub const CreateEmbeddingsIndexRequest = struct {
         }
         if (self.sources) |value| {
             try jw.objectField("sources");
-            try jw.write(value);
-        }
-        if (self.embedding_name) |value| {
-            try jw.objectField("embedding_name");
-            try jw.write(value);
-        }
-        if (self.source_artifact_name) |value| {
-            try jw.objectField("source_artifact_name");
             try jw.write(value);
         }
         if (self.template) |value| {
@@ -1053,8 +1039,6 @@ pub const CreateGraphIndexRequest = struct {
     enrichments: ?[]const EnrichmentConfig = null,
     /// Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation.
     ttl: ?GraphTtlConfig = null,
-    /// Compatibility alias for ttl.duration. Do not specify together with ttl.
-    ttl_duration: ?[]const u8 = null,
     /// Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name.
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     /// Ordered chunk or JSON asset streams whose edge-like values are unioned into this graph index. Artifact names must be unique within the array because the artifact name is the source identity. Earlier sources win when multiple sources materialize the same edge identity. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
@@ -1081,7 +1065,6 @@ pub const CreateGraphIndexRequest = struct {
         .{ "version", "version", true },
         .{ "enrichments", "enrichments", true },
         .{ "ttl", "ttl", true },
-        .{ "ttl_duration", "ttl_duration", true },
         .{ "metrics", "metrics", true },
         .{ "sources", "sources", true },
         .{ "summarizer", "summarizer", false },
@@ -1119,10 +1102,6 @@ pub const CreateGraphIndexRequest = struct {
         }
         if (self.ttl) |value| {
             try jw.objectField("ttl");
-            try jw.write(value);
-        }
-        if (self.ttl_duration) |value| {
-            try jw.objectField("ttl_duration");
             try jw.write(value);
         }
         if (self.metrics) |value| {
@@ -2157,6 +2136,7 @@ pub const CreatedGraphIndex = struct {
     version: ?i64 = null,
     /// Normalized inline managed enrichment definitions required by this index.
     enrichments: ?[]const CreatedEnrichmentConfig = null,
+    ttl: ?GraphTtlConfig = null,
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     summarizer: ?CreatedProviderConfig = null,
     template: ?[]const u8 = null,
@@ -2175,6 +2155,7 @@ pub const CreatedGraphIndex = struct {
         .{ "description", "description", true },
         .{ "version", "version", true },
         .{ "enrichments", "enrichments", true },
+        .{ "ttl", "ttl", true },
         .{ "metrics", "metrics", true },
         .{ "summarizer", "summarizer", true },
         .{ "template", "template", true },
@@ -2209,6 +2190,10 @@ pub const CreatedGraphIndex = struct {
         }
         if (self.enrichments) |value| {
             try jw.objectField("enrichments");
+            try jw.write(value);
+        }
+        if (self.ttl) |value| {
+            try jw.objectField("ttl");
             try jw.write(value);
         }
         if (self.metrics) |value| {
@@ -2255,6 +2240,7 @@ pub const CreatedGraphIndex = struct {
 
 /// Credential-free normalized graph configuration returned after creation.
 pub const CreatedGraphIndexConfig = struct {
+    ttl: ?GraphTtlConfig = null,
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     summarizer: ?CreatedProviderConfig = null,
     template: ?[]const u8 = null,
@@ -2268,6 +2254,7 @@ pub const CreatedGraphIndexConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "ttl", "ttl", true },
         .{ "metrics", "metrics", true },
         .{ "summarizer", "summarizer", true },
         .{ "template", "template", true },
@@ -2289,6 +2276,10 @@ pub const CreatedGraphIndexConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.ttl) |value| {
+            try jw.objectField("ttl");
+            try jw.write(value);
+        }
         if (self.metrics) |value| {
             try jw.objectField("metrics");
             try jw.write(value);
@@ -4008,12 +3999,8 @@ pub const EmbeddingsIndexConfig = struct {
     dimension: ?i64 = null,
     /// Field to extract embeddings from (managed indexes only; not allowed when external=true)
     field: ?[]const u8 = null,
-    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
+    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
     sources: ?[]const ArtifactIndexSource = null,
-    /// Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-    embedding_name: ?[]const u8 = null,
-    /// Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-    source_artifact_name: ?[]const u8 = null,
     /// Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
     template: ?[]const u8 = null,
     distance_metric: ?DistanceMetric = null,
@@ -4050,8 +4037,6 @@ pub const EmbeddingsIndexConfig = struct {
         .{ "dimension", "dimension", true },
         .{ "field", "field", true },
         .{ "sources", "sources", true },
-        .{ "embedding_name", "embedding_name", true },
-        .{ "source_artifact_name", "source_artifact_name", true },
         .{ "template", "template", true },
         .{ "distance_metric", "distance_metric", true },
         .{ "algorithm", "algorithm", true },
@@ -4115,14 +4100,6 @@ pub const EmbeddingsIndexConfig = struct {
         }
         if (self.sources) |value| {
             try jw.objectField("sources");
-            try jw.write(value);
-        }
-        if (self.embedding_name) |value| {
-            try jw.objectField("embedding_name");
-            try jw.write(value);
-        }
-        if (self.source_artifact_name) |value| {
-            try jw.objectField("source_artifact_name");
             try jw.write(value);
         }
         if (self.template) |value| {
@@ -7209,8 +7186,6 @@ pub const GraphIdentityNodeSelector = struct {
 pub const GraphIndexConfig = struct {
     /// Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation.
     ttl: ?GraphTtlConfig = null,
-    /// Compatibility alias for ttl.duration. Do not specify together with ttl.
-    ttl_duration: ?[]const u8 = null,
     /// Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name.
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     /// Ordered chunk or JSON asset streams whose edge-like values are unioned into this graph index. Artifact names must be unique within the array because the artifact name is the source identity. Earlier sources win when multiple sources materialize the same edge identity. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
@@ -7233,7 +7208,6 @@ pub const GraphIndexConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "ttl", "ttl", true },
-        .{ "ttl_duration", "ttl_duration", true },
         .{ "metrics", "metrics", true },
         .{ "sources", "sources", true },
         .{ "summarizer", "summarizer", false },
@@ -7258,10 +7232,6 @@ pub const GraphIndexConfig = struct {
         try jw.beginObject();
         if (self.ttl) |value| {
             try jw.objectField("ttl");
-            try jw.write(value);
-        }
-        if (self.ttl_duration) |value| {
-            try jw.objectField("ttl_duration");
             try jw.write(value);
         }
         if (self.metrics) |value| {
@@ -10609,10 +10579,6 @@ pub const IndexConfig = struct {
     lake_bulk_build_max_input_bytes: ?i64 = null,
     /// Vector dimension for dense indexes. Required for external dense indexes. Can be omitted for managed dense indexes when an embedder is configured (auto-detected via probe). Ignored for sparse indexes.
     dimension: ?i64 = null,
-    /// Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-    embedding_name: ?[]const u8 = null,
-    /// Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-    source_artifact_name: ?[]const u8 = null,
     /// Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
     template: ?[]const u8 = null,
     distance_metric: ?DistanceMetric = null,
@@ -10636,8 +10602,6 @@ pub const IndexConfig = struct {
     execution: ?IndexExecutionConfig = null,
     /// Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation.
     ttl: ?GraphTtlConfig = null,
-    /// Compatibility alias for ttl.duration. Do not specify together with ttl.
-    ttl_duration: ?[]const u8 = null,
     /// Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name.
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     /// Configuration for generating node summaries (enables tree navigation in Retrieval Agent)
@@ -10683,8 +10647,6 @@ pub const IndexConfig = struct {
         .{ "lake_bulk_build", "lake_bulk_build", true },
         .{ "lake_bulk_build_max_input_bytes", "lake_bulk_build_max_input_bytes", true },
         .{ "dimension", "dimension", true },
-        .{ "embedding_name", "embedding_name", true },
-        .{ "source_artifact_name", "source_artifact_name", true },
         .{ "template", "template", true },
         .{ "distance_metric", "distance_metric", true },
         .{ "algorithm", "algorithm", true },
@@ -10698,7 +10660,6 @@ pub const IndexConfig = struct {
         .{ "chunk_size", "chunk_size", true },
         .{ "execution", "execution", true },
         .{ "ttl", "ttl", true },
-        .{ "ttl_duration", "ttl_duration", true },
         .{ "metrics", "metrics", true },
         .{ "summarizer", "summarizer", false },
         .{ "edge_types", "edge_types", true },
@@ -10796,14 +10757,6 @@ pub const IndexConfig = struct {
             try jw.objectField("dimension");
             try jw.write(value);
         }
-        if (self.embedding_name) |value| {
-            try jw.objectField("embedding_name");
-            try jw.write(value);
-        }
-        if (self.source_artifact_name) |value| {
-            try jw.objectField("source_artifact_name");
-            try jw.write(value);
-        }
         if (self.template) |value| {
             try jw.objectField("template");
             try jw.write(value);
@@ -10854,10 +10807,6 @@ pub const IndexConfig = struct {
         }
         if (self.ttl) |value| {
             try jw.objectField("ttl");
-            try jw.write(value);
-        }
-        if (self.ttl_duration) |value| {
-            try jw.objectField("ttl_duration");
             try jw.write(value);
         }
         if (self.metrics) |value| {

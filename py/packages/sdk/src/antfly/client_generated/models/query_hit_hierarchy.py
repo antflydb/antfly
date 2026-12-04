@@ -33,8 +33,8 @@ class QueryHitHierarchy:
             request.
         position (str | Unset): Opaque format-neutral position used for sequential hierarchy traversal.
         revision (str | Unset): Composite source hierarchy revision to which the position and cursor are bound.
-        chunks (list[HierarchyMatchHit] | Unset): Deprecated child chunk hits included by the v0.2-compatible implicit
-            source rollup.
+        chunks (list[HierarchyMatchHit] | Unset): Deprecated child hits for explicit legacy hierarchy projections. Use
+            group_by.matches for grouped results.
     """
 
     level: QueryHitHierarchyLevel | Unset = UNSET

@@ -38,3 +38,17 @@ Use typed `producer`, `chunker` and `scorer` objects on public create and update
 * Replace the generated AnswerAgentRequest, AnswerAgentSteps and AnswerAgentResult types with their RetrievalAgent counterparts. The endpoint is `/agents/retrieval`.
 * Remove ignored inference configuration knobs. Use the top-level `log` configuration and the explicit budgets under `resources.inference.memory`. Remove `inference.pool_size`, `inference.max_queue_size`, `inference.backend_priority`, `inference.allow_downloads`, `inference.request_timeout`, `inference.max_memory_mb`, `inference.log`. Set an explicit backend per preload when needed. Download availability is a build setting.
 * Send `documents` to `/ai/v1/rerank`. A text-only request can pass its original array of strings. For a search request set the final page size with `limit` and use `reranker.candidate_count` for the larger scoring window. Replace any previous `reranker.top_n` override with its effective value in the top-level limit.
+
+## Standalone and operator resources
+
+Run `antfly standalone`. Use `Standalone` in Colony manifests and `standaloneStorage` for standalone volumes. Colony has no deployed `Swarm` resources requiring conversion. Both supported server versions use `/antflydb/standby/` and explicit path overrides still take precedence. The operator can render the correct volume and workload names on the first reconcile.
+
+## Retrieval steps and storage policies
+
+An optional retrieval-agent step runs when its configuration object is present. Send `{}` for defaults and omit a disabled step. This applies to `classification`, `generation`, `followup` and `confidence`. Follow-up and confidence require generation.
+
+A new embeddings index consumes `sources: [{"artifact":"dense_v1"}]`. Set `source_artifact_name` on the embedding enrichment when its producer reads chunks. The stored recipe reader retains both v0.3 root fields. Use the nested `ttl` object on new table schemas and graph indexes. Table schema patches carry existing TTLs forward and can clear a TTL with `{"ttl":null}`.
+
+## Scheduled archives
+
+Colony backup and restore resources require a named server connection with `backup.write` or `restore.read`. The optional `spec.apiTokenSecretRef` selects a bearer credential for the public Antfly HTTP API. The server owns access to the archive location.

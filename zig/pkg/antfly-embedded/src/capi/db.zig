@@ -6045,6 +6045,9 @@ pub fn antfly_db_set_schema_json(
     }
     defer guard.leave();
     const handle = guard.handle;
+    var input = std.json.parseFromSlice(std.json.Value, handle.alloc, schema_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapError(err);
+    defer input.deinit();
+    if (@import("../schema/table_schema_impl.zig").hasFlatTtlFields(input.value)) return capi.mapErrorContext(error.InvalidArgument, "use ttl.field and ttl.duration");
     @import("sql_ddl.zig").invalidate(handle);
     handle.database().*.setSchemaJson(handle.alloc, schema_json.bytes()) catch |err| return capi.mapError(err);
     return .ok;

@@ -676,37 +676,6 @@ pub fn validate_create_index_request_relationships(
                     }
                 }
             }
-            if relationship_field_active(object, "source_artifact_name")
-                && !relationship_field_active(object, "embedding_name")
-            {
-                return Err(IndexConfigError(
-                    "embedding source_artifact_name requires a non-empty embedding_name".into(),
-                ));
-            }
-            if let (Some(embedding_name), Some(source_artifact_name), Some(enrichments)) = (
-                object
-                    .get("embedding_name")
-                    .and_then(serde_json::Value::as_str),
-                object
-                    .get("source_artifact_name")
-                    .and_then(serde_json::Value::as_str),
-                object
-                    .get("enrichments")
-                    .and_then(serde_json::Value::as_array),
-            ) && enrichments.iter().any(|candidate| {
-                candidate.get("kind").and_then(serde_json::Value::as_str) == Some("embedding")
-                    && candidate.get("name").and_then(serde_json::Value::as_str)
-                        == Some(embedding_name)
-                    && candidate
-                        .get("source_artifact_name")
-                        .and_then(serde_json::Value::as_str)
-                        != Some(source_artifact_name)
-            }) {
-                return Err(IndexConfigError(
-                    "embedding source_artifact_name must match the authoritative embedding enrichment"
-                        .into(),
-                ));
-            }
         }
         _ => {}
     }
@@ -767,7 +736,6 @@ impl Default for types::CreateEmbeddingsIndexRequest {
             dimension: None,
             distance_metric: None,
             embedder: None,
-            embedding_name: None,
             enrichments: Vec::new(),
             execution: None,
             external: false,
@@ -781,7 +749,6 @@ impl Default for types::CreateEmbeddingsIndexRequest {
             publication_policy: Some(types::IndexPublicationPolicy::Progressive),
             quantization_bits: None,
             quantization_refine: None,
-            source_artifact_name: None,
             sources: None,
             sparse: false,
             template: None,
@@ -808,7 +775,6 @@ impl Default for types::CreateGraphIndexRequest {
             summarizer: None,
             template: None,
             ttl: None,
-            ttl_duration: None,
             type_: types::CreateGraphIndexRequestType::Graph,
             version: 0,
         }
@@ -1162,52 +1128,12 @@ mod tests {
     }
 
     #[test]
-    fn create_index_relationship_validator_rejects_orphaned_source_artifact() {
-        let invalid: types::CreateIndexRequest = types::CreateEmbeddingsIndexRequest {
-            source_artifact_name: Some("chunks_v1".parse().expect("valid artifact name")),
-            ..Default::default()
-        }
-        .into();
-        let error = validate_create_index_request_relationships(&invalid)
-            .expect_err("source artifact must require embedding name");
-        assert!(error.to_string().contains("embedding_name"));
-
-        let valid: types::CreateIndexRequest = types::CreateEmbeddingsIndexRequest {
-            embedding_name: Some("dense_v1".parse().expect("valid embedding name")),
-            source_artifact_name: Some("chunks_v1".parse().expect("valid artifact name")),
-            ..Default::default()
-        }
-        .into();
-        validate_create_index_request_relationships(&valid)
-            .expect("released v0.2 singular form remains valid");
-
-        let mismatch: types::CreateIndexRequest = serde_json::from_value(serde_json::json!({
-            "type": "embeddings",
-            "embedding_name": "dense_v1",
-            "source_artifact_name": "wrong_chunks_v1",
-            "enrichments": [{
-                "name": "dense_v1",
-                "kind": "embedding",
-                "source_artifact_name": "chunks_v1"
-            }]
-        }))
-        .expect("deserialize mismatched request fixture");
-        let error = validate_create_index_request_relationships(&mismatch)
-            .expect_err("inline enrichment mismatch must be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("authoritative embedding enrichment")
-        );
-    }
-
-    #[test]
     fn create_table_relationship_validator_scopes_inline_index_errors() {
         let request: types::CreateTableRequest = serde_json::from_value(serde_json::json!({
             "indexes": {
                 "semantic": {
                     "type": "embeddings",
-                    "source_artifact_name": "document_chunks_v1"
+                    "sources": [{"artifact": "dense"}], "field": "text"
                 }
             }
         }))
@@ -1216,7 +1142,7 @@ mod tests {
         let error = validate_create_table_request_relationships(&request)
             .expect_err("inline index must be validated before transport");
         assert!(error.to_string().contains("semantic"));
-        assert!(error.to_string().contains("embedding_name"));
+        assert!(error.to_string().contains("field"));
     }
 
     #[test]

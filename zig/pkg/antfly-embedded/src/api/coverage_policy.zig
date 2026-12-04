@@ -77,6 +77,8 @@ pub fn recipeFieldErrorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.UseTypedProducer => "replace producer_json with a producer object",
         error.UseTypedChunker => "replace chunker_json with a chunker object",
+        error.UseEmbeddingSources => "use sources on the index and source_artifact_name on the embedding enrichment",
+        error.UseGraphTtl => "replace ttl_duration with ttl.duration",
         error.UseTypedScorer => "replace scorer_json with a scorer object",
         else => null,
     };
@@ -91,6 +93,8 @@ pub fn validateRecipeFields(value: std.json.Value) !void {
 
 pub fn validateIndexRecipeFields(value: std.json.Value) !void {
     if (value != .object) return;
+    if (value.object.contains("embedding_name") or value.object.contains("source_artifact_name")) return error.UseEmbeddingSources;
+    if (value.object.contains("ttl_duration")) return error.UseGraphTtl;
     try validateRecipeFields(value);
     if (value.object.get("artifact")) |artifact| try validateRecipeFields(artifact);
     for ([_][]const u8{ "enrichments", "resolvers" }) |key| {

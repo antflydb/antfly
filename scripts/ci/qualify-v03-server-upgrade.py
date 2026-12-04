@@ -30,8 +30,10 @@ import json
 import os
 import re
 import signal
+import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -618,7 +620,7 @@ def qualify_schema(
             with Server(binary, root, label) as server:
                 verify(server, vectors=False)
                 schema = server.request("GET", "/tables/upgrade")["schema"]
-                assert schema["version"] == 1 and schema["ttl_field"] == "expires", (
+                assert schema["version"] == 1 and schema["ttl"]["field"] == "expires", (
                     schema
                 )
                 server.batch(
@@ -632,6 +634,24 @@ def qualify_schema(
                     }
                 )
                 server.batch(deletes=["c"])
+        # Exercise a real pre-upgrade schema without changing the reusable fixture.
+        with tempfile.TemporaryDirectory(dir=evidence) as temporary:
+            patched = Path(temporary) / "schema-patch"
+            shutil.copytree(root, patched)
+            with Server(binary, patched, "patch") as server:
+                server.request(
+                    "PATCH", "/tables/upgrade/schema", {"ttl": {"field": "expires"}}
+                )
+                policy = server.request("GET", "/tables/upgrade")["schema"]["ttl"]
+                assert policy == {
+                    "field": "expires",
+                    "duration": "315360000000000000ns",
+                }, policy
+                server.request("PATCH", "/tables/upgrade/schema", {"ttl": None})
+                assert (
+                    server.request("GET", "/tables/upgrade")["schema"].get("ttl")
+                    is None
+                )
         print(
             f"{release}: TTL and immutable schema history upgrade/restart passed",
             flush=True,

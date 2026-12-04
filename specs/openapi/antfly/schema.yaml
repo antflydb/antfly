@@ -1249,16 +1249,6 @@ components:
           description: |
             Automatic document expiration. Set this object to enable TTL and
             set it to null to disable an existing TTL policy.
-        ttl_field:
-          type: string
-          deprecated: true
-          description: |
-            Deprecated compatibility alias for `ttl.field`. Cannot be combined with `ttl`.
-        ttl_duration:
-          type: string
-          deprecated: true
-          description: |
-            Deprecated compatibility alias for `ttl.duration`. Cannot be combined with `ttl`.
         dynamic_templates:
           type: array
           items:

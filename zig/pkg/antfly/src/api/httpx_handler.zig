@@ -960,7 +960,7 @@ test "httpx retrieval SSE writes before generation and preserves terminal outcom
         ctx.cancellation_probe = .{ .ptr = &state, .is_cancelled = State.isCancelled };
         var sink = RetrievalSseSink{ .context = &ctx };
         const body = try std.fmt.allocPrint(alloc,
-            \\{{"query":"alpha","stream":{s},"generator":{{"provider":"antfly","model":"local","max_tokens":128}},"steps":{{"generation":{{"enabled":true}}}},"queries":[{{"table":"docs","full_text_search":{{"query":"body:alpha"}}}}]}}
+            \\{{"query":"alpha","stream":{s},"generator":{{"provider":"antfly","model":"local","max_tokens":128}},"steps":{{"generation":{{}}}},"queries":[{{"table":"docs","full_text_search":{{"query":"body:alpha"}}}}]}}
         , .{if (state.json_request) "false" else "true"});
         defer alloc.free(body);
         const result = retrieval_agent.executeWithEventSink(alloc, .{ .ptr = &state, .vtable = &.{ .authorize_query = State.authorize, .run_query = State.query } }, .{ .ptr = &state, .vtable = &.{ .execute_chain = State.generate } }, body, sink.iface());

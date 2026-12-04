@@ -9231,6 +9231,7 @@ components:
       properties:
         classification:
           $ref: "generating.yaml#/components/schemas/ClassificationStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for query classification and transformation.
             When set, runs classification before retrieval to select the optimal
@@ -9242,16 +9243,19 @@ components:
             narrow the top-level tools policy when both are provided.
         generation:
           $ref: "generating.yaml#/components/schemas/GenerationStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for generation from retrieved documents.
             When set, generates a response with citations after retrieval completes.
         followup:
           $ref: "generating.yaml#/components/schemas/FollowupStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for generating follow-up questions.
             Requires steps.generation to be set.
         confidence:
           $ref: "generating.yaml#/components/schemas/ConfidenceStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for confidence assessment of the generated response.
             Requires steps.generation to be set.

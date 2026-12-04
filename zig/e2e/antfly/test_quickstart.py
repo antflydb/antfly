@@ -364,7 +364,7 @@ def test_public_quickstart_rag_stream_requires_evidence(
                 "api_url": inference_generator,
                 "api_key": "test-key",
             },
-            "steps": {"generation": {"enabled": True}},
+            "steps": {"generation": {}},
             "queries": [
                 {
                     "table": table,

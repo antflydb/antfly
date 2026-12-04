@@ -1496,11 +1496,9 @@ def test_artifact_backed_embedding_table_provisions_atomically(
                 },
                 "document_vectors": {
                     "type": "embeddings",
-                    "field": "embedding",
                     "dimension": 3,
                     "distance_metric": "cosine",
-                    "embedding_name": "document_chunk_dense_v1",
-                    "source_artifact_name": "document_chunks_v1",
+                    "sources": [{"artifact": "document_chunk_dense_v1"}],
                     "embedder": {
                         "provider": "openai",
                         "model": "text-embedding-3-small",
@@ -1819,11 +1817,9 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         {
             "name": "document_vectors",
             "type": "embeddings",
-            "field": "embedding",
             "dimension": 3,
             "distance_metric": "cosine",
-            "embedding_name": "document_chunk_dense_v1",
-            "source_artifact_name": "document_chunks_v1",
+            "sources": [{"artifact": "document_chunk_dense_v1"}],
             "embedder": {
                 "provider": "openai",
                 "model": "text-embedding-3-small",
@@ -1943,9 +1939,8 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             "indexes": {
                 "document_vectors": {
                     "type": "embeddings",
-                    "field": "body",
                     "dimension": 3,
-                    "embedding_name": "document_dense_v1",
+                    "sources": [{"artifact": "document_dense_v1"}],
                     "embedder": {
                         "provider": "openai",
                         "model": "text-embedding-3-small",
@@ -2299,11 +2294,9 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
             "document_vectors": {
                 "type": "embeddings",
                 "coverage_policy": policy,
-                "field": "embedding",
                 "dimension": 3,
                 "distance_metric": "cosine",
-                "embedding_name": "document_chunk_dense_v1",
-                "source_artifact_name": "document_chunks_v1",
+                "sources": [{"artifact": "document_chunk_dense_v1"}],
                 "embedder": {
                     "provider": "openai",
                     "model": "text-embedding-3-small",
@@ -2685,10 +2678,8 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
             {
                 "name": "document_vectors",
                 "type": "embeddings",
-                "field": "embedding",
                 "dimension": 3,
-                "source_artifact_name": "document_chunks_v1",
-                "embedding_name": "document_chunk_dense_v1",
+                "sources": [{"artifact": "document_chunk_dense_v1"}],
                 "embedder": {
                     "provider": "openai",
                     "model": "text-embedding-3-small",

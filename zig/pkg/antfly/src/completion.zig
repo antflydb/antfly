@@ -73,7 +73,6 @@ pub const commands = [_]Command{
     .{ .name = "data", .description = "Run a data node", .route = .data },
     .{ .name = "metadata", .description = "Run a metadata node", .route = .metadata },
     .{ .name = "standalone", .description = "Run a standalone server", .route = .standalone },
-    .{ .name = "swarm", .description = "Run a standalone server (legacy alias)", .route = .standalone },
     .{ .name = "inference", .description = "Manage the inference runtime", .route = .inference, .subcommands = &inference_subcommands },
     .{ .name = "serverless", .description = "Run serverless commands", .route = .serverless, .subcommands = &serverless_subcommands },
     .{ .name = "lite", .description = "Manage embedded Antfly Lite databases", .route = .standalone, .subcommands = &lite_subcommands },
@@ -283,7 +282,7 @@ fn writeFish(writer: *std.Io.Writer) !void {
 }
 
 test "command table drives routes and completion entries" {
-    try std.testing.expectEqual(Route.standalone, findCommand("swarm").?.route);
+    try std.testing.expect(findCommand("swarm") == null);
     try std.testing.expectEqual(Route.cli, findCommand("table").?.route);
     try std.testing.expectEqual(Route.storage, findCommand("storage").?.route);
     try std.testing.expectEqualStrings("migrate", findCommand("storage").?.subcommands[0]);

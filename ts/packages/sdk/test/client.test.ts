@@ -363,7 +363,7 @@ describe("AntflyClient", () => {
       } as CreateTableRequest;
 
       await expect(client.tables.create("new_table", config)).rejects.toThrow(
-        'Invalid index "semantic": Embedding source_artifact_name requires a non-empty embedding_name.'
+        'Invalid index "semantic": Use sources on the index and source_artifact_name on its enrichment.'
       );
       expect(mockPost).not.toHaveBeenCalled();
     });
@@ -1015,7 +1015,7 @@ describe("AntflyClient", () => {
           type: "embeddings",
           source_artifact_name: "thumbnail_chunks_v1",
         })
-      ).rejects.toThrow("requires a non-empty embedding_name");
+      ).rejects.toThrow("Use sources on the index and source_artifact_name on its enrichment");
       expect(mockPost).not.toHaveBeenCalled();
     });
 

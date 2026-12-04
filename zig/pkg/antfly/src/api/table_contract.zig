@@ -403,6 +403,7 @@ pub fn parseSchemaUpdateRequest(alloc: std.mem.Allocator, body: []const u8) ![]u
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return error.InvalidSchemaUpdateRequest;
     defer parsed.deinit();
     if (parsed.value == .object) {
+        if (@import("antfly_local_sources").schema_table_schema_impl.hasFlatTtlFields(parsed.value)) return error.InvalidSchemaUpdateRequest;
         if (parsed.value.object.get("version")) |version| {
             if (version != .null) return error.SchemaVersionManagedByBackend;
         }
@@ -800,18 +801,11 @@ fn validatePublicIndexFieldRelationships(object: anytype, index_type: public_ind
                     "field",
                     "template",
                     "chunker",
-                    "embedding_name",
-                    "source_artifact_name",
                 };
                 for (conflicts) |field| {
                     if (publicRelationshipFieldActive(object, field))
                         return error.InvalidCreateIndexRequest;
                 }
-            }
-            if (publicRelationshipFieldActive(object, "source_artifact_name") and
-                !publicRelationshipFieldActive(object, "embedding_name"))
-            {
-                return error.InvalidCreateIndexRequest;
             }
         },
         .algebraic => {},
@@ -1857,11 +1851,15 @@ test "table contract rejects ambiguous index source spellings" {
         "{\"type\":\"graph\",\"source\":{\"artifact\":\"relations_v1\"},\"sources\":[{\"artifact\":\"relations_v2\"}]}",
         "{\"type\":\"graph\",\"source\":{\"artifact\":\"relations_v1\"},\"nodes\":{\"model\":\"document\"},\"sources\":[{\"artifact\":\"relations_v2\"}]}",
         "{\"type\":\"graph\",\"source\":{\"artifact\":\"relations_v1\",\"nodes\":{\"model\":\"document\"}},\"nodes\":{\"model\":\"external\"}}",
-        "{\"type\":\"embeddings\",\"dimension\":3,\"source_artifact_name\":\"chunks_v1\"}",
-        "{\"type\":\"embeddings\",\"dimension\":3,\"embedding_name\":\"dense_v1\",\"sources\":[{\"artifact\":\"dense_v2\"}]}",
         "{\"type\":\"embeddings\",\"dimension\":3,\"field\":\"body\",\"sources\":[{\"artifact\":\"dense_v1\"}]}",
         "{\"type\":\"embeddings\",\"dimension\":3,\"external\":true,\"sources\":[{\"artifact\":\"dense_v1\"}]}",
     };
+    for ([_][]const u8{
+        "{\"type\":\"embeddings\",\"dimension\":3,\"source_artifact_name\":\"chunks_v1\"}",
+        "{\"type\":\"embeddings\",\"dimension\":3,\"embedding_name\":\"dense_v1\",\"sources\":[{\"artifact\":\"dense_v2\"}]}",
+    }) |body| {
+        try std.testing.expectError(error.UseEmbeddingSources, parseCreateIndexRequest(std.testing.allocator, "legacy", body));
+    }
     for (invalid) |body| {
         try std.testing.expectError(
             error.InvalidCreateIndexRequest,
@@ -2352,7 +2350,7 @@ test "table contract normalizes public artifact enrichment request" {
     const inline_index_json = try parseCreateIndexRequest(
         std.testing.allocator,
         "document_vectors",
-        "{\"type\":\"embeddings\",\"dimension\":384,\"embedding_name\":\"document_dense_v1\",\"enrichments\":[{\"name\":\"document_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":384,\"producer\":{\"provider\":\"antfly\",\"model\":\"BAAI/bge-small-en-v1.5\"}}]}",
+        "{\"type\":\"embeddings\",\"dimension\":384,\"sources\":[{\"artifact\":\"document_dense_v1\"}],\"enrichments\":[{\"name\":\"document_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":384,\"producer\":{\"provider\":\"antfly\",\"model\":\"BAAI/bge-small-en-v1.5\"}}]}",
     );
     defer std.testing.allocator.free(inline_index_json);
     var parsed_inline = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, inline_index_json, .{});

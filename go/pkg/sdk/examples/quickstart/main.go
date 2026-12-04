@@ -160,9 +160,9 @@ func main() {
 		Generator:        *generator,
 		MaxContextTokens: 512,
 		Steps: antfly.RetrievalAgentSteps{
-			Classification: antfly.ClassificationStepConfig{Enabled: true, WithReasoning: true},
-			Generation:     antfly.GenerationStepConfig{Enabled: true},
-			Followup:       antfly.FollowupStepConfig{Enabled: true},
+			Classification: &antfly.ClassificationStepConfig{WithReasoning: true},
+			Generation:     &antfly.GenerationStepConfig{},
+			Followup:       &antfly.FollowupStepConfig{},
 		},
 	})
 	if err != nil {

@@ -20554,6 +20554,8 @@ pub const ApiHttpServer = struct {
         defer table_schema.deinit(alloc);
         const external_table = table_schema.external_base_source != null;
         const index_json = table_contract.parseCreateIndexRequest(alloc, index_name, body) catch |err| return switch (err) {
+            error.UseEmbeddingSources => error.UseEmbeddingSources,
+            error.UseGraphTtl => error.UseGraphTtl,
             error.UseTypedProducer => error.UseTypedProducer,
             error.UseTypedScorer => error.UseTypedScorer,
             error.UseTypedChunker => error.UseTypedChunker,

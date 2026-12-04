@@ -19930,15 +19930,8 @@ export interface components {
             dimension?: number;
             /** @description Field to extract embeddings from (managed indexes only; not allowed when external=true) */
             field?: string;
-            /** @description Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments. */
+            /** @description Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments. */
             sources?: components["schemas"]["ArtifactIndexSource"][];
-            /** @description Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments. */
-            embedding_name?: string;
-            /**
-             * @deprecated
-             * @description Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-             */
-            source_artifact_name?: string;
             /**
              * @description Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
              * @example Hello, {{#if (eq Name "John")}}Johnathan{{else}}{{Name}}{{/if}}! You are {{Age}} years old.
@@ -20371,8 +20364,6 @@ export interface components {
         GraphIndexConfig: {
             /** @description Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation. */
             ttl?: components["schemas"]["GraphTtlConfig"];
-            /** @description Compatibility alias for ttl.duration. Do not specify together with ttl. */
-            ttl_duration?: string;
             /** @description Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name. */
             metrics?: {
                 [key: string]: components["schemas"]["GraphMetricConfig"];
@@ -21391,16 +21382,6 @@ export interface components {
              */
             ttl?: components["schemas"]["TtlConfig"] | null;
             /**
-             * @deprecated
-             * @description Deprecated compatibility alias for `ttl.field`. Cannot be combined with `ttl`.
-             */
-            ttl_field?: string;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility alias for `ttl.duration`. Cannot be combined with `ttl`.
-             */
-            ttl_duration?: string;
-            /**
              * @description Rules for mapping dynamically detected fields. When a document contains fields
              *     that don't have explicit mappings and dynamic mapping is enabled, templates are
              *     evaluated in order to determine how those fields should be indexed.
@@ -21579,6 +21560,7 @@ export interface components {
         };
         /** @description Credential-free normalized graph configuration returned after creation. */
         CreatedGraphIndexConfig: {
+            ttl?: components["schemas"]["GraphTtlConfig"];
             metrics?: {
                 [key: string]: components["schemas"]["GraphMetricConfig"];
             };
@@ -23492,11 +23474,6 @@ export interface components {
          */
         ClassificationStepConfig: {
             /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
-            /**
              * @description Include pre-retrieval reasoning explaining query analysis and strategy selection
              * @default false
              */
@@ -23553,11 +23530,6 @@ export interface components {
          *     response from retrieved documents using the reasoning as context.
          */
         GenerationStepConfig: {
-            /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
             /** @description Canonical generator configuration for this step. When omitted, the top-level request generator is used. */
             generator?: components["schemas"]["GeneratorConfig"];
             /** @description Chain of generators to try in order. Mutually exclusive with 'generator'. */
@@ -23576,11 +23548,6 @@ export interface components {
          */
         FollowupStepConfig: {
             /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
-            /**
              * @description Number of follow-up questions to generate
              * @default 3
              */
@@ -23590,13 +23557,7 @@ export interface components {
          * @description Configuration for confidence assessment. Evaluates answer quality and
          *     resource relevance. Can use a model calibrated for scoring tasks.
          */
-        ConfidenceStepConfig: {
-            /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
-        };
+        ConfidenceStepConfig: Record<string, never>;
         /**
          * @description Available evaluator types:
          *

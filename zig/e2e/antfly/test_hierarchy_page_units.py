@@ -203,8 +203,7 @@ def test_published_pdf_page_image_hits(embeddinggemma2_model_available):
             {
                 "type": "embeddings",
                 "dimension": 768,
-                "embedding_name": "visual",
-                "field": "url",
+                "sources": [{"artifact": "visual"}],
                 "embedder": {
                     "provider": "antfly",
                     "model": harness.EMBEDDINGGEMMA2_MODEL,

@@ -908,26 +908,7 @@ finishes it. Paths whose parent is not named `standby` are never touched, so
 custom layouts are unaffected. `antfly standby --data-dir` never migrates; it
 only reads.
 
-The Kubernetes operator drives the switch. It records the layout it renders
-into pod arguments in `status.haStatus.dataLayout` (`ha` or `standby`) and
-never moves it back. Because a status write can fail after the StatefulSet was
-already updated, the rendered StatefulSet is the source of truth: the pod
-template carries the annotation `antfly.io/hot-standby-data-layout`, written
-in the same update as the arguments, and an undecided status is recovered
-from that annotation (or from `/antflydb/standby/` in the rendered arguments)
-before the operator would ever fall back to `ha`. A brand-new cluster gets
-`standby` immediately, where brand-new means no StatefulSet AND no surviving
-volume claim (a PVC named `<claim template>-<StatefulSet>-<ordinal>` carrying
-the cluster's `app.kubernetes.io/instance` label): a StatefulSet can be deleted
-and recreated while its volume, and the `ha/` tree on it, survive. An existing
-cluster, or a surviving volume, stays on `ha` until the operator's admin
-client has negotiated the canonical `/admin/v1/standby` path style with one of
-its nodes, which proves the nodes run a server that has the migration; it then
-flips the status, emits a `HotStandbyLayoutStandby` event, and the next pod
-rollout carries the new paths, at which point each node migrates its own
-volume on start. Explicit
-`spec.highAvailability.runtime.*Path` overrides are rendered as given and are
-never migrated by the operator. The operator generates `--hot-standby-*` flags. Upgrade older servers to v0.3 before rolling out this operator.
+Colony renders the canonical volume paths for both supported server versions. Explicit runtime paths take precedence.
 
 Role is inferred from which files exist: primary if `primary.wal` and `slots`
 are present, standby if `log.wal` and `progress.wal` (or their legacy names)

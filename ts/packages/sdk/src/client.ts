@@ -2767,8 +2767,7 @@ export class AntflyClient {
     request.steps = config.steps ?? {
       generation: config.systemPrompt ? { system_prompt: config.systemPrompt } : {},
     };
-    const generationRequested =
-      request.steps.generation !== undefined && request.steps.generation.enabled !== false;
+    const generationRequested = request.steps.generation !== undefined;
 
     if (callbacks) {
       // Streaming mode: accumulate answer and emit chat-specific callbacks

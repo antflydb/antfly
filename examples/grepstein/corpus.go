@@ -619,7 +619,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			return nil, err
 		}
 		dimensions := corpusEmbeddingDimensions(embedder)
-		indexes[DefaultEmbeddingIndex] = map[string]any{"type": "embeddings", "field": "embedding", "dimension": dimensions, "distance_metric": "cosine", "embedding_name": "document_dense_v1", "source_artifact_name": corpusChunks, "embedder": embedder, "enrichments": []any{map[string]any{"name": "document_dense_v1", "kind": "embedding", "field": "text", "source_artifact_name": corpusChunks, "expected_dims": dimensions}}}
+		indexes[DefaultEmbeddingIndex] = map[string]any{"type": "embeddings", "sources": []any{map[string]any{"artifact": "document_dense_v1"}}, "dimension": dimensions, "distance_metric": "cosine", "embedder": embedder, "enrichments": []any{map[string]any{"name": "document_dense_v1", "kind": "embedding", "field": "text", "source_artifact_name": corpusChunks, "expected_dims": dimensions}}}
 		// Graph units and revision markers intentionally have no document
 		// extraction input. Settle those skips, while keeping provider failures
 		// and unfinished extraction visible as incomplete coverage.
