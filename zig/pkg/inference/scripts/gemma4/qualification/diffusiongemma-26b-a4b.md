@@ -257,3 +257,16 @@ The default-budget CUDA development CLI independently rendered the invoice quest
 One BF16 GGUF expert stores its gate and up rows contiguously. A CUDA diagnostic used one upload and one projection for both halves, retaining the BF16 rounding boundary before GELU and multiplication. Three interleaved pairs on the Paris chat all reached EOS in two passes and produced the same five IDs. Separate-path times were 35.380, 22.880 and 22.568 s. Packed-path times were 19.291, 19.425 and 19.252 s. The median fell 15.7%. The first control overlapped the invoice benchmark. All 67,108,864 F32 logits from the frozen 256-position first pass were byte-identical across the two paths (SHA-256 `730d9287b0b021cb809ea1549212e563c23dd6f3a4ab7360729f0ab37afe393b`). Both measured 178/256 reference argmax and relative L2 0.250035.
 
 On the local 36 GiB M4 Max, the full BF16 encoder and decoder completed the frozen first refinement with positional reads for expert weights. Native Metal matched 112/256 reference argmax with relative L2 0.283810 (target 0.03). Another full-model process overlapped the initial loading phase and was stopped under memory pressure. End-to-end Metal latency requires a serial run.
+
+### CUDA video CLI and vision reference device
+
+The default-budget CUDA development CLI decoded both original MP4 files. For each clip all 307 expanded prompt IDs matched the Transformers processor, including the four timestamps and the video placeholder spans. Forward stdout listed Red, Yellow, Green, Blue. Reversed stdout listed Blue, Green, Yellow, Red. Each command streamed one finalized block, emitted 27 IDs in three passes and stopped at EOS. The following figures cover one process per clip, including model initialization. Host builds overlapped the runs.
+
+| Clip | Load and prompt | Request | First visible text | Total | Peak process RSS |
+|---|---:|---:|---:|---:|---:|
+| Forward | 13.116 s | 58.404 s | 71.520 s | 71.520 s | 44,192,989,184 bytes |
+| Reversed | 11.769 s | 42.105 s | 53.873 s | 53.873 s | 44,074,303,488 bytes |
+
+The pinned fork's diffusion visual server visualizes the successive text canvases. Its request driver accepts a text prompt and provides no image, video or projector argument. This leaves the comparable multimodal fork latency unmeasured.
+
+The original BF16 Transformers vision tower on Glowworm (PyTorch 2.14.1+cu130) differed from its CPU output by relative L2 0.051130 for the invoice and 0.076631 for the forward clip. Both devices rendered identical video prompt IDs. Against these CUDA reference embeddings, native CUDA measured 0.088870 for the invoice and 0.104672 for the clip. Both exceed the 0.03 qualification threshold. The capture scripts accept `--device cuda:0` to reproduce the GPU references and default to CPU for the frozen fixtures.

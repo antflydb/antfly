@@ -30,7 +30,7 @@ from transformers.models.diffusion_gemma.modeling_diffusion_gemma import (
 )
 
 
-def load_vision(checkpoint):
+def load_vision(checkpoint, device="cpu"):
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
     config.vision_config._attn_implementation = "eager"
     vision = AutoModel.from_config(config.vision_config).to(torch.bfloat16).eval()
@@ -56,11 +56,11 @@ def load_vision(checkpoint):
                         state[name.removeprefix(prefix)] = reader.get_tensor(name)
         module.load_state_dict(state, strict=True, assign=True)
 
-    return config, vision, projector
+    return config, vision.to(device), projector.to(device)
 
 
-def capture(checkpoint, image_path, output):
-    config, vision, projector = load_vision(checkpoint)
+def capture(checkpoint, image_path, output, device="cpu"):
+    config, vision, projector = load_vision(checkpoint, device)
     processor = AutoProcessor.from_pretrained(
         checkpoint, local_files_only=True
     ).image_processor
@@ -68,11 +68,11 @@ def capture(checkpoint, image_path, output):
         inputs = processor(images=[image.convert("RGB")], return_tensors="pt")
     with torch.inference_mode():
         vision_rows = vision(
-            pixel_values=inputs["pixel_values"].to(torch.bfloat16),
-            pixel_position_ids=inputs["image_position_ids"],
+            pixel_values=inputs["pixel_values"].to(device=device, dtype=torch.bfloat16),
+            pixel_position_ids=inputs["image_position_ids"].to(device),
         ).last_hidden_state
         rows = projector(vision_rows).reshape(-1, config.text_config.hidden_size)
-    save_file({"embeddings": rows.float().contiguous()}, output)
+    save_file({"embeddings": rows.float().cpu().contiguous()}, output)
     print(f"{rows.shape[0]} image tokens, {rows.shape[1]} values per token")
 
 
@@ -81,5 +81,8 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--device", default="cpu", help="PyTorch device for the BF16 vision tower"
+    )
     args = parser.parse_args()
-    capture(args.checkpoint, args.image, args.output)
+    capture(args.checkpoint, args.image, args.output, args.device)
