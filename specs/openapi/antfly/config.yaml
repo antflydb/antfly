@@ -364,7 +364,7 @@ components:
           minimum: 1
           maximum: 4294967295
           default: 268435456
-          description: Maximum aggregate session bytes including authenticated session structures, I/O buffers, protocol heap and cleanup reserves.
+          description: Maximum aggregate session bytes including session structures from startup onward, I/O buffers, protocol heap and cleanup reserves.
         max_retained_bytes:
           type: integer
           minimum: 1

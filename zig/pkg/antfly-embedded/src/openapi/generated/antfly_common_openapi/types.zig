@@ -2324,7 +2324,7 @@ pub const PgwireConfig = struct {
     max_transactions: ?i64 = null,
     /// Maximum clients queued for a transaction slot on this listener. Zero rejects excess work immediately.
     max_transaction_waiters: ?i64 = null,
-    /// Maximum aggregate session bytes including authenticated session structures, I/O buffers, protocol heap and cleanup reserves.
+    /// Maximum aggregate session bytes including session structures from startup onward, I/O buffers, protocol heap and cleanup reserves.
     max_session_bytes: ?i64 = null,
     /// Maximum aggregate heap bytes retained by prepared statements, portals and cursors within the session budget.
     max_retained_bytes: ?i64 = null,

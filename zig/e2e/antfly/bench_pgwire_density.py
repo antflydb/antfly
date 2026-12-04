@@ -38,7 +38,6 @@ from bench_descriptor_pressure import descriptor_reader, distribution
 from test_grep_indexed import logical_process_reader
 from test_pgwire_transactions import _wait_for_pool
 
-
 PORTAL_BODY = b"x" * 16384
 DENSITY_ROWS = 32
 

@@ -159,6 +159,42 @@ const SqlCursor = struct {
     creation_epoch: u64 = 0,
 };
 
+pub const StartupHeader = union(enum) { login: u32, cancel: struct { pid: i32, key: i32 } };
+
+// Both the normal listener and its bounded cancellation path negotiate the
+// same startup protocol. Cancellation never needs a full connection arena.
+pub fn readStartupHeader(reader: *std.Io.Reader, writer: *std.Io.Writer, limit: u32) !StartupHeader {
+    var negotiations: usize = 0;
+    while (true) {
+        const len = try reader.takeInt(u32, .big);
+        if (len < 8 or len > limit) return error.ProtocolViolation;
+        switch (try reader.takeInt(u32, .big)) {
+            80877103, 80877104 => {
+                if (len != 8 or negotiations == 2) return error.ProtocolViolation;
+                negotiations += 1;
+                try writer.writeByte('N');
+                try writer.flush();
+            },
+            80877102 => {
+                if (len != 16) return error.ProtocolViolation;
+                return .{ .cancel = .{ .pid = try reader.takeInt(i32, .big), .key = try reader.takeInt(i32, .big) } };
+            },
+            196608 => return .{ .login = len - 8 },
+            else => return error.ProtocolViolation,
+        }
+    }
+}
+
+pub fn writeErrorResponse(writer: *std.Io.Writer, limit: u32, code: []const u8, message_text: []const u8) !void {
+    const fields = .{ "SERROR\x00C", code, "\x00M", message_text, "\x00\x00" };
+    var length: usize = 4;
+    inline for (fields) |field| length += field.len;
+    if (length > limit) return error.ProgramLimitExceeded;
+    try writer.writeByte('E');
+    try writer.writeInt(u32, @intCast(length), .big);
+    inline for (fields) |field| try writer.writeAll(field);
+}
+
 pub const Session = struct {
     selinux_ingress: ?backend.SelinuxIngress = null,
     logical: ?@import("logical_replication_frontend.zig").Port = null,
@@ -341,13 +377,14 @@ pub const Session = struct {
             self.cleanupCredit(tag == 'C' or tag == 'S');
             defer self.cleanupCredit(false);
             var local: [512]u8 = undefined;
-            const payload = try self.readSmallPayload(4, &local);
+            const received = try self.readFrontendPayload(&local);
+            const payload = received orelse local[0..0];
             defer if (payload.len > local.len) self.alloc.free(payload);
             const rollback = tag == 'Q' and payload.len <= local.len and payload.len > 1 and payload[payload.len - 1] == 0 and commands.isRollback(payload[0 .. payload.len - 1]);
             if (rollback) self.cleanupCredit(true);
             try self.checkConnection();
             if (tag == 'X') {
-                if (payload.len != 0) return error.ProtocolViolation;
+                if (received == null or payload.len != 0) return error.ProtocolViolation;
                 return;
             }
             if (self.discard_copy_data) {
@@ -378,7 +415,8 @@ pub const Session = struct {
             self.mutation_ack_pending = false;
             self.replication_administration = false;
             const status_before_frame = self.status;
-            self.dispatch(tag, payload) catch |err| {
+            const dispatched = if (received != null) self.dispatch(tag, payload) else error.OutOfMemory;
+            dispatched catch |err| {
                 self.cleanupCredit(true);
                 if (self.replication_failed) return err;
                 if (self.replication_copy_active) {
@@ -452,171 +490,162 @@ pub const Session = struct {
     }
 
     fn startup(self: *Session) !bool {
-        var negotiation_count: u8 = 0;
+        const length = switch (try readStartupHeader(self.reader, self.writer, self.limits.frame_bytes)) {
+            .cancel => |cancel| {
+                if (self.hooks) |hooks| hooks.cancel(hooks.context, cancel.pid, cancel.key);
+                return false;
+            },
+            .login => |length| length,
+        };
+        const payload = try self.reader.readAlloc(self.alloc, length);
+        defer self.alloc.free(payload);
+        var cursor = Cursor{ .bytes = payload };
+        var username: ?[]const u8 = null;
+        var database: ?[]const u8 = null;
+        var replication_seen = false;
         while (true) {
-            var local: [16]u8 = undefined;
-            const payload = try self.readSmallPayload(8, &local);
-            defer if (payload.len > local.len) self.alloc.free(payload);
-            var cursor = Cursor{ .bytes = payload };
-            const version = try cursor.int(u32);
-            switch (version) {
-                80877103, 80877104 => {
-                    try cursor.finish();
-                    negotiation_count += 1;
-                    if (negotiation_count > 2) return error.ProtocolViolation;
-                    try self.writer.writeByte('N');
-                    try self.writer.flush();
-                },
-                80877102 => {
-                    const pid = try cursor.int(i32);
-                    const secret = try cursor.int(i32);
-                    try cursor.finish();
-                    if (self.hooks) |hooks| hooks.cancel(hooks.context, pid, secret);
-                    return false;
-                },
-                196608 => {
-                    var username: ?[]const u8 = null;
-                    var database: ?[]const u8 = null;
-                    var replication_seen = false;
-                    while (true) {
-                        const key = try cursor.string();
-                        if (key.len == 0) break;
-                        const value = try cursor.string();
-                        if (std.mem.eql(u8, key, "user")) {
-                            if (username != null) return error.ProtocolViolation;
-                            username = value;
-                        } else if (std.mem.eql(u8, key, "database")) {
-                            if (database != null) return error.ProtocolViolation;
-                            database = value;
-                        } else if (std.mem.eql(u8, key, "replication")) {
-                            if (replication_seen) return error.ProtocolViolation;
-                            replication_seen = true;
-                            self.replication_mode = try replication_commands.startupMode(value);
-                        } else if (std.mem.eql(u8, key, "client_encoding")) {
-                            formatting.validateEncoding(value) catch |err| {
-                                self.diagnostic.set("22021", "unsupported startup parameter client_encoding; only UTF8 is supported", null, null);
-                                return err;
-                            };
-                        } else if (std.mem.eql(u8, key, "application_name")) {
-                            self.application_name = try commands.ApplicationName.init(value);
-                        } else if (formatting.lookup(key)) |setting| {
-                            setting.validate(value) catch |err| {
-                                var buffer: [256]u8 = undefined;
-                                const startup_message = std.fmt.bufPrint(&buffer, "unsupported value for startup parameter {s}; effective value is {s}", .{ setting.name(), setting.value() }) catch "unsupported startup parameter value";
-                                self.diagnostic.set("0A000", startup_message, null, null);
-                                return err;
-                            };
-                        } else {
-                            var buffer: [256]u8 = undefined;
-                            const startup_message = std.fmt.bufPrint(&buffer, "unsupported startup parameter: {s}", .{key}) catch "unsupported startup parameter";
-                            self.diagnostic.set("0A000", startup_message, null, null);
-                            // Never accept unchecked search_path/options that
-                            // could silently change resolution or permissions.
-                            return error.UnsupportedStartupOption;
-                        }
-                    }
-                    try cursor.finish();
-                    const user = username orelse return error.AuthenticationFailed;
-                    if (user.len == 0) return error.AuthenticationFailed;
-                    try self.message('R', &.{ 0, 0, 0, 3 });
-                    try self.writer.flush();
-                    if (try self.reader.takeByte() != 'p') return error.ProtocolViolation;
-                    const password_payload = try self.readPayload(5);
-                    defer {
-                        std.crypto.secureZero(u8, password_payload);
-                        self.alloc.free(password_payload);
-                    }
-                    var password_cursor = Cursor{ .bytes = password_payload };
-                    const password = try password_cursor.string();
-                    try password_cursor.finish();
-                    self.identity = self.source.vtable.authenticate(self.source.context, self.alloc, user, password) catch {
-                        try self.sendError("28P01", "authentication failed");
-                        try self.writer.flush();
-                        return false;
-                    };
-                    // Authenticate first; database is only an untrusted
-                    // resolution hint carried to the authorized backend.
-                    if (database) |value| self.database = try self.alloc.dupe(u8, value);
-                    try self.captureLoginDefaults();
-                    if (self.replication_mode == .logical and self.source.vtable.open_replication_session != null) {
-                        self.replication = try self.source.openReplicationSession(self.alloc, self.identity.?, self.request("", &.{}, &.{}));
-                        const owner = self.replication.?;
-                        try owner.authorizeRequest(self.alloc, self.request("", &.{}, &.{}), null);
-                    }
-                    if (self.hooks) |hooks| try hooks.register(hooks.context, self);
-                    // Logical startup already authorized its replication owner.
-                    // Native SQL connection enrollment belongs to SQL sessions.
-                    if (self.replication_mode == .normal) {
-                        if (self.source.vtable.start_connection) |start_connection| {
-                            if (self.backend_pid <= 0) {
-                                var pid_bytes: [4]u8 = undefined;
-                                try self.io.randomSecure(&pid_bytes);
-                                self.backend_pid = @intCast(1 + std.mem.readInt(u32, &pid_bytes, .little) % std.math.maxInt(i32));
-                            }
-                            var accepted = false;
-                            for (0..8) |_| {
-                                start_connection(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{})) catch |err| {
-                                    if (err != error.SqlBackendPidInUse) return err;
-                                    if (self.hooks) |hooks| {
-                                        try (hooks.rekey orelse return err)(hooks.context, self);
-                                    } else {
-                                        var pid_bytes: [4]u8 = undefined;
-                                        try self.io.randomSecure(&pid_bytes);
-                                        self.backend_pid = @intCast(1 + std.mem.readInt(u32, &pid_bytes, .little) % std.math.maxInt(i32));
-                                    }
-                                    continue;
-                                };
-                                accepted = true;
-                                break;
-                            }
-                            if (!accepted) return error.SqlBackendPidInUse;
-                        }
-                    }
-                    if (self.replication_mode == .logical and self.replication == null) {
-                        const open = self.source.vtable.open_replication orelse return error.UnsupportedReplicationMode;
-                        self.logical = try open(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{}));
-                    }
-                    try self.message('R', &.{ 0, 0, 0, 0 });
-                    if (self.identity.?.renewable) {
-                        try self.parameterStatus("antfly_trusted_principal_refresh", "1");
-                        if (self.source.vtable.completion_safe != null) {
-                            const check_ready = self.source.vtable.completion_ready orelse return error.SqlWriteCapacityUnavailable;
-                            if (!check_ready(self.source.context)) return error.SqlWriteCapacityUnavailable;
-                            if (self.source.vtable.reserve_completion) |reserve| try reserve(self.source.context, &self.completion, 3);
-                            try self.parameterStatus("antfly_session_completion", "12");
-                        }
-                    }
-                    try self.parameterStatus("server_version", @import("antfly_local_sources").sql_scalar.postgres_compat_version ++ "-antfly");
-                    try self.parameterStatus("server_encoding", "UTF8");
-                    try self.parameterStatus("client_encoding", "UTF8");
-                    inline for (std.meta.tags(formatting.Setting)) |setting| try self.parameterStatus(setting.name(), setting.value());
-                    try self.parameterStatus("integer_datetimes", "on");
-                    var key: [8]u8 = undefined;
-                    std.mem.writeInt(i32, key[0..4], self.backend_pid, .big);
-                    std.mem.writeInt(i32, key[4..8], self.cancel_key, .big);
-                    try self.message('K', &key);
-                    try self.ready();
-                    try self.writer.flush();
-                    return true;
-                },
-                else => return error.ProtocolViolation,
+            const key = try cursor.string();
+            if (key.len == 0) break;
+            const value = try cursor.string();
+            if (std.mem.eql(u8, key, "user")) {
+                if (username != null) return error.ProtocolViolation;
+                username = value;
+            } else if (std.mem.eql(u8, key, "database")) {
+                if (database != null) return error.ProtocolViolation;
+                database = value;
+            } else if (std.mem.eql(u8, key, "replication")) {
+                if (replication_seen) return error.ProtocolViolation;
+                replication_seen = true;
+                self.replication_mode = try replication_commands.startupMode(value);
+            } else if (std.mem.eql(u8, key, "client_encoding")) {
+                formatting.validateEncoding(value) catch |err| {
+                    self.diagnostic.set("22021", "unsupported startup parameter client_encoding; only UTF8 is supported", null, null);
+                    return err;
+                };
+            } else if (std.mem.eql(u8, key, "application_name")) {
+                self.application_name = try commands.ApplicationName.init(value);
+            } else if (formatting.lookup(key)) |setting| {
+                setting.validate(value) catch |err| {
+                    var buffer: [256]u8 = undefined;
+                    const startup_message = std.fmt.bufPrint(&buffer, "unsupported value for startup parameter {s}; effective value is {s}", .{ setting.name(), setting.value() }) catch "unsupported startup parameter value";
+                    self.diagnostic.set("0A000", startup_message, null, null);
+                    return err;
+                };
+            } else {
+                var buffer: [256]u8 = undefined;
+                const startup_message = std.fmt.bufPrint(&buffer, "unsupported startup parameter: {s}", .{key}) catch "unsupported startup parameter";
+                self.diagnostic.set("0A000", startup_message, null, null);
+                // Never accept unchecked search_path/options that
+                // could silently change resolution or permissions.
+                return error.UnsupportedStartupOption;
             }
         }
+        try cursor.finish();
+        const user = username orelse return error.AuthenticationFailed;
+        if (user.len == 0) return error.AuthenticationFailed;
+        try self.message('R', &.{ 0, 0, 0, 3 });
+        try self.writer.flush();
+        if (try self.reader.takeByte() != 'p') return error.ProtocolViolation;
+        const password_payload = try self.readPayload(5);
+        defer {
+            std.crypto.secureZero(u8, password_payload);
+            self.alloc.free(password_payload);
+        }
+        var password_cursor = Cursor{ .bytes = password_payload };
+        const password = try password_cursor.string();
+        try password_cursor.finish();
+        self.identity = self.source.vtable.authenticate(self.source.context, self.alloc, user, password) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            try self.sendError("28P01", "authentication failed");
+            try self.writer.flush();
+            return false;
+        };
+        // Authenticate first; database is only an untrusted
+        // resolution hint carried to the authorized backend.
+        if (database) |value| self.database = try self.alloc.dupe(u8, value);
+        try self.captureLoginDefaults();
+        if (self.replication_mode == .logical and self.source.vtable.open_replication_session != null) {
+            self.replication = try self.source.openReplicationSession(self.alloc, self.identity.?, self.request("", &.{}, &.{}));
+            const owner = self.replication.?;
+            try owner.authorizeRequest(self.alloc, self.request("", &.{}, &.{}), null);
+        }
+        if (self.hooks) |hooks| try hooks.register(hooks.context, self);
+        // Logical startup already authorized its replication owner.
+        // Native SQL connection enrollment belongs to SQL sessions.
+        if (self.replication_mode == .normal) {
+            if (self.source.vtable.start_connection) |start_connection| {
+                if (self.backend_pid <= 0) {
+                    var pid_bytes: [4]u8 = undefined;
+                    try self.io.randomSecure(&pid_bytes);
+                    self.backend_pid = @intCast(1 + std.mem.readInt(u32, &pid_bytes, .little) % std.math.maxInt(i32));
+                }
+                var accepted = false;
+                for (0..8) |_| {
+                    start_connection(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{})) catch |err| {
+                        if (err != error.SqlBackendPidInUse) return err;
+                        if (self.hooks) |hooks| {
+                            try (hooks.rekey orelse return err)(hooks.context, self);
+                        } else {
+                            var pid_bytes: [4]u8 = undefined;
+                            try self.io.randomSecure(&pid_bytes);
+                            self.backend_pid = @intCast(1 + std.mem.readInt(u32, &pid_bytes, .little) % std.math.maxInt(i32));
+                        }
+                        continue;
+                    };
+                    accepted = true;
+                    break;
+                }
+                if (!accepted) return error.SqlBackendPidInUse;
+            }
+        }
+        if (self.replication_mode == .logical and self.replication == null) {
+            const open = self.source.vtable.open_replication orelse return error.UnsupportedReplicationMode;
+            self.logical = try open(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{}));
+        }
+        try self.message('R', &.{ 0, 0, 0, 0 });
+        if (self.identity.?.renewable) {
+            try self.parameterStatus("antfly_trusted_principal_refresh", "1");
+            if (self.source.vtable.completion_safe != null) {
+                const check_ready = self.source.vtable.completion_ready orelse return error.SqlWriteCapacityUnavailable;
+                if (!check_ready(self.source.context)) return error.SqlWriteCapacityUnavailable;
+                if (self.source.vtable.reserve_completion) |reserve| try reserve(self.source.context, &self.completion, 3);
+                try self.parameterStatus("antfly_session_completion", "12");
+            }
+        }
+        try self.parameterStatus("server_version", @import("antfly_local_sources").sql_scalar.postgres_compat_version ++ "-antfly");
+        try self.parameterStatus("server_encoding", "UTF8");
+        try self.parameterStatus("client_encoding", "UTF8");
+        inline for (std.meta.tags(formatting.Setting)) |setting| try self.parameterStatus(setting.name(), setting.value());
+        try self.parameterStatus("integer_datetimes", "on");
+        var key: [8]u8 = undefined;
+        std.mem.writeInt(i32, key[0..4], self.backend_pid, .big);
+        std.mem.writeInt(i32, key[4..8], self.cancel_key, .big);
+        try self.message('K', &key);
+        try self.ready();
+        try self.writer.flush();
+        return true;
+    }
+
+    fn payloadLength(self: *Session, minimum: u32) !u32 {
+        const len = try self.reader.takeInt(u32, .big);
+        if (len < minimum or len > self.limits.frame_bytes) return error.ProtocolViolation;
+        return len - 4;
     }
 
     fn readPayload(self: *Session, minimum: u32) ![]u8 {
-        return self.readSmallPayload(minimum, &.{});
+        return self.reader.readAlloc(self.alloc, try self.payloadLength(minimum));
     }
 
-    fn readSmallPayload(self: *Session, minimum: u32, local: []u8) ![]u8 {
-        const len = try self.reader.takeInt(u32, .big);
-        if (len < minimum or len > self.limits.frame_bytes) return error.ProtocolViolation;
-        if (len - 4 <= local.len) {
-            const payload = local[0 .. len - 4];
-            try self.reader.readSliceAll(payload);
-            return payload;
-        }
-        return self.reader.readAlloc(self.alloc, len - 4);
+    fn readFrontendPayload(self: *Session, local: []u8) !?[]u8 {
+        const len = try self.payloadLength(4);
+        const payload = if (len <= local.len) local[0..len] else self.alloc.alloc(u8, len) catch {
+            // Consume the complete frame so Sync and rollback can still arrive.
+            try self.reader.discardAll(len);
+            return null;
+        };
+        errdefer if (len > local.len) self.alloc.free(payload);
+        try self.reader.readSliceAll(payload);
+        return payload;
     }
 
     fn effectiveNamespace(self: *const Session) []const u8 {
@@ -2649,6 +2678,7 @@ pub const Session = struct {
             // Do not wait for a client to finish sending after reporting an
             // error. The outer loop discards its queued COPY frames.
             self.discard_copy_data = true;
+            self.cleanupCredit(true);
             if (implicit) self.abortCopy(a) else {
                 self.markTransactionFailed("");
                 self.status = .failed;
@@ -2723,8 +2753,9 @@ pub const Session = struct {
         while (true) {
             try self.request("", &.{}, &.{}).check();
             const tag = try self.reader.takeByte();
-            const bytes = try self.readPayload(4);
-            defer self.alloc.free(bytes);
+            var local: [512]u8 = undefined;
+            const bytes = try self.readFrontendPayload(&local) orelse return error.OutOfMemory;
+            defer if (bytes.len > local.len) self.alloc.free(bytes);
             switch (tag) {
                 'd' => {
                     var remaining: []const u8 = bytes;
@@ -3065,9 +3096,7 @@ pub const Session = struct {
 
     pub fn sendError(self: *Session, code: []const u8, message_text: []const u8) !void {
         try self.flushNotices();
-        const payload = try std.mem.concat(self.alloc, u8, &.{ "SERROR\x00C", code, "\x00M", message_text, "\x00\x00" });
-        defer self.alloc.free(payload);
-        try self.message('E', payload);
+        try writeErrorResponse(self.writer, self.limits.frame_bytes, code, message_text);
     }
 
     fn sendDiagnostic(self: *Session, tag: u8, diagnostic: backend.Diagnostic, outcome: ?backend.MutationOutcome) !void {
@@ -3161,7 +3190,12 @@ pub const Session = struct {
 
     fn rowDescription(self: *Session, columns: []const backend.Column, formats: []const u16) !void {
         if (columns.len == 0) return self.message('n', "");
-        var bytes = std.Io.Writer.Allocating.init(self.alloc);
+        var size: usize = 2;
+        for (columns) |column| {
+            size += column.name.len + 19;
+            if (size > self.limits.frame_bytes - 4) return error.ProgramLimitExceeded;
+        }
+        var bytes = try std.Io.Writer.Allocating.initCapacity(self.alloc, size);
         defer bytes.deinit();
         try bytes.writer.writeInt(u16, @intCast(columns.len), .big);
         for (columns, 0..) |column, index| {
@@ -3187,7 +3221,7 @@ pub const Session = struct {
     fn encodeDataRow(self: *Session, bytes: *std.Io.Writer.Allocating, columns: []const backend.Column, formats: []const u16, row: []const std.json.Value, null_flags: ?[]const bool) !void {
         if (row.len != columns.len) return error.InvalidResult;
         if (null_flags) |flags| if (flags.len != row.len) return error.InvalidResult;
-        try bytes.writer.writeInt(u16, @intCast(row.len), .big);
+        bytes.writer.writeInt(u16, @intCast(row.len), .big) catch return error.OutOfMemory;
         for (row, columns, 0..) |value, column, index| {
             const payload_limit = self.limits.frame_bytes -| 4;
             const remaining_headers = (row.len - index) * 4;
@@ -3196,12 +3230,12 @@ pub const Session = struct {
             const sql_null = if (null_flags) |flags| flags[index] else value == .null;
             if (sql_null) {
                 if (value != .null) return error.InvalidResult;
-                try bytes.writer.writeInt(i32, -1, .big);
+                bytes.writer.writeInt(i32, -1, .big) catch return error.OutOfMemory;
                 continue;
             }
             const position = bytes.written().len;
-            try bytes.writer.writeInt(i32, 0, .big);
-            try values.encodeColumnInto(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit);
+            bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
+            values.encodeColumnInto(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
             const length = bytes.written().len - position - 4;
             if (length > self.limits.frame_bytes -| 4 or length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
             std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);
@@ -3215,12 +3249,12 @@ pub const Session = struct {
         const cell_limit = payload_limit - bytes.written().len - remaining_headers;
         if (value.sql_null) {
             if (value.value != .null or value.array != null or value.numeric != null or value.json_bytes != null or value.frozen_json != null) return error.InvalidResult;
-            try bytes.writer.writeInt(i32, -1, .big);
+            bytes.writer.writeInt(i32, -1, .big) catch return error.OutOfMemory;
             return;
         }
         const position = bytes.written().len;
-        try bytes.writer.writeInt(i32, 0, .big);
-        try values.encodeCellInto(scratch, &bytes.writer, column, format, value, cell_limit);
+        bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
+        values.encodeCellInto(scratch, &bytes.writer, column, format, value, cell_limit) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
         const length = bytes.written().len - position - 4;
         if (length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
         std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);
@@ -3267,7 +3301,7 @@ pub const Session = struct {
         for (0..cells.count) |row| {
             if (!scratch.reset(.{ .retain_with_limit = 64 * 1024 })) _ = scratch.reset(.free_all);
             bytes.writer.end = 0;
-            try bytes.writer.writeInt(u16, @intCast(result.columns.len), .big);
+            bytes.writer.writeInt(u16, @intCast(result.columns.len), .big) catch return error.OutOfMemory;
             for (result.columns, 0..) |column, index| {
                 const value = try result.cell(scratch.allocator(), row, index);
                 try self.appendDataCell(&bytes, scratch.allocator(), column, formatAt(formats, index), value, result.columns.len - index);
@@ -3378,6 +3412,10 @@ test "pgwire transaction pool bounds error delivery after a full queue" {
     try std.testing.expect(try pool.tryAcquire(io, &owner));
     defer pool.release(io, &owner);
 
+    const deadlines = @import("deadlines.zig");
+    var queue: deadlines.Queue = .{};
+    var timer: deadlines.Timer = .{ .queue = &queue };
+    defer timer.remove(io);
     var session: Session = .{
         .alloc = std.testing.allocator,
         .io = io,
@@ -3386,11 +3424,13 @@ test "pgwire transaction pool bounds error delivery after a full queue" {
         .writer = undefined,
         .limits = .{ .statement_timeout_ms = 5000 },
         .pool = &pool,
+        .timer = &timer,
     };
     session.setDeadline(1000);
     const original = session.deadline_ns.load(.acquire);
     try std.testing.expectError(error.TransactionPoolFull, session.acquireTransactionSlot());
-    try std.testing.expect(session.deadline_ns.load(.acquire) <= original + 5000 * std.time.ns_per_ms);
+    try std.testing.expectEqual(original, session.deadline_ns.load(.acquire));
+    try std.testing.expectEqual(original + 5000 * std.time.ns_per_ms, timer.node.key.ns);
 
     // Capacity can become available between the initial check and enqueue.
     // An expired request still receives the timeout and never owns the slot.

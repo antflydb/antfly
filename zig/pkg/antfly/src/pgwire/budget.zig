@@ -65,14 +65,27 @@ pub const Budget = struct {
         const limit = if (control) self.limit else self.limit - self.control_limit;
         if (bytes > limit -| self.used) return false;
         if (self.shared) |shared| {
-            if (!shared.reserve(bytes)) {
-                if (!control or bytes > self.control_limit - self.control_used) return false;
-                self.control_used += bytes;
-                _ = shared.control_used.fetchAdd(bytes, .monotonic);
-            }
+            // Spend already reserved credit first. One cleanup allocation may
+            // need both private credit and the remaining ordinary capacity.
+            const protected = if (control) @min(bytes, self.control_limit - self.control_used) else 0;
+            if (bytes > protected and !shared.reserve(bytes - protected)) return false;
+            self.control_used += protected;
+            if (protected != 0) _ = shared.control_used.fetchAdd(protected, .monotonic);
         }
         self.used += bytes;
         return true;
+    }
+
+    // A failed child operation must restore this exact charge. A general
+    // free may return fungible credit from an earlier allocation instead.
+    fn undoCharge(self: *Budget, bytes: usize, previous_control: usize) void {
+        const protected = self.control_used - previous_control;
+        if (self.shared) |shared| {
+            if (protected != 0) _ = shared.control_used.fetchSub(protected, .monotonic);
+            if (bytes > protected) shared.release(bytes - protected);
+        }
+        self.control_used = previous_control;
+        self.used -= bytes;
     }
 
     fn refund(self: *Budget, bytes: usize) void {
@@ -82,7 +95,7 @@ pub const Budget = struct {
                 self.control_used -= protected;
                 _ = shared.control_used.fetchSub(protected, .monotonic);
             }
-            shared.release(bytes - protected);
+            if (bytes > protected) shared.release(bytes - protected);
         }
         self.used -= bytes;
     }
@@ -91,9 +104,10 @@ pub const Budget = struct {
         const self: *Budget = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
+        const previous_control = self.control_used;
         if (!self.charge(len)) return null;
         return self.child.rawAlloc(len, alignment, ret_addr) orelse {
-            self.refund(len);
+            self.undoCharge(len, previous_control);
             return null;
         };
     }
@@ -102,10 +116,11 @@ pub const Budget = struct {
         const self: *Budget = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
+        const previous_control = self.control_used;
         const growth = new_len -| memory.len;
         if (growth != 0 and !self.charge(growth)) return false;
         if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) {
-            self.refund(growth);
+            self.undoCharge(growth, previous_control);
             return false;
         }
         if (new_len < memory.len) self.refund(memory.len - new_len);
@@ -116,10 +131,11 @@ pub const Budget = struct {
         const self: *Budget = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
+        const previous_control = self.control_used;
         const growth = new_len -| memory.len;
         if (growth != 0 and !self.charge(growth)) return null;
         const result = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse {
-            self.refund(growth);
+            self.undoCharge(growth, previous_control);
             return null;
         };
         if (new_len < memory.len) self.refund(memory.len - new_len);
@@ -213,4 +229,20 @@ test "pgwire cleanup can borrow private credit at the shared session limit" {
     b.allocator().free(reused);
     try std.testing.expectEqual(@as(usize, 0), shared.used.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), shared.control_used.load(.monotonic));
+}
+
+test "pgwire cleanup combines private and ordinary credit and rolls failed growth back exactly" {
+    var memory: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&memory);
+    var shared = Shared{ .limit = 16 };
+    var budget = Budget{ .child = fixed.allocator(), .limit = 48, .control_limit = 16, .shared = &shared };
+    budget.control.store(true, .release);
+    const held = try budget.allocator().alloc(u8, 24);
+    defer budget.allocator().free(held);
+    try std.testing.expectEqual(@as(usize, 16), budget.control_used);
+    try std.testing.expectEqual(@as(usize, 8), shared.used.load(.monotonic));
+    _ = try fixed.allocator().alloc(u8, 40);
+    try std.testing.expectError(error.OutOfMemory, budget.allocator().alloc(u8, 8));
+    try std.testing.expectEqual(@as(usize, 16), budget.control_used);
+    try std.testing.expectEqual(@as(usize, 8), shared.used.load(.monotonic));
 }
