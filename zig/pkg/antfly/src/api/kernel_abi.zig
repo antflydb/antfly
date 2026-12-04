@@ -54,7 +54,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 48 adds an explicitly admitted custom SQL peer executor.
 // Version 49 uses stable runtime statuses for DAG participant callbacks.
 // Version 50 includes transaction pool policy in the pgwire listener configuration.
-pub const abi_version: u32 = 50;
+// Version 51 adds idle transaction expiry to the listener configuration.
+pub const abi_version: u32 = 51;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 
