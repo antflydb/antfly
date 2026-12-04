@@ -3033,6 +3033,9 @@ test "local verification receipts avoid repeated full-file reads and invalidate 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "media", .data = "0123456789" });
+    // Give the first receipt a distinct version even when immediate writes
+    // fall within the same filesystem timestamp tick.
+    try tmp.dir.setTimestamps(io, "media", .{ .modify_timestamp = .{ .new = .fromNanoseconds(std.time.ns_per_s) } });
     const path = try tmp.dir.realPathFileAlloc(io, "media", a);
     defer a.free(path);
     const uri = try std.fmt.allocPrint(a, "file://{s}", .{path});

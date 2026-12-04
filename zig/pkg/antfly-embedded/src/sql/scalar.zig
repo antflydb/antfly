@@ -2574,7 +2574,14 @@ fn bindDescriptors(alloc: Allocator, expression: *const ast.Scalar, columns: []c
     errdefer alloc.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
+    // Name and inference indexes are used only during compilation. Release
+    // their fallback allocations as soon as the program has been emitted.
+    var buffer: [2048]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buffer, @import("memory_budget.zig").reclaimingAllocator(alloc));
     var binder: Binder = .{ .alloc = arena.allocator(), .columns = columns, .limits = limits, .settings = settings, .typed_parameters = typed_parameters, .assignment_target = expected };
+    binder.index_allocator = scratch.allocator();
+    defer binder.names.deinit(scratch.allocator());
+    defer binder.inferred.deinit(scratch.allocator());
     try binder.registerColumns();
     @memcpy(binder.parameters[0..parameter_hints.len], parameter_hints);
     for (parameter_hints) |descriptor| binder.enum_inputs = binder.enum_inputs or descriptor.enum_view != null;
@@ -4177,6 +4184,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
 
 const Binder = struct {
     alloc: Allocator,
+    index_allocator: ?Allocator = null,
     columns: []const Column,
     limits: BindLimits,
     names: std.StringHashMapUnmanaged(u32) = .empty,
@@ -4259,7 +4267,7 @@ const Binder = struct {
     }
     fn registerName(self: *Binder, name: []const u8, ordinal: usize) !void {
         if (self.names.count() >= self.limits.nodes) return error.SqlProgramLimitExceeded;
-        const entry = try self.names.getOrPut(self.alloc, name);
+        const entry = try self.names.getOrPut(self.index_allocator orelse self.alloc, name);
         if (entry.found_existing and entry.value_ptr.* != ordinal) return error.AmbiguousSqlColumn;
         entry.value_ptr.* = @intCast(ordinal);
     }
@@ -5032,7 +5040,7 @@ const Binder = struct {
                 break :blk .{ .kind = .boolean, .nullable = merged.nullable };
             },
         };
-        try self.inferred.put(self.alloc, expression, result);
+        try self.inferred.put(self.index_allocator orelse self.alloc, expression, result);
         return result;
     }
 
@@ -5052,7 +5060,7 @@ const Binder = struct {
             }
         }
         try self.explicit_arrays.put(self.alloc, expression, element);
-        try self.inferred.put(self.alloc, expression, .{ .kind = .array, .nullable = false, .element_type = element });
+        try self.inferred.put(self.index_allocator orelse self.alloc, expression, .{ .kind = .array, .nullable = false, .element_type = element });
     }
 
     fn compile(self: *Binder, expression: *const ast.Scalar, expected: ?ast.ColumnType, depth: usize) anyerror!u32 {
