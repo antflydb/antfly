@@ -6907,7 +6907,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = lib_standalone_runtime_test_mod,
         .filters = &.{"standalone native index owner catalog calls preserve authority and capability barriers"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else 7) * 1024 * 1024 * 1024,
+        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) 14 else 7) * 1024 * 1024 * 1024,
     });
     if (options.antfly_imports.shared_inference_core)
         @import("../../../build_support/embedded/source_owner.zig").registerLocalProvider(native_schema_submission_tests.executable.root_module, options.native_inference);

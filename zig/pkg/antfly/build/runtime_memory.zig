@@ -448,6 +448,8 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
         // rounded to whole GiB, fits the 20 GiB scheduler with room for
         // small compilers instead of forcing a failed-claim recompilation.
         .{ .name = test_owner_names.capi_contract, .gib = 18 },
+        // The physical C API partition peaked at 12.92 GB in Linux Debug CI.
+        .{ .name = test_owner_names.capi_contract ++ "-local", .gib = 14 },
         // Unstripped native Debug, run 43624778060. These peaks must not
         // be replaced by the stripped CI profile above.
         .{ .name = "public-api-parity", .gib = 23 },
