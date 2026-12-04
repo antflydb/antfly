@@ -37,13 +37,14 @@ import struct
 import sys
 
 reader, writer = sys.stdin.buffer, sys.stdout.buffer
+assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
 begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
-writer.write(struct.pack('<4s7I32s', b'AFS1', begin, end, 30, 2816, 3, 2, 3, bytes(32)))
+writer.write(struct.pack('<4s7I32s', b'AFS1', begin, end, 30, 2816, 9, 7, 3, bytes(32)))
 writer.flush()
 assert reader.read(4) == b'RUN1'
-for step, (position, rows) in enumerate([(2, 2), (3, 1), (4, 1), (5, 1)]):
+for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
     frame = struct.pack('<2I', position, rows)
-    activations = bytes([step]) * (rows * 2816 * 4)
+    activations = b''.join(bytes([(row + step) % 256]) * (2816 * 4) for row in range(rows))
     if begin:
         assert reader.read(8) == frame
         assert reader.read(len(activations)) == activations
@@ -52,7 +53,7 @@ for step, (position, rows) in enumerate([(2, 2), (3, 1), (4, 1), (5, 1)]):
     writer.write(frame)
     if end < 30:
         writer.write(activations)
-    elif position >= 3:
+    elif position >= 9:
         writer.write(struct.pack('<I', step))
     writer.flush()
 """)
@@ -65,11 +66,12 @@ for step, (position, rows) in enumerate([(2, 2), (3, 1), (4, 1), (5, 1)]):
                 sha256=hashlib.sha256(model.read_bytes()).hexdigest(),
                 prompt="test",
                 budget_mb=14500,
+                kv_budget_mb=5120,
                 tokens=3,
             )
             result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
             self.assertEqual(result["token_ids"], [1, 2, 3])
-            self.assertEqual(result["prefill_chunk"], 2)
+            self.assertEqual(result["prefill_chunk"], 7)
 
 
 if __name__ == "__main__":

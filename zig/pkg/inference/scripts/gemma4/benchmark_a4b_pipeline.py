@@ -95,6 +95,8 @@ async def benchmark(args):
                 "--a4b-pipeline-stage",
                 f"{begin}:{end}",
             ]
+            if args.kv_budget_mb is not None:
+                command.extend(["--kv-budget-mb", str(args.kv_budget_mb)])
             log = (args.out_dir / f"stage-{idx}.log").open("xb")
             logs.append(log)
             proc = await asyncio.create_subprocess_exec(
@@ -138,8 +140,16 @@ async def benchmark(args):
                 if await proc.stdout.readexactly(8) != frame:
                     raise ValueError(f"stage {idx} returned an invalid KV position")
                 if idx + 1 < len(workers):
-                    data = await proc.stdout.readexactly(rows * width * 4)
-                    await send(workers[idx + 1], frame + data)
+                    # Keep the next SSH link busy while the current stage is
+                    # still sending a large prefill frame. Decode stays one write.
+                    remaining = rows * width * 4
+                    header = frame
+                    while remaining:
+                        size = min(remaining, 64 * 1024)
+                        data = await proc.stdout.readexactly(size)
+                        await send(workers[idx + 1], header + data)
+                        header = b""
+                        remaining -= size
             if position >= prompt_len:
                 token = await workers[-1].stdout.readexactly(4)
                 generated.append(struct.unpack("<I", token)[0])
@@ -198,6 +208,9 @@ def main():
     )
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--budget-mb", type=int, default=14500)
+    parser.add_argument(
+        "--kv-budget-mb", type=int, help="KV budget on each stage for long prompts"
+    )
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
