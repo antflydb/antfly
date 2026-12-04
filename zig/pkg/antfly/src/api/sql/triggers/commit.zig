@@ -52,6 +52,12 @@ const Entry = struct {
     no_policy: bool = false,
     after_generations: [4]u32 = @splat(0),
     closure_captured: bool = false,
+
+    // FK closure capture pins potential action targets before execution. Only
+    // tables whose statement actually began participate in receipt handoff.
+    fn statementBegun(self: *const Entry) bool {
+        return self.begun.insert or self.begun.update or self.begun.delete or self.begun.truncate;
+    }
 };
 const Stage = struct { entry: *Entry, row: preparation.Row, output_digest: ?catalog.trigger_handoff.Digest = null, preimage_version: u64 = 0, preimage_digest: ?[32]u8 = null, physical_bound: bool = false, selected: bool = false, queued: bool = false, after_started: bool = false, actions: std.ArrayList(NamedReferentialAction) = .empty };
 const AfterPhase = struct { entry: *Entry, event: @FieldType(preparation.Input, "event"), update_ids: []const u64, generation: u32 };
@@ -411,6 +417,7 @@ pub const Broker = struct {
         var entries = self.entries.valueIterator();
         while (entries.next()) |entry_ptr| {
             const entry = entry_ptr.*;
+            if (!entry.statementBegun()) continue;
             const execution_owner = entry.owner.execution orelse continue;
             var occurrences: std.StringHashMapUnmanaged(usize) = .empty;
             defer occurrences.deinit(a);
@@ -585,8 +592,7 @@ pub const Broker = struct {
         while (entries.next()) |pointer| {
             const entry = pointer.*;
             if (entry.owner.execution == null) continue;
-            const begun = entry.begun;
-            if (!begun.insert and !begun.update and !begun.delete and !begun.truncate) continue;
+            if (!entry.statementBegun()) continue;
             try tables.append(a, .{ .table_name = entry.binding.physical_name, .schema_version = if (entry.binding.storage_mode == .document) entry.binding.schema_version else null, .relational_schema_version = if (entry.binding.storage_mode == .relational) entry.binding.schema_version else null, .sql_persistence = entry.binding.sql_persistence });
         }
         return tables.toOwnedSlice(a);

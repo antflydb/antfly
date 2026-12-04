@@ -26,7 +26,7 @@ const c_file = @import("../../util/c_file.zig");
 const manifest_mod = @import("../../models/manifest.zig");
 const safetensors = @import("../../models/safetensors.zig");
 const tensor_access = @import("../../models/tensor_access.zig");
-const weight_source = @import("../../models/weight_source.zig");
+const dense_weight = @import("../../models/dense_weight.zig");
 const compat = @import("../../io/compat.zig");
 
 pub const artifact_family_version = "layoutlmv3_document/v3alpha1";
@@ -1123,7 +1123,7 @@ pub fn loadTensorAsF32(allocator: std.mem.Allocator, access: tensor_access.Tenso
     defer record.deinit();
     var tensor = (try record.materializeDense(allocator)) orelse return error.UnsupportedTensorEncoding;
     if (tensor.dtype == .f16 or tensor.dtype == .bf16) {
-        const converted = try weight_source.convertToF32(allocator, &tensor);
+        const converted = try dense_weight.convertToF32(allocator, &tensor);
         tensor.deinit();
         return converted;
     }

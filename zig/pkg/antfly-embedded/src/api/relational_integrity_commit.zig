@@ -1846,12 +1846,20 @@ const EmptyGeneration = struct {
         defer effects.deinit();
     }
 };
+// Reconstruct previously admitted effects without consuming the current
+// statement's AFTER queue or rerunning its trigger programs.
+fn historicalControl(control: RequestContext) RequestContext {
+    var historical = control;
+    historical.table_triggers = null;
+    return historical;
+}
+
 /// Validate writes using declarations owned by the caller's SQL transaction
 /// and the transaction's staged rows. All named relations must belong to that
 /// private cohort. This path makes no published routing or availability claim.
 pub fn preparePrivateSessionStatement(alloc: Allocator, declarations_: []const TableRecord, previous: []const contract.TableCommitRequest, statement: []const contract.TableCommitRequest, control: RequestContext, modes: []const native.ConstraintTiming) !Prepared {
     const source = unavailableReadSource();
-    var before = try prepareSelected(alloc, source, declarations_, &.{}, previous, control, &.{}, true, &.{}, false, modes, null, &.{}, false, true);
+    var before = try prepareSelected(alloc, source, declarations_, &.{}, previous, historicalControl(control), &.{}, true, &.{}, false, modes, null, &.{}, false, true);
     defer before.deinit();
     return prepareSelected(alloc, source, declarations_, &.{}, statement, control, &.{}, true, before.tables, true, modes, null, &.{}, false, true);
 }
@@ -1879,7 +1887,7 @@ pub fn prepareSessionStatementWithTiming(alloc: Allocator, source: reads.TableRe
 /// erase its FK actions. This prepares one stage for the existing native 2PC.
 pub fn prepareSessionCommandWithTiming(alloc: Allocator, source: reads.TableReadSource, metadata: []const TableRecord, ranges: []const RangeRecord, previous: []const contract.TableCommitRequest, statement: []const contract.TableCommitRequest, events: []const contract.TableCommitRequest, control: RequestContext, modes: []const native.ConstraintTiming) !Prepared {
     if (events.len == 0 or events.len > 4096) return error.InvalidBatchRequest;
-    var before = try prepareModeRoutedWithTiming(alloc, source, metadata, &.{}, previous, control, &.{}, true, &.{}, false, modes, null);
+    var before = try prepareModeRoutedWithTiming(alloc, source, metadata, &.{}, previous, historicalControl(control), &.{}, true, &.{}, false, modes, null);
     defer before.deinit();
     var result = try prepareModeRoutedWithEvents(alloc, source, metadata, &.{}, statement, control, &.{}, true, before.tables, true, modes, null, events);
     errdefer result.deinit();
@@ -1911,7 +1919,7 @@ pub fn prepareSessionStatementWithRepairAdmission(alloc: Allocator, source: read
 }
 
 fn prepareSessionStatementMode(alloc: Allocator, source: reads.TableReadSource, metadata: []const TableRecord, ranges: []const RangeRecord, previous: []const contract.TableCommitRequest, statement: []const contract.TableCommitRequest, control: RequestContext, modes: []const native.ConstraintTiming, repair_tables: []const []const u8, repair_admission: ?RepairAdmission) !Prepared {
-    var before = try prepareModeRoutedWithTiming(alloc, source, metadata, &.{}, previous, control, repair_tables, true, &.{}, false, modes, repair_admission);
+    var before = try prepareModeRoutedWithTiming(alloc, source, metadata, &.{}, previous, historicalControl(control), repair_tables, true, &.{}, false, modes, repair_admission);
     defer before.deinit();
     var result = try prepareModeRoutedWithTiming(alloc, source, metadata, &.{}, statement, control, repair_tables, true, before.tables, true, modes, repair_admission);
     errdefer result.deinit();

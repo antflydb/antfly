@@ -48,6 +48,16 @@ pub const PostgresInputProcedure = enum {
     numeric_in,
     uuid_in,
     jsonb_in,
+    byteain,
+    bpcharin,
+    date_in,
+    time_in,
+    timetz_in,
+    timestamp_in,
+    interval_in,
+    range_in,
+    enum_in,
+    domain_in,
 };
 
 /// Relation identities exposed by the PostgreSQL compatibility catalog.
@@ -364,6 +374,8 @@ pub const Compiled = struct {
     /// The statement binds settings or identity from the authorized SQL scope.
     uses_current_setting: bool = false,
     uses_current_schemas: bool = false,
+    uses_pg_column_info: bool = false,
+    uses_namespace_usage: bool = false,
     uses_snapshot_lsn: bool = false,
     uses_transaction_xid: bool = false,
     uses_sequences: bool = false,
@@ -480,7 +492,7 @@ pub fn compileDiagnostic(allocator: std.mem.Allocator, sql: []const u8, limits: 
             else => error.UnsupportedSqlShape,
         }, "unexpected trailing SQL; only one supported statement is allowed");
     }
-    return .{ .arena = arena, .statement = statement, .parameter_count = parser.parameter_count, .uses_current_setting = parser.uses_current_setting, .uses_sequences = parser.uses_sequences, .uses_advisory = parser.uses_advisory, .uses_row_locks = parser.uses_row_locks, .uses_current_schemas = parser.uses_current_schemas, .uses_snapshot_lsn = parser.uses_snapshot_lsn, .uses_transaction_xid = parser.uses_transaction_xid };
+    return .{ .arena = arena, .statement = statement, .parameter_count = parser.parameter_count, .uses_current_setting = parser.uses_current_setting, .uses_sequences = parser.uses_sequences, .uses_advisory = parser.uses_advisory, .uses_row_locks = parser.uses_row_locks, .uses_current_schemas = parser.uses_current_schemas, .uses_pg_column_info = parser.uses_pg_column_info, .uses_namespace_usage = parser.uses_namespace_usage, .uses_snapshot_lsn = parser.uses_snapshot_lsn, .uses_transaction_xid = parser.uses_transaction_xid };
 }
 
 fn lexicalError(kind: lexer.LexErrorKind) Error {
@@ -699,6 +711,8 @@ const Parser = struct {
     uses_advisory: bool = false,
     uses_row_locks: bool = false,
     uses_current_schemas: bool = false,
+    uses_pg_column_info: bool = false,
+    uses_namespace_usage: bool = false,
     uses_snapshot_lsn: bool = false,
     uses_transaction_xid: bool = false,
     relation_depth: usize = 0,
@@ -943,7 +957,7 @@ const Parser = struct {
             }
         }.name;
         if (matches(schema, "information_schema")) return matches(function, "_pg_expandarray");
-        return matches(schema, "pg_catalog") and (matches(function, "current_schemas") or matches(function, "pg_is_in_recovery") or matches(function, "pg_current_wal_lsn") or matches(function, "pg_last_wal_receive_lsn") or matches(function, "pg_current_xact_id") or matches(function, "pg_get_expr"));
+        return matches(schema, "pg_catalog") and (matches(function, "current_schemas") or matches(function, "pg_is_in_recovery") or matches(function, "pg_current_wal_lsn") or matches(function, "pg_last_wal_receive_lsn") or matches(function, "pg_current_xact_id") or matches(function, "quote_ident") or matches(function, "col_description") or matches(function, "pg_get_serial_sequence") or matches(function, "has_schema_privilege") or matches(function, "pg_get_expr"));
     }
 
     fn scalar(self: *Parser, depth: usize, minimum: u8) Error!*const ast.Scalar {
@@ -1091,7 +1105,15 @@ const Parser = struct {
                     if (std.mem.eql(u8, function_name, sequence_function)) self.uses_sequences = true;
                 }
                 if (std.mem.eql(u8, function_name, "current_database") or std.mem.eql(u8, function_name, "pg_has_role")) self.uses_current_setting = true;
-                if (std.mem.eql(u8, function_name, "current_schemas")) {
+                if (std.mem.eql(u8, function_name, "has_schema_privilege")) {
+                    self.uses_current_setting = true;
+                    self.uses_namespace_usage = true;
+                }
+                if (std.mem.eql(u8, function_name, "col_description") or std.mem.eql(u8, function_name, "pg_get_serial_sequence")) {
+                    self.uses_current_setting = true;
+                    self.uses_pg_column_info = true;
+                }
+                if (std.mem.eql(u8, function_name, "current_schemas") or std.mem.eql(u8, function_name, "pg_get_serial_sequence")) {
                     self.uses_current_setting = true;
                     self.uses_current_schemas = true;
                 }

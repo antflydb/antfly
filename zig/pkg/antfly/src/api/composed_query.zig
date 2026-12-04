@@ -474,7 +474,10 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
         if (offset != 0 or count or value != .string) return error.InvalidQueryRequest;
         const bytes = if (executor.load_cursor) |load| try load(executor.ptr, scratch, value.string) else value.string;
         restored = std.json.parseFromSliceLeaky(Continuation, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidQueryRequest;
-        if ((restored.?.version != 2 and restored.?.version != 3) or restored.?.sources.len != leaves.len or !std.mem.eql(u8, restored.?.fingerprint, &fingerprint)) return error.CatalogGenerationChanged;
+        if (restored.?.version != 2 and restored.?.version != 3) return error.InvalidQueryRequest;
+        // The cursor pins the saved-source incarnation and query expression.
+        // Retrying it against a replacement source cannot restore that cut.
+        if (restored.?.sources.len != leaves.len or !std.mem.eql(u8, restored.?.fingerprint, &fingerprint)) return error.RetainedQuerySnapshotUnavailable;
     }
     const initial_rows = if (count or aggregations != null or graph_spec != null) batch_size else @max(1, @min(batch_size, offset +| limit +| 1));
     const streams = try scratch.alloc(Stream, leaves.len);

@@ -2112,7 +2112,10 @@ test "metadata server can expose admin listener endpoints" {
         .bootstrap_mode = .empty,
     });
     try server.svc.campaignMetadataGroup();
-    try server.runRound();
+    for (0..32) |_| {
+        if (try server.svc.metadataIncarnation() != null) break;
+        try server.runRound();
+    } else return error.MetadataIncarnationUnavailable;
     const api = server.owned_public_http_server.?;
     const durable_session = try api.txn_sessions.begin(std.heap.page_allocator, .{}, public_cfg.session_router.?.localNodeId());
     var persisted = (try api.txn_sessions.durable.?.load(durable_session.txn_id)).?;

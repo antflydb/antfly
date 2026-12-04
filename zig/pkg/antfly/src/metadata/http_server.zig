@@ -2123,6 +2123,7 @@ pub const MetadataHttpServer = struct {
     alloc: std.mem.Allocator = std.heap.page_allocator,
     transfers: snapshot_transfer.Transfers = .{},
     source: AdminSource,
+    secret_publication: ?*@import("secret_store.zig").Backend = null,
     changefeed_scan: ?@import("../api/changefeed_metadata.zig").ScanPort = null,
     pg_publications: ?@import("pg_publication.zig").Port = null,
     internal_service_auth_capability: ?[]const u8 = null,
@@ -2204,6 +2205,7 @@ pub const MetadataHttpServer = struct {
         try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/heartbeat", httpx.Handler.bind(self, metadataReportNodeHeartbeat));
         try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/baseline", httpx.Handler.bind(self, metadataReportNodeBaseline));
         try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/update", httpx.Handler.bind(self, metadataReportNodeUpdate));
+        try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
         try server.postWithBodyLimit(@import("../common/secret_delivery.zig").path, @import("../common/secret_delivery.zig").max_request_bytes, httpx.Handler.bind(self, metadataSecretRead));
         try server.post("/internal/v1/system-catalog", httpx.Handler.bind(self, metadataSystemCatalog));
         try server.post(routes.Routes.internal_schema_validation, httpx.Handler.bind(self, metadataSchemaValidation));
@@ -2258,6 +2260,17 @@ pub const MetadataHttpServer = struct {
         try server.post(table_path ++ routes.Routes.internal_table_replication_sources_infix ++ ":source_ordinal" ++ routes.Routes.internal_table_reseed_exact_cutover_suffix, httpx.Handler.bind(self, metadataReseedReplicationSourceExactCutover));
         try server.post(table_path ++ routes.Routes.internal_split_suffix, httpx.Handler.bind(self, metadataRequestTableSplit));
         try server.post(table_path ++ routes.Routes.internal_merge_suffix, httpx.Handler.bind(self, metadataRequestTableMerge));
+    }
+
+    fn metadataSecretPublish(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        const backend = self.secret_publication orelse return ctx.status(503).text("secret source unavailable");
+        const body = (try ctx.body()) orelse return ctx.status(400).text("invalid request");
+        backend.acceptForwarded(ctx.allocator, body) catch |err| switch (err) {
+            error.Unauthorized => return ctx.status(403).text("forbidden"),
+            error.InvalidArgument, error.CorruptInput => return ctx.status(400).text("invalid request"),
+            else => return ctx.status(503).text("secret source unavailable"),
+        };
+        return ctx.status(204).text("");
     }
 
     fn metadataSecretRead(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {

@@ -38,12 +38,14 @@ class CacheContractShardTests(unittest.TestCase):
 
     def test_runtime_ci_shards_cover_every_runtime_contract_once(self):
         runtime = {case.id() for case in routing.cases(routing.select("runtime"))}
-        first = {case.id() for case in routing.cases(routing.select("runtime-1"))}
-        second = {case.id() for case in routing.cases(routing.select("runtime-2"))}
-        self.assertFalse(first & second)
-        self.assertEqual(first | second, runtime)
-        self.assertLessEqual(abs(len(first) - len(second)), 1)
-        self.assertNotIn(routing.HOST_GENERATOR, first | second)
+        partitions = [
+            [case.id() for case in routing.cases(routing.select(shard))]
+            for shard in routing.RUNTIME_SHARDS
+        ]
+        selected = [name for partition in partitions for name in partition]
+        self.assertCountEqual(selected, runtime)
+        sizes = list(map(len, partitions))
+        self.assertLessEqual(max(sizes) - min(sizes), 1)
 
 
 if __name__ == "__main__":

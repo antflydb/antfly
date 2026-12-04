@@ -4137,7 +4137,11 @@ test "system catalog relation namespace transaction publication verifies replica
             try std.testing.expect(!try RaftApplyStore.relationWriterEnabledTxn(&read, group));
         }
         const next = try r.State.init(group, try r.nextJobId(&first), try T.epoch(&store));
+        const before_scan = try store.standaloneRevisionState();
         try T.control(&store, .{ .start = .{ .next = next, .prior = first } });
+        const scanning = try store.standaloneRevisionState();
+        try std.testing.expect(scanning.revision > before_scan.revision);
+        try std.testing.expectEqual(before_scan.projection_revision, scanning.projection_revision);
         const second = try reconcileRestoreNamesForTest(&store, a, next);
         const second_wire = try T.wire(.{ .publish = .{ .state = second, .activation = activated } });
         defer a.free(second_wire);
@@ -4164,6 +4168,7 @@ test "system catalog relation namespace transaction publication verifies replica
         const third_start = try r.State.init(group, try r.nextJobId(&second), try T.epoch(&store));
         try T.control(&store, .{ .start = .{ .next = third_start, .prior = second } });
         const third = try reconcileRestoreNamesForTest(&store, a, third_start);
+        const before_swap = try store.standaloneRevisionState();
         var published = false;
         for (0..32) |_| {
             T.control(&store, .{ .publish = .{ .state = third, .prior = after.generation, .activation = activated } }) catch |err| {
@@ -4175,6 +4180,9 @@ test "system catalog relation namespace transaction publication verifies replica
             break;
         }
         try std.testing.expect(published);
+        const after_swap = try store.standaloneRevisionState();
+        try std.testing.expect(after_swap.revision > before_swap.revision);
+        try std.testing.expectEqual(before_swap.projection_revision, after_swap.projection_revision);
         retained = try T.live(&store);
         try std.testing.expect(retained.generation.eql(r.Generation.of(&third)));
         try std.testing.expectEqual(@as(u64, 1), retained.sequence);
@@ -8863,7 +8871,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 2, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
                 try store.applyStandaloneCommand(group, .{ .register_store = current });
                 if (authority == .raft) try store.applyStandaloneCommand(group, .{ .upsert_replica_intent = .{ .expected_metadata_version = null, .expected_version_fence = 0, .expected_target_drain_requested = false, .replacement = placement } });
-                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.index_publication_head_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
+                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.index_delivery_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
                 defer a.free(activation);
                 try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
                 try adoptRelationWriterForTest(&store, a, group);
@@ -11762,6 +11770,13 @@ test "system catalog relation namespace transaction FK generation publication in
     try std.testing.expectEqual(@as(usize, 2), provisioning.tables.len);
     try std.testing.expectEqual(@as(usize, 2), provisioning.ranges.len);
     try std.testing.expectEqual(candidate.child_ranges.len, provisioning.initial_fk_owners.len);
+    var private = try store.captureProvisioningCatalogWithScope(alloc, group_id, .private);
+    defer private.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), private.tables.len);
+    try std.testing.expectEqual(candidate.child.table_id, private.tables[0].table_id);
+    try std.testing.expectEqual(@as(usize, 1), private.ranges.len);
+    try std.testing.expectEqual(candidate.child_ranges[0].group_id, private.ranges[0].group_id);
+    try std.testing.expectEqualDeep(provisioning.initial_fk_owners, private.initial_fk_owners);
     const decision_json = try store.fkInitialChildDecisionJson(alloc, group_id, .{
         .plan_id = id,
         .child_table_id = candidate.child.table_id,
@@ -20162,6 +20177,13 @@ pub const RaftApplyStore = struct {
         if (command == .compare_and_replace_table) if (command.compare_and_replace_table.relation_guard) |guard| {
             try self.validateRelationReplacementTxn(&txn, group_id, guard, command.compare_and_replace_table.expected, command.compare_and_replace_table.replacement);
         };
+        // A verified root swap rebuilds the index against the same source
+        // epoch as the live root. Only first publication or expanded name
+        // coverage changes what SQL can resolve.
+        const previous_coverage: ?relation_reconciliation.Coverage = if (publication != null) blk: {
+            const live = try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(&txn, group_id);
+            break :blk if (live) |value| value.root.coverage else null;
+        } else null;
         const index_ack_source_before = if (command == .ack_relational_index_publication)
             try relation_reconciliation.readSourceRevision(&txn, group_id)
         else
@@ -20194,6 +20216,14 @@ pub const RaftApplyStore = struct {
             // invalidate if the accepted receiver emitted a structural change.
             .apply_sql_relation_boot => |bytes| !self.standaloneSqlRelationProjectionNeutral(bytes) or outcomeChangesCatalog(outcome.projection_signals.items),
             .apply_sql_prepared_transaction => |bytes| @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(bytes) and outcomeChangesCatalog(outcome.projection_signals.items),
+            // Reconciliation builds a derived name index against a pinned
+            // source catalog. Scanning candidates and reclaiming old pages
+            // cannot change a table route observed by a concurrent SQL writer.
+            .apply_relation_reconciliation => |bytes| switch (try relation_control.Command.decode(bytes)) {
+                .start, .advance, .garbage => false,
+                .publish => |request| previous_coverage != request.state.coverage,
+                .adopt, .foreign_keys => true,
+            },
             .apply_changefeed_control => false,
             .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .update_sql_selinux_authority => false,
             else => true,
@@ -25108,6 +25138,13 @@ pub const RaftApplyStore = struct {
             const plan = command.plan.?;
             if (!try metadataIncarnationMatchesTxn(txn, group_id, plan.expected_incarnation)) return error.GenerationPublicationChanged;
             if (prior != null) return error.GenerationPublicationChanged;
+            if (plan.command_fence) |fence| {
+                _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_initial_create_version);
+                @import("../../system_catalog/command_fence.zig").check(a, txn, group_id, try catalogIncarnationTxn(txn, group_id), fence) catch |err| switch (err) {
+                    error.CatalogGenerationChanged, error.CatalogPublicationProofPending => if (committed) return error.StaleInitialFkCreateCommand else return err,
+                    else => return err,
+                };
+            }
             try self.requireNativeTablePlacementTxn(a, txn, group_id, plan.child);
             if (plan.child.sql_persistence) |descriptor| if (descriptor.data_generation != 1) return error.InvalidSqlRelationPersistence;
 
@@ -30856,6 +30893,7 @@ pub const RaftApplyStore = struct {
         try self.validateGeneratedConstraintNamesTxn(a, &txn, group_id, command, meta);
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = &txn, .group_id = group_id, .meta = meta } };
         try validateCatalogTopology(command);
+        try self.validateCreateIndexNamesTxn(reader, command);
         try validateSqlDropNameMutation(reader, command);
         if (command.topology) |topology| switch (topology) {
             .create => |create| {
@@ -31758,6 +31796,10 @@ pub const RaftApplyStore = struct {
             else => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
         };
         defer delta.deinit(a);
+        self.validateCreateIndexNamesTxn(reader, command) catch |err| switch (err) {
+            error.SqlIndexAlreadyExists, error.CatalogOccupancyNotReady, error.InvalidCatalogMutation => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
+            else => return err,
+        };
         @import("../../system_catalog/trigger_restore_leases.zig").requireUnleasedDelta(txn, group_id, delta) catch |failure| return sql_catalog_mutations.Outcome.fromError(failure) orelse return failure;
         const temporary_source = self.prepareTemporaryNamespaceSourceTxn(a, txn, group_id, command, delta) catch |err| switch (err) {
             // Validation is complete before any namespace or binding effect.
@@ -34924,7 +34966,7 @@ pub const RaftApplyStore = struct {
         return txn;
     }
 
-    fn ensureQueryCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
+    pub fn ensureQueryCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
         var txn = try self.beginQueryCatalogReadTxn(group_id);
         txn.abort();
     }
@@ -42391,14 +42433,18 @@ pub const RaftApplyStore = struct {
     /// Only internal placement/provisioning uses this paired snapshot. Public
     /// catalog and routing projections remain strictly publication-only.
     pub fn captureProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
+        return self.captureProvisioningCatalogWithScope(alloc, group_id, .all);
+    }
+
+    pub fn captureProvisioningCatalogWithScope(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, scope: enum { all, private }) !restore_staging.ProvisioningProjection {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        var tables = std.ArrayList(metadata.TableRecord).fromOwnedSlice(try self.listTablesTxn(alloc, &txn, group_id));
+        var tables: std.ArrayList(metadata.TableRecord) = if (scope == .all) .fromOwnedSlice(try self.listTablesTxn(alloc, &txn, group_id)) else .empty;
         errdefer {
             for (tables.items) |table| metadata_table_manager.freeTable(alloc, table);
             tables.deinit(alloc);
         }
-        var ranges = std.ArrayList(metadata.RangeRecord).fromOwnedSlice(try self.listRangesTxn(alloc, &txn, group_id));
+        var ranges: std.ArrayList(metadata.RangeRecord) = if (scope == .all) .fromOwnedSlice(try self.listRangesTxn(alloc, &txn, group_id)) else .empty;
         var jobs: std.ArrayList([]const u8) = .empty;
         var initial_fk_owners: std.ArrayList(restore_staging.ProvisioningProjection.InitialFkOwner) = .empty;
         errdefer initial_fk_owners.deinit(alloc);
@@ -45687,6 +45733,22 @@ pub const RaftApplyStore = struct {
         defer scope.deinit();
         var live = (try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(txn, group)) orelse return error.CatalogOccupancyNotReady;
         for (renames) |rename| if (rename.kind == .index and try live.getEntry(.{ .namespace_id = scope.namespace_id, .name = rename.to }) != null) return error.CatalogGenerationChanged;
+    }
+
+    /// Both proposal preflight and ordered apply must check the same namespace.
+    /// Preflight can report an unpublished occupancy index before submission.
+    fn validateCreateIndexNamesTxn(self: *RaftApplyStore, reader: CatalogReader, command: SystemCatalogCommand) !void {
+        const topology = command.topology orelse return;
+        if (topology != .create) return;
+        const view = reader.view;
+        _ = self.requireTopologyActivationTxn(view.txn, view.group_id, topology_protocol.fenced_initial_create_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return,
+            else => return err,
+        };
+        const namespace = try view.namespaceFor(command.mutation.database, command.mutation.namespace);
+        const table = topology.create.table;
+        const empty: metadata.TableRecord = .{ .table_id = table.table_id, .name = table.name, .schema_json = "{}" };
+        try self.validateAddedIndexNamesTxn(view.txn, view.group_id, namespace.id, empty, table);
     }
 
     /// SQL index creation retains its online build path. Its guarded schema
@@ -62344,10 +62406,11 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     var table_buf: [128]u8 = undefined;
     const tables_prefix = try tablePrefixForGroup(&table_buf, group_id);
     var plan_buffers: [4][160]u8 = undefined;
+    const initial_prefix = try fk_generation_publication.initialPrefixForGroup(&plan_buffers[2], group_id);
     const plan_prefixes = [_][]const u8{
         try index_publication.planPrefix(&plan_buffers[0], group_id),
         try fk_generation_publication.prefixForGroup(&plan_buffers[1], group_id),
-        try fk_generation_publication.initialPrefixForGroup(&plan_buffers[2], group_id),
+        initial_prefix,
         try restore_staging.jobPrefix(&plan_buffers[3], group_id),
     };
     var head_prefix_buf: [160]u8 = undefined;
@@ -62469,6 +62532,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.sql_partition_membership_version);
             }
         } else {
+            if (std.mem.startsWith(u8, row.key, initial_prefix) and @import("../schema_reader_wire.zig").requiresSqlCommandFence(row.value))
+                required_version = @max(required_version, topology_protocol.fenced_initial_create_version);
             for (plan_prefixes) |prefix| {
                 if (std.mem.startsWith(u8, row.key, prefix)) {
                     if (@import("../schema_reader_wire.zig").requiresTruncatePreparation(row.value))
@@ -81008,7 +81073,7 @@ test "SQL command fence guards native catalog and counter effects through cold r
                     try adoptRelationWriterForTest(&store, a, T.group);
                     _ = try publishLiveRelationRootWithCoverageForTest(&store, a, T.group, .constraint_names);
                     create = .{ .admission = .{ .nonce = @splat(50), .head = try store.sqlSequenceAdmissionHead(T.group), .command_fence = fence }, .target = .{ .table = "scoped_counter" }, .namespace_id = system_catalog.default_namespace_id, .incarnation = backend.incarnation, .operation = .{ .create = .{ .options = .{} } } };
-                    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.sqlSequencePreflight(a, T.group, create));
+                    try std.testing.expectEqual(.TableTopologyProtocolUpgradeRequired, (try store.sqlSequencePreflight(a, T.group, create)).rejected);
                     try Helper.activation(&store, a, topology_protocol.current_version);
                     try Helper.scope(&store, a, backend, standalone, 40, .{ .register = .{ .lease = .{ .backend = backend, .database = 1, .node = if (standalone) 0 else 9, .principal = fence.principal, .expires_at_ms = 1000 }, .connection = @splat('2'), .nonce = @splat(5), .standalone = standalone } });
                     try Helper.scope(&store, a, backend, standalone, 41, .{ .begin = frame });

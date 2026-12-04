@@ -1317,6 +1317,7 @@ pub const Detail = enum(c_int) {
     graph_constraint_not_validated = 1225,
     graph_constraint_already_exists = 1226,
     transaction_prepare_aborted_graph_cycle = 1227,
+    external_transaction_decision_changed = 1228,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1710,6 +1711,7 @@ pub fn statusFromError(err: anyerror) Status {
 
         error.SettingAuthorityUnavailable => status(.unavailable, .setting_authority_unavailable),
         error.InvalidGenerationPublication => status(.invalid_argument, .invalid_generation_publication),
+        error.ExternalTransactionDecisionChanged => status(.conflict, .external_transaction_decision_changed),
         error.GenerationPublicationChanged => status(.conflict, .generation_publication_changed),
         error.InitialChildProvisionAlreadyCommitted => status(.conflict, .initial_child_provision_already_committed),
         error.InvalidRetirementSummary => status(.corrupt, .invalid_retirement_summary),
@@ -2981,6 +2983,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .metric_not_ready => "MetricNotReady",
         .metric_stale => "MetricStale",
 
+        .external_transaction_decision_changed => "ExternalTransactionDecisionChanged",
         .generation_publication_changed => "GenerationPublicationChanged",
         .initial_child_provision_already_committed => "InitialChildProvisionAlreadyCommitted",
         .initial_child_publication_changed => "InitialChildPublicationChanged",
@@ -4870,4 +4873,10 @@ test "published index alias owner detail numbers remain stable" {
 test "direct enrichment prerequisites retain stable runtime errors" {
     inline for (.{ error.UnsupportedCommitRequirement, error.CommitRequirementUnavailable, error.CommitRequirementTooLarge, error.CommitRequirementFailed }) |err|
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+}
+
+test "native lock recovery receives the external decision conflict across archives" {
+    const value = statusFromError(error.ExternalTransactionDecisionChanged);
+    try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
+    try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
 }

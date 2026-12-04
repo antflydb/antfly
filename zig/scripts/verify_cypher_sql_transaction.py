@@ -183,8 +183,8 @@ ROLLBACK;
         source, target = [json.loads(value) for value in edges[0].split("|")]
         assert source["value"]["properties"]["value"]["id"]["value"] == "a", source
         assert target["value"]["properties"]["value"]["id"]["value"] == "c", target
-        # Explicit graph effects staged through the transaction API participate
-        # in the same SQL graph cut as document postimages.
+        # Raw edge effects use a transaction API session. SQL readers see the
+        # previous committed cut until that session publishes its decision.
         edge = {
             "edge_id": "cypher:" + uuid.uuid4().hex,
             "index_name": "links",
@@ -195,7 +195,9 @@ ROLLBACK;
                 {"note": "staged", "antfly_cypher": "customer-value"}
             ),
         }
-        session_id = sql("BEGIN")["session_id"]
+        session_id = call("/transactions/begin", {"sync_level": "full_index"})[
+            "transaction_id"
+        ]
         try:
             # The native raw-effects contract authenticates the source through
             # its primary intent. Cypher builds this witness internally.
@@ -211,32 +213,29 @@ ROLLBACK;
                     },
                 },
             )
-            count = sql(
-                f"SELECT count(*) FROM GRAPH_TABLE({graph} MATCH (a IS Document)-[r IS CITES]->(b IS Document) COLUMNS (r AS edge)) g",
-                session_id,
-            )
-            assert count["rows"] == [["2"]], count
+            count_query = f"SELECT count(*) FROM GRAPH_TABLE({graph} MATCH (a IS Document)-[r IS CITES]->(b IS Document) COLUMNS (r AS edge)) g"
             identity_query = f"SELECT g.edge FROM GRAPH_TABLE({graph} MATCH ()-[r IS CITES]->() WHERE r.note='staged' COLUMNS(r AS edge)) g"
-            staged_edges = sql(identity_query, session_id)["rows"]
-            assert len(staged_edges) == 1, staged_edges
-            staged_edge = staged_edges[0][0]
-            if isinstance(staged_edge, str):
-                staged_edge = json.loads(staged_edge)
-            assert (
-                staged_edge["value"]["properties"]["value"]["antfly_cypher"]["value"]
-                == "customer-value"
-            ), staged_edge
-            sql("COMMIT", session_id)
-            session_id = None
+            assert sql(count_query)["rows"] == [["1"]]
+            assert sql(identity_query)["rows"] == []
+            committing_id, session_id = session_id, None
+            committed = call(f"/transactions/{committing_id}/commit", {})
+            assert committed["status"] == "committed", committed
+            assert sql(count_query)["rows"] == [["2"]]
             committed_edges = sql(identity_query)["rows"]
+            assert len(committed_edges) == 1, committed_edges
             committed_edge = committed_edges[0][0]
             if isinstance(committed_edge, str):
                 committed_edge = json.loads(committed_edge)
-            assert committed_edge == staged_edge, (committed_edge, staged_edge)
+            properties = committed_edge["value"]["properties"]["value"]
+            assert properties["antfly_cypher"]["value"] == "customer-value", (
+                committed_edge
+            )
         finally:
             if session_id is not None:
-                sql("ROLLBACK", session_id)
-        session_id = sql("BEGIN")["session_id"]
+                call(f"/transactions/{session_id}/abort", {})
+        session_id = call("/transactions/begin", {"sync_level": "full_index"})[
+            "transaction_id"
+        ]
         try:
             deletion = {
                 name: value for name, value in edge.items() if name != "metadata_json"
@@ -250,16 +249,15 @@ ROLLBACK;
                     },
                 },
             )
-            count = sql(
-                f"SELECT count(*) FROM GRAPH_TABLE({graph} MATCH (a IS Document)-[r IS CITES]->(b IS Document) COLUMNS (r AS edge)) g",
-                session_id,
-            )
-            assert count["rows"] == [["1"]], count
-            sql("COMMIT", session_id)
-            session_id = None
+            assert sql(count_query)["rows"] == [["2"]]
+            committing_id, session_id = session_id, None
+            committed = call(f"/transactions/{committing_id}/commit", {})
+            assert committed["status"] == "committed", committed
+            assert sql(count_query)["rows"] == [["1"]]
+            assert sql(identity_query)["rows"] == []
         finally:
             if session_id is not None:
-                sql("ROLLBACK", session_id)
+                call(f"/transactions/{session_id}/abort", {})
         # Later Cypher clauses see rebuilt field-derived adjacency as well.
         result = call(
             f"/graphs/{graph}/query",

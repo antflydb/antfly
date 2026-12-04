@@ -311,7 +311,9 @@ pub fn executeConnected(
 
 pub fn executeBody(ctx: *fixture.Context, connection: ?[]const u8, body: []const u8, retry: Retry) !http.HttpResponse {
     const deadline = platform.time.monotonicNs() +| 15 * std.time.ns_per_s;
-    var timeout_headers = try TimeoutHeaders.init(ctx.alloc, ctx.headers);
+    // A connection can already hold an explicit transaction. Keep its transport
+    // deadline, but only synthesize a statement budget for one-shot requests.
+    var timeout_headers = if (connection == null) try TimeoutHeaders.init(ctx.alloc, ctx.headers) else null;
     defer if (timeout_headers) |*owned| owned.deinit(ctx.alloc);
     while (true) {
         try ctx.checkDrivers();

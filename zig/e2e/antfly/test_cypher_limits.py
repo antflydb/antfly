@@ -231,7 +231,10 @@ def test_completed_graph_statements_release_cuts_and_reject_bound_redeclarations
         assert query("MATCH (n:Document) RETURN n.id")["rows"] == [
             [{"type": "string", "value": "a"}]
         ]
-        query("MATCH (a:Document {id:'a'}) CREATE (a)-[:LINK]->(:Document {id:'b'})")
+        added = query(
+            "MATCH (a:Document {id:'a'}) CREATE (a)-[:LINK]->(:Document {id:'b'})"
+        )
+        assert added["commit"]["status"] == "committed", added["commit"]
         assert query("MATCH (n:Document) RETURN count(n)")["rows"] == [
             [{"type": "integer", "value": "2"}]
         ]

@@ -29,7 +29,7 @@ import unittest
 from unittest.mock import patch
 
 
-from fetch_validation_base import fetch_base, fetch_environment
+from fetch_validation_base import fetch_base, fetch_environment, main
 from classify_validation import changed_paths, classify
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -142,6 +142,24 @@ class ValidationBaseTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 fetch_base("a" * 40)
             self.assertEqual(run.call_args.kwargs["timeout"], 120)
+
+    def test_unavailable_base_enables_full_ci_coverage(self):
+        for error in (
+            subprocess.TimeoutExpired("git", 120),
+            subprocess.CalledProcessError(1, "git"),
+        ):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temp:
+                env_file = Path(temp) / "env"
+                env_file.write_text("EXISTING=1\n")
+                with (
+                    patch.dict(os.environ, {"GITHUB_ENV": str(env_file)}),
+                    patch("sys.argv", ["fetch_validation_base.py", "a" * 40]),
+                    patch("fetch_validation_base.fetch_base", side_effect=error),
+                ):
+                    main()
+                self.assertEqual(
+                    env_file.read_text(), "EXISTING=1\nVALIDATION_FORCE_ALL=true\n"
+                )
 
     def test_token_is_ephemeral_scoped_and_preserves_existing_git_config(self):
         before = {

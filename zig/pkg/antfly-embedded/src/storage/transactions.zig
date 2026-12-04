@@ -761,6 +761,9 @@ pub const ReplicationAcknowledgement = struct {
 };
 
 pub const MutationExtraBatch = struct {
+    /// A replicated coordinator ACK may race with an external ABORT that
+    /// arrived before BEGIN and already resolved its only local participant.
+    ordered_coordinator_ack: bool = false,
     replication_ack: ?ReplicationAcknowledgement = null,
     replication_activation: ?ReplicationOrderedPhase = null,
     replication_prepare: ?ReplicationPrepare = null,
@@ -3841,6 +3844,21 @@ pub const TxnManager = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
+        if (extra_batch.ordered_coordinator_ack and acknowledgements.len > 1 and
+            record.external_decision_owner != null and record.native_pin == null and
+            record.status == .aborted and !record.coordinator and !record.prepared and
+            record.intents_resolved and record.begin_timestamp == record.finalized_at and !record.replication_source_required)
+        {
+            const roster = try self.getParticipants(scratch, txn_id);
+            const resolved = try self.getResolvedParticipants(scratch, txn_id);
+            // A pre-BEGIN fence never installed the global roster. Its local
+            // ACK was persisted with resolution. Advance only the ordered
+            // apply receipt and never add the other metadata-owned members.
+            if (roster.len == 1 and resolved.len == 1 and std.mem.eql(u8, roster[0], resolved[0])) {
+                for (acknowledgements) |id| if (std.mem.eql(u8, id, roster[0]))
+                    return self.applyMutationExtraBatch(extra_batch);
+            }
+        }
         var recovered_roster = false;
         if (extra_batch.replication_ack) |ack| {
             const roster = try self.getParticipants(scratch, txn_id);
@@ -10346,6 +10364,14 @@ test "external prepared missing abort fences late enlistment and reclaims to a d
         var manager = try TxnManager.init(a, &store);
         defer manager.deinit();
         _ = try manager.resolveIntentsWithExtraBatch(id, .aborted, 20, .{ .external_decision_owner = owner, .resolved_participant = "self", .completion_writes = &.{.{ .key = "abort-marker", .value = "first" }} });
+        try std.testing.expectError(error.InvalidParticipant, manager.markParticipantsResolvedExtraBatch(id, &.{ "other", "absent" }, .{ .ordered_coordinator_ack = true }));
+        try manager.markParticipantsResolvedExtraBatch(id, &.{ "self", "other" }, .{ .ordered_coordinator_ack = true, .writes = &.{.{ .key = "ack-marker", .value = "applied" }} });
+        const roster = try manager.getParticipants(a, id);
+        defer freeParticipantList(a, roster);
+        try std.testing.expectEqual(@as(usize, 1), roster.len);
+        const ack_marker = try manager.getAlloc(a, "ack-marker");
+        defer a.free(ack_marker);
+        try std.testing.expectEqualStrings("applied", ack_marker);
         try std.testing.expectError(error.ExternalTransactionDecisionRequired, manager.initTransactionWithParticipantsCreatedAtAndRole(id, 10, 1, &.{"self"}, false));
         try std.testing.expect(!(try manager.cleanupTransactionMetadataIfEligible(id, 99, 0)));
         // An advanced ordinary retention clock cannot retire a live admission.

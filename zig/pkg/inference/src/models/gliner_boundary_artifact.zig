@@ -25,8 +25,10 @@ const access = @import("tensor_access.zig");
 const gguf = @import("../gguf/tensor_types.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 
-pub const policy_version: u32 = 1;
-pub const Precision = enum { fp32, fp16_encoder, q8_0, q4_k, q4_0 };
+const precision_policy = @import("gliner_boundary_precision.zig");
+pub const policy_version = precision_policy.policy_version;
+pub const Precision = precision_policy.Precision;
+pub const validatePrecision = precision_policy.validatePrecision;
 pub const Role = enum { encoder_matrix, protected_encoder, extraction_head };
 pub const Summary = struct { tensors: usize, parameters: u64, stored_bytes: u64 };
 
@@ -122,13 +124,6 @@ pub fn role(spec: inventory.Spec) Role {
         return .encoder_matrix;
     // Biases, normalization, and learned relative-position tables stay FP32.
     return .protected_encoder;
-}
-
-pub fn validatePrecision(backbone: model.Backbone, precision: Precision) !void {
-    // ModernBERT checkpoints are FP32 training sources only.
-    if ((backbone == .modern_bert and precision != .fp32) or
-        (backbone == .small and precision == .q4_k) or (backbone != .small and precision == .q4_0))
-        return error.UnsupportedGlinerBoundaryPrecision;
 }
 
 /// Initial mixed profiles quantize/cast only declared encoder matrices.

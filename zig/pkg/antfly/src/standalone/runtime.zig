@@ -818,6 +818,7 @@ const LocalStandaloneMetadata = struct {
 
     system_catalog_state: ?system_catalog.MutableState = null,
     routing_generation: ?*antfly.public_api.table_catalog.RoutingGeneration = null,
+    routing_build: std.atomic.Mutex = .unlocked,
     // Replicated catalog replacement can reuse a locally initialized revision.
     // Fence out-of-lock cache builders independently of that durable revision.
     projection_incarnation: u64 = 0,
@@ -2190,25 +2191,35 @@ const LocalStandaloneMetadata = struct {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var budget: antfly.public_api.table_catalog.RoutingBudget = .{ .cancellation = input_budget.cancellation };
         budget.deadline_ns = budget.deadlineFrom(input_budget);
-        try lockRoutingBudget(&self.mutex, budget);
-        if (self.catalog_durability_failed) {
-            self.mutex.unlock();
-            return error.MetadataMutationOutcomeUnknown;
-        }
-        // Lifecycle writers can commit outside this facade. Confirm the
-        // persisted head before handing out an authoritative cached cut.
-        if (authoritative or self.durable_revision == 0) self.refreshLifecycleProjectionLocked() catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        // The metadata mutex is the standalone linearizable-read barrier.
-        if (self.routing_generation) |generation| {
-            if (generation.indexed.snapshot.value.catalog_revision == self.epoch) {
-                generation.retain();
+        // Many workers can miss the same generation at startup or after DDL.
+        // Build it once. Waiters keep their own deadlines and recheck the
+        // authoritative head and cached generation before starting a build.
+        while (true) {
+            try lockRoutingBudget(&self.mutex, budget);
+            if (self.catalog_durability_failed) {
                 self.mutex.unlock();
-                return generation;
+                return error.MetadataMutationOutcomeUnknown;
             }
+            // Lifecycle writers can commit outside this facade. Confirm the
+            // persisted head before handing out an authoritative cached cut.
+            if (authoritative or self.durable_revision == 0) self.refreshLifecycleProjectionLocked() catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            // The metadata mutex is the standalone linearizable-read barrier.
+            if (self.routing_generation) |generation| {
+                if (generation.indexed.snapshot.value.catalog_revision == self.epoch) {
+                    generation.retain();
+                    self.mutex.unlock();
+                    return generation;
+                }
+            }
+            if (self.routing_build.tryLock()) break;
+            self.mutex.unlock();
+            try lockRoutingBudget(&self.routing_build, budget);
+            self.routing_build.unlock();
         }
+        defer self.routing_build.unlock();
         const projection_incarnation = self.projection_incarnation;
         var snapshot = self.routingSnapshotLocked(budget.deadline_ns) catch |err| {
             self.mutex.unlock();
@@ -2379,7 +2390,7 @@ const LocalStandaloneMetadata = struct {
                 copied_table = true;
                 if (std.mem.indexOf(u8, value.indexes_json, "\"projection_only\"") != null) {
                     const store = self.lifecycle_store orelse return error.MissingMetadataStore;
-                    const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesAlloc(store, self.alloc, group_ids.main_metadata_group_id, value.name, self.durable_revision, true);
+                    const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesAlloc(store, self.alloc, group_ids.main_metadata_group_id, value.name, self.epoch, true);
                     self.alloc.free(tables[0].indexes_json);
                     tables[0].indexes_json = indexes;
                 }
@@ -2963,6 +2974,49 @@ const LocalStandaloneMetadata = struct {
         }
         try context.ensureActive();
         return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = revision, .tables = &.{}, .relations = relations, .relation_epoch = epoch, .relation_names_only = true }, .{});
+    }
+
+    /// Connectionless HA CREATE holds the catalog mutation lock through name
+    /// selection and publication. Every name in the cut comes from that same
+    /// projection, including nonexclusive CHECK and foreign-key memberships.
+    fn allocateHaConstraintNamesLocked(self: *LocalStandaloneMetadata, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, ns: u64, logical: []const u8, schema: []const u8, generated: []const []const u8) ![]const u8 {
+        const names = @import("antfly_local_sources").system_catalog_relation_names;
+        const Namespace = struct {
+            context: antfly.public_api.operation.RequestContext,
+            constraints: std.StringHashMapUnmanaged(void) = .empty,
+            relations: std.StringHashMapUnmanaged(void) = .empty,
+            pub fn checkpoint(reader: *@This()) !void {
+                try reader.context.ensureActive();
+            }
+            pub fn occupied(reader: *@This(), label: []const u8, kind: names.constraint_naming.Kind) !bool {
+                return reader.constraints.contains(label) or (kind.includesRelationNames() and reader.relations.contains(label));
+            }
+            pub fn relationOccupied(reader: *@This(), label: []const u8) !bool {
+                return reader.relations.contains(label);
+            }
+        };
+        var reader: Namespace = .{ .context = context };
+        const empty: system_catalog.StateIndex = .{};
+        const index = if (self.system_catalog_state) |*state| &state.index else &empty;
+        var tables = self.manager.tables.valueIterator();
+        while (tables.next()) |table| {
+            try reader.checkpoint();
+            const binding = index.storage_names.get(table.name);
+            if ((if (binding) |b| b.parent_id else system_catalog.default_namespace_id) != ns) continue;
+            var cut = try names.TableCut.initWithConstraintMemberships(a, .{
+                .table_id = table.table_id,
+                .namespace_id = ns,
+                .name = if (binding) |b| b.name else table.name,
+                .schema_json = table.schema_json,
+                .native_indexes = .{ .encoded = .{ .names = table.sql_native_indexes_json, .configs = table.indexes_json } },
+            });
+            defer cut.deinit();
+            for (cut.claims) |entry| try reader.relations.put(a, try a.dupe(u8, entry.key.name), {});
+            for (cut.constraint_memberships) |entry| try reader.constraints.put(a, try a.dupe(u8, entry.key.name), {});
+        }
+        var selection = try names.constraint_naming.Plan.prepare(a, logical, ns, schema, generated, &reader, 8192);
+        defer selection.deinit();
+        return a.dupe(u8, selection.schema_json);
     }
 
     fn exportCatalog(ptr: *anyopaque, alloc: std.mem.Allocator) ![]u8 {
@@ -4171,6 +4225,10 @@ const LocalStandaloneMetadata = struct {
                 return std.json.Stringify.valueAlloc(alloc, @import("../system_catalog/server_call.zig").GraphAuthorityResult{ .present = record != null and record.?.id == request.graph_id }, .{});
             },
             .read => |request| {
+                if (request.type_page != null) {
+                    const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
+                    return store.systemCatalogRead(alloc, group_ids.main_metadata_group_id, request);
+                }
                 var empty = try system_catalog.StateIndex.init(alloc, .{});
                 defer empty.deinit(alloc);
                 const index = if (self.system_catalog_state) |*state| &state.index else &empty;
@@ -4917,6 +4975,11 @@ const LocalStandaloneMetadata = struct {
                     errdefer alloc.free(encoded);
                     if (encoded.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
                     return encoded;
+                }
+                if (request.generated_constraint_names.len != 0) {
+                    if (self.standaloneRelationPublicationSupported() or context.sql_command_fence != null or table == null or request.creation_sources.len != 0 or request.column_sequences.len != 0) return error.UnsupportedSqlExecution;
+                    const ns = try state.namespaceFor(command.database, command.namespace);
+                    table.?.schema_json = try self.allocateHaConstraintNamesLocked(a, context, ns.id, command.name, table.?.schema_json, request.generated_constraint_names);
                 }
                 const empty: system_catalog.StateIndex = .{};
                 const reader: CatalogReader = .{ .owner = self, .alloc = a, .index = if (self.system_catalog_state) |*catalog| &catalog.index else &empty };
@@ -5835,7 +5898,13 @@ const LocalStandaloneMetadata = struct {
             switch (try self.reconcileRelationsRound(.startup)) {
                 .published => {
                     const work = try store.relationReconciliationWork(group_ids.main_metadata_group_id);
-                    if (RelationCoordinator.startupPublicationReady(work)) return;
+                    if (RelationCoordinator.startupPublicationReady(work)) {
+                        // The first query on a reopened store verifies its derived
+                        // indexes against all physical tables. Finish that work
+                        // before a client starts its pgwire handshake deadline.
+                        try store.ensureQueryCatalogIndexes(group_ids.main_metadata_group_id);
+                        return;
+                    }
                     try io.sleep(.fromMilliseconds(20), .awake);
                 },
                 .applied, .scanning => continue,
@@ -6002,7 +6071,7 @@ const LocalStandaloneMetadata = struct {
                 }
             }
             self.empty_provisioning_cut = null;
-            var cut = try store.captureProvisioningCatalog(self.alloc, group_ids.main_metadata_group_id);
+            var cut = try store.capturePrivateProvisioningCatalog(self.alloc, group_ids.main_metadata_group_id);
             errdefer cut.deinit(self.alloc);
             // The revision brackets capture: a concurrent publication must
             // force another capture even when this particular cut was empty.

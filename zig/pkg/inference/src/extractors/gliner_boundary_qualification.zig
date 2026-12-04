@@ -1610,3 +1610,68 @@ test "boundary qualification Gate accepts short window prompts and composed wind
         }
     }
 }
+
+test "base allow-overlap qualification preserves exact identity backend features and original geometry bounds" {
+    const a = std.testing.allocator;
+    const fixture = try @import("../architectures/gliner/boundary_parity_test.zig").fixtureBytes(a, "base_overlap_allow_reference.json");
+    defer a.free(fixture);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fixture, &digest, .{});
+    try std.testing.expectEqualStrings("abb3791b6c4ba363cd6cb47a492c05f7fa3c49ee2869b7566484218062e0c98d", &std.fmt.bytesToHex(digest, .lower));
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, fixture, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    const captured_model = object.get("model").?.object;
+    try std.testing.expectEqualStrings("72ac19b486cd4557424c8d61114e7530c243e9b0", captured_model.get("revision").?.string);
+    try std.testing.expectEqualStrings(&policy.fastino_gliner25_base_v1.weight.sha256, captured_model.get("files").?.object.get("model.safetensors").?.object.get("sha256").?.string);
+    try std.testing.expectEqualStrings("3c913c7369301133d3b7699252074c4303ada50e", object.get("reference").?.object.get("source_revision").?.string);
+    const request_json = try std.json.Stringify.valueAlloc(a, object.get("request").?, .{});
+    defer a.free(request_json);
+    var request = try wire.parseJson(a, request_json, .{});
+    defer request.deinit();
+    const required = try requiredFeatures(&request, null);
+    try policy.checkOverlapQualificationForTest(required);
+    // Each label is decoded separately: overlapping cross-label source spans
+    // survive independently, exactly as the original public reference records.
+    const decode = @import("../pipelines/gliner_boundary_decode.zig");
+    const entities = object.get("expected_entities").?.array.items;
+    try std.testing.expectEqual(@as(usize, 6), entities.len);
+    const text = request.items[0].text;
+    var overlap = false;
+    for (entities, 0..) |entity, i| {
+        const entry = entity.object;
+        const span_start: usize = @intCast(entry.get("start").?.integer);
+        const span_end: usize = @intCast(entry.get("end").?.integer);
+        try std.testing.expectEqualStrings(entry.get("text").?.string, text[span_start..span_end]);
+        const candidates = [_]decode.Candidate{.{ .start = span_start, .end = span_end, .probability = @floatCast(entry.get("score").?.float), .source_index = i }};
+        const selected = try decode.resolveOverlaps(a, &candidates, .allow, .{});
+        defer a.free(selected);
+        try std.testing.expectEqualSlices(decode.Candidate, &candidates, selected);
+        for (entities[0..i]) |prior| {
+            const other_start: usize = @intCast(prior.object.get("start").?.integer);
+            const other_end: usize = @intCast(prior.object.get("end").?.integer);
+            overlap = overlap or @max(span_start, other_start) < @min(span_end, other_end);
+        }
+    }
+    try std.testing.expect(overlap);
+}
+
+test "allow-overlap postprocess retains bounded crossings nesting adjacency and exact tie order" {
+    const a = std.testing.allocator;
+    const decode = @import("../pipelines/gliner_boundary_decode.zig");
+    const candidates = [_]decode.Candidate{
+        .{ .start = 0, .end = 10, .probability = 0.5, .source_index = 0 },
+        .{ .start = 0, .end = 4, .probability = 0.75, .source_index = 1 },
+        .{ .start = 3, .end = 8, .probability = 0.75, .source_index = 2 },
+        .{ .start = 0, .end = 10, .probability = 1, .source_index = 3 },
+        .{ .start = 10, .end = 12, .probability = 0.5, .source_index = 4 },
+    };
+    const selected = try decode.resolveOverlaps(a, &candidates, .allow, .{ .max_candidates = candidates.len });
+    defer a.free(selected);
+    try std.testing.expectEqual(@as(usize, 4), selected.len);
+    for (selected, [_]usize{ 3, 1, 2, 4 }) |entry, expected| try std.testing.expectEqual(expected, entry.source_index);
+    try std.testing.expectError(error.ExtractionCandidateLimitExceeded, decode.resolveOverlaps(a, &candidates, .allow, .{ .max_candidates = candidates.len - 1 }));
+    var invalid = candidates;
+    invalid[0].probability = std.math.nan(f32);
+    try std.testing.expectError(error.NonFiniteBoundaryScore, decode.resolveOverlaps(a, &invalid, .allow, .{}));
+}

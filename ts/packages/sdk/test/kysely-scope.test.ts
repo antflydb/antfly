@@ -24,15 +24,20 @@ function catalog() {
         if (options.params.path.namespaceName === "app" && !options.params.query?.cursor) {
           data = [];
           cursor = "next";
-        } else data = [{ name: "items" }];
-      } else
-        data = {
-          schema: {
-            document_schemas: {
-              row: { schema: { required: ["value"], properties: { value: { type: "string" } } } },
+        } else
+          data = [
+            {
+              name: "items",
+              schema: {
+                document_schemas: {
+                  row: {
+                    schema: { required: ["value"], properties: { value: { type: "string" } } },
+                  },
+                },
+              },
             },
-          },
-        };
+          ];
+      } else throw new Error(`Unexpected catalog request: ${path}`);
       return {
         data,
         response: new Response(null, { headers: cursor ? { "X-Antfly-Next-Cursor": cursor } : {} }),
@@ -124,6 +129,22 @@ it("can restrict introspection to selected namespaces without changing catalog s
       .filter(([path]) => path.endsWith("/tables"))
       .every(([, options]) => options.params.path.namespaceName === "app")
   ).toBe(true);
+});
+
+it("describes a page before fetching the next page of table definitions", async () => {
+  const { client, GET, executeSQL } = catalog();
+  GET.mockResolvedValueOnce({
+    data: [{ name: "first", schema: {} }],
+    response: new Response(null, { headers: { "X-Antfly-Next-Cursor": "more" } }),
+  }).mockImplementationOnce(async () => {
+    expect(executeSQL).toHaveBeenCalledTimes(1);
+    return { data: [{ name: "second", schema: {} }], response: new Response(null) };
+  });
+  const tables = await createAntflyIntrospector(client, {
+    database: "tenant",
+    namespaces: ["app"],
+  }).getTables();
+  expect(tables.map((table) => table.name)).toEqual(["first", "second"]);
 });
 
 it("fails closed on namespace catalog errors", async () => {

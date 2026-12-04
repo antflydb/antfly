@@ -52,12 +52,32 @@ pub fn stepObservedScopeChild(server: *Server, a: std.mem.Allocator, child: @imp
 }
 
 fn stepLookup(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u64, context: operation.RequestContext, comptime lose_owner_reply: bool, expected_parent: ?@import("../metadata/retirement/scope/ledger.zig").Child) !u64 {
-    const work_bytes = try server.source.systemCatalog(a, context, .{ .table_retirement_owner_work = lookup });
-    const work = try std.json.parseFromSliceLeaky(root.Work, a, work_bytes, .{});
+    const work = try readWork(server, a, lookup, context);
     return stepWork(server, a, lookup, next, context, lose_owner_reply, expected_parent, work);
 }
 
+fn readWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, context: operation.RequestContext) !root.Work {
+    const bytes = try server.source.systemCatalog(a, context, .{ .table_retirement_owner_work = lookup });
+    return std.json.parseFromSliceLeaky(root.Work, a, bytes, .{});
+}
+
 fn stepWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u64, context: operation.RequestContext, comptime lose_owner_reply: bool, expected_parent: ?@import("../metadata/retirement/scope/ledger.zig").Child, work: root.Work) !u64 {
+    return applyWork(server, a, lookup, next, context, lose_owner_reply, expected_parent, work) catch |err| {
+        if (err != error.GenerationPublicationChanged and err != error.GenerationRetirementChanged) return err;
+        // A scope foreground close and the durable worker can drive the same
+        // physical step. Its owner rejects stale effects after the prior ACK.
+        // Only the exact retained ledger can prove that another driver advanced.
+        const current = try readWork(server, a, lookup, context);
+        try current.head.validate();
+        if (!std.meta.eql(current.head.lookup, lookup) or
+            !std.meta.eql(current.head.incarnation, work.head.incarnation) or
+            !std.meta.eql(current.head.scope, work.head.scope) or
+            current.head.revision <= work.head.revision) return err;
+        return next;
+    };
+}
+
+fn applyWork(server: *Server, a: std.mem.Allocator, lookup: root.Lookup, next: u64, context: operation.RequestContext, comptime lose_owner_reply: bool, expected_parent: ?@import("../metadata/retirement/scope/ledger.zig").Child, work: root.Work) !u64 {
     try work.head.validate();
     if (!std.meta.eql(work.head.lookup, lookup)) return error.InvalidCatalogRecord;
     if (expected_parent) |parent| if (!std.meta.eql(work.head.scope.parent, @as(?@import("../metadata/retirement/scope/ledger.zig").Child, parent))) return error.InvalidCatalogRecord;
@@ -163,13 +183,19 @@ test "SQL relation lifetime scoped cleanup drives only an admitted exact child a
     try head.validate();
     const Spy = struct {
         effect_reads: usize = 0,
+        observed: ?root.Head = null,
+        conflict: anyerror = error.GenerationPublicationChanged,
         fn status(_: *anyopaque) anyerror!@import("../metadata/api.zig").MetadataStatus {
             return error.TestUnexpectedStatusRead;
         }
-        fn catalog(raw: *anyopaque, _: std.mem.Allocator, _: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, _: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (call == .table_retirement_owner_work) {
+                return std.json.Stringify.valueAlloc(alloc, root.Work{ .head = self.observed.?, .owner = null }, .{});
+            }
             if (call != .table_retirement_effects) return error.TestUnexpectedCatalogRead;
             self.effect_reads += 1;
+            if (self.observed != null) return self.conflict;
             return error.TestCapturedRetirementEffect;
         }
     };
@@ -184,6 +210,20 @@ test "SQL relation lifetime scoped cleanup drives only an admitted exact child a
     try std.testing.expectEqual(@as(usize, 0), spy.effect_reads);
     try std.testing.expectError(error.TestCapturedRetirementEffect, stepObservedScopeChild(&server, a, child, .{ .head = head, .owner = null }, context));
     try std.testing.expectEqual(@as(usize, 1), spy.effect_reads);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const observed: root.Work = .{ .head = head, .owner = null };
+    spy.observed = head;
+    try std.testing.expectError(error.GenerationPublicationChanged, stepObservedScopeChild(&server, arena.allocator(), child, observed, context));
+    spy.observed.?.phase = .physical_ready;
+    spy.observed.?.native_loss = @splat(8);
+    spy.observed.?.revision += 1;
+    try stepObservedScopeChild(&server, arena.allocator(), child, observed, context);
+    spy.conflict = error.GenerationRetirementChanged;
+    try stepObservedScopeChild(&server, arena.allocator(), child, observed, context);
+    spy.observed.?.scope = substituted.scope;
+    try std.testing.expectError(error.GenerationRetirementChanged, stepObservedScopeChild(&server, arena.allocator(), child, observed, context));
 }
 
 test "SQL relation lifetime retirement delivery preserves the exact captured native owner and range without fresh Raft lookup" {

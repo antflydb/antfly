@@ -2013,6 +2013,8 @@ pub const Backend = struct {
         scope: @import("setting_catalog.zig").Scope,
         sql_user: ?[]const u8 = null,
         overlay: []const @import("setting_catalog.zig").OverlayEntry = &.{},
+        namespace_usage: []const []const u8 = &.{},
+        pg_columns: []const @import("setting_catalog.zig").PgColumnInfo = &.{},
         schema_search_path: ?[]const []const u8 = null,
         snapshot_lsn: ?u64 = null,
         transaction_xid: ?u64 = null,
@@ -2081,6 +2083,7 @@ pub const Backend = struct {
         errdefer view.deinit();
         try view.pinSqlUser(capture.sql_user);
         if (capture.schema_search_path) |names| try view.setSchemaSearchPath(names);
+        try view.capturePgCatalog(capture.namespace_usage, capture.pg_columns);
         view.snapshot_lsn = capture.snapshot_lsn;
         view.transaction_xid = capture.transaction_xid;
         return view;
