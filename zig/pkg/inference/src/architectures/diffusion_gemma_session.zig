@@ -1,0 +1,296 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Resident block-diffusion decoder. Routed experts borrow the open GGUF for the session lifetime.
+const std = @import("std");
+const backends = @import("../backends/backends.zig");
+const Manifest = @import("../models/manifest.zig").ModelManifest;
+const stores = @import("../models/tensor_store.zig");
+const diffusion = @import("../pipelines/block_diffusion.zig");
+const Scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
+const Control = @import("../execution_control.zig").InferenceExecutionControl;
+
+const media = @import("../pipelines/diffusion_media.zig");
+const projector_mod = @import("gemma4_projector.zig");
+const multimodal = @import("gemma4_multimodal.zig");
+const video_pipeline = @import("../pipelines/gemma4_video.zig");
+
+const MediaRequest = struct {
+    images: std.ArrayList([]const u8) = .empty,
+    rows: std.ArrayList(usize) = .empty,
+    video: ?[]const u8 = null,
+    allowance: usize = 0,
+    host: usize = 0,
+    workspace: usize = 0,
+
+    fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        self.images.deinit(a);
+        self.rows.deinit(a);
+    }
+
+    fn prepare(self: *@This(), a: std.mem.Allocator, messages: []const generation.Message, projector: ?*projector_mod.ProjectorStore, kind: backends.BackendType, control: Control) !void {
+        for (messages) |msg| {
+            if (msg.hasAudio()) return error.UnsupportedDiffusionOption;
+            if (msg.video_bytes) |bytes| {
+                if (self.video != null or self.images.items.len != 0 or msg.hasImages()) return error.UnsupportedMixedVideoInput;
+                const source = projector orelse return error.MissingProjector;
+                self.video = bytes;
+                self.allowance = try video_pipeline.promptAllowance(a, bytes, control, null);
+                self.workspace = try projector_mod.videoProjectionWorkspace(&source.gguf.parsed);
+                self.host = bytes.len;
+                if (kind != .cuda) {
+                    const reserved = try video_pipeline.reservationControlled(bytes, control);
+                    self.host +|= reserved.host_bytes;
+                    self.workspace +|= reserved.surface_bytes;
+                }
+            }
+            for (msg.image_bytes orelse &.{}) |bytes| {
+                try control.check();
+                if (self.video != null) return error.UnsupportedMixedVideoInput;
+                const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes);
+                try self.images.append(a, bytes);
+                try self.rows.append(a, plan.tokens);
+                self.host +|= plan.host;
+                self.workspace +|= plan.workspace;
+            }
+        }
+    }
+};
+
+pub fn Runtime(comptime backend_kind: backends.BackendType) type {
+    const Device = switch (backend_kind) {
+        .metal => @import("../ops/metal_compute.zig").MetalCompute,
+        .cuda => @import("../ops/cuda/cuda_compute.zig").CudaCompute,
+        else => @compileError("unsupported diffusion device"),
+    };
+    return struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        store: stores.TensorStore,
+        memory: diffusion.CheckpointMemory,
+        hosted: if (backend_kind == .metal) @import("../ops/gpu_hosted_store.zig").WeightStore else void,
+        device: Device,
+        weights: diffusion.model.TextModel,
+        projector: ?*projector_mod.ProjectorStore = null,
+        scheduler: Scheduler = .{},
+        gate: std.atomic.Mutex = .unlocked,
+
+        pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
+            const path = manifest.gguf_path orelse return error.MissingCheckpoint;
+            const self = try a.create(Self);
+            errdefer a.destroy(self);
+            const gguf = try stores.GgufStore.initAbsolute(a, path);
+            self.* = .{ .allocator = a, .store = gguf.tensorStore(), .memory = undefined, .hosted = undefined, .device = undefined, .weights = undefined };
+            self.store.preserveFileCacheOnDeinit();
+            errdefer self.store.deinit();
+            self.memory = try diffusion.CheckpointMemory.inspect(self.store);
+            if (backend_kind == .metal) self.hosted = .{ .allocator = a, .prefix = "", .lazy_weights = .empty };
+            errdefer if (backend_kind == .metal) self.hosted.lazy_weights.deinit(a);
+            self.device = if (backend_kind == .metal) try Device.init(a, &self.hosted, null) else try Device.init(a);
+            errdefer self.device.deinit();
+            if (manifest.gguf_projector_path) |vision| {
+                self.projector = try projector_mod.ProjectorStore.open(a, vision);
+                self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
+            }
+            errdefer if (self.projector) |source| source.close();
+            self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        pub fn fromSession(session: backends.Session) ?*Self {
+            return if (session.vtable == &vtable) @ptrCast(@alignCast(session.ptr)) else null;
+        }
+
+        pub fn generate(self: *Self, a: std.mem.Allocator, session: backends.Session, control: Control, prepared: *const MediaRequest, encoding: media.PromptEncoding, tokenizer: Tokenizer, rendered: []const u8, prompt: []const i64, prompt_count: *usize, limit: usize, stops: []const u32, sink: diffusion.TextRequest.Sink) !diffusion.Generation {
+            const cfg = self.weights.cfg;
+            if (limit > cfg.max_position_embeddings) return error.PromptTooLong;
+            const reserved = @min(encoding.limit, try std.math.add(usize, prompt.len, prepared.allowance));
+            var estimate = try self.memory.requestEstimate(cfg, reserved, std.mem.alignForward(usize, limit, diffusion.canvas_length));
+            if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
+            estimate.host_metadata_bytes +|= prepared.host;
+            estimate.scratch_bytes +|= prepared.workspace;
+            if (prepared.video != null or prepared.images.items.len != 0) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
+            var waiter: Scheduler.Waiter = .{};
+            try self.scheduler.selectReady(&waiter, &self.gate, control);
+            defer Scheduler.leave(&waiter);
+            var permit = try session.withAdmissionControl(control).admitRetainedStateWithWorkspace(estimate.host_metadata_bytes, estimate.kv_bytes, estimate.scratch_bytes);
+            defer permit.deinit();
+            try Scheduler.acquireSelected(&waiter, control);
+            defer Scheduler.releaseGate(&waiter);
+            var controlled = sink;
+            controlled.control = &control;
+            var cb = self.device.computeBackend();
+            cb.execution_control = control;
+            var images = if (prepared.images.items.len > 0) try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic) else null;
+            defer if (images) |*rows| rows.deinit();
+            if (images) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, prepared.rows.items)) return error.ImagePlaceholderCountMismatch;
+            var clip = if (prepared.video) |bytes| try video_pipeline.encode(&cb, .{ .session = session.withAdmissionControl(control) }, a, self.projector, bytes) else null;
+            defer if (clip) |*v| v.deinit();
+            const video_ids = if (clip) |v| ids: {
+                const expanded = try multimodal.expandDiffusionVideoPrompt(a, rendered, v.timestamps_us, v.images.tokens_per_image);
+                defer a.free(expanded);
+                break :ids try encoding.tokens(a, tokenizer, expanded);
+            } else null;
+            defer if (video_ids) |ids| a.free(ids);
+            const final_ids = video_ids orelse prompt;
+            if (final_ids.len > reserved) return error.PromptTooLong;
+            prompt_count.* = final_ids.len;
+            var request = try diffusion.TextRequest.init(a, &cb, &self.weights, final_ids, 17, controlled);
+            defer request.deinit();
+            const features = if (images) |*rows| rows.promptRows() else if (clip) |*v| v.images.promptRows() else null;
+            if (features) |rows| request.vision = .{
+                .start_id = try multimodal.singleTokenId(a, tokenizer, "<|image>"),
+                .soft_id = try multimodal.singleTokenId(a, tokenizer, if (clip != null) "<|video|>" else "<|image|>"),
+                .end_id = try multimodal.singleTokenId(a, tokenizer, "<image|>"),
+                .rows = rows,
+            };
+            return diffusion.generate(&request, limit, stops, .{});
+        }
+
+        const vtable: backends.Session.VTable = .{
+            .run = run,
+            .inputInfo = tensorInfo,
+            .outputInfo = tensorInfo,
+            .backend = backend,
+            .close = close,
+        };
+        fn run(_: *anyopaque, _: []const backends.Tensor, _: std.mem.Allocator) anyerror![]backends.Tensor {
+            return error.UnsupportedSessionRun;
+        }
+        fn tensorInfo(_: *anyopaque) []const backends.TensorInfo {
+            return &.{};
+        }
+        fn backend(_: *anyopaque) backends.BackendType {
+            return backend_kind;
+        }
+        fn close(ptr: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.weights.deinit(&self.device.computeBackend());
+            self.device.deinit();
+            if (backend_kind == .metal) self.hosted.lazy_weights.deinit(self.allocator);
+            if (self.projector) |source| source.close();
+            self.store.deinit();
+            self.allocator.destroy(self);
+        }
+    };
+}
+
+const generation = @import("../pipelines/generation.zig");
+const channels = @import("../pipelines/gemma4_channels.zig");
+const Tokenizer = @import("inference_tokenizer").Tokenizer;
+
+const Output = struct {
+    allocator: std.mem.Allocator,
+    tokenizer: Tokenizer,
+    ids: std.ArrayList(i64) = .empty,
+    projection: ?channels.Projection,
+    callback: ?generation.TokenCallback,
+    ctx: ?*anyopaque,
+    emitted: usize = 0,
+
+    fn text(self: *Output) ![]u8 {
+        const ids = if (self.projection) |projection| projection.publicTokens(self.ids.items) else self.ids.items;
+        const narrow = try self.allocator.alloc(i32, ids.len);
+        defer self.allocator.free(narrow);
+        for (narrow, ids) |*out, id| out.* = @intCast(id);
+        return self.tokenizer.decodeText(self.allocator, narrow);
+    }
+    fn write(self: *Output, bytes: []const u8, end: usize) !void {
+        if (self.callback) |callback| if (end > self.emitted) {
+            if (!callback(self.ctx.?, bytes[self.emitted..end])) return error.Cancelled;
+            self.emitted = end;
+        };
+    }
+    fn publish(raw: *anyopaque, block: []const u32) !void {
+        const self: *Output = @ptrCast(@alignCast(raw));
+        for (block) |id| try self.ids.append(self.allocator, id);
+        if (self.projection) |*projection| projection.update(self.ids.items);
+        if (self.callback != null) {
+            const bytes = try self.text();
+            defer self.allocator.free(bytes);
+            try self.write(bytes, channels.stableRawStreamEnd(bytes, self.emitted));
+        }
+    }
+};
+
+pub fn ServingPipeline(comptime kind: backends.BackendType) type {
+    return struct {
+        const Self = @This();
+        pub const serial_stream_checkpoints = true;
+        allocator: std.mem.Allocator,
+        resident: *Runtime(kind),
+        session: backends.Session,
+        manifest: *const Manifest,
+        tokenizer: Tokenizer,
+        template: *const generation.ChatTemplate,
+        control: Control,
+        input_limit: ?usize,
+        continue_ctx: ?*anyopaque = null,
+        continue_fn: ?*const fn (*anyopaque) bool = null,
+
+        fn streamCheck(ptr: ?*anyopaque) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ptr.?));
+            try self.control.check();
+            if (!self.continue_fn.?(self.continue_ctx.?)) return error.Cancelled;
+        }
+        pub fn generate(self: *Self, messages: []const generation.Message, config: generation.GenerationConfig) !generation.GenerationResult {
+            return self.generateText(messages, config, null, null);
+        }
+        pub fn generateStreaming(self: *Self, messages: []const generation.Message, config: generation.GenerationConfig, ctx: *anyopaque, callback: generation.TokenCallback) !generation.GenerationResult {
+            return self.generateText(messages, config, ctx, callback);
+        }
+        fn generateText(self: *Self, messages: []const generation.Message, config: generation.GenerationConfig, ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
+            const a = self.allocator;
+            var control = self.control;
+            if (self.continue_fn != null) {
+                control.ptr = self;
+                control.check_fn = streamCheck;
+                control.check_dispatch = (Control{}).check_dispatch;
+            }
+            try control.check();
+            if (config.temperature != 0 or (config.top_p != 0 and config.top_p != 1) or config.min_p != 0 or config.top_k != 0 or config.repetition_penalty != 1 or config.frequency_penalty != 0 or config.presence_penalty != 0 or config.grammar != null or config.speculation_requested or config.cache_dtype != null or config.prompt_cache_enabled or config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or config.token_observer != null) return error.UnsupportedDiffusionOption;
+            var prepared: MediaRequest = .{};
+            defer prepared.deinit(a);
+            try prepared.prepare(a, messages, self.resident.projector, kind, control);
+            const prompt = try self.template.applyWithOptions(a, messages, .{ .enable_thinking = config.enable_thinking, .video_text_separator = "" });
+            defer a.free(prompt);
+            const limit: usize = @intCast(@max(0, config.max_tokens));
+            const context: usize = self.resident.weights.cfg.max_position_embeddings;
+            const input = @min(context -| std.mem.alignForward(usize, limit, diffusion.canvas_length), self.input_limit orelse context);
+            const encoding = media.PromptEncoding{ .limit = input, .add_bos = self.manifest.add_bos_token, .bos = self.manifest.bos_token };
+            const expanded = if (prepared.rows.items.len != 0) try multimodal.expandPromptText(a, prompt, prepared.rows.items, &.{}) else null;
+            defer if (expanded) |text| a.free(text);
+            const ids = try encoding.tokens(a, self.tokenizer, expanded orelse prompt);
+            defer a.free(ids);
+            var prompt_count = ids.len;
+            const single = @import("gemma4_multimodal.zig").singleTokenId;
+            const turn = try single(a, self.tokenizer, "<turn|>");
+            const eos = try single(a, self.tokenizer, "<eos>");
+            const tool = try single(a, self.tokenizer, "<|tool_response>");
+            if (turn < 0 or eos < 0 or tool < 0) return error.InvalidStopTokenizer;
+            const stops = [_]u32{ @intCast(turn), @intCast(eos), @intCast(tool) };
+            const header = try self.tokenizer.encode(a, "<|channel>thought\n");
+            defer a.free(header);
+            if (header.len < 2) return error.InvalidChannelTokenizer;
+            var output = Output{ .allocator = a, .tokenizer = self.tokenizer, .ctx = ctx, .callback = callback, .projection = if (generation.canonicalGemma4Prompt(prompt)) |private| channels.Projection.init(private, header[0], try single(a, self.tokenizer, "<channel|>"), turn, header) else null };
+            defer output.ids.deinit(a);
+            const result = try self.resident.generate(a, self.session, control, &prepared, encoding, self.tokenizer, prompt, ids, &prompt_count, limit, if (config.ignore_eos) &.{} else &stops, .{ .context = &output, .publish = Output.publish });
+            const text = try output.text();
+            errdefer a.free(text);
+            try output.write(text, text.len);
+            return .{ .allocator = a, .text = text, .tokens_used = result.emitted_tokens, .prompt_tokens = prompt_count, .finish_reason = if (result.reason == .length) "length" else "stop" };
+        }
+    };
+}

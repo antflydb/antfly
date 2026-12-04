@@ -902,6 +902,11 @@ pub const ModelManifest = struct {
         return std.mem.eql(u8, self.inference_bundle_family, qwen3_vl_reranker_safetensors_bundle_family);
     }
 
+    pub fn isDiffusionGemmaGguf(self: *const ModelManifest) bool {
+        return self.usesGgufWeights() and (std.mem.eql(u8, self.config_model_arch, "diffusion_gemma") or
+            std.mem.eql(u8, self.config_model_arch, "diffusion-gemma"));
+    }
+
     pub fn isInkling2(self: *const ModelManifest) bool {
         return std.mem.eql(u8, self.config_model_arch, @import("../architectures/inkling2_checkpoint.zig").architecture);
     }
@@ -2659,7 +2664,7 @@ fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
     const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
-    if (std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
+    if (std.mem.eql(u8, arch, "diffusion-gemma") or std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
         manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
     } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
         manifest.gguf_generator_gemma4 = true;

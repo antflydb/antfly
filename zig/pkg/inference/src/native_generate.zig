@@ -7101,18 +7101,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     return true;
 }
 
-fn stableRawStreamEnd(decoded: []const u8, emitted: usize) usize {
-    var at = @min(emitted, decoded.len);
-    while (at < decoded.len) {
-        const len = std.unicode.utf8ByteSequenceLength(decoded[at]) catch break;
-        if (len > decoded.len - at or !std.unicode.utf8ValidateSlice(decoded[at..][0..len])) break;
-        at += len;
-    }
-    // SentencePiece represents an incomplete byte run with U+FFFD. Adjacent
-    // replacement characters can all belong to that unfinished run.
-    while (at >= emitted + 3 and std.mem.eql(u8, decoded[at - 3 .. at], "�")) at -= 3;
-    return at;
-}
+const stableRawStreamEnd = @import("pipelines/gemma4_channels.zig").stableRawStreamEnd;
 
 test "raw streaming retains incomplete tokenizer bytes and emits their completed character once" {
     try std.testing.expectEqual(@as(usize, 3), stableRawStreamEnd("LSM", 0));
@@ -8227,13 +8216,9 @@ const DiffusionMediaInputs = struct {
     fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8) !void {
         self.projector = try Projector.ProjectorStore.open(allocator, path);
         const store = self.projector.?.gguf;
-        const mapped = store.tensorStore().ggufArtifactBytes() orelse return error.InvalidCheckpoint;
-        self.host_bytes = mapped.len;
-        for (store.parsed.tensors) |tensor| {
-            var bytes: usize = 4;
-            for (tensor.dimensions) |dim| bytes = try std.math.mul(usize, bytes, std.math.cast(usize, dim) orelse return error.InvalidTensorShape);
-            self.backend_bytes = try std.math.add(usize, self.backend_bytes, bytes);
-        }
+        const sizes = try @import("pipelines/diffusion_media.zig").projectorMemory(self.projector.?);
+        self.host_bytes = sizes.host;
+        self.backend_bytes = sizes.backend;
         if (video_path) |clip| {
             const video = @import("pipelines/gemma4_video.zig");
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, clip, allocator, .limited(256 << 20));
@@ -8246,11 +8231,10 @@ const DiffusionMediaInputs = struct {
             const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
             self.bytes[self.count] = data;
             self.count += 1;
-            const info = try @import("pipelines/image.zig").inspectEncodedForInference(data, null);
-            const geometry = try Projector.imageInputGeometry(&store.parsed, @intCast(info.width), @intCast(info.height));
-            self.rows[self.count - 1] = geometry.tokenCount();
-            self.host_bytes +|= data.len +| (@as(usize, info.width) *| info.height *| 4) +| geometry.width *| geometry.height *| 12;
-            self.workspace_bytes +|= try Projector.imageTensorWorkspace(&store.parsed, geometry.width, geometry.height, 1);
+            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data);
+            self.rows[self.count - 1] = plan.tokens;
+            self.host_bytes +|= plan.host;
+            self.workspace_bytes +|= plan.workspace;
         }
     }
 
@@ -8261,19 +8245,7 @@ const DiffusionMediaInputs = struct {
     }
 };
 
-const DiffusionPromptEncoding = struct {
-    limit: usize,
-    add_bos: bool,
-    bos: []const u8,
-
-    fn tokens(self: @This(), allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, prompt: []const u8) ![]i64 {
-        var encoded = try generation.encodeNativeGenerationPrompt(tokenizer, allocator, prompt, self.limit, self.add_bos, self.bos);
-        defer encoded.deinit();
-        const ids = try allocator.alloc(i64, countPromptTokens(encoded.attention_mask));
-        for (ids, encoded.ids[0..ids.len]) |*out, id| out.* = id;
-        return ids;
-    }
-};
+const DiffusionPromptEncoding = @import("pipelines/diffusion_media.zig").PromptEncoding;
 
 fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const pipeline = @import("pipelines/block_diffusion.zig");

@@ -23020,6 +23020,17 @@ pub fn createSessionFromManifestWithCudaOptions(
     allow_unqualified_precision: bool,
     cuda_options: CudaLoadOptions,
 ) !Session {
+    if (manifest.isDiffusionGemmaGguf()) {
+        if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        const resident = @import("../architectures/diffusion_gemma_session.zig");
+        if (comptime build_options.enable_metal) {
+            if (backend == .metal) return resident.Runtime(.metal).load(allocator, manifest);
+        }
+        if (comptime build_options.enable_cuda) {
+            if (backend == .cuda) return resident.Runtime(.cuda).load(allocator, manifest);
+        }
+        return error.UnsupportedBackend;
+    }
     if (manifest.isInkling2()) {
         if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         if (comptime build_options.enable_metal) {

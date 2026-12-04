@@ -70,10 +70,13 @@ pub fn modelSupportsCapability(
 /// its projector decide. Other multimodal generators reject video.
 pub fn generatorAcceptsVideo(manifest: *const manifest_mod.ModelManifest) bool {
     return manifest.model_type == .generator and manifest.gguf_projector_path != null and
-        (manifest.gguf_generator_gemma4 or std.mem.eql(u8, manifest.config_model_arch, "gemma4"));
+        (manifest.gguf_generator_gemma4 or manifest.isDiffusionGemmaGguf() or std.mem.eql(u8, manifest.config_model_arch, "gemma4"));
 }
 
 pub fn modelInputs(manifest: *const manifest_mod.ModelManifest) []const []const u8 {
+    if (manifest.model_type == .generator and manifest.isDiffusionGemmaGguf()) {
+        return if (manifest.gguf_projector_path != null) &.{ "text", "image", "video" } else &.{"text"};
+    }
     if (manifest.inputs.len == 0 and manifest.isInkling2() and manifest.model_type == .generator) {
         if (manifest.usesGgufWeights() and manifest.gguf_projector_path == null) return &.{"text"};
         return &.{ "text", "image" };
@@ -271,4 +274,15 @@ test "only Gemma 4 generators with a projector accept video generation" {
     manifest.config_model_arch = "gemma4";
     manifest.model_type = .embedder;
     try std.testing.expect(!generatorAcceptsVideo(&manifest));
+}
+
+test "DiffusionGemma serving inputs follow the loaded projector" {
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .generator, .config_model_arch = "diffusion-gemma", .gguf_path = "model.gguf" };
+    try std.testing.expect(modelAcceptsInput(&manifest, "text"));
+    try std.testing.expect(!modelAcceptsInput(&manifest, "image"));
+    try std.testing.expect(!modelAcceptsInput(&manifest, "video"));
+    manifest.gguf_projector_path = "mmproj.gguf";
+    try std.testing.expect(modelAcceptsInput(&manifest, "image"));
+    try std.testing.expect(modelAcceptsInput(&manifest, "video"));
+    try std.testing.expect(!modelAcceptsInput(&manifest, "audio"));
 }

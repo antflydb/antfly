@@ -626,6 +626,7 @@ pub const ChatTemplate = struct {
     }
 
     pub const ApplyOptions = struct {
+        video_text_separator: []const u8 = " ",
         add_generation_prompt: bool = true,
         enable_thinking: ?bool = null,
     };
@@ -671,7 +672,7 @@ pub const ChatTemplate = struct {
             }
             chat_msgs[i] = .{
                 .role = m.role,
-                .content = if (m.video_bytes != null) try std.fmt.allocPrint(arena, "<|video|> {s}", .{m.content}) else m.content,
+                .content = if (m.video_bytes != null) try std.mem.concat(arena, u8, &.{ "<|video|>", options.video_text_separator, m.content }) else m.content,
                 .parts = parts,
                 .content_is_null = m.content_is_null,
                 .tool_calls = m.tool_calls,
@@ -8759,6 +8760,19 @@ test "grammar prompt opens Gemma4 public answer after an empty thought block" {
         error.GrammarRequiresGemma4ChannelPrompt,
         openGemma4FinalChannelForGrammar(allocator, "<bos>raw prompt"),
     );
+}
+
+test "chat template video marker follows the checkpoint text separator" {
+    const a = std.testing.allocator;
+    var template = try ChatTemplate.init(a, "{{ messages[0].content }}", "", "", "", "");
+    defer template.deinit();
+    const messages = [_]Message{.{ .role = "user", .content = "Name the colors.", .video_bytes = "clip" }};
+    const regular = try template.applyWithOptions(a, &messages, .{});
+    defer a.free(regular);
+    const diffusion = try template.applyWithOptions(a, &messages, .{ .video_text_separator = "" });
+    defer a.free(diffusion);
+    try std.testing.expectEqualStrings("<|video|> Name the colors.", regular);
+    try std.testing.expectEqualStrings("<|video|>Name the colors.", diffusion);
 }
 
 test "chat template preserves tool history and structured arguments" {

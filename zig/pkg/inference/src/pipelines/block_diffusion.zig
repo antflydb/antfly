@@ -176,56 +176,104 @@ pub const TextMemoryPlan = struct {
     request: @import("../runtime/tier/memory.zig").Estimate,
 };
 
-/// The encoder holds its previous and pending KV until an entire block succeeds.
-/// Darwin performs positional reads of expert slices. The other GGUF payloads
-/// may remain mapped for the request's lifetime.
-pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
-    const file = store.ggufFile() orelse return error.InvalidCheckpoint;
-    var dense: usize = 0;
-    var largest_upload: usize = 0;
-    var compact_upload: usize = 0;
-    var expert: usize = 0;
-    var streamed_bytes: usize = 0;
-    var vocab: usize = 0;
-    for (file.tensors) |t| {
-        var size: usize = @sizeOf(f32);
-        for (t.dimensions) |d| size = try std.math.mul(usize, size, std.math.cast(usize, d) orelse return error.InvalidTensorShape);
-        if (std.mem.endsWith(u8, t.name, "_exps.weight")) {
-            if (t.dimensions.len != 3 or t.dimensions[2] == 0) return error.InvalidTensorShape;
-            if (store.metalGgufDescriptor() != null and
-                (std.mem.endsWith(u8, t.name, ".ffn_gate_up_exps.weight") or std.mem.endsWith(u8, t.name, ".ffn_down_exps.weight")))
-            {
-                const bytes = @import("../gguf/tensor_types.zig").byteLen(t.tensor_type, t.dimensions) orelse return error.InvalidTensorShape;
-                streamed_bytes = try std.math.add(usize, streamed_bytes, std.math.cast(usize, bytes) orelse return error.InvalidTensorShape);
+/// Sizes obtained from the GGUF directory once, before uploading any tensors.
+pub const CheckpointMemory = struct {
+    host_weights: usize,
+    backend_weights: usize,
+    largest_dense_upload: usize,
+    compact_upload: usize,
+    expert_slice: usize,
+    vocab: usize,
+
+    pub fn inspect(store: @import("../models/tensor_store.zig").TensorStore) !CheckpointMemory {
+        const file = store.ggufFile() orelse return error.InvalidCheckpoint;
+        var dense: usize = 0;
+        var largest_upload: usize = 0;
+        var compact_upload: usize = 0;
+        var expert: usize = 0;
+        var streamed_bytes: usize = 0;
+        var vocab: usize = 0;
+        for (file.tensors) |t| {
+            var size: usize = @sizeOf(f32);
+            for (t.dimensions) |d| size = try std.math.mul(usize, size, std.math.cast(usize, d) orelse return error.InvalidTensorShape);
+            if (std.mem.endsWith(u8, t.name, "_exps.weight")) {
+                if (t.dimensions.len != 3 or t.dimensions[2] == 0) return error.InvalidTensorShape;
+                if (store.streamedGgufDescriptor() != null and
+                    (std.mem.endsWith(u8, t.name, ".ffn_gate_up_exps.weight") or std.mem.endsWith(u8, t.name, ".ffn_down_exps.weight")))
+                {
+                    const bytes = @import("../gguf/tensor_types.zig").byteLen(t.tensor_type, t.dimensions) orelse return error.InvalidTensorShape;
+                    streamed_bytes = try std.math.add(usize, streamed_bytes, std.math.cast(usize, bytes) orelse return error.InvalidTensorShape);
+                }
+                expert = @max(expert, size / @as(usize, @intCast(t.dimensions[2])));
+            } else {
+                dense = try std.math.add(usize, dense, size);
+                largest_upload = @max(largest_upload, size);
+                if (@import("build_options").enable_cuda and t.tensor_type == .known and t.tensor_type.known == .BF16)
+                    compact_upload = @max(compact_upload, size / 2);
             }
-            expert = @max(expert, size / @as(usize, @intCast(t.dimensions[2])));
-        } else {
-            dense = try std.math.add(usize, dense, size);
-            largest_upload = @max(largest_upload, size);
-            if (@import("build_options").enable_cuda and t.tensor_type == .known and t.tensor_type.known == .BF16)
-                compact_upload = @max(compact_upload, size / 2);
+            if (std.mem.eql(u8, t.name, "token_embd.weight") and t.dimensions.len == 2) vocab = @intCast(t.dimensions[1]);
         }
-        if (std.mem.eql(u8, t.name, "token_embd.weight") and t.dimensions.len == 2) vocab = @intCast(t.dimensions[1]);
+        if (vocab == 0) return error.InvalidCheckpoint;
+        const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
+        return .{
+            .host_weights = try std.math.sub(usize, bytes.len, streamed_bytes),
+            .backend_weights = dense,
+            .largest_dense_upload = largest_upload,
+            .compact_upload = compact_upload,
+            .expert_slice = expert,
+            .vocab = vocab,
+        };
     }
-    if (vocab == 0) return error.InvalidCheckpoint;
-    // The encoder transaction holds old and pending K/V. Use the entire prefix
-    // for each layer, including sliding layers, to bound both copies.
-    const context = try std.math.add(usize, prompt_tokens, aligned_output);
-    var kv: usize = 0;
-    for (0..cfg.num_hidden_layers) |layer| kv +|= context *| 16 *| cfg.effectiveKVHeadsForLayer(layer) *| cfg.effectiveHeadDimForLayer(layer);
-    const rows = @max(prompt_tokens, canvas_length);
-    const scores = rows *| context *| cfg.num_attention_heads *| 4;
-    const logits = canvas_length *| vocab *| 4;
-    const refinement_scratch = 4 *| logits +| 4 *| scores +| 3 *| expert +| rows *| 64 *| @max(cfg.hidden_size, cfg.intermediateSize(0));
-    // Model loading widens one compact CUDA upload before request execution.
-    const scratch = @max(compact_upload, refinement_scratch);
-    const host_scratch = largest_upload +| logits *| 2 +| 2 *| expert;
-    const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
-    return .{
-        .host_weights = try std.math.sub(usize, bytes.len, streamed_bytes),
-        .backend_weights = dense,
-        .request = .{ .prompt_tokens = prompt_tokens, .retained_tokens = context, .kv_tier = .backend, .kv_bytes = kv, .scratch_tier = .backend, .scratch_bytes = scratch, .host_metadata_bytes = host_scratch },
+
+    pub fn requestEstimate(self: CheckpointMemory, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !@import("../runtime/tier/memory.zig").Estimate {
+        // The encoder transaction holds old and pending K/V. Use the entire prefix
+        // for each layer, including sliding layers, to bound both copies.
+        const context = try std.math.add(usize, prompt_tokens, aligned_output);
+        var kv: usize = 0;
+        for (0..cfg.num_hidden_layers) |layer| kv +|= context *| 16 *| cfg.effectiveKVHeadsForLayer(layer) *| cfg.effectiveHeadDimForLayer(layer);
+        const rows = @max(prompt_tokens, canvas_length);
+        const scores = rows *| context *| cfg.num_attention_heads *| 4;
+        const logits = canvas_length *| self.vocab *| 4;
+        const refinement_scratch = 4 *| logits +| 4 *| scores +| 3 *| self.expert_slice +| rows *| 64 *| @max(cfg.hidden_size, cfg.intermediateSize(0));
+        return .{
+            .prompt_tokens = prompt_tokens,
+            .retained_tokens = context,
+            .kv_tier = .backend,
+            .kv_bytes = kv,
+            .scratch_tier = .backend,
+            .scratch_bytes = refinement_scratch,
+            .host_metadata_bytes = logits *| 2 +| 2 *| self.expert_slice,
+        };
+    }
+};
+
+/// CLI admission spans upload and generation. A resident session can reserve
+/// request workspace separately after the one-time upload buffers retire.
+pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
+    const checkpoint = try CheckpointMemory.inspect(store);
+    var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output);
+    request.scratch_bytes = @max(request.scratch_bytes, checkpoint.compact_upload);
+    request.host_metadata_bytes +|= checkpoint.largest_dense_upload;
+    return .{ .host_weights = checkpoint.host_weights, .backend_weights = checkpoint.backend_weights, .request = request };
+}
+
+test "resident diffusion request sizes retain pending KV and omit one-time upload staging" {
+    const checkpoint = CheckpointMemory{
+        .host_weights = 100,
+        .backend_weights = 200,
+        .largest_dense_upload = std.math.maxInt(usize),
+        .compact_upload = std.math.maxInt(usize),
+        .expert_slice = 256,
+        .vocab = 1024,
     };
+    const cfg = @import("../models/gpt.zig").Config{ .hidden_size = 16, .num_hidden_layers = 2, .num_attention_heads = 4, .num_key_value_heads = 2, .intermediate_size = 32 };
+    const first = try checkpoint.requestEstimate(cfg, 10, 256);
+    const second = try checkpoint.requestEstimate(cfg, 10, 512);
+    try std.testing.expectEqual(@as(usize, 266 * 16 * 2 * 4 * 2), first.kv_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 16 * 2 * 4 * 2), second.kv_bytes - first.kv_bytes);
+    try std.testing.expectEqual(@as(usize, 2 * 256 * 1024 * 4 + 512), first.host_metadata_bytes);
+    try std.testing.expect(second.scratch_bytes > first.scratch_bytes and second.scratch_bytes < checkpoint.compact_upload);
+    try std.testing.expectError(error.Overflow, checkpoint.requestEstimate(cfg, std.math.maxInt(usize), 256));
 }
 
 /// Request-local state for the checkpoint-backed text decoder. The model
@@ -289,11 +337,14 @@ pub const TextRequest = struct {
     pub fn decodePass(self: *TextRequest, canvas: *const Tokens, temperature_value: f32, pass: *Pass) !void {
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
-        const soft = if (self.has_signal) try self.weights.projectSignal(self.cb, self.signal) else null;
-        defer if (soft) |value| self.cb.free(value);
-        const logits = try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
-        defer self.cb.free(logits);
-        const data = try self.cb.toFloat32(logits, self.allocator);
+        const data = data: {
+            const soft = if (self.has_signal) try self.weights.projectSignalWithControl(self.cb, self.signal, self.sink.control) else null;
+            defer if (soft) |value| self.cb.free(value);
+            const logits = try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
+            defer self.cb.free(logits);
+            try self.check();
+            break :data try self.cb.toFloat32(logits, self.allocator);
+        };
         defer self.allocator.free(data);
         const vocab: usize = self.weights.cfg.vocab_size;
         if (data.len != self.signal.len) return error.InvalidShape;
@@ -330,16 +381,19 @@ fn sampleCanvas(
         sampled: []u32,
         temperature: f32,
         width: usize,
+        stopped: *std.atomic.Value(bool),
         failure: ?anyerror = null,
 
         fn run(self: *@This(), request_control: @TypeOf(control)) void {
             self.sample(request_control) catch |err| {
                 self.failure = err;
+                self.stopped.store(true, .monotonic);
             };
         }
 
         fn sample(self: *@This(), request_control: @TypeOf(control)) !void {
             for (self.uniforms, 0..) |uniform, i| {
+                if (self.stopped.load(.monotonic)) return;
                 if (request_control) |c| try c.check();
                 const offset = i * self.width;
                 const row = self.logits[offset..][0..self.width];
@@ -350,6 +404,7 @@ fn sampleCanvas(
             }
         }
     };
+    var stopped = std.atomic.Value(bool).init(false);
     var jobs: [workers]Worker = undefined;
     var threads: [workers - 1]?std.Thread = @splat(null);
     for (&jobs, 0..) |*job, index| {
@@ -364,6 +419,7 @@ fn sampleCanvas(
             .sampled = pass.sampled[start..stop],
             .temperature = temperature_value,
             .width = vocab,
+            .stopped = &stopped,
         };
         if (comptime workers > 1) {
             if (index < threads.len) {

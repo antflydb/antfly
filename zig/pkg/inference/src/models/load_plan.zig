@@ -795,6 +795,31 @@ pub fn estimateBaseModelLoadAdmission(
     a4b_request: ?backend_contracts.A4bInferenceRequest,
     laya_packed: bool,
 ) !ModelLoadAdmissionPlan {
+    if (man.isDiffusionGemmaGguf()) {
+        if (backend_runtime.backend != .cuda and backend_runtime.backend != .metal) return error.UnsupportedBackend;
+        const gguf = try @import("tensor_store.zig").GgufStore.initAbsolute(man.allocator, man.gguf_path.?);
+        const store = gguf.tensorStore();
+        store.preserveFileCacheOnDeinit();
+        defer store.deinit();
+        const checkpoint = try @import("../pipelines/block_diffusion.zig").CheckpointMemory.inspect(store);
+        var host = checkpoint.host_weights;
+        var backend = checkpoint.backend_weights;
+        if (man.gguf_projector_path) |path| {
+            const projector = try @import("../architectures/gemma4_projector.zig").ProjectorStore.open(man.allocator, path);
+            defer projector.close();
+            projector.gguf.tensorStore().preserveFileCacheOnDeinit();
+            const sizes = try @import("../pipelines/diffusion_media.zig").projectorMemory(projector);
+            host = try std.math.add(usize, host, sizes.host);
+            backend = try std.math.add(usize, backend, sizes.backend);
+        }
+        return .{
+            .peak = .{
+                .host_weight_bytes = try std.math.add(usize, host, checkpoint.largest_dense_upload),
+                .backend_weight_bytes = try std.math.add(usize, backend, checkpoint.compact_upload),
+            },
+            .resident = .{ .host_weight_bytes = host, .backend_weight_bytes = backend },
+        };
+    }
     const weights = try estimateModelArtifactBytes(man);
     if (man.isInkling2() and man.usesGgufWeights()) {
         if (backend_runtime.backend != .metal) return error.UnsupportedBackend;

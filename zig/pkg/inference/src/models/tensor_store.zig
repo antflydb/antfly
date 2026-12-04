@@ -349,10 +349,10 @@ pub const TensorStore = struct {
         return if (store.mmap_region) |mapping| mapping.data else null;
     }
 
-    /// Borrow the opened GGUF on Darwin for positional reads of streamed
+    /// Borrow the opened GGUF on supported hosts for positional reads of streamed
     /// weights. The descriptor has the same lifetime and identity as the map.
-    pub fn metalGgufDescriptor(self: TensorStore) ?std.posix.fd_t {
-        if (comptime builtin.os.tag != .macos) return null;
+    pub fn streamedGgufDescriptor(self: TensorStore) ?std.posix.fd_t {
+        if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return null;
         if (self.vtable != &GgufStore.vtable) return null;
         const store: *const GgufStore = @ptrCast(@alignCast(self.ptr));
         return if (store.mmap_region) |mapping| mapping.fd else null;

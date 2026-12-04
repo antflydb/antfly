@@ -18321,6 +18321,35 @@ pub const Node = struct {
             .has_video = owned_messages.decoded_video.len > 0,
         }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
 
+        inline for (.{ backends_mod.BackendType.cuda, backends_mod.BackendType.metal }) |kind| {
+            if (comptime (kind == .cuda and build_options.enable_cuda) or (kind == .metal and build_options.enable_metal)) {
+                const diffusion = @import("../architectures/diffusion_gemma_session.zig");
+                if (diffusion.Runtime(kind).fromSession(model.session)) |resident| {
+                    if (owned_messages.decoded_audio.len != 0 or body.context_management != null or native_transfer != null or requested_draft_model_name != null or body.speculation_calibration != null or body.tools != null or wants_logprobs or backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
+                        return generationErrorResponse(ctx, error.UnsupportedDiffusionOption);
+                    var pipeline = diffusion.ServingPipeline(kind){
+                        .allocator = ctx.allocator,
+                        .session = model.session,
+                        .resident = resident,
+                        .tokenizer = model.getTokenizer(),
+                        .manifest = &model.manifest,
+                        .control = execution_control,
+                        .template = model.chat_tmpl orelse return generationErrorResponse(ctx, error.MissingChatTemplate),
+                        .input_limit = executor_contract.batch.max_input_tokens_per_item,
+                    };
+                    const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, 1)) catch |err| {
+                        if (err == error.GenerationQueueFull) return modelResourceBusyResponse(ctx);
+                        return inferenceFailureResponse(ctx, err);
+                    };
+                    defer slot.release();
+                    if (want_stream) return self.streamGenerate(ctx, body.model, &pipeline, null, messages.items, config, null, include_stream_usage, null, completion);
+                    var result = pipeline.generate(messages.items, config) catch |err| return generationErrorResponse(ctx, err);
+                    defer result.deinit();
+                    return self.finishGenerate(ctx, body, result, config, null, null, null);
+                }
+            }
+        }
+
         if (comptime build_options.enable_metal) {
             const inkling = @import("../architectures/inkling2_session_metal.zig");
             if (inkling.Runtime.fromSession(model.session)) |resident| {
@@ -47038,6 +47067,7 @@ fn generationRequestFailure(err: anyerror) ?GenerationRequestFailure {
         error.InvalidInkling2Effort => .{ .status = 400, .code = "INVALID_REQUEST", .message = "reasoning_effort must be a supported effort name or a number between 0 and 0.99", .retryable = false },
         error.InvalidInkling2ToolHistory => .{ .status = 400, .code = "INVALID_REQUEST", .message = "invalid Inkling 2 tool definition or tool message history", .retryable = false },
         error.InvalidInkling2ToolOutput => .{ .status = 422, .code = "INVALID_TOOL_OUTPUT", .message = "Inkling 2 did not emit a complete call to a declared tool", .retryable = false },
+        error.UnsupportedDiffusionOption => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "DiffusionGemma does not support the requested generation option", .retryable = false },
         error.UnsupportedInkling2Request => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Inkling 2 does not support the requested generation option", .retryable = false },
         error.UnsupportedInkling2Speculation => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Inkling 2 speculation requires mtp.safetensors, greedy decoding and speculative_k between 1 and 7", .retryable = false },
         error.InvalidInkling2Context, error.InferenceInputTokensExceeded => .{ .status = 400, .code = "INPUT_TOKENS_EXCEEDED", .message = "the generation request exceeds the input or model context limit", .retryable = false },

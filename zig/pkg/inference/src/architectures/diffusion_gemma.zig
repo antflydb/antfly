@@ -182,7 +182,7 @@ const ExpertMatrix = struct {
         const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
         const end = try std.math.add(u64, t.data_offset, length);
         if (end > bytes.len) return error.InvalidCheckpoint;
-        return .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .fd = store.metalGgufDescriptor(), .file_offset = t.data_offset, .dtype = t.tensor_type, .columns = columns, .rows = rows };
+        return .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .fd = store.streamedGgufDescriptor(), .file_offset = t.data_offset, .dtype = t.tensor_type, .columns = columns, .rows = rows };
     }
 
     fn projection(self: ExpertMatrix, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, expert: usize, experts: usize, part: usize, parts: usize) !CT {
@@ -192,7 +192,7 @@ const ExpertMatrix = struct {
         const start = expert * stride + part * length;
         const shape = [2]i64{ rows, self.columns };
         // A positional read keeps the much larger expert bank out of this
-        // process's mapped resident set on unified-memory Macs.
+        // process's mapped resident set.
         const staging = if (self.fd != null) try allocator.alloc(u8, length) else null;
         defer if (staging) |owned| allocator.free(owned);
         const raw = if (staging) |owned| blk: {
@@ -200,12 +200,11 @@ const ExpertMatrix = struct {
             break :blk owned;
         } else self.bytes[start..][0..length];
         const Tensor = @import("../backends/tensor.zig").Tensor;
-        // Convert BF16 directly from the selected mapped extent. denseF32View
-        // restores sequential readahead for that extent while it expands it.
+        const mapping = if (staging == null) self.mapping else null;
         var tensor: Tensor = if (self.dtype == .known and self.dtype.known == .BF16)
-            .{ .data = @constCast(raw), .shape = &shape, .dtype = .bf16, .name = "expert", .allocator = allocator, .owns_shape = false, .owns_data = false, .mmap_source_bytes = self.mapping }
+            .{ .data = @constCast(raw), .shape = &shape, .dtype = .bf16, .name = "expert", .allocator = allocator, .owns_shape = false, .owns_data = false, .mmap_source_bytes = mapping }
         else blk: {
-            var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(self.mapping, raw);
+            var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(mapping, raw);
             defer scan.deinit();
             break :blk (try @import("../gguf/quant_codec.zig").materializeDense(allocator, "expert", self.dtype, &shape, raw)) orelse return error.UnsupportedTensorType;
         };
@@ -1465,6 +1464,11 @@ pub const TextModel = struct {
     /// Convert the BF16 processed logits from the preceding refinement into
     /// an expected embedding using the tied vocabulary table.
     pub fn projectSignal(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
+        return self.projectSignalWithControl(cb, processed, null);
+    }
+
+    pub fn projectSignalWithControl(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16, control: ?*const Control) !CT {
+        if (control) |c| try c.check();
         const vocab = self.cfg.vocab_size;
         if (processed.len == 0 or processed.len % vocab != 0) return error.InvalidShape;
         const rows = processed.len / vocab;
@@ -1475,6 +1479,7 @@ pub const TextModel = struct {
         var result = try self.projectSignalRows(cb, processed[0 .. done * vocab]);
         errdefer cb.free(result);
         while (done < rows) {
+            if (control) |c| try c.check();
             const count = @min(rows - done, tile_rows);
             const part = try self.projectSignalRows(cb, processed[done * vocab ..][0 .. count * vocab]);
             defer cb.free(part);
@@ -1563,17 +1568,22 @@ pub const TextModel = struct {
             hidden = output;
             if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .decoder, i);
         }
+        if (control) |c| try c.check();
         const norm = try cb.rmsNorm(hidden, self.final_norm, self.cfg.hidden_size, self.cfg.norm_eps);
         defer cb.free(norm);
         const rounded = try roundBf16(cb, norm);
         defer cb.free(rounded);
-        const projection = try cb.linearNoBias(rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size);
-        defer cb.free(projection);
-        const logits = try roundBf16(cb, projection);
-        defer cb.free(logits);
-        const input = try scaled(cb, logits, 1.0 / self.cfg.final_logit_softcapping);
-        defer cb.free(input);
-        const capped = try cb.tanh_act(input);
+        // Each full-canvas F32 tensor is 256 MiB. Release each intermediate
+        // after its last consumer so the backend can reuse the allocation.
+        const input = input: {
+            const logits = try publishBf16(cb, try cb.linearNoBias(rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size));
+            defer cb.free(logits);
+            break :input try scaled(cb, logits, 1.0 / self.cfg.final_logit_softcapping);
+        };
+        const capped = capped: {
+            defer cb.free(input);
+            break :capped try cb.tanh_act(input);
+        };
         defer cb.free(capped);
         return scaled(cb, capped, self.cfg.final_logit_softcapping);
     }
@@ -1680,6 +1690,18 @@ fn compareSoftInput(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
     defer cb.free(direct);
     const direct_values = try cb.toFloat32(direct, allocator);
     defer allocator.free(direct_values);
+    const CancelAfterTile = struct {
+        checks: usize = 0,
+        fn cancelled(ptr: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.checks += 1;
+            return self.checks == 2;
+        }
+    };
+    var probe = CancelAfterTile{};
+    const control = Control{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = CancelAfterTile.cancelled } };
+    try std.testing.expectError(error.Cancelled, model.projectSignalWithControl(cb, tiled_input, &control));
+    try std.testing.expectEqual(@as(usize, 2), probe.checks);
     const tiled = try model.projectSignal(cb, tiled_input);
     defer cb.free(tiled);
     try compareAttentionValues(cb, tiled, direct_values, "tiled_soft_embeddings", 0.001);
