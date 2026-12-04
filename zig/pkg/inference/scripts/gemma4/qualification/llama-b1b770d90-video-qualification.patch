@@ -90,7 +90,7 @@
 +            expanded.emplace_back();
 +            frames.entries.emplace_back(frame);
 +        }
-+        if (frames.entries.size() != 2) return 1;
++        if (frames.entries.empty()) return 1;
 +        expanded.back() += segments.back();
 +        segments.swap(expanded);
 +        ctx.bitmaps.entries.swap(frames.entries);
