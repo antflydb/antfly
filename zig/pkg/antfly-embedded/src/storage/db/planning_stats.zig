@@ -735,7 +735,8 @@ fn computePreflightShardResultWindow(req: types.SearchRequest) u32 {
 }
 
 fn computePreflightRerankDocUpperBound(req: types.SearchRequest) u32 {
-    return if (req.reranker != null) req.limit else 0;
+    const reranker = req.reranker orelse return 0;
+    return reranker.candidate_count orelse req.offset +| req.limit;
 }
 
 test {

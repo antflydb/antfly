@@ -616,9 +616,7 @@ def test_stateful_table_registers_public_artifact_enrichment_for_default_full_te
                 "kind": "asset",
                 "field": "url",
                 "content_type": "application/json",
-                "producer_json": json.dumps(
-                    {"type": "document_extraction", "config": {}}
-                ),
+                "producer": {"type": "document_extraction", "config": {}},
             },
         )
         == {}
@@ -734,9 +732,7 @@ def test_stateful_table_cleans_document_full_text_inline_enrichments_on_index_de
                         "kind": "asset",
                         "field": "url",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(
-                            {"type": "document_extraction", "config": {}}
-                        ),
+                        "producer": {"type": "document_extraction", "config": {}},
                     },
                     {
                         "name": "document_chunks_v1",

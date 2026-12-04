@@ -13,16 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! HTTP adapter for HA admin operations.
-//!
-//! Typed `/admin/v1/standby` routes are the operator-facing control-plane
-//! contract. The legacy `/admin/v1/ha` and `/ha/v1/...` spellings are accepted
-//! as aliases for one minor release (see `zig/HOT_STANDBY.md` "Naming"):
-//! `handleOperation` canonicalizes the incoming request path via
-//! `admin_api.routes.canonicalAdminPathAlloc` before any route matching, so
-//! every comparison below only ever needs to know the canonical spelling. The
-//! legacy command endpoint remains only for replication compatibility
-//! commands that do not yet have a typed admin route.
+//! HTTP adapter for typed standby administration, health probes and replication commands.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -62,11 +53,6 @@ pub const Routes = struct {
     pub const health = "/standby/v1/health";
     pub const ready = "/standby/v1/ready";
     pub const command = "/standby/v1/admin/command";
-
-    /// Deprecated aliases, remove after 0.4. See `zig/HOT_STANDBY.md` "Naming".
-    pub const legacy_health = "/ha/v1/health";
-    pub const legacy_ready = "/ha/v1/ready";
-    pub const legacy_command = "/ha/v1/admin/command";
 };
 
 pub const CommandRequest = struct {
@@ -3637,45 +3623,16 @@ test "storage.hot_standby http admin serves health and command endpoint" {
     try expectContains(typed_promote.body, "\"new_identity\":{\"cluster_id\":100,\"shard_id\":10,\"table_id\":20,\"timeline_id\":2");
 }
 
-test "storage.hot_standby http admin accepts legacy /ha/v1 health, ready, and command paths as aliases" {
+test "storage.hot_standby http admin rejects removed public HA paths" {
     const alloc = std.testing.allocator;
     var server = Server.init(alloc, .{});
     defer server.deinit();
-
-    var canonical_health = try server.handle(.{ .method = .GET, .uri = Routes.health });
-    defer canonical_health.deinit(alloc);
-    var legacy_health = try server.handle(.{ .method = .GET, .uri = Routes.legacy_health });
-    defer legacy_health.deinit(alloc);
-    try std.testing.expectEqual(canonical_health.status, legacy_health.status);
-    try std.testing.expectEqualStrings(canonical_health.body, legacy_health.body);
-    try std.testing.expectEqual(@as(u16, 200), legacy_health.status);
-
-    var canonical_ready = try server.handle(.{ .method = .GET, .uri = Routes.ready });
-    defer canonical_ready.deinit(alloc);
-    var legacy_ready = try server.handle(.{ .method = .GET, .uri = Routes.legacy_ready });
-    defer legacy_ready.deinit(alloc);
-    try std.testing.expectEqual(canonical_ready.status, legacy_ready.status);
-    try std.testing.expectEqualStrings(canonical_ready.body, legacy_ready.body);
-
-    // No primary/standby is configured on this server, so `identify` cannot
-    // complete either way; what matters here is that canonical and legacy
-    // command paths reach the identical handler and fail identically.
-    var canonical_command = try server.handle(.{
-        .method = .POST,
-        .uri = Routes.command,
-        .content_type = "application/json",
-        .body = "{\"argv\":[\"identify\"]}",
-    });
-    defer canonical_command.deinit(alloc);
-    var legacy_command = try server.handle(.{
-        .method = .POST,
-        .uri = Routes.legacy_command,
-        .content_type = "application/json",
-        .body = "{\"argv\":[\"identify\"]}",
-    });
-    defer legacy_command.deinit(alloc);
-    try std.testing.expectEqual(canonical_command.status, legacy_command.status);
-    try std.testing.expectEqualStrings(canonical_command.body, legacy_command.body);
+    for ([_][]const u8{ "/ha/v1/health", "/ha/v1/ready", "/ha/v1/admin/command", "http://old.test/admin/v1/ha/primary/status" }) |path| {
+        const method: http_common.Method = if (std.mem.endsWith(u8, path, "/command")) .POST else .GET;
+        var response = try server.handle(.{ .method = method, .uri = path });
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 404), response.status);
+    }
 }
 
 test "storage.hot_standby admin typed operation bypasses legacy request dispatch" {
@@ -4370,7 +4327,7 @@ test "storage.hot_standby http admin returns route method and command errors" {
     var server = Server.init(alloc, .{});
     defer server.deinit();
 
-    var missing = try server.handle(.{ .method = .GET, .uri = "/ha/v1/missing" });
+    var missing = try server.handle(.{ .method = .GET, .uri = "/standby/v1/missing" });
     defer missing.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 404), missing.status);
 
@@ -4918,11 +4875,11 @@ test "storage.hot_standby http admin accepts absolute URIs" {
     var server = Server.init(alloc, .{});
     defer server.deinit();
 
-    var health = try server.handle(.{ .method = .GET, .uri = "http://ha-admin.test/ha/v1/health" });
+    var health = try server.handle(.{ .method = .GET, .uri = "http://standby-admin.test/standby/v1/health" });
     defer health.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), health.status);
 
-    var ready = try server.handle(.{ .method = .GET, .uri = "http://ha-admin.test/ha/v1/ready" });
+    var ready = try server.handle(.{ .method = .GET, .uri = "http://standby-admin.test/standby/v1/ready" });
     defer ready.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 503), ready.status);
 }

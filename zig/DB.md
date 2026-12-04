@@ -891,7 +891,7 @@ Graph queries may reference:
 - `$graph_results.<name>`
 - `$fused_results`
 
-`expand_strategy` is a DB-level post-graph operation over the top-level hit set.
+Named graph results are returned independently of the ranked hits.
 
 ## Transaction / HLC Contract
 

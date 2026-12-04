@@ -773,7 +773,7 @@ A PDF extraction producer for the canonical media envelope uses:
   "kind": "asset",
   "template": "{{content.resource.uri}}",
   "content_type": "application/json",
-  "producer_json": "{\"type\":\"document_extraction\",\"config\":{}}"
+  "producer": {"type":"document_extraction","config":{}}
 }
 ```
 

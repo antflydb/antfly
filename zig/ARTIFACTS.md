@@ -226,7 +226,7 @@ Example:
   "field": "image",
   "template": "{{remoteMedia url=image_url}}",
   "content_type": "text/plain",
-  "producer_json": {
+  "producer": {
     "type": "reader",
     "config": {
       "provider": "vertex",
@@ -730,7 +730,7 @@ artifact producer policy under graph root `execution`:
       "value": "body"
     },
     "content_type": "application/json",
-    "producer_json": {
+    "producer": {
       "type": "extractor",
       "config": {
         "provider": "antfly",

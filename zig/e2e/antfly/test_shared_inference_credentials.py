@@ -536,7 +536,7 @@ def test_default_inference_api_key_reaches_remote_tasks_only_at_default_endpoint
                 "kind": "asset",
                 "field": "img",
                 "content_type": "application/json",
-                "producer_json": json.dumps(extraction),
+                "producer": extraction,
             },
             timeout=30,
         )

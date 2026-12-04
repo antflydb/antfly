@@ -29,11 +29,7 @@ pub const raft_quarantines = raft ++ "/quarantines";
 pub const raft_groups = raft ++ "/groups";
 pub const raft_group_quarantine_suffix = "/quarantine";
 pub const raft_group_quarantine_resume_suffix = raft_group_quarantine_suffix ++ "/resume";
-// Canonical admin control-plane paths (v0.3+). `/admin/v1/ha/...` and
-// `/ha/v1/...` remain supported as aliases for one minor release; see
-// `zig/HOT_STANDBY.md` "Naming". `legacyAdminPathAlloc`/`canonicalAdminPathAlloc`
-// below translate between the two spellings for callers that need to accept or
-// emit both.
+// Public standby control-plane routes.
 pub const standby = base ++ "/standby";
 pub const standby_primary_status = standby ++ "/primary/status";
 pub const standby_watchdog_proof = standby ++ "/watchdog-proof";

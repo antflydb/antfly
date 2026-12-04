@@ -118128,14 +118128,13 @@ test "db preflightSearchRequest validates live lane bindings" {
             .provider = .antfly,
             .model = "test-reranker",
             .field = "body",
-            .top_n = 4,
         },
     }, 0);
     defer cost_summary.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 8), cost_summary.shard_result_window);
     try std.testing.expectEqual(@as(u64, 8), cost_summary.shard_result_window_total);
     try std.testing.expectEqual(@as(u64, 8), cost_summary.stored_projection_doc_upper_bound_total);
-    try std.testing.expectEqual(@as(u32, 4), cost_summary.rerank_doc_upper_bound);
+    try std.testing.expectEqual(@as(u32, 8), cost_summary.rerank_doc_upper_bound);
     try std.testing.expect(cost_summary.aggregation_may_scan_full_results);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.positive_id_result_upper_bound);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.result_doc_estimate);

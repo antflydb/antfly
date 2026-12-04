@@ -814,7 +814,6 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
                     "model": "test-reranker",
                     "url": reranker_url,
                     "field": "body",
-                    "top_n": 1,
                 }
             ),
             "--pruner",

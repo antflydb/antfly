@@ -1811,26 +1811,15 @@ test "composed fusion preserves the coordinator reranker window" {
 
 test "reranker component paging includes the post-rerank offset" {
     const paging = componentPaging(.{
-        .limit = 5,
+        .limit = 10,
         .offset = 7,
         .reranker = .{
             .provider = .antfly,
             .field = "body",
-            .top_n = 10,
         },
     });
     try std.testing.expectEqual(@as(u32, 0), paging.offset);
     try std.testing.expectEqual(@as(u32, 17), paging.limit);
-
-    const legacy_top_n = componentPaging(.{
-        .limit = 5,
-        .reranker = .{
-            .provider = .antfly,
-            .field = "body",
-            .top_n = 2,
-        },
-    });
-    try std.testing.expectEqual(@as(u32, 2), legacy_top_n.limit);
 }
 
 test "composed vector component window matches component paging" {

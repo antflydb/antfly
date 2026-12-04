@@ -532,10 +532,9 @@ def test_public_hybrid_quickstart_pipeline(backup_api, inference_reranker):
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "field": "body",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:
@@ -591,10 +590,9 @@ def test_public_hybrid_quickstart_pipeline(backup_api, inference_reranker):
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "field": "body",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:
@@ -714,10 +712,9 @@ def test_public_hybrid_quickstart_supports_weighted_merge_and_template_reranking
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "template": "title={{title}}\nbody={{body}}",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:
@@ -833,10 +830,9 @@ def test_public_managed_semantic_hybrid_quickstart_pipeline(
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "field": "body",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:

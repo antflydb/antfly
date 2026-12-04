@@ -125,25 +125,26 @@ class Server:
                 command[command.index(flag) + 1] = str(path)
             command += ["--id", "2"]
         if self.root.name == "ha-primary":
+            prefix = "--ha-" if self.released_writer else "--hot-standby-"
             command.extend(
                 [
-                    "--ha-primary-log",
+                    f"{prefix}primary-log",
                     str(self.root / "ha-primary.wal"),
-                    "--ha-primary-slots",
+                    f"{prefix}primary-slots",
                     str(self.root / "ha-slots"),
-                    "--ha-primary-node-id",
+                    f"{prefix}primary-node-id",
                     "upgrade-primary",
                     "--admin-token-env",
                     "ANTFLY_UPGRADE_QUALIFICATION_TOKEN",
-                    "--ha-fence-wal",
+                    f"{prefix}fence-wal",
                     str(self.root / "ha-fence.wal"),
-                    "--ha-seed-capture-root",
+                    f"{prefix}seed-capture-root",
                     str(self.root / "captures"),
-                    "--ha-cluster-id",
+                    f"{prefix}cluster-id",
                     "847",
-                    "--ha-timeline-id",
+                    f"{prefix}timeline-id",
                     "1",
-                    "--ha-epoch",
+                    f"{prefix}epoch",
                     "1",
                 ]
             )
@@ -505,7 +506,7 @@ def seed(binary, release, evidence):
 def seed_ha(binary, release, evidence):
     root = evidence / "ha-primary"
     assert not root.exists(), f"HA fixture already exists: {root}"
-    with Server(binary, root, "released-ha-create") as server:
+    with Server(binary, root, "released-ha-create", released_writer=True) as server:
         server.request("POST", "/tables/upgrade", {"schema": SCHEMA})
         server.batch({"a": document("zebrafish replicated", [1, 0, 0])})
         verify(server, vectors=False)
@@ -523,7 +524,7 @@ def seed_ha(binary, release, evidence):
             },
         )
         (evidence / "ha-capture.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    with Server(binary, root, "released-ha-control") as server:
+    with Server(binary, root, "released-ha-control", released_writer=True) as server:
         verify(server, vectors=False)
     print(
         f"{release}: released HA WAL/capture and same-binary control passed", flush=True
@@ -650,7 +651,10 @@ def qualify_schema(
         )
 
 
-def ha_cli(binary, evidence, command, primary=False, state="ha-standby"):
+def ha_cli(
+    binary, evidence, command, primary=False, state="ha-standby", *, released=False
+):
+    prefix = "--ha-" if released else "--"
     options = [
         "--standby-log",
         str(evidence / f"{state}.wal"),
@@ -658,11 +662,11 @@ def ha_cli(binary, evidence, command, primary=False, state="ha-standby"):
         str(evidence / f"{state}-progress.wal"),
         "--standby-node-id",
         "upgrade-standby",
-        "--ha-cluster-id",
+        f"{prefix}cluster-id",
         "847",
-        "--ha-timeline-id",
+        f"{prefix}timeline-id",
         "1",
-        "--ha-epoch",
+        f"{prefix}epoch",
         "1",
     ]
     if primary:
@@ -675,7 +679,7 @@ def ha_cli(binary, evidence, command, primary=False, state="ha-standby"):
             "upgrade-primary",
         ]
     result = subprocess.run(
-        [str(binary), "ha", *options, *command],
+        [str(binary), "ha" if released else "standby", *options, *command],
         check=False,
         capture_output=True,
         text=True,
@@ -707,20 +711,22 @@ def qualify_ha_activation(binary, old_binary, evidence, capture):
         *binding,
     ]
     identity = [
-        "--ha-cluster-id",
+        "--cluster-id",
         "847",
-        "--ha-timeline-id",
+        "--timeline-id",
         "1",
-        "--ha-epoch",
+        "--epoch",
         "1",
         "--minimum-checkpoint-lsn",
         str(capture["checkpoint_lsn"]),
     ]
     location = (run / "object-store").as_uri()
 
-    def artifact(executable, args):
+    def artifact(executable, args, *, released=False):
         result = subprocess.run(
-            [str(executable), "ha", "artifact", *args], capture_output=True, text=True
+            [str(executable), "ha" if released else "standby", "artifact", *args],
+            capture_output=True,
+            text=True,
         )
         with (evidence / "ha-artifact.log").open("a") as log:
             log.write(result.stdout + result.stderr)
@@ -741,6 +747,7 @@ def qualify_ha_activation(binary, old_binary, evidence, capture):
             "--capture-receipt",
             str(Path(capture["generation_root"]) / "COMPLETE.json"),
         ],
+        released=True,
     )
     artifact(
         binary,
@@ -789,7 +796,7 @@ def qualify_ha(binary, old_binary, release, evidence):
         capture["content_root"],
     ]
     if not (evidence / "ha-standby-progress.wal").exists():
-        ha_cli(old_binary, evidence, bootstrap)
+        ha_cli(old_binary, evidence, bootstrap, released=True)
     for _ in range(2):
         snapshot = ha_cli(binary, evidence, ["status", "standby"])["snapshot"]
         assert snapshot["applied_lsn"] >= capture["checkpoint_lsn"], snapshot

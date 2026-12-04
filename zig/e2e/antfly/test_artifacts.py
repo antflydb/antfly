@@ -49,16 +49,18 @@ def _table_artifact_path(table_name: str, artifact_name: str) -> str:
     return f"/tables/{table_name}/artifacts/{quote(artifact_name, safe='')}"
 
 
-def _query_hit_ids(result: dict) -> list[str]:
+def _query_source_ids(result: dict) -> list[str]:
     responses = result.get("responses", [])
     if not responses:
         return []
     hits = responses[0].get("hits", {}).get("hits", [])
-    return [hit.get("_id") for hit in hits]
+    return [
+        hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+    ]
 
 
-def _first_query_hit_id(result: dict) -> str | None:
-    ids = _query_hit_ids(result)
+def _first_query_source_id(result: dict) -> str | None:
+    ids = _query_source_ids(result)
     return ids[0] if ids else None
 
 
@@ -69,7 +71,7 @@ def _document_units_asset_enrichment() -> dict:
         "kind": "asset",
         "field": "url",
         "content_type": "application/json",
-        "producer_json": {
+        "producer": {
             "type": "document_extraction",
             "config": {
                 "source": {
@@ -148,9 +150,6 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     """Use the public enrichment UX to provision exactly one default text index."""
 
     asset_enrichment = _document_units_asset_enrichment()
-    asset_enrichment["producer_json"] = json.dumps(
-        asset_enrichment["producer_json"], separators=(",", ":")
-    )
     assert (
         api.put(
             f"{_table_artifact_path(table_name, DOCUMENT_UNITS_ARTIFACT)}/enrichment",
@@ -541,7 +540,7 @@ def test_pdf_region_recovery_after_reader_truncation(
     table = f"pdf_region_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
     artifact = _document_units_asset_enrichment()
-    artifact["producer_json"]["config"]["ocr"] = {
+    artifact["producer"]["config"]["ocr"] = {
         "mode": "always",
         "render": {"dpi": 150 if pages == 2 else 72},
         "reader": {
@@ -551,10 +550,7 @@ def test_pdf_region_recovery_after_reader_truncation(
         },
     }
     if server.recovery_model:
-        artifact["producer_json"]["config"]["ocr"]["recovery_model"] = (
-            server.recovery_model
-        )
-    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+        artifact["producer"]["config"]["ocr"]["recovery_model"] = server.recovery_model
     if limit is not None:
         artifact["execution"] = {"max_ocr_recovery_regions": limit}
     stateful_api.put(
@@ -679,7 +675,7 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
 
     table_name = f"document_pdf_ocr_{time.time_ns()}"
     asset_enrichment = _document_units_asset_enrichment()
-    extraction_config = asset_enrichment["producer_json"]["config"]
+    extraction_config = asset_enrichment["producer"]["config"]
     extraction_config["ocr"] = {
         "mode": "always",
         "render": {"dpi": 150, "max_pixels": 4_000_000, "max_dimension": 2048},
@@ -689,7 +685,6 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
             "api_url": pdf_ocr_e2e_server.reader_api_url,
         },
     }
-    asset_enrichment["producer_json"] = json.dumps(asset_enrichment["producer_json"])
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
     assert (
@@ -829,7 +824,7 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
             "failed_pages": (debug_manifest or {}).get("ocr_failed_page_numbers"),
             "reader_png_requests": reader_stats["png_requests"],
             "reader_jpeg_requests": reader_stats["jpeg_requests"],
-            "producer_json": configured_asset.get("producer_json"),
+            "producer": configured_asset.get("producer"),
         }
         assert manifest is not None, json.dumps(debug, sort_keys=True)
         manifests[doc_key] = manifest
@@ -876,7 +871,7 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
                 response
                 if expected_ids.issubset(
                     set(
-                        _query_hit_ids(
+                        _query_source_ids(
                             response := stateful_api.query_table(
                                 table_name,
                                 {
@@ -933,7 +928,7 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
 
     table_name = f"document_pdf_auto_ocr_{time.time_ns()}"
     asset_enrichment = _document_units_asset_enrichment()
-    extraction_config = asset_enrichment["producer_json"]["config"]
+    extraction_config = asset_enrichment["producer"]["config"]
     extraction_config["ocr"] = {
         "mode": "auto",
         "render": {"dpi": 150, "max_pixels": 4_000_000, "max_dimension": 2048},
@@ -943,7 +938,6 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
             "api_url": pdf_ocr_e2e_server.reader_api_url,
         },
     }
-    asset_enrichment["producer_json"] = json.dumps(asset_enrichment["producer_json"])
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
     assert (
@@ -1049,7 +1043,7 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
             lambda term=term, expected_id=expected_id: (
                 response
                 if expected_id
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -1098,7 +1092,6 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
 
     stateful_api.post(path, {"num_shards": 1, "schema": schema(not migrate)})
     producer = _document_units_asset_enrichment()
-    producer["producer_json"] = json.dumps(producer["producer_json"])
     stateful_api.put(
         f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", producer
     )
@@ -1334,7 +1327,7 @@ def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
             "limit": 10,
         },
     )
-    assert set(parent_markers).issubset(_query_hit_ids(result)), {
+    assert set(parent_markers).issubset(_query_source_ids(result)), {
         "manifests": manifests,
         "result": result,
     }
@@ -1486,12 +1479,9 @@ def test_artifact_backed_embedding_table_provisions_atomically(
                             "kind": "asset",
                             "field": "url",
                             "content_type": "application/json",
-                            "producer_json": json.dumps(
-                                _document_units_index_config()["artifact"][
-                                    "producer_json"
-                                ],
-                                separators=(",", ":"),
-                            ),
+                            "producer": _document_units_index_config()["artifact"][
+                                "producer"
+                            ],
                         },
                         {
                             "name": "document_chunks_v1",
@@ -1597,7 +1587,7 @@ def test_artifact_backed_embedding_table_provisions_atomically(
             lambda: (
                 response
                 if doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -1666,7 +1656,7 @@ def test_artifact_backed_embedding_table_provisions_atomically(
             lambda: (
                 response
                 if doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -1736,13 +1726,10 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
                     "kind": "asset",
                     "field": "url",
                     "content_type": "application/json",
-                    "producer_json": json.dumps(
-                        {
-                            "type": "document_extraction",
-                            "config": {},
-                        },
-                        separators=(",", ":"),
-                    ),
+                    "producer": {
+                        "type": "document_extraction",
+                        "config": {},
+                    },
                 },
                 {
                     "name": "document_chunks_v1",
@@ -1802,7 +1789,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         text_observation["result"] = result
         if detail.get("status", {}).get("doc_count") != 1:
             return None
-        if doc_key not in _query_hit_ids(result):
+        if doc_key not in _query_source_ids(result):
             return None
         return {"detail": detail, "result": result}
 
@@ -1877,7 +1864,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
             lambda: (
                 result
                 if doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     result := stateful_api.query_table(
                         table_name,
                         {
@@ -1936,7 +1923,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
                 "kind": "embedding",
                 "field": "body",
                 "expected_dims": 3,
-                "producer_json": _semantic_embedding_producer(
+                "producer": _semantic_embedding_producer(
                     model="text-embedding-3-small",
                     endpoint=f"{openai_embedder}/v1",
                 ),
@@ -2009,7 +1996,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
                 "kind": "embedding",
                 "field": "body",
                 "expected_dims": 3,
-                "producer_json": _semantic_embedding_producer(
+                "producer": _semantic_embedding_producer(
                     model="different-model",
                     endpoint=f"{openai_embedder}/v1",
                 ),
@@ -2030,7 +2017,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             "kind": "embedding",
             "field": "body",
             "expected_dims": 3,
-            "producer_json": _semantic_embedding_producer(
+            "producer": _semantic_embedding_producer(
                 model="text-embedding-3-small",
                 endpoint=f"{openai_embedder}/v1",
             ),
@@ -2103,7 +2090,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
                     "limit": 5,
                 },
             )
-            assert doc_key in _query_hit_ids(response)
+            assert doc_key in _query_source_ids(response)
 
     # Runtime batch counters reset when the owner is reopened. Prove the
     # durable producer output and both consumers' publication instead.
@@ -2159,7 +2146,7 @@ def test_executable_embedding_artifact_producer_survives_restart(
             # This legacy producer document is intentionally executable. Unlike
             # a v2 semantic identity, it does not require an embedding-index
             # owner to supply credentials and runtime configuration.
-            "producer_json": {
+            "producer": {
                 "provider": "openai",
                 "model": "text-embedding-3-small",
                 "url": openai_embedder,
@@ -2222,7 +2209,7 @@ def test_executable_embedding_artifact_producer_survives_restart(
                 "limit": 5,
             },
         )
-        return response if expected_key in _query_hit_ids(response) else None
+        return response if expected_key in _query_source_ids(response) else None
 
     assert (
         wait_until(
@@ -2296,9 +2283,7 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
                         "kind": "asset",
                         "field": "url",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(
-                            units["artifact"]["producer_json"], separators=(",", ":")
-                        ),
+                        "producer": units["artifact"]["producer"],
                     },
                     {
                         "name": "document_chunks_v1",
@@ -2519,7 +2504,7 @@ def test_artifact_chunk_embeddings_complete_background_publication(
             "field": "text",
             "source_artifact_name": "document_chunks_v1",
             "expected_dims": 3,
-            "producer_json": {
+            "producer": {
                 "provider": "openai",
                 "model": "text-embedding-3-small",
                 "url": openai_embedder,
@@ -2606,7 +2591,7 @@ def test_artifact_chunk_embeddings_complete_background_publication(
             "limit": expected_vectors,
         },
     )
-    assert set(_query_hit_ids(result)) == set(rows)
+    assert set(_query_source_ids(result)) == set(rows)
 
 
 def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
@@ -2623,18 +2608,16 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
                 "kind": "asset",
                 "field": "url",
                 "content_type": "application/json",
-                "producer_json": json.dumps(
-                    {
-                        "type": "document_extraction",
-                        "config": {
-                            "source": {
-                                "filename_field": "filename",
-                                "content_type_field": "mime_type",
-                                "version_field": "version",
-                            }
-                        },
-                    }
-                ),
+                "producer": {
+                    "type": "document_extraction",
+                    "config": {
+                        "source": {
+                            "filename_field": "filename",
+                            "content_type_field": "mime_type",
+                            "version_field": "version",
+                        }
+                    },
+                },
             },
         )
         == {}
@@ -2747,7 +2730,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
         lambda: (
             response
             if doc_key
-            in _query_hit_ids(
+            in _query_source_ids(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2770,7 +2753,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
         lambda: (
             response
             if doc_key
-            in _query_hit_ids(
+            in _query_source_ids(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2855,7 +2838,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
             response
             if (
                 doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -2865,7 +2848,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
                     )
                 )
                 and doc_key
-                not in _query_hit_ids(
+                not in _query_source_ids(
                     stateful_api.query_table(
                         table_name,
                         {
@@ -2894,7 +2877,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
     beta_semantic = wait_until(
         lambda: (
             response
-            if _first_query_hit_id(
+            if _first_query_source_id(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2967,7 +2950,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
         lambda: (
             response
             if "doc-b"
-            in _query_hit_ids(
+            in _query_source_ids(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2985,9 +2968,9 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
     assert alpha_semantic is not None, json.dumps(
         {
             "manifest": refreshed_manifest,
-            "beta_ids": _query_hit_ids(beta_semantic),
+            "beta_ids": _query_source_ids(beta_semantic),
             "index": final_index,
-            "alpha_full_text": _query_hit_ids(
+            "alpha_full_text": _query_source_ids(
                 stateful_api.query_table(
                     table_name,
                     {
