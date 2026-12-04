@@ -9397,7 +9397,7 @@ fn consumerTests() type {
             const graph_queries = [_]db_mod.types.NamedGraphQuery{.{
                 .name = "neighbors",
                 .query = .{
-                    .query_type = .neighbors,
+                    .query_type = .traverse,
                     .index_name = "graph_idx",
                     .start_nodes = .{ .keys = &.{"doc:a"} },
                     .metrics = &graph_metric_reads,
@@ -9909,7 +9909,7 @@ fn consumerTests() type {
             const graph_queries = [_]db_mod.types.NamedGraphQuery{.{
                 .name = "neighbors",
                 .query = .{
-                    .query_type = .neighbors,
+                    .query_type = .traverse,
                     .index_name = "graph_idx",
                     .start_nodes = .{ .keys = &.{"doc:a"} },
                     .metrics = &graph_metric_reads,
