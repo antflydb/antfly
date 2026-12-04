@@ -15256,9 +15256,16 @@ test "SQL relation lifetime terminal ordinary sessions release actual compiled o
         try std.testing.expectEqual(@as(usize, 1), held.closes);
         try std.testing.expect(held.outside_locks);
         try std.testing.expectEqual(@as(usize, 0), entry.active_users);
-        var retained = (try registry.getExecutionPlan(a, try registry.mutation(a, info.txn_id, info.version.owner))) orelse return error.TestExpectedCommitPlan;
+        // Recovery owns this sealed plan. The foreground execution API
+        // refuses an aborted transaction even while its durable proof exists.
+        var evidence = std.heap.ArenaAllocator.init(a);
+        defer evidence.deinit();
+        const persisted = (try durable.loadInto(evidence.allocator(), info.txn_id)) orelse return error.TestExpectedTerminal;
+        try std.testing.expectEqual(abort, persisted.terminal_abort);
+        var retained = try sessions.parseExecutionPlan(a, persisted.execution_plan orelse return error.TestExpectedCommitPlan);
         defer retained.deinit();
         try std.testing.expectEqualStrings("docs", retained.value[0].table_name);
+        if (abort) try std.testing.expectError(error.TransactionAlreadyAborted, registry.getExecutionPlan(a, try registry.mutation(a, info.txn_id, info.version.owner)));
         if (!abort) {
             var terminal = (try registry.getTerminalCommit(a, info.txn_id)) orelse return error.TestExpectedTerminal;
             defer terminal.deinit(a);
