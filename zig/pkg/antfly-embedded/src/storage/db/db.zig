@@ -38937,6 +38937,7 @@ pub const DB = struct {
             txn_id,
             participants,
             .{
+                .ordered_coordinator_ack = completion == null,
                 .writes = &.{marker},
                 .external_decision_owner = if (completion) |ack| ack.permit.decision_owner else null,
                 .replication_ack = if (completion) |ack| .{
