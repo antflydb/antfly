@@ -1602,7 +1602,14 @@ pub fn openFromManifest(allocator: std.mem.Allocator, manifest: manifest_mod.Mod
         .projector => {
             const store = try CompositeProjectorStore.initAbsolute(allocator, manifest.gguf_path.?, manifest.gguf_projector_path.?);
             if (store.hasGemma4AudioEncoder()) return store.tensorStore();
-            store.tensorStore().deinit();
+            // The vision pipeline opens its own projector. Transfer the
+            // already-parsed decoder mapping to the caller and keep clean
+            // projector pages available for the upcoming media request.
+            const primary = store.primary.tensorStore();
+            store.projector.preserveFileCacheOnDeinitImpl();
+            store.projector.deinitSelf();
+            allocator.destroy(store);
+            return primary;
         },
     }
     return switch (manifest.nativeWeightArtifactKind() orelse return error.NoTensorStoreFound) {
