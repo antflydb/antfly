@@ -2,7 +2,7 @@
 
 The v0.4 server accepts directories and backups from released v0.3.x servers. A v0.2 deployment first needs to complete the upgrade with a v0.3.x binary. See the [v0.3 upgrade instructions](https://github.com/antflydb/antfly/blob/v0.3.8/docs/reference/v02-server-upgrade.md).
 
-Before upgrading, take a backup and retain a stopped copy of the data, replica catalogs, standby state and snapshot roots. Migrate public request writers, query result consumers and the Colony operator while the servers still run v0.3.x. The upgrade reuses storage format 2. To roll back, restore the pre-upgrade copy with its original server. See the [v0.4 migration guide](../design/v04-public-contract.md).
+Before upgrading, take a backup and retain a stopped copy of the data, replica catalogs, standby state and snapshot roots. Migrate public request writers and query result consumers while the servers still run v0.3.x. The upgrade reuses storage format 2. To roll back, restore the pre-upgrade copy with its original server. See the [v0.4 migration guide](../design/v04-public-contract.md).
 
 ## Release qualification
 
