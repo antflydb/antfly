@@ -48312,23 +48312,25 @@ test "api http server serves public transaction commit route" {
     try std.testing.expect(conflict.participant == null);
 }
 
+const TransactionConflictFixtureSource = struct {
+    tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs" }},
+    fn iface(self: *@This()) StatusSource {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .status = status,
+                .system_catalog = SessionMaintenanceFixtureCatalog(@This()).call,
+            },
+        };
+    }
+
+    fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+        return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+    }
+};
+
 test "api http server surfaces structured participant diagnostics for unavailable transaction commits" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48396,7 +48398,7 @@ test "api http server surfaces structured participant diagnostics for unavailabl
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(std.testing.allocator, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48432,21 +48434,6 @@ test "api http server surfaces structured participant diagnostics for unavailabl
 
 test "api http server surfaces structured decision conflicts for transaction commits" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48506,7 +48493,7 @@ test "api http server surfaces structured decision conflicts for transaction com
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48540,21 +48527,6 @@ test "api http server surfaces structured decision conflicts for transaction com
 
 test "api http server surfaces structured doc identity conflicts for transaction commits" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48614,7 +48586,7 @@ test "api http server surfaces structured doc identity conflicts for transaction
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48650,21 +48622,6 @@ test "api http server surfaces structured doc identity conflicts for transaction
 
 test "api http server surfaces structured torn-state conflicts when txn record is missing" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48724,7 +48681,7 @@ test "api http server surfaces structured torn-state conflicts when txn record i
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48757,21 +48714,6 @@ test "api http server surfaces structured torn-state conflicts when txn record i
 
 test "api http server surfaces structured torn-state conflicts when txn record is corrupted" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48831,7 +48773,7 @@ test "api http server surfaces structured torn-state conflicts when txn record i
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
