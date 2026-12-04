@@ -36330,7 +36330,7 @@ fn implementationTests() type {
                     .freshness = .published,
                 }};
                 const published_graph_query = graph_query_mod.GraphQuery{
-                    .query_type = .neighbors,
+                    .query_type = .traverse,
                     .index_name = "graph_idx",
                     .start_nodes = .{ .keys = &.{ "doc:a", "doc:n" } },
                     .params = .{ .edge_types = &.{"cites"}, .direction = .out, .max_results = 8 },
@@ -37156,7 +37156,7 @@ fn implementationTests() type {
                 .{ .name = "hits_hub", .freshness = .published },
             };
             const traversal_query = graph_query_mod.GraphQuery{
-                .query_type = .neighbors,
+                .query_type = .traverse,
                 .index_name = "graph_idx",
                 .start_nodes = .{ .keys = &.{ "doc:j:hub:0", "doc:k:hub:0", "doc:l:hub:0", "doc:m:hub:0", "doc:n:hub:0", "doc:o:hub:0", "doc:p:hub:0", "doc:q:hub:0" } },
                 .params = .{ .edge_types = &.{"cites"}, .direction = .out, .max_results = 16 },
