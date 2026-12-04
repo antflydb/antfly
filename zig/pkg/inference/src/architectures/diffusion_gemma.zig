@@ -328,6 +328,14 @@ pub const DecoderAttentionWeights = struct {
     /// Positions start at the absolute encoder length, including when a
     /// sliding cache retains fewer prefix rows than the encoder consumed.
     pub fn forward(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, hidden: CT, prefix: ?LayerKv, position_offset: usize) !CT {
+        const query = try self.projectQuery(cb, hidden, position_offset);
+        defer cb.free(query);
+        const canvas = try self.projectKv(cb, hidden, position_offset);
+        defer canvas.deinit(cb);
+        return decoderAttentionProjected(cb, query, prefix, canvas, self.output);
+    }
+
+    fn projectQuery(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, hidden: CT, position_offset: usize) !CT {
         const shape = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
         if (shape[0] <= 0 or shape[1] != self.hidden_size) return error.InvalidShape;
         const rows: usize = @intCast(shape[0]);
@@ -335,11 +343,7 @@ pub const DecoderAttentionWeights = struct {
         defer cb.free(q_raw);
         const q_rot = try self.normalizedRotary(cb, q_raw, self.q_norm, rows, self.heads, position_offset);
         defer cb.free(q_rot);
-        const query = try headMajor(cb, q_rot, rows, self.heads, self.dim);
-        defer cb.free(query);
-        const canvas = try self.projectKv(cb, hidden, position_offset);
-        defer canvas.deinit(cb);
-        return decoderAttentionProjected(cb, query, prefix, canvas, self.output);
+        return headMajor(cb, q_rot, rows, self.heads, self.dim);
     }
 
     /// Both encoder and decoder use the shared K/V matrices and key rotary layout.
@@ -377,17 +381,43 @@ pub const EncoderLayerCache = struct {
     }
 
     pub fn append(self: *EncoderLayerCache, cb: *const ops.ComputeBackend, weights: DecoderAttentionWeights, encoder_hidden: CT) !void {
-        var next = try weights.projectKv(cb, encoder_hidden, self.positions);
+        const rows = (try cb.tensorShapeFixed(2, encoder_hidden)) orelse return error.InvalidShape;
+        const current = try weights.projectKv(cb, encoder_hidden, self.positions);
+        const joined = try self.joinOwned(cb, current);
+        try self.retainJoined(cb, weights.sliding_window, joined, @intCast(rows[0]));
+    }
+
+    /// Causal text prefill and finalized text blocks share the encoder weights.
+    /// Commit KV only after the output projection succeeds.
+    pub fn forwardText(self: *EncoderLayerCache, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, weights: DecoderAttentionWeights, hidden: CT) !CT {
+        const rows = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
+        const query = try weights.projectQuery(cb, hidden, self.positions);
+        defer cb.free(query);
+        const current = try weights.projectKv(cb, hidden, self.positions);
+        const joined = try self.joinOwned(cb, current);
+        const result = result: {
+            errdefer joined.deinit(cb);
+            const mixed = try attendJoined(cb, query, joined.key, joined.value, .{ .allocator = allocator, .window = weights.sliding_window });
+            defer cb.free(mixed);
+            break :result try projectAttentionOutput(cb, query, mixed, weights.output);
+        };
+        errdefer cb.free(result);
+        try self.retainJoined(cb, weights.sliding_window, joined, @intCast(rows[0]));
+        return result;
+    }
+
+    fn joinOwned(self: *const EncoderLayerCache, cb: *const ops.ComputeBackend, current: LayerKv) !LayerKv {
+        const prior = self.prefix orelse return current;
+        defer current.deinit(cb);
+        return prior.joined(cb, current);
+    }
+
+    fn retainJoined(self: *EncoderLayerCache, cb: *const ops.ComputeBackend, window: u32, joined: LayerKv, added_rows: usize) !void {
+        var next = joined;
         errdefer next.deinit(cb);
-        const projected = try next.shape(cb);
-        const positions = try std.math.add(usize, self.positions, @intCast(projected[1]));
-        if (self.prefix) |prior| {
-            const joined = try prior.joined(cb, next);
-            next.deinit(cb);
-            next = joined;
-        }
-        if (weights.sliding_window != 0) {
-            const keep: i64 = weights.sliding_window - 1;
+        const positions = try std.math.add(usize, self.positions, added_rows);
+        if (window != 0) {
+            const keep: i64 = window - 1;
             if (keep == 0) return error.InvalidCheckpoint;
             if ((try next.shape(cb))[1] > keep) {
                 const trimmed = try next.suffix(cb, keep);
@@ -414,27 +444,59 @@ pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?Layer
     const current = try canvas.shape(cb);
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     if (q[1] != current[1]) return error.InvalidShape;
-    const cached = prefix orelse return attendJoined(cb, query, canvas.key, canvas.value);
+    const cached = prefix orelse return attendJoined(cb, query, canvas.key, canvas.value, null);
     const operands = try cached.joined(cb, canvas);
     defer operands.deinit(cb);
-    return attendJoined(cb, query, operands.key, operands.value);
+    return attendJoined(cb, query, operands.key, operands.value, null);
 }
 
 /// Return token-major hidden states ready for the decoder's post-attention norm.
 pub fn decoderAttentionProjected(cb: *const ops.ComputeBackend, query: CT, prefix: ?LayerKv, canvas: LayerKv, output_weight: CT) !CT {
+    const mixed = try decoderAttention(cb, query, prefix, canvas);
+    defer cb.free(mixed);
+    return projectAttentionOutput(cb, query, mixed, output_weight);
+}
+
+fn projectAttentionOutput(cb: *const ops.ComputeBackend, query: CT, mixed: CT, output_weight: CT) !CT {
     const query_shape = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const weight_shape = (try cb.tensorShapeFixed(2, output_weight)) orelse return error.InvalidShape;
     if (query_shape[0] <= 0 or query_shape[1] <= 0 or query_shape[2] <= 0 or weight_shape[0] <= 0) return error.InvalidShape;
     const width = try std.math.mul(i64, query_shape[0], query_shape[2]);
     if (width != weight_shape[1]) return error.InvalidShape;
-    const mixed = try decoderAttention(cb, query, prefix, canvas);
-    defer cb.free(mixed);
     const flat = try cb.primReshape(mixed, &.{ query_shape[1], width });
     defer cb.free(flat);
     return cb.linearNoBias(flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0]));
 }
 
-fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT) !CT {
+const CausalTextMask = struct {
+    allocator: std.mem.Allocator,
+    window: u32,
+
+    fn apply(self: CausalTextMask, cb: *const ops.ComputeBackend, scores: CT, heads: i64, rows: i64, keys: i64) !CT {
+        const shape = [_]i64{ heads, rows, keys };
+        const bias = try self.allocator.alloc(f32, @intCast(try std.math.mul(i64, rows, keys)));
+        defer self.allocator.free(bias);
+        for (0..@intCast(rows)) |r| {
+            const end = @as(usize, @intCast(keys - rows)) + r + 1;
+            const start = if (self.window == 0) 0 else end -| self.window;
+            const row = bias[r * @as(usize, @intCast(keys)) ..][0..@intCast(keys)];
+            @memset(row[0..start], -std.math.inf(f32));
+            @memset(row[start..end], 0);
+            @memset(row[end..], -std.math.inf(f32));
+        }
+        const mask = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(bias, &.{ @intCast(rows), @intCast(keys) }));
+        defer cb.free(mask);
+        const expanded = try cb.primBroadcastInDim(mask, &shape, &.{ 1, 2 }, shape[1..]);
+        defer cb.free(expanded);
+        const view = try cb.primReshape(scores, &shape);
+        defer cb.free(view);
+        const masked = try cb.add(view, expanded);
+        defer cb.free(masked);
+        return cb.primReshape(masked, &(try cb.tensorShapeFixed(3, scores)).?);
+    }
+};
+
+fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
     const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
@@ -450,7 +512,9 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT) !C
     // DiffusionGemma sets the QK scale to one for both attention types.
     const scores = try cb.primDotGeneral(grouped, key, &grouped_shape, &k, &.{2}, &.{2}, &.{0}, &.{0});
     defer cb.free(scores);
-    const weights = try cb.primSoftmax(scores, key_count);
+    const masked = if (causal) |mask| try mask.apply(cb, scores, q[0], q[1], k[1]) else scores;
+    defer if (causal != null) cb.free(masked);
+    const weights = try cb.primSoftmax(masked, key_count);
     defer cb.free(weights);
     const weights_shape = [_]i64{ k[0], group_rows, k[1] };
     const mixed = try cb.primDotGeneral(weights, value, &weights_shape, &v, &.{2}, &.{1}, &.{0}, &.{0});
@@ -607,8 +671,22 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
                 defer cb.free(rest);
                 var cache = EncoderLayerCache{};
                 defer cache.deinit(cb);
-                try cache.append(cb, weights, first);
-                try cache.append(cb, weights, rest);
+                const first_out = try cache.forwardText(cb, allocator, weights, first);
+                defer cb.free(first_out);
+                const rest_out = try cache.forwardText(cb, allocator, weights, rest);
+                defer cb.free(rest_out);
+                if (env.getenv("ANTFLY_DIFFUSIONGEMMA_ENCODER_ATTENTION_FIXTURE")) |encoder_path| {
+                    var encoder_reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, encoder_path);
+                    defer encoder_reader.deinit();
+                    const chunked = try cb.primConcatPrim(first_out, rest_out, 0, &.{ 5, dims[1] }, &.{ dims[0] - 5, dims[1] });
+                    defer cb.free(chunked);
+                    try compareAttentionOutput(cb, chunked, &encoder_reader, "attention", 0.02);
+                    var whole = EncoderLayerCache{};
+                    defer whole.deinit(cb);
+                    const complete = try whole.forwardText(cb, allocator, weights, encoder_hidden);
+                    defer cb.free(complete);
+                    try compareAttentionOutput(cb, complete, &encoder_reader, "attention", 0.02);
+                }
                 try std.testing.expectEqual(@as(usize, @intCast(prefix_rows)), cache.positions);
                 const prefix = cache.prefix.?;
                 inline for (.{ prefix.key, prefix.value }, .{ pk, pv }, .{ "prefix key", "prefix value" }) |actual, reference, label| {

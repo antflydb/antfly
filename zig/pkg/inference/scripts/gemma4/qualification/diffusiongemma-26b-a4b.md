@@ -97,3 +97,9 @@ The native router now applies those BF16 boundaries on both devices, including t
 | Decoder 5, full | 0.000060 | 0.000111 | 223 / 256 |
 
 Both GPUs passed the cutoff check on all 534 rows and all 4,272 reference expert memberships. Each difference in this fixed-index selection involved a tie at the eighth score. Equal logits can lead to different routed expert outputs depending on which tied expert is evaluated. These measurements cover the checkpoint router projection and scores. The routed expert matrices and complete refinement output still need native qualification.
+
+### Causal text encoder attention on CUDA and Metal
+
+The text encoder projects normalized prompt activations through the checkpoint's shared attention weights at absolute positions. Within each chunk, a query can see the retained prefix and earlier rows including itself. The sliding layer also clips visibility to its window. The cache publishes its new rows after successful output projection. The current implementation materializes attention scores and a causal bias for the chunk.
+
+On the 11-token text fixture, the native output after the attention output projection was compared with the Transformers encoder attention hook. Running all 11 rows together and splitting them into chunks of 5 and 6 gave the same relative L2 error to six decimal places. Layer 0 (sliding) measured 0.005460 and layer 5 (full) measured 0.003863 on both Glowworm CUDA and local Metal. The following decoder refinement still passed its native-prefix projection check on each backend. To reproduce, supply the corresponding encoder-side layer output capture as `ANTFLY_DIFFUSIONGEMMA_ENCODER_ATTENTION_FIXTURE` alongside the existing projection, QKV and attention fixtures. This check covers text at two sampled layers. Image/video visibility, complete layer execution and two-block CLI generation remain open.
