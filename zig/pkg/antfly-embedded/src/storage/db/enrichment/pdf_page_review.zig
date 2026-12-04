@@ -42,10 +42,10 @@ pub fn pending(a: Allocator, raw: []const u8, artifact: []const u8, generation: 
         if (generation == r.generation and std.mem.eql(u8, artifact, r.artifact)) {
             if (r.page == 0 or r.pdf_sha256.len != 64 or r.source_fingerprint.len == 0 or r.reviewer.len == 0 or r.reviewer.len > 256 or r.fragments.len > 256) return error.InvalidDocumentExtractionConfig;
             var total: usize = 0;
-            for (r.fragments) |fragment| {
+            for (r.fragments, 0..) |fragment, i| {
                 if (std.mem.trim(u8, fragment.text, " \t").len == 0) return error.InvalidDocumentExtractionConfig;
                 for (fragment.text) |byte| if (byte < 32) return error.InvalidDocumentExtractionConfig;
-                total += fragment.text.len + 1;
+                total += fragment.text.len + @intFromBool(i != 0);
                 if (total > 65536) return error.InvalidDocumentExtractionConfig;
                 for (fragment.bbox) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return error.InvalidDocumentExtractionConfig;
                 if (fragment.bbox[0] >= fragment.bbox[2] or fragment.bbox[1] >= fragment.bbox[3]) return error.InvalidDocumentExtractionConfig;
