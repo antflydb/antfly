@@ -11089,15 +11089,19 @@ pub const NativeFile = struct {
                 const floor = if (incremental) @max(resume_sequence, redo.checkpoint_sequence) else redo.checkpoint_sequence;
                 const end = published.durable_offset;
                 const outcome = try replayIntoSharedOverlayFrom(self, io, redo.shared, start, end, floor, published.durable_sequence, self.activeCheckpoint().commit_sequence, guard);
-                if (outcome.stop_reason == .corrupt_record and outcome.valid_bytes < end) return error.NativeRedoLogCorrupt;
-                // However the scan stopped, the log and the adopted checkpoint
-                // (its fold boundary and its own unlogged commits) must reach
-                // the watermark before this view serves it or marks it applied.
+                // A peer can rotate or reclaim the old tail between sampling
+                // its watermark and reading the record bytes. Compare physical
+                // generations before diagnosing a missing or damaged record.
                 const covered = @max(redo.checkpoint_sequence, self.activeCheckpoint().commit_sequence);
-                if (@max(outcome.last_sequence orelse 0, covered) < published.durable_sequence) {
-                    attempts += 1;
-                    const again = mapped.readLogStateChecked() orelse return error.NativeRedoLogCorrupt;
-                    if (attempts < 3 and again.checkpoint_sequence > published.checkpoint_sequence) {
+                if ((outcome.stop_reason == .corrupt_record and outcome.valid_bytes < end) or
+                    @max(outcome.last_sequence orelse 0, covered) < published.durable_sequence)
+                {
+                    const again = mapped.readLogStateChecked() orelse return error.FileBusy;
+                    if (again.checkpoint_sequence > published.checkpoint_sequence or
+                        again.reset_generation != published.reset_generation or again.segment != published.segment)
+                    {
+                        attempts += 1;
+                        if (attempts >= 3) return error.FileBusy;
                         published = again;
                         continue :catch_up;
                     }

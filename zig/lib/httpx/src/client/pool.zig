@@ -65,8 +65,31 @@ fn ConnectionMixin(comptime Self: type) type {
     };
 }
 
-/// Pooled TCP connection.
+/// Shared physical socket capacity, including connecting sockets.
+pub const ConnectionSlots = struct {
+    io: Io,
+    generation: std.atomic.Value(u32) = .init(0),
+    limit: usize,
+    used: std.atomic.Value(usize) = .init(0),
+    pub fn acquire(self: *ConnectionSlots) bool {
+        var count = self.used.load(.acquire);
+        while (count < self.limit) {
+            if (self.used.cmpxchgWeak(count, count + 1, .acq_rel, .acquire)) |next| count = next else return true;
+        }
+        return false;
+    }
+    pub fn release(self: *ConnectionSlots) void {
+        std.debug.assert(self.used.fetchSub(1, .acq_rel) > 0);
+        self.notifyAvailable();
+    }
+    pub fn notifyAvailable(self: *ConnectionSlots) void {
+        _ = self.generation.fetchAdd(1, .release);
+        self.io.futexWake(u32, &self.generation.raw, 1);
+    }
+};
+
 pub const Connection = struct {
+    slots: ?*ConnectionSlots = null,
     socket: Socket,
     host: []const u8,
     port: u16,
@@ -130,6 +153,7 @@ pub const TlsPoolContext = struct {
 /// via `@fieldParentPtr`.  Moving the struct in memory would invalidate those
 /// pointers, so every entry lives at a stable heap address.
 pub const TlsConnection = struct {
+    slots: ?*ConnectionSlots = null,
     socket: Socket,
     session: TlsSession,
     host: []const u8,
@@ -268,12 +292,33 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
             };
         }
 
+        fn closeEntry(entry: *Entry) void {
+            entry.close();
+            if (entry.slots) |slots| slots.release();
+        }
+
+        pub fn evictOneIdle(self: *Self) bool {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var it = self.host_map.valueIterator();
+            while (it.next()) |list| {
+                for (list.items) |entry| {
+                    if (!entry.in_use) {
+                        self.evictLocked(entry);
+                        self.notifyAvailability();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         /// Releases all pool resources.
         pub fn deinit(self: *Self) void {
             var it = self.host_map.iterator();
             while (it.next()) |map_entry| {
                 for (map_entry.value_ptr.items) |entry| {
-                    entry.close();
+                    closeEntry(entry);
                     self.allocator.free(entry.host);
                     self.allocator.destroy(entry);
                 }
@@ -300,6 +345,10 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
         /// The returned pointer is heap-allocated and marked in-use.
         /// Callers must call `releaseConnection` or `evictConnection` when done.
         pub fn getConnection(self: *Self, host: []const u8, port: u16) !*Entry {
+            return self.getConnectionWithSlots(host, port, null);
+        }
+
+        pub fn getConnectionWithSlots(self: *Self, host: []const u8, port: u16, slots: ?*ConnectionSlots) !*Entry {
             var key_buf: [280]u8 = undefined;
             const key = formatHostKey(&key_buf, host, port) orelse return error.InvalidUri;
 
@@ -328,7 +377,7 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
                         // Evict stale/broken connections inline so they don't
                         // count against max_per_host.
                         if (entry.shouldEvict(self.config.idle_timeout_ms, self.config.max_requests_per_connection, now)) {
-                            entry.close();
+                            closeEntry(entry);
                             self.allocator.free(entry.host);
                             self.allocator.destroy(entry);
                             _ = list.swapRemove(i);
@@ -340,8 +389,10 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
                 }
                 const opened = if (self.host_map.get(key)) |list| list.items.len else 0;
                 if (opened + (self.connecting.get(key) orelse 0) >= self.config.max_per_host) return PoolError.PoolExhaustedForHost;
-                if (self.total_count + self.connecting_count >= self.config.max_connections) return PoolError.PoolExhausted;
+                if (self.total_count + self.connecting_count >= self.config.max_connections) return if (slots != null) error.GlobalPoolExhausted else PoolError.PoolExhausted;
 
+                if (slots) |shared| if (!shared.acquire()) return error.GlobalPoolExhausted;
+                errdefer if (slots) |shared| shared.release();
                 const pending = try self.connecting.getOrPut(self.allocator, key);
                 if (!pending.found_existing) {
                     pending.key_ptr.* = self.allocator.dupe(u8, key) catch |err| {
@@ -362,9 +413,13 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
             self.connecting_count -= 1;
             if (pending.* == 0) self.allocator.free(self.connecting.fetchRemove(key).?.key);
             errdefer self.notifyAvailability();
-            const entry = try result;
+            const entry = result catch |err| {
+                if (slots) |shared| shared.release();
+                return err;
+            };
+            entry.slots = slots;
             errdefer {
-                entry.close();
+                closeEntry(entry);
                 self.allocator.free(entry.host);
                 self.allocator.destroy(entry);
             }
@@ -397,6 +452,7 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
             defer self.mutex.unlock(self.io);
             const now = milliTimestamp(self.io);
             entry.release(now);
+            if (entry.slots) |slots| slots.notifyAvailable();
             self.active_count -|= 1;
             // Opportunistic cleanup on release.
             if (now - self.last_cleanup > self.config.health_check_interval_ms) {
@@ -409,19 +465,22 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
         /// Use this when a network error occurs instead of releasing.
         pub fn evictConnection(self: *Self, entry: *Entry) void {
             defer self.notifyAvailability();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.evictLocked(entry);
+        }
+
+        fn evictLocked(self: *Self, entry: *Entry) void {
             var key_buf: [280]u8 = undefined;
             const key = formatHostKey(&key_buf, entry.host, entry.port) orelse {
                 // Fallback: can't format key, just free the entry.
                 if (entry.in_use) self.active_count -|= 1;
                 self.total_count -|= 1;
-                entry.close();
+                closeEntry(entry);
                 self.allocator.free(entry.host);
                 self.allocator.destroy(entry);
                 return;
             };
-
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
 
             if (self.host_map.getPtr(key)) |list| {
                 for (list.items, 0..) |c, i| {
@@ -443,7 +502,7 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
             if (entry.in_use) self.active_count -|= 1;
             self.total_count -|= 1;
 
-            entry.close();
+            closeEntry(entry);
             self.allocator.free(entry.host);
             self.allocator.destroy(entry);
         }
@@ -469,7 +528,7 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
                 while (i < list.items.len) {
                     const entry = list.items[i];
                     if (entry.shouldEvict(self.config.idle_timeout_ms, self.config.max_requests_per_connection, now)) {
-                        entry.close();
+                        closeEntry(entry);
                         self.allocator.free(entry.host);
                         self.allocator.destroy(entry);
                         _ = list.swapRemove(i);
@@ -721,6 +780,7 @@ const PoolTestContext = struct {
     calls: std.atomic.Value(usize) = .init(0),
 };
 const PoolTestEntry = struct {
+    slots: ?*ConnectionSlots = null,
     last_used: i64 = 0,
     host: []const u8,
     port: u16,

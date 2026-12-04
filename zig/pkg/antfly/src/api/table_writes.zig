@@ -22848,12 +22848,47 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, begin_timestamp, tables, sync_level, attempt, cancellation);
+    }
+
+    /// A validation session plans against its private restore catalog. Physical
+    /// participants use the live owner's admissions, caches and storage leases.
+    pub const RestoreValidationWriter = struct {
+        owner: *ProvisionedTableWriteSource,
+        catalog: table_catalog.CatalogSource,
+
+        pub fn source(self: *@This()) TableWriteSource {
+            return .{ .ptr = self, .vtable = &.{ .batch = unsupportedBatch, .commit_batch_with_cancellation = commit } };
+        }
+
+        fn unsupportedBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.UnsupportedOperation;
+        }
+
+        fn commit(ptr: *anyopaque, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?distributed_txn.CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const io = if (self.owner.backend_runtime) |runtime| runtime.io() else null;
+            return self.owner.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, cancellation);
+        }
+    };
+
+    fn commitTransactionInCatalog(
+        self: *ProvisionedTableWriteSource,
+        catalog: table_catalog.CatalogSource,
+        alloc: std.mem.Allocator,
+        txn_id: db_mod.types.TxnId,
+        begin_timestamp: u64,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        attempt: CommitAttempt,
+        cancellation: db_mod.types.CancellationToken,
+    ) !?distributed_txn.CommitOutcome {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         var worker_impl = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
         const commit_version = try distributed_txn.commitVersion(begin_timestamp);
         return try distributed_txn.executeMultiTableCommitWithOptions(
             alloc,
-            self.catalog,
+            catalog,
             worker_impl.worker(),
             txn_id,
             begin_timestamp,

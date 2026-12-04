@@ -272,7 +272,8 @@ const State = struct {
 };
 
 pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
-    if (config.max_session_bytes == 0 or config.max_retained_bytes == 0 or config.max_connections == 0 or config.max_transactions == 0 or config.transaction_wait_timeout_ms == 0 or config.limits.frame_bytes < 8 or
+    const control_bytes = @min(64 << 10, config.limits.connection_bytes / 8);
+    if (config.max_session_bytes <= fixed_session_bytes + control_bytes or config.max_retained_bytes == 0 or config.max_connections == 0 or config.max_transactions == 0 or config.transaction_wait_timeout_ms == 0 or config.limits.frame_bytes < 8 or
         config.limits.frame_bytes > std.math.maxInt(i32) or
         config.limits.parameters > std.math.maxInt(i16) or config.limits.columns > std.math.maxInt(i16) or
         config.limits.connection_bytes < config.limits.frame_bytes or
@@ -298,7 +299,7 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         .listener = listener,
         .memory = .{ .limit = config.max_session_bytes },
         .retained = .{ .limit = @min(config.max_retained_bytes, config.max_session_bytes) },
-        .control_bytes = @min(64 << 10, config.limits.connection_bytes / 8),
+        .control_bytes = control_bytes,
         .pool = .{
             .capacity = capacity,
             .max_waiters = config.max_transaction_waiters,

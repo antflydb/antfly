@@ -699,6 +699,11 @@ pub const Reader = struct {
     fn size(raw: *anyopaque, path: []const u8) !u64 {
         return (try from(raw).file(path)).bytes;
     }
+    fn syncContents(raw: *anyopaque, path: []const u8) !void {
+        // Publication durably stored the content-addressed chunks before the
+        // manifest. A file resolved from this immutable cut has no dirty tail.
+        _ = try from(raw).file(path);
+    }
     fn create(raw: *anyopaque, _: []const u8) !void {
         try from(raw).check();
         return error.ReadOnly;
@@ -737,7 +742,7 @@ pub const Reader = struct {
         if (relative.len != 0 and !validPath(relative)) return error.FileNotFound;
         return native_directory.names(a, self.root, self.store, relative, dirs, self.cancellation, self.cache);
     }
-    const vtable: Storage.VTable = .{ .list_file_names_alloc = list, .list_directory_names_alloc = directories, .create_dir_path = create, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .write_file_absolute = write, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = erase, .now_ns = now, .root_identity_alloc = identity };
+    const vtable: Storage.VTable = .{ .list_file_names_alloc = list, .list_directory_names_alloc = directories, .create_dir_path = create, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .sync_contents_absolute = syncContents, .write_file_absolute = write, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = erase, .now_ns = now, .root_identity_alloc = identity };
 };
 
 /// Restore a private mutable candidate through authenticated bounded reads.
@@ -1182,7 +1187,7 @@ pub const Overlay = struct {
         @import("antfly_platform").sync.lockYielding(&self.mutex);
         defer self.mutex.unlock();
         const source = try self.selected(path);
-        if (source.ptr != @as(*anyopaque, @ptrCast(&self.base))) try source.syncFileContentsAbsolute(path);
+        try source.syncFileContentsAbsolute(path);
     }
     fn syncParent(raw: *anyopaque, path: []const u8) !void {
         const self = from(raw);

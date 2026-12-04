@@ -1315,15 +1315,22 @@ def test_native_catalog_file_commit_read_and_restart(
                 assert [
                     hit["_source"]["amount"] for hit in mixed_restarted["hits"]["hits"]
                 ] == [2, 3, 100], mixed_restarted
-                status = call(
-                    "POST",
-                    "/tables/hn/lake/maintenance",
-                    {"action": "enrichment_status"},
-                )
-                assert (
-                    status["state"] == "ready"
-                    and status["wal_lsn"] == accepted["wal_lsn"]
-                ), status
+                # WAL acceptance can precede durable enrichment. Recovery may
+                # finish a job that was in flight when the process was killed.
+                deadline = time.monotonic() + 90
+                while True:
+                    status = call(
+                        "POST",
+                        "/tables/hn/lake/maintenance",
+                        {"action": "enrichment_status"},
+                    )
+                    if (
+                        status["state"] == "ready"
+                        and status["wal_lsn"] == accepted["wal_lsn"]
+                    ):
+                        break
+                    assert time.monotonic() < deadline, status
+                    time.sleep(0.25)
                 assert call("GET", "/sources/hackernews")["source_id"] == source_id
                 resumed = call("POST", "/query", saved_next_body)["responses"][0]
                 assert resumed["hits"]["hits"][0]["_source"]["amount"] == 4, resumed
@@ -1423,8 +1430,10 @@ def test_native_catalog_file_commit_read_and_restart(
                             },
                         },
                     )
-                assert wrong_incarnation.value.code == 409, (
-                    wrong_incarnation.value.read().decode()
+                conflict = wrong_incarnation.value.read()
+                assert wrong_incarnation.value.code == 409, conflict
+                assert (
+                    json.loads(conflict)["error"] == "read_receipt_generation_mismatch"
                 )
                 authority.block_native_data = False
             deadline = time.monotonic() + 180
@@ -1509,7 +1518,10 @@ def test_native_catalog_file_commit_read_and_restart(
                 assert recreated["source_id"] != source_id
                 with pytest.raises(HTTPError) as source_conflict:
                     call("POST", "/query", recreated_cursor)
-                assert source_conflict.value.code == 409
+                assert source_conflict.value.code == 409, (
+                    source_conflict.value.code,
+                    source_conflict.value.read(),
+                )
             changed = dict(batch, changes=[{"op": "delete", "row": {"amount": 1}}])
             with pytest.raises(HTTPError) as conflict:
                 call("POST", "/tables/hn/lake/changes", changed)

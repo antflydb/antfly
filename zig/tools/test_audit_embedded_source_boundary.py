@@ -107,7 +107,7 @@ class EmbeddedBoundaryTest(unittest.TestCase):
                 "storage/db/owned_keys.zig",
                 "storage/db/graph_field_plan.zig",
                 "storage/db/replay_vector_collectors.zig",
-                "storage/db/relational_read_session.zig",
+                "storage/db/relational/rows/read_session.zig",
                 "storage/db/read_projection.zig",
                 "storage/db/local_mutation.zig",
                 "storage/db/execution_resources.zig",

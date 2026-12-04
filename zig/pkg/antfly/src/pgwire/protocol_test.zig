@@ -139,6 +139,7 @@ const Mock = struct {
     namespace_checks: usize = 0,
     track_sql_connection_start: bool = false,
     sql_connection_starts: usize = 0,
+    sql_connection_start_delay_ms: u32 = 0,
     saw_distinct_owner_namespace: bool = false,
     expected_cursor_namespace: ?[]const u8 = null,
     setting_generation: u64 = 1,
@@ -202,8 +203,10 @@ const Mock = struct {
         if (self.guarded_select_stream) return .{ .context = self, .vtable = &guarded_source };
         return .{ .context = self, .vtable = &source_tables[@intFromBool(self.native_parameters)][@intFromBool(self.replication_enabled)] };
     }
-    fn startConnection(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, _: backend.Request) !void {
+    fn startConnection(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
+        if (self.sql_connection_start_delay_ms != 0) try request.io.sleep(.fromMilliseconds(self.sql_connection_start_delay_ms), .awake);
+        try request.check();
         self.sql_connection_starts += 1;
     }
     fn openReplication(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !backend.ReplicationSession {
@@ -3250,7 +3253,7 @@ fn sendQuery(stream: std.Io.net.Stream) !void {
 
 test "pgwire shared deadlines expire incomplete startups while an authenticated client stays usable" {
     const io = std.testing.io;
-    var mock: Mock = .{};
+    var mock: Mock = .{ .track_sql_connection_start = true, .sql_connection_start_delay_ms = 600 };
     var listener = try @import("server.zig").start(std.testing.allocator, .{
         .io = io,
         .backend = mock.source(),
@@ -3471,6 +3474,47 @@ test "pgwire retained saturation permits Close Sync and rollback and credits the
     try frame(&peer_writer.interface, 'S', "");
     try peer_writer.interface.flush();
     try expectPoolReady(&peer_reader.interface, 'I', null);
+}
+
+test "pgwire backend cancellation returns 57014 and keeps the same connection usable" {
+    const io = std.testing.io;
+    inline for (.{ error.Canceled, error.Cancelled }) |failure| {
+        var mock: Mock = .{};
+        var source = mock.source();
+        var vtable = source.vtable.*;
+        vtable.execute = struct {
+            fn execute(raw: *anyopaque, a: std.mem.Allocator, identity: backend.Identity, request: backend.Request) !backend.Result {
+                if (std.ascii.eqlIgnoreCase(request.statement, "SELECT wait")) {
+                    try request.check();
+                    return failure;
+                }
+                return Mock.execute(raw, a, identity, request);
+            }
+        }.execute;
+        source.vtable = &vtable;
+        var listener = try @import("server.zig").start(std.testing.allocator, .{
+            .io = io,
+            .backend = source,
+            .bind_port = 0,
+        });
+        defer listener.deinit();
+        const client = try listener.address().connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        var buf: [1024]u8 = undefined;
+        var reader = client.reader(io, &buf);
+        _ = try clientStartup(client, &reader.interface);
+        var writer = client.writer(io, &.{});
+        try frame(&writer.interface, 'Q', "BEGIN\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'T', null);
+        try sendQuery(client);
+        try expectPoolReady(&reader.interface, 'E', "57014");
+        try frame(&writer.interface, 'Q', "ROLLBACK\x00");
+        try frame(&writer.interface, 'Q', "SHOW statement_timeout\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+        try expectPoolReady(&reader.interface, 'I', null);
+    }
 }
 
 test "pgwire expiry joins a backend that translates task cancellation to a query error" {
@@ -5605,4 +5649,14 @@ test "pgwire logical walsender authenticates before CopyBoth and serializes feed
     const messages = try tags(a, output.written());
     defer a.free(messages);
     try std.testing.expect(std.mem.indexOf(u8, messages, "WcCZ") != null);
+}
+
+test "pgwire rejects a session budget too small for one authenticated connection" {
+    var mock: Mock = .{};
+    try std.testing.expectError(error.InvalidPgwireConfig, @import("server.zig").start(std.testing.allocator, .{
+        .io = std.testing.io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_session_bytes = 1,
+    }));
 }

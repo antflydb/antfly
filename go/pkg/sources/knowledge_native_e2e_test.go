@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -333,10 +334,16 @@ func TestNativeSourceKnowledgeAfterRestart(t *testing.T) {
 	p := &Publisher{Endpoint: endpoint}
 	verify := func(absent string) {
 		for _, b := range state.Bindings {
-			require.Eventually(t, func() bool {
+			require.EventuallyWithT(t, func(attempt *assert.CollectT) {
 				raw, err := QueryKnowledge(ctx, p, b, state.Request, "research")
-				return err == nil && strings.Contains(string(raw), "z-owner") && (absent == "" && strings.Contains(string(raw), "a-owner") || absent != "" && !strings.Contains(string(raw), absent))
-			}, 30*time.Second, 100*time.Millisecond)
+				require.NoError(attempt, err)
+				require.Contains(attempt, string(raw), "z-owner")
+				if absent == "" {
+					require.Contains(attempt, string(raw), "a-owner")
+				} else {
+					require.NotContains(attempt, string(raw), absent)
+				}
+			}, 30*time.Second, 100*time.Millisecond, "restored graph %s", b.Knowledge.Graphs[0].Index)
 		}
 	}
 	verify("")

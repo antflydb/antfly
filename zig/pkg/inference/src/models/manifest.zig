@@ -19,6 +19,7 @@
 // config.json, tokenizer_config.json, and optional model_manifest.json.
 
 const std = @import("std");
+pub const inkling2_architecture = "inkling2_loop";
 const Dir = std.Io.Dir;
 const bert = @import("bert.zig");
 const deberta = @import("deberta.zig");
@@ -28,7 +29,7 @@ const embedding_gemma2 = @import("embedding_gemma2.zig");
 const gliner_boundary = @import("gliner_boundary.zig");
 const gliner_qualification = @import("gliner_boundary_qualification.zig");
 const specialty_qualification = @import("gliner_specialty_qualification.zig");
-const boundary_bundle = @import("gliner_boundary_bundle.zig");
+const boundary_bundle = @import("gliner_boundary_receipt.zig");
 const compat = @import("../io/compat.zig");
 const c_file = @import("../util/c_file.zig");
 const gguf_format = @import("../gguf/format.zig");
@@ -813,8 +814,12 @@ pub const ModelManifest = struct {
     }
 
     pub fn verifyBoundarySidecar(self: *const ModelManifest, name: []const u8, bytes: []const u8) !void {
-        if (self.gliner_boundary_bundle) |receipt|
-            try boundary_bundle.verifyBytes(try boundary_bundle.pinFor(receipt.value.files, name), bytes, null);
+        if (self.gliner_boundary_bundle) |receipt| {
+            const pin = try boundary_bundle.pinFor(receipt.value.files, name);
+            if (bytes.len != pin.size_bytes or bytes.len > try boundary_bundle.fileLimit(name))
+                return error.GlinerBoundaryArtifactMismatch;
+            try boundary_bundle.Digest.of(bytes).verify(pin);
+        }
         if (self.gliner_architecture == .boundary) {
             const expected = if (std.mem.eql(u8, name, "config.json")) self.gliner_boundary_config_digest else if (std.mem.eql(u8, name, "encoder_config/config.json")) self.gliner_boundary_encoder_digest else if (std.mem.eql(u8, name, "tokenizer.json")) self.gliner_boundary_tokenizer_digest else if (std.mem.eql(u8, name, "tokenizer_config.json")) self.gliner_boundary_tokenizer_config_digest else return error.InvalidGlinerBoundaryBundle;
             if (expected) |digest| try boundary_bundle.Digest.of(bytes).verify(.{ .path = name, .size_bytes = digest.size_bytes, .sha256 = &digest.sha256 });
@@ -907,7 +912,7 @@ pub const ModelManifest = struct {
     }
 
     pub fn isInkling2(self: *const ModelManifest) bool {
-        return std.mem.eql(u8, self.config_model_arch, @import("../architectures/inkling2_checkpoint.zig").architecture);
+        return std.mem.eql(u8, self.config_model_arch, inkling2_architecture);
     }
 
     pub fn isQwen3VlGenerationSafetensorsBundle(self: *const ModelManifest) bool {
@@ -2663,7 +2668,7 @@ fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
     const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
-    if (std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
+    if (std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, inkling2_architecture)) {
         manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
     } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
         manifest.gguf_generator_gemma4 = true;
@@ -3052,7 +3057,7 @@ fn configDeclaresLaya(obj: std.json.ObjectMap) bool {
     if (model_type != .string or
         (!std.mem.eql(u8, model_type.string, "modernbert") and !std.mem.eql(u8, model_type.string, "modern_bert"))) return false;
     const raw = obj.get("laya") orelse return false;
-    _ = @import("laya.zig").Config.parse(raw) catch return false;
+    _ = @import("laya_config.zig").Config.parse(raw) catch return false;
     return true;
 }
 
@@ -3068,7 +3073,7 @@ test "decision architecture declaration requires a Laya ModernBERT config" {
 
 fn applyInklingContext(manifest: *ModelManifest, obj: std.json.ObjectMap) void {
     const architecture = obj.get("model_type") orelse return;
-    if (architecture != .string or !std.mem.eql(u8, architecture.string, @import("../architectures/inkling2_checkpoint.zig").architecture)) return;
+    if (architecture != .string or !std.mem.eql(u8, architecture.string, inkling2_architecture)) return;
     const text = obj.get("text_config") orelse return;
     if (text != .object) return;
     const value = text.object.get("model_max_length") orelse return;
@@ -4395,7 +4400,7 @@ fn parseDirectoryModelManifest(manifest: *ModelManifest, allocator: std.mem.Allo
 
 test "Inkling directory metadata repairs legacy managed pulls" {
     const a = std.testing.allocator;
-    const architecture = @import("../architectures/inkling2_checkpoint.zig").architecture;
+    const architecture = inkling2_architecture;
     var local: ModelManifest = .{ .allocator = a };
     defer local.deinit();
     const config = try std.json.Stringify.valueAlloc(a, .{

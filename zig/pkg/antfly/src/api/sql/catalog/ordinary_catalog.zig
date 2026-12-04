@@ -250,7 +250,15 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
     const command_fence = if (context.sql_command_fence) |fence| @as(?@import("../../../system_catalog/command_fence.zig").Fence, fence.*) else null;
-    const bytes = try server.source.systemCatalog(scratch, private, .{ .sql_catalog_prepare = .{ .request = request, .nonce = nonce, .command_fence = command_fence, .view = view, .relation = relation, .security_label = security_label } });
+    const bytes = server.source.systemCatalog(scratch, private, .{ .sql_catalog_prepare = .{ .request = request, .nonce = nonce, .command_fence = command_fence, .view = view, .relation = relation, .security_label = security_label } }) catch |err| {
+        // HA can allocate ordinary CREATE names atomically under its catalog
+        // lock. This RPC only prepared a command and has no durable effects.
+        if (err == error.UnsupportedSqlExecution and server.cfg.deployment_mode == .standalone and
+            command_fence == null and request.mutation.kind == .table and request.mutation.action == .create and
+            request.generated_constraint_names.len != 0 and request.column_sequences.len == 0 and request.creation_sources.len == 0)
+            return .{ .legacy = try server.source.systemCatalog(allocators.result, context, .{ .mutate = request }) };
+        return err;
+    };
     const command = if (security_label != null and std.mem.eql(u8, security_label.?.provider orelse "", "selinux")) kernel: {
         const signer = context.sql_selinux_ingress orelse return error.SecurityLabelProviderNotLoaded;
         const security = @import("../../../system_catalog/security_labels.zig");

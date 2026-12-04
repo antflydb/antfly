@@ -24,7 +24,7 @@ pub const Config = struct {
     /// Every other ModernBERT caller leaves them off, so its routes and
     /// numerics are unchanged.
     glide: GlideExecution = .{},
-    laya: ?@import("../models/laya.zig").Config = null,
+    laya: ?@import("../models/laya_config.zig").Config = null,
     vocab_size: u32 = 50368,
     hidden_size: u32 = 768,
     num_hidden_layers: u32 = 22,
@@ -97,7 +97,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     if (parsed.value != .object) return error.InvalidModernBertConfig;
     const obj = parsed.value.object;
     var config = Config{};
-    if (obj.get("laya")) |value| config.laya = try @import("../models/laya.zig").Config.parse(value);
+    if (obj.get("laya")) |value| config.laya = try @import("../models/laya_config.zig").Config.parse(value);
     if (obj.get("vocab_size")) |value| config.vocab_size = jsonU32(value) orelse return error.InvalidModernBertConfig;
     if (obj.get("hidden_size")) |value| config.hidden_size = jsonU32(value) orelse return error.InvalidModernBertConfig;
     if (obj.get("num_hidden_layers")) |value| config.num_hidden_layers = jsonU32(value) orelse return error.InvalidModernBertConfig;

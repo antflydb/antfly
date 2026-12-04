@@ -36,17 +36,16 @@ from test_artifacts import (
 )
 from test_grep_indexed import grep_binary
 
-review_tool = runpy.run_path(
-    str(
-        Path(__file__).resolve().parents[3]
-        / "examples/grepstein/review_ocr_fragments.py"
-    )
-)
-
 
 def test_reviewed_fragments_preserve_failed_page_and_source_revision(
     stateful_api, pdf_ocr_e2e_server, tmp_path
 ):
+    review_tool = runpy.run_path(
+        str(
+            Path(__file__).resolve().parents[3]
+            / "examples/grepstein/review_ocr_fragments.py"
+        )
+    )
     table = f"ocr_review_{time.time_ns()}"
     api, server = stateful_api, pdf_ocr_e2e_server
     api.create_table(table, num_shards=1)

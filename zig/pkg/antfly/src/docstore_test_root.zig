@@ -18,6 +18,7 @@ pub const antfly_sources = @import("source_owner_physical.zig");
 test {
     _ = @import("antfly_local_sources").storage_docstore;
     _ = @import("antfly_local_sources").storage_transactions;
+    _ = @import("antfly_local_sources").storage_source_admission;
 }
 
 /// Server fixtures retain this compilation root's source and type identity.

@@ -367,6 +367,11 @@ pub const Call = union(enum) {
                 if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
                 return result;
             },
+            .fk_initial_create_begin => |*plan| {
+                const prepared = plan.command_fence orelse return error.InvalidCatalogMutation;
+                if (!std.meta.eql(prepared, value)) return error.InvalidCatalogMutation;
+                return result;
+            },
             .setting_mutate => |*request| {
                 switch (request.*) {
                     inline .role_default, .database_default => |*change| {
@@ -934,6 +939,14 @@ test "SQL pgwire native completion mutations require administrative grant and mu
 test "SQL command fence catalog preparation cannot silently rebind a prepared native command" {
     const C = @import("catalog_mutations.zig");
     const fence: @import("command_fence.zig").Fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .database = 1, .principal = @splat(5), .standalone = false };
+    var initial: @import("../metadata/fk_generation_publication.zig").InitialCreatePlan = undefined;
+    initial.command_fence = null;
+    try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .fk_initial_create_begin = initial }).requireCommandFence(&fence));
+    initial.command_fence = fence;
+    _ = try (Call{ .fk_initial_create_begin = initial }).requireCommandFence(&fence);
+    var other = fence;
+    other.command.sequence += 1;
+    try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .fk_initial_create_begin = initial }).requireCommandFence(&other));
     var command: @import("../metadata/storage/raft_apply_contract.zig").SystemCatalogCommand = .{ .expected_revision = 1, .mutation = .{ .kind = .namespace, .action = .create, .name = "scoped" }, .sql_catalog_admission = .{ .request = .{ .nonce = @splat(6), .head = 0 }, .incarnation = @splat(1) } };
     try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .sql_catalog_mutate = command }).withCommandFence(&fence));
     command.sql_catalog_admission.?.request.command_fence = fence;

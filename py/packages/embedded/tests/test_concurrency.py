@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -720,7 +721,9 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
     # and maintenance admission rebases. Changes to the busy index, in this
     # table or another, must not keep rejecting the quiet index's merges.
     def quiet_segments(handle):
-        return next(i["text_active_segments"] for i in handle.stats()["indexes"] if i["name"] == "quiet_text")
+        # Fold eligibility counts only level-0 inputs. Completed merge
+        # outputs remain active and do not contribute to the next batch.
+        return next(i["text_active_level0_segments"] for i in handle.stats()["indexes"] if i["name"] == "quiet_text")
 
     def peer_progress():
         writes, folds = (progress.read_text() if progress.exists() else "0 0").split()
@@ -729,7 +732,18 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
     path = tmp_path / "busy-peer.aflite"
     stop = tmp_path / "stop"
     progress = tmp_path / "progress"
-    with antfly_embedded.create(path, no_sync=True, busy_timeout=30.0) as db:
+
+    def join_peer(peer):
+        try:
+            peer.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            peer.kill()
+            peer.wait()
+            raise
+
+    # Release the local runtime and its maintenance leases before joining the
+    # peer, including when a failed assertion cuts the sampling loop short.
+    with ExitStack() as peers, antfly_embedded.create(path, no_sync=True, busy_timeout=30.0) as db:
         assert db.delete_index("full_text_index_v0")
         db.add_index({"name": "quiet_text", "type": "full_text", "config_json": {"field": "b"}})
         if not same_table:
@@ -744,7 +758,11 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
             + ("busy = db\n" if same_table else "busy = db.open_table('busy')\n")
             + "n = folds = last = 0\n"
             "while not os.path.exists(sys.argv[2]):\n"
-            "    busy.batch_json({'inserts': {f'a{n % 4}': {'a': f'busydoc{n} ' + 'filler ' * 4000}}, 'sync_level': 'full_index'}); n += 1\n"
+            "    try:\n"
+            "        busy.batch_json({'inserts': {f'a{n % 4}': {'a': f'busydoc{n} ' + 'filler ' * 4000}}, 'sync_level': 'full_index'})\n"
+            "    except af.BusyError:\n"
+            "        continue\n"
+            "    n += 1\n"
             # The counter belongs to the serving runtime and restarts when
             # it is replaced; accumulate it into a monotonic total.
             "    now = db.status()['storage']['reclamation']['allocator_work']['redo_checkpoint_folds']\n"
@@ -755,6 +773,7 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
         peer = subprocess.Popen(
             [sys.executable, "-c", script, str(path), str(stop), str(progress)], env=_child_environment()
         )
+        peers.callback(join_peer, peer)
         try:
             started = time.monotonic() + 60
             while time.monotonic() < started and peer_progress()[0] < 20:
@@ -769,7 +788,12 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
 
             def sample():
                 nonlocal backlog, folds_at_backlog, overlapped
-                pending = quiet_segments(db)
+                # A peer can hold the writer lease through the observation
+                # deadline. A missed sample proves neither a backlog nor a fold.
+                try:
+                    pending = quiet_segments(db)
+                except antfly_embedded.BusyError:
+                    return None
                 folds = peer_progress()[1]
                 backlog = max(backlog, pending)
                 if pending > 4:
@@ -780,11 +804,19 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
                 return pending
 
             for i in range(120):
-                db.batch_json({"inserts": {f"b{i}": {"b": f"quietdoc{i} " + "w " * 200}}, "sync_level": "full_index"})
+                batch = {"inserts": {f"b{i}": {"b": f"quietdoc{i} " + "w " * 200}}, "sync_level": "full_index"}
+                try:
+                    db.batch_json(batch)
+                except antfly_embedded.BusyError:
+                    # BUSY is a refused primary write. A committed visibility
+                    # failure is STALLED and an uncertain commit is OUTCOME_UNKNOWN.
+                    # Allow one more admission window while the peer is live.
+                    assert peer.poll() is None
+                    db.batch_json(batch)
                 sample()
             deadline = time.monotonic() + 30
             segments = sample()
-            while time.monotonic() < deadline and segments >= LEVEL0_FOLD_MIN:
+            while time.monotonic() < deadline and (segments is None or segments >= LEVEL0_FOLD_MIN):
                 time.sleep(0.05)
                 segments = sample()
             # Taken before the stop request: the peer kept writing.
@@ -793,12 +825,11 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
             still_busy = peer.poll() is None
         finally:
             stop.touch()
-            peer.wait(timeout=60)
     assert peer.returncode == 0
     assert backlog >= LEVEL0_FOLD_MIN, backlog
     assert overlapped, (backlog, folds_at_backlog, peer_progress())
     assert still_busy and writes_after > writes_before >= 20, (writes_before, writes_after)
-    assert segments < LEVEL0_FOLD_MIN, (backlog, segments)
+    assert segments is not None and segments < LEVEL0_FOLD_MIN, (backlog, segments)
 
 
 def test_writes_proceed_while_a_peer_keeps_invalidating_allocator_proofs(tmp_path: Path) -> None:

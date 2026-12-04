@@ -17,6 +17,7 @@ package oapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -206,4 +207,14 @@ func readGraphResponseBody(body io.Reader) ([]byte, error) {
 		return nil, errors.New("graph response exceeds 32 MiB")
 	}
 	return value, nil
+}
+
+// PrepareRequest reserves an optional transport lease before request construction.
+func PrepareRequest(ctx context.Context, doer HttpRequestDoer) (context.Context, func(), error) {
+	if bounded, ok := doer.(interface {
+		PrepareRequest(context.Context) (context.Context, func(), error)
+	}); ok {
+		return bounded.PrepareRequest(ctx)
+	}
+	return ctx, func() {}, nil
 }

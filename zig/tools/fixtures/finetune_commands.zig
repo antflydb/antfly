@@ -116,15 +116,17 @@ pub fn build(b: *std.Build) void {
         const module = actual.fetchRemove(path) orelse
             std.debug.panic("finetune aggregate does not compile {s}", .{spec.name});
         var expected = std.StringHashMap(void).init(b.allocator);
-        expected.put("antfly_tile", {}) catch @panic("OOM");
-        expected.put("antfly_runtime_abi", {}) catch @panic("OOM");
-        expected.put("antfly_document_runs", {}) catch @panic("OOM");
-        if (module.value.import_table.get("antfly_tile") != tile)
-            @panic("command lost its shared tile kernel identity");
-        if (module.value.import_table.get("antfly_runtime_abi") != runtime_abi)
-            @panic("command lost its shared runtime ABI identity");
-        if (module.value.import_table.get("antfly_document_runs") != document_runs)
-            @panic("command lost its shared document-run identity");
+        if (spec.assets == null) {
+            expected.put("antfly_tile", {}) catch @panic("OOM");
+            expected.put("antfly_runtime_abi", {}) catch @panic("OOM");
+            expected.put("antfly_document_runs", {}) catch @panic("OOM");
+            if (module.value.import_table.get("antfly_tile") != tile)
+                @panic("command lost its shared tile kernel identity");
+            if (module.value.import_table.get("antfly_runtime_abi") != runtime_abi)
+                @panic("command lost its shared runtime ABI identity");
+            if (module.value.import_table.get("antfly_document_runs") != document_runs)
+                @panic("command lost its shared document-run identity");
+        }
         for (spec.imports) |dependency| {
             expected.put(@tagName(dependency), {}) catch @panic("OOM");
             if (dependency == .onnx_graph) expected.put("onnx_data", {}) catch @panic("OOM");

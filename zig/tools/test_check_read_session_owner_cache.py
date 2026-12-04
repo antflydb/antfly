@@ -36,6 +36,12 @@ def summary():
 
 
 class SessionCompilerAttribution(unittest.TestCase):
+    def test_every_probe_changes_its_current_source_owner(self):
+        for phase, (relative, _) in cache.EDITS.items():
+            with self.subTest(phase=phase, source=relative):
+                original = (cache.ZIG / relative).read_text()
+                self.assertNotEqual(cache.field_probe(phase, original), original)
+
     def fixture_parent(self):
         parent = cache.ZIG / ".zig-cache/tool-fixtures"
         parent.mkdir(parents=True, exist_ok=True)

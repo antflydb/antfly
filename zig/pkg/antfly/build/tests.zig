@@ -3115,8 +3115,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx schema patch merges at the authority and accepts version zero ETag",
         "httpx relational row query mutation endpoints enforce exact versions and schema epochs",
         "httpx SQL",
-        "api.sql_execution",
-        "api.sql_pgwire",
+        "api.sql.execution.execution.",
+        "api.sql.transport.pgwire.",
         "SQL schema cache",
         "SQL catalog",
         "SQL policy DDL",
@@ -3750,10 +3750,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const recall_test_step = b.step("antfly-storage-vectorindex-recall-test", "Run HBC vector recall quality tests");
 
+    // Managed Raft snapshot tests and full-cluster VOPR both call the real
+    // storage owner. Isolate their provider links from ordinary unit tests.
+    var full_cluster_vopr_consumer_mod_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
+    const full_cluster_vopr_consumer_mod = @import("../../../build_support/antfly/test_partitions.zig").cloneModule(b, antfly_test_mod, &full_cluster_vopr_consumer_mod_copies);
+    @import("../../../build_support/embedded/source_owner.zig").adopt(full_cluster_vopr_consumer_mod);
     const raft_unit_default_filters = [_][]const u8{ "raft.", "trace files preserve overlapping producers" };
     const raft_unit_tests = b.addTest(.{
         .name = "raft-unit-tests",
-        .root_module = antfly_test_mod,
+        .root_module = full_cluster_vopr_consumer_mod,
         .max_rss = @import("runtime_memory.zig").testCompileMaxRss("raft-unit-tests", b.graph.host.result, target.result, optimize, if (target.result.os.tag == .macos) 12 * 1024 * 1024 * 1024 else 0),
         .filters = selectTestFilters(b, &raft_unit_default_filters),
     });
@@ -5458,20 +5463,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("transaction-runtime-regression-test", "Check transaction identity, recovery clocks, and safe stateless retries").dependOn(&addCuratedTestRunArtifact(b, transaction_runtime_regressions, transaction_runtime_filters).step);
-    // This whole "full cluster"/"production cluster" VOPR family boots the
-    // real metadata and data-plane harness, which reaches the production
-    // storage owner through storage.kernel_owner_client the same way the
-    // server does; VoprIo only swaps the simulated transport underneath it.
-    // Give the family its own clone of antfly_test_mod (not the shared
-    // module every other unit test compiles against) so only these compiles
-    // pull in the storage-kernel/enrichment-compute/inference provider
-    // archives as a link prerequisite. The clone must be recursive (not just
-    // the top-level module): antfly_test_mod reaches usermgr_storage_test_mod,
-    // which imports antfly_test_mod back as "antfly_root", so a shallow clone
-    // would make pkg/antfly/src/root.zig the root of two live modules at once.
-    var full_cluster_vopr_consumer_mod_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
-    const full_cluster_vopr_consumer_mod = @import("../../../build_support/antfly/test_partitions.zig").cloneModule(b, antfly_test_mod, &full_cluster_vopr_consumer_mod_copies);
-    @import("../../../build_support/embedded/source_owner.zig").adopt(full_cluster_vopr_consumer_mod);
     const vopr_runtime_regression_tests = b.addTest(.{
         .root_module = full_cluster_vopr_consumer_mod,
         .filters = &.{
@@ -6907,7 +6898,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = lib_standalone_runtime_test_mod,
         .filters = &.{"standalone native index owner catalog calls preserve authority and capability barriers"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else 7) * 1024 * 1024 * 1024,
+        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) 14 else 7) * 1024 * 1024 * 1024,
     });
     if (options.antfly_imports.shared_inference_core)
         @import("../../../build_support/embedded/source_owner.zig").registerLocalProvider(native_schema_submission_tests.executable.root_module, options.native_inference);
@@ -7374,11 +7365,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     }) });
     const run_committed_frame_tests = b.addRunArtifact(committed_frame_tests);
-    const source_admission_codec_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/storage/source_admission.zig"),
-        .target = target,
-        .optimize = optimize,
-    }) });
+    const source_admission_codec_tests = b.addTest(.{
+        .root_module = docstore_test_mod,
+        .filters = &.{"source admission"},
+    });
     const run_source_admission_codec_tests = b.addRunArtifact(source_admission_codec_tests);
     b.step("source-admission-codec-test", "Verify bounded durable source receipts and pending replay fencing").dependOn(&run_source_admission_codec_tests.step);
     unit_test_step.dependOn(&run_source_admission_codec_tests.step);
@@ -8273,6 +8263,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native datetime sort",
             "text doc values sort",
             "text field sort",
+            "text ordered query rejects unresolved stored pattern filters",
             "match_all native",
             "schema keyword doc values",
             "schema numeric",

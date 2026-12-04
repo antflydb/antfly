@@ -3948,10 +3948,12 @@ const MetadataMutationRetryPolicy = struct {
     max_attempts: ?usize = null,
 
     fn shouldRetry(self: @This(), err: anyerror, elapsed_ns: u64, attempt_count: usize) bool {
-        if (self.max_attempts) |max_attempts| {
-            if (attempt_count >= max_attempts) return false;
-        }
-        return shouldRetryMetadataMutation(err, elapsed_ns, self.timeout_ns);
+        return self.withinBudget(elapsed_ns, attempt_count) and metadata_authority.isMutationNotAdmittedError(err);
+    }
+
+    fn withinBudget(self: @This(), elapsed_ns: u64, attempt_count: usize) bool {
+        if (self.max_attempts) |limit| if (attempt_count >= limit) return false;
+        return elapsed_ns < self.timeout_ns;
     }
 };
 
@@ -4324,6 +4326,7 @@ pub const ApiHttpServer = struct {
     cfg: ApiHttpServerConfig,
     query_admission: RequestAdmission,
     sql_preparation_admission: RequestAdmission,
+    sql_rollback_admission: RequestAdmission,
     sql_settlement_active: std.atomic.Value(bool) = .init(false),
     sql_completion_owner_active: std.atomic.Value(bool) = .init(false),
     sql_completion_recovery_after: u64 = 0,
@@ -4691,6 +4694,7 @@ pub const ApiHttpServer = struct {
             .cfg = cfg,
             .query_admission = RequestAdmission.init(cfg.query_max_concurrent_requests),
             .sql_preparation_admission = RequestAdmission.init(@max(1, cfg.sql_max_concurrent_preparations)),
+            .sql_rollback_admission = RequestAdmission.init(@max(1, cfg.sql_max_concurrent_preparations)),
             .write_admission = RequestAdmission.init(cfg.write_max_concurrent_requests),
             .inference_admission = RequestAdmission.init(cfg.inference_max_concurrent_requests),
             .source = source,
@@ -7172,7 +7176,7 @@ pub const ApiHttpServer = struct {
         try request.validate(group);
         if (table.len == 0) return error.InvalidCatalogRecord;
         const port = self.cfg.table_retirement_preparation orelse return error.GenerationAdmissionPending;
-        const bytes = try port.prepare_fn(port.ptr, a, group, table, request, context);
+        const bytes = try port.prepare(a, group, table, request, context);
         if (bytes.len == 0 or bytes.len > preparation.max_response_bytes) {
             a.free(bytes);
             return error.InvalidResponse;
@@ -7683,11 +7687,20 @@ pub const ApiHttpServer = struct {
                         continue;
                     } else null;
                     defer if (legacy_view) |*view| view.deinit();
+                    // Only a server-sealed plan can restore trigger authority.
+                    // Legacy public input has no authenticated trigger receipts.
+                    const execution_tables = if (execution_plan) |plan|
+                        @import("sql/triggers/authority.zig").attachMinters(self, plan.arena.allocator(), .{}, plan.value) catch |err| {
+                            std.log.warn("stable transaction trigger authority unavailable txn_id={x} err={s}", .{ txn_id, @errorName(err) });
+                            continue;
+                        }
+                    else
+                        legacy_view.?.tables;
                     const outcome = (source.commitTransactionWithId(
                         self.alloc,
                         txn_id,
                         commit.begin_timestamp,
-                        if (execution_plan) |plan| plan.value else legacy_view.?.tables,
+                        execution_tables,
                         // Proposal-only delivery is insufficient for recovery:
                         // a new leader may discard it before apply. Upgrade
                         // only the weakest level, preserving stronger caller
@@ -13259,6 +13272,10 @@ pub const ApiHttpServer = struct {
         return self.metadata_mutation_retry_policy.shouldRetry(err, elapsed_ns, attempt_count);
     }
 
+    pub fn withinMetadataMutationRetryBudget(self: *const ApiHttpServer, elapsed_ns: u64, attempts: usize) bool {
+        return self.metadata_mutation_retry_policy.withinBudget(elapsed_ns, attempts);
+    }
+
     pub fn metadataMutationRetryPollNs(self: *const ApiHttpServer) u64 {
         return self.metadata_mutation_retry_policy.poll_ns;
     }
@@ -17497,6 +17514,7 @@ pub const ApiHttpServer = struct {
             error.RowPolicyUnsupported, error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => return error.RowPolicyUnsupported,
             error.RowPolicyAuthorityUnavailable => return error.RowPolicyAuthorityUnavailable,
             error.InvalidQueryRequest => return error.InvalidQueryRequest,
+            error.ReadReceiptGenerationMismatch => return error.ReadReceiptGenerationMismatch,
             error.RetainedQuerySnapshotUnavailable => return error.RetainedQuerySnapshotUnavailable,
             error.GraphMetricPersonalizationRequiresFresh, error.UnsupportedGraphMetric => return error.InvalidQueryRequest,
             error.MetricNotReady => return error.MetricNotReady,
@@ -17934,7 +17952,7 @@ pub const ApiHttpServer = struct {
                 error.HierarchyCursorStale => return error.HierarchyCursorStale,
                 error.DocumentArtifactPublicationFailed => return error.DocumentArtifactPublicationFailed,
                 error.TopologyChanged => return error.TopologyChanged,
-                error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
+                error.CatalogGenerationChanged, error.ReadReceiptGenerationMismatch, error.RetainedQuerySnapshotUnavailable => return err,
                 error.ModelNotFound => return error.ModelNotFound,
                 error.QueryCandidateBudgetExceeded => return error.QueryCandidateBudgetExceeded,
                 error.ReembedBudgetExceeded => return error.ReembedBudgetExceeded,
@@ -18052,7 +18070,7 @@ pub const ApiHttpServer = struct {
             error.HierarchyCursorStale => return error.HierarchyCursorStale,
             error.DocumentArtifactPublicationFailed => return error.DocumentArtifactPublicationFailed,
             error.TopologyChanged => return error.TopologyChanged,
-            error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
+            error.CatalogGenerationChanged, error.ReadReceiptGenerationMismatch, error.RetainedQuerySnapshotUnavailable => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
             error.TableNotFound, error.NotFound => return error.NotFound,
@@ -18149,7 +18167,7 @@ pub const ApiHttpServer = struct {
             error.HierarchyCursorStale => return error.HierarchyCursorStale,
             error.DocumentArtifactPublicationFailed => return error.DocumentArtifactPublicationFailed,
             error.TopologyChanged => return error.TopologyChanged,
-            error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
+            error.CatalogGenerationChanged, error.ReadReceiptGenerationMismatch, error.RetainedQuerySnapshotUnavailable => return err,
             error.ModelNotFound => return error.ModelNotFound,
             error.QueryCandidateBudgetExceeded => return error.QueryCandidateBudgetExceeded,
             error.ReembedBudgetExceeded => return error.ReembedBudgetExceeded,
@@ -27179,7 +27197,7 @@ pub const ApiHttpServer = struct {
         const proof = if (table_id) |id| try self.rowPolicyReadProof(self.alloc, identity, .{}, id, request.table_name, database, null) else null;
         defer if (proof) |token| self.alloc.free(token);
         lookup_options.opts.row_policy_principal_proof = proof orelse "";
-        lookup_options.opts.row_policy_database = database;
+        lookup_options.opts.row_policy_database = if (proof != null) database else "";
         var result = (source.lookup(self.alloc, request.table_name, request.key, lookup_options.opts, .read_index) catch |err| switch (err) {
             error.TableNotFound => return try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             else => return err,
@@ -27808,6 +27826,7 @@ pub const ApiHttpServer = struct {
             error.ObjectTableJoinUnsupported => try contextual_operations.textAlloc(self.alloc, 400, "object table joins are not supported"),
             error.Forbidden => try contextual_operations.jsonErrorAlloc(self.alloc, 403, "forbidden"),
             error.RetainedQuerySnapshotUnavailable => contextual_operations.jsonWithStatus(409, try self.alloc.dupe(u8, public_table_http.retained_snapshot_unavailable_body), false),
+            error.ReadReceiptGenerationMismatch => contextual_operations.jsonWithStatus(409, try self.alloc.dupe(u8, public_table_http.read_receipt_generation_mismatch_body), false),
             error.PreparedGenerationChanged, error.CatalogGenerationChanged, error.TableGenerationChanged, error.LakeSourceOwnerRequired => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .storage_read_temporarily_unavailable),
             error.InvalidCatalogName => try contextual_operations.jsonErrorAlloc(self.alloc, 400, "invalid table target"),
             error.InvalidComposedGraphIdentity, error.InvalidQueryRequest => if (db_mod.peekLastSortRejectionDiagnostic() != null)
@@ -37413,7 +37432,7 @@ fn metadataAccessFailure(err: anyerror) error{ NotLeader, InternalFailure } {
 }
 
 pub fn shouldRetryMetadataMutation(err: anyerror, elapsed_ns: u64, timeout_ns: u64) bool {
-    return elapsed_ns < timeout_ns and metadata_authority.isMutationNotAdmittedError(err);
+    return (MetadataMutationRetryPolicy{ .timeout_ns = timeout_ns }).shouldRetry(err, elapsed_ns, 1);
 }
 
 fn isTransientMetadataObservationError(err: anyerror) bool {
@@ -48297,23 +48316,25 @@ test "api http server serves public transaction commit route" {
     try std.testing.expect(conflict.participant == null);
 }
 
+const TransactionConflictFixtureSource = struct {
+    tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs" }},
+    fn iface(self: *@This()) StatusSource {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .status = status,
+                .system_catalog = SessionMaintenanceFixtureCatalog(@This()).call,
+            },
+        };
+    }
+
+    fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+        return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+    }
+};
+
 test "api http server surfaces structured participant diagnostics for unavailable transaction commits" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48381,7 +48402,7 @@ test "api http server surfaces structured participant diagnostics for unavailabl
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(std.testing.allocator, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48417,21 +48438,6 @@ test "api http server surfaces structured participant diagnostics for unavailabl
 
 test "api http server surfaces structured decision conflicts for transaction commits" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48491,7 +48497,7 @@ test "api http server surfaces structured decision conflicts for transaction com
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48525,21 +48531,6 @@ test "api http server surfaces structured decision conflicts for transaction com
 
 test "api http server surfaces structured doc identity conflicts for transaction commits" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48599,7 +48590,7 @@ test "api http server surfaces structured doc identity conflicts for transaction
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48635,21 +48626,6 @@ test "api http server surfaces structured doc identity conflicts for transaction
 
 test "api http server surfaces structured torn-state conflicts when txn record is missing" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48709,7 +48685,7 @@ test "api http server surfaces structured torn-state conflicts when txn record i
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -48742,21 +48718,6 @@ test "api http server surfaces structured torn-state conflicts when txn record i
 
 test "api http server surfaces structured torn-state conflicts when txn record is corrupted" {
     const alloc = std.testing.allocator;
-
-    const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
-            return .{
-                .ptr = undefined,
-                .vtable = &.{
-                    .status = status,
-                },
-            };
-        }
-
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
-        }
-    };
 
     const FakeWrites = struct {
         fn source(_: *@This()) table_writes.TableWriteSource {
@@ -48816,7 +48777,7 @@ test "api http server surfaces structured torn-state conflicts when txn record i
         }
     };
 
-    var source = FakeSource{};
+    var source = TransactionConflictFixtureSource{};
     var writes = FakeWrites{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone }, source.iface(), null, writes.source());
     defer server.deinit();
@@ -67246,12 +67207,12 @@ test "SQL pgwire native producer capacity is reserved before execution and recov
     defer a.free(bytes);
     try storage.put("\x00\x00__sql_completion_producer__", bytes);
     try std.testing.expectError(error.SessionLimitExceeded, durable.reserveRegistrations(3));
-    try std.testing.expectEqual(@as(usize, 0), durable.reserved_registrations);
+    try std.testing.expectEqual(@as(usize, 0), durable.reserved_registrations.load(.acquire));
     try durable.removeRegistration(first);
     try durable.reserveRegistrations(outbox.max_window);
     try std.testing.expectError(error.SessionLimitExceeded, durable.createRegistration(@splat(4), .{ .transaction_id = "unreserved" }));
     const reserved = try durable.createReservedRegistration(@splat(4), .{ .transaction_id = "reserved" });
-    try std.testing.expectEqual(@as(usize, outbox.max_window - 1), durable.reserved_registrations);
+    try std.testing.expectEqual(@as(usize, outbox.max_window - 1), durable.reserved_registrations.load(.acquire));
     durable.releaseRegistrations(outbox.max_window - 1);
     try durable.removeRegistration(reserved);
     state = .{ .id = first[0..8].*, .next = std.math.maxInt(u64) - 1, .active = 0 };
