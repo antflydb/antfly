@@ -164,6 +164,91 @@ pub const Generation = struct {
     reason: enum { length, eos } = .length,
 };
 
+/// Request-local state for the checkpoint-backed text decoder. The model
+/// and prompt outlive the request. The sink receives finalized IDs.
+pub const TextRequest = struct {
+    const ops = @import("../ops/ops.zig");
+    pub const Sink = struct {
+        context: *anyopaque,
+        control: ?*const @import("../execution_control.zig").InferenceExecutionControl = null,
+        publish: *const fn (*anyopaque, []const u32) anyerror!void,
+    };
+    allocator: std.mem.Allocator,
+    cb: *const ops.ComputeBackend,
+    weights: *const model.TextModel,
+    prompt: []const i64,
+    cache: []model.EncoderLayerCache,
+    rng: std.Random.DefaultPrng,
+    row_scratch: []f32,
+    signal: []u16,
+    has_signal: bool = false,
+    sink: Sink,
+
+    pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *const model.TextModel, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
+        if (prompt.len == 0 or weights.cfg.vocab_size == 0) return error.InvalidShape;
+        const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
+        errdefer allocator.free(cache);
+        @memset(cache, .{});
+        const row = try allocator.alloc(f32, weights.cfg.vocab_size);
+        errdefer allocator.free(row);
+        const signal = try allocator.alloc(u16, try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
+        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .row_scratch = row, .signal = signal, .sink = sink };
+    }
+
+    pub fn deinit(self: *TextRequest) void {
+        for (self.cache) |*entry| entry.deinit(self.cb);
+        self.allocator.free(self.cache);
+        self.allocator.free(self.row_scratch);
+        self.allocator.free(self.signal);
+    }
+
+    pub fn check(self: *TextRequest) !void {
+        if (self.sink.control) |c| try c.check();
+    }
+
+    pub fn encodePrompt(self: *TextRequest) !void {
+        try self.weights.encode(self.cb, self.prompt, self.cache, self.sink.control);
+    }
+
+    pub fn beginCanvas(self: *TextRequest, canvas: *Tokens) !void {
+        self.has_signal = false;
+        for (canvas) |*id| id.* = self.rng.random().uintLessThan(u32, self.weights.cfg.vocab_size);
+    }
+
+    pub fn encodeBlock(self: *TextRequest, canvas: *const Tokens) !void {
+        var ids: [canvas_length]i64 = undefined;
+        for (&ids, canvas) |*dst, id| dst.* = id;
+        try self.weights.encode(self.cb, &ids, self.cache, self.sink.control);
+    }
+
+    pub fn emitCommitted(self: *TextRequest, ids: []const u32) !void {
+        try self.sink.publish(self.sink.context, ids);
+    }
+
+    pub fn decodePass(self: *TextRequest, canvas: *const Tokens, temperature_value: f32, pass: *Pass) !void {
+        var ids: [canvas_length]i64 = undefined;
+        for (&ids, canvas) |*dst, id| dst.* = id;
+        const soft = if (self.has_signal) try self.weights.projectSignal(self.cb, self.signal) else null;
+        defer if (soft) |value| self.cb.free(value);
+        const logits = try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
+        defer self.cb.free(logits);
+        const data = try self.cb.toFloat32(logits, self.allocator);
+        defer self.allocator.free(data);
+        const vocab = self.row_scratch.len;
+        if (data.len != self.signal.len) return error.InvalidShape;
+        for (0..canvas_length) |i| {
+            try self.check();
+            const range = i * vocab;
+            const pos = try Position.fromLogits(data[range..][0..vocab], temperature_value, self.rng.random().float(f32), self.row_scratch, self.signal[range..][0..vocab]);
+            pass.entropy[i] = pos.entropy;
+            pass.argmax[i] = pos.argmax;
+            pass.sampled[i] = pos.sampled;
+            pass.noise[i] = self.rng.random().uintLessThan(u32, self.weights.cfg.vocab_size);
+        }
+        self.has_signal = true;
+    }
+};
+
 /// The request owns its encoder cache and conditioning scratch until return.
 /// encodePrompt may include projected media. Only encodeBlock extends that
 /// cache after prefill. beginCanvas resets previous-pass conditioning.

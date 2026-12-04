@@ -343,6 +343,12 @@ pub const TensorStore = struct {
         return store.rawData();
     }
 
+    pub fn ggufMappedArtifactBytes(self: TensorStore) ?[]const u8 {
+        if (self.vtable != &GgufStore.vtable) return null;
+        const store: *const GgufStore = @ptrCast(@alignCast(self.ptr));
+        return if (store.mmap_region) |mapping| mapping.data else null;
+    }
+
     pub const NativeQuantizedSource = struct {
         tensor_type: gguf_mod.tensor_types.TensorType,
         raw_bytes: []const u8,

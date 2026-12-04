@@ -16,6 +16,7 @@
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
+const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const stores = @import("../models/tensor_store.zig");
 const weight_source = @import("../models/weight_source.zig");
 
@@ -60,11 +61,11 @@ pub const SelfConditioning = struct {
     pub fn forward(self: SelfConditioning, cb: *const ops.ComputeBackend, embeddings: CT, soft_embeddings: ?CT, rows: usize) !CT {
         if (rows == 0 or self.width == 0 or self.intermediate == 0) return error.InvalidShape;
         const signal = soft_embeddings orelse return self.postNorm(cb, embeddings);
-        const normalized = try cb.rmsNorm(signal, self.pre_norm, self.width, self.epsilon);
+        const normalized = try publishBf16(cb, try cb.rmsNorm(signal, self.pre_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const projected = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, rows, self.width, self.intermediate);
         defer cb.free(projected);
-        const combined = try cb.add(embeddings, projected);
+        const combined = try publishBf16(cb, try cb.add(embeddings, projected));
         defer cb.free(combined);
         return self.postNorm(cb, combined);
     }
@@ -78,15 +79,24 @@ fn roundBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
     return (try cb.tryRoundBf16F32(input)) orelse error.UnsupportedBackendOp;
 }
 
+fn publishBf16(cb: *const ops.ComputeBackend, owned: CT) !CT {
+    defer cb.free(owned);
+    return roundBf16(cb, owned);
+}
+
 fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
     const pair = try cb.linearNoBiasPair(normalized, gate, up, rows, width, intermediate);
     defer cb.free(pair.first);
     defer cb.free(pair.second);
-    const activated = try cb.geluNew(pair.first);
+    const gate_bf16 = try roundBf16(cb, pair.first);
+    defer cb.free(gate_bf16);
+    const up_bf16 = try roundBf16(cb, pair.second);
+    defer cb.free(up_bf16);
+    const activated = try publishBf16(cb, try cb.geluNew(gate_bf16));
     defer cb.free(activated);
-    const product = try cb.multiply(activated, pair.second);
+    const product = try publishBf16(cb, try cb.multiply(activated, up_bf16));
     defer cb.free(product);
-    return cb.linearNoBias(product, down, rows, intermediate, width);
+    return publishBf16(cb, try cb.linearNoBias(product, down, rows, intermediate, width));
 }
 
 fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
@@ -144,6 +154,7 @@ const GptConfig = @import("../models/gpt.zig").Config;
 /// materializes only the matrices for the expert that is currently active.
 const ExpertMatrix = struct {
     bytes: []const u8,
+    mapping: ?[]const u8,
     dtype: @import("../gguf/tensor_types.zig").TensorType,
     columns: u32,
     rows: u32,
@@ -156,7 +167,7 @@ const ExpertMatrix = struct {
         const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
         const end = try std.math.add(u64, t.data_offset, length);
         if (end > bytes.len) return error.InvalidCheckpoint;
-        return .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .dtype = t.tensor_type, .columns = columns, .rows = rows };
+        return .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .dtype = t.tensor_type, .columns = columns, .rows = rows };
     }
 
     fn projection(self: ExpertMatrix, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, expert: usize, experts: usize, part: usize, parts: usize) !CT {
@@ -165,7 +176,17 @@ const ExpertMatrix = struct {
         const rows = @divExact(self.rows, @as(u32, @intCast(parts)));
         const start = expert * stride + part * length;
         const shape = [2]i64{ rows, self.columns };
-        var tensor = (try @import("../gguf/quant_codec.zig").materializeDense(allocator, "expert", self.dtype, &shape, self.bytes[start..][0..length])) orelse return error.UnsupportedTensorType;
+        const raw = self.bytes[start..][0..length];
+        const Tensor = @import("../backends/tensor.zig").Tensor;
+        // Convert BF16 directly from the selected mapped extent. denseF32View
+        // restores sequential readahead for that extent while it expands it.
+        var tensor: Tensor = if (self.dtype == .known and self.dtype.known == .BF16)
+            .{ .data = @constCast(raw), .shape = &shape, .dtype = .bf16, .name = "expert", .allocator = allocator, .owns_shape = false, .owns_data = false, .mmap_source_bytes = self.mapping }
+        else blk: {
+            var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(self.mapping, raw);
+            defer scan.deinit();
+            break :blk (try @import("../gguf/quant_codec.zig").materializeDense(allocator, "expert", self.dtype, &shape, raw)) orelse return error.UnsupportedTensorType;
+        };
         defer tensor.deinit();
         var dense = try weight_source.denseF32View(allocator, &tensor);
         defer dense.deinit();
@@ -206,7 +227,7 @@ pub const RoutedExperts = struct {
         cb.free(self.post_norm);
     }
 
-    pub fn forward(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, residual: CT, routes: ops.MoeRouteSelection) !CT {
+    pub fn forward(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, residual: CT, routes: ops.MoeRouteSelection, control: ?*const Control) !CT {
         const width = self.down.rows;
         const shape = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         const count = try std.math.mul(usize, routes.rows, routes.top_k);
@@ -223,6 +244,7 @@ pub const RoutedExperts = struct {
         for (0..self.experts) |expert| {
             const selected = std.mem.countScalar(u32, routes.expert_ids, @intCast(expert));
             if (selected == 0) continue;
+            if (control) |c| try c.check();
             const batch = try allocator.alloc(f32, try std.math.mul(usize, selected, width));
             defer allocator.free(batch);
             var i: usize = 0;
@@ -402,21 +424,20 @@ pub const LayerFeedForward = struct {
     pub fn sharedBranch(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
         const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
-        const normalized = try cb.rmsNorm(residual, self.pre_norm, self.width, self.epsilon);
+        const normalized = try publishBf16(cb, try cb.rmsNorm(residual, self.pre_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const dense = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, @intCast(dims[0]), self.width, self.intermediate);
         defer cb.free(dense);
-        return cb.rmsNorm(dense, self.shared_post_norm, self.width, self.epsilon);
+        return publishBf16(cb, try cb.rmsNorm(dense, self.shared_post_norm, self.width, self.epsilon));
     }
 
     pub fn finish(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT, shared: CT, routed_post_norm: CT, side: Side) !CT {
-        const branches = try cb.add(shared, routed_post_norm);
+        const branches = try publishBf16(cb, try cb.add(shared, routed_post_norm));
         defer cb.free(branches);
         const scale = if (side == .encoder) self.encoder_scale else self.decoder_scale;
-        if (try cb.rmsNormAddOutputScaleTensor(branches, self.post_norm, residual, scale, self.width, self.epsilon)) |result| return result;
-        const normalized = try cb.rmsNorm(branches, self.post_norm, self.width, self.epsilon);
+        const normalized = try publishBf16(cb, try cb.rmsNorm(branches, self.post_norm, self.width, self.epsilon));
         defer cb.free(normalized);
-        const sum = try cb.residualAdd(residual, normalized);
+        const sum = try publishBf16(cb, try cb.residualAdd(residual, normalized));
         defer cb.free(sum);
         return cb.residualScale(sum, scale);
     }
@@ -478,14 +499,13 @@ pub const DecoderAttentionWeights = struct {
 
     fn normalizedRotary(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, input: CT, norm: CT, rows: usize, heads: usize, offset: usize) !CT {
         const width = heads * self.dim;
-        if (try cb.rmsNormHeadsRope(input, norm, rows, width, self.dim, self.rotary_dim, self.epsilon, self.theta, 1, offset, rows, false, 1)) |rotated| return rotated;
         const lanes = try cb.primReshape(input, &.{ @intCast(rows * heads), self.dim });
         defer cb.free(lanes);
-        const scaled = try cb.rmsNorm(lanes, norm, self.dim, self.epsilon);
+        const scaled = try publishBf16(cb, try cb.rmsNorm(lanes, norm, self.dim, self.epsilon));
         defer cb.free(scaled);
         const flat = try cb.primReshape(scaled, &.{ @intCast(rows), @intCast(width) });
         defer cb.free(flat);
-        return cb.rope(flat, rows, self.dim, self.rotary_dim, self.theta, 1, offset, false);
+        return publishBf16(cb, try cb.rope(flat, rows, self.dim, self.rotary_dim, self.theta, 1, offset, false));
     }
 
     /// Positions start at the absolute encoder length, including when a
@@ -502,7 +522,7 @@ pub const DecoderAttentionWeights = struct {
         const shape = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
         if (shape[0] <= 0 or shape[1] != self.hidden_size) return error.InvalidShape;
         const rows: usize = @intCast(shape[0]);
-        const q_raw = try cb.linearNoBias(hidden, self.q, rows, self.hidden_size, self.heads * self.dim);
+        const q_raw = try publishBf16(cb, try cb.linearNoBias(hidden, self.q, rows, self.hidden_size, self.heads * self.dim));
         defer cb.free(q_raw);
         const q_rot = try self.normalizedRotary(cb, q_raw, self.q_norm, rows, self.heads, position_offset);
         defer cb.free(q_rot);
@@ -514,16 +534,16 @@ pub const DecoderAttentionWeights = struct {
         const shape = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
         if (shape[0] <= 0 or shape[1] != self.hidden_size) return error.InvalidShape;
         const rows: usize = @intCast(shape[0]);
-        const k_raw = try cb.linearNoBias(hidden, self.k, rows, self.hidden_size, self.kv_heads * self.dim);
+        const k_raw = try publishBf16(cb, try cb.linearNoBias(hidden, self.k, rows, self.hidden_size, self.kv_heads * self.dim));
         defer cb.free(k_raw);
         const k_rot = try self.normalizedRotary(cb, k_raw, self.k_norm, rows, self.kv_heads, position_offset);
         defer cb.free(k_rot);
         // Global layers use the raw key projection as their value input.
-        const v_raw = if (self.v) |weight| try cb.linearNoBias(hidden, weight, rows, self.hidden_size, self.kv_heads * self.dim) else k_raw;
+        const v_raw = if (self.v) |weight| try publishBf16(cb, try cb.linearNoBias(hidden, weight, rows, self.hidden_size, self.kv_heads * self.dim)) else k_raw;
         defer if (self.v != null) cb.free(v_raw);
         const v_heads = try cb.primReshape(v_raw, &.{ @intCast(rows * self.kv_heads), self.dim });
         defer cb.free(v_heads);
-        const v_norm = (try cb.rmsNormBare(v_heads, self.dim, self.epsilon)) orelse return error.UnsupportedBackendOp;
+        const v_norm = try publishBf16(cb, (try cb.rmsNormBare(v_heads, self.dim, self.epsilon)) orelse return error.UnsupportedBackendOp);
         defer cb.free(v_norm);
         const key = try headMajor(cb, k_rot, rows, self.kv_heads, self.dim);
         errdefer cb.free(key);
@@ -623,7 +643,7 @@ pub const Layer = struct {
         cb.free(self.input_norm);
     }
 
-    fn afterAttention(self: Layer, cb: *const ops.ComputeBackend, input: CT, attention: CT, side: LayerFeedForward.Side) !CT {
+    fn afterAttention(self: Layer, cb: *const ops.ComputeBackend, input: CT, attention: CT, side: LayerFeedForward.Side, control: ?*const Control) !CT {
         const residual = try self.ffn.attentionResidual(cb, input, attention);
         defer cb.free(residual);
         const logits = try self.ffn.routerLogits(cb, residual);
@@ -631,7 +651,7 @@ pub const Layer = struct {
         const routes = try self.ffn.selectRoutes(cb, logits);
         defer self.ffn.allocator.free(routes.expert_ids);
         defer self.ffn.allocator.free(routes.route_weights);
-        const routed = try self.moe.forward(cb, self.ffn.allocator, residual, routes);
+        const routed = try self.moe.forward(cb, self.ffn.allocator, residual, routes, control);
         defer cb.free(routed);
         const shared = try self.ffn.sharedBranch(cb, residual);
         defer cb.free(shared);
@@ -640,7 +660,8 @@ pub const Layer = struct {
         return roundBf16(cb, result);
     }
 
-    pub fn forward(self: Layer, cb: *const ops.ComputeBackend, input: CT, cache: *EncoderLayerCache, side: LayerFeedForward.Side) !CT {
+    pub fn forward(self: Layer, cb: *const ops.ComputeBackend, input: CT, cache: *EncoderLayerCache, side: LayerFeedForward.Side, control: ?*const Control) !CT {
+        if (control) |c| try c.check();
         const norm = try cb.rmsNorm(input, self.input_norm, self.ffn.width, self.ffn.epsilon);
         defer cb.free(norm);
         const hidden = try roundBf16(cb, norm);
@@ -648,11 +669,11 @@ pub const Layer = struct {
         if (side == .decoder) {
             const attention = try self.attention.forward(cb, hidden, cache.prefix, cache.positions);
             defer cb.free(attention);
-            return self.afterAttention(cb, input, attention, side);
+            return self.afterAttention(cb, input, attention, side, control);
         }
         const pending = try cache.prepareText(cb, self.ffn.allocator, self.attention, hidden);
         defer cb.free(pending.output);
-        const output = self.afterAttention(cb, input, pending.output, side) catch |err| {
+        const output = self.afterAttention(cb, input, pending.output, side, control) catch |err| {
             pending.joined.deinit(cb);
             return err;
         };
@@ -696,7 +717,7 @@ fn projectAttentionOutput(cb: *const ops.ComputeBackend, query: CT, mixed: CT, o
     if (width != weight_shape[1]) return error.InvalidShape;
     const flat = try cb.primReshape(mixed, &.{ query_shape[1], width });
     defer cb.free(flat);
-    return cb.linearNoBias(flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0]));
+    return publishBf16(cb, try cb.linearNoBias(flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0])));
 }
 
 const CausalTextMask = struct {
@@ -741,14 +762,14 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
     const grouped = try cb.primReshape(query, &grouped_shape);
     defer cb.free(grouped);
     // DiffusionGemma sets the QK scale to one for both attention types.
-    const scores = try cb.primDotGeneral(grouped, key, &grouped_shape, &k, &.{2}, &.{2}, &.{0}, &.{0});
+    const scores = try publishBf16(cb, try cb.primDotGeneral(grouped, key, &grouped_shape, &k, &.{2}, &.{2}, &.{0}, &.{0}));
     defer cb.free(scores);
     const masked = if (causal) |mask| try mask.apply(cb, scores, q[0], q[1], k[1]) else scores;
     defer if (causal != null) cb.free(masked);
-    const weights = try cb.primSoftmax(masked, key_count);
+    const weights = try publishBf16(cb, try cb.primSoftmax(masked, key_count));
     defer cb.free(weights);
     const weights_shape = [_]i64{ k[0], group_rows, k[1] };
-    const mixed = try cb.primDotGeneral(weights, value, &weights_shape, &v, &.{2}, &.{1}, &.{0}, &.{0});
+    const mixed = try publishBf16(cb, try cb.primDotGeneral(weights, value, &weights_shape, &v, &.{2}, &.{1}, &.{0}, &.{0}));
     defer cb.free(mixed);
     const heads = try cb.primReshape(mixed, &q);
     defer cb.free(heads);
@@ -1099,7 +1120,7 @@ fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !v
             const routed = if (@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_EXPERTS") != null) blk: {
                 const moe = try RoutedExperts.loadGguf(cb, allocator, gguf.tensorStore(), config, layer);
                 defer moe.deinit(cb);
-                const value = try moe.forward(cb, allocator, residual, routes);
+                const value = try moe.forward(cb, allocator, residual, routes, null);
                 errdefer cb.free(value);
                 try compareAttentionOutput(cb, value, &reader, "routed_output", 0.12);
                 break :blk value;
@@ -1141,7 +1162,23 @@ fn compareCompleteLayers(cb: *const ops.ComputeBackend, directory: []const u8) !
             defer reader.deinit();
             const input = try fixtureTensor(&reader, cb, "input");
             defer cb.free(input);
-            const output = try layer.forward(cb, input, &cache, side);
+            if (index == 0) {
+                const Probe = struct {
+                    checks: usize = 0,
+                    fn check(raw: ?*anyopaque) !void {
+                        const probe: *@This() = @ptrCast(@alignCast(raw.?));
+                        probe.checks += 1;
+                        if (probe.checks == 3) return error.Cancelled;
+                    }
+                };
+                var probe = Probe{};
+                const control = Control{ .ptr = &probe, .check_fn = Probe.check };
+                const committed = cache.positions;
+                try std.testing.expectError(error.Cancelled, layer.forward(cb, input, &cache, side, &control));
+                try std.testing.expectEqual(committed, cache.positions);
+                try std.testing.expectEqual(@as(usize, 3), probe.checks);
+            }
+            const output = try layer.forward(cb, input, &cache, side, null);
             defer cb.free(output);
             try std.testing.expectEqual(@as(usize, 11), cache.positions);
             std.debug.print("complete layer {d} {s}: ", .{ index, @tagName(side) });
@@ -1153,4 +1190,313 @@ fn compareCompleteLayers(cb: *const ops.ComputeBackend, directory: []const u8) !
 test "DiffusionGemma complete layer computes expert and attention contributions with committed encoder cache" {
     const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMPLETE_LAYER_FIXTURES") orelse return error.SkipZigTest;
     try checkOnDevice(directory, compareCompleteLayers);
+}
+
+/// Shared text weights. The caller retains the mapped store and owns a separate
+/// cache slice per request. Refinements read the prefix without advancing it.
+pub const TextModel = struct {
+    cfg: GptConfig,
+    embedding: CT,
+    final_norm: CT,
+    conditioning: SelfConditioning,
+    layers: []Layer,
+    allocator: std.mem.Allocator,
+
+    pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore) !TextModel {
+        const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(allocator, store);
+        const file = store.ggufFile() orelse return error.InvalidCheckpoint;
+        const catalog = @import("../gguf/tensor_catalog.zig").Catalog.init(file);
+        const table = catalog.find("token_embd.weight") orelse return error.InvalidCheckpoint;
+        if (table.dimensions.len != 2 or table.dimensions[0] != cfg.hidden_size or table.dimensions[1] == 0) return error.InvalidTensorShape;
+        var actual_cfg = cfg;
+        actual_cfg.vocab_size = std.math.cast(u32, table.dimensions[1]) orelse return error.InvalidTensorShape;
+        if (cfg.final_logit_softcapping <= 0 or !std.math.isFinite(cfg.final_logit_softcapping)) return error.InvalidCheckpoint;
+        const cond_gate = catalog.find("self_cond_gate.weight") orelse return error.InvalidCheckpoint;
+        if (cond_gate.dimensions.len != 2) return error.InvalidTensorShape;
+        const inner = std.math.cast(u32, cond_gate.dimensions[1]) orelse return error.InvalidTensorShape;
+        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
+        const embedding = try loadDeviceWeight(cb, allocator, source, "token_embd.weight", &.{ actual_cfg.vocab_size, cfg.hidden_size });
+        errdefer cb.free(embedding);
+        const norm = try loadDeviceWeight(cb, allocator, source, "output_norm.weight", &.{cfg.hidden_size});
+        errdefer cb.free(norm);
+        const conditioning = try SelfConditioning.loadGguf(cb, allocator, store, cfg.hidden_size, inner, cfg.norm_eps);
+        errdefer conditioning.deinit(cb);
+        const layers = try allocator.alloc(Layer, cfg.num_hidden_layers);
+        errdefer allocator.free(layers);
+        var n: usize = 0;
+        errdefer for (layers[0..n]) |layer| layer.deinit(cb);
+        while (n < layers.len) : (n += 1) layers[n] = try Layer.loadGguf(cb, allocator, store, cfg, n);
+        return .{ .cfg = actual_cfg, .embedding = embedding, .final_norm = norm, .conditioning = conditioning, .layers = layers, .allocator = allocator };
+    }
+
+    pub fn deinit(self: TextModel, cb: *const ops.ComputeBackend) void {
+        for (self.layers) |layer| layer.deinit(cb);
+        self.allocator.free(self.layers);
+        self.conditioning.deinit(cb);
+        cb.free(self.final_norm);
+        cb.free(self.embedding);
+    }
+
+    fn scaled(cb: *const ops.ComputeBackend, x: CT, factor: f32) !CT {
+        if (try cb.multiplyScalar(x, factor)) |value| return value;
+        const scalar = try cb.fromFloat32Shape(&.{factor}, &.{1});
+        defer cb.free(scalar);
+        return cb.multiply(x, scalar);
+    }
+
+    fn embed(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64) !CT {
+        if (ids.len == 0) return error.InvalidShape;
+        for (ids) |id| if (id < 0 or id >= self.cfg.vocab_size) return error.InvalidTokenId;
+        const raw = try cb.embeddingLookup(self.embedding, ids, ids.len, self.cfg.hidden_size);
+        defer cb.free(raw);
+        const factor = @import("antfly_tile").fexpr.roundBf16Value(@sqrt(@as(f32, @floatFromInt(self.cfg.hidden_size))));
+        const product = try scaled(cb, raw, factor);
+        defer cb.free(product);
+        return roundBf16(cb, product);
+    }
+
+    /// Convert the BF16 processed logits from the preceding refinement into
+    /// an expected embedding using the tied vocabulary table.
+    pub fn projectSignal(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
+        const vocab = self.cfg.vocab_size;
+        if (processed.len == 0 or processed.len % vocab != 0) return error.InvalidShape;
+        const rows = processed.len / vocab;
+        // Each position has an independent softmax across the full vocabulary.
+        // Sixteen positions bound the dense host staging buffer to 16 MiB at 262144 tokens.
+        const tile_rows = 16;
+        var done: usize = @min(rows, tile_rows);
+        var result = try self.projectSignalRows(cb, processed[0 .. done * vocab]);
+        errdefer cb.free(result);
+        while (done < rows) {
+            const count = @min(rows - done, tile_rows);
+            const part = try self.projectSignalRows(cb, processed[done * vocab ..][0 .. count * vocab]);
+            defer cb.free(part);
+            const joined = try cb.primConcatPrim(result, part, 0, &.{ @intCast(done), self.cfg.hidden_size }, &.{ @intCast(count), self.cfg.hidden_size });
+            cb.free(result);
+            result = joined;
+            done += count;
+        }
+        return result;
+    }
+
+    fn projectSignalRows(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
+        const vocab = self.cfg.vocab_size;
+        const width = self.cfg.hidden_size;
+        const rows = processed.len / vocab;
+        const scores = scores: {
+            const dense = try self.allocator.alloc(f32, processed.len);
+            defer self.allocator.free(dense);
+            for (processed, dense) |bits, *v| v.* = @bitCast(@as(u32, bits) << 16);
+            break :scores try cb.fromFloat32Shape(dense, &.{ @intCast(rows), @intCast(vocab) });
+        };
+        defer cb.free(scores);
+        const probs = try cb.primSoftmax(scores, vocab);
+        defer cb.free(probs);
+        const rounded = try roundBf16(cb, probs);
+        defer cb.free(rounded);
+        const value = try cb.primDotGeneral(rounded, self.embedding, &.{ @intCast(rows), vocab }, &.{ vocab, width }, &.{1}, &.{0}, &.{}, &.{});
+        defer cb.free(value);
+        const product = try roundBf16(cb, value);
+        defer cb.free(product);
+        const factor = @import("antfly_tile").fexpr.roundBf16Value(@sqrt(@as(f32, @floatFromInt(width))));
+        const weighted = try scaled(cb, product, factor);
+        defer cb.free(weighted);
+        return roundBf16(cb, weighted);
+    }
+
+    pub fn encode(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control) !void {
+        if (cache.len != self.layers.len or cache.len == 0) return error.InvalidShape;
+        var hidden = try self.embed(cb, ids);
+        defer cb.free(hidden);
+        const next = try self.allocator.alloc(EncoderLayerCache, cache.len);
+        defer self.allocator.free(next);
+        @memset(next, .{});
+        defer for (next) |*entry| entry.deinit(cb);
+        for (self.layers, cache, next, 0..) |layer, previous, *pending, i| {
+            if (previous.positions != cache[0].positions) return error.InvalidCheckpoint;
+            pending.positions = previous.positions;
+            if (previous.prefix) |p| pending.prefix = try p.suffix(cb, (try p.shape(cb))[1]);
+            const output = try layer.forward(cb, hidden, pending, .encoder, control);
+            cb.free(hidden);
+            hidden = output;
+            if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .encoder, i);
+        }
+        // Commit all layers together so a failed request can retry from its old prefix.
+        if (control) |c| try c.check();
+        for (cache, next) |*previous, *pending| std.mem.swap(EncoderLayerCache, previous, pending);
+    }
+
+    pub fn refine(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, soft_embeddings: ?CT, control: ?*const Control) !CT {
+        if (ids.len != @import("../pipelines/block_diffusion.zig").canvas_length or cache.len != self.layers.len or cache.len == 0 or cache[0].positions == 0) return error.InvalidShape;
+        const embeddings = try self.embed(cb, ids);
+        defer cb.free(embeddings);
+        const conditioned = try self.conditioning.forward(cb, embeddings, soft_embeddings, ids.len);
+        defer cb.free(conditioned);
+        var hidden = try roundBf16(cb, conditioned);
+        defer cb.free(hidden);
+        for (self.layers, cache, 0..) |layer, *entry, i| {
+            if (entry.positions != cache[0].positions or entry.prefix == null) return error.InvalidCheckpoint;
+            const output = try layer.forward(cb, hidden, entry, .decoder, control);
+            cb.free(hidden);
+            hidden = output;
+            if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .decoder, i);
+        }
+        const norm = try cb.rmsNorm(hidden, self.final_norm, self.cfg.hidden_size, self.cfg.norm_eps);
+        defer cb.free(norm);
+        const rounded = try roundBf16(cb, norm);
+        defer cb.free(rounded);
+        const projection = try cb.linearNoBias(rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size);
+        defer cb.free(projection);
+        const logits = try roundBf16(cb, projection);
+        defer cb.free(logits);
+        const input = try scaled(cb, logits, 1.0 / self.cfg.final_logit_softcapping);
+        defer cb.free(input);
+        const capped = try cb.tanh_act(input);
+        defer cb.free(capped);
+        return scaled(cb, capped, self.cfg.final_logit_softcapping);
+    }
+};
+
+fn captureRefinementLayer(cb: *const ops.ComputeBackend, hidden: CT, side: LayerFeedForward.Side, index: usize) !void {
+    const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_LAYER_DUMP") orelse return;
+    const allocator = std.testing.allocator;
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}-{d:0>2}.f32", .{ directory, @tagName(side), index });
+    defer allocator.free(path);
+    const values = try cb.toFloat32(hidden, allocator);
+    defer allocator.free(values);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(values) });
+}
+
+fn compareFirstTextRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const model_path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const allocator = std.testing.allocator;
+    const gguf = try stores.GgufStore.initAbsolute(allocator, model_path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const model = try TextModel.loadGguf(cb, allocator, gguf.tensorStore());
+    defer model.deinit(cb);
+    const cache = try allocator.alloc(EncoderLayerCache, model.layers.len);
+    defer allocator.free(cache);
+    @memset(cache, .{});
+    defer for (cache) |*entry| entry.deinit(cb);
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    var prompt = try reader.readTensor("prompt_ids");
+    defer prompt.deinit();
+    var canvas = try reader.readTensor("canvas_ids");
+    defer canvas.deinit();
+    try model.encode(cb, prompt.asInt64(), cache, null);
+    const result = try model.refine(cb, canvas.asInt64(), cache, null, null);
+    defer cb.free(result);
+    for (cache) |entry| try std.testing.expectEqual(prompt.asInt64().len, entry.positions);
+    var expected = try reader.readTensor("first_logits");
+    defer expected.deinit();
+    const reference = expected.asFloat32();
+    const actual = try cb.toFloat32(result, allocator);
+    defer allocator.free(actual);
+    try std.testing.expectEqual(reference.len, actual.len);
+    const vocab = model.cfg.vocab_size;
+    var matched: usize = 0;
+    for (0..canvas.asInt64().len) |i| {
+        if (std.mem.indexOfMax(f32, actual[i * vocab ..][0..vocab]) == std.mem.indexOfMax(f32, reference[i * vocab ..][0..vocab])) matched += 1;
+    }
+    std.debug.print("first native refinement argmax {d}/{d}\n", .{ matched, canvas.asInt64().len });
+    try compareAttentionValues(cb, result, reference, "first_logits", 0.03);
+}
+test "DiffusionGemma whole text model first refinement from real prompt and canvas IDs" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareFirstTextRefinement);
+}
+
+fn compareSoftInput(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const env = @import("antfly_platform").env;
+    const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const target = env.getenv("ANTFLY_DIFFUSIONGEMMA_CONDITIONING_FIXTURE") orelse return error.MissingCheckpoint;
+    const allocator = std.testing.allocator;
+    const gguf = try stores.GgufStore.initAbsolute(allocator, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const model = try TextModel.loadGguf(cb, allocator, gguf.tensorStore());
+    defer model.deinit(cb);
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    var first = try reader.readTensor("first_logits");
+    defer first.deinit();
+    const vocab = model.cfg.vocab_size;
+    const signal = try allocator.alloc(u16, 4 * vocab);
+    defer allocator.free(signal);
+    for ([_]usize{ 0, 1, 127, 255 }, 0..) |position, row| {
+        for (first.asFloat32()[position * vocab ..][0..vocab], signal[row * vocab ..][0..vocab]) |v, *bits| {
+            const rounded = @import("antfly_tile").fexpr.roundBf16Value(v / 0.8);
+            bits.* = @truncate(@as(u32, @bitCast(rounded)) >> 16);
+        }
+    }
+    const value = try model.projectSignal(cb, signal);
+    defer cb.free(value);
+    var expected = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, target);
+    defer expected.deinit();
+    try compareAttentionOutput(cb, value, &expected, "signal", 0.02);
+
+    // Cross a tile boundary with a short final tile and compare every value to
+    // one untiled contraction, including positions on either side of the join.
+    const tiled_input = try allocator.alloc(u16, 19 * vocab);
+    defer allocator.free(tiled_input);
+    for (0..19) |i| @memcpy(tiled_input[i * vocab ..][0..vocab], signal[(i % 4) * vocab ..][0..vocab]);
+    const direct = try model.projectSignalRows(cb, tiled_input);
+    defer cb.free(direct);
+    const direct_values = try cb.toFloat32(direct, allocator);
+    defer allocator.free(direct_values);
+    const tiled = try model.projectSignal(cb, tiled_input);
+    defer cb.free(tiled);
+    try compareAttentionValues(cb, tiled, direct_values, "tiled_soft_embeddings", 0.001);
+}
+
+test "DiffusionGemma projects previous processed logits into next canvas soft embeddings" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_SIGNAL_REFINEMENT") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareSoftInput);
+}
+
+fn compareCommittedBlocks(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const diffusion = @import("../pipelines/block_diffusion.zig");
+    const allocator = std.testing.allocator;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const gguf = try stores.GgufStore.initAbsolute(allocator, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const weights = try TextModel.loadGguf(cb, allocator, gguf.tensorStore());
+    defer weights.deinit(cb);
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    var prompt = try reader.readTensor("prompt_ids");
+    defer prompt.deinit();
+    const Capture = struct {
+        blocks: [2]diffusion.Tokens = undefined,
+        written: usize = 0,
+
+        fn publish(context: *anyopaque, ids: []const u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (ids.len != diffusion.canvas_length or self.written == self.blocks.len) return error.InvalidShape;
+            @memcpy(&self.blocks[self.written], ids);
+            self.written += 1;
+        }
+    };
+    var capture = Capture{};
+    var request = try diffusion.TextRequest.init(allocator, cb, &weights, prompt.asInt64(), 17, .{ .context = &capture, .publish = Capture.publish });
+    defer request.deinit();
+    const result = try diffusion.generate(&request, 512, &.{}, .{ .max_steps = 2 });
+    try std.testing.expectEqual(@as(usize, 4), result.decoder_passes);
+    try std.testing.expectEqual(@as(usize, 2), result.committed_blocks);
+    try std.testing.expectEqual(@as(usize, 512), result.emitted_tokens);
+    try std.testing.expectEqual(@as(usize, 2), capture.written);
+    for (request.cache) |entry| try std.testing.expectEqual(prompt.asInt64().len + diffusion.canvas_length, entry.positions);
+    for (&capture.blocks, 0..) |*block, index| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(block), &digest, .{});
+        std.debug.print("DiffusionGemma native committed block {d} SHA256 {x}\n", .{ index, &digest });
+    }
+}
+
+test "DiffusionGemma real text request refines two blocks and commits the first into every layer" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMMITTED_FIXTURE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareCommittedBlocks);
 }
