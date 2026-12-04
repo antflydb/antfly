@@ -36,10 +36,10 @@ class InferenceTextRegion:
             space and page text offsets.
         tables (list[InferenceDocumentTable] | Unset): Tables owned by this region, including cells and provenance.
         fields (InferenceTextRegionFieldsType0 | None | Unset): Structured output owned by this region.
-        coordinate_space (InferenceTextRegionCoordinateSpace | Unset): Coordinate convention reported by the reader for
-            this region of the supplied image.
         confidence (float | Unset): Recognition confidence score (0-1)
         label (str | Unset): Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space (InferenceTextRegionCoordinateSpace | Unset): Coordinate convention reported by the reader for
+            this region of the supplied image.
     """
 
     text: str
@@ -51,9 +51,9 @@ class InferenceTextRegion:
     children: list[InferenceTextRegionChildrenItem] | Unset = UNSET
     tables: list[InferenceDocumentTable] | Unset = UNSET
     fields: InferenceTextRegionFieldsType0 | None | Unset = UNSET
-    coordinate_space: InferenceTextRegionCoordinateSpace | Unset = UNSET
     confidence: float | Unset = UNSET
     label: str | Unset = UNSET
+    coordinate_space: InferenceTextRegionCoordinateSpace | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -108,13 +108,13 @@ class InferenceTextRegion:
         else:
             fields = self.fields
 
-        coordinate_space: str | Unset = UNSET
-        if not isinstance(self.coordinate_space, Unset):
-            coordinate_space = self.coordinate_space.value
-
         confidence = self.confidence
 
         label = self.label
+
+        coordinate_space: str | Unset = UNSET
+        if not isinstance(self.coordinate_space, Unset):
+            coordinate_space = self.coordinate_space.value
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -138,12 +138,12 @@ class InferenceTextRegion:
             field_dict["tables"] = tables
         if fields is not UNSET:
             field_dict["fields"] = fields
-        if coordinate_space is not UNSET:
-            field_dict["coordinate_space"] = coordinate_space
         if confidence is not UNSET:
             field_dict["confidence"] = confidence
         if label is not UNSET:
             field_dict["label"] = label
+        if coordinate_space is not UNSET:
+            field_dict["coordinate_space"] = coordinate_space
 
         return field_dict
 
@@ -233,16 +233,16 @@ class InferenceTextRegion:
 
         fields = _parse_fields(d.pop("fields", UNSET))
 
+        confidence = d.pop("confidence", UNSET)
+
+        label = d.pop("label", UNSET)
+
         _coordinate_space = d.pop("coordinate_space", UNSET)
         coordinate_space: InferenceTextRegionCoordinateSpace | Unset
         if isinstance(_coordinate_space, Unset):
             coordinate_space = UNSET
         else:
             coordinate_space = InferenceTextRegionCoordinateSpace(_coordinate_space)
-
-        confidence = d.pop("confidence", UNSET)
-
-        label = d.pop("label", UNSET)
 
         inference_text_region = cls(
             text=text,
@@ -254,9 +254,9 @@ class InferenceTextRegion:
             children=children,
             tables=tables,
             fields=fields,
-            coordinate_space=coordinate_space,
             confidence=confidence,
             label=label,
+            coordinate_space=coordinate_space,
         )
 
         inference_text_region.additional_properties = d

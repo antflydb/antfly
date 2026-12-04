@@ -14166,8 +14166,6 @@ pub const DocumentExtractionNativeTextConfig = struct {
 /// Reads scanned pages and images. Name exactly one of `reader` or `generator`. Readers run their own OCR task; generators receive a transcription instruction.
 pub const DocumentExtractionOcrConfig = struct {
     reader: ?DocumentExtractionReaderConfig = null,
-    /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
-    recovery_model: ?[]const u8 = null,
     generator: ?GeneratorConfig = null,
     /// `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page.
     mode: ?[]const u8 = null,
@@ -14175,16 +14173,18 @@ pub const DocumentExtractionOcrConfig = struct {
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
+    /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+    recovery_model: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "reader", "reader", true },
-        .{ "recovery_model", "recovery_model", true },
         .{ "generator", "generator", true },
         .{ "mode", "mode", true },
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
+        .{ "recovery_model", "recovery_model", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14199,10 +14199,6 @@ pub const DocumentExtractionOcrConfig = struct {
         try jw.beginObject();
         if (self.reader) |value| {
             try jw.objectField("reader");
-            try jw.write(value);
-        }
-        if (self.recovery_model) |value| {
-            try jw.objectField("recovery_model");
             try jw.write(value);
         }
         if (self.generator) |value| {
@@ -14223,6 +14219,10 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.quality) |value| {
             try jw.objectField("quality");
+            try jw.write(value);
+        }
+        if (self.recovery_model) |value| {
+            try jw.objectField("recovery_model");
             try jw.write(value);
         }
         try jw.endObject();
@@ -37194,12 +37194,12 @@ pub const InferenceTextRegion = struct {
     text: []const u8,
     /// Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing.
     bbox: ?[]const f64,
-    /// Coordinate convention reported by the reader for this region of the supplied image.
-    coordinate_space: ?[]const u8 = null,
     /// Recognition confidence score (0-1)
     confidence: ?f64 = null,
     /// Semantic label from layout analysis (e.g., text, title, table)
     label: ?[]const u8 = null,
+    /// Coordinate convention reported by the reader for this region of the supplied image.
+    coordinate_space: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -37212,9 +37212,9 @@ pub const InferenceTextRegion = struct {
         .{ "fields", "fields", false },
         .{ "text", "text", false },
         .{ "bbox", "bbox", false },
-        .{ "coordinate_space", "coordinate_space", true },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
+        .{ "coordinate_space", "coordinate_space", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -37280,16 +37280,16 @@ pub const InferenceTextRegion = struct {
         try jw.write(self.text);
         try jw.objectField("bbox");
         try jw.write(self.bbox);
-        if (self.coordinate_space) |value| {
-            try jw.objectField("coordinate_space");
-            try jw.write(value);
-        }
         if (self.confidence) |value| {
             try jw.objectField("confidence");
             try jw.write(value);
         }
         if (self.label) |value| {
             try jw.objectField("label");
+            try jw.write(value);
+        }
+        if (self.coordinate_space) |value| {
+            try jw.objectField("coordinate_space");
             try jw.write(value);
         }
         try jw.endObject();
