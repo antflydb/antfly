@@ -12080,7 +12080,7 @@ export interface components {
          *     the reader that produced the replacement text.
          */
         ExtractionUnitSeed: {
-            text: string;
+            text?: string;
             /** @description Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit). */
             unit_type?: string;
             page_number?: number;
@@ -12098,6 +12098,19 @@ export interface components {
             reader_model?: string;
             /** @description Required only for page repair. Caller-asserted immutable reader revision. */
             reader_revision?: string;
+            review?: components["schemas"]["PdfPageFragmentReview"];
+        };
+        /** @description A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text. */
+        PdfPageFragmentReview: {
+            pdf_sha256: string;
+            reviewer: string;
+            fragments: components["schemas"]["PdfPageReviewFragment"][];
+        };
+        PdfPageReviewFragment: {
+            /** @description One legible line. Combined review text including separators is limited to 64 KiB. */
+            text: string;
+            /** @description Normalized left, top, right and bottom on the displayed, composited page. */
+            bbox: number[];
         };
         /**
          * @description Geometry of a span of unit text on its page. `span` holds UTF-8 byte
@@ -19119,6 +19132,8 @@ export interface components {
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
             /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
+            /** @description Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
+            recovery_generator?: components["schemas"]["AntflyGeneratorConfig"];
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */
         CloudflareSTTConfig: {

@@ -359,6 +359,18 @@ components:
           maximum: 65535
           default: 32
           description: Maximum clients queued for a transaction slot on this listener. Zero rejects excess work immediately.
+        max_session_bytes:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+          default: 268435456
+          description: Maximum aggregate session bytes including session structures from startup onward, I/O buffers, protocol heap and cleanup reserves.
+        max_retained_bytes:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+          default: 134217728
+          description: Maximum aggregate heap bytes retained by prepared statements, portals and cursors within the session budget.
         transaction_wait_timeout_ms:
           type: integer
           minimum: 1

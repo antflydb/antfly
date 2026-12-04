@@ -33098,8 +33098,9 @@ components:
     ExtractionUnitSeed:
       type: object
       additionalProperties: false
-      required:
+      x-antfly-exactly-one-of:
         - text
+        - review
       description: >
         One unit of a rich document extraction seed. Only data the caller has
 
@@ -33165,6 +33166,50 @@ components:
           minLength: 1
           maxLength: 512
           description: Required only for page repair. Caller-asserted immutable reader revision.
+        review:
+          $ref: '#/components/schemas/PdfPageFragmentReview'
+    PdfPageFragmentReview:
+      type: object
+      additionalProperties: false
+      required:
+        - pdf_sha256
+        - reviewer
+        - fragments
+      description: A partial page repair seed. Its unit contains only page_number and review. Keeps the
+        original OCR status. Empty fragments withdraw previously reviewed text.
+      properties:
+        pdf_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        reviewer:
+          type: string
+          minLength: 1
+          maxLength: 256
+        fragments:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/PdfPageReviewFragment'
+    PdfPageReviewFragment:
+      type: object
+      additionalProperties: false
+      required:
+        - text
+        - bbox
+      properties:
+        text:
+          type: string
+          minLength: 1
+          description: One legible line. Combined review text including separators is limited to 64 KiB.
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: Normalized left, top, right and bottom on the displayed, composited page.
+          items:
+            type: number
+            minimum: 0
+            maximum: 1
     TextBoxSeed:
       type: object
       additionalProperties: false
@@ -45339,6 +45384,11 @@ components:
           description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires
             a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
             the primary endpoint and effective request settings. Part of the extraction recipe.
+        recovery_generator:
+          $ref: '#/components/schemas/AntflyGeneratorConfig'
+          description: Optional revision-pinned vision generator for bounded crop transcription after
+            the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
+            corroborate the source before publication.
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.

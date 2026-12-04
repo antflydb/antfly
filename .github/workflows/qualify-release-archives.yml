@@ -27,20 +27,18 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.source_commit }}
-          path: candidate
-          persist-credentials: false
-          sparse-checkout: scripts/release/build-contract.json
-          sparse-checkout-cone-mode: false
       - name: Select production release platforms and products
         id: platforms
         env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
           ARCHIVE_OS: ${{ inputs.archive_os }}
         run: |
           echo "matrix=$(python3 scripts/release/release_platforms.py github-matrix --archive-os "$ARCHIVE_OS")" >> "$GITHUB_OUTPUT"
-          git -C candidate show HEAD:scripts/release/build-contract.json > "$RUNNER_TEMP/build-contract.json"
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          gh api --method GET -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/scripts/release/build-contract.json" \
+            -f "ref=$SOURCE_COMMIT" > "$RUNNER_TEMP/build-contract.json"
           products=$(jq -ce '.runtime_products | select(type == "array" and length > 0 and all(.[]; type == "string" and test("^[a-z][a-z0-9-]*$")))' "$RUNNER_TEMP/build-contract.json")
           echo "products=$products" >> "$GITHUB_OUTPUT"
           if [ "$ARCHIVE_OS" = Darwin ] && [ "$(jq -r .schema_version "$RUNNER_TEMP/build-contract.json")" -ge 7 ]; then

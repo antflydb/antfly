@@ -5,6 +5,7 @@ import pytest
 
 from antfly import AntflyClient, AntflyException, InferenceAPIError
 from antfly.client_generated.models import (
+    DocumentExtractionOcrConfig,
     DocumentSource,
     ExtractionClassificationSchema,
     ExtractionClassificationSchemaMode,
@@ -15,6 +16,7 @@ from antfly.client_generated.models import (
     ExtractionRequest,
     ExtractionRequestReadCacheDtype,
     ExtractionSchema,
+    ExtractionUnitSeed,
     TrainedPredicateAnswer,
 )
 from antfly.client_generated.types import UNSET, Unset
@@ -35,6 +37,12 @@ def test_decoder_construction_preserves_model_default_and_explicit_algorithms():
         wire = ExtractionDecoderOptions(algorithm=algorithm, beam_width=16).to_dict()
         assert wire["algorithm"] == algorithm.value
         assert ExtractionDecoderOptions.from_dict(wire).to_dict() == wire
+
+
+def test_page_review_preserves_existing_seed_and_ocr_positional_arguments():
+    assert ExtractionUnitSeed("", "page", 2).to_dict() == {"text": "", "unit_type": "page", "page_number": 2}
+    config = DocumentExtractionOcrConfig(UNSET, UNSET, UNSET, UNSET, UNSET, UNSET, "reader-revision")
+    assert config.to_dict() == {"recovery_model": "reader-revision"}
 
 
 def test_extraction_read_cache_dtype_preserves_existing_positional_arguments():

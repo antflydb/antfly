@@ -186,6 +186,7 @@ test {
     // Keep host-only ownership/descriptor tests reachable under narrow filters.
     if (!build_options.enable_wasm) {
         _ = @import("ops/cuda/embedded_module.zig");
+        _ = @import("ops/cuda/pooled_key_mask.zig");
         _ = @import("ops/cuda/audio_execution_plan.zig");
         _ = @import("ops/cuda/bounded_decode_graph.zig");
     }

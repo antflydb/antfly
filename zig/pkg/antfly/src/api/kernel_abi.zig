@@ -55,7 +55,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 49 uses stable runtime statuses for DAG participant callbacks.
 // Version 50 includes transaction pool policy in the pgwire listener configuration.
 // Version 51 adds idle transaction expiry to the listener configuration.
-pub const abi_version: u32 = 51;
+// Version 52 adds aggregate pgwire memory limits and listener statistics.
+pub const abi_version: u32 = 52;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

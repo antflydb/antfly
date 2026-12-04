@@ -133,6 +133,8 @@ pub const Config = struct {
         max_connections: u16 = 32,
         max_transactions: u16 = 8,
         max_transaction_waiters: u16 = 32,
+        max_session_bytes: u32 = 256 << 20,
+        max_retained_bytes: u32 = 128 << 20,
         transaction_wait_timeout_ms: u32 = 5000,
         idle_transaction_timeout_ms: u32 = 60000,
         externally_protected_transport: bool = false,
@@ -1001,7 +1003,7 @@ pub const Config = struct {
         errdefer kernel_jit.deinit(alloc);
         var pgwire: ?PgwireConfig = null;
         if (root.get("pgwire")) |value| {
-            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "max_transactions", "max_transaction_waiters", "transaction_wait_timeout_ms", "idle_transaction_timeout_ms", "externally_protected_transport", "replication_publication", "replication_spool" });
+            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "max_transactions", "max_transaction_waiters", "max_session_bytes", "max_retained_bytes", "transaction_wait_timeout_ms", "idle_transaction_timeout_ms", "externally_protected_transport", "replication_publication", "replication_spool" });
             const object = switch (value) {
                 .object => |object| object,
                 else => return error.InvalidConfig,
@@ -1011,6 +1013,9 @@ pub const Config = struct {
             const defaults = PgwireConfig{};
             const transactions = try optionalU32Field(object, "max_transactions") orelse defaults.max_transactions;
             const waiters = try optionalU32Field(object, "max_transaction_waiters") orelse defaults.max_transaction_waiters;
+            const session_bytes = try optionalU32Field(object, "max_session_bytes") orelse defaults.max_session_bytes;
+            const retained_bytes = try optionalU32Field(object, "max_retained_bytes") orelse defaults.max_retained_bytes;
+            if (session_bytes == 0 or retained_bytes == 0) return error.InvalidConfig;
             const wait_ms = try optionalU32Field(object, "transaction_wait_timeout_ms") orelse defaults.transaction_wait_timeout_ms;
             const idle_transaction_ms = try optionalU32Field(object, "idle_transaction_timeout_ms") orelse defaults.idle_transaction_timeout_ms;
             if (idle_transaction_ms == 0) return error.InvalidConfig;
@@ -1052,6 +1057,8 @@ pub const Config = struct {
                 .max_connections = @intCast(connections_count),
                 .max_transactions = @intCast(transactions),
                 .max_transaction_waiters = @intCast(waiters),
+                .max_session_bytes = session_bytes,
+                .max_retained_bytes = retained_bytes,
                 .transaction_wait_timeout_ms = wait_ms,
                 .idle_transaction_timeout_ms = idle_transaction_ms,
                 .externally_protected_transport = try optionalBoolField(object, "externally_protected_transport") orelse false,
@@ -4402,7 +4409,7 @@ test "common config accepts hot_standby and rejects the removed ha key" {
 
 test "common config parses bounded pgwire listener policy" {
     var config = try Config.parseFromSlice(std.testing.allocator,
-        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"max_transactions":2,"max_transaction_waiters":0,"transaction_wait_timeout_ms":450,"idle_transaction_timeout_ms":750,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
+        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"max_transactions":2,"max_transaction_waiters":0,"transaction_wait_timeout_ms":450,"max_session_bytes":2097152,"max_retained_bytes":262144,"idle_transaction_timeout_ms":750,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
     );
     defer config.deinit();
     try std.testing.expect(config.pgwire.?.enabled);
@@ -4410,6 +4417,8 @@ test "common config parses bounded pgwire listener policy" {
     try std.testing.expectEqual(@as(u16, 15432), config.pgwire.?.bind_port);
     try std.testing.expectEqual(@as(u16, 2), config.pgwire.?.max_transactions);
     try std.testing.expectEqual(@as(u16, 0), config.pgwire.?.max_transaction_waiters);
+    try std.testing.expectEqual(@as(u32, 2097152), config.pgwire.?.max_session_bytes);
+    try std.testing.expectEqual(@as(u32, 262144), config.pgwire.?.max_retained_bytes);
     try std.testing.expectEqual(@as(u32, 450), config.pgwire.?.transaction_wait_timeout_ms);
     try std.testing.expectEqual(@as(u32, 750), config.pgwire.?.idle_transaction_timeout_ms);
     try std.testing.expect(!config.pgwire.?.externally_protected_transport);

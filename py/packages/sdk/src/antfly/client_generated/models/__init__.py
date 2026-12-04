@@ -2157,6 +2157,8 @@ from .path_edge_metadata import PathEdgeMetadata
 from .path_find_request import PathFindRequest
 from .path_find_result import PathFindResult
 from .path_find_weight_mode import PathFindWeightMode
+from .pdf_page_fragment_review import PdfPageFragmentReview
+from .pdf_page_review_fragment import PdfPageReviewFragment
 from .permission import Permission
 from .permission_type import PermissionType
 from .phrase_query import PhraseQuery
@@ -4784,6 +4786,8 @@ __all__ = (
     "PathFindRequest",
     "PathFindResult",
     "PathFindWeightMode",
+    "PdfPageFragmentReview",
+    "PdfPageReviewFragment",
     "Permission",
     "PermissionType",
     "PhraseQuery",
